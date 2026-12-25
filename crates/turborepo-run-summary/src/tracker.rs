@@ -34,8 +34,12 @@ use crate::{
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("Failed to write run summary. Reason: {0}")]
-    IO(#[from] io::Error),
+    #[error("Failed to write run summary. Reason: {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error("Failed to serialize run summary to JSON.")]
     Serde(#[from] serde_json::Error),
     #[error("Missing workspace: {0}")]
@@ -535,7 +539,10 @@ impl<'a> RunSummary<'a> {
                 let summary = SinglePackageRunSummary::new(&*self);
                 write_pretty_json(&mut writer, &summary)?;
             }
-            writer.flush()?;
+            writer.flush().map_err(|source| crate::tracker::Error::IO {
+                operation: "close_dry_run",
+                source,
+            })?;
             return Ok(());
         }
 
@@ -556,9 +563,17 @@ impl<'a> RunSummary<'a> {
         let mut out = io::BufWriter::with_capacity(TEXT_OUTPUT_BUFFER_BYTES, stdout.lock());
 
         if self.monorepo {
-            writeln!(out, "\n{}", color!(ui, BOLD_CYAN, "Packages in Scope"))?;
+            writeln!(out, "\n{}", color!(ui, BOLD_CYAN, "Packages in Scope")).map_err(
+                |source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                },
+            )?;
             let mut tab_writer = TabWriter::new(&mut out).minwidth(0).padding(1);
-            writeln!(tab_writer, "Name\tPath\t")?;
+            writeln!(tab_writer, "Name\tPath\t").map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             for pkg in &self.packages {
                 if matches!(pkg, PackageName::Root) {
                     continue;
@@ -568,30 +583,58 @@ impl<'a> RunSummary<'a> {
                     .ok_or_else(|| Error::MissingWorkspace((*pkg).to_owned()))?
                     .directory();
 
-                writeln!(tab_writer, "{pkg}\t{dir}")?;
+                writeln!(tab_writer, "{pkg}\t{dir}").map_err(|source| {
+                    crate::tracker::Error::IO {
+                        operation: "format_and_print_text",
+                        source,
+                    }
+                })?;
             }
-            tab_writer.flush()?;
+            tab_writer
+                .flush()
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
         }
 
         let file_count = self.global_hash_summary.files.len();
 
-        cwriteln!(out, ui, BOLD_CYAN, "\nGlobal Hash Inputs")?;
+        cwriteln!(out, ui, BOLD_CYAN, "\nGlobal Hash Inputs").map_err(|source| {
+            crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            }
+        })?;
         let mut tab_writer = TabWriter::new(&mut out).minwidth(0).padding(1);
-        cwriteln!(tab_writer, ui, GREY, "  Global Files\t=\t{}", file_count)?;
+        cwriteln!(tab_writer, ui, GREY, "  Global Files\t=\t{}", file_count).map_err(|source| {
+            crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            }
+        })?;
         cwriteln!(
             tab_writer,
             ui,
             GREY,
             "  External Dependencies Hash\t=\t{}",
             self.global_hash_summary.hash_of_external_dependencies
-        )?;
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
             GREY,
             "  Global Cache Key\t=\t{}",
             self.global_hash_summary.root_key
-        )?;
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
@@ -602,7 +645,11 @@ impl<'a> RunSummary<'a> {
                 .specified
                 .env
                 .join(", ")
-        )?;
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
@@ -614,7 +661,11 @@ impl<'a> RunSummary<'a> {
                 .as_deref()
                 .unwrap_or_default()
                 .join(", ")
-        )?;
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
@@ -626,7 +677,11 @@ impl<'a> RunSummary<'a> {
                 .as_deref()
                 .unwrap_or_default()
                 .join(", ")
-        )?;
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
@@ -638,7 +693,11 @@ impl<'a> RunSummary<'a> {
                 .pass_through_env
                 .unwrap_or_default()
                 .join(", ")
-        )?;
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
@@ -650,7 +709,11 @@ impl<'a> RunSummary<'a> {
                 .as_deref()
                 .unwrap_or_default()
                 .join(", ")
-        )?;
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         cwriteln!(
             tab_writer,
             ui,
@@ -664,23 +727,60 @@ impl<'a> RunSummary<'a> {
                     .map(|(key, value)| format!("{key}={value}"))
                     .join(", "))
                 .unwrap_or_default()
-        )?;
+        )
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
 
-        tab_writer.flush()?;
-        writeln!(out)?;
-        cwriteln!(out, ui, BOLD_CYAN, "Tasks to Run")?;
+        tab_writer
+            .flush()
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
+        writeln!(out).map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
+        cwriteln!(out, ui, BOLD_CYAN, "Tasks to Run").map_err(|source| {
+            crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            }
+        })?;
 
         for task in &self.tasks {
             if self.monorepo {
-                cwriteln!(out, ui, BOLD, "{}", task.task_id)?;
+                cwriteln!(out, ui, BOLD, "{}", task.task_id).map_err(|source| {
+                    crate::tracker::Error::IO {
+                        operation: "format_and_print_text",
+                        source,
+                    }
+                })?;
             } else {
-                cwriteln!(out, ui, BOLD, "{}", task.task_id.task())?;
+                cwriteln!(out, ui, BOLD, "{}", task.task_id.task()).map_err(|source| {
+                    crate::tracker::Error::IO {
+                        operation: "format_and_print_text",
+                        source,
+                    }
+                })?;
             };
 
             let mut tab_writer = TabWriter::new(&mut out).padding(1).minwidth(0);
-            cwriteln!(tab_writer, ui, GREY, "  Task\t=\t{}", task.task)?;
+            cwriteln!(tab_writer, ui, GREY, "  Task\t=\t{}", task.task).map_err(|source| {
+                crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                }
+            })?;
             if self.monorepo {
-                cwriteln!(tab_writer, ui, GREY, "  Package\t=\t{}", &task.package)?;
+                cwriteln!(tab_writer, ui, GREY, "  Package\t=\t{}", &task.package).map_err(
+                    |source| crate::tracker::Error::IO {
+                        operation: "format_and_print_text",
+                        source,
+                    },
+                )?;
             }
             let hash = task
                 .shared
@@ -688,26 +788,44 @@ impl<'a> RunSummary<'a> {
                 .as_deref()
                 .or(task.shared.hash_reason.as_deref())
                 .unwrap_or("<unknown>");
-            cwriteln!(tab_writer, ui, GREY, "  Hash\t=\t{}", hash)?;
+            cwriteln!(tab_writer, ui, GREY, "  Hash\t=\t{}", hash).map_err(|source| {
+                crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                }
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Cached (Local)\t=\t{}",
                 &task.shared.cache.local
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Cached (Remote)\t=\t{}",
                 &task.shared.cache.remote
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             if self.monorepo
                 && let Some(directory) = &task.shared.directory
             {
-                cwriteln!(tab_writer, ui, GREY, "  Directory\t=\t{}", directory)?;
+                cwriteln!(tab_writer, ui, GREY, "  Directory\t=\t{}", directory).map_err(
+                    |source| crate::tracker::Error::IO {
+                        operation: "format_and_print_text",
+                        source,
+                    },
+                )?;
             }
             cwriteln!(
                 tab_writer,
@@ -715,7 +833,11 @@ impl<'a> RunSummary<'a> {
                 GREY,
                 "  Command\t=\t{}",
                 task.shared.command
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
@@ -725,14 +847,22 @@ impl<'a> RunSummary<'a> {
                     .outputs
                     .as_ref()
                     .map_or_else(String::new, |outputs| outputs.join(", "))
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Log File\t=\t{}",
                 task.shared.log_file.as_deref().unwrap_or_default()
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             let dependencies = if !self.monorepo {
                 task.shared
@@ -744,7 +874,12 @@ impl<'a> RunSummary<'a> {
                 task.shared.dependencies.iter().join(", ")
             };
 
-            cwriteln!(tab_writer, ui, GREY, "  Dependencies\t=\t{}", dependencies)?;
+            cwriteln!(tab_writer, ui, GREY, "  Dependencies\t=\t{}", dependencies).map_err(
+                |source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                },
+            )?;
 
             let dependents = if !self.monorepo {
                 task.shared
@@ -756,10 +891,20 @@ impl<'a> RunSummary<'a> {
                 task.shared.dependents.iter().join(", ")
             };
 
-            cwriteln!(tab_writer, ui, GREY, "  Dependents\t=\t{}", dependents)?;
+            cwriteln!(tab_writer, ui, GREY, "  Dependents\t=\t{}", dependents).map_err(
+                |source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                },
+            )?;
 
             let with = task.shared.with.iter().join(", ");
-            cwriteln!(tab_writer, ui, GREY, "  With\t=\t{}", with)?;
+            cwriteln!(tab_writer, ui, GREY, "  With\t=\t{}", with).map_err(|source| {
+                crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                }
+            })?;
 
             cwriteln!(
                 tab_writer,
@@ -767,7 +912,11 @@ impl<'a> RunSummary<'a> {
                 GREY,
                 "  Inputs Files Considered\t=\t{}",
                 task.shared.inputs.len()
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             cwriteln!(
                 tab_writer,
@@ -775,21 +924,33 @@ impl<'a> RunSummary<'a> {
                 GREY,
                 "  Env Vars\t=\t{}",
                 task.shared.environment_variables.specified.env.join(", ")
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Env Vars Values\t=\t{}",
                 task.shared.environment_variables.configured.join(", ")
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
                 GREY,
                 "  Inferred Env Vars Values\t=\t{}",
                 task.shared.environment_variables.inferred.join(", ")
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             cwriteln!(
                 tab_writer,
@@ -802,7 +963,11 @@ impl<'a> RunSummary<'a> {
                     .pass_through_env
                     .as_ref()
                     .map_or_else(String::new, |pass_through_env| pass_through_env.join(", "))
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
             cwriteln!(
                 tab_writer,
                 ui,
@@ -813,7 +978,11 @@ impl<'a> RunSummary<'a> {
                     .pass_through
                     .as_ref()
                     .map_or_else(String::new, |vars| vars.join(", "))
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
             // If there's an error, we can silently ignore it, we don't need to block the
             // entire print.
@@ -826,7 +995,11 @@ impl<'a> RunSummary<'a> {
                     GREY,
                     "  Resolved Task Definition\t=\t{}",
                     task_definition_json
-                )?;
+                )
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
             }
 
             cwriteln!(
@@ -835,12 +1008,24 @@ impl<'a> RunSummary<'a> {
                 GREY,
                 "  Framework\t=\t{}",
                 task.shared.framework
-            )?;
+            )
+            .map_err(|source| crate::tracker::Error::IO {
+                operation: "format_and_print_text",
+                source,
+            })?;
 
-            tab_writer.flush()?;
+            tab_writer
+                .flush()
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "format_and_print_text",
+                    source,
+                })?;
         }
 
-        out.flush()?;
+        out.flush().map_err(|source| crate::tracker::Error::IO {
+            operation: "format_and_print_text",
+            source,
+        })?;
         Ok(())
     }
 
@@ -909,8 +1094,18 @@ impl<'a> RunSummary<'a> {
 
         // Perform file I/O in a blocking task to avoid blocking the async runtime
         tokio::task::spawn_blocking(move || -> Result<(), Error> {
-            summary_path.ensure_dir()?;
-            summary_path.create_with_contents(json)?;
+            summary_path
+                .ensure_dir()
+                .map_err(|source| crate::tracker::Error::IO {
+                    operation: "save",
+                    source,
+                })?;
+            summary_path.create_with_contents(json).map_err(|source| {
+                crate::tracker::Error::IO {
+                    operation: "save",
+                    source,
+                }
+            })?;
             Ok(())
         })
         .await
@@ -927,7 +1122,12 @@ const TEXT_OUTPUT_BUFFER_BYTES: usize = 64 * 1024;
 fn write_pretty_json(writer: &mut impl Write, value: &impl Serialize) -> Result<(), Error> {
     serde_json::to_writer_pretty(&mut *writer, value)?;
     // Match the two trailing newlines produced by `println!` and `format_json`.
-    writer.write_all(b"\n\n")?;
+    writer
+        .write_all(b"\n\n")
+        .map_err(|source| crate::tracker::Error::IO {
+            operation: "write_pretty_json",
+            source,
+        })?;
     Ok(())
 }
 

@@ -104,7 +104,15 @@ impl GitCli {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let output = self.command_in(dir).args(args).output()?;
+        let output =
+            self.command_in(dir)
+                .args(args)
+                .output()
+                .map_err(|source| crate::Error::Io {
+                    operation: "output_in",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             return Err(Error::git_error(stderr));
@@ -122,7 +130,15 @@ impl GitCli {
     /// Resolve the Git repository root containing [`Self::root`] via
     /// `git rev-parse --show-cdup`, preserving any symlinks in [`Self::root`].
     pub fn find_git_root(&self) -> Result<PathBuf, Error> {
-        let rev_parse = self.command().args(["rev-parse", "--show-cdup"]).output()?;
+        let rev_parse = self
+            .command()
+            .args(["rev-parse", "--show-cdup"])
+            .output()
+            .map_err(|source| crate::Error::Io {
+                operation: "find_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         if !rev_parse.status.success() {
             let stderr = String::from_utf8_lossy(&rev_parse.stderr);
             return Err(Error::git_error(format!(
@@ -132,7 +148,11 @@ impl GitCli {
         let cursor = std::io::Cursor::new(rev_parse.stdout);
         let mut lines = cursor.byte_lines();
         if let Some(line) = lines.next() {
-            let tail = cdup_bytes_to_path(line?)?;
+            let tail = cdup_bytes_to_path(line.map_err(|source| crate::Error::Io {
+                operation: "find_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?)?;
             Ok(normalize_lexically(&self.root.join(tail)))
         } else {
             let stderr = String::from_utf8_lossy(&rev_parse.stderr);
@@ -328,10 +348,10 @@ mod tests {
         let cli = GitCli::with_bin(missing, root);
 
         let root_err = cli.find_git_root().unwrap_err();
-        assert_matches!(root_err, Error::Io(_, _));
+        assert_matches!(root_err, Error::Io { .. });
 
         let output_err = cli.output(["status"]).unwrap_err();
-        assert_matches!(output_err, Error::Io(_, _));
+        assert_matches!(output_err, Error::Io { .. });
     }
 
     #[test]
@@ -364,7 +384,7 @@ mod tests {
         let dir_err = cli
             .output_in(&non_existent_dir, ["rev-parse", "--show-toplevel"])
             .unwrap_err();
-        assert_matches!(dir_err, Error::Io(_, _));
+        assert_matches!(dir_err, Error::Io { .. });
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

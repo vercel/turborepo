@@ -28,8 +28,8 @@ use turbopath::{
     AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPath,
     RelativeUnixPathBuf,
 };
-use turborepo_errors::Spanned;
 use turborepo_secret::Credential;
+use turborepo_spanned::Spanned;
 use turborepo_task_id::{TaskId, TaskName};
 
 /// Configuration file names.

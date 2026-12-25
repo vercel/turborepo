@@ -74,7 +74,11 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("Rust toolchain staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Whether a locked selection still satisfies the authored request: the same
@@ -299,9 +303,19 @@ impl RustPlan {
         // Staging renames the toolchain into place, so the homes live on the
         // store's filesystem.
         let scratch = store.scratch("rust-")?;
-        let homes = PrivateHomes::create(scratch.path())?;
+        let homes = PrivateHomes::create(scratch.path()).map_err(|source| {
+            crate::rust_provision::Error::Io {
+                operation: "prepare",
+                source,
+            }
+        })?;
         let downloaded_bytes = self.distribution(homes.cargo_home(), transport).await?;
-        let mut command = homes.command(rustup, transport)?;
+        let mut command = homes.command(rustup, transport).map_err(|source| {
+            crate::rust_provision::Error::Io {
+                operation: "prepare",
+                source,
+            }
+        })?;
         command
             .args([
                 "toolchain",
@@ -316,7 +330,12 @@ impl RustPlan {
                 command.args([flag, value]);
             }
         }
-        let status = command.status()?;
+        let status = command
+            .status()
+            .map_err(|source| crate::rust_provision::Error::Io {
+                operation: "prepare",
+                source,
+            })?;
         if !status.success() {
             return Err(Error::Rustup(status));
         }
@@ -365,12 +384,24 @@ impl RustPlan {
                 return Err(Error::InvalidLock);
             }
             let dir = root.join("dist").join(day);
-            fs::create_dir_all(&dir)?;
+            fs::create_dir_all(&dir).map_err(|source| crate::rust_provision::Error::Io {
+                operation: "distribution",
+                source,
+            })?;
             let bytes = transport
                 .component(&format!("/dist/{path}"), &xz.sha256)
                 .await?;
             downloaded_bytes += bytes.len() as u64;
-            fs::File::create_new(dir.join(file))?.write_all(&bytes)?;
+            fs::File::create_new(dir.join(file))
+                .map_err(|source| crate::rust_provision::Error::Io {
+                    operation: "distribution",
+                    source,
+                })?
+                .write_all(&bytes)
+                .map_err(|source| crate::rust_provision::Error::Io {
+                    operation: "distribution",
+                    source,
+                })?;
 
             let published = if file.ends_with(&format!("-{target}.tar.xz")) {
                 target
@@ -406,8 +437,15 @@ impl RustPlan {
         fs::write(
             path.with_extension("toml.sha256"),
             format!("{:x}\n", Sha256::digest(&manifest)),
-        )?;
-        fs::write(path, manifest)?;
+        )
+        .map_err(|source| crate::rust_provision::Error::Io {
+            operation: "distribution",
+            source,
+        })?;
+        fs::write(path, manifest).map_err(|source| crate::rust_provision::Error::Io {
+            operation: "distribution",
+            source,
+        })?;
         Ok(downloaded_bytes)
     }
 
@@ -432,9 +470,17 @@ impl RustPlan {
         }
         let read = |name: &str| -> Result<Vec<u8>, Error> {
             let mut bytes = Vec::new();
-            fs::File::open(rustlib.join(name))?
+            fs::File::open(rustlib.join(name))
+                .map_err(|source| crate::rust_provision::Error::Io {
+                    operation: "verify",
+                    source,
+                })?
                 .take(MAX_MANIFEST_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)?;
+                .read_to_end(&mut bytes)
+                .map_err(|source| crate::rust_provision::Error::Io {
+                    operation: "verify",
+                    source,
+                })?;
             Ok(bytes)
         };
         let manifest = Manifest::parse(&read("multirust-channel-manifest.toml")?)
@@ -491,21 +537,41 @@ fn split<'a>(name: &'a str, host: &'a str) -> (&'a str, &'a str) {
 /// Windows proxy, rechecking the copied bytes against the locked installer.
 fn stage_proxy(rustup: &Path, home: &Path, sha256: &str) -> Result<(), Error> {
     let mut bytes = Vec::new();
-    fs::File::open(rustup)?
+    fs::File::open(rustup)
+        .map_err(|source| crate::rust_provision::Error::Io {
+            operation: "stage_proxy",
+            source,
+        })?
         .take(MAX_PROXY_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .map_err(|source| crate::rust_provision::Error::Io {
+            operation: "stage_proxy",
+            source,
+        })?;
     if hex::encode(Sha256::digest(&bytes)) != sha256 {
         return Err(Error::Mismatch);
     }
     let (directory, file) = PROXY.split_once('/').ok_or(Error::InvalidLock)?;
     let directory = home.join(directory);
-    fs::create_dir(&directory)?;
+    fs::create_dir(&directory).map_err(|source| crate::rust_provision::Error::Io {
+        operation: "stage_proxy",
+        source,
+    })?;
     let mut proxy = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(directory.join(file))?;
+        .open(directory.join(file))
+        .map_err(|source| crate::rust_provision::Error::Io {
+            operation: "stage_proxy",
+            source,
+        })?;
     // Store flushes the complete staged tree before publication.
-    io::Write::write_all(&mut proxy, &bytes)?;
+    io::Write::write_all(&mut proxy, &bytes).map_err(|source| {
+        crate::rust_provision::Error::Io {
+            operation: "stage_proxy",
+            source,
+        }
+    })?;
     Ok(())
 }
 
@@ -530,14 +596,39 @@ impl PreparedRust {
         destination: &Path,
     ) -> Result<(), turborepo_tool_install::Error> {
         if tool != &self.tool
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
-            || fs::read_dir(destination)?.next().is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        for entry in fs::read_dir(&self.home)? {
-            let entry = entry?;
-            fs::rename(entry.path(), destination.join(entry.file_name()))?;
+        for entry in
+            fs::read_dir(&self.home).map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            })?
+        {
+            let entry = entry.map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            })?;
+            fs::rename(entry.path(), destination.join(entry.file_name())).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                }
+            })?;
         }
         Ok(())
     }

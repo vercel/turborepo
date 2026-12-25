@@ -56,8 +56,12 @@ pub enum DaemonConnectorError {
 pub enum ForkError {
     #[error("daemon exited before we could connect")]
     Exited,
-    #[error("unable to spawn daemon: {0}")]
-    Spawn(#[from] std::io::Error),
+    #[error("unable to spawn daemon: {source}")]
+    Spawn {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -171,8 +175,12 @@ impl DaemonConnector {
 
     /// Starts the daemon process, returning its PID.
     async fn start_daemon(&self) -> Result<sysinfo::Pid, DaemonConnectorError> {
-        let binary_path =
-            std::env::current_exe().map_err(|e| DaemonConnectorError::Fork(e.into()))?;
+        let binary_path = std::env::current_exe().map_err(|e| {
+            DaemonConnectorError::Fork(ForkError::Spawn {
+                operation: "start_daemon",
+                source: e,
+            })
+        })?;
         let mut command =
             Self::daemon_command(binary_path, &self.repo_root, &self.custom_turbo_json_path);
 
@@ -182,7 +190,12 @@ impl DaemonConnector {
             .group()
             .kill_on_drop(false)
             .spawn()
-            .map_err(|e| DaemonConnectorError::Fork(e.into()))?;
+            .map_err(|e| {
+                DaemonConnectorError::Fork(ForkError::Spawn {
+                    operation: "start_daemon",
+                    source: e,
+                })
+            })?;
 
         group
             .inner()
@@ -375,8 +388,12 @@ fn win(
 pub enum FileWaitError {
     #[error("failed to register notifier {0}")]
     Notify(#[from] notify::Error),
-    #[error("failed to wait for event {0}")]
-    Io(#[from] std::io::Error),
+    #[error("failed to wait for event {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid path {0}")]
     InvalidPath(turbopath::AbsoluteSystemPathBuf),
 }
@@ -438,7 +455,12 @@ async fn wait_for_file(
     )?;
 
     debug!("creating {:?}", parent);
-    std::fs::create_dir_all(parent.as_path())?;
+    std::fs::create_dir_all(parent.as_path()).map_err(|source| {
+        crate::connector::FileWaitError::Io {
+            operation: "wait_for_file",
+            source,
+        }
+    })?;
 
     debug!("watching {:?}", parent);
     watcher.watch(parent.as_std_path(), notify::RecursiveMode::NonRecursive)?;

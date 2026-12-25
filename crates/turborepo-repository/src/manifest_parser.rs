@@ -21,7 +21,7 @@
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 use serde::de::DeserializeOwned;
-use turborepo_errors::{ParseDiagnostic, Spanned, WithMetadata};
+use turborepo_spanned::{ParseDiagnostic, Spanned, WithMetadata};
 
 use crate::package_json::{Error, PackageJson, PnpmConfig};
 

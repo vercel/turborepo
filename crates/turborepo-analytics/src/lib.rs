@@ -598,9 +598,10 @@ mod tests {
             _events: Vec<AnalyticsEvent>,
         ) -> Result<(), turborepo_api_client::Error> {
             // Simulate an error using a simple error type
-            Err(turborepo_api_client::Error::ReadError(
-                std::io::Error::other("test error"),
-            ))
+            Err(turborepo_api_client::Error::ReadError {
+                operation: "record_analytics",
+                source: std::io::Error::other("test error"),
+            })
         }
     }
 }

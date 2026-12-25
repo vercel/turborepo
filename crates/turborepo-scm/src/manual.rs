@@ -35,12 +35,15 @@ pub(crate) fn hash_files(
         let attr_path = effective_attrs_root.anchor(&path)?.to_unix();
         match hash_file_with_attrs(&path, attr_path.as_str(), attrs) {
             Ok(hash) => hashes.insert(root_relative, hash),
-            Err(Error::Io(ref io_error, _))
-                if allow_missing && io_error.kind() == ErrorKind::NotFound =>
-            {
+            Err(Error::Io {
+                source: ref io_error,
+                ..
+            }) if allow_missing && io_error.kind() == ErrorKind::NotFound => {
                 continue;
             }
-            Err(Error::Io(io_error, _)) => {
+            Err(Error::Io {
+                source: io_error, ..
+            }) => {
                 return Err(Error::hash_file(path, io_error));
             }
             Err(e) => return Err(e),

@@ -302,9 +302,24 @@ impl Repo {
         let stage = |tool: &turborepo_tool_install::Tool, destination: &Path| {
             for relative in tool.tree_files() {
                 let file = destination.join(relative);
-                fs::create_dir_all(file.parent().unwrap())?;
-                fs::write(&file, "#!/bin/sh\ntouch probe-ran\nexit 99\n")?;
-                fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
+                fs::create_dir_all(file.parent().unwrap()).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "seed_store",
+                        source,
+                    }
+                })?;
+                fs::write(&file, "#!/bin/sh\ntouch probe-ran\nexit 99\n").map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "seed_store",
+                        source,
+                    }
+                })?;
+                fs::set_permissions(file, fs::Permissions::from_mode(0o755)).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "seed_store",
+                        source,
+                    }
+                })?;
             }
             Ok(())
         };

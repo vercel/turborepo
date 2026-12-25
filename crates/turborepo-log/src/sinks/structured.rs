@@ -178,6 +178,8 @@ fn symlink_error(path: &Path) -> std::io::Error {
 }
 
 fn map_open_error(path: &Path, error: std::io::Error) -> std::io::Error {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         if error.raw_os_error() == Some(libc::ELOOP) {

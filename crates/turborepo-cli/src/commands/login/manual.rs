@@ -151,7 +151,10 @@ fn write_remote(
     team_id: TeamIdentifier<String>,
 ) -> Result<(), Error> {
     let turbo_json_before = root_turbo_json
-        .read_existing_to_string()?
+        .read_existing_to_string()
+        .map_err(|source| {
+            crate::commands::login::Error::Io(turbopath::IoError::new("write_remote", source))
+        })?
         .unwrap_or_else(|| r#"{}"#.to_string());
     let with_api_url = set_path(
         &turbo_json_before,
@@ -167,8 +170,14 @@ fn write_remote(
         &["remoteCache", key],
         &serde_json::to_string(&value)?,
     )?;
-    root_turbo_json.ensure_dir()?;
-    root_turbo_json.create_with_contents(with_team)?;
+    root_turbo_json.ensure_dir().map_err(|source| {
+        crate::commands::login::Error::Io(turbopath::IoError::new("write_remote", source))
+    })?;
+    root_turbo_json
+        .create_with_contents(with_team)
+        .map_err(|source| {
+            crate::commands::login::Error::Io(turbopath::IoError::new("write_remote", source))
+        })?;
     Ok(())
 }
 

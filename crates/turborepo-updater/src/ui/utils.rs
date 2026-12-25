@@ -27,7 +27,11 @@ const SPACE: &str = " ";
 #[derive(ThisError, Debug)]
 pub enum GetDisplayLengthError {
     #[error("Could not strip ANSI escape codes from string")]
-    StripError(#[from] IOError),
+    StripError {
+        operation: &'static str,
+        #[source]
+        source: IOError,
+    },
     #[error("Could not convert to string")]
     ConvertError(#[from] FromUtf8Error),
 }

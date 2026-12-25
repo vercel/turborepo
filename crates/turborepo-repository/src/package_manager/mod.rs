@@ -27,10 +27,10 @@ use serde::Serialize;
 use thiserror::Error;
 use ts_rs::TS;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPath};
-use turborepo_errors::Spanned;
 use turborepo_lockfiles::Lockfile;
 pub use turborepo_package_manager::Family;
 use turborepo_package_manager::{EntryError, Spec, parse_entry, parse_spec};
+use turborepo_spanned::Spanned;
 
 use crate::{
     discovery,
@@ -196,8 +196,12 @@ impl From<JsPackageManager> for MissingWorkspaceError {
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("I/O error: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error(transparent)]
     Workspace(#[from] MissingWorkspaceError),
     #[error("YAML parsing error: {0}")]
@@ -1472,7 +1476,10 @@ mod tests {
     }
 
     fn temp_repo_root() -> Result<(TempDir, AbsoluteSystemPathBuf), Error> {
-        let dir = TempDir::new()?;
+        let dir = TempDir::new().map_err(|source| crate::package_manager::Error::Io {
+            operation: "temp_repo_root",
+            source,
+        })?;
         let repo_root = AbsoluteSystemPath::from_std_path(dir.path())?.to_owned();
         Ok((dir, repo_root))
     }
@@ -1856,7 +1863,10 @@ mod tests {
 
     #[test]
     fn test_read_package_manager() -> Result<(), Error> {
-        let dir = TempDir::new()?;
+        let dir = TempDir::new().map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_read_package_manager",
+            source,
+        })?;
         let repo_root = AbsoluteSystemPath::from_std_path(dir.path())?;
         let mut package_json = PackageJson {
             package_manager: Some(Spanned::new("npm@8.19.4".to_string())),
@@ -1995,11 +2005,19 @@ mod tests {
         let (_dir, repo_root) = temp_repo_root()?;
         repo_root
             .join_component(pnpm::LOCKFILE)
-            .create_with_contents("lockfileVersion: '9.0'\n")?;
+            .create_with_contents("lockfileVersion: '9.0'\n")
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation: "test_all_family_url_declarations",
+                source,
+            })?;
         if name == "yarn" {
             repo_root
                 .join_component(yarn::LOCKFILE)
-                .create_with_contents("# yarn lockfile v1\n")?;
+                .create_with_contents("# yarn lockfile v1\n")
+                .map_err(|source| crate::package_manager::Error::Io {
+                    operation: "test_all_family_url_declarations",
+                    source,
+                })?;
         }
         let package_json = package_json(json!({
             "packageManager": format!("{name}@https://example.com/a@b")
@@ -2167,7 +2185,12 @@ mod tests {
     #[test]
     fn test_read_or_detect_does_not_infer_missing_declarations() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
+        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}").map_err(
+            |source| crate::package_manager::Error::Io {
+                operation: "test_read_or_detect_does_not_infer_missing_declarations",
+                source,
+            },
+        )?;
         let package_json = package_json(json!({}));
 
         let err = JsPackageManager::read_or_detect_package_manager(&package_json, &repo_root)
@@ -2262,7 +2285,11 @@ mod tests {
         let (_dir, repo_root) = temp_repo_root()?;
         repo_root
             .join_component(pnpm::LOCKFILE)
-            .create_with_contents("lockfileVersion: '9.0'\n")?;
+            .create_with_contents("lockfileVersion: '9.0'\n")
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation: "url_and_rejected_declaration_display_omit_version",
+                source,
+            })?;
 
         let url = package_json(json!({
             "packageManager": "pnpm@https://registry.npmjs.org/pnpm/-/pnpm-12.0.0.tgz"
@@ -2293,7 +2320,11 @@ mod tests {
         let (_dir, repo_root) = temp_repo_root()?;
         repo_root
             .join_component(pnpm::LOCKFILE)
-            .create_with_contents("lockfileVersion: '9.0'\n")?;
+            .create_with_contents("lockfileVersion: '9.0'\n")
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation: "dev_engines_invalid_range_does_not_fall_back_to_lockfile",
+                source,
+            })?;
         let package_json = dev_engines_package_manager(json!("pnpm"), json!(">=9.0.0"));
 
         let err = JsPackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)
@@ -2311,18 +2342,32 @@ mod tests {
     #[test]
     fn test_native_nub_lockfile_does_not_affect_existing_lockfile_detection() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
+        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}").map_err(
+            |source| crate::package_manager::Error::Io {
+                operation: "test_native_nub_lockfile_does_not_affect_existing_lockfile_detection",
+                source,
+            },
+        )?;
 
         assert_eq!(
             JsPackageManager::detect_package_manager(&repo_root)?,
             JsPackageManager::npm()
         );
 
-        std::fs::remove_file(repo_root.join_component(npm::LOCKFILE).as_std_path())?;
+        std::fs::remove_file(repo_root.join_component(npm::LOCKFILE).as_std_path()).map_err(
+            |source| crate::package_manager::Error::Io {
+                operation: "test_native_nub_lockfile_does_not_affect_existing_lockfile_detection",
+                source,
+            },
+        )?;
         std::fs::write(
             repo_root.join_component(pnpm::LOCKFILE).as_std_path(),
             "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_native_nub_lockfile_does_not_affect_existing_lockfile_detection",
+            source,
+        })?;
 
         assert_eq!(
             JsPackageManager::detect_package_manager(&repo_root)?,
@@ -2340,11 +2385,19 @@ mod tests {
         std::fs::write(
             repo_root.join_component(nub::LOCKFILE).as_std_path(),
             "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_native_nub_lockfile_is_ignored_by_detection",
+            source,
+        })?;
         std::fs::write(
             repo_root.join_component(pnpm::LOCKFILE).as_std_path(),
             "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_native_nub_lockfile_is_ignored_by_detection",
+            source,
+        })?;
 
         assert_eq!(
             JsPackageManager::detect_package_manager(&repo_root)?,
@@ -2375,7 +2428,11 @@ mod tests {
         std::fs::write(
             repo_root.join_component(aube::LOCKFILE).as_std_path(),
             "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_native_aube_lockfile_detects_aube",
+            source,
+        })?;
 
         assert_eq!(
             JsPackageManager::detect_package_manager(&repo_root)?,
@@ -2387,7 +2444,11 @@ mod tests {
     #[test]
     fn test_dev_engines_aube_native_workspace_file() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        std::fs::create_dir_all(repo_root.join_components(&["apps", "web"]).as_std_path())?;
+        std::fs::create_dir_all(repo_root.join_components(&["apps", "web"]).as_std_path())
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation: "test_dev_engines_aube_native_workspace_file",
+                source,
+            })?;
         std::fs::write(
             repo_root.join_component("package.json").as_std_path(),
             r#"{
@@ -2398,23 +2459,39 @@ mod tests {
     }
   }
 }"#,
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_dev_engines_aube_native_workspace_file",
+            source,
+        })?;
         std::fs::write(
             repo_root
                 .join_components(&["apps", "web", "package.json"])
                 .as_std_path(),
             r#"{"name":"web"}"#,
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_dev_engines_aube_native_workspace_file",
+            source,
+        })?;
         std::fs::write(
             repo_root
                 .join_component(aube::WORKSPACE_CONFIGURATION_PATH)
                 .as_std_path(),
             "packages:\n  - apps/*\n",
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_dev_engines_aube_native_workspace_file",
+            source,
+        })?;
         std::fs::write(
             repo_root.join_component(aube::LOCKFILE).as_std_path(),
             "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_dev_engines_aube_native_workspace_file",
+            source,
+        })?;
         let package_json = PackageJson::load(&repo_root.join_component("package.json"))?;
 
         let package_manager = JsPackageManager::get_package_manager(&repo_root, &package_json)?;
@@ -2440,7 +2517,13 @@ mod tests {
     #[test]
     fn test_dev_engines_nub_matches_underlying_pnpm_lockfile() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        repo_root.join_component(pnpm::LOCKFILE).create()?;
+        repo_root
+            .join_component(pnpm::LOCKFILE)
+            .create()
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation: "test_dev_engines_nub_matches_underlying_pnpm_lockfile",
+                source,
+            })?;
         let package_json = dev_engines_package_manager(json!("nub"), json!("0.1.0"));
 
         let package_manager = JsPackageManager::get_package_manager(&repo_root, &package_json)?;
@@ -2455,7 +2538,11 @@ mod tests {
     #[test]
     fn test_dev_engines_nub_native_lockfile_uses_package_json_workspaces() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        std::fs::create_dir_all(repo_root.join_components(&["apps", "web"]).as_std_path())?;
+        std::fs::create_dir_all(repo_root.join_components(&["apps", "web"]).as_std_path())
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation: "test_dev_engines_nub_native_lockfile_uses_package_json_workspaces",
+                source,
+            })?;
         std::fs::write(
             repo_root.join_component("package.json").as_std_path(),
             r#"{
@@ -2467,17 +2554,29 @@ mod tests {
   },
   "workspaces": ["apps/*"]
 }"#,
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_dev_engines_nub_native_lockfile_uses_package_json_workspaces",
+            source,
+        })?;
         std::fs::write(
             repo_root
                 .join_components(&["apps", "web", "package.json"])
                 .as_std_path(),
             r#"{"name":"web"}"#,
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_dev_engines_nub_native_lockfile_uses_package_json_workspaces",
+            source,
+        })?;
         std::fs::write(
             repo_root.join_component(nub::LOCKFILE).as_std_path(),
             "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_dev_engines_nub_native_lockfile_uses_package_json_workspaces",
+            source,
+        })?;
         let package_json = PackageJson::load(&repo_root.join_component("package.json"))?;
 
         let package_manager = JsPackageManager::get_package_manager(&repo_root, &package_json)?;
@@ -2504,10 +2603,22 @@ mod tests {
     fn test_dev_engines_nub_prefers_selected_bun_lockfile_over_native_lockfile() -> Result<(), Error>
     {
         let (_dir, repo_root) = temp_repo_root()?;
-        repo_root.join_component(bun::LOCKFILE).create()?;
+        repo_root
+            .join_component(bun::LOCKFILE)
+            .create()
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation:
+                    "test_dev_engines_nub_prefers_selected_bun_lockfile_over_native_lockfile",
+                source,
+            })?;
         repo_root
             .join_component(nub::LOCKFILE)
-            .create_with_contents("lockfileVersion: '9.0'\n")?;
+            .create_with_contents("lockfileVersion: '9.0'\n")
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation:
+                    "test_dev_engines_nub_prefers_selected_bun_lockfile_over_native_lockfile",
+                source,
+            })?;
         let package_json = dev_engines_package_manager(json!("nub"), json!("0.6.0"));
 
         let package_manager = JsPackageManager::get_package_manager(&repo_root, &package_json)?;
@@ -2526,7 +2637,12 @@ mod tests {
     #[test]
     fn test_dev_engines_package_manager_lockfile_mismatch() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
+        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}").map_err(
+            |source| crate::package_manager::Error::Io {
+                operation: "test_dev_engines_package_manager_lockfile_mismatch",
+                source,
+            },
+        )?;
         let package_json = dev_engines_package_manager(json!("pnpm"), json!("9.12.3"));
 
         let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
@@ -2542,8 +2658,18 @@ mod tests {
     #[test]
     fn test_dev_engines_package_manager_multiple_lockfiles() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
-        std::fs::write(repo_root.join_component(pnpm::LOCKFILE).as_std_path(), "")?;
+        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}").map_err(
+            |source| crate::package_manager::Error::Io {
+                operation: "test_dev_engines_package_manager_multiple_lockfiles",
+                source,
+            },
+        )?;
+        std::fs::write(repo_root.join_component(pnpm::LOCKFILE).as_std_path(), "").map_err(
+            |source| crate::package_manager::Error::Io {
+                operation: "test_dev_engines_package_manager_multiple_lockfiles",
+                source,
+            },
+        )?;
         let package_json = dev_engines_package_manager(json!("pnpm"), json!("9.12.3"));
 
         let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
@@ -2555,7 +2681,12 @@ mod tests {
     #[test]
     fn test_vlt_lockfile_is_detected() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        std::fs::write(repo_root.join_component(vlt::LOCKFILE).as_std_path(), "{}")?;
+        std::fs::write(repo_root.join_component(vlt::LOCKFILE).as_std_path(), "{}").map_err(
+            |source| crate::package_manager::Error::Io {
+                operation: "test_vlt_lockfile_is_detected",
+                source,
+            },
+        )?;
 
         assert_eq!(
             JsPackageManager::detect_package_manager(&repo_root)?,
@@ -2576,8 +2707,18 @@ mod tests {
     #[test]
     fn test_vlt_lockfile_next_to_another_lockfile() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
-        std::fs::write(repo_root.join_component(vlt::LOCKFILE).as_std_path(), "{}")?;
+        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}").map_err(
+            |source| crate::package_manager::Error::Io {
+                operation: "test_vlt_lockfile_next_to_another_lockfile",
+                source,
+            },
+        )?;
+        std::fs::write(repo_root.join_component(vlt::LOCKFILE).as_std_path(), "{}").map_err(
+            |source| crate::package_manager::Error::Io {
+                operation: "test_vlt_lockfile_next_to_another_lockfile",
+                source,
+            },
+        )?;
 
         // Two lockfiles do not say which package manager is in use, whether
         // the question is asked without a declaration or to check
@@ -2625,7 +2766,10 @@ mod tests {
         );
 
         // a single package: nothing declares workspaces
-        write("package.json", "{}")?;
+        write("package.json", "{}").map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_vlt_workspace_configuration",
+            source,
+        })?;
         assert!(matches!(
             vlt.get_workspace_globs(&repo_root, &repo_files),
             Err(Error::Workspace(_))
@@ -2636,7 +2780,12 @@ mod tests {
         );
 
         // the fallback of the fallback is carried along while it is in use
-        write("pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n")?;
+        write("pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n").map_err(|source| {
+            crate::package_manager::Error::Io {
+                operation: "test_vlt_workspace_configuration",
+                source,
+            }
+        })?;
         assert_eq!(
             vlt.workspace_configuration_paths(&repo_root, &repo_files)?,
             ["vlt.json", "pnpm-workspace.yaml"]
@@ -2645,7 +2794,12 @@ mod tests {
             vlt.workspace_glob_source(&repo_root, &repo_files),
             repo_root.join_component("pnpm-workspace.yaml")
         );
-        write("package.json", r#"{"workspaces": ["packages/*"]}"#)?;
+        write("package.json", r#"{"workspaces": ["packages/*"]}"#).map_err(|source| {
+            crate::package_manager::Error::Io {
+                operation: "test_vlt_workspace_configuration",
+                source,
+            }
+        })?;
         assert_eq!(
             vlt.workspace_configuration_paths(&repo_root, &repo_files)?,
             ["vlt.json"]
@@ -2657,7 +2811,12 @@ mod tests {
 
         // vlt refuses a vlt.json it cannot read, so there are no packages
         // to fall back to
-        write("vlt.json", r#"{"workspaces": ["packages/*"],}"#)?;
+        write("vlt.json", r#"{"workspaces": ["packages/*"],}"#).map_err(|source| {
+            crate::package_manager::Error::Io {
+                operation: "test_vlt_workspace_configuration",
+                source,
+            }
+        })?;
         let err = vlt
             .get_workspace_globs(&repo_root, &repo_files)
             .unwrap_err();
@@ -2690,11 +2849,20 @@ mod tests {
     #[tokio::test]
     async fn test_allow_no_package_manager_bypasses_dev_engines_validation() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
+        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}").map_err(
+            |source| crate::package_manager::Error::Io {
+                operation: "test_allow_no_package_manager_bypasses_dev_engines_validation",
+                source,
+            },
+        )?;
         std::fs::write(
             repo_root.join_component("package.json").as_std_path(),
             r#"{"workspaces":[]}"#,
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_allow_no_package_manager_bypasses_dev_engines_validation",
+            source,
+        })?;
         let package_json = package_json(json!({
             "devEngines": {
                 "packageManager": {
@@ -2727,11 +2895,19 @@ mod tests {
   },
   "workspaces": []
 }"#,
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_allow_no_package_manager_uses_valid_dev_engines_nub",
+            source,
+        })?;
         std::fs::write(
             repo_root.join_component(nub::LOCKFILE).as_std_path(),
             "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_allow_no_package_manager_uses_valid_dev_engines_nub",
+            source,
+        })?;
         let package_json = dev_engines_package_manager(json!("nub"), json!("0.2.10"));
         let mut builder = LocalPackageDiscoveryBuilder::new(repo_root, None, Some(package_json));
         builder.with_allow_no_package_manager(true);
@@ -2748,7 +2924,10 @@ mod tests {
 
     #[test]
     fn test_read_yarn_url_package_manager_from_lockfile() -> Result<(), Error> {
-        let dir = TempDir::new()?;
+        let dir = TempDir::new().map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_read_yarn_url_package_manager_from_lockfile",
+            source,
+        })?;
         let repo_root = AbsoluteSystemPath::from_std_path(dir.path())?;
         let package_json = PackageJson {
             package_manager: Some(Spanned::new(
@@ -2762,7 +2941,11 @@ mod tests {
             lockfile_path.as_std_path(),
             "# This file is generated by running \"yarn install\" inside your \
              project.\n\n__metadata:\n  version: 6\n  cacheKey: 8\n",
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_read_yarn_url_package_manager_from_lockfile",
+            source,
+        })?;
         let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, JsPackageManager::berry());
 
@@ -2770,7 +2953,11 @@ mod tests {
             lockfile_path.as_std_path(),
             "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile \
              v1\n",
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_read_yarn_url_package_manager_from_lockfile",
+            source,
+        })?;
         let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, JsPackageManager::yarn());
 
@@ -2779,14 +2966,22 @@ mod tests {
 
     #[test]
     fn test_read_yarn_url_package_manager_errors_on_unrecognized_lockfile() -> Result<(), Error> {
-        let dir = TempDir::new()?;
+        let dir = TempDir::new().map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_read_yarn_url_package_manager_errors_on_unrecognized_lockfile",
+            source,
+        })?;
         let repo_root = AbsoluteSystemPath::from_std_path(dir.path())?;
         let package_json = PackageJson {
             package_manager: Some(Spanned::new("yarn@https://example.com/yarn.js".to_string())),
             ..Default::default()
         };
         let lockfile_path = repo_root.join_component(yarn::LOCKFILE);
-        std::fs::write(lockfile_path.as_std_path(), "not a yarn lockfile\n")?;
+        std::fs::write(lockfile_path.as_std_path(), "not a yarn lockfile\n").map_err(|source| {
+            crate::package_manager::Error::Io {
+                operation: "test_read_yarn_url_package_manager_errors_on_unrecognized_lockfile",
+                source,
+            }
+        })?;
 
         let err = JsPackageManager::get_package_manager(repo_root, &package_json).unwrap_err();
         assert!(matches!(err, Error::UnrecognizedYarnLockfile(_)));
@@ -2840,7 +3035,11 @@ mod tests {
         std::fs::write(
             package_json_path.as_std_path(),
             r#"{"workspaces": ["./packages/*", "!./packages/excluded"]}"#,
-        )?;
+        )
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_workspace_globs_leading_dot_slash_normalized",
+            source,
+        })?;
 
         let pm = JsPackageManager::npm();
         let globs = pm.get_workspace_globs(repo_root, &RepoFiles::new())?;

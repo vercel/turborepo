@@ -514,7 +514,6 @@ fn packages_from_graph(graph: &PackageGraph) -> Result<Vec<Package>, Error> {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use turborepo_errors::Spanned;
     use turborepo_repository::{
         package_graph::PackageGraphBuilder,
         toolchain::{
@@ -523,6 +522,7 @@ mod tests {
             WorkspaceRoot,
         },
     };
+    use turborepo_spanned::Spanned;
 
     use super::*;
 

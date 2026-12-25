@@ -690,12 +690,12 @@ mod tests {
 
     use tempfile::TempDir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
-    use turborepo_errors::Spanned;
     use turborepo_microfrontends::TurborepoMfeConfig as MfeConfig;
     use turborepo_repository::{
         bootstrap::Registry, package_json::PackageJson, package_manager::JsPackageManager,
         toolchain::ToolchainId,
     };
+    use turborepo_spanned::Spanned;
     use turborepo_task_id::TaskName;
 
     use super::*;

@@ -3,7 +3,7 @@ use std::{borrow::Cow, collections::HashMap, str::FromStr};
 use biome_json_parser::JsonParserOptions;
 use biome_json_syntax::{JsonSyntaxKind, JsonSyntaxNode};
 use itertools::Itertools as _;
-use turborepo_errors::ParseDiagnostic;
+use turborepo_spanned::ParseDiagnostic;
 
 use super::{BunLockfile, BunLockfileData, Error, LockfileVersion, PackageIndex};
 

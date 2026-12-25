@@ -70,7 +70,7 @@ pub enum Error {
     #[error("Unable to write to stdin for '{name}': {e}")]
     Stdin { name: String, e: std::io::Error },
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(turbopath::IoError),
     #[error("Unable to persist preferences.")]
     Preferences(#[from] preferences::Error),
     #[error(transparent)]

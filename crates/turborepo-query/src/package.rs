@@ -2,8 +2,8 @@ use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use async_graphql::Object;
 use itertools::Itertools;
-use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::{PackageName, PackageNode};
+use turborepo_spanned::Spanned;
 
 use crate::{
     Array, Error, QueryRun,

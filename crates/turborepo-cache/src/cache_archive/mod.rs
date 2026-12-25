@@ -18,8 +18,14 @@ use thiserror::Error;
 /// zstd and tar layers, the paths an archive names, and the restore manifest.
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("IO error: {0}")]
-    IO(#[from] std::io::Error, #[backtrace] Backtrace),
+    #[error("IO error: {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+        #[backtrace]
+        backtrace: Backtrace,
+    },
     #[error("cannot untar file to {0}")]
     InvalidFilePath(String, #[backtrace] Backtrace),
     #[error("links in the cache are cyclic")]

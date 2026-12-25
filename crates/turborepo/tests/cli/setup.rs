@@ -1166,11 +1166,31 @@ fn seed_installation(
     let stage = |tool: &turborepo_tool_install::Tool, destination: &Path| {
         for relative in tool.tree_files() {
             let file = destination.join(relative);
-            fs::create_dir_all(file.parent().expect("executable parent"))?;
-            fs::write(&file, "#!/bin/sh\ntouch probe-ran\nexit 99\n")?;
-            fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
+            fs::create_dir_all(file.parent().expect("executable parent")).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "seed_installation",
+                    source,
+                }
+            })?;
+            fs::write(&file, "#!/bin/sh\ntouch probe-ran\nexit 99\n").map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "seed_installation",
+                    source,
+                }
+            })?;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "seed_installation",
+                    source,
+                }
+            })?;
         }
-        fs::write(destination.join("resource"), "adjacent resource")?;
+        fs::write(destination.join("resource"), "adjacent resource").map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "seed_installation",
+                source,
+            }
+        })?;
         Ok::<_, turborepo_tool_install::Error>(())
     };
     common::setup::install_tools(root, &tool_store(root), tools.to_vec(), None, stage)
@@ -1407,12 +1427,34 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
     let stage = |tool: &turborepo_tool_install::Tool, destination: &Path| {
         for relative in tool.tree_files() {
             let file = destination.join(relative);
-            fs::create_dir_all(file.parent().unwrap())?;
-            fs::write(&file, "#!/bin/sh\ntouch probe-ran\nexit 99\n")?;
+            fs::create_dir_all(file.parent().unwrap()).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation:
+                        "standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage",
+                    source,
+                }
+            })?;
+            fs::write(&file, "#!/bin/sh\ntouch probe-ran\nexit 99\n").map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation:
+                        "standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage",
+                    source,
+                }
+            })?;
             #[cfg(unix)]
-            fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "seed_installation",
+                    source,
+                }
+            })?;
         }
-        fs::write(destination.join("resource"), "adjacent resource")?;
+        fs::write(destination.join("resource"), "adjacent resource").map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "seed_installation",
+                source,
+            }
+        })?;
         Ok::<_, turborepo_tool_install::Error>(())
     };
     let positives = std::cell::Cell::new(0);
@@ -1705,9 +1747,24 @@ fn plain_setup_provisions_tools_and_reports_dependencies_skipped() {
         |tool, destination| {
             for relative in tool.tree_files() {
                 let file = destination.join(relative);
-                fs::create_dir_all(file.parent().unwrap())?;
-                fs::write(&file, "#!/bin/sh\ntouch probe-ran\nexit 99\n")?;
-                fs::set_permissions(file, fs::Permissions::from_mode(0o755))?;
+                fs::create_dir_all(file.parent().unwrap()).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "plain_setup_provisions_tools_and_reports_dependencies_skipped",
+                        source,
+                    }
+                })?;
+                fs::write(&file, "#!/bin/sh\ntouch probe-ran\nexit 99\n").map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "plain_setup_provisions_tools_and_reports_dependencies_skipped",
+                        source,
+                    }
+                })?;
+                fs::set_permissions(file, fs::Permissions::from_mode(0o755)).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "plain_setup_provisions_tools_and_reports_dependencies_skipped",
+                        source,
+                    }
+                })?;
             }
             Ok::<_, turborepo_tool_install::Error>(())
         },

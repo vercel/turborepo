@@ -35,7 +35,12 @@ impl GitRepo {
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|source| crate::Error::Io {
+                operation: "append_git_status",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let stdout = git
             .stdout
@@ -59,7 +64,15 @@ fn read_status<R: Read>(
     let mut to_hash = Vec::new();
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut buffer = Vec::new();
-    while reader.read_until(b'\0', &mut buffer)? != 0 {
+    while reader
+        .read_until(b'\0', &mut buffer)
+        .map_err(|source| crate::Error::Io {
+            operation: "read_status",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
+        != 0
+    {
         let entry = parse_status(&buffer)?;
         let path = require_git_path(entry.filename, "git status path")?;
         if entry.is_delete {
@@ -83,7 +96,15 @@ fn read_status_raw<R: Read>(reader: R) -> Result<Vec<RepoStatusEntry>, Error> {
     let mut entries = Vec::new();
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut buffer = Vec::new();
-    while reader.read_until(b'\0', &mut buffer)? != 0 {
+    while reader
+        .read_until(b'\0', &mut buffer)
+        .map_err(|source| crate::Error::Io {
+            operation: "read_status_raw",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
+        != 0
+    {
         let entry = parse_status(&buffer)?;
         let path = require_git_path(entry.filename, "git status path")?;
         entries.push(RepoStatusEntry {

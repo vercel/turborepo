@@ -756,11 +756,14 @@ impl RunBuilder {
                     // note: there _is_ a false positive from a race condition that can occur
                     //       from toctou if the package.json is deleted, but we'd like to know
                     Err(turborepo_repository::package_graph::Error::PackageJson(
-                        package_json::Error::Io(io),
+                        package_json::Error::Io { source: io, .. },
                     )) if io.kind() == ErrorKind::NotFound => {
                         run_telemetry.track_error(TrackedErrors::InvalidPackageDiscovery);
                         return Err(turborepo_repository::package_graph::Error::PackageJson(
-                            package_json::Error::Io(io),
+                            package_json::Error::Io {
+                                operation: "load_package_json",
+                                source: io,
+                            },
                         )
                         .into());
                     }
@@ -1675,7 +1678,7 @@ mod origins_match_tests {
             package_jsons.insert(
                 root.join_components(&["packages", package, "package.json"]),
                 PackageJson {
-                    name: Some(turborepo_errors::Spanned::new(package.to_string())),
+                    name: Some(turborepo_spanned::Spanned::new(package.to_string())),
                     dependencies: (!deps.is_empty()).then(|| {
                         deps.into_iter()
                             .collect::<std::collections::BTreeMap<_, _>>()
@@ -1931,7 +1934,7 @@ mod origins_match_tests {
             .with_package_jsons(Some(HashMap::from([(
                 js_package_path,
                 PackageJson {
-                    name: Some(turborepo_errors::Spanned::new(js_name.to_string())),
+                    name: Some(turborepo_spanned::Spanned::new(js_name.to_string())),
                     ..Default::default()
                 },
             )])))

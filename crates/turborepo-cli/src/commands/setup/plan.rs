@@ -163,7 +163,14 @@ fn inspect_with(
     let inventory = provision::plans_with_host(&sources, lock, &host_tools)?.tools();
     let plan = ActivationPlan::captured_with_host(&sources, context, &host_tools)?;
     let store = super::trust::user_store(tool_store, root)?;
-    let recorded = super::trust::TrustStore::new(&store, root)?.recorded_env()?;
+    let recorded = super::trust::TrustStore::new(&store, root)
+        .map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("inspect_with", source))
+        })?
+        .recorded_env()
+        .map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("inspect_with", source))
+        })?;
     enum Env {
         Missing,
         Mismatched,
@@ -267,7 +274,10 @@ fn propose(
     })?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
+        .build()
+        .map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("propose", source))
+        })?;
     // Read for reuse below, and so Python resolution can list downloads with
     // an installed uv.
     let store = super::trust::user_store(tool_store.as_deref(), root)?;

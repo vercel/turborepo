@@ -6,8 +6,12 @@ use std::path::Path;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("failed to read trace file: {0}")]
-    ReadFile(#[from] std::io::Error),
+    #[error("failed to read trace file: {source}")]
+    ReadFile {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("failed to parse trace JSON: {0}")]
     ParseJson(#[from] serde_json::Error),
 }
@@ -22,9 +26,16 @@ pub enum Error {
 /// - Call Tree table sorted by total-time
 /// - Function Details with caller/callee relationships
 pub fn trace_to_markdown(trace_path: &Path, output_path: &Path) -> Result<(), Error> {
-    let contents = std::fs::read_to_string(trace_path)?;
+    let contents =
+        std::fs::read_to_string(trace_path).map_err(|source| crate::Error::ReadFile {
+            operation: "trace_to_markdown",
+            source,
+        })?;
     let md = trace_contents_to_markdown(&contents)?;
-    std::fs::write(output_path, md)?;
+    std::fs::write(output_path, md).map_err(|source| crate::Error::ReadFile {
+        operation: "trace_to_markdown",
+        source,
+    })?;
     Ok(())
 }
 

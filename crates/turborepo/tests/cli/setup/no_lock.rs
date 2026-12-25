@@ -63,17 +63,35 @@ fn seeded(script: &str) -> (OwnedSetupFixture, Lock, RecordedInstallation) {
         |tool, tree| {
             for relative in tool.tree_files() {
                 let path = tree.join(relative);
-                fs::create_dir_all(path.parent().unwrap())?;
-                fs::write(&path, script)?;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+                fs::create_dir_all(path.parent().unwrap()).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "seeded",
+                        source,
+                    }
+                })?;
+                fs::write(&path, script).map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "seeded",
+                    source,
+                })?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "seeded",
+                        source,
+                    }
+                })?;
             }
             if tool.id == "pnpm" {
                 fs::write(
                     tree.join("package.json"),
                     r#"{"name":"pnpm","version":"10.0.0","bin":{"pnpm":"bin/pnpm.cjs","pnpx":"bin/pnpx.cjs"}}"#,
-                )?;
+                ).map_err(|source| turborepo_tool_install::Error::Io { operation: "seeded", source })?;
             }
-            fs::write(tree.join("resource"), "complete fixture resource")?;
+            fs::write(tree.join("resource"), "complete fixture resource").map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "seeded",
+                    source,
+                }
+            })?;
             Ok(())
         },
     );

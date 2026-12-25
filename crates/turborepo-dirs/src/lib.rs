@@ -181,7 +181,12 @@ fn config_dir_from_parts(
         let abs = if raw.is_absolute() {
             raw
         } else {
-            current_dir()?.join(raw)
+            current_dir()
+                .map_err(|source| crate::PathError::IO {
+                    operation: "config_dir_from_parts",
+                    source,
+                })?
+                .join(raw)
         };
 
         let abs_str = abs

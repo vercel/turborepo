@@ -44,7 +44,10 @@ mod unix {
         .union(OFlags::CLOEXEC);
 
     fn io_error(e: Errno) -> Error {
-        Error::Io(io::Error::from(e))
+        Error::Io {
+            operation: "repo_turbo",
+            source: io::Error::from(e),
+        }
     }
 
     impl RepoTurbo {
@@ -112,7 +115,10 @@ mod unix {
                     Err(e) => return Err(io_error(e)),
                 }
             }
-            Err(Error::Io(io::Error::from(io::ErrorKind::AlreadyExists)))
+            Err(Error::Io {
+                operation: "create_dir",
+                source: io::Error::from(io::ErrorKind::AlreadyExists),
+            })
         }
 
         /// Removes the pre-store `.turbo/tools`. Best effort, like any other
@@ -179,8 +185,15 @@ mod windows {
                 .read(true)
                 .share_mode(SHARE_NO_DELETE)
                 .custom_flags(OPEN_DIRECTORY_ITSELF)
-                .open(&path)?;
-            let m = pin.metadata()?;
+                .open(&path)
+                .map_err(|source| Error::Io {
+                    operation: "open_repo_turbo",
+                    source,
+                })?;
+            let m = pin.metadata().map_err(|source| Error::Io {
+                operation: "open_repo_turbo",
+                source,
+            })?;
             if !m.is_dir() || m.file_attributes() & REPARSE_POINT != 0 {
                 return Err(Error::UnsafePath);
             }

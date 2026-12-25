@@ -13,11 +13,11 @@ use oxc_resolver::{
 };
 use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, PathRelation, RelativeUnixPath};
-use turborepo_errors::Spanned;
 use turborepo_repository::{
     external_resolution::PackageExternalDeclarations,
     package_graph::{PackageName, PackageNode},
 };
+use turborepo_spanned::Spanned;
 use turborepo_trace_core::Span;
 use turborepo_trace_lang_js::Comment;
 

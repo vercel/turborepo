@@ -186,7 +186,13 @@ mod tests {
                 .map(|()| {
                     *self.bytes.lock().unwrap() = Some(out);
                 })
-                .map_err(|e| CacheError::from(cache_archive::Error::from(e)));
+                .map_err(|source| {
+                    CacheError::from(cache_archive::Error::IO {
+                        operation: "put_from_reader",
+                        source,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    })
+                });
             Box::pin(std::future::ready(res))
         }
     }

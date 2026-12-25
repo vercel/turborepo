@@ -47,7 +47,11 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("rustup staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 pub struct RustupTransport {
@@ -322,8 +326,20 @@ impl PreparedRustup {
     ) -> Result<(), turborepo_tool_install::Error> {
         let invalid = turborepo_tool_install::Error::InvalidInventory;
         if tool != &self.tool
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
-            || fs::read_dir(destination)?.next().is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
         {
             return Err(invalid);
         }
@@ -335,13 +351,29 @@ impl PreparedRustup {
         fs::create_dir(
             path.parent()
                 .ok_or(turborepo_tool_install::Error::UnsafePath)?,
-        )?;
+        )
+        .map_err(|source| turborepo_tool_install::Error::Io {
+            operation: "stage",
+            source,
+        })?;
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o755);
         // Store flushes the complete staged tree before publication.
-        io::Write::write_all(&mut options.open(path)?, &self.bytes)?;
+        io::Write::write_all(
+            &mut options
+                .open(path)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?,
+            &self.bytes,
+        )
+        .map_err(|source| turborepo_tool_install::Error::Io {
+            operation: "stage",
+            source,
+        })?;
         Ok(())
     }
 }

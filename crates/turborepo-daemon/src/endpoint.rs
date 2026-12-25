@@ -15,8 +15,12 @@ pub enum SocketOpenError {
     /// Returned when there is an IO error opening the socket,
     /// such as the path being too long, or the path being
     /// invalid.
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("IO error: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("pidlock error: {0}")]
     LockError(#[from] pidlock::PidlockError),
 }
@@ -87,7 +91,10 @@ pub async fn listen_socket(
     SocketOpenError,
 > {
     #[cfg(any(unix, windows))]
-    secure_socket_dir(sock_path)?;
+    secure_socket_dir(sock_path).map_err(|source| crate::endpoint::SocketOpenError::Io {
+        operation: "listen_socket",
+        source,
+    })?;
 
     let mut lock = pidlock::Pidlock::new(pid_path.as_std_path().to_owned());
 
@@ -102,8 +109,18 @@ pub async fn listen_socket(
 
     #[cfg(unix)]
     {
-        let listener = tokio::net::UnixListener::bind(sock_path)?;
-        set_private_socket_permissions(sock_path)?;
+        let listener = tokio::net::UnixListener::bind(sock_path).map_err(|source| {
+            crate::endpoint::SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            }
+        })?;
+        set_private_socket_permissions(sock_path).map_err(|source| {
+            crate::endpoint::SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            }
+        })?;
 
         Ok((
             lock,
@@ -128,11 +145,24 @@ pub async fn listen_socket(
     {
         use tokio_util::compat::FuturesAsyncReadCompatExt;
 
-        let listener = Arc::new(uds_windows::UnixListener::bind(sock_path)?);
+        let listener = Arc::new(
+            uds_windows::UnixListener::bind(sock_path).map_err(|source| SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            })?,
+        );
         if sock_path.exists() {
-            secure_socket_file(sock_path)?;
+            secure_socket_file(sock_path).map_err(|source| SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            })?;
         }
-        listener.set_nonblocking(true)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|source| SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            })?;
 
         let stream = futures::stream::unfold(listener, move |listener| {
             let task_running = running.clone();

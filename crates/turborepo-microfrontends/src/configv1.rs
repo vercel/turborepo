@@ -147,7 +147,7 @@ impl ConfigV1 {
 
         // Lenient mode recognizes child configs before parsing a full config.
         if strictness == Strictness::Lenient {
-            let (config, errs) = turborepo_errors::json::deserialize_from_json_str::<ChildConfig>(
+            let (config, errs) = turborepo_spanned::json::deserialize_from_json_str::<ChildConfig>(
                 input,
                 jsonc_options,
                 source,
@@ -161,7 +161,7 @@ impl ConfigV1 {
                 return Ok(ParseResult::Reference(part_of));
             }
         }
-        let (config, errs) = turborepo_errors::json::deserialize_from_json_str::<ConfigV1>(
+        let (config, errs) = turborepo_spanned::json::deserialize_from_json_str::<ConfigV1>(
             input,
             jsonc_options,
             source,

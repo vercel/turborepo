@@ -907,11 +907,17 @@ pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32
             // file alone does not select the test.
             return run(given, out);
         }
-        writeln!(out, "the whole change:").map_err(Error::Io)?;
+        writeln!(out, "the whole change:").map_err(|source| Error::Io {
+            operation: "why",
+            source,
+        })?;
         run(given, out)?;
     }
     if req.json {
-        out.write_all(&first).map_err(Error::Io)?;
+        out.write_all(&first).map_err(|source| Error::Io {
+            operation: "why",
+            source,
+        })?;
     }
     Ok(code)
 }

@@ -37,7 +37,11 @@ pub enum StorageError {
     #[error(transparent)]
     Lock(#[from] Error),
     #[error("setup lock I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error("invalid native setup declarations")]
     Declarations,
     #[error(transparent)]
@@ -77,8 +81,17 @@ fn sort_declarations(values: &mut [Declaration]) {
 
 impl Lock {
     pub fn read(root: &Path) -> Result<Option<Self>, StorageError> {
-        let root = root.canonicalize()?;
-        read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES)?
+        let root = root
+            .canonicalize()
+            .map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "read",
+                source,
+            })?;
+        read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES)
+            .map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "read",
+                source,
+            })?
             .map(|bytes| Self::parse(&bytes).map_err(StorageError::from))
             .transpose()
     }
@@ -225,7 +238,12 @@ pub fn probe_native_in(
     root: &Path,
     ecosystems: Ecosystems,
 ) -> Result<DeclarationMap, StorageError> {
-    let root = root.canonicalize()?;
+    let root = root
+        .canonicalize()
+        .map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "probe_native_in",
+            source,
+        })?;
     probe_native_with(ecosystems, |file, limit| read_optional(&root, file, limit))
 }
 
@@ -233,7 +251,11 @@ pub(crate) fn probe_native_with(
     ecosystems: Ecosystems,
     mut read: impl FnMut(&'static str, usize) -> io::Result<Option<Vec<u8>>>,
 ) -> Result<DeclarationMap, StorageError> {
-    let manifest = read("package.json", crate::node_discovery::MAX_MANIFEST_BYTES)?
+    let manifest = read("package.json", crate::node_discovery::MAX_MANIFEST_BYTES)
+        .map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "probe_native_with",
+            source,
+        })?
         .map(String::from_utf8)
         .transpose()
         .map_err(|error| NodeDiscoveryError::Read("package.json", io::Error::other(error)))?;
@@ -308,7 +330,12 @@ pub(crate) fn probe_native_with(
     if ecosystems.rust {
         let mut present = Vec::new();
         for file in RUST_TOOLCHAIN_FILES {
-            if let Some(bytes) = read(file, MAX_TOOLCHAIN_BYTES)? {
+            if let Some(bytes) = read(file, MAX_TOOLCHAIN_BYTES).map_err(|source| {
+                crate::lock::io::StorageError::Io {
+                    operation: "probe_native_with",
+                    source,
+                }
+            })? {
                 present.push((file, bytes));
             }
         }
@@ -373,12 +400,33 @@ fn write_with(
     before_replace: impl FnOnce() -> io::Result<()>,
 ) -> Result<WriteOutcome, StorageError> {
     let bytes = lock.canonical_bytes()?;
-    let mut guard = WriterStorage::acquire(root)?;
-    if records(guard.read_lock()?.as_deref(), &bytes) {
+    let mut guard =
+        WriterStorage::acquire(root).map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "write_with",
+            source,
+        })?;
+    if records(
+        guard
+            .read_lock()
+            .map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "write_with",
+                source,
+            })?
+            .as_deref(),
+        &bytes,
+    ) {
         return Ok(WriteOutcome::Unchanged);
     }
-    before_replace()?;
-    guard.replace(&bytes)?;
+    before_replace().map_err(|source| crate::lock::io::StorageError::Io {
+        operation: "write_with",
+        source,
+    })?;
+    guard
+        .replace(&bytes)
+        .map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "write_with",
+            source,
+        })?;
     Ok(WriteOutcome::Written)
 }
 

@@ -48,8 +48,12 @@ enum PruneError {
     MissingLockfile,
     #[error(transparent)]
     PatchPath(#[from] PatchPathError),
-    #[error("I/O error while pruning: {0}")]
-    Io(#[from] io::Error),
+    #[error("I/O error while pruning: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error("I/O error while pruning: {0}")]
     CapturedIo(String),
     #[error("{0}")]
@@ -155,7 +159,13 @@ fn collect_patch_paths(
                 crate::package_manager::pnpm::patch_paths_for_keys_in_contents(
                     pnpm_workspace_config,
                     &patch_keys,
-                )?,
+                )
+                .map_err(|source| {
+                    crate::package_graph::javascript_prune::PruneError::Io {
+                        operation: "collect_patch_paths",
+                        source,
+                    }
+                })?,
             );
         }
     }
@@ -733,7 +743,12 @@ impl PruneDomain for JavaScriptPruneKnowledge {
                 contents,
                 &pruned_patches,
             )
-            .map_err(|error| failed(PruneError::Io(error)))?;
+            .map_err(|error| {
+                failed(PruneError::Io {
+                    operation: "prune_workspace_patches",
+                    source: error,
+                })
+            })?;
             plan.files
                 .push(PruneFile::text(path, contents, PruneFileTarget::AllLayers));
             rendered_workspace_config = Some(path.to_string());

@@ -11,7 +11,7 @@ use std::{
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 
 use crate::{
     relationships::{Relationship, RelationshipTarget},

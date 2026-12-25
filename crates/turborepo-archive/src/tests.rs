@@ -349,7 +349,7 @@ fn raw_sizes_are_checked_completely_before_processing() {
 #[test]
 fn destination_copy_errors_keep_their_io_kind() {
     let result = copy_payload(b"tool".as_slice(), &mut [][..]);
-    assert!(matches!(result, Err(Io(e)) if e.kind() == io::ErrorKind::WriteZero));
+    assert!(matches!(result, Err(Io { source: e, .. }) if e.kind() == io::ErrorKind::WriteZero));
 }
 #[test]
 fn failure_cleanup_and_no_surrounding_writes() {

@@ -46,7 +46,11 @@ pub enum Error {
     #[error("managed shims require a qualified Unix or Windows host and executable type")]
     UnsupportedPlatform,
     #[error("managed installation I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error("invalid tool store metadata")]
     Json(#[from] serde_json::Error),
     #[error("cannot locate the user tool store; set TURBO_TOOL_STORE to an absolute directory")]
@@ -264,7 +268,10 @@ fn validate_tools(tools: &[Tool]) -> Result<(), Error> {
 /// A directory setup creates: real, owned by the effective user, and not
 /// writable by anyone else.
 fn real_directory(path: &Path) -> Result<(), Error> {
-    let m = fs::symlink_metadata(path)?;
+    let m = fs::symlink_metadata(path).map_err(|source| crate::Error::Io {
+        operation: "real_directory",
+        source,
+    })?;
     if !m.is_dir() || m.file_type().is_symlink() {
         return Err(Error::UnsafePath);
     }
@@ -280,7 +287,12 @@ fn real_directory(path: &Path) -> Result<(), Error> {
     #[cfg(windows)]
     match dacl::open(path, true) {
         Ok(file) => store_object(&file)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(crate::Error::Io {
+                operation: "real_directory",
+                source: e,
+            });
+        }
         Err(_) => return Err(Error::UnsafePath),
     }
     Ok(())
@@ -305,7 +317,10 @@ fn private_to_user(mode: u32, uid: u32) -> bool {
 /// `.turbo` through a pinned descriptor instead (see `repo_turbo`).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn shared_directory(path: &Path) -> Result<(), Error> {
-    let m = fs::symlink_metadata(path)?;
+    let m = fs::symlink_metadata(path).map_err(|source| crate::Error::Io {
+        operation: "shared_directory",
+        source,
+    })?;
     if !m.is_dir() || m.file_type().is_symlink() {
         return Err(Error::UnsafePath);
     }
@@ -371,12 +386,20 @@ fn create_directory(path: &Path, existing: fn(&Path) -> Result<(), Error>) -> Re
                 Ok(()) => {}
                 // A concurrent setup created it first.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return existing(path),
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    return Err(crate::Error::Io {
+                        operation: "create_directory",
+                        source: e,
+                    });
+                }
             }
             sync_directory(path.parent().ok_or(Error::UnsafePath)?)?;
             Ok(())
         }
-        Err(e) => Err(e.into()),
+        Err(e) => Err(crate::Error::Io {
+            operation: "create_directory",
+            source: e,
+        }),
     }
 }
 
@@ -391,7 +414,15 @@ fn owner_only_directory(path: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if fs::symlink_metadata(path)?.mode() & 0o077 != 0 {
+        if fs::symlink_metadata(path)
+            .map_err(|source| crate::Error::Io {
+                operation: "owner_only_directory",
+                source,
+            })?
+            .mode()
+            & 0o077
+            != 0
+        {
             return Err(Error::UnsafePath);
         }
     }
@@ -426,8 +457,19 @@ fn check_executables(tool: &Tool, tree: impl Fn(&str) -> Option<PathBuf>) -> Res
             check_host_executable(Path::new(host))?;
         }
         for (id, path, executed) in export.tree_files(&tool.id) {
-            let root = fs::canonicalize(tree(id).ok_or(Error::InvalidInventory)?)?;
-            let resolved = fs::canonicalize(root.join(relative_path(path)))?;
+            let root =
+                fs::canonicalize(tree(id).ok_or(Error::InvalidInventory)?).map_err(|source| {
+                    crate::Error::Io {
+                        operation: "check_executables",
+                        source,
+                    }
+                })?;
+            let resolved = fs::canonicalize(root.join(relative_path(path))).map_err(|source| {
+                crate::Error::Io {
+                    operation: "check_executables",
+                    source,
+                }
+            })?;
             if !resolved.starts_with(&root) || !resolved.is_file() {
                 return Err(Error::UnsafePath);
             }
@@ -436,7 +478,17 @@ fn check_executables(tool: &Tool, tree: impl Fn(&str) -> Option<PathBuf>) -> Res
                 use std::os::unix::fs::PermissionsExt;
                 // Installer-owned files need owner execute; group/other execute
                 // alone does not make the exported binary runnable by its owner.
-                if executed && fs::metadata(resolved)?.permissions().mode() & 0o100 == 0 {
+                if executed
+                    && fs::metadata(resolved)
+                        .map_err(|source| crate::Error::Io {
+                            operation: "check_executables",
+                            source,
+                        })?
+                        .permissions()
+                        .mode()
+                        & 0o100
+                        == 0
+                {
                     return Err(Error::InvalidInventory);
                 }
             }
@@ -462,7 +514,12 @@ fn check_host_executable(path: &Path) -> Result<(), Error> {
                 path.display()
             )));
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(crate::Error::Io {
+                operation: "check_host_executable",
+                source: e,
+            });
+        }
     };
     if !metadata.is_file() {
         return Err(Error::Damaged(format!("host binary {}", path.display())));
@@ -484,7 +541,10 @@ fn tree_hash(root: &Path) -> Result<String, Error> {
     real_directory(root)?;
     let mut hash = Sha256::new();
     walk(root, &mut |path| {
-        let m = fs::symlink_metadata(path)?;
+        let m = fs::symlink_metadata(path).map_err(|source| crate::Error::Io {
+            operation: "tree_hash",
+            source,
+        })?;
         let name = path
             .strip_prefix(root)
             .map_err(|_| Error::UnsafePath)?
@@ -492,10 +552,16 @@ fn tree_hash(root: &Path) -> Result<String, Error> {
         hash.update((name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
         if m.file_type().is_symlink() {
-            let target = fs::read_link(path)?;
+            let target = fs::read_link(path).map_err(|source| crate::Error::Io {
+                operation: "tree_hash",
+                source,
+            })?;
             let resolved = match fs::canonicalize(path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::UnsafePath),
-                resolved => resolved?,
+                resolved => resolved.map_err(|source| crate::Error::Io {
+                    operation: "tree_hash",
+                    source,
+                })?,
             };
             if target.is_absolute() || !resolved.starts_with(root) {
                 return Err(Error::UnsafePath);
@@ -517,12 +583,18 @@ fn tree_hash(root: &Path) -> Result<String, Error> {
             }
             hash.update(b"file");
             hash.update(m.len().to_le_bytes());
-            let mut file = File::open(path)?;
+            let mut file = File::open(path).map_err(|source| crate::Error::Io {
+                operation: "tree_hash",
+                source,
+            })?;
             #[cfg(windows)]
             store_object(&file)?;
             let mut bytes = [0; 8192];
             loop {
-                let n = file.read(&mut bytes)?;
+                let n = file.read(&mut bytes).map_err(|source| crate::Error::Io {
+                    operation: "tree_hash",
+                    source,
+                })?;
                 if n == 0 {
                     break;
                 }
@@ -539,9 +611,17 @@ fn tree_hash(root: &Path) -> Result<String, Error> {
 }
 
 fn walk(dir: &Path, visit: &mut impl FnMut(&Path) -> Result<(), Error>) -> Result<(), Error> {
-    let mut entries = fs::read_dir(dir)?
+    let mut entries = fs::read_dir(dir)
+        .map_err(|source| crate::Error::Io {
+            operation: "walk",
+            source,
+        })?
         .map(|e| e.map(|e| e.path()))
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| crate::Error::Io {
+            operation: "walk",
+            source,
+        })?;
     entries.sort();
     for path in entries {
         let name = path
@@ -550,7 +630,13 @@ fn walk(dir: &Path, visit: &mut impl FnMut(&Path) -> Result<(), Error>) -> Resul
             .ok_or(Error::UnsafePath)?;
         artifact_component(name)?;
         visit(&path)?;
-        if fs::symlink_metadata(&path)?.is_dir() {
+        if fs::symlink_metadata(&path)
+            .map_err(|source| crate::Error::Io {
+                operation: "walk",
+                source,
+            })?
+            .is_dir()
+        {
             walk(&path, visit)?;
         }
     }
@@ -565,10 +651,18 @@ fn make_read_only(root: &Path) -> Result<(), Error> {
     {
         use std::os::unix::fs::PermissionsExt;
         walk(root, &mut |path| {
-            let m = fs::symlink_metadata(path)?;
+            let m = fs::symlink_metadata(path).map_err(|source| crate::Error::Io {
+                operation: "make_read_only",
+                source,
+            })?;
             let mode = m.permissions().mode() & 0o7777;
             if m.is_file() && mode & 0o222 != 0 {
-                fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o222))?;
+                fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o222)).map_err(
+                    |source| crate::Error::Io {
+                        operation: "make_read_only",
+                        source,
+                    },
+                )?;
             }
             Ok(())
         })?;
@@ -587,20 +681,41 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)?.write_all(bytes)?;
+    options
+        .open(path)
+        .map_err(|source| crate::Error::Io {
+            operation: "write_private",
+            source,
+        })?
+        .write_all(bytes)
+        .map_err(|source| crate::Error::Io {
+            operation: "write_private",
+            source,
+        })?;
     Ok(())
 }
 
 /// Bounded read of a regular, non-symlink file.
 fn read_bounded(path: &Path) -> Result<Vec<u8>, Error> {
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata = fs::symlink_metadata(path).map_err(|source| crate::Error::Io {
+        operation: "read_bounded",
+        source,
+    })?;
     if !metadata.is_file() || metadata.len() > RECORD_LIMIT {
         return Err(Error::UnsafePath);
     }
     let mut bytes = Vec::new();
-    File::open(path)?
+    File::open(path)
+        .map_err(|source| crate::Error::Io {
+            operation: "read_bounded",
+            source,
+        })?
         .take(RECORD_LIMIT + 1)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .map_err(|source| crate::Error::Io {
+            operation: "read_bounded",
+            source,
+        })?;
     if bytes.len() as u64 > RECORD_LIMIT {
         return Err(Error::UnsafePath);
     }
@@ -610,7 +725,16 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, Error> {
 fn sync_directory(path: &Path) -> Result<(), Error> {
     #[cfg(unix)]
     {
-        File::open(path)?.sync_all()?;
+        File::open(path)
+            .map_err(|source| crate::Error::Io {
+                operation: "sync_directory",
+                source,
+            })?
+            .sync_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "sync_directory",
+                source,
+            })?;
     }
     #[cfg(not(unix))]
     {
@@ -623,7 +747,15 @@ fn sync_entry(path: &Path, is_dir: bool) -> Result<(), Error> {
     #[cfg(target_vendor = "apple")]
     {
         let _ = is_dir;
-        rustix::fs::fsync(File::open(path)?).map_err(io::Error::from)?;
+        rustix::fs::fsync(File::open(path).map_err(|source| crate::Error::Io {
+            operation: "sync_entry",
+            source,
+        })?)
+        .map_err(io::Error::from)
+        .map_err(|source| crate::Error::Io {
+            operation: "sync_entry",
+            source,
+        })?;
     }
     #[cfg(not(target_vendor = "apple"))]
     if is_dir {
@@ -633,8 +765,16 @@ fn sync_entry(path: &Path, is_dir: bool) -> Result<(), Error> {
         OpenOptions::new()
             .read(true)
             .write(cfg!(windows))
-            .open(path)?
-            .sync_all()?;
+            .open(path)
+            .map_err(|source| crate::Error::Io {
+                operation: "sync_entry",
+                source,
+            })?
+            .sync_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "sync_entry",
+                source,
+            })?;
     }
     Ok(())
 }
@@ -642,7 +782,10 @@ fn sync_entry(path: &Path, is_dir: bool) -> Result<(), Error> {
 fn sync_tree(root: &Path) -> Result<(), Error> {
     let mut dirs = vec![root.to_path_buf()];
     walk(root, &mut |path| {
-        let m = fs::symlink_metadata(path)?;
+        let m = fs::symlink_metadata(path).map_err(|source| crate::Error::Io {
+            operation: "sync_tree",
+            source,
+        })?;
         if m.is_dir() {
             dirs.push(path.to_path_buf());
         } else if m.is_file() {
@@ -655,7 +798,15 @@ fn sync_tree(root: &Path) -> Result<(), Error> {
     }
     // Each F_FULLFSYNC flushes the whole drive cache, so one here covers the tree.
     #[cfg(target_vendor = "apple")]
-    rustix::fs::fcntl_fullfsync(File::open(root)?).map_err(io::Error::from)?;
+    rustix::fs::fcntl_fullfsync(File::open(root).map_err(|source| crate::Error::Io {
+        operation: "sync_tree",
+        source,
+    })?)
+    .map_err(io::Error::from)
+    .map_err(|source| crate::Error::Io {
+        operation: "sync_tree",
+        source,
+    })?;
     Ok(())
 }
 

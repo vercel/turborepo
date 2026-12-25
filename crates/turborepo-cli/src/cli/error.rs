@@ -96,8 +96,12 @@ pub enum Error {
     Dialoguer(#[from] dialoguer::Error),
     #[error("Task picker failed: {0}")]
     Picker(#[source] std::io::Error),
-    #[error("Failed to write query output: {0}")]
-    QueryOutput(#[from] std::io::Error),
+    #[error("Failed to write query output: {source}")]
+    QueryOutput {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Failed to build Tokio runtime: {0}")]
     Runtime(#[source] std::io::Error),
 }

@@ -40,7 +40,11 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("Node staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 const ARCHIVE_LIMIT: usize = 128 * 1024 * 1024;
@@ -308,8 +312,12 @@ impl NodePlan {
         if !self.windows {
             for (name, cli) in [("npm", "npm-cli.js"), ("npx", "npx-cli.js")] {
                 if self.artifact.executables.contains_key(name)
-                    && fs::read_link(tree.root_path().join("bin").join(name))?
-                        != Path::new(&format!("../lib/node_modules/npm/bin/{cli}"))
+                    && fs::read_link(tree.root_path().join("bin").join(name)).map_err(|source| {
+                        crate::node_provision::Error::Io {
+                            operation: "download",
+                            source,
+                        }
+                    })? != Path::new(&format!("../lib/node_modules/npm/bin/{cli}"))
                 {
                     return Err(Error::InvalidLock);
                 }
@@ -333,14 +341,24 @@ impl NodePlan {
             "lib/node_modules/npm"
         });
         let path = root.join("package.json");
-        let metadata = fs::symlink_metadata(&path)?;
+        let metadata =
+            fs::symlink_metadata(&path).map_err(|source| crate::node_provision::Error::Io {
+                operation: "verify_bundled_npm",
+                source,
+            })?;
         if !metadata.is_file()
             || metadata.len() > crate::registry_metadata::MAX_METADATA_BYTES as u64
         {
             return Err(Error::InvalidBundledNpm);
         }
         let crate::node_discovery::UniqueJson(package) =
-            serde_json::from_slice(&fs::read(path)?).map_err(|_| Error::InvalidBundledNpm)?;
+            serde_json::from_slice(&fs::read(path).map_err(|source| {
+                crate::node_provision::Error::Io {
+                    operation: "verify_bundled_npm",
+                    source,
+                }
+            })?)
+            .map_err(|_| Error::InvalidBundledNpm)?;
         if package.get("name").and_then(|v| v.as_str()) != Some("npm")
             || package.get("version").and_then(|v| v.as_str()) != Some(version)
             || package
@@ -357,10 +375,19 @@ impl NodePlan {
                 .and_then(|v| v.get(name))
                 .and_then(|v| v.as_str())
                 != Some(&cli)
-                || !fs::symlink_metadata(root.join(&cli))?.is_file()
+                || !fs::symlink_metadata(root.join(&cli))
+                    .map_err(|source| crate::node_provision::Error::Io {
+                        operation: "verify_bundled_npm",
+                        source,
+                    })?
+                    .is_file()
                 || (!self.windows
-                    && fs::read_link(tree.join(format!("bin/{name}")))?
-                        != Path::new(&format!("../lib/node_modules/npm/{cli}")))
+                    && fs::read_link(tree.join(format!("bin/{name}"))).map_err(|source| {
+                        crate::node_provision::Error::Io {
+                            operation: "verify_bundled_npm",
+                            source,
+                        }
+                    })? != Path::new(&format!("../lib/node_modules/npm/{cli}")))
             {
                 return Err(Error::InvalidBundledNpm);
             }
@@ -392,12 +419,29 @@ impl PreparedNode {
             return Err(turborepo_tool_install::Error::UnsupportedPlatform);
         }
         if tool != &self.tool
-            || fs::read_dir(destination)?.next().is_some()
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        move_tree(&self.tree.root_path(), destination)?;
+        move_tree(&self.tree.root_path(), destination).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })?;
         Ok(())
     }
 }

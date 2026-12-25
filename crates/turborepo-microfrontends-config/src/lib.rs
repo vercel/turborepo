@@ -1135,7 +1135,13 @@ mod test {
         let result = PackageGraphResult::new(
             HashSet::default(),
             vec![
-                ("a", Err(Error::Io(std::io::Error::other("something")))),
+                (
+                    "a",
+                    Err(Error::Io {
+                        operation: "test",
+                        source: std::io::Error::other("something"),
+                    }),
+                ),
                 (
                     "b",
                     Err(Error::ChildConfig {

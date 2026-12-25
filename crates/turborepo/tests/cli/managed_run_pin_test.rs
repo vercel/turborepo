@@ -111,13 +111,28 @@ impl Repo {
             |tool, tree| {
                 for relative in tool.tree_files() {
                     let target = tree.join(relative);
-                    fs::create_dir_all(target.parent().unwrap())?;
+                    fs::create_dir_all(target.parent().unwrap()).map_err(|source| {
+                        turborepo_tool_install::Error::Io {
+                            operation: "new",
+                            source,
+                        }
+                    })?;
                     // The managed pnpm launcher runs managed Node, which
                     // echoes the pnpm entry point and arguments it received.
                     if tool.id == "node" {
-                        fs::copy(env!("CARGO_BIN_EXE_echo_args"), &target)?;
+                        fs::copy(env!("CARGO_BIN_EXE_echo_args"), &target).map_err(|source| {
+                            turborepo_tool_install::Error::Io {
+                                operation: "new",
+                                source,
+                            }
+                        })?;
                     } else {
-                        fs::write(&target, "// managed pnpm entry point\n")?;
+                        fs::write(&target, "// managed pnpm entry point\n").map_err(|source| {
+                            turborepo_tool_install::Error::Io {
+                                operation: "new",
+                                source,
+                            }
+                        })?;
                     }
                 }
                 Ok(())

@@ -8006,12 +8006,12 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "turbopath",
- "turborepo-errors",
  "turborepo-lockfiles",
  "turborepo-log",
  "turborepo-rayon-compat",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-spanned",
  "turborepo-stdio",
  "turborepo-style",
  "turborepo-trace-core",
@@ -8316,24 +8316,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "turborepo-errors"
-version = "0.1.0"
-dependencies = [
- "biome_deserialize",
- "biome_deserialize_macros",
- "biome_diagnostics",
- "biome_json_parser",
- "miette",
- "schemars",
- "serde",
- "serde_json",
- "syn 2.0.117",
- "test-case",
- "thiserror 2.0.18",
- "ts-rs",
-]
-
-[[package]]
 name = "turborepo-filewatch"
 version = "0.1.0"
 dependencies = [
@@ -8474,7 +8456,7 @@ dependencies = [
  "toml_edit 0.22.15",
  "tracing",
  "turbopath",
- "turborepo-errors",
+ "turborepo-spanned",
 ]
 
 [[package]]
@@ -8528,7 +8510,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.18",
  "turbopath",
- "turborepo-errors",
+ "turborepo-spanned",
 ]
 
 [[package]]
@@ -8581,11 +8563,11 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "turbopath",
- "turborepo-errors",
  "turborepo-lockfiles",
  "turborepo-repository",
  "turborepo-scm",
  "turborepo-scope",
+ "turborepo-spanned",
  "turborepo-turbo-json",
 ]
 
@@ -8678,11 +8660,11 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-config",
- "turborepo-errors",
  "turborepo-lockfiles",
  "turborepo-repository",
  "turborepo-scm",
  "turborepo-setup",
+ "turborepo-spanned",
  "turborepo-stdio",
  "turborepo-style",
  "turborepo-task-graph",
@@ -8713,7 +8695,6 @@ dependencies = [
  "tokio",
  "tracing",
  "turbopath",
- "turborepo-errors",
  "turborepo-lockfiles",
  "turborepo-microfrontends-config",
  "turborepo-query-api",
@@ -8721,6 +8702,7 @@ dependencies = [
  "turborepo-run-context",
  "turborepo-scm",
  "turborepo-signals",
+ "turborepo-spanned",
  "turborepo-stdio",
  "turborepo-style",
  "turborepo-task-graph",
@@ -8794,13 +8776,13 @@ dependencies = [
  "tracing",
  "ts-rs",
  "turbopath",
- "turborepo-errors",
  "turborepo-graph-utils",
  "turborepo-lockfile-hash",
  "turborepo-lockfiles",
  "turborepo-package-manager",
  "turborepo-rayon-compat",
  "turborepo-repository",
+ "turborepo-spanned",
  "turborepo-task-id",
  "turborepo-turbo-json",
  "turborepo-types",
@@ -8865,7 +8847,6 @@ dependencies = [
  "turborepo-config",
  "turborepo-dirs",
  "turborepo-env",
- "turborepo-errors",
  "turborepo-hash",
  "turborepo-log",
  "turborepo-microfrontends",
@@ -8883,6 +8864,7 @@ dependencies = [
  "turborepo-secret",
  "turborepo-setup",
  "turborepo-signals",
+ "turborepo-spanned",
  "turborepo-stdio",
  "turborepo-style",
  "turborepo-task-access",
@@ -8958,13 +8940,13 @@ dependencies = [
  "turborepo-ci",
  "turborepo-config",
  "turborepo-env",
- "turborepo-errors",
  "turborepo-log",
  "turborepo-otel",
  "turborepo-rayon-compat",
  "turborepo-repository",
  "turborepo-scm",
  "turborepo-secret",
+ "turborepo-spanned",
  "turborepo-stdio",
  "turborepo-style",
  "turborepo-task-id",
@@ -9031,9 +9013,9 @@ dependencies = [
  "tokio",
  "tracing",
  "turbopath",
- "turborepo-errors",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-spanned",
  "turborepo-types",
 ]
 
@@ -9147,6 +9129,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "turborepo-spanned"
+version = "0.1.0"
+dependencies = [
+ "biome_deserialize",
+ "biome_deserialize_macros",
+ "biome_diagnostics",
+ "biome_json_parser",
+ "miette",
+ "schemars",
+ "serde",
+ "serde_json",
+ "syn 2.0.117",
+ "test-case",
+ "thiserror 2.0.18",
+ "ts-rs",
+]
+
+[[package]]
 name = "turborepo-stdio"
 version = "0.1.0"
 
@@ -9172,12 +9172,12 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-cache",
- "turborepo-errors",
  "turborepo-gitignore",
  "turborepo-log",
  "turborepo-repository",
  "turborepo-run-cache",
  "turborepo-scm",
+ "turborepo-spanned",
  "turborepo-task-executor",
  "turborepo-task-id",
  "turborepo-turbo-json",
@@ -9207,7 +9207,6 @@ dependencies = [
  "turbopath",
  "turborepo-cache",
  "turborepo-env",
- "turborepo-errors",
  "turborepo-hash",
  "turborepo-log",
  "turborepo-microfrontends",
@@ -9219,6 +9218,7 @@ dependencies = [
  "turborepo-run-context",
  "turborepo-run-summary",
  "turborepo-scm",
+ "turborepo-spanned",
  "turborepo-style",
  "turborepo-task-graph",
  "turborepo-task-hash",
@@ -9236,10 +9236,10 @@ dependencies = [
  "tokio",
  "tracing",
  "turbopath",
- "turborepo-errors",
  "turborepo-repository",
  "turborepo-scm",
  "turborepo-scope",
+ "turborepo-spanned",
  "turborepo-task-graph",
  "turborepo-task-id",
  "turborepo-types",
@@ -9268,10 +9268,10 @@ dependencies = [
  "turbopath",
  "turborepo-config",
  "turborepo-env",
- "turborepo-errors",
  "turborepo-graph-utils",
  "turborepo-lockfiles",
  "turborepo-repository",
+ "turborepo-spanned",
  "turborepo-stdio",
  "turborepo-task-id",
  "turborepo-turbo-json",
@@ -9687,9 +9687,9 @@ dependencies = [
  "tracing",
  "ts-rs",
  "turbopath",
- "turborepo-errors",
  "turborepo-fixed-map",
  "turborepo-repository",
+ "turborepo-spanned",
  "turborepo-task-id",
  "turborepo-types",
  "turborepo-unescape",
@@ -9709,8 +9709,8 @@ dependencies = [
  "sha2 0.10.8",
  "ts-rs",
  "turbopath",
- "turborepo-errors",
  "turborepo-secret",
+ "turborepo-spanned",
  "turborepo-task-id",
 ]
 

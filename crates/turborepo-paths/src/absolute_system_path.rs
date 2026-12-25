@@ -234,7 +234,10 @@ impl AbsoluteSystemPath {
 
     pub fn try_exists(&self) -> Result<bool, PathError> {
         // try_exists is an experimental API and not yet in fs_err
-        Ok(std::fs::exists(&self.0)?)
+        std::fs::exists(&self.0).map_err(|source| crate::PathError::IO {
+            operation: "try_exists",
+            source,
+        })
     }
 
     pub fn extension(&self) -> Option<&str> {
@@ -305,13 +308,19 @@ impl AbsoluteSystemPath {
 
     pub fn symlink_to_file<P: AsRef<str>>(&self, to: P) -> Result<(), PathError> {
         let target = to.as_ref();
-        symlink_file(target, &self.0)?;
+        symlink_file(target, &self.0).map_err(|source| crate::PathError::IO {
+            operation: "symlink_to_file",
+            source,
+        })?;
         Ok(())
     }
 
     pub fn symlink_to_dir<P: AsRef<str>>(&self, to: P) -> Result<(), PathError> {
         let target = to.as_ref();
-        symlink_dir(target, &self.0)?;
+        symlink_dir(target, &self.0).map_err(|source| crate::PathError::IO {
+            operation: "symlink_to_dir",
+            source,
+        })?;
 
         Ok(())
     }
@@ -342,7 +351,10 @@ impl AbsoluteSystemPath {
 
     /// Canonicalizes a path. Uses `dunce` to avoid UNC paths when possible.
     pub fn to_realpath(&self) -> Result<AbsoluteSystemPathBuf, PathError> {
-        let realpath = dunce::canonicalize(&self.0)?;
+        let realpath = dunce::canonicalize(&self.0).map_err(|source| crate::PathError::IO {
+            operation: "to_realpath",
+            source,
+        })?;
         Ok(AbsoluteSystemPathBuf(Utf8PathBuf::try_from(realpath)?))
     }
 
@@ -350,13 +362,19 @@ impl AbsoluteSystemPath {
     /// NOTE: This is *not* lstat. If this is a symlink, it
     /// will return metadata for the target.
     pub fn stat(&self) -> Result<Metadata, PathError> {
-        Ok(fs::metadata(&self.0)?)
+        fs::metadata(&self.0).map_err(|source| crate::PathError::IO {
+            operation: "stat",
+            source,
+        })
     }
 
     /// The equivalent of lstat. Returns the metadata for this file,
     /// even if it is a symlink
     pub fn symlink_metadata(&self) -> Result<Metadata, PathError> {
-        Ok(fs::symlink_metadata(&self.0)?)
+        fs::symlink_metadata(&self.0).map_err(|source| crate::PathError::IO {
+            operation: "symlink_metadata",
+            source,
+        })
     }
 
     pub fn read_link(&self) -> Result<Utf8PathBuf, io::Error> {

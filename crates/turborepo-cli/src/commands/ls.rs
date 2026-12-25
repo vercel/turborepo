@@ -165,7 +165,12 @@ pub async fn run(
                     packages: details_list,
                 };
                 let json = serde_json::to_string_pretty(&list)?;
-                writeln!(turborepo_stdio::stdout().lock(), "{json}")?;
+                writeln!(turborepo_stdio::stdout().lock(), "{json}").map_err(|source| {
+                    crate::cli::Error::QueryOutput {
+                        operation: "run",
+                        source,
+                    }
+                })?;
             }
             Some(OutputFormat::Pretty) | None => {
                 // Preserve the existing partial-output behavior when an argument is missing:
@@ -381,7 +386,12 @@ fn print_repo_details(
 ) -> Result<(), cli::Error> {
     match output {
         Some(OutputFormat::Json) => {
-            writeln!(out, "{}", serde_json::to_string_pretty(repo)?)?;
+            writeln!(out, "{}", serde_json::to_string_pretty(repo)?).map_err(|source| {
+                crate::cli::Error::QueryOutput {
+                    operation: "print_repo_details",
+                    source,
+                }
+            })?;
         }
         Some(OutputFormat::Pretty) | None => {
             let package_copy = match repo.packages.count {
@@ -396,11 +406,25 @@ fn print_repo_details(
                 "{} {} ",
                 repo.packages.count,
                 package_copy
+            )
+            .map_err(|source| crate::cli::Error::QueryOutput {
+                operation: "print_repo_details",
+                source,
+            })?;
+            cwriteln!(out, color_config, GREY, "({})\n", repo.package_manager).map_err(
+                |source| crate::cli::Error::QueryOutput {
+                    operation: "print_repo_details",
+                    source,
+                },
             )?;
-            cwriteln!(out, color_config, GREY, "({})\n", repo.package_manager)?;
 
             for pkg in &repo.packages.items {
-                writeln!(out, "  {} {}", pkg.name, GREY.apply_to(&pkg.path))?;
+                writeln!(out, "  {} {}", pkg.name, GREY.apply_to(&pkg.path)).map_err(|source| {
+                    crate::cli::Error::QueryOutput {
+                        operation: "print_repo_details",
+                        source,
+                    }
+                })?;
             }
         }
     }
@@ -413,7 +437,12 @@ fn print_package_details(
     color_config: ColorConfig,
 ) -> Result<(), cli::Error> {
     for detail in details {
-        print_package_detail(out, detail, color_config)?;
+        print_package_detail(out, detail, color_config).map_err(|source| {
+            crate::cli::Error::QueryOutput {
+                operation: "print_package_details",
+                source,
+            }
+        })?;
     }
     Ok(())
 }

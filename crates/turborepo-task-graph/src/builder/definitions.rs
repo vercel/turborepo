@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
-use turborepo_errors::Spanned;
 use turborepo_repository::{
     native_tasks::{NativeTaskContract, NativeTaskExecution},
     package_graph::{PackageGraph, PackageName, PackageNode},
     toolchain::ToolchainId,
 };
+use turborepo_spanned::Spanned;
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{
     ConfigResolver, ProcessedCommand, TaskConfig, TaskKeys, TaskLookup, TurboJson, Validator,
@@ -756,8 +756,8 @@ fn resolve_command_override(
 
 #[cfg(test)]
 mod command_override_tests {
-    use turborepo_errors::Spanned;
     use turborepo_repository::{task_contracts::ScopeTaskContract, toolchain::ToolchainId};
+    use turborepo_spanned::Spanned;
     use turborepo_types::TaskCommandOverride;
 
     use super::{ProcessedCommand, resolve_command_override};

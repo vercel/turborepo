@@ -1104,7 +1104,12 @@ mod test {
 
     #[test]
     fn replay_to_sink_advances_watermark_for_started_tasks() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "replay_to_sink_advances_watermark_for_started_tasks",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1146,7 +1151,12 @@ mod test {
 
     #[test]
     fn single_task_replay_preserves_other_tasks_backlog() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "single_task_replay_preserves_other_tasks_backlog",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1184,7 +1194,8 @@ mod test {
 
     #[test]
     fn test_scroll() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir()
+            .map_err(|source| crate::Error::Io(turbopath::IoError::new("test_scroll", source)))?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1232,7 +1243,9 @@ mod test {
 
     #[test]
     fn test_selection_follows() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_selection_follows", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1260,7 +1273,9 @@ mod test {
 
     #[test]
     fn test_restart_task() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_restart_task", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1319,7 +1334,9 @@ mod test {
 
     #[test]
     fn test_selection_stable() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_selection_stable", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1371,7 +1388,9 @@ mod test {
 
     #[test]
     fn test_forward_stdin() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_forward_stdin", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1426,7 +1445,8 @@ mod test {
 
     #[test]
     fn test_interact() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir()
+            .map_err(|source| crate::Error::Io(turbopath::IoError::new("test_interact", source)))?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1458,7 +1478,9 @@ mod test {
 
     #[test]
     fn test_task_status() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_task_status", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1490,7 +1512,12 @@ mod test {
 
     #[test]
     fn test_finish_task_from_planned_state() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_finish_task_from_planned_state",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1522,7 +1549,12 @@ mod test {
 
     #[test]
     fn test_set_status_carries_output_logs() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_set_status_carries_output_logs",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1550,7 +1582,12 @@ mod test {
 
     #[test]
     fn test_restarting_task_no_scroll() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_restarting_task_no_scroll",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1586,7 +1623,9 @@ mod test {
 
     #[test]
     fn test_restarting_task() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_restarting_task", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1623,7 +1662,8 @@ mod test {
 
     #[test]
     fn test_resize() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir()
+            .map_err(|source| crate::Error::Io(turbopath::IoError::new("test_resize", source)))?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1664,7 +1704,12 @@ mod test {
 
     #[test]
     fn test_update_empty_task_list() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_update_empty_task_list",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1684,7 +1729,9 @@ mod test {
 
     #[test]
     fn test_restart_missing_task() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_restart_missing_task", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1706,7 +1753,12 @@ mod test {
 
     #[test]
     fn test_search_backspace_exits_search() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_search_backspace_exits_search",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1733,7 +1785,12 @@ mod test {
 
     #[test]
     fn test_search_moves_with_typing() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_search_moves_with_typing",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1762,7 +1819,9 @@ mod test {
 
     #[test]
     fn test_search_scroll() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_search_scroll", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1795,7 +1854,12 @@ mod test {
 
     #[test]
     fn test_exit_search_restore_selection() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_exit_search_restore_selection",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1820,7 +1884,12 @@ mod test {
 
     #[test]
     fn test_exit_search_keep_selection() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_exit_search_keep_selection",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1845,7 +1914,12 @@ mod test {
 
     #[test]
     fn test_select_update_task_removes_task() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_select_update_task_removes_task",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1867,7 +1941,12 @@ mod test {
 
     #[test]
     fn test_select_restart_tasks_reorders_tasks() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_select_restart_tasks_reorders_tasks",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1891,7 +1970,9 @@ mod test {
 
     #[test]
     fn test_search_lock() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_search_lock", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1930,7 +2011,12 @@ mod test {
 
     #[test]
     fn test_locked_search_navigation() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_locked_search_navigation",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -1988,7 +2074,12 @@ mod test {
 
     #[test]
     fn test_locked_search_only_shows_matches() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_locked_search_only_shows_matches",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2037,7 +2128,9 @@ mod test {
 
     #[test]
     fn test_exit_locked_search() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new("test_exit_locked_search", source))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2083,7 +2176,12 @@ mod test {
 
     #[test]
     fn test_locked_search_with_single_match() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_locked_search_with_single_match",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2121,7 +2219,12 @@ mod test {
 
     #[test]
     fn test_locked_search_maintains_filter_after_task_changes() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_locked_search_maintains_filter_after_task_changes",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2161,7 +2264,12 @@ mod test {
 
     #[test]
     fn test_search_wrap_around_empty_results() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_search_wrap_around_empty_results",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2195,7 +2303,12 @@ mod test {
 
     #[test]
     fn test_search_shows_hidden_task_list() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_search_shows_hidden_task_list",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2232,7 +2345,12 @@ mod test {
         // This test verifies that persist_tasks works correctly for cached tasks.
         // When all tasks are cache hits, the TUI terminal is never started,
         // but persist_tasks should still output the task logs.
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_persist_tasks_called_on_cache_hit_only",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2276,7 +2394,12 @@ mod test {
         assert!(tasks_started.contains(&"b".to_string()));
 
         // 4. Verify persist_tasks doesn't error (it writes to the task's output)
-        app.persist_tasks()?;
+        app.persist_tasks().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_persist_tasks_called_on_cache_hit_only",
+                source,
+            ))
+        })?;
 
         Ok(())
     }
@@ -2285,7 +2408,12 @@ mod test {
     fn test_handle_mouse_with_hidden_sidebar() -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_handle_mouse_with_hidden_sidebar",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2387,7 +2515,12 @@ mod test {
     fn test_click_task_list_row_selects_task() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_click_task_list_row_selects_task",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2450,7 +2583,12 @@ mod test {
     fn test_click_task_list_accounts_for_scroll_and_footer() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_click_task_list_accounts_for_scroll_and_footer",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2492,7 +2630,12 @@ mod test {
     fn test_mouse_wheel_over_task_list_scrolls_viewport_without_selecting() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_mouse_wheel_over_task_list_scrolls_viewport_without_selecting",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<()> = App::new_for_test(
@@ -2540,7 +2683,12 @@ mod test {
     fn test_mouse_release_copies_selection_and_shows_notice() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_mouse_release_copies_selection_and_shows_notice",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2599,7 +2747,12 @@ mod test {
     fn test_mouse_release_with_shift_keeps_selection_for_manual_copy() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_mouse_release_with_shift_keeps_selection_for_manual_copy",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2655,7 +2808,12 @@ mod test {
     fn test_hover_after_swallowed_release_ends_drag_and_keeps_selection() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_hover_after_swallowed_release_ends_drag_and_keeps_selection",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -2702,7 +2860,12 @@ mod test {
     -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "selection_autoscroll_continues_on_deadlines_and_stops_away_from_boundary",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<Vec<u8>> = App::new(
@@ -2785,7 +2948,12 @@ mod test {
     fn selection_autoscroll_stops_on_release() -> Result<(), Error> {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "selection_autoscroll_stops_on_release",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<Vec<u8>> = App::new(
@@ -2836,7 +3004,12 @@ mod test {
     fn selection_drag_is_cancelled_on_task_navigation_and_reordering() -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "selection_drag_is_cancelled_on_task_navigation_and_reordering",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<()> = App::new_for_test(
@@ -2890,7 +3063,12 @@ mod test {
     fn parser_reconstruction_cancels_selection_drag_and_autoscroll() -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "parser_reconstruction_cancels_selection_drag_and_autoscroll",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<()> = App::new_for_test(
@@ -2931,7 +3109,12 @@ mod test {
     fn search_and_clear_logs_cancel_selection_drag() -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "search_and_clear_logs_cancel_selection_drag",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<()> = App::new_for_test(
@@ -2967,7 +3150,12 @@ mod test {
     fn manual_copy_cancels_selection_drag_and_autoscroll() -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "manual_copy_cancels_selection_drag_and_autoscroll",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<Vec<u8>> = App::new(
@@ -3001,7 +3189,12 @@ mod test {
 
     #[test]
     fn test_start_task_idempotent_when_already_running() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_start_task_idempotent_when_already_running",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -3033,7 +3226,12 @@ mod test {
 
     #[test]
     fn test_start_task_restarts_finished_task() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_start_task_restarts_finished_task",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -3063,7 +3261,12 @@ mod test {
 
     #[test]
     fn test_pin_selection_preserves_detached_task_list_viewport() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_pin_selection_preserves_detached_task_list_viewport",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -3090,7 +3293,12 @@ mod test {
     #[test]
     fn test_locked_search_navigation_recovers_after_selected_task_disappears() -> Result<(), Error>
     {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| {
+            crate::Error::Io(turbopath::IoError::new(
+                "test_locked_search_navigation_recovers_after_selected_task_disappears",
+                source,
+            ))
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 

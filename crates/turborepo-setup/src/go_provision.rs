@@ -240,12 +240,29 @@ impl PreparedGo {
         destination: &std::path::Path,
     ) -> Result<(), turborepo_tool_install::Error> {
         if tool != &self.tool
-            || fs::read_dir(destination)?.next().is_some()
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        crate::node_provision::move_tree(&self.tree.root_path(), destination)?;
+        crate::node_provision::move_tree(&self.tree.root_path(), destination).map_err(
+            |source| turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            },
+        )?;
         Ok(())
     }
 }

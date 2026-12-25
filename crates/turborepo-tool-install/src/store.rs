@@ -282,7 +282,10 @@ impl UserStore {
 
     /// Creates the store skeleton.
     pub fn begin_setup(&self, repo: &Path, reuse: Reuse) -> Result<SetupSession<'_>, Error> {
-        let repo = fs::canonicalize(repo)?;
+        let repo = fs::canonicalize(repo).map_err(|source| crate::Error::Io {
+            operation: "begin_setup",
+            source,
+        })?;
         for dir in ["tmp", "trees", "envs", "repos"] {
             directory(&self.root.join(dir))?;
         }
@@ -305,7 +308,10 @@ impl UserStore {
         let movable =
             fs::symlink_metadata(&old).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
         if movable && fs::symlink_metadata(&new).is_err() {
-            fs::rename(&old, &new)?;
+            fs::rename(&old, &new).map_err(|source| crate::Error::Io {
+                operation: "move_cargo_home",
+                source,
+            })?;
         }
         Ok(())
     }
@@ -354,7 +360,9 @@ impl UserStore {
                         // would create a missing one that others can read,
                         // and a later setup would reject it.
                         match owner_only_directory(&self.cargo_homes()) {
-                            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                            Err(Error::Io { source: e, .. })
+                                if e.kind() == io::ErrorKind::NotFound =>
+                            {
                                 return Err(Error::NotInstalled("Cargo home".into()));
                             }
                             result => result?,
@@ -367,7 +375,10 @@ impl UserStore {
                                 return Err(Error::UnsafePath);
                             }
                             Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                                return Err(e.into());
+                                return Err(crate::Error::Io {
+                                    operation: "activate",
+                                    source: e,
+                                });
                             }
                             _ => {}
                         }
@@ -411,7 +422,9 @@ impl UserStore {
     pub(crate) fn sealed_trees(&self, env: &EnvKey) -> Result<Option<BTreeSet<String>>, Error> {
         let bytes = match read_bounded(&self.env_dir(env).join("seal.json")) {
             Ok(bytes) => bytes,
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(Error::Io { source: e, .. }) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
             Err(e) => return Err(e),
         };
         let seal: EnvSeal = serde_json::from_slice(&bytes)?;
@@ -498,7 +511,9 @@ impl UserStore {
         let dir = self.tree_dir(&id.key);
         let bytes = match read_bounded(&dir.join("seal.json")) {
             Ok(bytes) => bytes,
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(Error::Io { source: e, .. }) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
             Err(Error::UnsafePath) => return Ok(None),
             Err(e) => return Err(e),
         };
@@ -511,7 +526,7 @@ impl UserStore {
         match real_directory(&dir.join("root")) {
             Ok(()) => Ok(Some(seal)),
             Err(Error::UnsafePath) => Ok(None),
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(Error::Io { source: e, .. }) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -526,7 +541,9 @@ impl UserStore {
     ) -> Result<Option<(Selection, Option<String>)>, Error> {
         let bytes = match read_bounded(&dir.join("seal.json")) {
             Ok(bytes) => bytes,
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(Error::Io { source: e, .. }) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
             Err(Error::UnsafePath) => return Ok(None),
             Err(e) => return Err(e),
         };
@@ -542,7 +559,7 @@ impl UserStore {
         match real_directory(&dir.join("bin")) {
             Ok(()) => Ok(Some((selection, seal.launcher_sha256))),
             Err(Error::UnsafePath) => Ok(None),
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(Error::Io { source: e, .. }) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -573,15 +590,25 @@ impl UserStore {
                 match check_shim(&bin.join(&name), shim, launcher) {
                     Ok(true) => {}
                     Ok(false) => return Ok(false),
-                    Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                    Err(Error::Io { source: e, .. }) if e.kind() == io::ErrorKind::NotFound => {
+                        return Ok(false);
+                    }
                     Err(e) => return Err(e),
                 }
                 expected.insert(name);
             }
         }
-        let actual = fs::read_dir(bin)?
+        let actual = fs::read_dir(bin)
+            .map_err(|source| crate::Error::Io {
+                operation: "env_bin_matches",
+                source,
+            })?
             .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<BTreeSet<_>, io::Error>>()?;
+            .collect::<Result<BTreeSet<_>, io::Error>>()
+            .map_err(|source| crate::Error::Io {
+                operation: "env_bin_matches",
+                source,
+            })?;
         Ok(actual == expected)
     }
 
@@ -843,13 +870,23 @@ pub(crate) fn replace_link(link: &Path, target: &Path, directory: &Path) -> Resu
             return std::os::windows::fs::symlink_dir(target, path);
             #[cfg(not(any(unix, windows)))]
             return Err(io::Error::from(io::ErrorKind::Unsupported));
+        })
+        .map_err(|source| crate::Error::Io {
+            operation: "replace_link",
+            source,
         })?;
     // A Windows directory link cannot be renamed over; remove it first.
     #[cfg(windows)]
     if fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink()) {
-        fs::remove_dir(link)?;
+        fs::remove_dir(link).map_err(|source| crate::Error::Io {
+            operation: "replace_link",
+            source,
+        })?;
     }
-    staged.persist(link).map_err(|e| Error::Io(e.error))?;
+    staged.persist(link).map_err(|e| Error::Io {
+        operation: "persist_link",
+        source: e.error,
+    })?;
     sync_directory(parent)
 }
 
@@ -867,7 +904,10 @@ fn publish(
     sync_tree(staged.path())?;
     if replace && fs::symlink_metadata(target).is_ok() {
         let trash = staging(tmp, "trash-")?.keep();
-        fs::rename(target, trash.join("entry"))?;
+        fs::rename(target, trash.join("entry")).map_err(|source| crate::Error::Io {
+            operation: "publish",
+            source,
+        })?;
         let _ = fs::remove_dir_all(&trash);
     }
     match fs::rename(staged.path(), target) {
@@ -877,7 +917,10 @@ fn publish(
             sync_directory(target.parent().ok_or(Error::UnsafePath)?)
         }
         Err(_) if published()? => Ok(()),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(crate::Error::Io {
+            operation: "publish",
+            source: e,
+        }),
     }
 }
 
@@ -889,7 +932,10 @@ pub(crate) fn staging(tmp: &Path, prefix: &str) -> Result<tempfile::TempDir, Err
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    Ok(builder.tempdir_in(tmp)?)
+    builder.tempdir_in(tmp).map_err(|source| crate::Error::Io {
+        operation: "staging",
+        source,
+    })
 }
 
 /// Exactly what an environment's `bin` entry must be.
@@ -915,13 +961,21 @@ fn make_shim(path: &Path, shim: Shim) -> Result<(), Error> {
         #[cfg(not(windows))]
         Shim::Link(target) => {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(&target, path)?;
+            std::os::unix::fs::symlink(&target, path).map_err(|source| crate::Error::Io {
+                operation: "make_shim",
+                source,
+            })?;
             #[cfg(not(unix))]
             let _ = (target, path);
             Ok(())
         }
         #[cfg(windows)]
-        Shim::HardLink(target) => Ok(fs::hard_link(target, path)?),
+        Shim::HardLink(target) => fs::hard_link(target, path)
+            .map_err(|source| crate::Error::Io {
+                operation: "make_shim",
+                source,
+            })
+            .map(|_| ()),
         Shim::Launcher(target) => {
             let launcher = [launcher::PROGRAM, &launcher::trailer::encode(&target)].concat();
             make_shim(path, Shim::Script(launcher))
@@ -931,12 +985,25 @@ fn make_shim(path: &Path, shim: Shim) -> Result<(), Error> {
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(path)?
-                .write_all(&bytes)?;
+                .open(path)
+                .map_err(|source| crate::Error::Io {
+                    operation: "make_shim",
+                    source,
+                })?
+                .write_all(&bytes)
+                .map_err(|source| crate::Error::Io {
+                    operation: "make_shim",
+                    source,
+                })?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o555))?;
+                fs::set_permissions(path, fs::Permissions::from_mode(0o555)).map_err(|source| {
+                    crate::Error::Io {
+                        operation: "make_shim",
+                        source,
+                    }
+                })?;
             }
             Ok(())
         }
@@ -944,7 +1011,10 @@ fn make_shim(path: &Path, shim: Shim) -> Result<(), Error> {
 }
 
 fn check_shim(path: &Path, shim: Shim, launcher: Option<&str>) -> Result<bool, Error> {
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata = fs::symlink_metadata(path).map_err(|source| crate::Error::Io {
+        operation: "check_shim",
+        source,
+    })?;
     // A hard link shares its tree file's descriptor, so this also covers
     // the bytes it runs. A launcher's target is checked the same way below.
     #[cfg(windows)]
@@ -960,27 +1030,53 @@ fn check_shim(path: &Path, shim: Shim, launcher: Option<&str>) -> Result<bool, E
     let regular = store_file(path, &metadata);
     Ok(match shim {
         #[cfg(not(windows))]
-        Shim::Link(target) => metadata.file_type().is_symlink() && fs::read_link(path)? == target,
+        Shim::Link(target) => {
+            metadata.file_type().is_symlink()
+                && fs::read_link(path).map_err(|source| crate::Error::Io {
+                    operation: "check_shim",
+                    source,
+                })? == target
+        }
         #[cfg(windows)]
-        Shim::HardLink(target) => regular && same_file::is_same_file(path, target)?,
+        Shim::HardLink(target) => {
+            regular
+                && same_file::is_same_file(path, target).map_err(|source| crate::Error::Io {
+                    operation: "check_shim",
+                    source,
+                })?
+        }
         // Any program the seal vouches for, then exactly this trailer.
         Shim::Launcher(target) => {
-            let file = fs::read(path)?;
+            let file = fs::read(path).map_err(|source| crate::Error::Io {
+                operation: "check_shim",
+                source,
+            })?;
             let program = file.strip_suffix(&launcher::trailer::encode(&target)[..]);
             regular
-                && store_file(Path::new(&target), &fs::symlink_metadata(&target)?)
+                && store_file(
+                    Path::new(&target),
+                    &fs::symlink_metadata(&target).map_err(|source| crate::Error::Io {
+                        operation: "check_shim",
+                        source,
+                    })?,
+                )
                 && program.is_some_and(|program| Some(&*sha256_hex(program)) == launcher)
         }
         Shim::Script(bytes) => {
-            regular && fs::read(path)? == bytes && {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    metadata.permissions().mode() & 0o100 != 0
+            regular
+                && fs::read(path).map_err(|source| crate::Error::Io {
+                    operation: "check_shim",
+                    source,
+                })? == bytes
+                && {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        metadata.permissions().mode() & 0o100 != 0
+                    }
+                    #[cfg(not(unix))]
+                    true
                 }
-                #[cfg(not(unix))]
-                true
-            }
         }
     })
 }

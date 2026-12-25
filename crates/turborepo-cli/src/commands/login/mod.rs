@@ -24,7 +24,7 @@ pub enum Error {
     #[error("The provided credentials do not have cache access. Please double check them.")]
     NoCacheAccess,
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(turbopath::IoError),
     #[error(transparent)]
     SerdeJson(#[from] serde_json::Error),
     #[error(transparent)]

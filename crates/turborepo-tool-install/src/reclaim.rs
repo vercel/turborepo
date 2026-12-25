@@ -103,10 +103,18 @@ fn entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(crate::Error::Io {
+                operation: "entries",
+                source: e,
+            });
+        }
     };
     for entry in read {
-        let entry = entry?;
+        let entry = entry.map_err(|source| crate::Error::Io {
+            operation: "entries",
+            source,
+        })?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -114,7 +122,13 @@ fn entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
             || !name
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            || !entry.file_type()?.is_dir()
+            || !entry
+                .file_type()
+                .map_err(|source| crate::Error::Io {
+                    operation: "entries",
+                    source,
+                })?
+                .is_dir()
         {
             continue;
         }
@@ -129,11 +143,20 @@ fn staging_entries(dir: &Path) -> Result<Vec<PathBuf>, Error> {
     let read = match fs::read_dir(dir) {
         Ok(read) => read,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(crate::Error::Io {
+                operation: "staging_entries",
+                source: e,
+            });
+        }
     };
     let mut found = read
         .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, io::Error>>()?;
+        .collect::<Result<Vec<_>, io::Error>>()
+        .map_err(|source| crate::Error::Io {
+            operation: "staging_entries",
+            source,
+        })?;
     found.sort();
     Ok(found)
 }

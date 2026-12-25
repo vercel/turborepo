@@ -67,8 +67,8 @@ pub fn underlying_lockfile_manager(repo_root: &AbsoluteSystemPath) -> LockfileFo
 mod tests {
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_errors::Spanned;
     use turborepo_package_manager::Family;
+    use turborepo_spanned::Spanned;
 
     use super::*;
     use crate::{

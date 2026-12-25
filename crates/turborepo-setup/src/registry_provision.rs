@@ -53,7 +53,11 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("registry package staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 const PACKAGE_LIMIT: usize = 64 * 1024 * 1024;
@@ -446,7 +450,12 @@ pub(crate) fn locked_parts<'a>(
 
 /// SHA-256/SHA-512 of modern Yarn's verified single-file bundle.
 fn bundle_digests(tree: &ExtractedArtifact) -> Result<(String, String), Error> {
-    let bundle = fs::read(tree.root_path().join("bin/yarn.js"))?;
+    let bundle = fs::read(tree.root_path().join("bin/yarn.js")).map_err(|source| {
+        crate::registry_provision::Error::Io {
+            operation: "bundle_digests",
+            source,
+        }
+    })?;
     Ok((
         hex::encode(Sha256::digest(&bundle)),
         hex::encode(Sha512::digest(&bundle)),
@@ -489,7 +498,15 @@ fn extract_wrapper(bytes: &VerifiedArtifact, version: &str) -> Result<ExtractedA
         return Err(Error::InvalidPackage);
     }
     for location in NATIVE_LOCATIONS {
-        if tree.root_path().join(location).try_exists()? {
+        if tree
+            .root_path()
+            .join(location)
+            .try_exists()
+            .map_err(|source| crate::registry_provision::Error::Io {
+                operation: "extract_wrapper",
+                source,
+            })?
+        {
             return Err(Error::InvalidPackage);
         }
     }
@@ -525,11 +542,24 @@ fn extract_package(
         },
     )?;
     let package_path = tree.root_path().join("package.json");
-    if fs::metadata(&package_path)?.len() > MAX_METADATA_BYTES as u64 {
+    if fs::metadata(&package_path)
+        .map_err(|source| crate::registry_provision::Error::Io {
+            operation: "extract_package",
+            source,
+        })?
+        .len()
+        > MAX_METADATA_BYTES as u64
+    {
         return Err(Error::InvalidPackage);
     }
     let UniqueJson(package) =
-        serde_json::from_slice(&fs::read(package_path)?).map_err(|_| Error::InvalidPackage)?;
+        serde_json::from_slice(&fs::read(package_path).map_err(|source| {
+            crate::registry_provision::Error::Io {
+                operation: "extract_package",
+                source,
+            }
+        })?)
+        .map_err(|_| Error::InvalidPackage)?;
     if package.get("name").and_then(|v| v.as_str()) != Some(name)
         || package.get("version").and_then(|v| v.as_str()) != Some(version)
     {
@@ -852,16 +882,41 @@ impl PreparedRegistry {
             return Err(turborepo_tool_install::Error::UnsupportedPlatform);
         }
         if tool != &self.tool
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
-            || fs::read_dir(destination)?.next().is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        move_tree(&self.tree.root_path(), destination)?;
+        move_tree(&self.tree.root_path(), destination).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })?;
         if let Some((native, binary)) = &self.native {
             let target = destination.join(NATIVE_BINARY);
-            fs::copy(native.root_path().join(binary), &target)?;
-            executable(&target)?;
+            fs::copy(native.root_path().join(binary), &target).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                }
+            })?;
+            executable(&target).map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            })?;
         }
         Ok(())
     }

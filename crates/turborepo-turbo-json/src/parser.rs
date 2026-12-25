@@ -14,7 +14,7 @@ use biome_json_parser::JsonParserOptions;
 use biome_json_syntax::TextRange;
 use miette::Diagnostic;
 use thiserror::Error;
-use turborepo_errors::{MAX_PARSE_DIAGNOSTICS, ParseDiagnostic, Spanned, WithMetadata};
+use turborepo_spanned::{MAX_PARSE_DIAGNOSTICS, ParseDiagnostic, Spanned, WithMetadata};
 use turborepo_task_id::TaskName;
 use turborepo_unescape::UnescapedString;
 
@@ -581,7 +581,7 @@ pub fn parse_turbo_json<T: Deserializable + WithMetadata>(
     text: &str,
     file_path: &str,
 ) -> Result<T, BiomeParseError> {
-    let (deserialized, errors) = turborepo_errors::json::deserialize_from_json_str::<T>(
+    let (deserialized, errors) = turborepo_spanned::json::deserialize_from_json_str::<T>(
         text,
         JsonParserOptions::default()
             .with_allow_comments()

@@ -484,7 +484,7 @@ impl fmt::Display for DependencyVersion<'_> {
 mod test {
     use test_case::test_case;
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
 
     use super::*;
     use crate::{

@@ -1,6 +1,6 @@
 //! Module for code related to "extends" behavior for task definitions
 
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_task_id::TaskName;
 
 use crate::{
@@ -116,7 +116,7 @@ impl FromIterator<TaskConfig> for TaskConfig {
 
 #[cfg(test)]
 mod test {
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
     use turborepo_types::{EnvMode, OutputLogsMode};
     use turborepo_unescape::UnescapedString;
 

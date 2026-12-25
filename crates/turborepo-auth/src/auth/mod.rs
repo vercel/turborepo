@@ -176,7 +176,10 @@ pub enum AuthFileState {
 /// Classifies `turborepo/auth.json` in one read so callers distinguish an
 /// explicit logout (`{}`) from a missing, truncated, or malformed file.
 pub fn read_auth_file_state(path: &AbsoluteSystemPath) -> Result<AuthFileState, Error> {
-    let Some(contents) = path.read_existing_to_string()? else {
+    let Some(contents) = path.read_existing_to_string().map_err(|source| {
+        crate::error::Error::Io(turbopath::IoError::new("read_auth_file_state", source))
+    })?
+    else {
         return Ok(AuthFileState::AbsentOrInvalid);
     };
     if contents.trim().is_empty() {

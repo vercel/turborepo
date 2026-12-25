@@ -209,7 +209,10 @@ fn read_root_config(
     // Package configurations inherit a root, rather than defining one.
     let Some(contents) = config
         .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
-        .map_err(turborepo_turbo_json::Error::from)?
+        .map_err(|source| turborepo_turbo_json::Error::Io {
+            operation: "load_root_config",
+            source,
+        })?
     else {
         return Ok(None);
     };
