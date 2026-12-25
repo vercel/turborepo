@@ -1,0 +1,12 @@
+{
+  // Root schema comment
+  "$schema": "https://turborepo.dev/schema.json",
+  "tasks": {
+    // Build task comment
+    "build": {
+      "outputs": ["dist/**"] // build output
+    }
+  },
+  // Use the stream UI instead of the experimental one
+  "experimentalUI": false // keep this note
+}
