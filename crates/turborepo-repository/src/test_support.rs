@@ -35,7 +35,10 @@ impl StaticPackageDiscovery {
         Self::new(package_manager, Vec::new())
     }
 
-    pub fn from_workspace_paths<I>(package_manager: JsPackageManager, paths: I) -> Result<Self, Error>
+    pub fn from_workspace_paths<I>(
+        package_manager: JsPackageManager,
+        paths: I,
+    ) -> Result<Self, Error>
     where
         I: IntoIterator<Item = AbsoluteSystemPathBuf>,
     {
