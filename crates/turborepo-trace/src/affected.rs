@@ -488,11 +488,21 @@ pub(crate) fn collect_entries(
         }
     }
     for t in tests {
-        let fw = if t == "all" { None } else { Some(t.as_str()) };
-        if let Some(f) = fw
-            && !turborepo_trace_store::fw::GRAPH_FRAMEWORKS
+        if t == "all" {
+            for fw in crate::api::Framework::ALL
                 .iter()
-                .any(|(id, _)| *id == f)
+                .filter(|f| **f != crate::api::Framework::All)
+            {
+                for n in g.tests(Some(fw.as_str())) {
+                    set.insert(n);
+                }
+            }
+            continue;
+        }
+        let f = t.as_str();
+        if !turborepo_trace_store::fw::GRAPH_FRAMEWORKS
+            .iter()
+            .any(|(id, _)| *id == f)
         {
             bail!(
                 "unknown framework {f:?}: use one of {} or all",
@@ -503,7 +513,7 @@ pub(crate) fn collect_entries(
                     .join(", ")
             );
         }
-        for n in g.tests(fw) {
+        for n in g.tests(Some(f)) {
             set.insert(n);
         }
     }
@@ -1262,6 +1272,18 @@ fn affected(
         aopts.clone()
     };
 
+    #[cfg(feature = "rust")]
+    if !cmd.strict
+        && !cmd.no_refresh
+        && cmd
+            .tests
+            .iter()
+            .any(|t| matches!(t.as_str(), "cargo-test" | "all"))
+        && let Some(base) = git.as_ref()
+    {
+        crate::rustnames::scope_test_edits(&root, &engine, base, &mut cs);
+    }
+
     // 4. Entries and evaluation.
     let t_lock = t0.elapsed() - t_changes;
     let mut specs = cmd.entries.clone();
@@ -1281,7 +1303,9 @@ fn affected(
     let t_entries = t_entries0.elapsed();
     turborepo_trace_core::timing::mark("affected: entries");
     let t_eval0 = Instant::now();
-    // What was traced with each file: the mock calls.
+    // With a base revision, modified files that only reach entries through barrels
+    // whose names they don't provide are skipped (crate::barrel).
+    let relations = crate::barrel::Relations::new(engine.graph(), &root);
     let graph_facts = crate::barrel::GraphFacts {
         mock_files: &|| {
             g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, _| {
@@ -1308,8 +1332,13 @@ fn affected(
             })
         },
     };
-    // With a base revision, modified files that only reach entries through barrels
-    // whose names they don't provide are skipped (crate::barrel).
+    let source = crate::barrel::query_source(
+        engine.graph(),
+        &root,
+        &cs,
+        eval_opts.strict,
+        Some((&relations, graph_facts)),
+    );
     let outcome = crate::barrel::evaluate(
         &engine,
         &root,
@@ -1318,7 +1347,7 @@ fn affected(
         &eval_opts,
         git.as_ref(),
         None,
-        Some(graph_facts),
+        Some(&source),
     );
     // Erased-equal files and per-entry edge modes (crate::erase,
     // query::barrel::modes).
@@ -1507,6 +1536,8 @@ fn affected(
         {
             also = Some((&p.set, &mut p.named));
         }
+        let name_source = (!cmd.no_refresh && !aopts.strict && crate::barrel::enabled("BARRELS"))
+            .then_some(&source as &dyn turborepo_trace_graph::barrel::ModuleSource);
         let added = crate::names::apply(
             &g,
             &engine,
@@ -1519,6 +1550,7 @@ fn affected(
             also,
             &cmd.tests,
             graph_facts,
+            name_source,
         );
         if let Some(r) = alone.layer(&report) {
             crate::names::apply(
@@ -1533,6 +1565,7 @@ fn affected(
                 None,
                 &cmd.tests,
                 graph_facts,
+                name_source,
             );
         }
         format!(

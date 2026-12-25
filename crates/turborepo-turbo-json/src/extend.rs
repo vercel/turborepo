@@ -1,78 +1,78 @@
 //! Module for code related to "extends" behavior for task definitions
 
-use super::processed::{
-    ProcessedDependsOn, ProcessedEnv, ProcessedInputs, ProcessedOutputs, ProcessedPassThroughEnv,
-    ProcessedTags, ProcessedTaskDefinition, ProcessedWith,
+use turborepo_errors::Spanned;
+use turborepo_task_id::TaskName;
+
+use crate::{
+    TaskConfig,
+    processed::{Inheritable, ProcessedCommand, ProcessedInputs},
+    task_fields::{DependsOnEntry, EnvPattern, Glob},
 };
 
-/// Trait for types that can be merged with extends behavior
-trait Extendable {
-    /// Merges another instance into self.
-    /// If the other instance has `extends: true`, it extends the current value.
-    /// Otherwise, it replaces the current value.
-    fn extend(&mut self, other: Self);
+/// Merges one field of a `TaskConfig` when another definition is layered on
+/// top.
+pub(crate) trait MergeField {
+    fn merge_field(&mut self, other: Self);
 }
 
-/// Macro to handle the extend/replace logic for a field
-macro_rules! merge_field_vec {
-    ($self:ident, $other:ident, $field:ident) => {
-        if $other.extends {
-            $self.$field.extend($other.$field);
+impl<T> MergeField for Option<Spanned<T>> {
+    fn merge_field(&mut self, other: Self) {
+        if other.is_some() {
+            *self = other;
+        }
+    }
+}
+
+impl MergeField for Option<ProcessedCommand> {
+    fn merge_field(&mut self, other: Self) {
+        if other.is_some() {
+            *self = other;
+        }
+    }
+}
+
+impl<T: InheritableValue> MergeField for Option<Inheritable<T>> {
+    fn merge_field(&mut self, other: Self) {
+        let Some(other) = other else {
+            return;
+        };
+        let this = self.get_or_insert_with(Inheritable::default);
+        if other.extends {
+            this.value.inherit(other.value);
         } else {
-            $self.$field = $other.$field;
+            this.value = other.value;
         }
-    };
-}
-
-impl Extendable for ProcessedDependsOn {
-    fn extend(&mut self, other: Self) {
-        merge_field_vec!(self, other, deps);
-        self.extends = other.extends;
+        this.extends = other.extends;
     }
 }
 
-impl Extendable for ProcessedEnv {
-    fn extend(&mut self, other: Self) {
-        merge_field_vec!(self, other, vars);
-        // Sort and dedup for env vars
-        if other.extends {
-            self.vars.sort();
-            self.vars.dedup();
-        }
-        self.extends = other.extends;
+/// The payload of an `Inheritable` field when a child asks to extend it.
+pub(crate) trait InheritableValue: Default {
+    fn inherit(&mut self, other: Self);
+}
+
+/// One item of an inheritable list.
+pub(crate) trait InheritableItem: Sized {
+    fn inherit_items(this: &mut Vec<Self>, other: Vec<Self>) {
+        this.extend(other);
     }
 }
 
-impl Extendable for ProcessedTags {
-    fn extend(&mut self, other: Self) {
-        merge_field_vec!(self, other, labels);
-        self.extends = other.extends;
+impl<T: InheritableItem> InheritableValue for Vec<T> {
+    fn inherit(&mut self, other: Self) {
+        T::inherit_items(self, other);
     }
 }
 
-impl Extendable for ProcessedOutputs {
-    fn extend(&mut self, other: Self) {
-        merge_field_vec!(self, other, globs);
-        self.extends = other.extends;
-    }
-}
-
-impl Extendable for ProcessedPassThroughEnv {
-    fn extend(&mut self, other: Self) {
-        merge_field_vec!(self, other, vars);
-        // Sort and dedup for env vars
-        if other.extends {
-            self.vars.sort();
-            self.vars.dedup();
-        }
-        self.extends = other.extends;
-    }
-}
-
-impl Extendable for ProcessedWith {
-    fn extend(&mut self, other: Self) {
-        merge_field_vec!(self, other, tasks);
-        self.extends = other.extends;
+impl InheritableItem for String {}
+impl InheritableItem for Spanned<DependsOnEntry> {}
+impl InheritableItem for Glob {}
+impl InheritableItem for Spanned<TaskName<'static>> {}
+impl InheritableItem for EnvPattern {
+    fn inherit_items(this: &mut Vec<Self>, other: Vec<Self>) {
+        this.extend(other);
+        this.sort();
+        this.dedup();
     }
 }
 
@@ -85,132 +85,52 @@ impl ProcessedInputs {
     }
 }
 
-impl Extendable for ProcessedInputs {
-    fn extend(&mut self, other: Self) {
-        if other.extends {
-            // Appended globs would otherwise narrow an implicit "all files"
-            // parent down to just the child's globs.
-            self.default = self.includes_default_files() || other.default;
-            self.globs.extend(other.globs);
-            self.jit_globs.extend(other.jit_globs);
-            self.jit_default = self.jit_default || other.jit_default;
-            if other.dependency_outputs.is_some() {
-                self.dependency_outputs = other.dependency_outputs;
-            }
-            self.legacy_startup = self.legacy_startup || other.legacy_startup;
-            self.structured_startup = self.structured_startup || other.structured_startup;
-            self.structured_jit = self.structured_jit || other.structured_jit;
-            self.structured_dependency_outputs =
-                self.structured_dependency_outputs || other.structured_dependency_outputs;
-        } else {
-            self.globs = other.globs;
-            self.default = other.default;
-            self.jit_globs = other.jit_globs;
-            self.jit_default = other.jit_default;
+impl InheritableValue for ProcessedInputs {
+    fn inherit(&mut self, other: Self) {
+        // Appended globs would otherwise narrow an implicit "all files"
+        // parent down to just the child's globs.
+        self.default = self.includes_default_files() || other.default;
+        self.globs.extend(other.globs);
+        self.jit_globs.extend(other.jit_globs);
+        self.jit_default = self.jit_default || other.jit_default;
+        if other.dependency_outputs.is_some() {
             self.dependency_outputs = other.dependency_outputs;
-            self.legacy_startup = other.legacy_startup;
-            self.structured_startup = other.structured_startup;
-            self.structured_jit = other.structured_jit;
-            self.structured_dependency_outputs = other.structured_dependency_outputs;
         }
-        self.extends = other.extends;
+        self.legacy_startup = self.legacy_startup || other.legacy_startup;
+        self.structured_startup = self.structured_startup || other.structured_startup;
+        self.structured_jit = self.structured_jit || other.structured_jit;
+        self.structured_dependency_outputs =
+            self.structured_dependency_outputs || other.structured_dependency_outputs;
     }
 }
 
-impl FromIterator<ProcessedTaskDefinition> for ProcessedTaskDefinition {
-    fn from_iter<T: IntoIterator<Item = ProcessedTaskDefinition>>(iter: T) -> Self {
+impl FromIterator<TaskConfig> for TaskConfig {
+    fn from_iter<T: IntoIterator<Item = TaskConfig>>(iter: T) -> Self {
         iter.into_iter()
-            .fold(ProcessedTaskDefinition::default(), |mut def, other| {
+            .fold(TaskConfig::default(), |mut def, other| {
                 def.merge(other);
                 def
             })
     }
 }
 
-macro_rules! set_field {
-    ($this:ident, $other:ident, $field:ident) => {{
-        if let Some(field) = $other.$field {
-            $this.$field = field.into();
-        }
-    }};
-}
-
-macro_rules! merge_field {
-    ($this:ident, $other:ident, $field:ident) => {{
-        if let Some(other_field) = $other.$field {
-            match &mut $this.$field {
-                Some(self_field) => {
-                    // Merge using the Mergeable trait
-                    self_field.extend(other_field);
-                }
-                None => {
-                    // No existing value, just set it
-                    $this.$field = Some(other_field);
-                }
-            }
-        }
-    }};
-}
-
-impl ProcessedTaskDefinition {
-    // Merges another ProcessedTaskDefinition into this one
-    // Array fields use the Mergeable trait to handle extends behavior
-    pub fn merge(&mut self, other: ProcessedTaskDefinition) {
-        // Array fields that support extends behavior
-        merge_field!(self, other, outputs);
-        merge_field!(self, other, depends_on);
-        // Unlike other array fields, omitted `inputs` is not empty: it means
-        // every package file, which `$TURBO_EXTENDS$` must append to.
-        if let Some(other_inputs) = other.inputs {
-            self.inputs
-                .get_or_insert_with(ProcessedInputs::default)
-                .extend(other_inputs);
-        }
-        merge_field!(self, other, env);
-        merge_field!(self, other, pass_through_env);
-        merge_field!(self, other, with);
-        merge_field!(self, other, tags);
-
-        // Non-array fields that are simply replaced
-        let other_has_range = other.cache.as_ref().is_some_and(|c| c.range.is_some());
-        let self_does_not_have_range = self.cache.as_ref().is_some_and(|c| c.range.is_none());
-
-        if other.cache.is_some()
-            // If other has range info and we're missing it, carry it over
-            || (other_has_range && self_does_not_have_range)
-        {
-            self.cache = other.cache;
-        }
-        set_field!(self, other, description);
-        set_field!(self, other, output_logs);
-        set_field!(self, other, persistent);
-        set_field!(self, other, interruptible);
-        set_field!(self, other, interactive);
-        set_field!(self, other, env_mode);
-        set_field!(self, other, experimental_ci);
-        // A command is atomic: the most specific definition's whole value
-        // wins (array, opt-out, or map — maps never deep-merge, and
-        // `$TURBO_EXTENDS$` is rejected at processing time).
-        set_field!(self, other, command);
-    }
-}
-
 #[cfg(test)]
 mod test {
     use turborepo_errors::Spanned;
-    use turborepo_types::OutputLogsMode;
+    use turborepo_types::{EnvMode, OutputLogsMode};
     use turborepo_unescape::UnescapedString;
 
     use super::*;
     use crate::{
+        HasConfigBeyondExtends, RawTaskDefinition,
         future_flags::FutureFlags,
-        processed::{ProcessedEnv, ProcessedInputs, ProcessedOutputs},
+        processed::{Inheritable, ProcessedInputs},
         task_fields::{DependsOnEntry, EnvPattern, Glob},
     };
 
     // Shared test fixtures
-    fn create_base_task() -> ProcessedTaskDefinition {
-        ProcessedTaskDefinition {
+    fn create_base_task() -> TaskConfig {
+        TaskConfig {
             tags: None,
             extends: None,
             description: None,
@@ -237,8 +157,8 @@ mod test {
         }
     }
 
-    fn create_override_task() -> ProcessedTaskDefinition {
-        ProcessedTaskDefinition {
+    fn create_override_task() -> TaskConfig {
+        TaskConfig {
             tags: None,
             extends: None,
             description: None,
@@ -265,8 +185,8 @@ mod test {
         }
     }
 
-    fn create_partial_task() -> ProcessedTaskDefinition {
-        ProcessedTaskDefinition {
+    fn create_partial_task() -> TaskConfig {
+        TaskConfig {
             tags: None,
             extends: None,
             description: None,
@@ -287,9 +207,9 @@ mod test {
         }
     }
 
-    fn outputs(globs: &[&str]) -> ProcessedOutputs {
-        ProcessedOutputs {
-            globs: globs
+    fn outputs(globs: &[&str]) -> Inheritable<Vec<Glob>> {
+        Inheritable {
+            value: globs
                 .iter()
                 .map(|glob| {
                     Glob::parse_output(Spanned::new(UnescapedString::from(glob.to_string())))
@@ -300,10 +220,14 @@ mod test {
         }
     }
 
-    fn env(vars: &[&str]) -> ProcessedEnv {
-        ProcessedEnv {
-            vars: vars.iter().map(|var| EnvPattern::from(*var)).collect(),
-            extends: false,
+    fn env(vars: &[&str]) -> Inheritable<Vec<EnvPattern>> {
+        env_with(vars, false)
+    }
+
+    fn env_with(vars: &[&str], extends: bool) -> Inheritable<Vec<EnvPattern>> {
+        Inheritable {
+            value: vars.iter().map(|var| EnvPattern::from(*var)).collect(),
+            extends,
         }
     }
 
@@ -422,7 +346,7 @@ mod test {
         let third = create_override_task();
 
         let tasks = vec![first.clone(), second.clone(), third.clone()];
-        let result: ProcessedTaskDefinition = tasks.into_iter().collect();
+        let result: TaskConfig = tasks.into_iter().collect();
 
         // Fields present in the last task (third) should take priority
         assert_eq!(result.cache, third.cache);
@@ -432,21 +356,17 @@ mod test {
         assert_eq!(result.env, third.env);
         assert_eq!(result.output_logs, third.output_logs);
         assert_eq!(result.interruptible, third.interruptible);
-
-        // Fields only present in earlier tasks should be preserved if not
-        // overridden (none in this case since third task overrides all
-        // fields that first task had)
     }
 
     #[test]
     fn test_from_iter_combines_across_multiple_tasks() {
-        let first = ProcessedTaskDefinition {
+        let first = TaskConfig {
             cache: Some(Spanned::new(true)),
             outputs: Some(outputs(&["dist/**"])),
             ..Default::default()
         };
 
-        let second = ProcessedTaskDefinition {
+        let second = TaskConfig {
             persistent: Some(Spanned::new(false)),
             inputs: Some(
                 ProcessedInputs::new_legacy(
@@ -458,7 +378,7 @@ mod test {
             ..Default::default()
         };
 
-        let third = ProcessedTaskDefinition {
+        let third = TaskConfig {
             env: Some(env(&["NODE_ENV"])),
             output_logs: Some(Spanned::new(OutputLogsMode::Full)),
             // Override cache from first task
@@ -467,7 +387,7 @@ mod test {
         };
 
         let tasks = vec![first.clone(), second.clone(), third.clone()];
-        let result: ProcessedTaskDefinition = tasks.into_iter().collect();
+        let result: TaskConfig = tasks.into_iter().collect();
 
         // Last task's cache should override first task's cache
         assert_eq!(result.cache, third.cache);
@@ -486,129 +406,108 @@ mod test {
 
     #[test]
     fn test_from_iter_empty_iterator() {
-        let empty_vec: Vec<ProcessedTaskDefinition> = vec![];
-        let result: ProcessedTaskDefinition = empty_vec.into_iter().collect();
+        let empty_vec: Vec<TaskConfig> = vec![];
+        let result: TaskConfig = empty_vec.into_iter().collect();
 
         // Should be equivalent to default
-        assert_eq!(result, ProcessedTaskDefinition::default());
+        assert_eq!(result, TaskConfig::default());
     }
 
     #[test]
     fn test_from_iter_single_task() {
         let single_task = create_base_task();
         let tasks = vec![single_task.clone()];
-        let result: ProcessedTaskDefinition = tasks.into_iter().collect();
+        let result: TaskConfig = tasks.into_iter().collect();
 
         assert_eq!(result, single_task);
     }
 
     // Reusable fixtures for array fields
-    fn env_base() -> ProcessedEnv {
-        ProcessedEnv {
-            vars: vec![EnvPattern::from("BASE_ENV")],
+    fn env_base() -> Inheritable<Vec<EnvPattern>> {
+        env_with(&["BASE_ENV"], false)
+    }
+
+    fn env_override() -> Inheritable<Vec<EnvPattern>> {
+        env_with(&["OVERRIDE_ENV"], false)
+    }
+
+    fn env_extending() -> Inheritable<Vec<EnvPattern>> {
+        env_with(&["OVERRIDE_ENV"], true)
+    }
+
+    fn deps_base() -> Inheritable<Vec<Spanned<DependsOnEntry>>> {
+        Inheritable {
+            value: vec![dep("build")],
             extends: false,
         }
     }
 
-    fn env_override() -> ProcessedEnv {
-        ProcessedEnv {
-            vars: vec![EnvPattern::from("OVERRIDE_ENV")],
+    fn deps_test() -> Inheritable<Vec<Spanned<DependsOnEntry>>> {
+        Inheritable {
+            value: vec![dep("test")],
             extends: false,
         }
     }
 
-    fn env_extending() -> ProcessedEnv {
-        ProcessedEnv {
-            vars: vec![EnvPattern::from("OVERRIDE_ENV")],
+    fn deps_extending() -> Inheritable<Vec<Spanned<DependsOnEntry>>> {
+        Inheritable {
+            value: vec![dep("test")],
             extends: true,
         }
     }
 
-    fn deps_base() -> ProcessedDependsOn {
-        ProcessedDependsOn {
-            deps: vec![dep("build")],
-            extends: false,
-        }
-    }
-
-    fn deps_test() -> ProcessedDependsOn {
-        ProcessedDependsOn {
-            deps: vec![dep("test")],
-            extends: false,
-        }
-    }
-
-    fn deps_extending() -> ProcessedDependsOn {
-        ProcessedDependsOn {
-            deps: vec![dep("test")],
-            extends: true,
-        }
-    }
-
-    fn with_task1() -> ProcessedWith {
+    fn with_task1() -> Inheritable<Vec<Spanned<turborepo_task_id::TaskName<'static>>>> {
         use turborepo_task_id::TaskName;
-        ProcessedWith {
-            tasks: vec![Spanned::new(TaskName::from("task1"))],
+        Inheritable {
+            value: vec![Spanned::new(TaskName::from("task1"))],
             extends: false,
         }
     }
 
-    fn with_task2_extending() -> ProcessedWith {
+    fn with_task2_extending() -> Inheritable<Vec<Spanned<turborepo_task_id::TaskName<'static>>>> {
         use turborepo_task_id::TaskName;
-        ProcessedWith {
-            tasks: vec![Spanned::new(TaskName::from("task2"))],
+        Inheritable {
+            value: vec![Spanned::new(TaskName::from("task2"))],
             extends: true,
         }
     }
 
-    fn with_task3() -> ProcessedWith {
+    fn with_task3() -> Inheritable<Vec<Spanned<turborepo_task_id::TaskName<'static>>>> {
         use turborepo_task_id::TaskName;
-        ProcessedWith {
-            tasks: vec![Spanned::new(TaskName::from("task3"))],
+        Inheritable {
+            value: vec![Spanned::new(TaskName::from("task3"))],
             extends: false,
         }
     }
 
-    fn inputs_base() -> ProcessedInputs {
-        ProcessedInputs {
-            globs: vec![],
-            default: false,
-            jit_globs: vec![],
-            jit_default: false,
-            dependency_outputs: None,
-            legacy_startup: false,
-            structured_startup: false,
-            structured_jit: false,
-            structured_dependency_outputs: false,
+    fn inputs_base() -> Inheritable<ProcessedInputs> {
+        Inheritable {
+            value: ProcessedInputs::default(),
             extends: false,
         }
     }
 
-    fn inputs_extending_with_default() -> ProcessedInputs {
-        ProcessedInputs {
-            globs: vec![],
-            default: true,
-            jit_globs: vec![],
-            jit_default: false,
-            dependency_outputs: None,
-            legacy_startup: true,
-            structured_startup: false,
-            structured_jit: false,
-            structured_dependency_outputs: false,
+    fn inputs_extending_with_default() -> Inheritable<ProcessedInputs> {
+        Inheritable {
+            value: ProcessedInputs {
+                default: true,
+                legacy_startup: true,
+                ..Default::default()
+            },
             extends: true,
         }
     }
 
-    fn outputs_base() -> ProcessedOutputs {
-        ProcessedOutputs {
-            globs: vec![],
+    fn outputs_base() -> Inheritable<Vec<Glob>> {
+        Inheritable {
+            value: vec![],
             extends: false,
         }
     }
 
-    fn outputs_extending() -> ProcessedOutputs {
-        ProcessedOutputs {
-            globs: vec![],
+    fn outputs_extending() -> Inheritable<Vec<Glob>> {
+        Inheritable {
+            value: vec![],
             extends: true,
         }
     }
@@ -617,29 +516,28 @@ mod test {
     fn test_merge_experimental_ci_package_overrides_root() {
         use turborepo_types::ExperimentalCIConfig;
 
-        let root = ProcessedTaskDefinition {
+        let root = TaskConfig {
             experimental_ci: Some(Spanned::new(ExperimentalCIConfig::Enabled(true))),
             ..Default::default()
         };
 
         // A package configuration without the key inherits the root value.
-        let package_without_key = ProcessedTaskDefinition {
+        let package_without_key = TaskConfig {
             cache: Some(Spanned::new(false)),
             ..Default::default()
         };
-        let result =
-            ProcessedTaskDefinition::from_iter(vec![root.clone(), package_without_key.clone()]);
+        let result = TaskConfig::from_iter(vec![root.clone(), package_without_key]);
         assert_eq!(result.experimental_ci, root.experimental_ci);
 
         // A package configuration with the key replaces the root value.
         let mut options = serde_json::Map::new();
         options.insert("provider".to_string(), serde_json::Value::from("github"));
         options.insert("attempts".to_string(), serde_json::Value::from(3));
-        let package_with_key = ProcessedTaskDefinition {
+        let package_with_key = TaskConfig {
             experimental_ci: Some(Spanned::new(ExperimentalCIConfig::Options(options.clone()))),
             ..Default::default()
         };
-        let result = ProcessedTaskDefinition::from_iter(vec![root, package_with_key]);
+        let result = TaskConfig::from_iter(vec![root, package_with_key]);
         assert_eq!(
             result.experimental_ci,
             Some(Spanned::new(ExperimentalCIConfig::Options(options)))
@@ -648,7 +546,7 @@ mod test {
 
     #[test]
     fn test_merge_with_extends_true() {
-        let mut base = ProcessedTaskDefinition {
+        let mut base = TaskConfig {
             inputs: Some(inputs_base()),
             outputs: Some(outputs_base()),
             env: Some(env_base()),
@@ -657,7 +555,7 @@ mod test {
             ..Default::default()
         };
 
-        let extending = ProcessedTaskDefinition {
+        let extending = TaskConfig {
             inputs: Some(inputs_extending_with_default()),
             outputs: Some(outputs_extending()),
             env: Some(env_extending()),
@@ -669,83 +567,114 @@ mod test {
         base.merge(extending);
 
         // Verify extends behavior
-        assert!(base.inputs.as_ref().unwrap().default); // OR'd
-        assert!(base.inputs.as_ref().unwrap().extends);
+        let inputs = base.inputs.as_ref().unwrap();
+        assert!(inputs.value.default); // OR'd
+        assert!(inputs.extends);
         assert_eq!(
-            base.env.as_ref().unwrap().vars,
+            base.env.as_ref().unwrap().value,
             vec![
                 EnvPattern::from("BASE_ENV"),
                 EnvPattern::from("OVERRIDE_ENV")
             ]
         );
-        assert_eq!(base.depends_on.as_ref().unwrap().deps.len(), 2);
-        assert_eq!(base.with.as_ref().unwrap().tasks.len(), 2);
+        assert_eq!(base.depends_on.as_ref().unwrap().value.len(), 2);
+        assert_eq!(base.with.as_ref().unwrap().value.len(), 2);
     }
 
-    fn inputs_extending_with_glob() -> ProcessedInputs {
-        ProcessedInputs {
-            globs: vec![Glob::parse_input(Spanned::new(UnescapedString::from("lib/**"))).unwrap()],
-            legacy_startup: true,
-            extends: true,
+    #[test]
+    fn test_extending_env_sorts_and_dedups() {
+        let mut base = TaskConfig {
+            env: Some(env_with(&["Z_ENV", "SHARED"], false)),
             ..Default::default()
+        };
+        base.merge(TaskConfig {
+            env: Some(env_with(&["A_ENV", "SHARED"], true)),
+            ..Default::default()
+        });
+        assert_eq!(
+            base.env.unwrap().value,
+            vec![
+                EnvPattern::from("A_ENV"),
+                EnvPattern::from("SHARED"),
+                EnvPattern::from("Z_ENV")
+            ]
+        );
+    }
+
+    fn inputs_extending_with_glob() -> Inheritable<ProcessedInputs> {
+        Inheritable {
+            value: ProcessedInputs {
+                globs: vec![
+                    Glob::parse_input(Spanned::new(UnescapedString::from("lib/**"))).unwrap(),
+                ],
+                legacy_startup: true,
+                ..Default::default()
+            },
+            extends: true,
         }
     }
 
     #[test]
     fn test_extending_omitted_inputs_keeps_default_files() {
-        let mut base = ProcessedTaskDefinition::default();
-        base.merge(ProcessedTaskDefinition {
+        let mut base = TaskConfig::default();
+        base.merge(TaskConfig {
             inputs: Some(inputs_extending_with_glob()),
             ..Default::default()
         });
 
         let inputs = base.inputs.unwrap();
-        assert!(inputs.default);
-        assert_eq!(inputs.globs.len(), 1);
+        assert!(inputs.value.default);
+        assert_eq!(inputs.value.globs.len(), 1);
     }
 
     #[test]
     fn test_extending_empty_inputs_keeps_default_files() {
-        let mut inputs = inputs_base();
-        inputs.extend(inputs_extending_with_glob());
-        assert!(inputs.default);
+        let mut inputs = Some(inputs_base());
+        MergeField::merge_field(&mut inputs, Some(inputs_extending_with_glob()));
+        assert!(inputs.unwrap().value.default);
     }
 
     #[test]
     fn test_extending_explicit_globs_does_not_add_default_files() {
-        let mut inputs = ProcessedInputs::new_legacy(
-            vec![Spanned::new(UnescapedString::from("src/**"))],
-            &FutureFlags::default(),
-        )
-        .unwrap();
-        inputs.extend(inputs_extending_with_glob());
-        assert!(!inputs.default);
-        assert_eq!(inputs.globs.len(), 2);
+        let mut inputs = Some(
+            ProcessedInputs::new_legacy(
+                vec![Spanned::new(UnescapedString::from("src/**"))],
+                &FutureFlags::default(),
+            )
+            .unwrap(),
+        );
+        MergeField::merge_field(&mut inputs, Some(inputs_extending_with_glob()));
+        let inputs = inputs.unwrap();
+        assert!(!inputs.value.default);
+        assert_eq!(inputs.value.globs.len(), 2);
     }
 
     #[test]
     fn test_extending_jit_only_inputs_does_not_add_default_files() {
-        let mut inputs = ProcessedInputs {
-            jit_globs: vec![
-                Glob::parse_input(Spanned::new(UnescapedString::from("gen/**"))).unwrap(),
-            ],
-            structured_jit: true,
-            ..Default::default()
-        };
-        inputs.extend(inputs_extending_with_glob());
-        assert!(!inputs.default);
+        let mut inputs = Some(Inheritable {
+            value: ProcessedInputs {
+                jit_globs: vec![
+                    Glob::parse_input(Spanned::new(UnescapedString::from("gen/**"))).unwrap(),
+                ],
+                structured_jit: true,
+                ..Default::default()
+            },
+            extends: false,
+        });
+        MergeField::merge_field(&mut inputs, Some(inputs_extending_with_glob()));
+        assert!(!inputs.unwrap().value.default);
     }
 
     #[test]
     fn test_merge_with_extends_false() {
-        let mut base = ProcessedTaskDefinition {
+        let mut base = TaskConfig {
             env: Some(env_base()),
             depends_on: Some(deps_base()),
             with: Some(with_task1()),
             ..Default::default()
         };
 
-        let replacing = ProcessedTaskDefinition {
+        let replacing = TaskConfig {
             env: Some(env_override()),
             depends_on: Some(deps_test()),
             with: Some(with_task3()),
@@ -765,38 +694,74 @@ mod test {
         // Test that when chaining: base -> extending -> replacing
         // The final replacing task overrides everything, not extends
 
-        let base = ProcessedTaskDefinition {
+        let base = TaskConfig {
             depends_on: Some(deps_base()), // has "build"
             env: Some(env_base()),         // has "BASE_ENV"
             ..Default::default()
         };
 
         // Middle task extends the base
-        let extending = ProcessedTaskDefinition {
+        let extending = TaskConfig {
             depends_on: Some(deps_extending()), // has "test" with extends: true
             env: Some(env_extending()),         // has "OVERRIDE_ENV" with extends: true
             ..Default::default()
         };
 
         // Final task replaces (no extends)
-        let replacing = ProcessedTaskDefinition {
-            depends_on: Some(ProcessedDependsOn {
-                deps: vec![dep("lint")],
-                extends: false, // This should replace, not extend
+        let replacing = TaskConfig {
+            depends_on: Some(Inheritable {
+                value: vec![dep("lint")],
+                extends: false,
             }),
-            env: Some(ProcessedEnv {
-                vars: vec![EnvPattern::from("FINAL_ENV")],
-                extends: false, // This should replace, not extend
-            }),
+            env: Some(env_with(&["FINAL_ENV"], false)),
             ..Default::default()
         };
 
         // Apply the chain of merges
-        let result = ProcessedTaskDefinition::from_iter(vec![base, extending, replacing]);
+        let result = TaskConfig::from_iter(vec![base, extending, replacing]);
 
-        assert_eq!(result.depends_on.as_ref().unwrap().deps, vec![dep("lint")]);
+        assert_eq!(result.depends_on.as_ref().unwrap().value, vec![dep("lint")]);
 
         // Verify the extends flags are now false
         assert!(!result.depends_on.as_ref().unwrap().extends);
+    }
+
+    #[test]
+    fn test_description_and_env_mode_count_as_config_beyond_extends() {
+        let extends_only = TaskConfig {
+            extends: Some(Spanned::new(false)),
+            ..Default::default()
+        };
+        assert!(!extends_only.has_config_beyond_extends());
+
+        let described = TaskConfig {
+            description: Some(Spanned::new(UnescapedString::from("docs"))),
+            ..Default::default()
+        };
+        assert!(described.has_config_beyond_extends());
+
+        let env_mode = TaskConfig {
+            env_mode: Some(Spanned::new(EnvMode::Loose)),
+            ..Default::default()
+        };
+        assert!(env_mode.has_config_beyond_extends());
+
+        let raw_extends_only = RawTaskDefinition {
+            extends: Some(Spanned::new(false)),
+            ..Default::default()
+        };
+        assert!(!raw_extends_only.has_config_beyond_extends());
+
+        let raw_described = RawTaskDefinition {
+            description: Some(Spanned::new(UnescapedString::from("docs"))),
+            ..Default::default()
+        };
+        assert!(raw_described.has_config_beyond_extends());
+
+        let raw_env_mode = RawTaskDefinition {
+            env_mode: Some(Spanned::new(EnvMode::Loose)),
+            ..Default::default()
+        };
+        assert!(raw_env_mode.has_config_beyond_extends());
     }
 }

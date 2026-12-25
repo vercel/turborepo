@@ -36,8 +36,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use super::{
     config::{self, add_spec, as_str, entries, get, get_path, str_list, unknown},
@@ -1569,7 +1568,7 @@ impl Recognizer for Gqlgen {
 mod tests {
     use std::collections::BTreeMap;
 
-    use turborepo_trace_frameworks::fsx;
+    use turborepo_trace_core::fsx;
 
     use super::*;
     use crate::{

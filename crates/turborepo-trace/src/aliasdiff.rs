@@ -419,7 +419,7 @@ fn alias_edit(
             return Err("a config it loads may run dependencies through vite".to_owned());
         }
     }
-    let base = turborepo_trace_frameworks::fsx::with_contents(
+    let base = turborepo_trace_core::fsx::with_contents(
         vec![(abs.clone(), old.as_bytes().to_vec())],
         || fw.load(&abs),
     );

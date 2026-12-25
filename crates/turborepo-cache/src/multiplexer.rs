@@ -503,7 +503,6 @@ mod tests {
             },
             workers: 0,
             remote_cache_opts: Some(RemoteCacheOpts {
-                unused_team_id: Some("my-team".to_string()),
                 signature: false,
                 enforce_signature_key_length: false,
             }),

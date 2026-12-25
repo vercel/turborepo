@@ -20,7 +20,9 @@ use crate::{
     boundaries::BoundariesConfig,
     error::Error,
     future_flags::FutureFlags,
+    processed::{Inheritable, ProcessedCommand, ProcessedInputs},
     setup::{RawSetupPolicy, SetupPolicy},
+    task_fields::{DependsOnEntry, EnvPattern, Glob},
 };
 
 /// An object representing the task dependency graph of your project.
@@ -741,8 +743,15 @@ impl Serialize for RawCommand {
     }
 }
 
-macro_rules! raw_task_definition {
-    ($( $(#[$attr:meta])* $field:ident : $ty:ty ),+ $(,)?) => {
+macro_rules! task_definition {
+    (
+        $(#[$extends_attr:meta])*
+        extends: $extends_raw:ty => $extends_config:ty
+        $(,
+            $(#[$attr:meta])*
+            $field:ident: $raw_ty:ty => $config_ty:ty
+        )+ $(,)?
+    ) => {
         /// Configuration for a pipeline task.
         ///
         /// The name of a task that can be executed by turbo. If turbo finds a
@@ -755,11 +764,27 @@ macro_rules! raw_task_definition {
         #[ts(export, rename = "Pipeline")]
         #[deserializable(unknown_fields = "deny")]
         pub struct RawTaskDefinition {
-            $( $(#[$attr])* pub $field: $ty, )+
+            $(#[$extends_attr])*
+            pub extends: $extends_raw,
+            $(
+                $(#[$attr])*
+                pub $field: $raw_ty,
+            )+
+        }
+
+        /// A task definition after its keys are parsed, before inheritance is
+        /// resolved.
+        #[derive(Debug, Clone, PartialEq, Default)]
+        pub struct TaskConfig {
+            pub extends: $extends_config,
+            $(
+                pub $field: $config_ty,
+            )+
         }
 
         impl WithMetadata for RawTaskDefinition {
             fn add_text(&mut self, text: Arc<str>) {
+                self.extends.add_text(text.clone());
                 $( self.$field.add_text(text.clone()); )+
                 if let Some(depends_on) = &mut self.depends_on {
                     depends_on.value.add_text(text);
@@ -767,21 +792,45 @@ macro_rules! raw_task_definition {
             }
 
             fn add_path(&mut self, path: Arc<str>) {
+                self.extends.add_path(path.clone());
                 $( self.$field.add_path(path.clone()); )+
                 if let Some(depends_on) = &mut self.depends_on {
                     depends_on.value.add_path(path);
                 }
             }
         }
+
+        impl TaskConfig {
+            /// Merges `other` into `self`. Fields that recorded `$TURBO_EXTENDS$`
+            /// extend the inherited value; every other field replaces it.
+            pub fn merge(&mut self, other: TaskConfig) {
+                $( $crate::extend::MergeField::merge_field(
+                    &mut self.$field,
+                    other.$field,
+                ); )+
+            }
+        }
+
+        impl HasConfigBeyondExtends for RawTaskDefinition {
+            fn has_config_beyond_extends(&self) -> bool {
+                false $( || self.$field.is_some() )+
+            }
+        }
+
+        impl HasConfigBeyondExtends for TaskConfig {
+            fn has_config_beyond_extends(&self) -> bool {
+                false $( || self.$field.is_some() )+
+            }
+        }
     };
 }
 
-raw_task_definition! {
+task_definition! {
     // Internal field - excluded from schema
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     #[ts(skip)]
-    extends: Option<Spanned<bool>>,
+    extends: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// A human-readable description of what this task does.
     ///
@@ -789,14 +838,14 @@ raw_task_definition! {
     /// task execution or caching behavior.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    description: Option<Spanned<UnescapedString>>,
+    description: Option<Spanned<UnescapedString>> => Option<Spanned<UnescapedString>>,
 
     /// Arbitrary string labels for this task. Package configurations replace
     /// inherited tags by default; an empty array clears them. Include
     /// `$TURBO_EXTENDS$` to append labels to inherited tags.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    tags: Option<Vec<Spanned<UnescapedString>>>,
+    tags: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<String>>>,
 
     /// Whether or not to cache the outputs of the task.
     ///
@@ -806,7 +855,7 @@ raw_task_definition! {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#cache
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    cache: Option<Spanned<bool>>,
+    cache: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// The list of tasks that this task depends on.
     ///
@@ -818,7 +867,7 @@ raw_task_definition! {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#dependson
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    depends_on: Option<Spanned<Vec<Spanned<UnescapedString>>>>,
+    depends_on: Option<Spanned<Vec<Spanned<UnescapedString>>>> => Option<Inheritable<Vec<Spanned<DependsOnEntry>>>>,
 
     /// A list of environment variables that this task depends on.
     ///
@@ -829,7 +878,7 @@ raw_task_definition! {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#env
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    env: Option<Vec<Spanned<UnescapedString>>>,
+    env: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<EnvPattern>>>,
 
     /// The set of glob patterns to consider as inputs to this task.
     ///
@@ -841,7 +890,7 @@ raw_task_definition! {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#inputs
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    inputs: Option<Vec<Spanned<RawTaskInput>>>,
+    inputs: Option<Vec<Spanned<RawTaskInput>>> => Option<Inheritable<ProcessedInputs>>,
 
     /// An allowlist of environment variables that should be made available
     /// in this task's environment, but should not contribute to the task's
@@ -850,7 +899,7 @@ raw_task_definition! {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#passthroughenv
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pass_through_env: Option<Vec<Spanned<UnescapedString>>>,
+    pass_through_env: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<EnvPattern>>>,
 
     /// Indicates whether the task exits or not.
     ///
@@ -860,7 +909,7 @@ raw_task_definition! {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#persistent
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    persistent: Option<Spanned<bool>>,
+    persistent: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// Label a persistent task as interruptible to allow it to be restarted
     /// by `turbo watch`.
@@ -873,7 +922,7 @@ raw_task_definition! {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#interruptible
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    interruptible: Option<Spanned<bool>>,
+    interruptible: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// The set of glob patterns indicating a task's cacheable filesystem
     /// outputs.
@@ -886,14 +935,14 @@ raw_task_definition! {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#outputs
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    outputs: Option<Vec<Spanned<UnescapedString>>>,
+    outputs: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<Glob>>>,
 
     /// Output mode for the task.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/run#--output-logs-option
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    output_logs: Option<Spanned<OutputLogsMode>>,
+    output_logs: Option<Spanned<OutputLogsMode>> => Option<Spanned<OutputLogsMode>>,
 
     /// Mark a task as interactive allowing it to receive input from stdin.
     ///
@@ -903,13 +952,13 @@ raw_task_definition! {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#interactive
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    interactive: Option<Spanned<bool>>,
+    interactive: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     // Internal field - excluded from schema
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     #[ts(skip)]
-    env_mode: Option<Spanned<EnvMode>>,
+    env_mode: Option<Spanned<EnvMode>> => Option<Spanned<EnvMode>>,
 
     /// A list of tasks that will run alongside this task.
     ///
@@ -920,14 +969,14 @@ raw_task_definition! {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "with")]
     #[ts(optional)]
-    with: Option<Vec<Spanned<UnescapedString>>>,
+    with: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<Spanned<TaskName<'static>>>>>,
 
     #[serde(rename = "experimentalCI")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[deserializable(rename = "experimentalCI")]
     #[schemars(skip)]
     #[ts(skip)]
-    experimental_ci: Option<Spanned<ExperimentalCIConfig>>,
+    experimental_ci: Option<Spanned<ExperimentalCIConfig>> => Option<Spanned<ExperimentalCIConfig>>,
 
     /// The command this task runs, replacing the toolchain's own resolution
     /// (package.json scripts, Cargo verb tables). See [`RawCommand`].
@@ -936,26 +985,7 @@ raw_task_definition! {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     #[ts(skip)]
-    command: Option<Spanned<RawCommand>>,
-}
-
-impl HasConfigBeyondExtends for RawTaskDefinition {
-    fn has_config_beyond_extends(&self) -> bool {
-        self.tags.is_some()
-            || self.cache.is_some()
-            || self.depends_on.is_some()
-            || self.env.is_some()
-            || self.inputs.is_some()
-            || self.pass_through_env.is_some()
-            || self.persistent.is_some()
-            || self.interruptible.is_some()
-            || self.outputs.is_some()
-            || self.output_logs.is_some()
-            || self.interactive.is_some()
-            || self.with.is_some()
-            || self.experimental_ci.is_some()
-            || self.command.is_some()
-    }
+    command: Option<Spanned<RawCommand>> => Option<ProcessedCommand>,
 }
 
 impl RawTurboJson {

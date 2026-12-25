@@ -18,7 +18,6 @@
 #[path = "child/io.rs"]
 mod child_io;
 pub(crate) mod handle;
-#[cfg(unix)]
 pub(crate) mod process_scope;
 mod shutdown;
 mod state;

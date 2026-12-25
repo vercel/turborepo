@@ -7,51 +7,25 @@
 use turbopath::RelativeUnixPath;
 use turborepo_errors::Spanned;
 use turborepo_task_id::TaskName;
-use turborepo_types::{EnvMode, ExperimentalCIConfig, OutputLogsMode};
 use turborepo_unescape::UnescapedString;
 
 use crate::{
     error::Error,
     future_flags::FutureFlags,
-    raw::{RawCommand, RawStructuredInput, RawTaskDefinition, RawTaskInput},
+    raw::{RawCommand, RawStructuredInput, RawTaskDefinition, RawTaskInput, TaskConfig},
     task_fields::{
-        DependsOnEntry, EnvPattern, Glob, GlobField, TURBO_DEFAULT, TURBO_EXTENDS,
-        extract_turbo_extends, parse_depends_on, parse_env_patterns, parse_globs,
+        Glob, GlobField, TURBO_DEFAULT, TURBO_EXTENDS, extract_turbo_extends, parse_depends_on,
+        parse_env_patterns, parse_globs,
     },
     validator::TOPOLOGICAL_PIPELINE_DELIMITER,
 };
 
-/// Processed task tags with inheritance marker detection.
+/// A parsed value together with whether its source list contained
+/// `$TURBO_EXTENDS$`. When set, merging appends to the inherited value instead
+/// of replacing it.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct ProcessedTags {
-    pub labels: Vec<String>,
-    pub extends: bool,
-}
-
-impl ProcessedTags {
-    pub fn new(raw_tags: Vec<Spanned<UnescapedString>>, _future_flags: &FutureFlags) -> Self {
-        let (tags, extends) = extract_turbo_extends(raw_tags, |tag| tag.as_str() == TURBO_EXTENDS);
-        Self {
-            labels: tags
-                .into_iter()
-                .map(|tag| String::from(tag.into_inner()))
-                .collect(),
-            extends,
-        }
-    }
-}
-
-/// Processed depends_on field with DSL detection
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProcessedDependsOn {
-    pub deps: Vec<Spanned<DependsOnEntry>>,
-    pub extends: bool,
-}
-
-/// Processed env field with DSL detection
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProcessedEnv {
-    pub vars: Vec<EnvPattern>,
+pub struct Inheritable<T> {
+    pub value: T,
     pub extends: bool,
 }
 
@@ -67,7 +41,6 @@ pub struct ProcessedInputs {
     pub structured_startup: bool,
     pub structured_jit: bool,
     pub structured_dependency_outputs: bool,
-    pub extends: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,7 +53,7 @@ impl ProcessedInputs {
     pub fn new_legacy(
         raw_globs: Vec<Spanned<UnescapedString>>,
         future_flags: &FutureFlags,
-    ) -> Result<Self, Error> {
+    ) -> Result<Inheritable<Self>, Error> {
         Self::new(
             raw_globs
                 .into_iter()
@@ -93,7 +66,7 @@ impl ProcessedInputs {
     pub fn new(
         raw_inputs: Vec<Spanned<RawTaskInput>>,
         _future_flags: &FutureFlags,
-    ) -> Result<Self, Error> {
+    ) -> Result<Inheritable<Self>, Error> {
         let (processed_inputs, extends) = extract_turbo_extends(raw_inputs, |input| {
             matches!(
                 input,
@@ -176,16 +149,18 @@ impl ProcessedInputs {
             return Err(duplicate_startup_error(None));
         }
 
-        Ok(ProcessedInputs {
-            globs,
-            default,
-            jit_globs,
-            jit_default,
-            dependency_outputs,
-            legacy_startup,
-            structured_startup,
-            structured_jit,
-            structured_dependency_outputs,
+        Ok(Inheritable {
+            value: ProcessedInputs {
+                globs,
+                default,
+                jit_globs,
+                jit_default,
+                dependency_outputs,
+                legacy_startup,
+                structured_startup,
+                structured_jit,
+                structured_dependency_outputs,
+            },
             extends,
         })
     }
@@ -314,59 +289,28 @@ fn structured_input_error(span: &Spanned<()>, message: String) -> Error {
     }
 }
 
-/// Processed pass_through_env field with DSL detection
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProcessedPassThroughEnv {
-    pub vars: Vec<EnvPattern>,
-    pub extends: bool,
-}
+/// Parses the `with` list, rejecting topological prefixes and recording
+/// whether the list extends inherited siblings.
+pub(crate) fn parse_with(
+    raw_with: Vec<Spanned<UnescapedString>>,
+    _future_flags: &FutureFlags,
+) -> Result<Inheritable<Vec<Spanned<TaskName<'static>>>>, Error> {
+    let (processed_with, extends) =
+        extract_turbo_extends(raw_with, |task| task.as_str() == TURBO_EXTENDS);
 
-/// Processed outputs field with DSL detection
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct ProcessedOutputs {
-    pub globs: Vec<Glob>,
-    pub extends: bool,
-}
-
-impl ProcessedOutputs {
-    /// Resolves all globs with the given turbo_root path
-    pub fn resolve(&self, turbo_root_path: &RelativeUnixPath) -> Vec<String> {
-        self.globs
-            .iter()
-            .map(|glob| glob.resolve(turbo_root_path))
-            .collect()
-    }
-}
-
-/// Processed with field with DSL detection
-#[derive(Debug, Clone, PartialEq)]
-pub struct ProcessedWith {
-    pub tasks: Vec<Spanned<TaskName<'static>>>,
-    pub extends: bool,
-}
-
-impl ProcessedWith {
-    /// Creates a ProcessedWith, validating that siblings don't use topological
-    /// prefix and handling TURBO_EXTENDS if enabled
-    pub fn new(
-        raw_with: Vec<Spanned<UnescapedString>>,
-        _future_flags: &FutureFlags,
-    ) -> Result<Self, Error> {
-        let (processed_with, extends) =
-            extract_turbo_extends(raw_with, |task| task.as_str() == TURBO_EXTENDS);
-
-        // Validate that no sibling starts with TOPOLOGICAL_PIPELINE_DELIMITER (^)
-        let mut tasks = Vec::with_capacity(processed_with.len());
-        for sibling in processed_with {
-            if sibling.starts_with(TOPOLOGICAL_PIPELINE_DELIMITER) {
-                let (span, text) = sibling.span_and_text("turbo.json");
-                return Err(Error::InvalidTaskWith { span, text });
-            }
-            let (sibling, span) = sibling.split();
-            tasks.push(span.to(TaskName::from(String::from(sibling))));
+    let mut tasks = Vec::with_capacity(processed_with.len());
+    for sibling in processed_with {
+        if sibling.starts_with(TOPOLOGICAL_PIPELINE_DELIMITER) {
+            let (span, text) = sibling.span_and_text("turbo.json");
+            return Err(Error::InvalidTaskWith { span, text });
         }
-        Ok(ProcessedWith { tasks, extends })
+        let (sibling, span) = sibling.split();
+        tasks.push(span.to(TaskName::from(String::from(sibling))));
     }
+    Ok(Inheritable {
+        value: tasks,
+        extends,
+    })
 }
 
 /// The canonical toolchain ids accepted as `command` map keys, alongside
@@ -536,53 +480,45 @@ fn is_identifier(value: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Intermediate representation for task definitions with DSL processing
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct ProcessedTaskDefinition {
-    pub extends: Option<Spanned<bool>>,
-    pub description: Option<Spanned<UnescapedString>>,
-    pub tags: Option<ProcessedTags>,
-    pub cache: Option<Spanned<bool>>,
-    pub depends_on: Option<ProcessedDependsOn>,
-    pub env: Option<ProcessedEnv>,
-    pub inputs: Option<ProcessedInputs>,
-    pub pass_through_env: Option<ProcessedPassThroughEnv>,
-    pub persistent: Option<Spanned<bool>>,
-    pub interruptible: Option<Spanned<bool>>,
-    pub outputs: Option<ProcessedOutputs>,
-    pub output_logs: Option<Spanned<OutputLogsMode>>,
-    pub interactive: Option<Spanned<bool>>,
-    pub env_mode: Option<Spanned<EnvMode>>,
-    pub with: Option<ProcessedWith>,
-    pub experimental_ci: Option<Spanned<ExperimentalCIConfig>>,
-    pub command: Option<ProcessedCommand>,
-}
-
-impl ProcessedTaskDefinition {
+impl TaskConfig {
     /// Creates a processed task definition from raw task
     pub fn from_raw(
         raw_task: RawTaskDefinition,
         future_flags: &FutureFlags,
     ) -> Result<Self, Error> {
-        Ok(ProcessedTaskDefinition {
+        Ok(TaskConfig {
             extends: raw_task.extends,
             description: raw_task.description,
-            tags: raw_task
-                .tags
-                .map(|tags| ProcessedTags::new(tags, future_flags)),
+            tags: raw_task.tags.map(|tags| {
+                let (tags, extends) =
+                    extract_turbo_extends(tags, |tag| tag.as_str() == TURBO_EXTENDS);
+                Inheritable {
+                    value: tags
+                        .into_iter()
+                        .map(|tag| String::from(tag.into_inner()))
+                        .collect(),
+                    extends,
+                }
+            }),
             cache: raw_task.cache,
             depends_on: raw_task
                 .depends_on
                 .map(|deps| {
                     let (deps, extends) = parse_depends_on(deps.into_inner())?;
-                    Ok::<_, Error>(ProcessedDependsOn { deps, extends })
+                    Ok::<_, Error>(Inheritable {
+                        value: deps,
+                        extends,
+                    })
                 })
                 .transpose()?,
             env: raw_task
                 .env
                 .map(|env| {
                     let (vars, extends) = parse_env_patterns(env, "env")?;
-                    Ok::<_, Error>(ProcessedEnv { vars, extends })
+                    Ok::<_, Error>(Inheritable {
+                        value: vars,
+                        extends,
+                    })
                 })
                 .transpose()?,
             inputs: raw_task
@@ -593,7 +529,10 @@ impl ProcessedTaskDefinition {
                 .pass_through_env
                 .map(|env| {
                     let (vars, extends) = parse_env_patterns(env, "passThroughEnv")?;
-                    Ok::<_, Error>(ProcessedPassThroughEnv { vars, extends })
+                    Ok::<_, Error>(Inheritable {
+                        value: vars,
+                        extends,
+                    })
                 })
                 .transpose()?,
             persistent: raw_task.persistent,
@@ -602,7 +541,10 @@ impl ProcessedTaskDefinition {
                 .outputs
                 .map(|outputs| {
                     let (globs, extends) = parse_globs(outputs, GlobField::Outputs)?;
-                    Ok::<_, Error>(ProcessedOutputs { globs, extends })
+                    Ok::<_, Error>(Inheritable {
+                        value: globs,
+                        extends,
+                    })
                 })
                 .transpose()?,
             output_logs: raw_task.output_logs,
@@ -610,7 +552,7 @@ impl ProcessedTaskDefinition {
             env_mode: raw_task.env_mode,
             with: raw_task
                 .with
-                .map(|with| ProcessedWith::new(with, future_flags))
+                .map(|with| parse_with(with, future_flags))
                 .transpose()?,
             experimental_ci: raw_task.experimental_ci,
             command: raw_task
@@ -618,25 +560,6 @@ impl ProcessedTaskDefinition {
                 .map(|command| ProcessedCommand::from_raw(command, future_flags))
                 .transpose()?,
         })
-    }
-
-    /// Check if a task definition has any configuration beyond just the
-    /// `extends` field.
-    pub fn has_config_beyond_extends(&self) -> bool {
-        self.tags.is_some()
-            || self.cache.is_some()
-            || self.depends_on.is_some()
-            || self.env.is_some()
-            || self.inputs.is_some()
-            || self.pass_through_env.is_some()
-            || self.persistent.is_some()
-            || self.interruptible.is_some()
-            || self.outputs.is_some()
-            || self.output_logs.is_some()
-            || self.interactive.is_some()
-            || self.with.is_some()
-            || self.experimental_ci.is_some()
-            || self.command.is_some()
     }
 }
 
@@ -646,22 +569,30 @@ mod tests {
 
     use test_case::test_case;
     use turborepo_errors::Spanned;
+    use turborepo_types::ExperimentalCIConfig;
     use turborepo_unescape::UnescapedString;
 
     use super::*;
+    use crate::task_fields::EnvPattern;
 
     #[test_case(&[], &[], false; "empty array clears")]
     #[test_case(&["local", "local"], &["local", "local"], false; "labels preserve duplicates")]
     #[test_case(&["$TURBO_EXTENDS$"], &[], true; "marker only")]
     #[test_case(&["local", "$TURBO_EXTENDS$", "", "local"], &["local", "", "local"], true; "shared marker semantics")]
     fn test_task_tags_processing(raw: &[&str], expected: &[&str], extends: bool) {
-        let tags = ProcessedTags::new(
-            raw.iter()
-                .map(|label| Spanned::new(UnescapedString::from(label.to_string())))
-                .collect(),
-            &FutureFlags::default(),
-        );
-        assert_eq!(tags.labels, expected);
+        let raw_task = RawTaskDefinition {
+            tags: Some(
+                raw.iter()
+                    .map(|label| Spanned::new(UnescapedString::from(label.to_string())))
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let tags = TaskConfig::from_raw(raw_task, &FutureFlags::default())
+            .unwrap()
+            .tags
+            .unwrap();
+        assert_eq!(tags.value, expected);
         assert_eq!(tags.extends, extends);
     }
 
@@ -838,14 +769,15 @@ mod tests {
             ..Default::default()
         };
 
-        let processed =
-            ProcessedTaskDefinition::from_raw(raw_task, &FutureFlags::default()).unwrap();
+        let processed = TaskConfig::from_raw(raw_task, &FutureFlags::default()).unwrap();
 
         assert_eq!(
             processed.experimental_ci,
             Some(Spanned::new(ExperimentalCIConfig::Enabled(true)))
         );
-        assert!(processed.has_config_beyond_extends());
+        assert!(crate::HasConfigBeyondExtends::has_config_beyond_extends(
+            &processed
+        ));
     }
 
     #[test]
@@ -866,19 +798,22 @@ mod tests {
         };
 
         // Convert to processed task definition
-        let processed =
-            ProcessedTaskDefinition::from_raw(raw_task, &FutureFlags::default()).unwrap();
+        let processed = TaskConfig::from_raw(raw_task, &FutureFlags::default()).unwrap();
         let turbo_root = RelativeUnixPath::new("../..").unwrap();
 
         let inputs = processed.inputs.as_ref().unwrap();
         let outputs = processed.outputs.as_ref().unwrap();
 
         // Resolve with turbo_root path
-        let resolved_inputs = inputs.resolve(turbo_root);
+        let resolved_inputs = inputs.value.resolve(turbo_root);
         assert_eq!(resolved_inputs[0], "../../config.txt");
         assert_eq!(resolved_inputs[1], "src/**/*.ts");
 
-        let resolved_outputs = outputs.resolve(turbo_root);
+        let resolved_outputs = outputs
+            .value
+            .iter()
+            .map(|glob| glob.resolve(turbo_root))
+            .collect::<Vec<_>>();
         assert_eq!(resolved_outputs[0], "!../../README.md");
         assert_eq!(resolved_outputs[1], "dist/**");
     }
@@ -888,8 +823,8 @@ mod tests {
         let raw_globs = vec![Spanned::new(UnescapedString::from(TURBO_DEFAULT))];
 
         let inputs = ProcessedInputs::new_legacy(raw_globs, &FutureFlags::default()).unwrap();
-        assert!(inputs.default);
-        assert!(inputs.globs.is_empty());
+        assert!(inputs.value.default);
+        assert!(inputs.value.globs.is_empty());
     }
 
     #[test]
@@ -903,7 +838,7 @@ mod tests {
             .unwrap()
             .value
             .clone();
-        let err = ProcessedTaskDefinition::from_raw(raw_task, &FutureFlags::default()).unwrap_err();
+        let err = TaskConfig::from_raw(raw_task, &FutureFlags::default()).unwrap_err();
         let Error::InvalidTurboRootNeedsSlash {
             span: Some(span),
             text,
@@ -929,7 +864,7 @@ mod tests {
 
         assert!(inputs.extends);
         assert_eq!(
-            inputs.resolve(RelativeUnixPath::new(".").unwrap()),
+            inputs.value.resolve(RelativeUnixPath::new(".").unwrap()),
             vec!["src/**".to_string(), "lib/**".to_string()]
         );
     }
@@ -945,12 +880,11 @@ mod tests {
             ..Default::default()
         };
 
-        let processed =
-            ProcessedTaskDefinition::from_raw(raw_task, &FutureFlags::default()).unwrap();
+        let processed = TaskConfig::from_raw(raw_task, &FutureFlags::default()).unwrap();
         let env = processed.env.unwrap();
         assert!(env.extends);
         assert_eq!(
-            env.vars.iter().map(EnvPattern::as_str).collect::<Vec<_>>(),
+            env.value.iter().map(EnvPattern::as_str).collect::<Vec<_>>(),
             vec!["API_KEY", "NODE_ENV"]
         );
     }
@@ -966,14 +900,69 @@ mod tests {
             ..Default::default()
         };
 
-        let processed =
-            ProcessedTaskDefinition::from_raw(raw_task, &FutureFlags::default()).unwrap();
+        let processed = TaskConfig::from_raw(raw_task, &FutureFlags::default()).unwrap();
         let depends_on = processed.depends_on.unwrap();
         assert!(depends_on.extends);
-        assert_eq!(depends_on.deps.len(), 2);
+        assert_eq!(depends_on.value.len(), 2);
     }
 
-    fn process_build_task(inputs: &str) -> Result<ProcessedTaskDefinition, Error> {
+    #[test]
+    fn test_task_config_parses_valid_values_and_rejects_invalid_env() {
+        let json = r#"{
+            "tasks": {
+                "build": {
+                    "env": ["API_KEY", "$TURBO_EXTENDS$", "NODE_ENV"],
+                    "dependsOn": ["^build"],
+                    "outputs": ["dist/**"]
+                }
+            }
+        }"#;
+        let raw = crate::RawRootTurboJson::parse(json, "turbo.json").unwrap();
+        let task = raw
+            .tasks
+            .unwrap()
+            .0
+            .into_iter()
+            .next()
+            .unwrap()
+            .1
+            .into_inner();
+        let config = TaskConfig::from_raw(task, &FutureFlags::default()).unwrap();
+        let env = config.env.unwrap();
+        assert!(env.extends);
+        assert_eq!(
+            env.value.iter().map(EnvPattern::as_str).collect::<Vec<_>>(),
+            vec!["API_KEY", "NODE_ENV"]
+        );
+        let depends_on = config.depends_on.unwrap();
+        assert_eq!(depends_on.value.len(), 1);
+        assert!(depends_on.value[0].is_topological());
+        assert_eq!(config.outputs.unwrap().value.len(), 1);
+
+        let invalid = r#"{"tasks":{"build":{"env":["$SECRET"]}}}"#;
+        let raw = crate::RawRootTurboJson::parse(invalid, "turbo.json").unwrap();
+        let task = raw
+            .tasks
+            .unwrap()
+            .0
+            .into_iter()
+            .next()
+            .unwrap()
+            .1
+            .into_inner();
+        let err = TaskConfig::from_raw(task, &FutureFlags::default()).unwrap_err();
+        let Error::InvalidEnvPrefix(err) = err else {
+            panic!("expected InvalidEnvPrefix, got: {err:?}");
+        };
+        let span = err.span.expect("span");
+        assert_eq!(
+            &err.text.inner()[span.offset()..span.offset() + span.len()],
+            "\"$SECRET\""
+        );
+        assert_eq!(err.text.name(), "turbo.json");
+    }
+
+    fn process_build_task(inputs: &str) -> Result<TaskConfig, Error> {
         let json = format!(r#"{{"tasks": {{"build": {{"inputs": {inputs}}}}}}}"#);
         let raw = crate::RawRootTurboJson::parse(&json, "turbo.json").expect("turbo.json parses");
         let task = raw
@@ -982,7 +971,7 @@ mod tests {
             .0
             .remove(&crate::TaskName::from("build"))
             .expect("build task is present");
-        ProcessedTaskDefinition::from_raw(task.into_inner(), &FutureFlags::default())
+        TaskConfig::from_raw(task.into_inner(), &FutureFlags::default())
     }
 
     #[test_case(

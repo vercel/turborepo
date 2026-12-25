@@ -12,7 +12,7 @@ use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_trace_graph::{EdgeAttr, GraphView, NodeSet, Patch, Phase, RefFlags, RefKind};
 
 use super::{
-    Error, Repo, Run, host_defaults, repo_command, scm_changes, selection, supported,
+    Error, Framework, Repo, Run, host_defaults, repo_command, scm_changes, selection, supported,
     unsupported_config,
 };
 use crate::affected::Entries;
@@ -54,7 +54,7 @@ pub fn affected_cargo_packages(
     }
     host_defaults();
     let mut cmd = repo_command(repo);
-    cmd.tests = vec!["cargo-test".into()];
+    cmd.tests = vec![Framework::CargoTest.as_str().to_owned()];
     if scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()).unwrap_or(0) == 0 {
         return Ok(None);
     }

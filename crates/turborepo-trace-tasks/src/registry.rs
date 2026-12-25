@@ -5,9 +5,9 @@
 //!
 //! - A recognizer **never executes** anything. It reads files only through the
 //!   context ([`RecognizeCx::read`], [`RecognizeCx::is_file`], ... which route
-//!   through [`turborepo_trace_frameworks::fsx`], i.e. the tracer's shared
-//!   `DirCache` when the driver runs inside [`fsx::with_fs`]), so config
-//!   discovery probes are recorded.
+//!   through [`turborepo_trace_core::fsx`], i.e. the tracer's shared `DirCache`
+//!   when the driver runs inside [`fsx::with_fs`]), so config discovery probes
+//!   are recorded.
 //! - It only *adds* to the spec. Paths are absolute ([`Command::path`] resolves
 //!   against the command's cwd).
 //! - Any uncertainty a recognizer adds automatically gets the package directory
@@ -68,8 +68,7 @@ use std::{
 };
 
 use serde::Serialize;
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use crate::spec::{Command, EntryLang, OutputKind, TaskSpec};
 

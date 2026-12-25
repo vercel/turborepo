@@ -3202,12 +3202,12 @@ fn a_forwarded_switch_keeps_its_value() {
 }
 
 #[test]
-fn command_base_reuses_the_first_resolved_configuration() {
+fn run_ctx_reuses_the_first_resolved_configuration() {
     use tempfile::TempDir;
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_style::ColorConfig;
 
-    use super::command_base;
+    use super::run_ctx;
     use crate::Env;
 
     let tmp = TempDir::new().unwrap();
@@ -3222,7 +3222,7 @@ fn command_base_reuses_the_first_resolved_configuration() {
     let mut resolved = None;
     let expected_root = repo_root.join_component("turbo.json");
 
-    let first = command_base(
+    let first = run_ctx(
         &args,
         repo_root.clone(),
         "test",
@@ -3237,7 +3237,7 @@ fn command_base_reuses_the_first_resolved_configuration() {
     std::fs::write(&local_config, r#"{"concurrency":"2"}"#).unwrap();
     std::fs::write(tmp.path().join("turbo.json"), "{").unwrap();
 
-    let second = command_base(
+    let second = run_ctx(
         &args,
         repo_root,
         "test",

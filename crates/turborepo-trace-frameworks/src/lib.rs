@@ -46,7 +46,8 @@
 //!
 //! # File access
 //!
-//! Every adapter reads the filesystem through [`fsx`]. Inside [`fsx::with_fs`]
+//! Every adapter reads the filesystem through [`turborepo_trace_core::fsx`].
+//! Inside [`turborepo_trace_core::fsx::with_fs`]
 //! that is the tracer's shared dir cache, so the probes of config discovery
 //! (`jest.config.*` next to and above tests, `conftest.py` candidates, helper
 //! extension probing) and config reads are recorded like resolver probes.
@@ -57,7 +58,6 @@
 #[cfg(feature = "rust")]
 pub mod cargotest;
 pub mod common;
-pub mod fsx;
 #[cfg(feature = "go")]
 pub mod gotest;
 #[cfg(feature = "python")]

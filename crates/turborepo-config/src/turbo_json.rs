@@ -696,7 +696,10 @@ mod test {
         .try_into()
         .unwrap();
         let config = turbo_json_to_config_options(&turbo_json).unwrap();
-        assert_eq!(config.cache_max_age(), Some("7d"));
+        assert_eq!(
+            config.cache_max_age().unwrap(),
+            Some(std::time::Duration::from_secs(7 * 86_400))
+        );
     }
 
     #[test]
@@ -719,7 +722,10 @@ mod test {
         // `RootConfig::load` flattens the `global` key; mirror that here.
         turbo_json.resolve_global_config();
         let config = turbo_json_to_config_options(&turbo_json).unwrap();
-        assert_eq!(config.cache_max_age(), Some("24h"));
+        assert_eq!(
+            config.cache_max_age().unwrap(),
+            Some(std::time::Duration::from_secs(24 * 3_600))
+        );
     }
 
     #[test]
@@ -732,7 +738,7 @@ mod test {
         .try_into()
         .unwrap();
         let config = turbo_json_to_config_options(&turbo_json).unwrap();
-        assert_eq!(config.cache_max_age(), None);
+        assert_eq!(config.cache_max_age().unwrap(), None);
     }
 
     #[test]
@@ -748,7 +754,10 @@ mod test {
         .try_into()
         .unwrap();
         let config = turbo_json_to_config_options(&turbo_json).unwrap();
-        assert_eq!(config.cache_max_size(), Some("10GB"));
+        assert_eq!(
+            config.cache_max_size().unwrap(),
+            Some(10 * 1024 * 1024 * 1024)
+        );
     }
 
     #[test]
@@ -771,6 +780,9 @@ mod test {
         // `RootConfig::load` flattens the `global` key; mirror that here.
         turbo_json.resolve_global_config();
         let config = turbo_json_to_config_options(&turbo_json).unwrap();
-        assert_eq!(config.cache_max_size(), Some("5GB"));
+        assert_eq!(
+            config.cache_max_size().unwrap(),
+            Some(5 * 1024 * 1024 * 1024)
+        );
     }
 }

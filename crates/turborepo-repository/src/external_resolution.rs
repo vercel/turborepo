@@ -1157,6 +1157,7 @@ mod tests {
                     definition_path: root.join_components(&["apps", "app", "package.json"]),
                     toolchain: ToolchainId::JAVASCRIPT,
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::javascript(),
                 },
                 PackageScopeObservation {
                     identity: Some("crate".to_string()),
@@ -1164,6 +1165,7 @@ mod tests {
                     definition_path: root.join_components(&["crates", "crate", "Cargo.toml"]),
                     toolchain: ToolchainId::RUST,
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
                 },
             ],
             &[
@@ -1791,6 +1793,7 @@ mod tests {
                     definition_path: root.join_components(&["services", "rust", "Cargo.toml"]),
                     toolchain: ToolchainId::RUST,
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
                 },
                 PackageScopeObservation {
                     identity: Some("py-pkg".to_string()),
@@ -1798,6 +1801,7 @@ mod tests {
                     definition_path: root.join_components(&["services", "py", "pyproject.toml"]),
                     toolchain: ToolchainId::PYTHON,
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
                 },
                 PackageScopeObservation {
                     identity: Some("go-mod".to_string()),
@@ -1805,6 +1809,7 @@ mod tests {
                     definition_path: root.join_components(&["services", "go", "go.mod"]),
                     toolchain: ToolchainId::GO,
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
                 },
                 PackageScopeObservation {
                     identity: Some("gleam-pkg".to_string()),
@@ -1812,6 +1817,7 @@ mod tests {
                     definition_path: root.join_components(&["services", "gleam", "gleam.toml"]),
                     toolchain: gleam.clone(),
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
                 },
             ],
             &[

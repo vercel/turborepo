@@ -3269,7 +3269,7 @@ mod projects_globs {
 }
 
 /// What the load of a config accessed is its record
-/// (`turborepo_trace_frameworks::fsx::with_log`,
+/// (`turborepo_trace_core::fsx::with_log`,
 /// `crates/turborepo-trace-store/src/fw.rs` `Fw::key_of`): one case per kind of
 /// access that only the log knows of. Each fails without its rule.
 mod loads {
@@ -3659,7 +3659,7 @@ mod configs_above {
 
 /// Symbolic links to directories on the way of a framework config's walks: a
 /// `projects` glob goes through a link as the runner's glob library does
-/// (`turborepo_trace_frameworks::fsx::Links`), and a listing does not, so what
+/// (`turborepo_trace_core::fsx::Links`), and a listing does not, so what
 /// is behind a link is a record of its own: the link (what it leads to), and
 /// every directory behind it by its own entries.
 mod links {
@@ -3739,7 +3739,7 @@ mod links {
 /// The runners of the other languages (go test, cargo test, pytest): what their
 /// adapters ask of the file system is logged like the JS adapters' accesses,
 /// also where a component asks the cache itself (the cargo project model, the
-/// Go package scanner: `turborepo_trace_frameworks::fsx::direct`). After each
+/// Go package scanner: `turborepo_trace_core::fsx::direct`). After each
 /// step the refreshed graph is a fresh build of the tree.
 mod runners {
     use super::*;

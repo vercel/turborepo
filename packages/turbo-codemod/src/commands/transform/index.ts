@@ -1,7 +1,10 @@
 import picocolors from "picocolors";
 import { input, select } from "@inquirer/prompts";
 import * as logger from "@turbo/utils/logger";
-import { TRANSFORMS } from "../../utils/load-transformers";
+import {
+  findTransform,
+  loadAllTransforms
+} from "../../utils/load-transformers";
 import { checkGitStatus } from "../../utils/check-git-status";
 import { directoryInfo } from "../../utils/directory-info";
 import { Runner } from "../../runner";
@@ -15,8 +18,8 @@ export async function transform(
   directory: TransformCommandArgument,
   options: TransformCommandOptions
 ) {
-  const transforms = TRANSFORMS;
   if (options.list) {
+    const transforms = loadAllTransforms();
     logger.log(
       transforms.map((t) => `- ${picocolors.cyan(t.name)}`).join("\n")
     );
@@ -47,6 +50,7 @@ export async function transform(
 
   let selectedTransformer = transformName;
   if (!selectedTransformer) {
+    const transforms = loadAllTransforms();
     selectedTransformer = await select({
       message: "Which transform would you like to apply?",
       choices: transforms.map((t) => ({
@@ -66,11 +70,12 @@ export async function transform(
     return process.exit(1);
   }
 
-  const transformKeys = transforms.map((t) => t.name);
-  const transformData = transforms.find((t) => t.name === selectedTransformer);
+  const transformData = findTransform(selectedTransformer);
 
   // validate transforms
   if (!transformData) {
+    const transforms = loadAllTransforms();
+    const transformKeys = transforms.map((t) => t.name);
     logger.error(
       `Invalid transform choice ${picocolors.dim(
         `(${transformName})`
