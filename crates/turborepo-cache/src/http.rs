@@ -1175,7 +1175,7 @@ mod test {
     fn archive_bytes(name: &str, contents: &str) -> Result<Vec<u8>> {
         let source = tempdir()?;
         let source_path = AbsoluteSystemPathBuf::try_from(source.path())?;
-        let file = AnchoredSystemPathBuf::from_raw(name)?;
+        let file = AnchoredSystemPathBuf::try_from(name)?;
         source_path.resolve(&file).create_with_contents(contents)?;
         let mut bytes = Vec::new();
         {
@@ -1439,7 +1439,7 @@ mod test {
             .await?
             .expect("remote hit");
         assert_eq!(metadata.time_saved, 42);
-        assert_eq!(files, vec![AnchoredSystemPathBuf::from_raw("out.txt")?]);
+        assert_eq!(files, vec![AnchoredSystemPathBuf::try_from("out.txt")?]);
         assert_eq!(
             std::fs::read_to_string(repo_root_path.join_component("out.txt").as_std_path())?,
             "prefetched"
@@ -1617,7 +1617,7 @@ mod test {
 
         let put_root = tempdir()?;
         let put_root_path = AbsoluteSystemPathBuf::try_from(put_root.path())?;
-        let file_path = AnchoredSystemPathBuf::from_raw("big.bin")?;
+        let file_path = AnchoredSystemPathBuf::try_from("big.bin")?;
         std::fs::write(put_root_path.resolve(&file_path), &contents)?;
 
         let hash = "large-artifact-hash";
@@ -3003,7 +3003,7 @@ mod test {
             .await?
             .expect("remote hit");
         assert_eq!(metadata.time_saved, 3);
-        assert_eq!(files, vec![AnchoredSystemPathBuf::from_raw("out.txt")?]);
+        assert_eq!(files, vec![AnchoredSystemPathBuf::try_from("out.txt")?]);
         assert!(matches!(
             cache.fetch(&repo_root_path, "signed-later").await,
             Err(crate::http::Error::InvalidTag(_))

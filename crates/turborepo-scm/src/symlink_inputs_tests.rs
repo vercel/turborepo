@@ -17,7 +17,7 @@ fn hashes(
     let index = (backend == 1).then(|| scm.build_repo_index(16).unwrap());
     scm.get_package_file_hashes(
         root,
-        &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+        &AnchoredSystemPathBuf::try_from("packages/a").unwrap(),
         inputs,
         false,
         None,
@@ -31,7 +31,7 @@ fn linked_tracked_outputs_use_referent_contents_and_permissions() {
 
     let (_tmp, root) = test_utils::tmp_dir();
     test_utils::init_repo(&root);
-    let package = AnchoredSystemPathBuf::from_raw("packages/a").unwrap();
+    let package = AnchoredSystemPathBuf::try_from("packages/a").unwrap();
     let dir = root.resolve(&package);
     dir.create_dir_all().unwrap();
     let shared = root.join_component("shared");
@@ -89,7 +89,7 @@ fn linked_tracked_outputs_use_referent_contents_and_permissions() {
 fn explicit_link_selection_keeps_authored_provenance() {
     let (_tmp, root) = test_utils::tmp_dir();
     test_utils::init_repo(&root);
-    let package = AnchoredSystemPathBuf::from_raw("packages/a").unwrap();
+    let package = AnchoredSystemPathBuf::try_from("packages/a").unwrap();
     let dir = root.resolve(&package);
     dir.create_dir_all().unwrap();
     root.join_component("shared.txt")
@@ -131,7 +131,7 @@ fn linked_input_permission_mode_follows_referent() {
 
     let (_tmp, root) = test_utils::tmp_dir();
     test_utils::init_repo(&root);
-    let package = AnchoredSystemPathBuf::from_raw("packages/a").unwrap();
+    let package = AnchoredSystemPathBuf::try_from("packages/a").unwrap();
     let dir = root.resolve(&package);
     dir.create_dir_all().unwrap();
     let target = root.join_component("script.sh");
@@ -314,7 +314,7 @@ fn workspace_links_under_node_modules_are_not_followed() {
     std::os::unix::fs::symlink("../../../b", at("packages/a/node_modules/@s/b")).unwrap();
     std::os::unix::fs::symlink("../../b", at("packages/a/node_modules/b")).unwrap();
     test_utils::commit_all(&root);
-    let package = AnchoredSystemPathBuf::from_raw("packages/a").unwrap();
+    let package = AnchoredSystemPathBuf::try_from("packages/a").unwrap();
     for mode in 0..3 {
         let wildcard = hashes(&root, &["**/*.{test,spec}.{ts,tsx}"], mode).unwrap();
         let mut names: Vec<_> = wildcard.keys().map(|path| path.as_str()).collect();
@@ -410,7 +410,7 @@ fn excluded_dirty_link_keeps_tracked_defaults() {
     let (_tmp, root) = test_utils::tmp_dir();
     let (_outside_tmp, outside) = test_utils::tmp_dir();
     test_utils::init_repo(&root);
-    let package = AnchoredSystemPathBuf::from_raw("packages/a").unwrap();
+    let package = AnchoredSystemPathBuf::try_from("packages/a").unwrap();
     let dir = root.resolve(&package);
     dir.join_component("src").create_dir_all().unwrap();
     root.join_component(".gitignore")

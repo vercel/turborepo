@@ -2137,7 +2137,7 @@ impl RepositoryContributor for CargoContributor {
             let mut closures = closures.closures;
 
             let fallback_inputs = std::iter::once(
-                AnchoredSystemPathBuf::from_raw(CARGO_TOML).expect("static path is valid"),
+                AnchoredSystemPathBuf::try_from(CARGO_TOML).expect("static path is valid"),
             )
             .chain(crates.iter().filter_map(|cargo_crate| {
                 AnchoredSystemPathBuf::new(&self.repo_root, &cargo_crate.manifest_path).ok()
@@ -2226,7 +2226,7 @@ impl RepositoryContributor for CargoContributor {
                 ToolchainId::RUST,
                 AnchoredSystemPathBuf::default(),
                 members,
-                [AnchoredSystemPathBuf::from_raw(CARGO_LOCK)
+                [AnchoredSystemPathBuf::try_from(CARGO_LOCK)
                     .map_err(Error::from)
                     .map_err(|error| toolchain::Error::Failed(Box::new(error)))?],
                 ExternalResolutionData::Resolved {

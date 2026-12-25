@@ -463,7 +463,7 @@ impl CachedDirTree {
 
         for (idx, component) in components.iter().enumerate() {
             current_anchored = Some(match &current_anchored {
-                None => AnchoredSystemPathBuf::from_raw(component.as_str())?,
+                None => AnchoredSystemPathBuf::try_from(component.as_str())?,
                 Some(p) => AnchoredSystemPath::new(p.as_str())?.join_component(component.as_str()),
             });
 

@@ -1493,7 +1493,7 @@ mod tests {
                 .map(|name| {
                     (
                         name.clone(),
-                        turbopath::AnchoredSystemPathBuf::from_raw(format!(
+                        turbopath::AnchoredSystemPathBuf::try_from(format!(
                             "packages/{}",
                             name.as_str()
                         ))
@@ -1521,7 +1521,7 @@ mod tests {
         fn with_directory(mut self, name: PackageName, directory: &str) -> Self {
             self.authoritative_directories.insert(
                 name,
-                turbopath::AnchoredSystemPathBuf::from_raw(directory).unwrap(),
+                turbopath::AnchoredSystemPathBuf::try_from(directory).unwrap(),
             );
             self
         }

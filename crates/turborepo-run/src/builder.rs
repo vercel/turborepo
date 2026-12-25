@@ -2034,7 +2034,7 @@ mod origins_match_tests {
             Ok(HashMap::from([(
                 PackageName::from("lib"),
                 PackageInclusionReason::FileChanged {
-                    file: AnchoredSystemPathBuf::from_raw("packages/lib/src/index.ts").unwrap(),
+                    file: AnchoredSystemPathBuf::try_from("packages/lib/src/index.ts").unwrap(),
                 },
             )]))
         }
@@ -2316,7 +2316,7 @@ mod origins_match_tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         let files =
-            HashSet::from([AnchoredSystemPathBuf::from_raw("apps/web/src/index.ts").unwrap()]);
+            HashSet::from([AnchoredSystemPathBuf::try_from("apps/web/src/index.ts").unwrap()]);
         let calls = Arc::new(Mutex::new(Vec::new()));
         let detected = crate::plan::changed_files_for_affected_range(
             &FixedChangedFiles {
@@ -2407,7 +2407,7 @@ mod origins_match_tests {
             &graph,
             &TurboJson::default(),
             &FixedChangedFiles {
-                files: HashSet::from([AnchoredSystemPathBuf::from_raw(
+                files: HashSet::from([AnchoredSystemPathBuf::try_from(
                     "packages/lib/src/index.ts",
                 )
                 .unwrap()]),
@@ -2446,8 +2446,8 @@ mod origins_match_tests {
         ];
         let edges = [(app_build.clone(), lib_build.clone())];
         let files = HashSet::from([
-            AnchoredSystemPathBuf::from_raw("packages/app/src/index.ts").unwrap(),
-            AnchoredSystemPathBuf::from_raw("packages/lib-no-test/src/index.ts").unwrap(),
+            AnchoredSystemPathBuf::try_from("packages/app/src/index.ts").unwrap(),
+            AnchoredSystemPathBuf::try_from("packages/lib-no-test/src/index.ts").unwrap(),
         ]);
 
         let library_scope = HashSet::from([PackageName::from("lib")]);
@@ -2532,7 +2532,7 @@ mod origins_match_tests {
                 &graph,
                 &TurboJson::default(),
                 &FixedChangedFiles {
-                    files: HashSet::from([AnchoredSystemPathBuf::from_raw(file).unwrap()]),
+                    files: HashSet::from([AnchoredSystemPathBuf::try_from(file).unwrap()]),
                     calls: Arc::new(Mutex::new(Vec::new())),
                 },
                 None,

@@ -179,7 +179,7 @@ mod tests {
         TaskInputChanges::from_tracked(
             files
                 .iter()
-                .map(|f| AnchoredSystemPathBuf::from_raw(f).unwrap())
+                .map(|f| AnchoredSystemPathBuf::try_from(*f).unwrap())
                 .collect(),
         )
     }

@@ -1463,7 +1463,7 @@ mod tests {
                 ToolchainId::JAVASCRIPT,
                 AnchoredSystemPathBuf::default(),
                 Vec::new(),
-                [AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap()],
+                [AnchoredSystemPathBuf::try_from("package-lock.json").unwrap()],
                 resolved(Vec::new()),
             )],
         )
@@ -1475,7 +1475,7 @@ mod tests {
                 ToolchainId::JAVASCRIPT,
                 AnchoredSystemPathBuf::default(),
                 Vec::new(),
-                [AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap()],
+                [AnchoredSystemPathBuf::try_from("package-lock.json").unwrap()],
                 ExternalResolutionData::Unavailable(ResolutionUnavailableReason::new(
                     "missing-definition",
                     "package-lock.json does not exist",
@@ -1547,8 +1547,8 @@ mod tests {
 
     #[test]
     fn generation_normalizes_all_ordering() {
-        let source_a = AnchoredSystemPathBuf::from_raw("a.lock").unwrap();
-        let source_z = AnchoredSystemPathBuf::from_raw("z.lock").unwrap();
+        let source_a = AnchoredSystemPathBuf::try_from("a.lock").unwrap();
+        let source_z = AnchoredSystemPathBuf::try_from("z.lock").unwrap();
         let identity_a = ExternalPackageIdentity::new("a", "1");
         let identity_z = ExternalPackageIdentity::new("z", "2");
         let make = |reverse: bool| {
@@ -1576,7 +1576,7 @@ mod tests {
                 ToolchainId::RUST,
                 AnchoredSystemPathBuf::default(),
                 vec!["crate".to_string()],
-                [AnchoredSystemPathBuf::from_raw("Cargo.lock").unwrap()],
+                [AnchoredSystemPathBuf::try_from("Cargo.lock").unwrap()],
                 resolved(vec![PackageResolution::new("crate", Vec::new())]),
             );
             let domains = if reverse {
@@ -1848,7 +1848,7 @@ mod tests {
                 ExternalResolutionDomain::new(
                     crate::cargo::RESOLUTION_DOMAIN.clone(),
                     ToolchainId::RUST,
-                    AnchoredSystemPathBuf::from_raw("services/rust").unwrap(),
+                    AnchoredSystemPathBuf::try_from("services/rust").unwrap(),
                     vec!["rust-crate".to_string()],
                     Vec::new(),
                     resolved(vec![PackageResolution::new("rust-crate", Vec::new())]),
@@ -1856,7 +1856,7 @@ mod tests {
                 ExternalResolutionDomain::new(
                     crate::uv::RESOLUTION_DOMAIN.clone(),
                     ToolchainId::PYTHON,
-                    AnchoredSystemPathBuf::from_raw("services/py").unwrap(),
+                    AnchoredSystemPathBuf::try_from("services/py").unwrap(),
                     vec!["py-pkg".to_string()],
                     Vec::new(),
                     resolved(vec![PackageResolution::new("py-pkg", Vec::new())]),
@@ -1864,7 +1864,7 @@ mod tests {
                 ExternalResolutionDomain::new(
                     crate::go::RESOLUTION_DOMAIN.clone(),
                     ToolchainId::GO,
-                    AnchoredSystemPathBuf::from_raw("services/go").unwrap(),
+                    AnchoredSystemPathBuf::try_from("services/go").unwrap(),
                     vec!["go-mod".to_string()],
                     Vec::new(),
                     resolved(vec![PackageResolution::new("go-mod", Vec::new())]),
@@ -1872,7 +1872,7 @@ mod tests {
                 ExternalResolutionDomain::new(
                     gleam_domain.clone(),
                     gleam.clone(),
-                    AnchoredSystemPathBuf::from_raw("services/gleam").unwrap(),
+                    AnchoredSystemPathBuf::try_from("services/gleam").unwrap(),
                     vec!["gleam-pkg".to_string()],
                     Vec::new(),
                     resolved(vec![PackageResolution::new("gleam-pkg", Vec::new())]),

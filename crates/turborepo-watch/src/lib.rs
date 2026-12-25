@@ -1120,7 +1120,7 @@ mod test {
             changed_files: Arc::new(
                 files
                     .iter()
-                    .map(|f| AnchoredSystemPathBuf::from_raw(f).unwrap())
+                    .map(|f| AnchoredSystemPathBuf::try_from(*f).unwrap())
                     .collect(),
             ),
         }
@@ -1548,7 +1548,7 @@ mod test {
     fn files(paths: &[&str]) -> HashSet<AnchoredSystemPathBuf> {
         paths
             .iter()
-            .map(|f| AnchoredSystemPathBuf::from_raw(f).unwrap())
+            .map(|f| AnchoredSystemPathBuf::try_from(*f).unwrap())
             .collect()
     }
 

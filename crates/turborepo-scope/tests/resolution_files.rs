@@ -593,7 +593,7 @@ impl RepositoryContributor for GoWithoutComparison {
                 ToolchainId::GO,
                 turbopath::AnchoredSystemPathBuf::default(),
                 members.map(String::from),
-                [turbopath::AnchoredSystemPathBuf::from_raw("go.work.sum").unwrap()],
+                [turbopath::AnchoredSystemPathBuf::try_from("go.work.sum").unwrap()],
                 ExternalResolutionData::Resolved {
                     completeness: ResolutionCompleteness::Complete,
                     packages,

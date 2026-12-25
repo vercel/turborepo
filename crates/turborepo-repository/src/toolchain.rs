@@ -1206,7 +1206,7 @@ impl JavaScriptContributor {
         relationships: &crate::knowledge::RelationshipKnowledge,
         package_manager: &JsPackageManager,
     ) -> Result<ExternalResolutionDomain, crate::package_graph::javascript::ResolutionError> {
-        let definition_source = AnchoredSystemPathBuf::from_raw(package_manager.lockfile_name())
+        let definition_source = AnchoredSystemPathBuf::try_from(package_manager.lockfile_name())
             .map_err(|error| {
                 crate::package_graph::javascript::ResolutionError::from(error.to_string())
             })?;
