@@ -360,10 +360,11 @@ fn block_comment_end(src: &[u8], from: usize) -> Option<usize> {
 /// the brackets do not balance before the end of input. One forward pass: angle
 /// brackets count only outside `( [ {` (inside, they are balanced or part of
 /// `=>`), and strings, template literal types and comments are skipped.
-fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<usize> {
+fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<(usize, Vec<Comment>)> {
     let mut angle = 0u32;
     let mut nest = 0u32;
     let mut i = lt;
+    let mut comments = Vec::new();
     loop {
         let b = *src.get(i)?;
         i += 1;
@@ -372,7 +373,7 @@ fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<usize> {
             b'>' if nest == 0 => {
                 angle -= 1;
                 if angle == 0 {
-                    return Some(i);
+                    return Some((i, comments));
                 }
             }
             // `=>` of a function type.
@@ -392,8 +393,26 @@ fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<usize> {
                 }
             },
             b'/' => match src.get(i) {
-                Some(b'/') => i = i + memchr::memchr(b'\n', &src[i..])?,
-                Some(b'*') => i = block_comment_end(src, i + 1)?,
+                Some(b'/') => {
+                    let start = i - 1;
+                    let end = i + memchr::memchr(b'\n', &src[i..])?;
+                    comments.push(Comment {
+                        span: Span::from_usize(start, end),
+                        content_span: Span::from_usize(start + 2, end),
+                        kind: CommentKind::Line,
+                    });
+                    i = end;
+                }
+                Some(b'*') => {
+                    let start = i - 1;
+                    let end = block_comment_end(src, i + 1)?;
+                    comments.push(Comment {
+                        span: Span::from_usize(start, end),
+                        content_span: Span::from_usize(start + 2, end.saturating_sub(2)),
+                        kind: CommentKind::Block,
+                    });
+                    i = end;
+                }
                 _ => {}
             },
             // A statement end: these were not type arguments.
@@ -1989,7 +2008,12 @@ impl<'s> Lexer<'s> {
             return;
         }
         match jsx_type_args_end(src, i) {
-            Some(end) => self.pos = end,
+            Some((end, comments)) => {
+                self.pos = end;
+                if self.collect_comments {
+                    self.comments.extend(comments);
+                }
+            }
             // Not type arguments. The scan may have read to the end of input, so it is not
             // tried again: the total work stays linear.
             None => self.jsx_type_args_failed = true,

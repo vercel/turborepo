@@ -223,3 +223,104 @@ fn leaves_out_module_string_guesses() {
     assert_eq!(specs, ["./real"]);
     assert_eq!(slices(source, found.imports[0].specifier_span), "'./real'");
 }
+
+#[test]
+fn call_statement_spans_include_later_arguments_and_closing_parenthesis() {
+    let source = "import('./data.json', { with: { type: 'json' } });
+import.meta.glob('./*.ts');
+import.meta.glob('./*.ts', { eager: true });
+";
+    let found = imports(source.as_bytes(), Path::new("file.js"));
+    let summary: Vec<_> = found
+        .imports
+        .iter()
+        .map(|import| {
+            (
+                import.specifier.to_string(),
+                slices(source, import.statement_span),
+                slices(source, import.specifier_span),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (
+                "./data.json".to_string(),
+                "import('./data.json', { with: { type: 'json' } })",
+                "'./data.json'",
+            ),
+            (
+                "./*.ts".to_string(),
+                "import.meta.glob('./*.ts')",
+                "'./*.ts'",
+            ),
+            (
+                "./*.ts".to_string(),
+                "import.meta.glob('./*.ts', { eager: true })",
+                "'./*.ts'",
+            ),
+        ]
+    );
+}
+
+#[test]
+fn resolver_specifier_spans_cover_only_the_argument() {
+    let source = "require.resolve('./dep', { paths: [__dirname] });\n";
+    let found = imports(source.as_bytes(), Path::new("file.js"));
+    assert_eq!(found.imports.len(), 1);
+    let import = &found.imports[0];
+    assert_eq!(import.kind, RefKind::Require);
+    assert_eq!(import.specifier.to_string(), "./dep");
+    assert_eq!(
+        slices(source, import.statement_span),
+        "require.resolve('./dep', { paths: [__dirname] })"
+    );
+    assert_eq!(slices(source, import.specifier_span), "'./dep'");
+
+    let source = "const { createRequire } = require('node:module');
+const req = createRequire(dir);
+req('./dep');
+";
+    let found = imports(source.as_bytes(), Path::new("file.js"));
+    let imports: Vec<_> = found
+        .imports
+        .iter()
+        .map(|import| {
+            (
+                import.specifier.to_string(),
+                slices(source, import.statement_span),
+                slices(source, import.specifier_span),
+            )
+        })
+        .collect();
+    assert_eq!(
+        imports,
+        [
+            (
+                "node:module".to_string(),
+                "require('node:module')",
+                "'node:module'"
+            ),
+            ("<unknown>".to_string(), "req('./dep')", "'./dep'"),
+        ]
+    );
+}
+
+#[test]
+fn comments_in_tsx_type_arguments_are_returned() {
+    let source = "const x = <A</* keep */ B> />;\nconst y = <A<B // line\n> />;\n";
+    let found = imports(source.as_bytes(), Path::new("file.tsx"));
+    let comments: Vec<_> = found
+        .comments
+        .iter()
+        .map(|comment| (comment.kind, slices(source, comment.span)))
+        .collect();
+    assert_eq!(
+        comments,
+        [
+            (CommentKind::Block, "/* keep */"),
+            (CommentKind::Line, "// line"),
+        ]
+    );
+}

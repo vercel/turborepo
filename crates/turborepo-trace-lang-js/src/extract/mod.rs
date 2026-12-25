@@ -891,9 +891,11 @@ impl<'s> Recognizer<'s, '_> {
             return;
         }
         let base = self.glob_base();
+        let statement_span = self.call_statement_span(t, 4, &cap);
         let toks: Vec<Token> = self.ts.window(cap.first, cap.end).to_vec();
         let end = toks.last().map_or(t.end, |l| l.end);
         let span = Span::new(t.start, end);
+        let arg_span = args::arg_detail(self.src, &toks, cap.truncated).0;
         let flags = RefFlags::LAZY | self.base_flags();
         let open = |detail: &str| {
             RawRef::new(RefKind::DynamicImport, Specifier::Unknown, span)
@@ -927,8 +929,8 @@ impl<'s> Recognizer<'s, '_> {
             self.push_ref(
                 open("import.meta.glob with a pattern that is not a literal"),
                 RefSpans {
-                    statement: span,
-                    specifier: span,
+                    statement: statement_span,
+                    specifier: arg_span,
                 },
             );
             return;
@@ -938,7 +940,7 @@ impl<'s> Recognizer<'s, '_> {
                 self.push_ref(
                     open("import.meta.glob with a pattern that is not a literal"),
                     RefSpans {
-                        statement: span,
+                        statement: statement_span,
                         specifier: lit.span(),
                     },
                 );
@@ -951,7 +953,7 @@ impl<'s> Recognizer<'s, '_> {
                 self.push_ref(
                     open("import.meta.glob with a pattern that is not relative to the file"),
                     RefSpans {
-                        statement: span,
+                        statement: statement_span,
                         specifier: lit.span(),
                     },
                 );
@@ -967,7 +969,7 @@ impl<'s> Recognizer<'s, '_> {
                              file",
                         ),
                         RefSpans {
-                            statement: span,
+                            statement: statement_span,
                             specifier: lit.span(),
                         },
                     );
@@ -1027,7 +1029,7 @@ impl<'s> Recognizer<'s, '_> {
                             "import.meta.glob pattern exceeds the expansion budget",
                         )),
                     RefSpans {
-                        statement: span,
+                        statement: statement_span,
                         specifier: lit.span(),
                     },
                 );
@@ -1044,7 +1046,7 @@ impl<'s> Recognizer<'s, '_> {
             self.push_ref(
                 RawRef::new(RefKind::DynamicImport, spec, span).with_flags(flags),
                 RefSpans {
-                    statement: span,
+                    statement: statement_span,
                     specifier: lit.span(),
                 },
             );
@@ -1464,6 +1466,17 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
+    /// The span of the whole call `t(...)` whose `(` is at `lp`, including
+    /// arguments after the captured one and the closing parenthesis.
+    fn call_statement_span(&mut self, t: Token, lp: usize, cap: &ArgCapture) -> Span {
+        let close = cap.close.or_else(|| self.call_close(lp));
+        let end = match close {
+            Some(c) => self.ts.peek(c).end,
+            None => self.ts.peek(cap.last).end,
+        };
+        Span::new(t.start, end.max(t.end))
+    }
+
     /// A call whose callee decides where its first argument is resolved from
     /// ([`crate::flow::Ask::Load`]): `req(x)` / `req.resolve(x)` of a `require`
     /// function that is not known to be the file's own,
@@ -1488,6 +1501,12 @@ impl<'s> Recognizer<'s, '_> {
         let close = self.call_close(lp);
         let last = self.ts.peek(close.unwrap_or(lp));
         let span = Span::new(t.start, last.end.max(t.end));
+        let cap = self.capture_arg(lp, 0);
+        let specifier_span = if cap.end > cap.first {
+            args::arg_detail(self.src, self.ts.window(cap.first, cap.end), cap.truncated).0
+        } else {
+            span
+        };
         let mut detail = evaluator::reason_text(self.src, &[t, last]).into_string();
         if close.is_none() {
             detail.push('…');
@@ -1496,7 +1515,9 @@ impl<'s> Recognizer<'s, '_> {
             kind,
             rule: BaseRule::Module,
             span,
+            statement_span: span,
             arg_span: span,
+            specifier_span,
             flags,
             requires,
         };
@@ -1942,6 +1963,7 @@ impl<'s> Recognizer<'s, '_> {
         }
         let last = self.ts.peek(cap.last);
         let span = Span::new(t.start, last.end.max(t.end));
+        let statement_span = self.call_statement_span(t, lp, &cap);
         let lit = (!cap.truncated)
             .then(|| single_literal(self.ts.window(cap.first, cap.end)))
             .flatten();
@@ -1966,7 +1988,7 @@ impl<'s> Recognizer<'s, '_> {
             self.push_ref(
                 r.with_flags(flags),
                 RefSpans {
-                    statement: span,
+                    statement: statement_span,
                     specifier: lt.span(),
                 },
             );
@@ -1977,7 +1999,16 @@ impl<'s> Recognizer<'s, '_> {
                     let callee = self.ts.peek(lp - 1);
                     self.text(&callee) == b"resolve"
                 });
-            self.emit_arg(kind, BaseRule::Module, &cap, span, flags, aliased, requires);
+            self.emit_arg(
+                kind,
+                BaseRule::Module,
+                &cap,
+                span,
+                statement_span,
+                flags,
+                aliased,
+                requires,
+            );
         }
         if literal.is_some()
             && let Some(c) = cap.close
@@ -2024,12 +2055,14 @@ impl<'s> Recognizer<'s, '_> {
     /// Evaluates the captured argument and pushes the references. `requires`:
     /// see [`Site::requires`].
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn emit_arg(
         &mut self,
         kind: RefKind,
         rule: BaseRule,
         cap: &ArgCapture,
         span: Span,
+        statement_span: Span,
         flags: RefFlags,
         aliased: Option<String>,
         requires: bool,
@@ -2052,7 +2085,9 @@ impl<'s> Recognizer<'s, '_> {
             kind,
             rule,
             span,
+            statement_span,
             arg_span,
+            specifier_span: arg_span,
             flags,
             requires,
         };
@@ -2422,8 +2457,8 @@ impl<'s> Recognizer<'s, '_> {
             self.push_ref(
                 r,
                 RefSpans {
-                    statement: site.span,
-                    specifier: site.arg_span,
+                    statement: site.statement_span,
+                    specifier: site.specifier_span,
                 },
             );
         }
@@ -2444,8 +2479,8 @@ impl<'s> Recognizer<'s, '_> {
             self.push_ref(
                 r,
                 RefSpans {
-                    statement: site.span,
-                    specifier: site.arg_span,
+                    statement: site.statement_span,
+                    specifier: site.specifier_span,
                 },
             );
         }
@@ -2456,8 +2491,8 @@ impl<'s> Recognizer<'s, '_> {
             self.push_ref(
                 r,
                 RefSpans {
-                    statement: site.span,
-                    specifier: site.arg_span,
+                    statement: site.statement_span,
+                    specifier: site.specifier_span,
                 },
             );
         }
@@ -2806,7 +2841,7 @@ impl<'s> Recognizer<'s, '_> {
         }
         let last = self.ts.peek(cap.last);
         let span = Span::new(t.start, last.end.max(t.end));
-        self.emit_arg(e.kind, e.base, &cap, span, flags, None, false);
+        self.emit_arg(e.kind, e.base, &cap, span, span, flags, None, false);
         self.url_suppress_until = self.url_suppress_until.max(span.end);
         self.consume(lp);
     }
@@ -2850,7 +2885,9 @@ impl<'s> Recognizer<'s, '_> {
             kind: RefKind::FsRead,
             rule: BaseRule::Path,
             span,
+            statement_span: span,
             arg_span,
+            specifier_span: arg_span,
             flags,
             requires: false,
         };
@@ -2917,6 +2954,7 @@ impl<'s> Recognizer<'s, '_> {
         }
         let last = self.ts.peek(c0.close.unwrap_or(c0.last));
         let span = Span::new(t.start, last.end.max(t.end));
+        let statement_span = self.call_statement_span(t, lp, &c0);
         let before = self.ex.refs.len();
         let noted = self.sites.len();
         self.emit_arg(
@@ -2924,6 +2962,7 @@ impl<'s> Recognizer<'s, '_> {
             BaseRule::Module,
             &c0,
             span,
+            statement_span,
             RefFlags::empty(),
             None,
             false,
@@ -3254,7 +3293,12 @@ struct Site {
     kind: RefKind,
     rule: BaseRule,
     span: Span,
+    /// The whole call or expression for the shared import model.
+    statement_span: Span,
     arg_span: Span,
+    /// The specifier literal or argument expression for the shared import
+    /// model.
+    specifier_span: Span,
     flags: RefFlags,
     /// The site is a call of `require` itself (`require(x)`,
     /// `module.require(x)`), which loads what `x` names.
