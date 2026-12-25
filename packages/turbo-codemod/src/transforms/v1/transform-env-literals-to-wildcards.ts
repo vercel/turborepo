@@ -1,24 +1,60 @@
-import path from "node:path";
-import fs from "fs-extra";
-import type { PackageJson } from "@turbo/utils/types";
-import {
-  getTurboConfigs,
-  resolveTurboConfigPath
-} from "@turbo/utils/get-turbo-configs";
-import type { RootSchemaV1, SchemaV1, EnvWildcard } from "@turbo/types";
-import type { Transformer, TransformerArgs } from "../../types";
-import { getTransformerHelpers } from "../../utils/get-transformer-helpers";
-import type { TransformerResults } from "../../runner";
-import { loadTurboJson } from "../../utils/load-turbo-json";
-import { isPipelineKeyMissing } from "../../utils/is-pipeline-key-missing";
+import type { EnvWildcard } from "@turbo/types";
+import type { TurboJsonEdit } from "@turbo/utils/turbo-json";
+import { defineTurboJsonTransform } from "../../runner";
 
 // transformer details
 const TRANSFORMER = "transform-env-literals-to-wildcards";
 const DESCRIPTION = "Rewrite env fields to distinguish wildcards from literals";
 const INTRODUCED_IN = "1.10.0";
 
+interface EnvTaskConfig {
+  env?: unknown;
+  passThroughEnv?: unknown;
+}
+
+interface EnvConfig {
+  globalEnv?: unknown;
+  globalPassThroughEnv?: unknown;
+  pipeline?: Record<string, EnvTaskConfig>;
+}
+
+/**
+ * Whether a value already uses the escapes this codemod writes. Re-running the
+ * codemod must not turn `\*` into an escaped backslash followed by a wildcard.
+ */
+function isEncodedEnvVarName(value: string): boolean {
+  let index = value.startsWith("\\!") ? 2 : 0;
+  while (index < value.length) {
+    const char = value[index];
+    if (char === "*") {
+      return false;
+    }
+    if (char === "!") {
+      if (index === 0) {
+        return false;
+      }
+      index += 1;
+      continue;
+    }
+    if (char === "\\") {
+      const next = value[index + 1];
+      if (next !== "\\" && next !== "*") {
+        return false;
+      }
+      index += 2;
+      continue;
+    }
+    index += 1;
+  }
+  return true;
+}
+
 // Rewriting of environment variable names.
 function transformEnvVarName(envVarName: string): EnvWildcard {
+  if (isEncodedEnvVarName(envVarName)) {
+    return envVarName;
+  }
+
   let output = envVarName;
 
   // Escape existing backslashes
@@ -35,109 +71,70 @@ function transformEnvVarName(envVarName: string): EnvWildcard {
   return output;
 }
 
-export function migrateRootConfig(config: RootSchemaV1) {
-  if (isPipelineKeyMissing(config)) {
-    return config;
+function migrateEnvArray(
+  edits: Array<TurboJsonEdit>,
+  path: ReadonlyArray<string>,
+  value: unknown
+): void {
+  if (!Array.isArray(value)) {
+    return;
   }
 
-  const { globalEnv, globalPassThroughEnv } = config;
-
-  if (Array.isArray(globalEnv)) {
-    config.globalEnv = globalEnv.map(transformEnvVarName);
-  }
-  if (Array.isArray(globalPassThroughEnv)) {
-    config.globalPassThroughEnv = globalPassThroughEnv.map(transformEnvVarName);
-  }
-
-  return migrateTaskConfigs(config);
-}
-
-export function migrateTaskConfigs(config: SchemaV1) {
-  if (isPipelineKeyMissing(config)) {
-    return config;
-  }
-
-  for (const [_, taskDef] of Object.entries(config.pipeline)) {
-    const { env, passThroughEnv } = taskDef;
-
-    if (Array.isArray(env)) {
-      taskDef.env = env.map(transformEnvVarName);
+  for (const [index, envVarName] of value.entries()) {
+    if (typeof envVarName !== "string") {
+      throw new TypeError(`${path.join(".")}[${index}] must be a string`);
     }
-    if (Array.isArray(passThroughEnv)) {
-      taskDef.passThroughEnv = passThroughEnv.map(transformEnvVarName);
-    }
-  }
 
-  return config;
-}
-
-export function transformer({
-  root,
-  options
-}: TransformerArgs): TransformerResults {
-  const { log, runner } = getTransformerHelpers({
-    transformer: TRANSFORMER,
-    rootPath: root,
-    options
-  });
-
-  // If `turbo` key is detected in package.json, require user to run the other codemod first.
-  const packageJsonPath = path.join(root, "package.json");
-  // package.json should always exist, but if it doesn't, it would be a silly place to blow up this codemod
-  let packageJSON = {};
-
-  try {
-    packageJSON = fs.readJsonSync(packageJsonPath) as PackageJson;
-  } catch (e) {
-    // readJSONSync probably failed because the file doesn't exist
-  }
-
-  if ("turbo" in packageJSON) {
-    return runner.abortTransform({
-      reason:
-        '"turbo" key detected in package.json. Run `npx @turbo/codemod transform create-turbo-config` first'
-    });
-  }
-
-  log.info("Rewriting env vars to support wildcards");
-  const { configPath: turboConfigPath, error: resolveError } =
-    resolveTurboConfigPath(root);
-  if (resolveError) {
-    return runner.abortTransform({ reason: resolveError });
-  }
-  if (!turboConfigPath) {
-    return runner.abortTransform({
-      reason: `No turbo.json or turbo.jsonc found at ${root}. Is the path correct?`
-    });
-  }
-
-  const turboJson: SchemaV1 = loadTurboJson(turboConfigPath);
-  runner.modifyFile({
-    filePath: turboConfigPath,
-    after: migrateRootConfig(turboJson)
-  });
-
-  // find and migrate any workspace configs
-  const allTurboJsons = getTurboConfigs(root);
-  for (const workspaceConfig of allTurboJsons) {
-    const { config, turboConfigPath: filePath, isRootConfig } = workspaceConfig;
-    if (!isRootConfig && "pipeline" in config) {
-      runner.modifyFile({
-        filePath,
-        after: migrateTaskConfigs(config)
+    const transformed = transformEnvVarName(envVarName);
+    if (transformed !== envVarName) {
+      edits.push({
+        kind: "set",
+        path: [...path, index],
+        value: transformed
       });
     }
   }
-
-  return runner.finish();
 }
 
-const transformerMeta: Transformer = {
+const transformerMeta = defineTurboJsonTransform<EnvConfig>({
   name: TRANSFORMER,
   description: DESCRIPTION,
   introducedIn: INTRODUCED_IN,
-  transformer
-};
+  info: "Rewriting env vars to support wildcards",
+  edits: ({ file, isRoot }) => {
+    const config = file.value;
+    if (
+      typeof config.pipeline !== "object" ||
+      config.pipeline === null ||
+      Array.isArray(config.pipeline)
+    ) {
+      return [];
+    }
+
+    const edits: Array<TurboJsonEdit> = [];
+    if (isRoot) {
+      migrateEnvArray(edits, ["globalEnv"], config.globalEnv);
+      migrateEnvArray(
+        edits,
+        ["globalPassThroughEnv"],
+        config.globalPassThroughEnv
+      );
+    }
+
+    for (const [taskName, taskDef] of Object.entries(config.pipeline)) {
+      migrateEnvArray(edits, ["pipeline", taskName, "env"], taskDef.env);
+      migrateEnvArray(
+        edits,
+        ["pipeline", taskName, "passThroughEnv"],
+        taskDef.passThroughEnv
+      );
+    }
+
+    return edits;
+  }
+});
+
+export const transformer = transformerMeta.transformer;
 
 // eslint-disable-next-line import/no-default-export -- transforms require default export
 export default transformerMeta;
