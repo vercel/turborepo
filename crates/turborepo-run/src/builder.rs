@@ -13,6 +13,7 @@ use turbopath::{
 };
 use turborepo_analytics::{AnalyticsHandle, start_analytics};
 use turborepo_api_client::{APIAuth, APIClient, CacheClient, SharedHttpClient};
+use turborepo_build_info::TurboState;
 use turborepo_cache::AsyncCache;
 use turborepo_engine::{Built, Engine, EngineBuilder, task_has_command, task_participates};
 use turborepo_env::EnvironmentVariableMap;
@@ -35,7 +36,6 @@ use turborepo_scope::{
     parse_target_selectors,
 };
 use turborepo_secret::Credential;
-use turborepo_shim::TurboState;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
 use turborepo_task_id::{TaskId, TaskName};

@@ -49,11 +49,7 @@ pub fn finish_heap_profile() {
 pub fn finish_heap_profile() {}
 
 pub fn get_version() -> &'static str {
-    include_str!("../../../version.txt")
-        .split_once('\n')
-        .map_or(include_str!("../../../version.txt"), |(version, _)| version)
-        // On windows we still have a trailing \r
-        .trim_end()
+    turborepo_build_info::TurboState::version()
 }
 
 /// Main entry point for the turborepo CLI.

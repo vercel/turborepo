@@ -36,6 +36,7 @@ fn test_version_flag_matches_version_txt() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let version = stdout.trim();
     assert_eq!(version, version_txt());
+    assert_eq!(version, turborepo_build_info::TurboState::version());
 }
 
 #[test]

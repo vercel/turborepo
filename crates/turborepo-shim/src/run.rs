@@ -755,10 +755,11 @@ mod tests {
                 .unwrap();
             let package = root.join_components(&[
                 "node_modules",
-                crate::TurboState::scoped_platform_package_scope(),
-                crate::TurboState::scoped_platform_package_dir(),
+                turborepo_build_info::TurboState::scoped_platform_package_scope(),
+                turborepo_build_info::TurboState::scoped_platform_package_dir(),
             ]);
-            let binary = package.join_components(&["bin", crate::TurboState::binary_name()]);
+            let binary =
+                package.join_components(&["bin", turborepo_build_info::TurboState::binary_name()]);
             let marker = root.join_component("peer-ran");
             if case != 0 {
                 std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
@@ -850,10 +851,11 @@ mod tests {
             .unwrap();
         let package = root.join_components(&[
             "node_modules",
-            crate::TurboState::scoped_platform_package_scope(),
-            crate::TurboState::scoped_platform_package_dir(),
+            turborepo_build_info::TurboState::scoped_platform_package_scope(),
+            turborepo_build_info::TurboState::scoped_platform_package_dir(),
         ]);
-        let binary = package.join_components(&["bin", crate::TurboState::binary_name()]);
+        let binary =
+            package.join_components(&["bin", turborepo_build_info::TurboState::binary_name()]);
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         binary.create_with_contents(b"").unwrap();
         package
