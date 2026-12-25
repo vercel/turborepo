@@ -324,3 +324,14 @@ fn comments_in_tsx_type_arguments_are_returned() {
         ]
     );
 }
+
+#[test]
+fn tsx_type_argument_line_comments_exclude_crlf() {
+    let source = "const y = <A<B // line\r\n> />;\r\n";
+    let found = imports(source.as_bytes(), Path::new("file.tsx"));
+    assert_eq!(found.comments.len(), 1);
+    let comment = &found.comments[0];
+    assert_eq!(comment.kind, CommentKind::Line);
+    assert_eq!(slices(source, comment.span), "// line");
+    assert_eq!(comment.content(source.as_bytes()), b" line");
+}

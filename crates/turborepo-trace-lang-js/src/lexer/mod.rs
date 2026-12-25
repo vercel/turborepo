@@ -360,7 +360,11 @@ fn block_comment_end(src: &[u8], from: usize) -> Option<usize> {
 /// the brackets do not balance before the end of input. One forward pass: angle
 /// brackets count only outside `( [ {` (inside, they are balanced or part of
 /// `=>`), and strings, template literal types and comments are skipped.
-fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<(usize, Vec<Comment>)> {
+fn jsx_type_args_end(
+    src: &[u8],
+    lt: usize,
+    collect_comments: bool,
+) -> Option<(usize, Vec<Comment>)> {
     let mut angle = 0u32;
     let mut nest = 0u32;
     let mut i = lt;
@@ -395,22 +399,26 @@ fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<(usize, Vec<Comment>)> {
             b'/' => match src.get(i) {
                 Some(b'/') => {
                     let start = i - 1;
-                    let end = i + memchr::memchr(b'\n', &src[i..])?;
-                    comments.push(Comment {
-                        span: Span::from_usize(start, end),
-                        content_span: Span::from_usize(start + 2, end),
-                        kind: CommentKind::Line,
-                    });
+                    let end = line_terminator_at(src, i);
+                    if collect_comments {
+                        comments.push(Comment {
+                            span: Span::from_usize(start, end),
+                            content_span: Span::from_usize(start + 2, end),
+                            kind: CommentKind::Line,
+                        });
+                    }
                     i = end;
                 }
                 Some(b'*') => {
                     let start = i - 1;
                     let end = block_comment_end(src, i + 1)?;
-                    comments.push(Comment {
-                        span: Span::from_usize(start, end),
-                        content_span: Span::from_usize(start + 2, end.saturating_sub(2)),
-                        kind: CommentKind::Block,
-                    });
+                    if collect_comments {
+                        comments.push(Comment {
+                            span: Span::from_usize(start, end),
+                            content_span: Span::from_usize(start + 2, end.saturating_sub(2)),
+                            kind: CommentKind::Block,
+                        });
+                    }
                     i = end;
                 }
                 _ => {}
@@ -2007,7 +2015,7 @@ impl<'s> Lexer<'s> {
         if src.get(i) != Some(&b'<') {
             return;
         }
-        match jsx_type_args_end(src, i) {
+        match jsx_type_args_end(src, i, self.collect_comments) {
             Some((end, comments)) => {
                 self.pos = end;
                 if self.collect_comments {
@@ -2071,8 +2079,7 @@ impl<'s> Lexer<'s> {
                         return self.after_jsx_element(start);
                     }
                     Some(b'/') => {
-                        let end =
-                            memchr::memchr(b'\n', &src[start..]).map_or(src.len(), |i| start + i);
+                        let end = line_terminator_at(src, start);
                         self.pos = end;
                         self.record_line_comment(start, end);
                     }
