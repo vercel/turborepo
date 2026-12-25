@@ -22,7 +22,8 @@ use turborepo_repository::discovery::DiscoveryResponse;
 use turborepo_scm::{Error as SCMError, GitHashes, SCM};
 
 use crate::{
-    RepositoryIgnore, debouncer::Debouncer, globwatcher::GlobSet, package_watcher::DiscoveryData,
+    RepositoryIgnore, debouncer::Debouncer, globwatcher::GlobSet,
+    package_changes_watcher::path_is_under_prefix, package_watcher::DiscoveryData,
     scm_resource::SCMResource,
 };
 
@@ -31,6 +32,7 @@ pub struct HashWatcher {
     _handle: tokio::task::JoinHandle<()>,
     query_tx: mpsc::Sender<Query>,
     slowest_files: Arc<turborepo_scm::SlowestFiles>,
+    ignore_prefixes: Arc<RwLock<Vec<String>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -149,14 +151,34 @@ impl HashWatcher {
         // `slowest_files()`.
         let slowest_files = Arc::new(turborepo_scm::SlowestFiles::new());
         let scm = scm.with_slowest_files_recorder(slowest_files.clone());
-        let subscriber = Subscriber::new(repo_root, package_discovery, scm, query_rx);
+        let ignore_prefixes = Arc::new(RwLock::new(Vec::new()));
+        let subscriber = Subscriber::new(
+            repo_root,
+            package_discovery,
+            scm,
+            query_rx,
+            ignore_prefixes.clone(),
+        );
         let handle = tokio::spawn(subscriber.watch(exit_rx, file_events));
         Self {
             _exit_tx: exit_tx,
             _handle: handle,
             query_tx,
             slowest_files,
+            ignore_prefixes,
         }
+    }
+
+    /// Update repository-relative prefixes the hash watcher must ignore.
+    ///
+    /// Build byproducts such as Cargo's `target/` are excluded from change
+    /// notifications by the active `WatchSpec`; the hash watcher follows the
+    /// same policy so continuous writes cannot keep a package hash pending.
+    pub fn set_ignore_prefixes(&self, prefixes: Vec<String>) {
+        *self
+            .ignore_prefixes
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = prefixes;
     }
 
     /// Snapshot the slowest-to-hash files, slowest-first by hashing duration
@@ -207,6 +229,7 @@ struct Subscriber {
     next_version: AtomicUsize,
     /// Flush count. Hash tasks queued before the latest flush stop early.
     flushes: Arc<AtomicUsize>,
+    ignore_prefixes: Arc<RwLock<Vec<String>>>,
 }
 
 #[derive(Debug)]
@@ -272,6 +295,7 @@ impl DynamicWatchScope {
     fn new(
         repo_root: AbsoluteSystemPathBuf,
         repository_ignore: Arc<RepositoryIgnore>,
+        ignore_prefixes: Arc<RwLock<Vec<String>>>,
     ) -> (Self, WatchScope) {
         let state = Arc::new(RwLock::new(WatchScopeState::default()));
         let dynamic = Self {
@@ -287,6 +311,14 @@ impl DynamicWatchScope {
             let Ok(path) = repo_root.anchor(&absolute_path) else {
                 return false;
             };
+            if ignore_prefixes
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|prefix| path_is_under_prefix(&path, prefix))
+            {
+                return false;
+            }
             let state = state
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -536,6 +568,7 @@ impl Subscriber {
         package_discovery: watch::Receiver<Option<DiscoveryData>>,
         scm: SCM,
         query_rx: mpsc::Receiver<Query>,
+        ignore_prefixes: Arc<RwLock<Vec<String>>>,
     ) -> Self {
         Self {
             repo_root,
@@ -544,7 +577,16 @@ impl Subscriber {
             query_rx,
             next_version: AtomicUsize::new(0),
             flushes: Arc::new(AtomicUsize::new(0)),
+            ignore_prefixes,
         }
+    }
+
+    fn is_ignored_prefix(&self, path: &AnchoredSystemPath) -> bool {
+        self.ignore_prefixes
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|prefix| path_is_under_prefix(path, prefix))
     }
 
     async fn watch(mut self, mut exit_rx: oneshot::Receiver<()>, file_events: WatchSource) {
@@ -552,8 +594,11 @@ impl Subscriber {
         let repository_ignore = file_events
             .repository_ignore::<RepositoryIgnore>()
             .unwrap_or_else(|| Arc::new(RepositoryIgnore::new(self.repo_root.as_std_path())));
-        let (dynamic_scope, scope) =
-            DynamicWatchScope::new(self.repo_root.clone(), repository_ignore);
+        let (dynamic_scope, scope) = DynamicWatchScope::new(
+            self.repo_root.clone(),
+            repository_ignore,
+            self.ignore_prefixes.clone(),
+        );
         let mut file_events_recv = match file_events.subscribe(scope).await {
             Ok(subscription) => subscription,
             Err(e) => {
@@ -926,6 +971,9 @@ impl Subscriber {
             let Ok(repo_relative_change_path) = self.repo_root.anchor(&path) else {
                 continue;
             };
+            if self.is_ignored_prefix(&repo_relative_change_path) {
+                continue;
+            }
             // If this change is not relevant to a package, ignore it
             trace!("file change at {:?}", repo_relative_change_path);
             let changed_specs_for_path = hashes.get_changed_specs(&repo_relative_change_path);
@@ -1073,7 +1121,7 @@ mod tests {
         assert_matches,
         collections::HashSet,
         process::Command,
-        sync::Arc,
+        sync::{Arc, RwLock},
         time::{Duration, Instant},
     };
 
@@ -1257,6 +1305,7 @@ mod tests {
         let (scope, _watch_scope) = DynamicWatchScope::new(
             repo_root.clone(),
             Arc::new(RepositoryIgnore::new(repo_root.as_std_path())),
+            Arc::new(RwLock::new(Vec::new())),
         );
         scope.replace(&hashes);
 
@@ -1690,6 +1739,7 @@ mod tests {
             package_discovery_rx,
             SCM::Manual(turborepo_scm::FileHashMode::ContentOnly),
             query_rx,
+            Arc::new(RwLock::new(Vec::new())),
         );
         let handle = tokio::spawn(subscriber.watch(exit_rx, file_events));
 
@@ -1740,6 +1790,7 @@ mod tests {
             package_discovery_rx,
             SCM::Manual(turborepo_scm::FileHashMode::ContentOnly),
             query_rx,
+            Arc::new(RwLock::new(Vec::new())),
         );
 
         let package_dir = repo_root.join_components(&["packages", "foo"]);
@@ -1799,6 +1850,7 @@ mod tests {
             package_discovery_rx,
             SCM::new(&repo_root),
             query_rx,
+            Arc::new(RwLock::new(Vec::new())),
         );
         let package_paths = ["packages/foo", "packages/bar"]
             .map(|path| AnchoredSystemPathBuf::from_raw(path).unwrap())
