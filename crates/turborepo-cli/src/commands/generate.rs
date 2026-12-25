@@ -11,7 +11,7 @@ use turborepo_process::spawn_child;
 use turborepo_repository::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
     package_json::PackageJson,
-    package_manager::{Family, JsPackageManager, LockfileFormat},
+    package_manager::{Family, JsPackageManager},
     repo_files::RepoFiles,
 };
 use turborepo_telemetry::events::command::CommandEventBuilder;
@@ -54,40 +54,10 @@ fn package_manager_for_generate(repo_root: &AbsoluteSystemPath) -> JsPackageMana
 
 fn turbo_gen_command(package_manager: &JsPackageManager, tag: &str) -> PackageManagerCommand {
     let package = format!("@turbo/gen@{tag}");
-    match (package_manager.family(), package_manager.lockfile_format()) {
-        (Family::Npm, _) => PackageManagerCommand {
-            executable: "npx",
-            args: vec!["--yes".to_string(), package],
-        },
-        (Family::Pnpm, _) => PackageManagerCommand {
-            executable: "pnpm",
-            args: vec!["dlx".to_string(), package],
-        },
-        (Family::Yarn, LockfileFormat::Berry) => PackageManagerCommand {
-            executable: "yarn",
-            args: vec!["dlx".to_string(), package],
-        },
-        (Family::Yarn, _) => PackageManagerCommand {
-            executable: "npx",
-            args: vec!["--yes".to_string(), package],
-        },
-        (Family::Bun, _) => PackageManagerCommand {
-            executable: "bun",
-            args: vec!["x".to_string(), package],
-        },
-        // vlx reads flags as its own until a `--`
-        (Family::Vlt, _) => PackageManagerCommand {
-            executable: "vlx",
-            args: vec!["--yes".to_string(), "--".to_string(), package],
-        },
-        (Family::Nub, _) => PackageManagerCommand {
-            executable: "nubx",
-            args: vec![package],
-        },
-        (Family::Aube, _) => PackageManagerCommand {
-            executable: "aubx",
-            args: vec![package],
-        },
+    let registry = package_manager.registry_command();
+    PackageManagerCommand {
+        executable: registry.executable,
+        args: registry.args_for(&package),
     }
 }
 

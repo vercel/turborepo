@@ -9,7 +9,7 @@ use semver::Version as SemVerVersion;
 use serde::{Deserialize, de::DeserializeOwned};
 use thiserror::Error as ThisError;
 use turborepo_http::ClientConfig;
-use turborepo_repository::package_manager::{Family, JsPackageManager};
+use turborepo_repository::package_manager::JsPackageManager;
 use update_informer::{
     Check, Package, Registry, Result as UpdateResult, Version,
     http_client::{GenericHttpClient, HeaderMap, HttpClient},
@@ -186,6 +186,12 @@ pub struct UpdateCheckConfig<'a> {
     pub config_no_update: bool,
 }
 
+fn update_command(package_manager: &JsPackageManager) -> String {
+    package_manager
+        .registry_command()
+        .command_line("@turbo/codemod@latest update")
+}
+
 pub fn display_update_check(config: UpdateCheckConfig) -> Result<(), UpdateNotifierError> {
     // bail early if the user has disabled update notifications
     if should_skip_notification(config.config_no_update) {
@@ -202,15 +208,7 @@ pub fn display_update_check(config: UpdateCheckConfig) -> Result<(), UpdateNotif
     if let Ok(Some(version)) = version {
         let latest_version = version.to_string();
 
-        let update_cmd = match config.package_manager.family() {
-            Family::Npm => style("npx @turbo/codemod@latest update").cyan().bold(),
-            Family::Yarn => style("yarn dlx @turbo/codemod@latest update").cyan().bold(),
-            Family::Pnpm => style("pnpm dlx @turbo/codemod@latest update").cyan().bold(),
-            Family::Bun => style("bunx @turbo/codemod@latest update").cyan().bold(),
-            Family::Vlt => style("vlx @turbo/codemod@latest update").cyan().bold(),
-            Family::Nub => style("nubx @turbo/codemod@latest update").cyan().bold(),
-            Family::Aube => style("aubx @turbo/codemod@latest update").cyan().bold(),
-        };
+        let update_cmd = style(update_command(config.package_manager)).cyan().bold();
 
         let msg = format!(
             "
@@ -281,6 +279,50 @@ fn check_for_updates_with_registry<R: Registry>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_command_uses_the_shared_registry_command() {
+        for (manager, expected) in [
+            (
+                turborepo_repository::package_manager::JsPackageManager::npm(),
+                "npx --yes @turbo/codemod@latest update",
+            ),
+            (
+                turborepo_repository::package_manager::JsPackageManager::yarn(),
+                "npx --yes @turbo/codemod@latest update",
+            ),
+            (
+                turborepo_repository::package_manager::JsPackageManager::berry(),
+                "yarn dlx @turbo/codemod@latest update",
+            ),
+            (
+                turborepo_repository::package_manager::JsPackageManager::pnpm(),
+                "pnpm dlx @turbo/codemod@latest update",
+            ),
+            (
+                turborepo_repository::package_manager::JsPackageManager::bun(),
+                "bun x @turbo/codemod@latest update",
+            ),
+            (
+                turborepo_repository::package_manager::JsPackageManager::vlt(),
+                "vlx --yes -- @turbo/codemod@latest update",
+            ),
+            (
+                turborepo_repository::package_manager::JsPackageManager::nub(
+                    turborepo_repository::package_manager::LockfileFormat::Npm,
+                ),
+                "nubx @turbo/codemod@latest update",
+            ),
+            (
+                turborepo_repository::package_manager::JsPackageManager::aube(
+                    turborepo_repository::package_manager::LockfileFormat::Npm,
+                ),
+                "aubx @turbo/codemod@latest update",
+            ),
+        ] {
+            assert_eq!(update_command(&manager), expected);
+        }
+    }
+
     use std::{
         cell::RefCell,
         net::TcpListener,

@@ -115,13 +115,35 @@ pub async fn run(
         crate::commands::affected_tests::CargoAffectedTests,
     ));
 
-    let result = execute_run(run_builder, &handler, telemetry, sinks, output, subscriber).await;
+    // `--graph` prints the task graph and stops at the plan, before any run
+    // session, cache, network client, or UI opens.
+    let result = if run_builder.graph_requested() {
+        write_graph_plan(run_builder, telemetry, &mut sinks, &output, subscriber).await
+    } else {
+        execute_run(run_builder, &handler, telemetry, sinks, output, subscriber).await
+    };
 
     {
         let _span = tracing::info_span!("log_flush").entered();
         turborepo_log::flush();
     }
     result
+}
+
+async fn write_graph_plan(
+    run_builder: RunBuilder,
+    telemetry: CommandEventBuilder,
+    sinks: &mut LogSinks,
+    output: &OutputPlan,
+    subscriber: &TurboSubscriber,
+) -> Result<i32, run::Error> {
+    sinks.enable_for_stream();
+    let plan = Box::pin(run_builder.plan(telemetry)).await?;
+    if !output.structured.terminal && subscriber.stderr_redirect_path().is_some() {
+        subscriber.restore_stderr();
+    }
+    plan.write_graph()?;
+    Ok(0)
 }
 
 async fn execute_run(
