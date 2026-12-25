@@ -14,7 +14,7 @@ use super::{
     Visitor,
     command::{CommandFactory, MicroFrontendProxyProvider, ToolchainCommandProvider},
 };
-use crate::{DryRunExecutor, Engine, TaskAccessProvider, TaskErrorCollector, TaskExecutor};
+use crate::{DryRunExecutor, TaskAccessProvider, TaskErrorCollector, TaskExecutor, TaskGraph};
 
 /// Factory for creating task execution contexts.
 ///
@@ -32,7 +32,7 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
         visitor: &'a Visitor<'a, A>,
         errors: TaskErrorCollector,
         manager: ProcessManager,
-        engine: &'a Arc<Engine>,
+        engine: &'a Arc<TaskGraph>,
     ) -> Result<Self, super::Error> {
         // Resolved `command` overrides travel from the engine's task
         // definitions into the provider: an argv replaces the toolchain's
