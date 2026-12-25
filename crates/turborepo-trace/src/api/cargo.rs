@@ -17,14 +17,31 @@ use super::{
 };
 use crate::affected::Entries;
 
-/// A `--test` filter suppresses all other target kinds, including doctests.
-/// Any selected root that cannot be named this way needs the whole package.
+/// The Cargo targets required by a selected package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CargoTests {
     /// Run every target in the package.
     Package,
     /// Run just these integration test binaries, by Cargo target name.
     Integration(BTreeSet<String>),
+    /// Run the library harness without the package's integration targets.
+    Library {
+        /// Cargo runs these separately from `--lib`.
+        doctests: bool,
+    },
+}
+
+impl CargoTests {
+    fn include(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Integration(names), Self::Integration(more)) => {
+                names.extend(more.iter().cloned())
+            }
+            (Self::Library { doctests }, Self::Library { doctests: more }) => *doctests |= more,
+            // Never let a target flag suppress another kind of test.
+            (tests, _) => *tests = Self::Package,
+        }
+    }
 }
 
 /// Test targets and the package features Cargo enabled for them in the
@@ -75,16 +92,10 @@ pub fn affected_cargo_packages(
                 if root.requires_features {
                     return Ok(None);
                 }
-                let tests = selected
+                selected
                     .entry(root.package.clone())
-                    .or_insert_with(|| CargoTests::Integration(BTreeSet::new()));
-                if let Some(binary) = &root.integration {
-                    if let CargoTests::Integration(names) = tests {
-                        names.insert(binary.clone());
-                    }
-                } else {
-                    *tests = CargoTests::Package;
-                }
+                    .and_modify(|tests: &mut CargoTests| tests.include(&root.tests))
+                    .or_insert_with(|| root.tests.clone());
             }
         }
         if pkg.tasks.iter().any(|task| task.unmapped.is_some())
@@ -145,7 +156,7 @@ struct Dependency {
 
 struct TestRoot {
     package: String,
-    integration: Option<String>,
+    tests: CargoTests,
     requires_features: bool,
     /// Whether `cargo test` runs tests of this root (a test harness or
     /// doctests), as opposed to a target it only compiles, such as an example.
@@ -284,6 +295,19 @@ impl TestPlan {
                 .get(&unit.pkg_id)
                 .is_some_and(|dir| cargo_relative(&src, dir).is_some())
         };
+        // Only split library tests where that can save an integration binary.
+        // In particular, a doctest-only library must not acquire a --lib run.
+        let packages_with = |kind: &str| {
+            graph
+                .roots
+                .iter()
+                .filter_map(|&i| graph.units.get(i))
+                .filter(|unit| unit.mode == "test" && unit.target.kind == [kind])
+                .map(|unit| unit.pkg_id.as_str())
+                .collect::<HashSet<_>>()
+        };
+        let libraries = packages_with("lib");
+        let integrations = packages_with("test");
         let mut features = BTreeMap::new();
         for &i in &graph.roots {
             let unit = graph.units.get(i).context("invalid Cargo root")?;
@@ -296,11 +320,22 @@ impl TestPlan {
                     "Cargo roots of {name} have different feature sets"
                 );
             }
-            let binary = (unit.mode == "test" && unit.target.kind == ["test"])
-                .then(|| unit.target.name.clone());
+            let tests = if unit.mode == "test" && unit.target.kind == ["test"] {
+                CargoTests::Integration(BTreeSet::from([unit.target.name.clone()]))
+            } else if unit.target.kind == ["lib"]
+                && matches!(unit.mode.as_str(), "test" | "doctest")
+                && libraries.contains(unit.pkg_id.as_str())
+                && integrations.contains(unit.pkg_id.as_str())
+            {
+                CargoTests::Library {
+                    doctests: unit.mode == "doctest",
+                }
+            } else {
+                CargoTests::Package
+            };
             roots.entry(path(unit)?).or_default().push(TestRoot {
                 package: name.clone(),
-                integration: binary,
+                tests,
                 requires_features: !unit.target.required_features.is_empty(),
                 tested: matches!(unit.mode.as_str(), "test" | "doctest"),
                 in_package: in_package(unit),

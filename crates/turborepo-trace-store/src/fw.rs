@@ -73,7 +73,7 @@ pub const GRAPH_FRAMEWORKS: &[(&str, &str)] = &[
 ];
 
 /// Version of the framework integration, part of the options digest.
-pub const INTEGRATION_VERSION: &str = "frameworks-24";
+pub const INTEGRATION_VERSION: &str = "frameworks-25";
 
 /// The adapters of [`GRAPH_FRAMEWORKS`] that are compiled in.
 fn adapters() -> Vec<(&'static dyn Framework, &'static str)> {
@@ -2397,9 +2397,10 @@ fn code_kind(lang: &str) -> RefKind {
 fn role_kind(lang: &str, role: InputRole) -> (RefKind, Phase) {
     match role {
         InputRole::TestData => (RefKind::FsRead, Phase::Runtime),
-        InputRole::CompiledWithTest | InputRole::LinkedCrate | InputRole::BuildScript => {
-            (code_kind(lang), Phase::Build)
-        }
+        // The linked library is built without cfg(test), just like any other
+        // package dependency. It is not a read of the library source as data.
+        InputRole::LinkedCrate => (RefKind::Package, Phase::Build),
+        InputRole::CompiledWithTest | InputRole::BuildScript => (code_kind(lang), Phase::Build),
         _ => (code_kind(lang), Phase::Runtime),
     }
 }

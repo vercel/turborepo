@@ -1345,6 +1345,12 @@ impl biome_deserialize::DeserializationVisitor for ExperimentalCIConfigVisitor {
     }
 }
 
+/// Library test targets for a Cargo shard. `--lib` alone skips doctests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CargoLibraryTests {
+    pub doctests: bool,
+}
+
 /// Constructed from a RawTaskDefinition, this represents the fully resolved
 /// configuration for a task.
 #[derive(Debug, PartialEq, Clone, Eq)]
@@ -1420,6 +1426,7 @@ pub struct TaskDefinition {
     /// Dry-run information for Cargo shards. Missing packages require all
     /// targets. Only selectors in `added_args` change this task's execution.
     pub cargo_test_binaries: std::collections::BTreeMap<String, Vec<String>>,
+    pub cargo_test_libraries: std::collections::BTreeMap<String, CargoLibraryTests>,
 }
 
 /// A task's resolved `command` override.
@@ -1456,6 +1463,7 @@ impl Default for TaskDefinition {
             command: Default::default(),
             added_args: Default::default(),
             cargo_test_binaries: Default::default(),
+            cargo_test_libraries: Default::default(),
         }
     }
 }

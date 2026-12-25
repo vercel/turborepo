@@ -117,12 +117,24 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> N
         }
     }
     let mut binaries = BTreeMap::new();
+    let mut libraries = BTreeMap::new();
     for (package, tests) in selected {
-        if let CargoTests::Integration(names) = tests {
-            binaries.insert(package.clone(), names.iter().cloned().collect::<Vec<_>>());
+        match tests {
+            CargoTests::Integration(names) => {
+                binaries.insert(package.clone(), names.iter().cloned().collect::<Vec<_>>());
+            }
+            CargoTests::Library { doctests } => {
+                libraries.insert(
+                    package.clone(),
+                    turborepo_types::CargoLibraryTests {
+                        doctests: *doctests,
+                    },
+                );
+            }
+            CargoTests::Package => {}
         }
     }
-    if binaries.is_empty() {
+    if binaries.is_empty() && libraries.is_empty() {
         return Narrowed::Args(args);
     }
     if binaries.len() == selected.len() {
@@ -130,7 +142,15 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> N
             args.extend(["--test".to_owned(), name.clone()]);
         }
     }
-    Narrowed::Cargo { args, binaries }
+    // Cargo cannot combine --lib and --doc in a single invocation.
+    if libraries.len() == selected.len() && libraries.values().all(|lib| !lib.doctests) {
+        args.push("--lib".to_owned());
+    }
+    Narrowed::Cargo {
+        args,
+        binaries,
+        libraries,
+    }
 }
 
 #[cfg(test)]
@@ -181,6 +201,7 @@ mod tests {
         assert_eq!(
             narrow_cargo_test(&crates, &selected),
             Narrowed::Cargo {
+                libraries: BTreeMap::new(),
                 args: vec![],
                 binaries: BTreeMap::from([("a".into(), argv("smoke"))]),
             }
@@ -192,6 +213,7 @@ mod tests {
         assert_eq!(
             narrow_cargo_test(&crates, &selected),
             Narrowed::Cargo {
+                libraries: BTreeMap::new(),
                 args: argv("--test other --test smoke"),
                 binaries: BTreeMap::from([
                     ("a".into(), argv("smoke")),

@@ -146,6 +146,41 @@ test("only passes the integration targets owned by this shard", () => {
   assert.equal(shard(1, 2), "-p turbo");
 });
 
+test("library-only packages keep doctests and features without filtering other packages", () => {
+  const task = {
+    taskId: "turborepo-crates#test",
+    command: "cargo test --workspace --locked",
+    resolvedTaskDefinition: {
+      cargoTestLibraries: { a: { doctests: true }, b: { doctests: false } },
+      cargoTestBinaries: { c: ["smoke"] }
+    }
+  };
+  const selected = selectionFromDryRun({ tasks: [task] }, ["a", "b", "c", "d"]);
+  const features = new Map([["a", ["--features=a/extra"]]]);
+  assert.equal(
+    cargoShardArgs({ ...selected, features }),
+    [
+      "-p d",
+      "-p c --test smoke",
+      "-p a --features=a/extra -p b --lib",
+      "-p a --features=a/extra --doc"
+    ].join("\n")
+  );
+});
+
+test("conflicting or incomplete library filters run the full package", () => {
+  const crates = ["a"];
+  assert.equal(cargoShardArgs({ crates, libraries: { a: {} } }), "-p a");
+  assert.equal(
+    cargoShardArgs({
+      crates,
+      libraries: { a: { doctests: false } },
+      binaries: { a: ["smoke"] }
+    }),
+    "-p a"
+  );
+});
+
 test("each Cargo invocation keeps the workspace features of its test roots", () => {
   const packages = [
     { id: "a", name: "server" },

@@ -137,6 +137,7 @@ export function cargoShardArgs({
   total,
   windows,
   binaries,
+  libraries,
   features
 }) {
   const runnable = windows
@@ -153,9 +154,21 @@ export function cargoShardArgs({
   // separate so they still run unit tests, examples, and doctests.
   const full = [];
   const filtered = [];
+  const lib = [];
+  const doc = [];
   for (const crate of assigned) {
     const args = ["-p", crate, ...(features?.get(crate) ?? [])];
     const names = binaries?.[crate];
+    const library = libraries?.[crate];
+    if (library !== undefined) {
+      if (names !== undefined || typeof library?.doctests !== "boolean") {
+        full.push(...args);
+      } else {
+        lib.push(...args);
+        if (library.doctests) doc.push(...args);
+      }
+      continue;
+    }
     if (!Array.isArray(names) || !names.length || !names.every(isTargetName)) {
       full.push(...args);
       continue;
@@ -165,6 +178,9 @@ export function cargoShardArgs({
     for (const name of [...new Set(names)].sort()) args.push("--test", name);
     filtered.push(args);
   }
+  // Cargo forbids combining --doc with --lib. Batch each kind separately.
+  if (lib.length) filtered.push([...lib, "--lib"]);
+  if (doc.length) filtered.push([...doc, "--doc"]);
   return [full, ...filtered]
     .filter((args) => args.length)
     .map((args) => args.join(" "))
@@ -195,9 +211,11 @@ export function parseShard(argv) {
 }
 
 export function selectionFromDryRun(dryRun, allCrates) {
+  const definition = workspaceTask(dryRun)?.resolvedTaskDefinition;
   return {
     crates: cratesFromDryRun(dryRun, allCrates),
-    binaries: workspaceTask(dryRun)?.resolvedTaskDefinition?.cargoTestBinaries
+    binaries: definition?.cargoTestBinaries,
+    libraries: definition?.cargoTestLibraries
   };
 }
 
@@ -247,7 +265,7 @@ function main() {
 
   const args = cargoShardArgs({ ...selected, shard, total, windows, features });
   const flags = args.split(/\s+/);
-  const count = flags.filter((arg) => arg === "-p").length;
+  const count = new Set(flags.filter((_, i) => flags[i - 1] === "-p")).size;
   const tests = flags.filter((arg) => arg === "--test").length;
   console.error(
     `Selected ${selected.crates.length} of ${allCrates.length} crates; shard ${shard ?? 1}/${total} runs ${count}.` +
