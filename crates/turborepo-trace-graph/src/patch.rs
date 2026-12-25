@@ -964,7 +964,7 @@ impl<G: GraphView> GraphView for Patched<'_, G> {
         self.base.node_by_path(path)
     }
 
-    fn glob(&self, glob: &crate::glob::Glob, out: &mut NodeSet) {
+    fn glob(&self, glob: &turborepo_trace_core::glob::Glob, out: &mut NodeSet) {
         self.base.glob(glob, out);
     }
 

@@ -2,10 +2,9 @@
 
 use std::collections::HashMap;
 
-use crate::{
-    glob::Glob,
-    view::{GraphView, NodeId},
-};
+use turborepo_trace_core::glob::Glob;
+
+use crate::view::{GraphView, NodeId};
 
 /// Every way of reading `path` as "something at or below a directory": `(dir,
 /// rest)` pairs from the deepest directory up to the root (`""`).

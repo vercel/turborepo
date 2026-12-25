@@ -182,3 +182,66 @@ fn test_graph_invalid_extension() {
         insta::assert_snapshot!("graph_invalid_extension", stderr.to_string());
     });
 }
+
+#[test]
+fn test_parallel_ignores_package_edges() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_topological(tempdir.path());
+
+    let parallel = run_turbo(
+        tempdir.path(),
+        &[
+            "run",
+            "build",
+            "--filter=my-app...",
+            "--parallel",
+            "--dry=json",
+        ],
+    );
+    assert!(parallel.status.success(), "{}", combined_output(&parallel));
+    let parallel_json: serde_json::Value = serde_json::from_slice(&parallel.stdout).unwrap();
+    let parallel_app = parallel_json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["taskId"] == "my-app#build")
+        .unwrap();
+    assert_eq!(parallel_app["dependencies"], json!([]));
+
+    let serial = run_turbo(
+        tempdir.path(),
+        &["run", "build", "--filter=my-app...", "--dry=json"],
+    );
+    assert!(serial.status.success(), "{}", combined_output(&serial));
+    let serial_json: serde_json::Value = serde_json::from_slice(&serial.stdout).unwrap();
+    let serial_app = serial_json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["taskId"] == "my-app#build")
+        .unwrap();
+    assert_eq!(serial_app["dependencies"], json!(["util#build"]));
+
+    let serial_util = serial_json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["taskId"] == "util#build")
+        .unwrap();
+    let parallel_util = parallel_json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["taskId"] == "util#build")
+        .unwrap();
+    assert_eq!(
+        serial_util["hash"], parallel_util["hash"],
+        "a task without package dependencies keeps its hash"
+    );
+
+    let run = run_turbo(
+        tempdir.path(),
+        &["run", "build", "--filter=my-app...", "--parallel"],
+    );
+    assert!(run.status.success(), "{}", combined_output(&run));
+}

@@ -362,6 +362,9 @@ jobs:
             target/debug/deps/*.lib
             target/debug/deps/*.d
           key: cargo-libs-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', 'Cargo.toml', 'scripts/setup-ghostty.mjs', 'crates/*/Cargo.toml', 'packages/turbo-repository/rust/Cargo.toml') }}
+          # PRs cannot seed a new key after a manifest edit. Let Cargo check
+          # fingerprints against the last build, but keep new main caches clean.
+          restore-keys: ${{ github.event_name == 'pull_request' && format('cargo-libs-v2-{0}-{1}-', runner.os, runner.arch) || '' }}
 
       - name: Setup Ghostty
         if: steps.partition.outputs.args != 'skip'
