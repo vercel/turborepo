@@ -3,12 +3,13 @@
 //! Starts a WebSocket server that serves package graph data
 //! and watches for file changes to push updates.
 
-use turbopath::AbsoluteSystemPathBuf;
 use turborepo_devtools::{DevtoolsServer, find_available_port};
+use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{
     Args,
-    cli::{self, resolve_configuration_from_args},
+    cli::{CliCommand, Error as CliError},
+    commands::ConfigCtx,
     devtools::ProperTaskGraphBuilder,
 };
 
@@ -25,65 +26,75 @@ const DEVTOOLS_ORIGIN: &str = if cfg!(debug_assertions) {
     "https://turborepo.dev"
 };
 
-/// Run the devtools server.
-pub async fn run(
-    repo_root: AbsoluteSystemPathBuf,
-    args: Args,
-    port: u16,
-    no_open: bool,
-    env: &crate::Env,
-) -> Result<(), cli::Error> {
-    // Find available port
-    let port = find_available_port(port);
+/// Runs the devtools server.
+pub(crate) struct Devtools {
+    pub port: u16,
+    pub no_open: bool,
+    pub args: Args,
+}
 
-    // Create the task graph builder that uses EngineBuilder
-    // This ensures the devtools shows the same task graph as `turbo run`
-    // Only snapshot an explicit path. Default turbo.json/turbo.jsonc selection
-    // remains refreshable through the normal filename watches.
-    let config = resolve_configuration_from_args(&repo_root, &args, env)?;
-    let watcher_paths = config
-        .configured_root_turbo_json_path()
-        .cloned()
-        .into_iter()
-        .collect();
-    let mut task_graph_builder = ProperTaskGraphBuilder::new(repo_root.clone(), args, env.clone());
-    task_graph_builder.activate_managed()?;
+impl CliCommand for Devtools {
+    type Context = ConfigCtx;
+    const NAME: &'static str = "devtools";
 
-    // Create server with the task graph builder
-    let server = DevtoolsServer::new_with_paths(
-        repo_root,
-        port,
-        task_graph_builder,
-        DEVTOOLS_ORIGIN,
-        watcher_paths,
-    );
+    async fn run(self, base: ConfigCtx, _event: CommandEventBuilder) -> Result<i32, CliError> {
+        let Devtools {
+            port,
+            no_open,
+            args,
+        } = self;
+        // Find available port
+        let port = find_available_port(port);
 
-    let url = format!(
-        "{}?port={}#token={}",
-        DEVTOOLS_URL,
-        port,
-        server.auth_token()
-    );
+        // Create the task graph builder that uses EngineBuilder
+        // This ensures the devtools shows the same task graph as `turbo run`
+        // Only snapshot an explicit path. Default turbo.json/turbo.jsonc selection
+        // remains refreshable through the normal filename watches.
+        let watcher_paths = base
+            .configured_root_turbo_json_path()
+            .cloned()
+            .into_iter()
+            .collect();
+        let mut task_graph_builder =
+            ProperTaskGraphBuilder::new(base.repo_root.clone(), args, base.env.clone());
+        task_graph_builder.activate_managed()?;
 
-    turborepo_stdio::stdoutln!();
-    turborepo_stdio::stdoutln!("  Turborepo Devtools");
-    turborepo_stdio::stdoutln!("  ──────────────────────────────────────");
-    turborepo_stdio::stdoutln!("  WebSocket: ws://localhost:{} (token required)", port);
-    turborepo_stdio::stdoutln!("  Browser:   {}", url);
-    turborepo_stdio::stdoutln!();
-    turborepo_stdio::stdoutln!("  Press Ctrl+C to stop");
-    turborepo_stdio::stdoutln!();
+        // Create server with the task graph builder
+        let server = DevtoolsServer::new_with_paths(
+            base.repo_root,
+            port,
+            task_graph_builder,
+            DEVTOOLS_ORIGIN,
+            watcher_paths,
+        );
 
-    // Open browser
-    if !no_open && let Err(e) = webbrowser::open(&url) {
-        turborepo_stdio::stderrln!("  Warning: Could not open browser: {}", e);
+        let url = format!(
+            "{}?port={}#token={}",
+            DEVTOOLS_URL,
+            port,
+            server.auth_token()
+        );
+
+        turborepo_stdio::stdoutln!();
+        turborepo_stdio::stdoutln!("  Turborepo Devtools");
+        turborepo_stdio::stdoutln!("  ──────────────────────────────────────");
+        turborepo_stdio::stdoutln!("  WebSocket: ws://localhost:{} (token required)", port);
+        turborepo_stdio::stdoutln!("  Browser:   {}", url);
+        turborepo_stdio::stdoutln!();
+        turborepo_stdio::stdoutln!("  Press Ctrl+C to stop");
+        turborepo_stdio::stdoutln!();
+
+        // Open browser
+        if !no_open && let Err(e) = webbrowser::open(&url) {
+            turborepo_stdio::stderrln!("  Warning: Could not open browser: {}", e);
+        }
+
+        // Run server
+        server
+            .run()
+            .await
+            .map_err(|e| CliError::Devtools(Box::new(e)))?;
+
+        Ok(0)
     }
-
-    // Run server
-    server
-        .run()
-        .await
-        .map_err(|e| cli::Error::Devtools(Box::new(e)))?;
-
-    Ok(())
 }
