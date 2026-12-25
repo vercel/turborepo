@@ -27,8 +27,7 @@ use std::{
 };
 
 use serde_json::Value;
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::{Args, add_glob, opt, positionals},

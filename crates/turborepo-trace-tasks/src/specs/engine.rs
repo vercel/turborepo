@@ -6,8 +6,7 @@ use std::{
     rc::Rc,
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use super::format::{Default, Rule, RuleRef, Search, Seg, ToolSpec, ValueSpec, parse_path, pkg};
