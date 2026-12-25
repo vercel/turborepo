@@ -1,4 +1,5 @@
 import * as logger from "@turbo/utils/logger";
+import type { RepoDescription } from "@turbo/utils/types";
 import { getProject } from "../../utils/get-project";
 import { copy as GenFromCopy, empty as GenEmpty } from "../../generators";
 import type {
@@ -42,8 +43,11 @@ function parse(opts: TurboGeneratorCLIOptions): TurboGeneratorOptions {
 /**
  * Adds a new (blank, or copied) workspace to the project
  */
-export async function workspace(opts: TurboGeneratorCLIOptions) {
-  const project = await getProject(opts);
+export async function workspace(
+  opts: TurboGeneratorCLIOptions,
+  repoDescription?: RepoDescription
+) {
+  const project = await getProject({ root: opts.root, repoDescription });
   const generatorOpts = parse(opts);
 
   logger.log();

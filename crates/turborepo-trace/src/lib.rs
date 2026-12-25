@@ -142,11 +142,16 @@ pub mod commands {
     /// Cache writes a graph build left in the background finish before a
     /// command returns (the process may exit right after), and
     /// `TURBO_TRACE_DEBUG_TIMING` reports its spans.
-    pub(crate) fn finish(r: anyhow::Result<ExitCode>) -> Result<ExitCode, Error> {
+    pub(crate) fn finish_anyhow<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
         turborepo_trace_core::timing::mark("command done (results dropped)");
         turborepo_trace_store::wait_for_cache_writes();
         turborepo_trace_core::timing::mark("background cache writes done");
         turborepo_trace_core::timing::report_spans();
-        r.map_err(Error::from)
+        r
+    }
+
+    /// [`finish_anyhow`] for a command's exit code.
+    pub(crate) fn finish(r: anyhow::Result<ExitCode>) -> Result<ExitCode, Error> {
+        finish_anyhow(r).map_err(Error::from)
     }
 }
