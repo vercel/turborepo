@@ -199,7 +199,7 @@ function deleteValue(text: string, edit: DeleteEdit): string {
 function leadingSkip(between: string): number {
   const lineBreak = firstLineBreakOutsideComments(between);
   if (lineBreak !== -1) {
-    return lineBreak + 1;
+    return lineBreak + (between[lineBreak] === "\r" && between[lineBreak + 1] === "\n" ? 2 : 1);
   }
   const commentEnd = between.lastIndexOf("*/");
   return commentEnd === -1 ? 0 : commentEnd + 2;
@@ -209,8 +209,10 @@ function firstLineBreakOutsideComments(text: string): number {
   let index = 0;
   while (index < text.length) {
     if (text.startsWith("//", index)) {
-      const end = text.indexOf("\n", index);
-      return end === -1 ? -1 : end;
+      while (index < text.length && text[index] !== "\n" && text[index] !== "\r") {
+        index += 1;
+      }
+      return index < text.length ? index : -1;
     }
     if (text.startsWith("/*", index)) {
       const end = text.indexOf("*/", index + 2);
@@ -220,7 +222,7 @@ function firstLineBreakOutsideComments(text: string): number {
       index = end + 2;
       continue;
     }
-    if (text[index] === "\n") {
+    if (text[index] === "\n" || text[index] === "\r") {
       return index;
     }
     index += 1;
@@ -265,7 +267,10 @@ function trailingLineEnd(text: string, offset: number): number {
     if (text.startsWith("\r\n", after)) {
       return after + 2;
     }
-    return text[after] === "\n" ? after + 1 : after;
+    if (text[after] === "\n" || text[after] === "\r") {
+      return after + 1;
+    }
+    return offset;
   }
   if (text.startsWith("\r\n", index)) {
     return index + 2;
