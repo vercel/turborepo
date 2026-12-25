@@ -227,6 +227,21 @@ impl From<TaskHashError> for Error {
     }
 }
 
+impl From<turborepo_query_api::TaskHashError> for Error {
+    fn from(error: turborepo_query_api::TaskHashError) -> Self {
+        use turborepo_query_api::TaskHashError;
+        match error {
+            TaskHashError::TaskHash(error) => Self::Cache(CacheError::TaskHash(error)),
+            TaskHashError::GlobalHash(error) => Self::Cache(CacheError::GlobalHash(error)),
+            TaskHashError::Env(error) => Self::Configuration(ConfigurationError::Env(error)),
+            TaskHashError::MissingTaskGraphEntry => Self::MissingTaskGraphEntry,
+            TaskHashError::FileHashTaskIncomplete => Self::FileHashTaskIncomplete,
+            TaskHashError::InternalDepsTaskIncomplete => Self::InternalDepsTaskIncomplete,
+            TaskHashError::GlobalFileHashTaskIncomplete => Self::GlobalFileHashTaskIncomplete,
+        }
+    }
+}
+
 impl From<turbopath::PathError> for Error {
     fn from(error: turbopath::PathError) -> Self {
         Self::Io(IoError::Path(Box::new(error)))

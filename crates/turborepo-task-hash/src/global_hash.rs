@@ -14,7 +14,7 @@ use turborepo_hash::{GlobalHashable, TurboHash};
 use turborepo_repository::{
     change_mapper::ROOT_GITATTRIBUTES,
     package_graph::PackageTaskContext,
-    package_manager::{self, PackageManager},
+    package_manager::{self, JsPackageManager},
     repo_files::RepoFiles,
     toolchain::RootDependencyInputs,
 };
@@ -105,7 +105,7 @@ pub fn collect_global_file_hash_inputs(
     root_path: &AbsoluteSystemPath,
     // Absent for a pure Cargo workspace: there is no JavaScript package
     // manager to enumerate workspace exclusions for `globalDependencies`.
-    package_manager: Option<&PackageManager>,
+    package_manager: Option<&JsPackageManager>,
     // When JavaScript resolution is unavailable, hash the resolution
     // definition sources (typically the lockfile path) and root package.json
     // instead of folding lockfile contents into the external fingerprint.
@@ -168,7 +168,7 @@ pub fn collect_global_file_hash_inputs(
     reason = "retain structured global-hash errors"
 )]
 fn collect_global_deps(
-    package_manager: Option<&PackageManager>,
+    package_manager: Option<&JsPackageManager>,
     root_path: &AbsoluteSystemPath,
     global_file_dependencies: &[String],
     repo_files: &RepoFiles,
@@ -345,7 +345,7 @@ mod tests {
 
     use turbopath::{AbsoluteSystemPathBuf, RelativeUnixPathBuf};
     use turborepo_env::{DetailedMap, EnvironmentVariableMap};
-    use turborepo_repository::{package_manager::PackageManager, repo_files::RepoFiles};
+    use turborepo_repository::{package_manager::JsPackageManager, repo_files::RepoFiles};
     use turborepo_scm::SCM;
     use turborepo_types::EnvMode;
 
@@ -377,7 +377,7 @@ mod tests {
         let file_deps = ["/some/path".to_string()];
         let result = collect_global_file_hash_inputs(
             &root,
-            Some(&PackageManager::Pnpm),
+            Some(&JsPackageManager::pnpm()),
             &fallback,
             &file_deps,
             &env_var_map,
@@ -421,7 +421,7 @@ mod tests {
 
         let global_file_dependencies = vec!["**".to_string()];
         let results = collect_global_deps(
-            Some(&PackageManager::Berry),
+            Some(&JsPackageManager::berry()),
             &root,
             &global_file_dependencies,
             &RepoFiles::new(),

@@ -144,8 +144,7 @@ impl WorkspaceGlobs {
         target: &AbsoluteSystemPath,
     ) -> Result<bool, PathError> {
         let search_value = root.anchor(target)?;
-        let search_value = search_value.to_unix();
-        Ok(self.directory_matcher.is_match(search_value.as_str()))
+        Ok(self.directory_matcher.is_match(&search_value))
     }
 
     pub fn get_package_jsons(
@@ -299,7 +298,7 @@ mod test {
 
     #[test]
     fn matcher_reuse_does_not_cache_workspace_configuration() {
-        use crate::{package_manager::PackageManager, repo_files::RepoFiles};
+        use crate::{package_manager::JsPackageManager, repo_files::RepoFiles};
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
         let manifest = root.join_component("package.json");
@@ -307,26 +306,26 @@ mod test {
             .create_with_contents(r#"{"workspaces":["packages/*"]}"#)
             .unwrap();
         let repo_files = RepoFiles::new();
-        let first = PackageManager::Npm
+        let first = JsPackageManager::npm()
             .get_workspace_globs(&root, &repo_files)
             .unwrap();
         assert_eq!(first.raw_inclusions, vec!["packages/*"]);
         manifest
             .create_with_contents(r#"{"workspaces":["apps/*"]}"#)
             .unwrap();
-        let second = PackageManager::Npm
+        let second = JsPackageManager::npm()
             .get_workspace_globs(&root, &repo_files)
             .unwrap();
         assert_eq!(second.raw_inclusions, vec!["apps/*"]);
         manifest.create_with_contents("{").unwrap();
         assert!(
-            PackageManager::Npm
+            JsPackageManager::npm()
                 .get_workspace_globs(&root, &repo_files)
                 .is_err()
         );
         manifest.remove_file().unwrap();
         assert!(
-            PackageManager::Npm
+            JsPackageManager::npm()
                 .get_workspace_globs(&root, &repo_files)
                 .is_err()
         );

@@ -312,7 +312,7 @@ fn is_global_change(
         // A matcher compilation failure is conservative: select all tasks.
         if global_deps_matcher
             .as_ref()
-            .map_or(true, |matcher| matcher.is_match(file.to_unix().as_str()))
+            .map_or(true, |matcher| matcher.is_match(file))
         {
             return true;
         }
@@ -332,7 +332,7 @@ mod tests {
         discovery::{DiscoveryResponse, WorkspaceData},
         package_graph::PackageGraph,
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
     };
     use turborepo_task_id::TaskId;
     use turborepo_types::{TaskDefinition, TaskInputs};
@@ -396,7 +396,7 @@ mod tests {
             .collect();
         let response = DiscoveryResponse {
             workspaces,
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
         };
 
         let builder = PackageGraph::builder(repo_root, root_package_json)
@@ -717,8 +717,9 @@ mod tests {
         let a_build = TaskId::new("lib-a", "build");
         let engine = make_engine(&[(a_build.clone(), default_def())], &[]);
 
-        // MockDiscovery returns PackageManager::Npm → lockfile is package-lock.json.
-        // Watch mode has no base snapshot, so the change cannot be scoped.
+        // MockDiscovery returns JsPackageManager::npm() → lockfile is
+        // package-lock.json. Watch mode has no base snapshot, so the change
+        // cannot be scoped.
         let result = affected_task_ids(&engine, &pkg_graph, &changed(&["package-lock.json"]), &[]);
         assert_eq!(result.len(), 1);
         assert!(result.contains(&a_build));
@@ -1037,7 +1038,7 @@ mod tests {
 
         let response = DiscoveryResponse {
             workspaces: vec![WorkspaceData::new(manifest.clone(), None).unwrap()],
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
         };
         let pkg_graph = PackageGraph::builder(root, PackageJson::default())
             .with_package_discovery(move || {

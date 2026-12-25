@@ -212,7 +212,7 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
             .package_manager()
             .is_some_and(|pm| {
                 matches!(
-                    crate::package_manager::javascript::LockfileFormat::from(pm),
+                    pm.lockfile_format(),
                     crate::package_manager::javascript::LockfileFormat::Berry
                 )
             });
@@ -335,7 +335,7 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
     ) -> Result<HashSet<&'b AnchoredSystemPathBuf>, ChangeMapError> {
         let matcher = PatternSet::new(&[] as &[String], &self.ignore_patterns).matcher()?;
         Ok(changed_files
-            .filter(move |f| !matcher.is_excluded(f.to_unix().as_str()))
+            .filter(move |f| !matcher.is_excluded(*f))
             .collect())
     }
 
@@ -465,7 +465,7 @@ mod test {
     use super::*;
     use crate::{
         change_mapper::package::DefaultPackageChangeMapper, package_graph::PackageGraph,
-        package_json::PackageJson, package_manager::PackageManager,
+        package_json::PackageJson, package_manager::JsPackageManager,
     };
 
     struct UnknownPackageMapper;
@@ -490,7 +490,7 @@ mod test {
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let graph = PackageGraph::builder(root, PackageJson::default())
             .with_single_package_mode(true)
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .build()
             .await
             .unwrap();
@@ -514,7 +514,7 @@ mod test {
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let graph = PackageGraph::builder(root, PackageJson::default())
             .with_single_package_mode(true)
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .build()
             .await
             .unwrap();
@@ -547,7 +547,7 @@ mod test {
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let graph = PackageGraph::builder(root, PackageJson::default())
             .with_single_package_mode(true)
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .build()
             .await
             .unwrap();
@@ -648,7 +648,7 @@ mod test {
     async fn test_yarnrc_change_invalidates_all_packages_for_berry_formats() {
         use crate::{
             package_graph::PackageGraphBuilder, package_json::PackageJson,
-            package_manager::PackageManager,
+            package_manager::JsPackageManager,
         };
 
         let root_tmp = tempfile::tempdir().unwrap();
@@ -659,16 +659,12 @@ mod test {
         let yarnrc = AnchoredSystemPathBuf::from_raw(".yarnrc.yml").unwrap();
 
         for pm in [
-            PackageManager::Berry,
-            PackageManager::Nub {
-                lockfile: Box::new(PackageManager::Berry),
-            },
-            PackageManager::Aube {
-                lockfile: Box::new(PackageManager::Berry),
-            },
+            JsPackageManager::berry(),
+            JsPackageManager::nub(JsPackageManager::berry().lockfile_format()),
+            JsPackageManager::aube(JsPackageManager::berry().lockfile_format()),
         ] {
             let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-                .with_package_manager(pm.clone())
+                .with_package_manager(pm)
                 .with_package_jsons(Some(HashMap::new()))
                 .with_lockfile(None)
                 .build()
@@ -692,7 +688,7 @@ mod test {
         // Non-Berry package managers do not treat `.yarnrc.yml` as a default global
         // file.
         let pnpm_graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_manager(PackageManager::Pnpm9)
+            .with_package_manager(JsPackageManager::pnpm9())
             .with_package_jsons(Some(HashMap::new()))
             .with_lockfile(None)
             .build()

@@ -19,7 +19,7 @@ use crate::{
     },
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
     package_json::PackageJson,
-    package_manager::{PackageManager, javascript::LockfileFormat},
+    package_manager::JsPackageManager,
     resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     toolchain::ToolchainId,
 };
@@ -615,7 +615,7 @@ mod tests {
     #[cfg(unix)]
     fn lockfile_read_errors_report_their_source_file() {
         let repo_root = AbsoluteSystemPathBuf::new("/my-project").unwrap();
-        let berry = PackageManager::Berry;
+        let berry = JsPackageManager::berry();
         let yarnrc_error = crate::package_manager::Error::Yarnrc(
             crate::package_manager::yarnrc::Error::Io(std::io::Error::other("invalid yarnrc")),
         );
@@ -624,7 +624,7 @@ mod tests {
             repo_root.join_component(crate::package_manager::yarnrc::YARNRC_FILENAME)
         );
 
-        let pnpm = PackageManager::Pnpm9;
+        let pnpm = JsPackageManager::pnpm9();
         let workspace_lockfile = repo_root.join_components(&["packages", "app", "pnpm-lock.yaml"]);
         let missing_lockfile =
             crate::package_manager::Error::LockfileMissing(workspace_lockfile.clone());
@@ -1209,7 +1209,7 @@ pub(super) fn compare_javascript_lockfiles(
 /// external resolution this graph was built from.
 #[derive(Debug)]
 pub(crate) struct JavaScriptResolutionDiff {
-    package_manager: PackageManager,
+    package_manager: JsPackageManager,
     root_package_json: PackageJson,
     /// Every JavaScript package identity with its repository-relative
     /// directory, sorted by identity.
@@ -1234,7 +1234,7 @@ impl ResolutionDiff for JavaScriptResolutionDiff {
         context: &ResolutionDiffContext<'_>,
         previous_contents: &[u8],
     ) -> Result<Vec<PackageResolutionChange>, ChangedPackagesError> {
-        let format = LockfileFormat::from(&self.package_manager);
+        let format = self.package_manager.lockfile_format();
         let yarnrc = format.read_yarnrc(context.root())?;
         let previous = format.parse_lockfile(&self.root_package_json, previous_contents, yarnrc)?;
         let current_lockfile = self
@@ -1267,7 +1267,7 @@ impl ResolutionDiff for JavaScriptResolutionDiff {
 /// The file whose contents caused a lockfile read error, when it is known.
 pub(crate) fn lockfile_error_path(
     error: &crate::package_manager::Error,
-    package_manager: &PackageManager,
+    package_manager: &JsPackageManager,
     repo_root: &AbsoluteSystemPath,
 ) -> AbsoluteSystemPathBuf {
     match error {
@@ -1283,7 +1283,7 @@ pub(crate) fn lockfile_error_path(
 /// Logs the non-fatal warning when the JavaScript lockfile cannot be read or
 /// parsed, naming the file that caused it.
 pub(crate) fn warn_lockfile_read_error(
-    package_manager: &PackageManager,
+    package_manager: &JsPackageManager,
     repo_root: &AbsoluteSystemPath,
     error: crate::package_manager::Error,
 ) {
@@ -1392,7 +1392,7 @@ impl PackageGraph {
 /// state: the package manager, the root manifest, the JavaScript packages, and
 /// the lockfile the graph resolved from.
 pub(super) fn resolution_differ(
-    package_manager: PackageManager,
+    package_manager: JsPackageManager,
     root_package_json: PackageJson,
     knowledge: &RepositoryKnowledge,
     relationships: &RelationshipKnowledge,

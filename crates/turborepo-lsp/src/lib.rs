@@ -1327,7 +1327,7 @@ mod tests {
     use turborepo_repository::{
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
     };
 
     use super::{
@@ -1385,7 +1385,7 @@ mod tests {
             retain_unique_named(&mut package_jsons);
 
             let graph = PackageGraph::builder(&self.root, root_package_json)
-                .with_package_manager(PackageManager::Npm)
+                .with_package_manager(JsPackageManager::npm())
                 .with_package_jsons(Some(package_jsons))
                 .build()
                 .await
@@ -1549,7 +1549,7 @@ mod tests {
             &repository.root,
             PackageJson::from_value(json!({})).expect("root package json"),
         )
-        .with_package_manager(PackageManager::Npm)
+        .with_package_manager(JsPackageManager::npm())
         .with_package_jsons(Some(HashMap::from([(
             definition_path.clone(),
             authoritative,

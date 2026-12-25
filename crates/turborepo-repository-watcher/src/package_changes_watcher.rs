@@ -496,10 +496,9 @@ fn classify_changed_files(
             },
         );
         let deleted_global_input = matcher.is_ok_and(|matcher| {
-            changed_files.iter().any(|path| {
-                matcher.is_match(path.clean().to_unix().as_str())
-                    && !repo_root.resolve(path).exists()
-            })
+            changed_files
+                .iter()
+                .any(|path| matcher.is_match(&path.clean()) && !repo_root.resolve(path).exists())
         });
         if deleted_global_input {
             return FileChangeAction::GlobalInputDeleted;
@@ -2729,7 +2728,7 @@ mod test {
     }
 
     fn discovery_for(repo_root: &AbsoluteSystemPathBuf, packages: &[&str]) -> DiscoveryResponse {
-        use turborepo_repository::{discovery::WorkspaceData, package_manager::PackageManager};
+        use turborepo_repository::{discovery::WorkspaceData, package_manager::JsPackageManager};
 
         DiscoveryResponse {
             workspaces: packages
@@ -2743,7 +2742,7 @@ mod test {
                     WorkspaceData::new(manifest, None).unwrap()
                 })
                 .collect(),
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
         }
     }
 

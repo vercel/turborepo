@@ -14,7 +14,7 @@ use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
 
 use crate::{
     external_resolution::ExternalResolutionDomainId, knowledge::RepositoryKnowledge,
-    package_manager::PackageManager, toolchain::WatchSpec,
+    package_manager::JsPackageManager, toolchain::WatchSpec,
 };
 
 /// One repository-root-relative file that can change external dependency
@@ -150,7 +150,7 @@ impl ChangeKnowledge {
     /// Project package.json change facts and compose validated native facts.
     pub(crate) fn build(
         knowledge: &RepositoryKnowledge,
-        package_manager: Option<&PackageManager>,
+        package_manager: Option<&JsPackageManager>,
         native: Vec<ChangeObservation>,
     ) -> Result<Self, Error> {
         let mut membership_file_names = Vec::new();
@@ -298,7 +298,7 @@ mod tests {
     use super::*;
     use crate::{
         knowledge::{PackageScopeObservation, ScopeKind, WorkspaceRootObservation},
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         toolchain::{ToolchainId, WorkspaceRoot},
     };
 
@@ -352,7 +352,7 @@ mod tests {
     fn javascript_includes_package_json_and_lockfile() {
         let knowledge = javascript_repository();
         let change =
-            ChangeKnowledge::build(&knowledge, Some(&PackageManager::Npm), Vec::new()).unwrap();
+            ChangeKnowledge::build(&knowledge, Some(&JsPackageManager::npm()), Vec::new()).unwrap();
         assert_eq!(change.membership_file_names(), ["package.json"]);
         assert_eq!(
             change.resolution_files(),
@@ -371,7 +371,8 @@ mod tests {
     fn pnpm_workspace_config_projects_into_watch_spec() {
         let knowledge = javascript_repository();
         let change =
-            ChangeKnowledge::build(&knowledge, Some(&PackageManager::Pnpm), Vec::new()).unwrap();
+            ChangeKnowledge::build(&knowledge, Some(&JsPackageManager::pnpm()), Vec::new())
+                .unwrap();
         assert_eq!(
             change.resolution_files(),
             [resolution_file(
@@ -393,9 +394,9 @@ mod tests {
         let knowledge = javascript_repository();
         let change = ChangeKnowledge::build(
             &knowledge,
-            Some(&PackageManager::Aube {
-                lockfile: Box::new(PackageManager::Pnpm9),
-            }),
+            Some(&JsPackageManager::aube(
+                JsPackageManager::pnpm9().lockfile_format(),
+            )),
             Vec::new(),
         )
         .unwrap();
@@ -436,7 +437,7 @@ mod tests {
         .unwrap();
 
         let change =
-            ChangeKnowledge::build(&knowledge, Some(&PackageManager::Npm), Vec::new()).unwrap();
+            ChangeKnowledge::build(&knowledge, Some(&JsPackageManager::npm()), Vec::new()).unwrap();
         assert_eq!(change.membership_file_names(), ["package.json"]);
         assert!(change.package_directories().contains_key("web"));
     }
@@ -471,7 +472,7 @@ mod tests {
 
         let change = ChangeKnowledge::build(
             &javascript_repository(),
-            Some(&PackageManager::Npm),
+            Some(&JsPackageManager::npm()),
             vec![cargo, duplicate],
         )
         .unwrap();

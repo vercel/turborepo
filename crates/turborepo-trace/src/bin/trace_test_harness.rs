@@ -389,7 +389,7 @@ pub mod graph {
         use turborepo_repository::{
             bootstrap::javascript::JavaScriptWorkspace,
             package_json::PackageJson,
-            package_manager::{PackageManager, PackageManagerFallback},
+            package_manager::{JsPackageManager, PackageManagerFallback},
             repo_files::RepoFiles,
         };
         use turborepo_trace_store::workspace::{Members, WorkspaceMembers};
@@ -429,7 +429,7 @@ pub mod graph {
                         root.join("pnpm-workspace.yaml")
                             .is_file()
                             .then(|| {
-                                PackageManager::Pnpm
+                                JsPackageManager::pnpm()
                                     .get_workspace_globs(&abs, &repo_files)
                                     .ok()
                             })

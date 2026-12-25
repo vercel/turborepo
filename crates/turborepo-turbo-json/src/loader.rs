@@ -2269,8 +2269,7 @@ mod tests {
         let scope_config = loader.load(&scope).unwrap();
         assert!(scope_config.future_flags.experimental_task_command);
         let task_id = turborepo_task_id::TaskId::new("root-scope", "build");
-        let processed = scope_config
-            .task(&task_id, &TaskName::from("build"))
+        let processed = crate::resolver::task_definition(scope_config, &task_id)
             .unwrap()
             .expect("expected build task definition");
         assert!(processed.command.is_some());

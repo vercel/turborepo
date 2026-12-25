@@ -1037,6 +1037,705 @@ fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
     })
 }
 
+/// The graph the engine runs on: the store's graph with its derived layer.
+type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
+
+/// What the evaluate stage reads.
+struct EvaluateInput<'a, 'e, 'g> {
+    root: &'a Path,
+    loc: &'a GraphLoc,
+    graph: &'a Graph,
+    view: &'a View<'g>,
+    engine: &'a Engine<'e, View<'g>>,
+    git: &'a Option<Git>,
+    changes: &'a [Change],
+    bare: &'a std::collections::HashSet<String>,
+    pre: lockdiff::PreParsed,
+    steer: &'a crate::steering::Steering,
+    steering_changes: &'a [Change],
+    cargo_entries: Option<Entries>,
+    #[cfg(feature = "rust")]
+    cargo_spared: Vec<(String, Vec<NodeId>)>,
+    policy: Policy,
+    aopts: &'a AffectedOptions,
+    strict: bool,
+    no_workflows: bool,
+    no_refresh: bool,
+    why: bool,
+    names_report: Option<usize>,
+    entry_specs: &'a [String],
+    entries_opt: &'a [String],
+    entries_from: &'a [String],
+    tests: &'a [String],
+    tasks: &'a [String],
+    all_tasks: bool,
+    explain: &'a [String],
+}
+
+/// What the evaluate stage produces.
+struct EvaluateOutput {
+    fx: lockdiff::Effects,
+    cfx: crate::configdiff::Effects,
+    tsfx: crate::tsconfigdiff::Effects,
+    wf: crate::workflows::Effects,
+    cs: ChangeSet,
+    entries: Entries,
+    task_entries: NodeSet,
+    report: turborepo_trace_graph::AffectedReport,
+    pruned: turborepo_trace_graph::barrel::PruneReport,
+    alone: crate::witness::Alone,
+    export_notes: crate::barrel::ExportNotes,
+    pruning_stats: String,
+    pruning_json: serde_json::Value,
+    barrel_candidates: Vec<turborepo_trace_graph::barrel::Candidate>,
+    barrel_rejected: Vec<(String, String)>,
+    barrel_scanned: usize,
+    barrel_elapsed: std::time::Duration,
+    names_stats: String,
+    loads_applied: Option<crate::loads::Applied>,
+    steering_reach: crate::steering::Reach,
+    steering_only: bool,
+    eval_opts: AffectedOptions,
+    t_fx: std::time::Duration,
+    t_warm: std::time::Duration,
+    t_prepare: std::time::Duration,
+    t_entries: std::time::Duration,
+    t_eval: std::time::Duration,
+    lock_elapsed: std::time::Duration,
+}
+
+/// The evaluate stage: the lockfile, workflow, config and change-set rules,
+/// entries, and the search that reports what the changes select.
+fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutput> {
+    let EvaluateInput {
+        root,
+        loc,
+        graph: g,
+        view: dg,
+        engine,
+        git,
+        changes,
+        bare,
+        pre,
+        steer,
+        steering_changes,
+        cargo_entries,
+        #[cfg(feature = "rust")]
+        cargo_spared,
+        policy,
+        aopts,
+        strict,
+        no_workflows,
+        no_refresh,
+        why,
+        names_report,
+        entry_specs,
+        entries_opt,
+        entries_from,
+        tests,
+        tasks,
+        all_tasks,
+        explain,
+    } = input;
+    let t_stage = Instant::now();
+    // 3. Lockfiles and manifests, while the graph's tables and the engine's indexes
+    //    load.
+    let (fx, t_fx, t_warm, t_prepare) = std::thread::scope(|s| {
+        let warm = s.spawn(|| {
+            let t = Instant::now();
+            g.warm();
+            let t_warm = t.elapsed();
+            engine.prepare();
+            (t_warm, t.elapsed() - t_warm)
+        });
+        let t = Instant::now();
+        let fx = lockdiff::effects(g, changes, git.as_ref(), pre);
+        let t_fx = t.elapsed();
+        let (t_warm, t_prepare) = warm.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+        (fx, t_fx, t_warm, t_prepare)
+    });
+    turborepo_trace_core::timing::mark("affected: lockfiles | tables + engine indexes");
+    // A vitest config whose alias entries changed selects the tests that can load a
+    // file with an affected request (crate::aliasdiff). For the workflow layer
+    // below, such a config is not a changed definition of the script that runs
+    // the tests.
+    let (alias_drop, alias_seeds, alias_notes) = {
+        let a = crate::aliasdiff::effects(engine, root, changes, git.as_ref(), &|p| {
+            fx.drop.contains(p) || steer.is_steering(p)
+        });
+        (a.drop, a.seeds, a.notes)
+    };
+    // Workflow and action files: which jobs changed and which tests they run
+    // (crate::workflows), instead of a file change that reaches every task.
+    let kept: Vec<Change> = changes
+        .iter()
+        .filter(|c| !fx.drop.contains(&c.path) && !alias_drop.contains(&c.path))
+        .cloned()
+        .collect();
+    let wf = if no_workflows {
+        crate::workflows::Effects::default()
+    } else {
+        let mut wf = crate::workflows::effects(g, engine, root, &kept, git.as_ref());
+        // Package scripts whose command changed select the tests they start.
+        crate::workflows::script_effects(
+            g,
+            root,
+            &kept,
+            git.as_ref(),
+            &|p| steer.is_steering(p),
+            &mut wf,
+        );
+        wf
+    };
+    turborepo_trace_core::timing::mark("affected: workflows");
+    let mut fx = fx;
+    fx.notes.extend(alias_notes);
+    fx.notes.extend(wf.notes.iter().cloned());
+    fx.drop.extend(wf.drop.iter().cloned());
+    // Config files whose changed fields decide who is affected (crate::configdiff).
+    let lockfile_diffed = fx.drop.iter().any(|p| {
+        matches!(
+            p.rsplit('/').next(),
+            Some(
+                "pnpm-lock.yaml"
+                    | "package-lock.json"
+                    | "npm-shrinkwrap.json"
+                    | "yarn.lock"
+                    | "bun.lock"
+            )
+        )
+    });
+    let mut cfx = crate::configdiff::effects(
+        engine,
+        changes,
+        git.as_ref(),
+        &fx.importer_deps,
+        lockfile_diffed,
+        strict,
+        &|p| fx.drop.contains(p) || steer.is_steering(p),
+    );
+    // A config module that links a package the lockfile diff changed counts as
+    // changed for the nodes that read its values too
+    // (crate::configdiff::config_imports).
+    {
+        let scoped: Vec<_> = fx
+            .packages
+            .iter()
+            .map(|p| (p.package, p.importers.as_slice(), p.source.as_str()))
+            .collect();
+        crate::configdiff::package_links(engine, &scoped, strict, &mut cfx);
+    }
+    fx.notes.extend(cfx.notes.iter().cloned());
+    // A `next.config` whose route rules changed is no input change for the jest
+    // tests of a `next/jest` project (crate::nextconfigdiff).
+    let (next_drop, next_seeds) = {
+        let n = crate::nextconfigdiff::effects(engine, root, changes, git.as_ref(), strict, &|p| {
+            fx.drop.contains(p) || cfx.drop.contains(p) || steer.is_steering(p)
+        });
+        fx.notes.extend(n.notes);
+        (n.drop, n.seeds)
+    };
+    // A tsconfig whose project references changed is no input change for tests that
+    // only transpile (crate::tsconfigdiff).
+    let tsfx = crate::tsconfigdiff::effects(engine, root, changes, git.as_ref(), &|p| {
+        fx.drop.contains(p)
+            || cfx.drop.contains(p)
+            || next_drop.contains(p)
+            || alias_drop.contains(p)
+            || steer.is_steering(p)
+    });
+    // A referenced tsconfig project that governed a file at the base and does not
+    // now is no input of the file in this graph (crate::tsgovern).
+    let tsfx = {
+        let mut tsfx = tsfx;
+        let packages: Vec<crate::tsgovern::ChangedPackage<'_>> = fx
+            .packages
+            .iter()
+            .map(|p| crate::tsgovern::ChangedPackage {
+                name: g.package_info(p.package).name,
+                relinked: false,
+                cause: turborepo_trace_graph::Cause::Package { package: p.package },
+            })
+            .chain(
+                fx.importer_deps
+                    .iter()
+                    .map(|d| crate::tsgovern::ChangedPackage {
+                        name: &d.name,
+                        relinked: true,
+                        cause: turborepo_trace_graph::Cause::Modified {
+                            path: d.source.clone(),
+                        },
+                    }),
+            )
+            .collect();
+        let gov = crate::tsgovern::effects(engine, root, changes, git.as_ref(), &packages);
+        tsfx.seeds.extend(gov.seeds);
+        tsfx.notes.extend(gov.notes);
+        tsfx
+    };
+    fx.notes.extend(tsfx.notes.iter().cloned());
+    turborepo_trace_core::timing::mark("affected: config diffs");
+    let mut cs = ChangeSet::new();
+    for c in changes {
+        if !fx.drop.contains(&c.path)
+            && !cfx.drop.contains(&c.path)
+            && !next_drop.contains(&c.path)
+            && !alias_drop.contains(&c.path)
+            && !tsfx.drop.contains(&c.path)
+            && !steer.is_steering(&c.path)
+        {
+            cs.files.push(c.clone());
+        }
+    }
+    cs.seeds.extend(cfx.seeds.iter().cloned());
+    // Readers of a changed manifest that got the same of it at both revisions.
+    cs.spared.extend(cfx.spared.iter().cloned());
+    #[cfg(feature = "rust")]
+    for (path, mut readers) in cargo_spared {
+        // A derived input (e.g. a cwd-relative read) still observes the file.
+        readers.retain(|&n| dg.inputs(n).filter(|p| *p == path).count() == 1);
+        cs.spared.push((path, readers));
+    }
+    cs.seeds.extend(next_seeds);
+    cs.seeds.extend(alias_seeds);
+    cs.seeds.extend(tsfx.seeds.iter().cloned());
+    cs.type_seeds.extend(cfx.type_seeds.iter().cloned());
+    cs.type_seeds.extend(tsfx.type_seeds.iter().cloned());
+    for p in &fx.packages {
+        cs.push_scoped(p.package, p.importers.clone());
+    }
+    // Directories the change made or removed: no file of the diff names them, and a
+    // lookup that asked for one by name has another answer (crate::dirchange). Of
+    // every change: a file that a rule above took out of the change set is
+    // there or gone all the same.
+    let origin = crate::dirchange::Origin { bare, before: &[] };
+    cs.dirs = crate::dirchange::dirs(root, changes, git.as_ref(), &origin, &|d| {
+        let mut any = false;
+        engine.match_dir(d, &mut |_, _, _| any = true);
+        any
+    });
+    turborepo_trace_core::timing::mark("affected: directories of the change");
+    // Only steering files changed: the uncertainty floor is theirs alone
+    // (crate::steering).
+    let steering_only = !steering_changes.is_empty() && cs == ChangeSet::new();
+    let eval_opts = if steering_only {
+        aopts.clone().policy(Policy::Ignore)
+    } else {
+        aopts.clone()
+    };
+
+    #[cfg(feature = "rust")]
+    if !strict
+        && !no_refresh
+        && tests
+            .iter()
+            .any(|t| matches!(t.as_str(), "cargo-test" | "all"))
+        && let Some(base) = git.as_ref()
+    {
+        crate::rustnames::scope_test_edits(root, engine, base, &mut cs);
+    }
+
+    // 4. Entries and evaluation.
+    let lock_elapsed = t_stage.elapsed();
+    let mut specs = entry_specs.to_vec();
+    specs.extend(entries_opt.iter().cloned());
+    // Entries to explain are entries too.
+    specs.extend(explain.iter().cloned());
+    let t_entries0 = Instant::now();
+    let mut entries = if let Some(entries) = cargo_entries {
+        entries
+    } else {
+        collect_entries(g, root, &specs, entries_from, tests)?
+    };
+    let task_entries = collect_tasks(g, tasks, all_tasks)?;
+    for n in task_entries.iter() {
+        entries.set.insert(n);
+    }
+    let t_entries = t_entries0.elapsed();
+    turborepo_trace_core::timing::mark("affected: entries");
+    let t_eval0 = Instant::now();
+    // With a base revision, modified files that only reach entries through barrels
+    // whose names they don't provide are skipped (crate::barrel).
+    let relations = crate::barrel::Relations::new(engine.graph(), root);
+    let graph_facts = crate::barrel::GraphFacts {
+        mock_files: &|| {
+            g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, _| {
+                Some(n)
+            })
+        },
+        mocks: &|needles| {
+            g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, f| {
+                // A call with a computed module name has `null` after its method;
+                // any other call matters only when its text has one of the names.
+                if !f.contains("\",null,") && !needles.iter().any(|n| f.contains(n.as_str())) {
+                    return None;
+                }
+                let scan = turborepo_trace_lang_js::mocks::MockScan::decode(f)?;
+                // Also the uses that are not a call the scan can read: a mock call
+                // on another receiver names a module just the same.
+                let requests = scan
+                    .calls
+                    .iter()
+                    .map(|c| c.request.clone())
+                    .chain(scan.loose.iter().map(|l| l.request.clone()))
+                    .collect();
+                Some((n, requests))
+            })
+        },
+    };
+    let source = crate::barrel::query_source(
+        engine.graph(),
+        root,
+        &cs,
+        eval_opts.strict,
+        Some((&relations, graph_facts)),
+    );
+    let outcome = crate::barrel::evaluate(
+        engine,
+        root,
+        &cs,
+        &entries.set,
+        &eval_opts,
+        git.as_ref(),
+        None,
+        Some(&source),
+    );
+    // Erased-equal files and per-entry edge modes (crate::erase,
+    // query::barrel::modes).
+    let (pruning_stats, pruning_json) = (outcome.stats_line(), outcome.pruning_json(g));
+    // What `--explain` says about changed exports (crate::barrel).
+    let export_notes = outcome.export_notes();
+    let crate::barrel::Outcome {
+        mut report,
+        pruned,
+        candidates: barrel_candidates,
+        rejected: barrel_rejected,
+        scanned: barrel_scanned,
+        elapsed: barrel_elapsed,
+        ..
+    } = outcome;
+    turborepo_trace_core::timing::mark("affected: evaluate (barrels, erase, modes, passes)");
+    // For `why`: what each mechanism below selects by itself (crate::witness).
+    let mut alone = crate::witness::Alone::new(why);
+    if let Some(r) = alone.layer(&report) {
+        r.entries.clone_from(&report.entries);
+    }
+    // What the steering changes reach through explicit references.
+    let steering_reach = crate::steering::reach(engine, steer, steering_changes);
+    crate::steering::merge(g, &steering_reach, &entries.set, &mut report);
+    if let Some(r) = alone.layer(&report) {
+        crate::steering::merge(g, &steering_reach, &entries.set, r);
+    }
+    if steering_only {
+        // The loads of steering files are open here, as before: nothing else changed,
+        // so no package is affected that could bound them (crate::loads).
+        crate::steering::floor(
+            engine,
+            steer,
+            &aopts.clone().loads_declared(false),
+            &entries.set,
+            &mut report,
+        );
+        report.policy = policy;
+        // An entry outside the graph can only be affected if it is a steering file
+        // itself.
+        entries.missing.retain(|m| steer.is_steering(m));
+    }
+    // Changed workflow jobs and the tests they run (crate::workflows).
+    wf.apply(g, &entries.set, &mut report);
+    if let Some(r) = alone.layer(&report) {
+        wf.apply(g, &entries.set, r);
+    }
+    // Tests of tasks that start a changed service before running them
+    // (crate::services).
+    let svc = crate::services::effects(g, engine, &cs, &eval_opts);
+    svc.apply(g, &entries.set, &mut report);
+    if let Some(r) = alone.layer(&report) {
+        svc.apply(g, &entries.set, r);
+    }
+    // Tests whose Next.js config loads something the change affects
+    // (crate::nextconfigdiff). The config and what it loads are evaluated as
+    // entries of their own here; the names and the loads layer below run for
+    // them too, and the tests are selected after those.
+    let mut next_loads = crate::nextconfigdiff::prepare(
+        engine,
+        root,
+        &cs,
+        &eval_opts,
+        git.as_ref(),
+        &entries.set,
+        strict,
+    );
+    fx.notes.extend(svc.notes.iter().cloned());
+    // Changed paths that code loaded with a computed read names (crate::names).
+    let names_stats = if aopts.named && !engine.named_sites(aopts).is_empty() {
+        // Repo steering files count only through explicit references (crate::steering):
+        // like the uncertainty floor, a name is not one.
+        let named_changes: Vec<Change> = changes
+            .iter()
+            .filter(|c| !steer.is_steering(&c.path))
+            .cloned()
+            .collect();
+        let cache_dir = turborepo_trace_store::cache_dir(&loc.resolve()?.1);
+        // No analysis closes tables yet (the cross-file binding will pass its tables
+        // here).
+        let layer = crate::names::build(
+            g,
+            engine,
+            root,
+            &cache_dir,
+            &named_changes,
+            &crate::xfile::closed_spans(),
+            aopts.named_in_package && aopts.named_climbs_from_cwd,
+        );
+        let t = Instant::now();
+        // The entries the engine evaluated without type-only edges.
+        let runtime = pruned
+            .runtime_entries
+            .clone()
+            .unwrap_or_else(|| turborepo_trace_graph::NodeSet::new(g.node_count()));
+        let t_runtime = t.elapsed();
+        if let Some(top) = names_report {
+            // Which names select how many entries, before the names are merged in.
+            let already: std::collections::HashSet<u32> = report
+                .entries
+                .iter()
+                .filter(|e| e.cause.is_some())
+                .map(|e| e.entry.0)
+                .collect();
+            let rows = engine.named_report(
+                &layer.index,
+                &named_changes,
+                &entries.set,
+                Some(&runtime),
+                aopts,
+            );
+            let union: std::collections::HashSet<u32> = rows
+                .iter()
+                .flat_map(|r| r.entries.iter().copied())
+                .collect();
+            turborepo_stdio::stderrln!(
+                "names report: {} file(s) name a changed path and select {} entr(ies) between \
+                 them, {} of those not selected by a change; entries selected by each \
+                 (inclusive), of those not selected by a change (new), and entries no other name \
+                 selects (exclusive):",
+                rows.len(),
+                union.len(),
+                union.iter().filter(|e| !already.contains(e)).count()
+            );
+            turborepo_stdio::stderrln!(
+                "  inclusive      new  exclusive  file:line  names (a changed path)"
+            );
+            for r in rows.iter().take(top) {
+                let new = r.entries.iter().filter(|e| !already.contains(e)).count();
+                turborepo_stdio::stderrln!(
+                    "  {:9} {:8} {:10}  {}:{}  {} ({})",
+                    r.inclusive,
+                    new,
+                    r.exclusive,
+                    g.path(r.node),
+                    r.line,
+                    r.by.join(", "),
+                    r.path
+                );
+            }
+        }
+        if let Some(top) = names_report {
+            // Which reads the names are paired with.
+            let rows = engine.named_site_report(
+                &layer.index,
+                &named_changes,
+                &entries.set,
+                Some(&runtime),
+                aopts,
+            );
+            // How many of the selected entries have k such files.
+            let mut per_entry: std::collections::HashMap<u32, u32> =
+                std::collections::HashMap::new();
+            for r in &rows {
+                for &e in &r.entries {
+                    *per_entry.entry(e).or_default() += 1;
+                }
+            }
+            let mut counts: Vec<u32> = per_entry.values().copied().collect();
+            counts.sort_unstable();
+            let pct = |p: usize| counts.get(counts.len() * p / 100).copied().unwrap_or(0);
+            turborepo_stdio::stderrln!(
+                "names sites: {} file(s) with a named read are paired with a name; files with a \
+                 named read per selected entry: min {} median {} p90 {} max {}",
+                rows.len(),
+                counts.first().copied().unwrap_or(0),
+                pct(50),
+                pct(90),
+                counts.last().copied().unwrap_or(0)
+            );
+            turborepo_stdio::stderrln!("  inclusive  exclusive  file with the named read(s)");
+            for r in rows.iter().take(top) {
+                turborepo_stdio::stderrln!(
+                    "  {:9} {:10}  {}",
+                    r.inclusive,
+                    r.exclusive,
+                    g.path(r.node)
+                );
+            }
+        }
+        // The same for what Next.js configs load (crate::nextconfigdiff), when a read
+        // that names bound runs while one of them loads: in the same pass.
+        let mut also = None;
+        if let Some(p) = next_loads.as_mut()
+            && p.holds(engine, &engine.named_sites(aopts))
+        {
+            also = Some((&p.set, &mut p.named));
+        }
+        let name_source = (!no_refresh && !aopts.strict && crate::barrel::enabled("BARRELS"))
+            .then_some(&source as &dyn turborepo_trace_graph::barrel::ModuleSource);
+        let added = crate::names::apply(
+            g,
+            engine,
+            &layer,
+            &named_changes,
+            &entries.set,
+            &runtime,
+            aopts,
+            &mut report,
+            also,
+            tests,
+            graph_facts,
+            name_source,
+        );
+        if let Some(r) = alone.layer(&report) {
+            crate::names::apply(
+                g,
+                engine,
+                &layer,
+                &named_changes,
+                &entries.set,
+                &runtime,
+                aopts,
+                r,
+                None,
+                tests,
+                graph_facts,
+                name_source,
+            );
+        }
+        format!(
+            "names: {} name(s) of {} source file(s) and {} data file(s) ({} rescanned) checked \
+             against the changed paths in {:.1} ms, {} can name one; {} entr(ies) selected \
+             through a name only, {:.1} ms (of which runner modes {:.1} ms)",
+            layer.names,
+            layer.files,
+            layer.data_files,
+            layer.data_scanned,
+            layer.elapsed.as_secs_f64() * 1e3,
+            layer.index.len(),
+            added,
+            t.elapsed().as_secs_f64() * 1e3,
+            t_runtime.as_secs_f64() * 1e3
+        )
+    } else {
+        String::new()
+    };
+    // Loads with an unknown target select an entry only when the change can reach
+    // them (crate::loads). Like the floor and the names, repo steering files do
+    // not count.
+    let loads_applied = {
+        let load_paths: Vec<Change> = changes
+            .iter()
+            .filter(|c| !steer.is_steering(&c.path))
+            .cloned()
+            .collect();
+        let runtime = pruned
+            .runtime_entries
+            .clone()
+            .unwrap_or_else(|| NodeSet::new(g.node_count()));
+        // A manifest or a layout file before the change (crate::loads::lent).
+        let base = |path: &str| git.as_ref().and_then(|g| g.show(path));
+        // The same for what Next.js configs load (crate::nextconfigdiff), when a load
+        // with an unknown target runs while one of them loads.
+        if let Some(p) = next_loads.as_mut()
+            && p.holds(engine, &engine.declared_sites(&eval_opts))
+        {
+            crate::loads::apply(
+                engine,
+                root,
+                &cs,
+                &load_paths,
+                &base,
+                &p.set,
+                &p.set,
+                &eval_opts,
+                &mut p.bounded,
+            );
+        }
+        if let Some(r) = alone.layer(&report) {
+            crate::loads::apply(
+                engine,
+                root,
+                &cs,
+                &load_paths,
+                &base,
+                &entries.set,
+                &runtime,
+                &eval_opts,
+                r,
+            );
+        }
+        crate::loads::apply(
+            engine,
+            root,
+            &cs,
+            &load_paths,
+            &base,
+            &entries.set,
+            &runtime,
+            &eval_opts,
+            &mut report,
+        )
+    };
+    // Tests whose Next.js config loads something the change affects
+    // (crate::nextconfigdiff).
+    if let Some(p) = next_loads {
+        let loaded = p.finish(engine, &cs, aopts, &eval_opts);
+        loaded.apply(g, &entries.set, &mut report);
+        if let Some(r) = alone.layer(&report) {
+            loaded.apply(g, &entries.set, r);
+        }
+        fx.notes.extend(loaded.notes);
+    }
+    let t_eval = t_eval0.elapsed();
+    Ok(EvaluateOutput {
+        fx,
+        cfx,
+        tsfx,
+        wf,
+        cs,
+        entries,
+        task_entries,
+        report,
+        pruned,
+        alone,
+        export_notes,
+        pruning_stats,
+        pruning_json,
+        barrel_candidates,
+        barrel_rejected,
+        barrel_scanned,
+        barrel_elapsed,
+        names_stats,
+        loads_applied,
+        steering_reach,
+        steering_only,
+        eval_opts,
+        t_fx,
+        t_warm,
+        t_prepare,
+        t_entries,
+        t_eval,
+        lock_elapsed,
+    })
+}
+
 fn affected(
     mut cmd: AffectedCmd,
     out: &mut dyn Write,
@@ -1197,581 +1896,67 @@ fn affected(
     turborepo_trace_core::timing::mark("affected: derived layer");
     let engine = Engine::with_options(&dg, opts);
 
-    // 3. Lockfiles and manifests, while the graph's tables and the engine's indexes
-    //    load.
-    let (fx, t_fx, t_warm, t_prepare) = std::thread::scope(|s| {
-        let warm = s.spawn(|| {
-            let t = Instant::now();
-            g.warm();
-            let t_warm = t.elapsed();
-            engine.prepare();
-            (t_warm, t.elapsed() - t_warm)
-        });
-        let t = Instant::now();
-        let fx = lockdiff::effects(&g, &changes, git.as_ref(), pre);
-        let t_fx = t.elapsed();
-        let (t_warm, t_prepare) = warm.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-        (fx, t_fx, t_warm, t_prepare)
-    });
-    turborepo_trace_core::timing::mark("affected: lockfiles | tables + engine indexes");
-    // A vitest config whose alias entries changed selects the tests that can load a
-    // file with an affected request (crate::aliasdiff). For the workflow layer
-    // below, such a config is not a changed definition of the script that runs
-    // the tests.
-    let (alias_drop, alias_seeds, alias_notes) = {
-        let a = crate::aliasdiff::effects(&engine, &root, &changes, git.as_ref(), &|p| {
-            fx.drop.contains(p) || steer.is_steering(p)
-        });
-        (a.drop, a.seeds, a.notes)
-    };
-    // Workflow and action files: which jobs changed and which tests they run
-    // (crate::workflows), instead of a file change that reaches every task.
-    let kept: Vec<Change> = changes
-        .iter()
-        .filter(|c| !fx.drop.contains(&c.path) && !alias_drop.contains(&c.path))
-        .cloned()
-        .collect();
-    let wf = if cmd.no_workflows {
-        crate::workflows::Effects::default()
-    } else {
-        let mut wf = crate::workflows::effects(&g, &engine, &root, &kept, git.as_ref());
-        // Package scripts whose command changed select the tests they start.
-        crate::workflows::script_effects(
-            &g,
-            &root,
-            &kept,
-            git.as_ref(),
-            &|p| steer.is_steering(p),
-            &mut wf,
-        );
-        wf
-    };
-    turborepo_trace_core::timing::mark("affected: workflows");
-    let mut fx = fx;
-    fx.notes.extend(alias_notes);
-    fx.notes.extend(wf.notes.iter().cloned());
-    fx.drop.extend(wf.drop.iter().cloned());
-    // Config files whose changed fields decide who is affected (crate::configdiff).
-    let lockfile_diffed = fx.drop.iter().any(|p| {
-        matches!(
-            p.rsplit('/').next(),
-            Some(
-                "pnpm-lock.yaml"
-                    | "package-lock.json"
-                    | "npm-shrinkwrap.json"
-                    | "yarn.lock"
-                    | "bun.lock"
-            )
-        )
-    });
-    let mut cfx = crate::configdiff::effects(
-        &engine,
-        &changes,
-        git.as_ref(),
-        &fx.importer_deps,
-        lockfile_diffed,
-        cmd.strict,
-        &|p| fx.drop.contains(p) || steer.is_steering(p),
-    );
-    // A config module that links a package the lockfile diff changed counts as
-    // changed for the nodes that read its values too
-    // (crate::configdiff::config_imports).
-    {
-        let scoped: Vec<_> = fx
-            .packages
-            .iter()
-            .map(|p| (p.package, p.importers.as_slice(), p.source.as_str()))
-            .collect();
-        crate::configdiff::package_links(&engine, &scoped, cmd.strict, &mut cfx);
-    }
-    fx.notes.extend(cfx.notes.iter().cloned());
-    // A `next.config` whose route rules changed is no input change for the jest
-    // tests of a `next/jest` project (crate::nextconfigdiff).
-    let (next_drop, next_seeds) = {
-        let n = crate::nextconfigdiff::effects(
-            &engine,
-            &root,
-            &changes,
-            git.as_ref(),
-            cmd.strict,
-            &|p| fx.drop.contains(p) || cfx.drop.contains(p) || steer.is_steering(p),
-        );
-        fx.notes.extend(n.notes);
-        (n.drop, n.seeds)
-    };
-    // A tsconfig whose project references changed is no input change for tests that
-    // only transpile (crate::tsconfigdiff).
-    let tsfx = crate::tsconfigdiff::effects(&engine, &root, &changes, git.as_ref(), &|p| {
-        fx.drop.contains(p)
-            || cfx.drop.contains(p)
-            || next_drop.contains(p)
-            || alias_drop.contains(p)
-            || steer.is_steering(p)
-    });
-    // A referenced tsconfig project that governed a file at the base and does not
-    // now is no input of the file in this graph (crate::tsgovern).
-    let tsfx = {
-        let mut tsfx = tsfx;
-        let packages: Vec<crate::tsgovern::ChangedPackage<'_>> = fx
-            .packages
-            .iter()
-            .map(|p| crate::tsgovern::ChangedPackage {
-                name: g.package_info(p.package).name,
-                relinked: false,
-                cause: turborepo_trace_graph::Cause::Package { package: p.package },
-            })
-            .chain(
-                fx.importer_deps
-                    .iter()
-                    .map(|d| crate::tsgovern::ChangedPackage {
-                        name: &d.name,
-                        relinked: true,
-                        cause: turborepo_trace_graph::Cause::Modified {
-                            path: d.source.clone(),
-                        },
-                    }),
-            )
-            .collect();
-        let gov = crate::tsgovern::effects(&engine, &root, &changes, git.as_ref(), &packages);
-        tsfx.seeds.extend(gov.seeds);
-        tsfx.notes.extend(gov.notes);
-        tsfx
-    };
-    fx.notes.extend(tsfx.notes.iter().cloned());
-    turborepo_trace_core::timing::mark("affected: config diffs");
-    let mut cs = ChangeSet::new();
-    for c in &changes {
-        if !fx.drop.contains(&c.path)
-            && !cfx.drop.contains(&c.path)
-            && !next_drop.contains(&c.path)
-            && !alias_drop.contains(&c.path)
-            && !tsfx.drop.contains(&c.path)
-            && !steer.is_steering(&c.path)
-        {
-            cs.files.push(c.clone());
-        }
-    }
-    cs.seeds.extend(cfx.seeds.iter().cloned());
-    // Readers of a changed manifest that got the same of it at both revisions.
-    cs.spared.extend(cfx.spared.iter().cloned());
-    #[cfg(feature = "rust")]
-    for (path, mut readers) in cargo_spared {
-        // A derived input (e.g. a cwd-relative read) still observes the file.
-        readers.retain(|&n| dg.inputs(n).filter(|p| *p == path).count() == 1);
-        cs.spared.push((path, readers));
-    }
-    cs.seeds.extend(next_seeds);
-    cs.seeds.extend(alias_seeds);
-    cs.seeds.extend(tsfx.seeds.iter().cloned());
-    cs.type_seeds.extend(cfx.type_seeds.iter().cloned());
-    cs.type_seeds.extend(tsfx.type_seeds.iter().cloned());
-    for p in &fx.packages {
-        cs.push_scoped(p.package, p.importers.clone());
-    }
-    // Directories the change made or removed: no file of the diff names them, and a
-    // lookup that asked for one by name has another answer (crate::dirchange). Of
-    // every change: a file that a rule above took out of the change set is
-    // there or gone all the same.
-    let origin = crate::dirchange::Origin {
-        bare: &bare,
-        before: &[],
-    };
-    cs.dirs = crate::dirchange::dirs(&root, &changes, git.as_ref(), &origin, &|d| {
-        let mut any = false;
-        engine.match_dir(d, &mut |_, _, _| any = true);
-        any
-    });
-    turborepo_trace_core::timing::mark("affected: directories of the change");
-    // Only steering files changed: the uncertainty floor is theirs alone
-    // (crate::steering).
-    let steering_only = !steering_changes.is_empty() && cs == ChangeSet::new();
-    let eval_opts = if steering_only {
-        aopts.clone().policy(Policy::Ignore)
-    } else {
-        aopts.clone()
-    };
-
-    #[cfg(feature = "rust")]
-    if !cmd.strict
-        && !cmd.no_refresh
-        && cmd
-            .tests
-            .iter()
-            .any(|t| matches!(t.as_str(), "cargo-test" | "all"))
-        && let Some(base) = git.as_ref()
-    {
-        crate::rustnames::scope_test_edits(&root, &engine, base, &mut cs);
-    }
-
-    // 4. Entries and evaluation.
-    let t_lock = t0.elapsed() - t_changes;
-    let mut specs = cmd.entries.clone();
-    specs.extend(cmd.entries_opt.iter().cloned());
-    // Entries to explain are entries too.
-    specs.extend(cmd.explain.iter().cloned());
-    let t_entries0 = Instant::now();
-    let mut entries = if let Some(entries) = cargo_entries {
-        entries
-    } else {
-        collect_entries(&g, &root, &specs, &cmd.entries_from, &cmd.tests)?
-    };
-    let task_entries = collect_tasks(&g, &cmd.tasks, cmd.all_tasks)?;
-    for n in task_entries.iter() {
-        entries.set.insert(n);
-    }
-    let t_entries = t_entries0.elapsed();
-    turborepo_trace_core::timing::mark("affected: entries");
-    let t_eval0 = Instant::now();
-    // With a base revision, modified files that only reach entries through barrels
-    // whose names they don't provide are skipped (crate::barrel).
-    let relations = crate::barrel::Relations::new(engine.graph(), &root);
-    let graph_facts = crate::barrel::GraphFacts {
-        mock_files: &|| {
-            g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, _| {
-                Some(n)
-            })
-        },
-        mocks: &|needles| {
-            g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, f| {
-                // A call with a computed module name has `null` after its method;
-                // any other call matters only when its text has one of the names.
-                if !f.contains("\",null,") && !needles.iter().any(|n| f.contains(n.as_str())) {
-                    return None;
-                }
-                let scan = turborepo_trace_lang_js::mocks::MockScan::decode(f)?;
-                // Also the uses that are not a call the scan can read: a mock call
-                // on another receiver names a module just the same.
-                let requests = scan
-                    .calls
-                    .iter()
-                    .map(|c| c.request.clone())
-                    .chain(scan.loose.iter().map(|l| l.request.clone()))
-                    .collect();
-                Some((n, requests))
-            })
-        },
-    };
-    let source = crate::barrel::query_source(
-        engine.graph(),
-        &root,
-        &cs,
-        eval_opts.strict,
-        Some((&relations, graph_facts)),
-    );
-    let outcome = crate::barrel::evaluate(
-        &engine,
-        &root,
-        &cs,
-        &entries.set,
-        &eval_opts,
-        git.as_ref(),
-        None,
-        Some(&source),
-    );
-    // Erased-equal files and per-entry edge modes (crate::erase,
-    // query::barrel::modes).
-    let (pruning_stats, pruning_json) = (outcome.stats_line(), outcome.pruning_json(&g));
-    // What `--explain` says about changed exports (crate::barrel).
-    let export_notes = outcome.export_notes();
-    let crate::barrel::Outcome {
-        mut report,
+    let before_evaluate = t0.elapsed() - t_changes;
+    let EvaluateOutput {
+        fx,
+        cfx,
+        tsfx,
+        wf,
+        cs,
+        entries,
+        task_entries,
+        report,
         pruned,
-        candidates: barrel_candidates,
-        rejected: barrel_rejected,
-        scanned: barrel_scanned,
-        elapsed: barrel_elapsed,
-        ..
-    } = outcome;
-    turborepo_trace_core::timing::mark("affected: evaluate (barrels, erase, modes, passes)");
-    // For `why`: what each mechanism below selects by itself (crate::witness).
-    let mut alone = crate::witness::Alone::new(cmd.why.is_some());
-    if let Some(r) = alone.layer(&report) {
-        r.entries.clone_from(&report.entries);
-    }
-    // What the steering changes reach through explicit references.
-    let steering_reach = crate::steering::reach(&engine, &steer, &steering_changes);
-    crate::steering::merge(&g, &steering_reach, &entries.set, &mut report);
-    if let Some(r) = alone.layer(&report) {
-        crate::steering::merge(&g, &steering_reach, &entries.set, r);
-    }
-    if steering_only {
-        // The loads of steering files are open here, as before: nothing else changed,
-        // so no package is affected that could bound them (crate::loads).
-        crate::steering::floor(
-            &engine,
-            &steer,
-            &aopts.clone().loads_declared(false),
-            &entries.set,
-            &mut report,
-        );
-        report.policy = policy;
-        // An entry outside the graph can only be affected if it is a steering file
-        // itself.
-        entries.missing.retain(|m| steer.is_steering(m));
-    }
-    // Changed workflow jobs and the tests they run (crate::workflows).
-    wf.apply(&g, &entries.set, &mut report);
-    if let Some(r) = alone.layer(&report) {
-        wf.apply(&g, &entries.set, r);
-    }
-    // Tests of tasks that start a changed service before running them
-    // (crate::services).
-    let svc = crate::services::effects(&g, &engine, &cs, &eval_opts);
-    svc.apply(&g, &entries.set, &mut report);
-    if let Some(r) = alone.layer(&report) {
-        svc.apply(&g, &entries.set, r);
-    }
-    // Tests whose Next.js config loads something the change affects
-    // (crate::nextconfigdiff). The config and what it loads are evaluated as
-    // entries of their own here; the names and the loads layer below run for
-    // them too, and the tests are selected after those.
-    let mut next_loads = crate::nextconfigdiff::prepare(
-        &engine,
-        &root,
-        &cs,
-        &eval_opts,
-        git.as_ref(),
-        &entries.set,
-        cmd.strict,
-    );
-    fx.notes.extend(svc.notes.iter().cloned());
-    // Changed paths that code loaded with a computed read names (crate::names).
-    let names_stats = if aopts.named && !engine.named_sites(&aopts).is_empty() {
-        // Repo steering files count only through explicit references (crate::steering):
-        // like the uncertainty floor, a name is not one.
-        let named_changes: Vec<Change> = changes
-            .iter()
-            .filter(|c| !steer.is_steering(&c.path))
-            .cloned()
-            .collect();
-        let cache_dir = turborepo_trace_store::cache_dir(&cmd.loc.resolve()?.1);
-        // No analysis closes tables yet (the cross-file binding will pass its tables
-        // here).
-        let layer = crate::names::build(
-            &g,
-            &engine,
-            &root,
-            &cache_dir,
-            &named_changes,
-            &crate::xfile::closed_spans(),
-            aopts.named_in_package && aopts.named_climbs_from_cwd,
-        );
-        let t = Instant::now();
-        // The entries the engine evaluated without type-only edges.
-        let runtime = pruned
-            .runtime_entries
-            .clone()
-            .unwrap_or_else(|| turborepo_trace_graph::NodeSet::new(g.node_count()));
-        let t_runtime = t.elapsed();
-        if let Some(top) = cmd.names_report {
-            // Which names select how many entries, before the names are merged in.
-            let already: std::collections::HashSet<u32> = report
-                .entries
-                .iter()
-                .filter(|e| e.cause.is_some())
-                .map(|e| e.entry.0)
-                .collect();
-            let rows = engine.named_report(
-                &layer.index,
-                &named_changes,
-                &entries.set,
-                Some(&runtime),
-                &aopts,
-            );
-            let union: std::collections::HashSet<u32> = rows
-                .iter()
-                .flat_map(|r| r.entries.iter().copied())
-                .collect();
-            turborepo_stdio::stderrln!(
-                "names report: {} file(s) name a changed path and select {} entr(ies) between \
-                 them, {} of those not selected by a change; entries selected by each \
-                 (inclusive), of those not selected by a change (new), and entries no other name \
-                 selects (exclusive):",
-                rows.len(),
-                union.len(),
-                union.iter().filter(|e| !already.contains(e)).count()
-            );
-            turborepo_stdio::stderrln!(
-                "  inclusive      new  exclusive  file:line  names (a changed path)"
-            );
-            for r in rows.iter().take(top) {
-                let new = r.entries.iter().filter(|e| !already.contains(e)).count();
-                turborepo_stdio::stderrln!(
-                    "  {:9} {:8} {:10}  {}:{}  {} ({})",
-                    r.inclusive,
-                    new,
-                    r.exclusive,
-                    g.path(r.node),
-                    r.line,
-                    r.by.join(", "),
-                    r.path
-                );
-            }
-        }
-        if let Some(top) = cmd.names_report {
-            // Which reads the names are paired with.
-            let rows = engine.named_site_report(
-                &layer.index,
-                &named_changes,
-                &entries.set,
-                Some(&runtime),
-                &aopts,
-            );
-            // How many of the selected entries have k such files.
-            let mut per_entry: std::collections::HashMap<u32, u32> =
-                std::collections::HashMap::new();
-            for r in &rows {
-                for &e in &r.entries {
-                    *per_entry.entry(e).or_default() += 1;
-                }
-            }
-            let mut counts: Vec<u32> = per_entry.values().copied().collect();
-            counts.sort_unstable();
-            let pct = |p: usize| counts.get(counts.len() * p / 100).copied().unwrap_or(0);
-            turborepo_stdio::stderrln!(
-                "names sites: {} file(s) with a named read are paired with a name; files with a \
-                 named read per selected entry: min {} median {} p90 {} max {}",
-                rows.len(),
-                counts.first().copied().unwrap_or(0),
-                pct(50),
-                pct(90),
-                counts.last().copied().unwrap_or(0)
-            );
-            turborepo_stdio::stderrln!("  inclusive  exclusive  file with the named read(s)");
-            for r in rows.iter().take(top) {
-                turborepo_stdio::stderrln!(
-                    "  {:9} {:10}  {}",
-                    r.inclusive,
-                    r.exclusive,
-                    g.path(r.node)
-                );
-            }
-        }
-        // The same for what Next.js configs load (crate::nextconfigdiff), when a read
-        // that names bound runs while one of them loads: in the same pass.
-        let mut also = None;
-        if let Some(p) = next_loads.as_mut()
-            && p.holds(&engine, &engine.named_sites(&aopts))
-        {
-            also = Some((&p.set, &mut p.named));
-        }
-        let name_source = (!cmd.no_refresh && !aopts.strict && crate::barrel::enabled("BARRELS"))
-            .then_some(&source as &dyn turborepo_trace_graph::barrel::ModuleSource);
-        let added = crate::names::apply(
-            &g,
-            &engine,
-            &layer,
-            &named_changes,
-            &entries.set,
-            &runtime,
-            &aopts,
-            &mut report,
-            also,
-            &cmd.tests,
-            graph_facts,
-            name_source,
-        );
-        if let Some(r) = alone.layer(&report) {
-            crate::names::apply(
-                &g,
-                &engine,
-                &layer,
-                &named_changes,
-                &entries.set,
-                &runtime,
-                &aopts,
-                r,
-                None,
-                &cmd.tests,
-                graph_facts,
-                name_source,
-            );
-        }
-        format!(
-            "names: {} name(s) of {} source file(s) and {} data file(s) ({} rescanned) checked \
-             against the changed paths in {:.1} ms, {} can name one; {} entr(ies) selected \
-             through a name only, {:.1} ms (of which runner modes {:.1} ms)",
-            layer.names,
-            layer.files,
-            layer.data_files,
-            layer.data_scanned,
-            layer.elapsed.as_secs_f64() * 1e3,
-            layer.index.len(),
-            added,
-            t.elapsed().as_secs_f64() * 1e3,
-            t_runtime.as_secs_f64() * 1e3
-        )
-    } else {
-        String::new()
-    };
-    // Loads with an unknown target select an entry only when the change can reach
-    // them (crate::loads). Like the floor and the names, repo steering files do
-    // not count.
-    let loads_applied = {
-        let load_paths: Vec<Change> = changes
-            .iter()
-            .filter(|c| !steer.is_steering(&c.path))
-            .cloned()
-            .collect();
-        let runtime = pruned
-            .runtime_entries
-            .clone()
-            .unwrap_or_else(|| NodeSet::new(g.node_count()));
-        // A manifest or a layout file before the change (crate::loads::lent).
-        let base = |path: &str| git.as_ref().and_then(|g| g.show(path));
-        // The same for what Next.js configs load (crate::nextconfigdiff), when a load
-        // with an unknown target runs while one of them loads.
-        if let Some(p) = next_loads.as_mut()
-            && p.holds(&engine, &engine.declared_sites(&eval_opts))
-        {
-            crate::loads::apply(
-                &engine,
-                &root,
-                &cs,
-                &load_paths,
-                &base,
-                &p.set,
-                &p.set,
-                &eval_opts,
-                &mut p.bounded,
-            );
-        }
-        if let Some(r) = alone.layer(&report) {
-            crate::loads::apply(
-                &engine,
-                &root,
-                &cs,
-                &load_paths,
-                &base,
-                &entries.set,
-                &runtime,
-                &eval_opts,
-                r,
-            );
-        }
-        crate::loads::apply(
-            &engine,
-            &root,
-            &cs,
-            &load_paths,
-            &base,
-            &entries.set,
-            &runtime,
-            &eval_opts,
-            &mut report,
-        )
-    };
-    // Tests whose Next.js config loads something the change affects
-    // (crate::nextconfigdiff).
-    if let Some(p) = next_loads {
-        let loaded = p.finish(&engine, &cs, &aopts, &eval_opts);
-        loaded.apply(&g, &entries.set, &mut report);
-        if let Some(r) = alone.layer(&report) {
-            loaded.apply(&g, &entries.set, r);
-        }
-        fx.notes.extend(loaded.notes);
-    }
-    let t_eval = t_eval0.elapsed();
+        mut alone,
+        export_notes,
+        pruning_stats,
+        pruning_json,
+        barrel_candidates,
+        barrel_rejected,
+        barrel_scanned,
+        barrel_elapsed,
+        names_stats,
+        loads_applied,
+        steering_reach,
+        steering_only,
+        eval_opts,
+        t_fx,
+        t_warm,
+        t_prepare,
+        t_entries,
+        t_eval,
+        lock_elapsed,
+    } = evaluate(EvaluateInput {
+        root: &root,
+        loc: &cmd.loc,
+        graph: &g,
+        view: &dg,
+        engine: &engine,
+        git: &git,
+        changes: &changes,
+        bare: &bare,
+        pre,
+        steer: &steer,
+        steering_changes: &steering_changes,
+        cargo_entries,
+        #[cfg(feature = "rust")]
+        cargo_spared,
+        policy,
+        aopts: &aopts,
+        strict: cmd.strict,
+        no_workflows: cmd.no_workflows,
+        no_refresh: cmd.no_refresh,
+        why: cmd.why.is_some(),
+        names_report: cmd.names_report,
+        entry_specs: &cmd.entries,
+        entries_opt: &cmd.entries_opt,
+        entries_from: &cmd.entries_from,
+        tests: &cmd.tests,
+        tasks: &cmd.tasks,
+        all_tasks: cmd.all_tasks,
+        explain: &cmd.explain,
+    })?;
+    let t_lock = before_evaluate + lock_elapsed;
     turborepo_trace_core::timing::mark("affected: steering + workflow runs");
     // For `why`: the selection without a change, which holds whatever changes.
     alone.no_change(|| {

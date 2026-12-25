@@ -13,7 +13,7 @@ use std::{
 use convert_case::{Case, Casing};
 use exec::ExecContextFactory;
 use futures::{StreamExt, stream::FuturesUnordered};
-use globwalk::{Matcher, PatternSet};
+use globwalk::{MatchPath, Matcher, PatternSet};
 use itertools::Itertools;
 use miette::{Diagnostic, NamedSource, SourceSpan};
 pub use recursive_invocation::command_invokes_turbo;
@@ -856,7 +856,7 @@ fn filter_hashes_to_declared_outputs(
         requested_hashes
             .0
             .iter()
-            .filter(|(path, _)| declared_outputs.matches(&path.to_string()))
+            .filter(|(path, _)| declared_outputs.matches(path))
             .cloned()
             .collect(),
     ))
@@ -889,7 +889,7 @@ impl CompiledOutputGlobs {
         Self { matcher }
     }
 
-    fn matches(&self, path: &str) -> bool {
+    fn matches(&self, path: &(impl MatchPath + ?Sized)) -> bool {
         self.matcher
             .as_ref()
             .is_some_and(|matcher| matcher.is_match(path))
@@ -939,7 +939,7 @@ mod recursive_script_tests {
     use turborepo_repository::{
         package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
     };
     use turborepo_task_id::TaskId;
 
@@ -974,7 +974,7 @@ mod recursive_script_tests {
             ..Default::default()
         };
         let graph = PackageGraph::builder(&root, root_manifest)
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["packages", "util", "package.json"]),
                 member_manifest,

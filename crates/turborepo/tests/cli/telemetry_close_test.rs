@@ -173,6 +173,48 @@ fn telemetry_closes_after_a_failed_command() {
 }
 
 #[test]
+fn telemetry_closes_when_boundaries_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("turbo.json"), "{}").unwrap();
+    let run = run_with_telemetry(
+        dir.path(),
+        &["boundaries"],
+        &[("TURBO_CONCURRENCY", "invalid")],
+    );
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("Invalid value for"),
+        "expected run option error, got: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("Unable to read package.json"),
+        "command ran after context failed: {}",
+        run.stderr
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "boundaries"), "{}", run.stdout);
+}
+
+#[test]
 fn telemetry_closes_when_a_command_returns_early() {
     let dir = tempfile::tempdir().unwrap();
     let run = run_with_telemetry(dir.path(), &["login"], &[("TURBO_TEST_RUN", "1")]);

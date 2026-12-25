@@ -430,7 +430,7 @@ mod tests {
 
         use turborepo_repository::{
             package_graph::{PackageGraph, PackageName},
-            package_manager::PackageManager,
+            package_manager::JsPackageManager,
             test_support::StaticPackageDiscovery,
         };
 
@@ -470,7 +470,7 @@ mod tests {
                 root.try_into().expect("absolute root"),
                 PackageJson::default()
             )
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(manifests))
             .without_external_dependencies()
             .build()

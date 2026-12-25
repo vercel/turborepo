@@ -53,21 +53,16 @@ pub struct ProcessedDependencyOutputsInput {
 impl ProcessedInputs {
     pub fn new_legacy(
         raw_globs: Vec<Spanned<UnescapedString>>,
-        future_flags: &FutureFlags,
     ) -> Result<Inheritable<Self>, Error> {
         Self::new(
             raw_globs
                 .into_iter()
                 .map(|glob| glob.map(RawTaskInput::String))
                 .collect(),
-            future_flags,
         )
     }
 
-    pub fn new(
-        raw_inputs: Vec<Spanned<RawTaskInput>>,
-        _future_flags: &FutureFlags,
-    ) -> Result<Inheritable<Self>, Error> {
+    pub fn new(raw_inputs: Vec<Spanned<RawTaskInput>>) -> Result<Inheritable<Self>, Error> {
         let (processed_inputs, extends) = extract_turbo_extends(raw_inputs, |input| {
             matches!(
                 input,
@@ -306,7 +301,6 @@ pub(crate) fn parse_with_entry(
 /// whether the list extends inherited siblings.
 pub(crate) fn parse_with(
     raw_with: Vec<Spanned<UnescapedString>>,
-    _future_flags: &FutureFlags,
 ) -> Result<Inheritable<Vec<Spanned<TaskName<'static>>>>, Error> {
     let (processed_with, extends) =
         extract_turbo_extends(raw_with, |task| task.as_str() == TURBO_EXTENDS);
@@ -662,10 +656,7 @@ impl TaskConfig {
                     })
                 })
                 .transpose()?,
-            inputs: raw_task
-                .inputs
-                .map(|inputs| ProcessedInputs::new(inputs, future_flags))
-                .transpose()?,
+            inputs: raw_task.inputs.map(ProcessedInputs::new).transpose()?,
             pass_through_env: raw_task
                 .pass_through_env
                 .map(|env| {
@@ -691,10 +682,7 @@ impl TaskConfig {
             output_logs: raw_task.output_logs,
             interactive: raw_task.interactive,
             env_mode: raw_task.env_mode,
-            with: raw_task
-                .with
-                .map(|with| parse_with(with, future_flags))
-                .transpose()?,
+            with: raw_task.with.map(parse_with).transpose()?,
             experimental_ci: raw_task.experimental_ci,
             command: raw_task
                 .command
@@ -1203,7 +1191,7 @@ mod tests {
     fn test_detects_turbo_default() {
         let raw_globs = vec![Spanned::new(UnescapedString::from(TURBO_DEFAULT))];
 
-        let inputs = ProcessedInputs::new_legacy(raw_globs, &FutureFlags::default()).unwrap();
+        let inputs = ProcessedInputs::new_legacy(raw_globs).unwrap();
         assert!(inputs.value.default);
         assert!(inputs.value.globs.is_empty());
     }
@@ -1241,7 +1229,7 @@ mod tests {
             Spanned::new(UnescapedString::from("lib/**")),
         ];
 
-        let inputs = ProcessedInputs::new_legacy(raw_globs, &FutureFlags::default()).unwrap();
+        let inputs = ProcessedInputs::new_legacy(raw_globs).unwrap();
 
         assert!(inputs.extends);
         assert_eq!(

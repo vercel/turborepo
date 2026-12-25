@@ -1972,7 +1972,7 @@ mod origins_match_tests {
 
     use turbopath::AnchoredSystemPathBuf;
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
         test_support::StaticPackageDiscovery,
     };
     use turborepo_task_graph::Building;
@@ -2016,7 +2016,7 @@ mod origins_match_tests {
             .unwrap();
         rt.block_on(
             PackageGraph::builder(root, Default::default())
-                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(package_jsons))
                 .build(),
         )
@@ -2252,7 +2252,7 @@ mod origins_match_tests {
 
         let js_package_path = repo_root.join_components(&["packages", "web", "package.json"]);
         PackageGraph::builder_optional(repo_root, Some(PackageJson::default()))
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(
                 js_package_path,
                 PackageJson {
@@ -2558,7 +2558,7 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageInDisabledEcosystem { ref name, .. } if name == "api"
+            crate::plan::SelectionError::PackageInDisabledEcosystem { ref name, .. } if name == "api"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Go support has an opt-in hint")
@@ -2601,7 +2601,7 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageInDisabledEcosystem { ref name, .. } if name == "py-app"
+            crate::plan::SelectionError::PackageInDisabledEcosystem { ref name, .. } if name == "py-app"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Python support has an opt-in hint")
