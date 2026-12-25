@@ -104,6 +104,41 @@ pub(crate) fn target_modules<V: GraphView>(engine: &Engine<'_, V>, root: NodeId)
     modules
 }
 
+/// Files whose computed reads are *all* test-only. An unresolved reference
+/// still has an edge with its flags and byte span. Missing or ambiguous
+/// provenance must not hide a production read in the same file.
+pub(crate) fn test_readers<V: GraphView>(
+    engine: &Engine<'_, V>,
+    opts: &turborepo_trace_graph::AffectedOptions,
+    test_modules: &NodeSet,
+) -> NodeSet {
+    use turborepo_trace_graph::Disposition;
+    let g = engine.graph();
+    let mut readers = engine.empty();
+    for n in engine.named_sites(opts) {
+        if !g.path(n).ends_with(".rs") {
+            continue;
+        }
+        if test_modules.contains(n) {
+            readers.insert(n);
+            continue;
+        }
+        let mut tests = std::collections::HashMap::new();
+        for e in g.out_edges(n) {
+            if let Some(span) = e.span {
+                *tests.entry(span).or_insert(true) &= e.attr.is_test();
+            }
+        }
+        if g.uncertainties(n)
+            .filter(|u| engine.disposition_of(n, u, opts) == Disposition::Named)
+            .all(|u| u.span.is_some_and(|span| tests.get(&span) == Some(&true)))
+        {
+            readers.insert(n);
+        }
+    }
+    readers
+}
+
 /// The Rust files that only a test build has: every declaration that makes
 /// one a module is behind `#[cfg(test)]` (`#[cfg(test)] mod tests;` and the
 /// modules such a file declares in turn). The file does not say so itself,
@@ -139,7 +174,16 @@ pub(crate) fn test_modules<V: GraphView>(engine: &Engine<'_, V>) -> NodeSet {
     let mut todo: Vec<u32> = Vec::new();
     for n in 0..count {
         let id = NodeId(n);
-        if production_target_root(g, id) {
+        // A linked library or build script can have a custom path. Cargo's
+        // package edge still identifies it even if a test also declares it.
+        let linked = declared.contains(id)
+            && engine
+                .reverse()
+                .neighbors(id)
+                .1
+                .iter()
+                .any(|a| a.kind() == RefKind::Package);
+        if linked || production_target_root(g, id) {
             if declared.contains(id) {
                 live.insert(id);
             }
@@ -301,7 +345,16 @@ mod tests {
             None,
         );
         b.add_edge_raw(embed, Some(lib), attr(RefKind::Mod).test(), 0, None, None);
-        b.add_edge_raw(dep, Some(lib), attr(RefKind::Package), 0, None, None);
+        let custom = b.add_file("other/custom.rs", other, Some("rust"), false);
+        b.add_edge_raw(
+            embed,
+            Some(custom),
+            attr(RefKind::Mod).test(),
+            0,
+            None,
+            None,
+        );
+        b.add_edge_raw(dep, Some(custom), attr(RefKind::Package), 0, None, None);
         let g = b.build().unwrap();
         let engine = Engine::new(&g);
         let only: Vec<&str> = test_modules(&engine).iter().map(|n| g.path(n)).collect();
