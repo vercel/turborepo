@@ -3,11 +3,11 @@ import {
   getTurboConfigs,
   resolveTurboConfigPath
 } from "@turbo/utils/get-turbo-configs";
-import type { TransformerArgs, Transformer } from "../types";
-import type { TransformerResults } from "../runner";
-import { getTransformerHelpers } from "../utils/get-transformer-helpers";
-import { loadTurboJson } from "../utils/load-turbo-json";
-import { isPipelineKeyMissing } from "../utils/is-pipeline-key-missing";
+import type { TransformerArgs, Transformer } from "../../types";
+import type { TransformerResults } from "../../runner";
+import { getTransformerHelpers } from "../../utils/get-transformer-helpers";
+import { loadTurboJson } from "../../utils/load-turbo-json";
+import { isPipelineKeyMissing } from "../../utils/is-pipeline-key-missing";
 
 // transformer details
 const TRANSFORMER = "clean-globs";
