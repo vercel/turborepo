@@ -415,7 +415,9 @@ impl BinIndex {
 fn index(ws: &Workspace) -> Arc<BinIndex> {
     static M: OnceLock<Memo<Arc<BinIndex>>> = OnceLock::new();
     M.get_or_init(Memo::new)
-        .get_or(ws.root.as_path(), || Arc::new(BinIndex::build(ws)))
+        .get_or(ws.root.as_path(), ws.membership_key(), || {
+            Arc::new(BinIndex::build(ws))
+        })
         .0
 }
 
@@ -490,6 +492,24 @@ mod tests {
         let p = Path::new("/r/node_modules/@scope/tool/cli.js");
         assert_eq!(package_of_path(p).as_deref(), Some("@scope/tool"));
         assert_eq!(package_of_path(Path::new("/r/packages/x/cli.js")), None);
+    }
+
+    #[test]
+    fn bin_index_is_keyed_by_workspace_membership() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(root.join("packages/tool")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"root"}"#).unwrap();
+        std::fs::write(
+            root.join("packages/tool/package.json"),
+            r#"{"name":"tool","bin":{"acme-gen":"cli.js"}}"#,
+        )
+        .unwrap();
+        let full = Workspace::from_roots(&root, ["packages/tool"]);
+        let empty = Workspace::from_roots(&root, Vec::<String>::new());
+        assert!(index(&full).by_name.contains_key("acme-gen"));
+        assert!(!index(&empty).by_name.contains_key("acme-gen"));
+        assert!(index(&full).by_name.contains_key("acme-gen"));
     }
 
     #[test]

@@ -194,6 +194,9 @@ pub struct Workspace {
     /// Lookup tables over [`Workspace::packages`], built on first use.
     #[serde(skip)]
     index: OnceLock<PackageIndex>,
+    /// Digest of the workspace's membership, built on first use.
+    #[serde(skip)]
+    membership: OnceLock<u128>,
 }
 
 /// Reads a `package.json` (absolute path) for [`Workspace::from_roots_with`].
@@ -317,7 +320,32 @@ impl Workspace {
             packages,
             cargo_members: None,
             index: OnceLock::new(),
+            membership: OnceLock::new(),
         }
+    }
+
+    /// A digest of the root and the workspace's packages, for caches whose
+    /// result depends on which packages the workspace contains.
+    pub(crate) fn membership_key(&self) -> u128 {
+        *self.membership.get_or_init(|| {
+            let mut h = xxhash_rust::xxh3::Xxh3::new();
+            let put = |h: &mut xxhash_rust::xxh3::Xxh3, s: &str| {
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            };
+            put(&mut h, &self.root.to_string_lossy());
+            for p in &self.packages {
+                put(&mut h, &p.rel);
+                match &p.name {
+                    Some(n) => {
+                        h.update(&[1]);
+                        put(&mut h, n);
+                    }
+                    None => h.update(&[0]),
+                }
+            }
+            h.digest128()
+        })
     }
 
     fn index(&self) -> &PackageIndex {

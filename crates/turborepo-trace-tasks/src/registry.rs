@@ -1019,7 +1019,9 @@ mod tests {
         cache.confine(&repo, []);
         let env = BTreeMap::new();
         let budget = Budget::new();
+        let workspace = crate::sources::Workspace::from_roots(&repo, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &workspace,
             repo_root: &repo,
             package_root: &repo,
             env: &env,
