@@ -2,7 +2,11 @@
 
 use std::{fs, process::Output};
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(
+    feature = "rustls-tls",
+    not(feature = "native-tls"),
+    any(target_os = "linux", target_os = "macos")
+))]
 use crate::common::docs_upstream::{CA_PATH, DocsUpstream};
 use crate::common::turbo_command;
 
@@ -15,7 +19,11 @@ fn run_docs(dir: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> Outpu
     command.output().expect("run turbo docs")
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(
+    feature = "rustls-tls",
+    not(feature = "native-tls"),
+    any(target_os = "linux", target_os = "macos")
+))]
 fn docs_env(upstream: &DocsUpstream) -> [(&str, &str); 6] {
     [
         ("HTTP_PROXY", upstream.proxy()),
@@ -27,7 +35,11 @@ fn docs_env(upstream: &DocsUpstream) -> [(&str, &str); 6] {
     ]
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(
+    feature = "rustls-tls",
+    not(feature = "native-tls"),
+    any(target_os = "linux", target_os = "macos")
+))]
 #[test]
 fn docs_prints_matching_pages_and_exits_zero() {
     let upstream = DocsUpstream::new(
@@ -73,7 +85,11 @@ fn docs_prints_matching_pages_and_exits_zero() {
     );
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(
+    feature = "rustls-tls",
+    not(feature = "native-tls"),
+    any(target_os = "linux", target_os = "macos")
+))]
 #[test]
 fn docs_reports_no_results_and_exits_zero() {
     let upstream = DocsUpstream::new("[]");
@@ -97,13 +113,10 @@ fn docs_reports_no_results_and_exits_zero() {
     assert_eq!(upstream.requests(), 1);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn docs_rejects_a_version_below_the_minimum_before_network() {
-    let upstream = DocsUpstream::new("[]");
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("turbo.json"), "{").unwrap();
-    let env = docs_env(&upstream);
     let output = run_docs(
         dir.path(),
         &[
@@ -113,7 +126,10 @@ fn docs_rejects_a_version_below_the_minimum_before_network() {
             "--docs-version",
             "2.7.4",
         ],
-        &env,
+        &[
+            ("HTTPS_PROXY", "http://127.0.0.1:9"),
+            ("TURBO_CONCURRENCY", "invalid"),
+        ],
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -129,7 +145,10 @@ fn docs_rejects_a_version_below_the_minimum_before_network() {
         "{stderr}"
     );
     assert!(!stderr.contains("Invalid value for"), "{stderr}");
-    assert_eq!(upstream.requests(), 0);
+    assert!(
+        !stderr.contains("Failed to fetch documentation"),
+        "{stderr}"
+    );
 }
 
 #[test]

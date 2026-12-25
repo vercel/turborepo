@@ -1,5 +1,9 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(
+    feature = "rustls-tls",
+    not(feature = "native-tls"),
+    any(target_os = "linux", target_os = "macos")
+))]
 pub mod docs_upstream;
 pub mod process;
 pub mod process_launcher;

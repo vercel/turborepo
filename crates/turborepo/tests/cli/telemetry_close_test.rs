@@ -4,7 +4,11 @@ use std::{fs, net::TcpListener, path::Path};
 
 use serde_json::Value;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(
+    feature = "rustls-tls",
+    not(feature = "native-tls"),
+    any(target_os = "linux", target_os = "macos")
+))]
 use crate::common::docs_upstream::{CA_PATH, DocsUpstream};
 use crate::common::{setup, turbo_command};
 
@@ -547,7 +551,11 @@ fn telemetry_closes_after_docs_fails() {
     assert!(has_command_call(&run, "docs"), "{}", run.stdout);
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(
+    feature = "rustls-tls",
+    not(feature = "native-tls"),
+    any(target_os = "linux", target_os = "macos")
+))]
 #[test]
 fn telemetry_closes_after_docs_succeeds() {
     let upstream = DocsUpstream::new(
