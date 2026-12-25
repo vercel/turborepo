@@ -4,6 +4,7 @@ import addPackageNames from "../transforms/add-package-names";
 import migrateDotEnv from "../transforms/migrate-dot-env";
 import renameOutputMode from "../transforms/rename-output-mode";
 import renamePipeline from "../transforms/rename-pipeline";
+import stabilizeEnvMode from "../transforms/stabilize-env-mode";
 import stabilizeUi from "../transforms/stabilize-ui";
 import updateSchemaJsonUrl from "../transforms/update-schema-json-url";
 import updateVersionedSchemaJson from "../transforms/update-versioned-schema-json";
@@ -14,6 +15,7 @@ export const TRANSFORMS: Array<Transformer> = [
   migrateDotEnv,
   renameOutputMode,
   renamePipeline,
+  stabilizeEnvMode,
   stabilizeUi,
   updateSchemaJsonUrl,
   updateVersionedSchemaJson
