@@ -82,9 +82,19 @@ fn version_parsers_handle_real_tool_outputs() {
 #[cfg(unix)]
 fn write_stub(dir: &Path, name: &str, script: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
+
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    // Write to a sibling and rename it into place. Writing the executable
+    // directly leaves a short window where a fork in another test inherits
+    // the write descriptor, and executing that stub then fails with ETXTBSY.
+    let stub = tempfile::Builder::new()
+        .prefix(name)
+        .tempfile_in(dir)
+        .unwrap()
+        .into_temp_path();
+    fs::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    stub.persist(&path).unwrap();
     path
 }
 

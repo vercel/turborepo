@@ -4,6 +4,24 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+fn scan_shape(src: &[u8], dialect: Dialect) -> Shape<'_> {
+    let path = match dialect {
+        Dialect::TS => "a.ts",
+        Dialect::TSX => "a.tsx",
+        Dialect::JSX => "a.jsx",
+        _ => "a.js",
+    };
+    // Malformed inputs still exercise the conservative lexer fallback.
+    if let Ok(text) = std::str::from_utf8(src)
+        && let Some((shape, _)) = super::scan_shape(path, text)
+    {
+        return shape;
+    }
+    let mut shape = scan_tokens(src, dialect);
+    shape.exports_open = true;
+    shape
+}
+
 fn ts(src: &str) -> Shape<'_> {
     scan_shape(src.as_bytes(), Dialect::TS)
 }
@@ -234,7 +252,6 @@ fn open_export_sets() {
         "exports.a = 1;\n",
         "Object.defineProperty(exports, 'a', { value: 1 });\n",
         "export = foo;\n",
-        "export const { a, b } = obj;\n",
         "export * from './x';\n",
     ] {
         assert!(ts(src).exports_open, "{src}");
@@ -242,27 +259,46 @@ fn open_export_sets() {
 }
 
 #[test]
-fn declarator_names_are_cross_checked() {
+fn export_names_use_the_spelling_seen_by_the_runner() {
+    let (_, names) =
+        super::scan_shape("a.ts", r#"const a = 1; export { a as "\u0062" };"#).expect("module");
+    assert_eq!(names, ["b"]);
+    assert!(
+        super::scan_shape("a.ts", r#"export const b = 1; export { b as "\u0062" };"#).is_none()
+    );
+    let (shape, _) =
+        super::scan_shape("a.ts", "import { a } from './dep'; export { a as b };").expect("module");
+    assert_eq!(shape.exports, ["b"]);
+}
+
+#[test]
+fn destructured_bindings_have_local_export_names() {
+    let s = ts("export const { a: local, b, ...rest } = obj;");
+    assert!(!s.exports_open);
+    assert_eq!(s.exports, ["b", "local", "rest"]);
+    assert!(!s.side_effect_free);
+}
+
+#[test]
+fn comparisons_do_not_hide_exported_declarators() {
     // `a < b, c > d` is a comparison, not type arguments: `y` must still be an
     // export.
     let s = ts("export const x = 1 < 2, y = 3 > 2;\n");
     assert!(s.side_effect_free);
-    assert!(s.exports_open || s.exports.contains(&"y"), "{s:?}");
+    assert!(!s.exports_open);
+    assert_eq!(s.exports, ["x", "y"]);
 }
 
 #[test]
 fn unclosed_angle_brackets_are_comparisons() {
-    // Semicolon-free `1 < 2` never closes its `<`, and reading it as a
-    // type-argument list holds the `,` and newline rules back for every
-    // declaration after it, so the scan runs to the end of the file once per
-    // declarator (`ANGLE_LIMIT`). Where such a declarator ends is then not
-    // known: the export set is not complete.
+    // Repeated comparisons must not hide later declarators.
     let src: String = (0..1000)
         .map(|i| format!("export const a{i} = 1 < 2\n"))
         .collect();
     let s = ts(&src);
     assert!(s.understood);
-    assert!(s.exports_open, "{s:?}");
+    assert!(!s.exports_open);
+    assert_eq!(s.exports.len(), 1000);
 
     // A type-argument list that closes still hides its own `,`.
     let s = ts("export const a: Map<string, number> = m, b = 1;\n");
@@ -529,7 +565,7 @@ fn scan_is_linear() {
         "<<<<",
         "((((",
         "export const x = 1 < 2, y = 3 > 2;\n",
-        // Comparisons whose `<` never closes (see `ANGLE_LIMIT`).
+        // Comparisons whose `<` never closes.
         "export const a = 1 < 2\n",
         "export const a = 1 < 2,\n",
     ];

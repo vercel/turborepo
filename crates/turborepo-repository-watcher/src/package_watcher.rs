@@ -718,14 +718,11 @@ async fn discover_packages(
     };
 
     tracing::debug!("rediscovered packages: {:?}", initial_discovery);
-    let filter = match initial_discovery
-        .package_manager
-        .get_workspace_globs(&repo_root, &repo_files)
-    {
+    let filter = match discovery.workspace_globs() {
         Ok(filter) => filter,
         Err(e) => {
             tracing::debug!("failed to get workspace globs: {}", e);
-            return PackageState::InvalidGlobs(e.to_string());
+            return PackageState::InvalidGlobs(e);
         }
     };
 

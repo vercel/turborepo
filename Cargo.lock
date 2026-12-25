@@ -7815,6 +7815,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "turbopath",
+ "turborepo-build-info",
  "turborepo-cli",
  "turborepo-lsp",
  "turborepo-platform",
@@ -8030,6 +8031,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "turborepo-build-info"
+version = "0.1.0"
+dependencies = [
+ "const_format",
+ "turborepo-platform",
+]
+
+[[package]]
 name = "turborepo-cache"
 version = "0.1.0"
 dependencies = [
@@ -8128,6 +8137,7 @@ dependencies = [
  "turborepo-api-client",
  "turborepo-auth",
  "turborepo-boundaries",
+ "turborepo-build-info",
  "turborepo-ci",
  "turborepo-config",
  "turborepo-daemon",
@@ -8881,6 +8891,7 @@ dependencies = [
  "turborepo-analytics",
  "turborepo-api-client",
  "turborepo-boundaries",
+ "turborepo-build-info",
  "turborepo-cache",
  "turborepo-ci",
  "turborepo-config",
@@ -8904,7 +8915,6 @@ dependencies = [
  "turborepo-scope",
  "turborepo-secret",
  "turborepo-setup",
- "turborepo-shim",
  "turborepo-signals",
  "turborepo-stdio",
  "turborepo-style",
@@ -9134,7 +9144,6 @@ name = "turborepo-shim"
 version = "0.1.0"
 dependencies = [
  "camino",
- "const_format",
  "crossterm 0.27.0",
  "dunce",
  "itertools 0.14.0",
@@ -9151,6 +9160,7 @@ dependencies = [
  "tracing",
  "turbo-updater",
  "turbopath",
+ "turborepo-build-info",
  "turborepo-dirs",
  "turborepo-platform",
  "turborepo-process",
@@ -9776,7 +9786,6 @@ dependencies = [
  "turborepo-run-cache",
  "turborepo-scm",
  "turborepo-scope",
- "turborepo-shim",
  "turborepo-signals",
  "turborepo-style",
  "turborepo-task-filter",

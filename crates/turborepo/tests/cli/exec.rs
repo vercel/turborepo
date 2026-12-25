@@ -89,7 +89,7 @@ fn probe(root: &Path) {
 
 #[test]
 fn managed_exec_never_reaches_an_unvalidated_local_cli() {
-    use turborepo_shim::TurboState;
+    use turborepo_build_info::TurboState;
     let temp = tempfile::tempdir().expect("tempdir");
     let root = temp.path();
     let package = root.join("repo/node_modules").join(format!(

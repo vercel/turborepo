@@ -111,6 +111,7 @@ mod structured_logging;
 mod task_command_test;
 mod task_entrypoints_test;
 mod task_filter_package_scope_test;
+mod telemetry_close_test;
 mod toolchain_scope_test;
 mod trace_task_definitions_test;
 mod trace_test;

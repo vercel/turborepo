@@ -14,8 +14,10 @@ use turbo_updater::{UpdateCheckConfig, display_update_check};
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_dirs::ConfigDirs;
 use turborepo_repository::{
+    bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
     inference::{RepoMode, RepoState},
     package_manager::PackageManager,
+    repo_files::RepoFiles,
 };
 use turborepo_style::ColorConfig;
 use which::which;
@@ -521,14 +523,20 @@ fn apply_config_dirs(command: &mut process::Command, config_dirs: &ConfigDirs) {
 }
 
 fn package_manager_for_download(repo_state: &RepoState) -> PackageManager {
-    repo_state
+    let package_json = repo_state
         .javascript
         .as_ref()
-        .and_then(|javascript| javascript.package_manager.as_ref().ok())
-        .cloned()
-        // Also support repositories identifying their manager only by a lockfile.
-        .or_else(|| PackageManager::detect_package_manager(&repo_state.root).ok())
-        .unwrap_or(PackageManager::Npm)
+        .map(|javascript| javascript.package_json.clone())
+        .unwrap_or_default();
+    // Also support repositories identifying their manager only by a lockfile.
+    JavaScriptWorkspace::resolve(
+        &repo_state.root,
+        &package_json,
+        &RepoFiles::new(),
+        PackageManagerFallback::DetectOrNpm,
+    )
+    .map(|resolved| resolved.into_package_manager())
+    .unwrap_or(PackageManager::Npm)
 }
 
 fn turbo_download_command(
@@ -747,10 +755,11 @@ mod tests {
                 .unwrap();
             let package = root.join_components(&[
                 "node_modules",
-                crate::TurboState::scoped_platform_package_scope(),
-                crate::TurboState::scoped_platform_package_dir(),
+                turborepo_build_info::TurboState::scoped_platform_package_scope(),
+                turborepo_build_info::TurboState::scoped_platform_package_dir(),
             ]);
-            let binary = package.join_components(&["bin", crate::TurboState::binary_name()]);
+            let binary =
+                package.join_components(&["bin", turborepo_build_info::TurboState::binary_name()]);
             let marker = root.join_component("peer-ran");
             if case != 0 {
                 std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
@@ -767,9 +776,17 @@ mod tests {
                          {schemas}}}'\nelse\n  touch '{}'\n  exit 17\nfi\n",
                         marker
                     );
-                    std::fs::write(&binary, script).unwrap();
-                    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
-                        .unwrap();
+                    {
+                        let stub = tempfile::Builder::new()
+                            .prefix("fixture")
+                            .tempfile_in(binary.parent().unwrap())
+                            .unwrap()
+                            .into_temp_path();
+                        std::fs::write(&stub, &script).unwrap();
+                        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                            .unwrap();
+                        stub.persist(&binary).unwrap();
+                    }
                 }
             }
             let runtime = ShimRuntime::new(
@@ -834,10 +851,11 @@ mod tests {
             .unwrap();
         let package = root.join_components(&[
             "node_modules",
-            crate::TurboState::scoped_platform_package_scope(),
-            crate::TurboState::scoped_platform_package_dir(),
+            turborepo_build_info::TurboState::scoped_platform_package_scope(),
+            turborepo_build_info::TurboState::scoped_platform_package_dir(),
         ]);
-        let binary = package.join_components(&["bin", crate::TurboState::binary_name()]);
+        let binary =
+            package.join_components(&["bin", turborepo_build_info::TurboState::binary_name()]);
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         binary.create_with_contents(b"").unwrap();
         package
