@@ -1,6 +1,11 @@
+use std::collections::HashSet;
+
 use rayon::prelude::*;
 use tracing::{debug, info};
-use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, RelativeUnixPath, RelativeUnixPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPath,
+    RelativeUnixPathBuf,
+};
 
 use crate::{Error, GitHashes, OidHash};
 
@@ -171,17 +176,50 @@ fn hash_objects_inner(
 
 /// Whether an input's logical path crosses a symlink below the trusted root.
 pub(crate) fn has_symlink(root: &AbsoluteSystemPath, path: &AbsoluteSystemPath) -> bool {
-    let mut current = Some(path);
-    while let Some(path) = current.filter(|path| *path != root) {
-        if path
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink())
-        {
-            return true;
+    SymlinkProbe::new(root).has_symlink(path)
+}
+
+/// [`has_symlink`] for many paths below the same root. Files in a package
+/// share most of their ancestors, so each directory is checked once instead
+/// of once per file below it.
+pub(crate) struct SymlinkProbe<'a> {
+    root: &'a AbsoluteSystemPath,
+    /// Directories that are not links, and whose ancestors up to the root
+    /// aren't either.
+    clean_dirs: HashSet<AbsoluteSystemPathBuf>,
+}
+
+impl<'a> SymlinkProbe<'a> {
+    pub(crate) fn new(root: &'a AbsoluteSystemPath) -> Self {
+        Self {
+            root,
+            clean_dirs: HashSet::new(),
         }
-        current = path.parent();
     }
-    false
+
+    pub(crate) fn has_symlink(&mut self, path: &AbsoluteSystemPath) -> bool {
+        let mut checked = Vec::new();
+        let mut current = Some(path);
+        while let Some(path) = current.filter(|path| *path != self.root) {
+            if self.clean_dirs.contains(path) {
+                break;
+            }
+            if path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return true;
+            }
+            checked.push(path);
+            current = path.parent();
+        }
+        // Everything above `path` that was checked is now known to be clean
+        // all the way up. `path` itself is left out: it's usually a file, and
+        // no other path is below it.
+        self.clean_dirs
+            .extend(checked.into_iter().skip(1).map(ToOwned::to_owned));
+        false
+    }
 }
 
 #[cfg(test)]
@@ -380,5 +418,46 @@ mod test {
         hash_objects(&tmp_path, &tmp_path, to_hash, &mut actual, None, None).unwrap();
 
         assert_eq!(actual, expected, "blob hashes must match git hash-object");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_symlink_probe_matches_has_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        for file in [
+            "pkg/src/a/x.ts",
+            "pkg/src/a/y.ts",
+            "pkg/src/b/z.ts",
+            "real/w.ts",
+        ] {
+            let path = root.join_unix_path(RelativeUnixPathBuf::new(file).unwrap());
+            path.ensure_dir().unwrap();
+            path.create_with_contents("x").unwrap();
+        }
+        std::os::unix::fs::symlink("../../real", tmp.path().join("pkg/src/linked")).unwrap();
+        std::os::unix::fs::symlink("x.ts", tmp.path().join("pkg/src/a/link.ts")).unwrap();
+
+        let paths = [
+            "pkg/src/a/x.ts",
+            "pkg/src/a/y.ts",
+            "pkg/src/a/link.ts",
+            "pkg/src/linked/w.ts",
+            "pkg/src/b/z.ts",
+            "pkg/src/missing/q.ts",
+            "pkg/src/a/x.ts",
+            "pkg/src/linked/w.ts",
+        ];
+        let mut probe = super::SymlinkProbe::new(&root);
+        for path in paths {
+            let path = root.join_unix_path(RelativeUnixPathBuf::new(path).unwrap());
+            assert_eq!(
+                probe.has_symlink(&path),
+                super::has_symlink(&root, &path),
+                "{path}"
+            );
+        }
+        assert!(probe.has_symlink(&root.join_components(&["pkg", "src", "linked", "w.ts"])));
+        assert!(!probe.has_symlink(&root.join_components(&["pkg", "src", "b", "z.ts"])));
     }
 }
