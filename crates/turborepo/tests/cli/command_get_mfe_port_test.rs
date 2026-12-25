@@ -260,8 +260,7 @@ fn telemetry_closes_when_get_mfe_port_returns_before_running() {
         "port printed after context failed: {output}"
     );
     assert!(
-        run.stderr
-            .contains("Invalid value for"),
+        run.stderr.contains("Invalid value for"),
         "expected run option error, got: {}",
         run.stderr
     );
