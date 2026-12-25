@@ -213,6 +213,125 @@ fn in_package_targets_still_narrow() {
 }
 
 #[test]
+fn workspace_path_entries_affect_consumers_and_explicit_readers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(
+        &root,
+        "crates/app/tests/manifest.rs",
+        "#[test] fn manifest() { assert!(!include_str!(\"../../../Cargo.toml\").is_empty()); }\n",
+    );
+    commit(&root, "base");
+    change(
+        &root,
+        "Cargo.toml",
+        "\n[workspace.dependencies]\nlib-a = { path = 'crates/lib-a' }\n",
+    );
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([(
+            "app".to_owned(),
+            CargoTests::Integration(["manifest".to_owned()].into())
+        )]))
+    );
+    write(
+        &root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = \
+         '2021'\n[dependencies]\nlib-a.workspace = true\n",
+    );
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([("app".to_owned(), CargoTests::Package)]))
+    );
+    change(&root, "Cargo.toml", "\n[profile.test]\nopt-level = 1\n");
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn adopting_a_workspace_dependency_can_enable_tests_in_an_unchanged_member() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n[features]\nextra = []\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() {}\n#[test] fn defaults() { assert!(!cfg!(feature = \"extra\")); }\n",
+    );
+    commit(&root, "base");
+    change(
+        &root,
+        "Cargo.toml",
+        "\n[workspace.dependencies]\nlib-a = { path = 'crates/lib-a' }\n",
+    );
+    write(
+        &root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\nlib-a = { \
+         workspace = true, features = ['extra'] }\n",
+    );
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn changing_a_members_features_also_selects_other_consumers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n",
+    );
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers=['crates/*']\nresolver='2'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> bool { cfg!(feature = \"extra\") }\n",
+    );
+    for name in ["consumer", "unrelated"] {
+        write(
+            &root,
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        write(
+            &root,
+            &format!("crates/{name}/src/lib.rs"),
+            "pub fn f() {}\n",
+        );
+    }
+    change(
+        &root,
+        "crates/consumer/Cargo.toml",
+        "[dependencies]\nlib-a={path='../lib-a'}\n",
+    );
+    write(
+        &root,
+        "crates/consumer/src/lib.rs",
+        "#[test] fn check() { assert!(!lib_a::greeting()); }\n",
+    );
+    commit(&root, "baseline");
+    write(
+        &root,
+        "crates/app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlib-a={path='../\
+         lib-a', features=['extra']}\n",
+    );
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["app", "consumer", "lib-a"]
+    );
+}
+
+#[test]
 fn an_example_does_not_disable_narrowing() {
     let (_tmp, root) = temp_repo();
     workspace(
@@ -234,6 +353,109 @@ fn an_example_does_not_disable_narrowing() {
             ("lib-a".to_owned(), CargoTests::Package),
         ])),
         "an example Cargo compiles but does not test leaves narrowing in place"
+    );
+}
+
+#[test]
+fn a_test_body_edit_does_not_change_the_library_that_consumers_link() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    let file = "crates/lib-a/src/lib.rs";
+    let original = "pub fn greeting() -> u32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn check() \
+                    { assert_eq!(super::greeting(), 1); } }\n";
+    write(&root, file, original);
+    commit(&root, "base");
+    let broken = original.replace(", 1);", ", 2);");
+    write(&root, file, &broken);
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([("lib-a".to_owned(), CargoTests::Package)]))
+    );
+    write(&root, file, &broken.replace("{ 1 }", "{ 2 }"));
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn editing_tests_in_a_submodule_still_runs_the_owning_crate() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    let file = "crates/lib-a/src/helpers.rs";
+    let original = "pub fn greeting() {}\n#[cfg(test)] mod checks { fn old() {} }\n";
+    write(&root, file, original);
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "mod helpers; pub use helpers::greeting;\n",
+    );
+    commit(&root, "base");
+    write(&root, file, &original.replace("old", "new"));
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([("lib-a".to_owned(), CargoTests::Package)]))
+    );
+    change(&root, "crates/lib-a/src/lib.rs", "pub fn production() {}\n");
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn a_test_only_edit_is_still_a_change_to_embedded_source_bytes() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    let file = "crates/lib-a/src/lib.rs";
+    let original = "pub fn greeting() {}\n#[cfg(test)] mod checks { fn old() {} }\n";
+    write(&root, file, original);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        "fn main() { println!(\"{}\", include_str!(\"../../lib-a/src/lib.rs\")); }\n",
+    );
+    commit(&root, "base");
+    write(&root, file, &original.replace("old", "new"));
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn test_only_source_readers_do_not_reach_their_consumers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers=['crates/*']\nresolver='2'\n",
+    );
+    write(
+        &root,
+        "crates/other/Cargo.toml",
+        "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let file = "crates/other/src/lib.rs";
+    let original = "#[cfg(test)] mod checks { fn old() {} }\n";
+    write(&root, file, original);
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"pub fn greeting() {}
+        #[cfg(test)] mod tests {
+            const SOURCE: &str = include_str!("../../other/src/lib.rs");
+        }"#,
+    );
+    commit(&root, "base");
+    write(&root, file, &original.replace("old", "new"));
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["lib-a", "other"]
     );
 }
 

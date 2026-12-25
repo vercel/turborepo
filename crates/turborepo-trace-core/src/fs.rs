@@ -257,6 +257,8 @@ pub struct DirCache {
     links: DashMap<Box<[u8]>, Slot<Option<LinkInfo>>>,
     /// Memo for [`DirCache::read_link`].
     readlinks: DashMap<Box<[u8]>, Slot<Option<Arc<Path>>>>,
+    #[cfg(windows)]
+    checkout_links: DashMap<PathBuf, (Arc<Path>, LinkInfo)>,
     /// Memo for [`DirCache::read_cached`].
     contents: DashMap<Box<[u8]>, Slot<ReadResult>>,
     /// Memo for [`DirCache::read_manifest`].
@@ -1299,6 +1301,112 @@ impl DirCache {
         Lookup::Missing
     }
 
+    #[cfg(windows)]
+    fn checked_checkout_link(&self, path: &Path) -> Option<(Arc<Path>, LinkInfo)> {
+        if let Some(hit) = self.checkout_links.get(path) {
+            return Some(hit.value().clone());
+        }
+        let Some(link) = self.checkout_link(path) else {
+            let _ = self.incomplete_listing.set(path.to_owned());
+            return None;
+        };
+        self.links_resolved.fetch_add(1, Ordering::Relaxed);
+        self.checkout_links.insert(path.to_owned(), link.clone());
+        Some(link)
+    }
+
+    /// Walk the physical parent of each link, including a link inside a
+    /// linked package. Never ask the OS to canonicalize an unchecked path.
+    #[cfg(any(windows, test))]
+    fn checkout_link(&self, path: &Path) -> Option<(Arc<Path>, LinkInfo)> {
+        use std::path::Component;
+
+        let base = self.base()?;
+        if exceeds_lookup_budget(path) {
+            return None;
+        }
+        #[cfg(windows)]
+        if !self.permits_lookup(path) {
+            return None;
+        }
+        let mut parts = path.strip_prefix(base).ok()?.components().peekable();
+        let mut dir = base.to_owned();
+        let mut hops = MAX_LINK_DEPTH;
+        while let Some(Component::Normal(name)) = parts.next() {
+            let last = parts.peek().is_none();
+            match self.checkout_entry(&dir, name)? {
+                EntryKind::Dir if !last => dir.push(name),
+                EntryKind::Symlink => {
+                    hops = hops.checked_sub(1)?;
+                    let link = dir.join(name);
+                    if !std::fs::symlink_metadata(&link).ok()?.is_symlink() {
+                        return None;
+                    }
+                    let raw = std::fs::read_link(link).ok()?;
+                    let kind = self.checkout_target(&mut dir, &raw)?;
+                    if last {
+                        return Some((
+                            raw.into(),
+                            LinkInfo {
+                                target: dir.into(),
+                                kind,
+                            },
+                        ));
+                    }
+                    if kind != FileKind::Dir {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Accept only relative targets whose components are ordinary entries.
+    /// Check before each step, so `link/..` cannot hide a second reparse point.
+    #[cfg(any(windows, test))]
+    fn checkout_target(&self, dir: &mut PathBuf, raw: &Path) -> Option<FileKind> {
+        use std::path::Component;
+
+        let base = self.base()?;
+        if exceeds_lookup_budget(raw) {
+            return None;
+        }
+        let mut kind = FileKind::Dir;
+        for part in raw.components() {
+            if kind != FileKind::Dir {
+                return None;
+            }
+            match part {
+                Component::CurDir => continue,
+                Component::ParentDir if dir != base => {
+                    dir.pop();
+                }
+                Component::Normal(name) => {
+                    kind = match self.checkout_entry(dir, name)? {
+                        EntryKind::Dir => FileKind::Dir,
+                        EntryKind::File => FileKind::File,
+                        _ => return None,
+                    };
+                    dir.push(name);
+                }
+                _ => return None,
+            }
+        }
+        (!exceeds_lookup_budget(dir)).then_some(kind)
+    }
+
+    #[cfg(any(windows, test))]
+    fn checkout_entry(&self, dir: &Path, name: &OsStr) -> Option<EntryKind> {
+        if name.eq_ignore_ascii_case(".git") || name.as_bytes().contains(&b':') {
+            return None;
+        }
+        self.list_quiet(dir)?
+            .get(name.as_bytes())
+            .map(DirEntry::kind)
+    }
+
     /// Resolves the symlink at `path` (realpath of the target plus its kind),
     /// once.
     ///
@@ -1308,8 +1416,7 @@ impl DirCache {
     pub fn link_info(&self, path: &Path) -> Option<LinkInfo> {
         #[cfg(windows)]
         if self.confined() {
-            let _ = self.incomplete_listing.set(path.to_owned());
-            return None;
+            return self.checked_checkout_link(path).map(|(_, info)| info);
         }
         let key = path.as_os_str().as_bytes();
         let slot = match self.links.get(key) {
@@ -1341,8 +1448,7 @@ impl DirCache {
     pub fn read_link(&self, path: &Path) -> Option<Arc<Path>> {
         #[cfg(windows)]
         if self.confined() {
-            let _ = self.incomplete_listing.set(path.to_owned());
-            return None;
+            return self.checked_checkout_link(path).map(|(raw, _)| raw);
         }
         let key = path.as_os_str().as_bytes();
         let slot = match self.readlinks.get(key) {
@@ -1550,6 +1656,8 @@ impl DirCache {
         self.dirs.clear();
         self.links.clear();
         self.readlinks.clear();
+        #[cfg(windows)]
+        self.checkout_links.clear();
         self.contents.clear();
         self.views.clear();
         self.loader_views.clear();
@@ -1807,6 +1915,50 @@ mod tests {
         assert!(cache.dir_exact(&src));
         assert!(cache.cached_listing(tmp.path()).is_none());
         assert!(!cache.dir_exact(&base.join("member/SRC")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_links_resolve_only_through_verified_entries() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let scope = root.join("apps/web/node_modules/@scope");
+        let package = root.join("packages/lib");
+        fs::create_dir_all(&scope).unwrap();
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("index.js"), "").unwrap();
+        fs::write(tmp.path().join("outside"), "").unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        let relative = Path::new("../../../../packages/lib");
+        symlink(relative, scope.join("lib")).unwrap();
+        symlink("packages/lib/index.js", root.join("file")).unwrap();
+        symlink("../source.js", package.join("nested.js")).unwrap();
+        fs::write(root.join("packages/source.js"), "").unwrap();
+        symlink("../outside", root.join("escape")).unwrap();
+        symlink(&package, root.join("absolute")).unwrap();
+        symlink(".git", root.join("metadata")).unwrap();
+        symlink("missing", root.join("dangling")).unwrap();
+        symlink("escape/../packages", root.join("chain")).unwrap();
+        symlink("cycle", root.join("cycle")).unwrap();
+        let cache = DirCache::new();
+        cache.confine(&root, []);
+        let (raw, info) = cache.checkout_link(&scope.join("lib")).unwrap();
+        assert_eq!(&*raw, relative);
+        assert_eq!(&*info.target, package);
+        assert_eq!(info.kind, FileKind::Dir);
+        let (_, nested) = cache.checkout_link(&scope.join("lib/nested.js")).unwrap();
+        assert_eq!(&*nested.target, root.join("packages/source.js"));
+        let (_, file) = cache.checkout_link(&root.join("file")).unwrap();
+        assert_eq!(&*file.target, package.join("index.js"));
+        assert_eq!(file.kind, FileKind::File);
+        for name in [
+            "escape", "absolute", "metadata", "dangling", "chain", "cycle",
+        ] {
+            assert!(cache.checkout_link(&root.join(name)).is_none(), "{name}");
+        }
+        assert!(cache.cached_listing(tmp.path()).is_none());
     }
 
     #[cfg(windows)]

@@ -94,6 +94,8 @@ use tables::{
 pub(crate) use tables::{ident_eq, write_decoded_ident};
 use turborepo_trace_core::{Span, Uncertainty, UncertaintyKind, lexkit::blocks::find_any3};
 
+use crate::imports::{Comment, CommentKind};
+
 /// Whether and how JSX is recognized.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Jsx {
@@ -358,10 +360,15 @@ fn block_comment_end(src: &[u8], from: usize) -> Option<usize> {
 /// the brackets do not balance before the end of input. One forward pass: angle
 /// brackets count only outside `( [ {` (inside, they are balanced or part of
 /// `=>`), and strings, template literal types and comments are skipped.
-fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<usize> {
+fn jsx_type_args_end(
+    src: &[u8],
+    lt: usize,
+    collect_comments: bool,
+) -> Option<(usize, Vec<Comment>)> {
     let mut angle = 0u32;
     let mut nest = 0u32;
     let mut i = lt;
+    let mut comments = Vec::new();
     loop {
         let b = *src.get(i)?;
         i += 1;
@@ -370,7 +377,7 @@ fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<usize> {
             b'>' if nest == 0 => {
                 angle -= 1;
                 if angle == 0 {
-                    return Some(i);
+                    return Some((i, comments));
                 }
             }
             // `=>` of a function type.
@@ -390,8 +397,30 @@ fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<usize> {
                 }
             },
             b'/' => match src.get(i) {
-                Some(b'/') => i = i + memchr::memchr(b'\n', &src[i..])?,
-                Some(b'*') => i = block_comment_end(src, i + 1)?,
+                Some(b'/') => {
+                    let start = i - 1;
+                    let end = line_terminator_at(src, i);
+                    if collect_comments {
+                        comments.push(Comment {
+                            span: Span::from_usize(start, end),
+                            content_span: Span::from_usize(start + 2, end),
+                            kind: CommentKind::Line,
+                        });
+                    }
+                    i = end;
+                }
+                Some(b'*') => {
+                    let start = i - 1;
+                    let end = block_comment_end(src, i + 1)?;
+                    if collect_comments {
+                        comments.push(Comment {
+                            span: Span::from_usize(start, end),
+                            content_span: Span::from_usize(start + 2, end.saturating_sub(2)),
+                            kind: CommentKind::Block,
+                        });
+                    }
+                    i = end;
+                }
                 _ => {}
             },
             // A statement end: these were not type arguments.
@@ -524,6 +553,10 @@ pub struct Lexer<'s> {
     /// [`Lexer::open_jsx_tag`]).
     jsx_type_args_failed: bool,
     error: Option<Uncertainty>,
+    /// Whether comments are collected while lexing.
+    collect_comments: bool,
+    /// Comments seen so far, in source order (empty unless collected).
+    comments: Vec<Comment>,
     /// The lowest context depth reached since [`Lexer::reset_low_water`].
     low_water: usize,
     /// Dynamic trigger words: bit `min(len, 15)` of entry `first byte` (see
@@ -600,6 +633,8 @@ impl<'s> Lexer<'s> {
             jsx_failed: false,
             jsx_type_args_failed: false,
             error: None,
+            collect_comments: false,
+            comments: Vec::new(),
             low_water: 0,
             dyn_filter: None,
             #[cfg(not(test))]
@@ -686,6 +721,42 @@ impl<'s> Lexer<'s> {
     /// The first lexing problem, if any.
     pub fn take_error(&mut self) -> Option<Uncertainty> {
         self.error.take()
+    }
+
+    /// Collect comments as lexing proceeds ([`Lexer::take_comments`]).
+    pub(crate) fn collect_comments(&mut self) {
+        self.collect_comments = true;
+    }
+
+    /// Takes the collected comments, in source order.
+    pub(crate) fn take_comments(&mut self) -> Vec<Comment> {
+        std::mem::take(&mut self.comments)
+    }
+
+    /// Records a line comment `start..end` (the delimiter is `//`).
+    #[inline]
+    fn record_line_comment(&mut self, start: usize, end: usize) {
+        if self.collect_comments {
+            self.comments.push(Comment {
+                span: Span::from_usize(start, end),
+                content_span: Span::from_usize(start + 2, end),
+                kind: CommentKind::Line,
+            });
+        }
+    }
+
+    /// Records a block comment `start..end`; `closed` says whether the
+    /// closing `*/` is inside the span.
+    #[inline]
+    fn record_block_comment(&mut self, start: usize, end: usize, closed: bool) {
+        if self.collect_comments {
+            let content_end = if closed { end.saturating_sub(2) } else { end };
+            self.comments.push(Comment {
+                span: Span::from_usize(start, end),
+                content_span: Span::from_usize(start + 2, content_end),
+                kind: CommentKind::Block,
+            });
+        }
     }
 
     fn err(&mut self, start: usize, end: usize, what: &str) {
@@ -1099,7 +1170,9 @@ impl<'s> Lexer<'s> {
                 b'/' => match src.get(self.pos + 1) {
                     Some(b'/') => {
                         let start = self.pos;
-                        self.pos = line_terminator_at(src, start);
+                        let end = line_terminator_at(src, start);
+                        self.pos = end;
+                        self.record_line_comment(start, end);
                         // Only before any code: `last` is still the start-of-input marker.
                         if self.last == TokKind::Eof && src.get(start + 2) == Some(&b'/') {
                             return Some(Token {
@@ -1122,9 +1195,11 @@ impl<'s> Lexer<'s> {
                                     self.newline = true;
                                 }
                                 self.pos = end;
+                                self.record_block_comment(start, end, true);
                             }
                             None => {
                                 self.pos = src.len();
+                                self.record_block_comment(start, src.len(), false);
                                 self.err(start, src.len(), "unterminated block comment");
                             }
                         }
@@ -1940,8 +2015,13 @@ impl<'s> Lexer<'s> {
         if src.get(i) != Some(&b'<') {
             return;
         }
-        match jsx_type_args_end(src, i) {
-            Some(end) => self.pos = end,
+        match jsx_type_args_end(src, i, self.collect_comments) {
+            Some((end, comments)) => {
+                self.pos = end;
+                if self.collect_comments {
+                    self.comments.extend(comments);
+                }
+            }
             // Not type arguments. The scan may have read to the end of input, so it is not
             // tried again: the total work stays linear.
             None => self.jsx_type_args_failed = true,
@@ -1999,10 +2079,20 @@ impl<'s> Lexer<'s> {
                         return self.after_jsx_element(start);
                     }
                     Some(b'/') => {
-                        self.pos =
-                            memchr::memchr(b'\n', &src[start..]).map_or(src.len(), |i| start + i);
+                        let end = line_terminator_at(src, start);
+                        self.pos = end;
+                        self.record_line_comment(start, end);
                     }
-                    Some(b'*') => self.pos = block_comment_end(src, start + 2).unwrap_or(src.len()),
+                    Some(b'*') => match block_comment_end(src, start + 2) {
+                        Some(end) => {
+                            self.pos = end;
+                            self.record_block_comment(start, end, true);
+                        }
+                        None => {
+                            self.pos = src.len();
+                            self.record_block_comment(start, src.len(), false);
+                        }
+                    },
                     _ => {
                         self.pos += 1;
                         self.jsx_fail(start, "unexpected `/` in JSX tag");
