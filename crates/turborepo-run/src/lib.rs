@@ -51,7 +51,7 @@ pub struct RunBuilderInput {
 use turborepo_ci::Vendor;
 use turborepo_engine::{Built, Engine};
 pub use turborepo_env::EnvironmentVariableMap;
-use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
+use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_process::ProcessManager;
 use turborepo_query_api::{QueryTaskHash, QueryTaskId};
 use turborepo_repository::{
@@ -77,7 +77,7 @@ use turborepo_task_hash::{
 };
 use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_tui::{self as tui, TuiSender};
-use turborepo_turbo_json::TurboJson;
+use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
 use turborepo_types::{TaskDefinition, UIMode};
 use turborepo_ui::TerminalSink;
 
@@ -531,7 +531,7 @@ impl Run {
         .emit();
     }
 
-    pub fn turbo_json_loader(&self) -> &UnifiedTurboJsonLoader {
+    pub fn turbo_json_loader(&self) -> &TurboJsonLoader {
         &self.workspace.turbo_json_loader
     }
 

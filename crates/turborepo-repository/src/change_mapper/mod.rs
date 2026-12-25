@@ -6,13 +6,13 @@ use std::{
     hash::Hash,
 };
 
+use globwalk::{PatternSet, WalkError};
 pub use package::{
     DefaultPackageChangeMapper, DefaultPackageChangeMapperWithLockfile, Error,
     GlobalDepsPackageChangeMapper, PackageChangeMapper, PackageMapping,
 };
 use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
-use wax::Program;
 
 use crate::package_graph::{
     ChangedPackagesError, ExternalDependencyChange, PackageGraph, PackageName,
@@ -333,9 +333,9 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
         &self,
         changed_files: impl Iterator<Item = &'b AnchoredSystemPathBuf> + 'b,
     ) -> Result<HashSet<&'b AnchoredSystemPathBuf>, ChangeMapError> {
-        let matcher = wax::any(self.ignore_patterns.iter().map(|s| s.as_str()))?;
+        let matcher = PatternSet::new(&[] as &[String], &self.ignore_patterns).matcher()?;
         Ok(changed_files
-            .filter(move |f| !matcher.is_match(f.as_path()))
+            .filter(move |f| !matcher.is_excluded(f.to_unix().as_str()))
             .collect())
     }
 
@@ -450,7 +450,7 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
 #[derive(thiserror::Error, Debug)]
 pub enum ChangeMapError {
     #[error(transparent)]
-    Wax(#[from] wax::BuildError),
+    Glob(#[from] WalkError),
     #[error(transparent)]
     ChangedPackages(#[from] ChangedPackagesError),
 }
@@ -539,6 +539,42 @@ mod test {
             );
         }
         assert!(!is_default_global_file("packages/a/turbo.lock", true));
+    }
+
+    #[tokio::test]
+    async fn ignored_directory_hides_changes_under_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let graph = PackageGraph::builder(root, PackageJson::default())
+            .with_single_package_mode(true)
+            .with_package_manager(PackageManager::Npm)
+            .build()
+            .await
+            .unwrap();
+        let mapper = ChangeMapper::new(
+            &graph,
+            vec!["ignored".to_string()],
+            DefaultPackageChangeMapper::new(&graph),
+        );
+
+        let ignored = mapper
+            .changed_packages(
+                HashSet::from([AnchoredSystemPathBuf::from_raw("ignored/nested.txt").unwrap()]),
+                LockfileContents::Unchanged,
+            )
+            .unwrap();
+        assert_eq!(ignored, PackageChanges::Some(HashMap::new()));
+
+        let kept = mapper
+            .changed_packages(
+                HashSet::from([AnchoredSystemPathBuf::from_raw("kept.txt").unwrap()]),
+                LockfileContents::Unchanged,
+            )
+            .unwrap();
+        assert!(matches!(
+            kept,
+            PackageChanges::All(AllPackageChangeReason::GlobalDepsChanged { .. })
+        ));
     }
 
     #[test]

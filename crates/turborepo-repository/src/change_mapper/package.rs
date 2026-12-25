@@ -1,6 +1,6 @@
+use globwalk::WalkError;
 use thiserror::Error;
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
-use wax::BuildError;
 
 use crate::{
     change_mapper::{AllPackageChangeReason, PackageInclusionReason},
@@ -164,7 +164,7 @@ impl PackageChangeMapper for DefaultPackageChangeMapperWithLockfile {
 #[derive(Error, Debug)]
 pub enum Error {
     #[error(transparent)]
-    InvalidFilter(#[from] BuildError),
+    InvalidFilter(#[from] WalkError),
 }
 
 /// A package detector.
@@ -175,14 +175,14 @@ pub enum Error {
 /// which assumes that any changed file that is not in a package
 /// changes all packages. Since we have a list of global deps,
 /// we can check against that and avoid invalidating in unnecessary cases.
-pub struct GlobalDepsPackageChangeMapper<'a> {
+pub struct GlobalDepsPackageChangeMapper {
     base: DefaultPackageChangeMapperWithLockfile,
-    global_deps_matcher: GlobalDepsMatcher<'a>,
+    global_deps_matcher: GlobalDepsMatcher,
 }
 
-impl<'a> GlobalDepsPackageChangeMapper<'a> {
-    pub fn new(
-        pkg_dep_graph: &'a PackageGraph,
+impl GlobalDepsPackageChangeMapper {
+    pub fn new<'a>(
+        pkg_dep_graph: &PackageGraph,
         global_deps: impl Iterator<Item = &'a str>,
     ) -> Result<Self, Error> {
         let base = DefaultPackageChangeMapperWithLockfile::new(pkg_dep_graph);
@@ -195,13 +195,16 @@ impl<'a> GlobalDepsPackageChangeMapper<'a> {
     }
 }
 
-impl PackageChangeMapper for GlobalDepsPackageChangeMapper<'_> {
+impl PackageChangeMapper for GlobalDepsPackageChangeMapper {
     fn detect_package(&self, path: &AnchoredSystemPath) -> PackageMapping {
         // Configured global dependencies are part of every task's hash, so they
         // take precedence over package ownership and lockfile handling: a global
         // file inside a package, or a lockfile listed as global, still changes
         // every package.
-        if self.global_deps_matcher.is_match(path.clean().as_str()) {
+        if self
+            .global_deps_matcher
+            .is_match(path.clean().to_unix().as_str())
+        {
             return PackageMapping::All(AllPackageChangeReason::GlobalDepsChanged {
                 file: path.to_owned(),
             });
