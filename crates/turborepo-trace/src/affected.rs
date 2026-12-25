@@ -381,8 +381,9 @@ fn parse_changes(text: &str, root: &Path, bare: &mut Vec<String>) -> Result<Vec<
             } else {
                 ChangeKind::Deleted
             };
-            bare.push(p.to_owned());
-            out.push(Change::new(kind, p));
+            let change = Change::new(kind, p);
+            bare.push(change.path.clone());
+            out.push(change);
         }
     }
     Ok(out)
@@ -808,6 +809,234 @@ pub(crate) fn cmd_affected_for(
     }
 }
 
+/// The tracked diff computed while the graph refreshes: its changes, the
+/// parsed old and new sides of changed lockfiles, and git's tracked list for
+/// the untracked scan.
+struct TrackedDiff {
+    changes: Result<Vec<Change>>,
+    pre: lockdiff::PreParsed,
+    tracked_files: Option<Result<std::collections::HashSet<String>>>,
+}
+
+/// The tracked diff of the changes stage: git's diff against the base, the
+/// parsed old and new sides of changed lockfiles, and git's tracked list for
+/// the untracked scan.
+fn tracked_diff(root: &Path, git: &Git, prefetch_files: bool, stats: bool) -> TrackedDiff {
+    let t0 = Instant::now();
+    // The tracked list for the untracked scan, alongside the diff.
+    let (changes, tracked_files) = std::thread::scope(|s| {
+        let ls = prefetch_files.then(|| s.spawn(|| lockdiff::Git::tracked_files(root)));
+        let t = git.tracked_changes();
+        (
+            t,
+            ls.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))),
+        )
+    });
+    let t_diff = t0.elapsed();
+    let pre = match &changes {
+        Ok(t) => lockdiff::preparse(root, t, Some(git)),
+        Err(_) => Default::default(),
+    };
+    if stats {
+        turborepo_stdio::stderrln!(
+            "git diff {} ms, lockfile parse (old and new) {} ms",
+            t_diff.as_millis(),
+            (t0.elapsed() - t_diff).as_millis()
+        );
+    }
+    TrackedDiff {
+        changes,
+        pre,
+        tracked_files,
+    }
+}
+
+/// What the changes stage reads.
+struct ChangesInput<'a> {
+    root: &'a Path,
+    cwd: &'a Path,
+    loc: &'a GraphLoc,
+    graph: &'a Graph,
+    report: Option<&'a turborepo_trace_store::BuildReport>,
+    git: Option<&'a Git>,
+    tracked: Option<TrackedDiff>,
+    changed: &'a [String],
+    changed_from: &'a [String],
+    change_source: Option<&'a std::sync::Arc<dyn turborepo_trace_graph::ChangeSource>>,
+    cache_dirs: &'a [PathBuf],
+    steering: &'a [String],
+    no_steering: bool,
+}
+
+/// What the changes stage produces.
+struct ChangesOutput {
+    changes: Vec<Change>,
+    bare: std::collections::HashSet<String>,
+    pre: lockdiff::PreParsed,
+    steer: crate::steering::Steering,
+    steering_changes: Vec<Change>,
+}
+
+/// The changes stage: the changes a run evaluates, the paths whose status was
+/// not stated, the parsed lockfile sides, and the steering files among the
+/// changes.
+fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
+    let ChangesInput {
+        root,
+        cwd,
+        loc,
+        graph: g,
+        report,
+        git,
+        tracked,
+        changed,
+        changed_from,
+        change_source,
+        cache_dirs,
+        steering,
+        no_steering,
+    } = input;
+    // 1. Changes.
+    let mut changes: Vec<Change> = Vec::new();
+    // The paths that were given without a status (`--changed`, a plain line of
+    // `--changed-from`): the tool knows whether each is there now, and nothing
+    // about before (crate::dirchange::Origin).
+    let mut bare: Vec<String> = Vec::new();
+    for c in changed {
+        let rel = rel_to_root(root, cwd, c)
+            .with_context(|| format!("{c} is outside the graph root {}", root.display()))?;
+        let kind = if root.join(&rel).exists() {
+            ChangeKind::Modified
+        } else {
+            ChangeKind::Deleted
+        };
+        let change = Change::new(kind, rel);
+        bare.push(change.path.clone());
+        changes.push(change);
+    }
+    let mut stated: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for src in changed_from {
+        let mut plain = Vec::new();
+        let given = parse_changes(&read_input(src)?, root, &mut plain)?;
+        stated.extend(
+            given
+                .iter()
+                .filter(|c| !plain.contains(&c.path))
+                .map(|c| c.path.clone()),
+        );
+        bare.extend(plain);
+        changes.extend(given);
+    }
+    // (A path that some line gives with a status has that status.)
+    let bare: std::collections::HashSet<String> =
+        bare.into_iter().filter(|p| !stated.contains(p)).collect();
+    // The source's changes have their status, like `--changed-from` name-status
+    // lines.
+    if let Some(src) = change_source {
+        let list = src
+            .changes()
+            .map_err(|e| anyhow::anyhow!("{e}").context(DiffUnreadable))?;
+        if let Some(g) = git {
+            g.set_links_at_base(list.links_at_base);
+        }
+        changes.extend(list.changes);
+    }
+    // A path given without a status can't say "added": an existing path the graph
+    // has no node for may be new. Only as an addition does it match the
+    // listings that have no edge for it (a listing truncated at `--max-glob`, a
+    // listing resolved per test). (Whether its directory is new is another
+    // question, and one that a node does not answer: the refreshed graph has a
+    // node for a source file that is new. See crate::dirchange.)
+    for c in changes.iter_mut() {
+        if c.kind == ChangeKind::Modified
+            && bare.contains(&c.path)
+            && g.node_by_path(&c.path).is_none()
+        {
+            c.kind = ChangeKind::Added;
+        }
+    }
+    let mut pre = lockdiff::PreParsed::default();
+    if let (Some(gitx), Some(diff)) = (git, tracked) {
+        let TrackedDiff {
+            changes: tracked_changes,
+            pre: parsed,
+            tracked_files: ls,
+        } = diff;
+        changes = tracked_changes.map_err(|e| e.context(DiffUnreadable))?;
+        pre = parsed;
+        let walked = report.map(|r| (r.walked.as_slice(), r.walked_links.as_slice()));
+        // The graph directory is not part of the change set.
+        let (_, out_dir) = loc.resolve()?;
+        let out_rel = std::fs::canonicalize(&out_dir)
+            .unwrap_or(out_dir)
+            .strip_prefix(root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|p| !p.is_empty());
+        changes.extend(gitx.untracked_with(root, walked, out_rel.as_deref(), ls)?);
+        if let Some(p) = &out_rel {
+            let o = format!("{p}/");
+            changes.retain(|c| !c.path.starts_with(&o));
+        }
+    }
+    // The graph directory is not part of a source's changes either (an untracked
+    // `.turbotrace` is an added path to git), and neither are the entries of the
+    // host's cache directories: the command itself writes both (the graph, and
+    // the cache entry of the graph's transport) before the changes are read.
+    if change_source.is_some() {
+        let below = |dir: &Path| {
+            std::fs::canonicalize(dir)
+                .unwrap_or_else(|_| dir.to_path_buf())
+                .strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        };
+        let (_, out_dir) = loc.resolve()?;
+        if let Some(p) = below(&out_dir).filter(|p| !p.is_empty()) {
+            let o = format!("{p}/");
+            changes.retain(|c| !c.path.starts_with(&o));
+        }
+        // Only a file git does not track is one the command wrote: a file named
+        // like a cache entry that is tracked (in the index, in `HEAD` or at the
+        // base) is a file of the repository, and its change stays.
+        let mut entries: Vec<String> = Vec::new();
+        for dir in cache_dirs {
+            if let Some(p) = below(dir) {
+                let o = if p.is_empty() { p } else { format!("{p}/") };
+                entries.extend(
+                    changes
+                        .iter()
+                        .filter(|c| {
+                            c.kind == ChangeKind::Added
+                                && c.path
+                                    .strip_prefix(&o)
+                                    .is_some_and(|name| !name.contains('/') && is_cache_entry(name))
+                        })
+                        .map(|c| c.path.clone()),
+                );
+            }
+        }
+        if !entries.is_empty() {
+            let bases = git.map_or(&[][..], |g| g.bases.as_slice());
+            let written = untracked_among(root, &entries, bases);
+            changes.retain(|c| !written.contains(&c.path));
+        }
+    }
+    changes.extend(turbo_section_changes(root, &changes, git));
+    changes.sort();
+    changes.dedup();
+    // Repo steering files leave the change set (crate::steering).
+    let steer = crate::steering::Steering::new(steering, !no_steering)?;
+    let steering_changes = steer.of(&changes);
+    Ok(ChangesOutput {
+        changes,
+        bare,
+        pre,
+        steer,
+        steering_changes,
+    })
+}
+
 fn affected(
     mut cmd: AffectedCmd,
     out: &mut dyn Write,
@@ -862,59 +1091,15 @@ fn affected(
     let since_given = since;
     let since = git.as_ref().map(|g| g.rev.as_str());
 
-    // 1. Changes.
-    let mut changes: Vec<Change> = Vec::new();
-    // The paths that were given without a status (`--changed`, a plain line of
-    // `--changed-from`): the tool knows whether each is there now, and nothing
-    // about before (crate::dirchange::Origin).
-    let mut bare: Vec<String> = Vec::new();
-    let cwd = cwd()?;
-    for c in &cmd.changed {
-        let rel = rel_to_root(&root, &cwd, c)
-            .with_context(|| format!("{c} is outside the graph root {}", root.display()))?;
-        let kind = if root.join(&rel).exists() {
-            ChangeKind::Modified
-        } else {
-            ChangeKind::Deleted
-        };
-        bare.push(rel.clone());
-        changes.push(Change::new(kind, rel));
-    }
-    let mut stated: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for src in &cmd.changed_from {
-        let mut plain = Vec::new();
-        let given = parse_changes(&read_input(src)?, &root, &mut plain)?;
-        stated.extend(
-            given
-                .iter()
-                .filter(|c| !plain.contains(&c.path))
-                .map(|c| c.path.clone()),
-        );
-        bare.extend(plain);
-        changes.extend(given);
-    }
-    // (A path that some line gives with a status has that status.)
-    let bare: std::collections::HashSet<String> =
-        bare.into_iter().filter(|p| !stated.contains(p)).collect();
-    // The source's changes have their status, like `--changed-from` name-status
-    // lines.
-    if let Some(src) = &cmd.change_source {
-        let list = src
-            .changes()
-            .map_err(|e| anyhow::anyhow!("{e}").context(DiffUnreadable))?;
-        if let Some(g) = &git {
-            g.set_links_at_base(list.links_at_base);
-        }
-        changes.extend(list.changes);
-    }
     let explicit =
         !cmd.changed.is_empty() || !cmd.changed_from.is_empty() || cmd.change_source.is_some();
     if !explicit && git.is_none() {
         bail!("no changes: pass --changed, --changed-from or --since");
     }
+    let cwd = cwd()?;
 
-    // 2. Graph (refreshed while git computes the tracked diff), then untracked
-    //    files.
+    // 2. Graph (refreshed while git computes the tracked diff), then the changes
+    //    stage.
     // The git thread also parses changed lockfiles (old and new sides) ahead of
     // step 3.
     let root_ref = &root;
@@ -925,37 +1110,8 @@ fn affected(
     let (mut g, report, tracked) = std::thread::scope(|s| {
         let diff = (!explicit)
             .then(|| {
-                git.as_ref().map(|g| {
-                    s.spawn(move || {
-                        let t0 = Instant::now();
-                        // The tracked list for the untracked scan, alongside the diff.
-                        let ls = std::thread::scope(|s2| {
-                            let ls = prefetch_ls
-                                .then(|| s2.spawn(|| lockdiff::Git::tracked_files(root_ref)));
-                            let t = g.tracked_changes();
-                            (
-                                t,
-                                ls.map(|h| {
-                                    h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
-                                }),
-                            )
-                        });
-                        let (t, ls) = ls;
-                        let t_diff = t0.elapsed();
-                        let pre = match &t {
-                            Ok(t) => lockdiff::preparse(root_ref, t, Some(g)),
-                            Err(_) => Default::default(),
-                        };
-                        if stats {
-                            turborepo_stdio::stderrln!(
-                                "git diff {} ms, lockfile parse (old and new) {} ms",
-                                t_diff.as_millis(),
-                                (t0.elapsed() - t_diff).as_millis()
-                            );
-                        }
-                        (t, pre, ls)
-                    })
-                })
+                git.as_ref()
+                    .map(|g| s.spawn(move || tracked_diff(root_ref, g, prefetch_ls, stats)))
             })
             .flatten();
         let opened = open_graph(OpenGraph {
@@ -967,90 +1123,28 @@ fn affected(
         let tracked = diff.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
         opened.map(|OpenedGraph { graph, report }| (graph, report, tracked))
     })?;
-    // A path given without a status can't say "added": an existing path the graph
-    // has no node for may be new. Only as an addition does it match the
-    // listings that have no edge for it (a listing truncated at `--max-glob`, a
-    // listing resolved per test). (Whether its directory is new is another
-    // question, and one that a node does not answer: the refreshed graph has a
-    // node for a source file that is new. See crate::dirchange.)
-    for c in changes.iter_mut() {
-        if c.kind == ChangeKind::Modified
-            && bare.contains(&c.path)
-            && g.node_by_path(&c.path).is_none()
-        {
-            c.kind = ChangeKind::Added;
-        }
-    }
-    let mut pre = lockdiff::PreParsed::default();
-    if let (Some(gitx), Some((tracked, parsed, ls))) = (&git, tracked) {
-        changes = tracked.map_err(|e| e.context(DiffUnreadable))?;
-        pre = parsed;
-        let walked = report
-            .as_ref()
-            .map(|r| (r.walked.as_slice(), r.walked_links.as_slice()));
-        // The graph directory is not part of the change set.
-        let (_, out_dir) = cmd.loc.resolve()?;
-        let out_rel = std::fs::canonicalize(&out_dir)
-            .unwrap_or(out_dir)
-            .strip_prefix(&root)
-            .ok()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .filter(|p| !p.is_empty());
-        changes.extend(gitx.untracked_with(&root, walked, out_rel.as_deref(), ls)?);
-        if let Some(p) = &out_rel {
-            let o = format!("{p}/");
-            changes.retain(|c| !c.path.starts_with(&o));
-        }
-    }
-    // The graph directory is not part of a source's changes either (an untracked
-    // `.turbotrace` is an added path to git), and neither are the entries of the
-    // host's cache directories: the command itself writes both (the graph, and
-    // the cache entry of the graph's transport) before the changes are read.
-    if cmd.change_source.is_some() {
-        let below = |dir: &Path| {
-            std::fs::canonicalize(dir)
-                .unwrap_or_else(|_| dir.to_path_buf())
-                .strip_prefix(&root)
-                .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-        };
-        let (_, out_dir) = cmd.loc.resolve()?;
-        if let Some(p) = below(&out_dir).filter(|p| !p.is_empty()) {
-            let o = format!("{p}/");
-            changes.retain(|c| !c.path.starts_with(&o));
-        }
-        // Only a file git does not track is one the command wrote: a file named
-        // like a cache entry that is tracked (in the index, in `HEAD` or at the
-        // base) is a file of the repository, and its change stays.
-        let mut entries: Vec<String> = Vec::new();
-        for dir in &cmd.cache_dirs {
-            if let Some(p) = below(dir) {
-                let o = if p.is_empty() { p } else { format!("{p}/") };
-                entries.extend(
-                    changes
-                        .iter()
-                        .filter(|c| {
-                            c.kind == ChangeKind::Added
-                                && c.path
-                                    .strip_prefix(&o)
-                                    .is_some_and(|name| !name.contains('/') && is_cache_entry(name))
-                        })
-                        .map(|c| c.path.clone()),
-                );
-            }
-        }
-        if !entries.is_empty() {
-            let bases = git.as_ref().map_or(&[][..], |g| g.bases.as_slice());
-            let written = untracked_among(&root, &entries, bases);
-            changes.retain(|c| !written.contains(&c.path));
-        }
-    }
-    changes.extend(turbo_section_changes(&root, &changes, git.as_ref()));
-    changes.sort();
-    changes.dedup();
-    // Repo steering files leave the change set (crate::steering).
-    let steer = crate::steering::Steering::new(&cmd.steering, !cmd.no_steering)?;
-    let steering_changes = steer.of(&changes);
+    let stage = changes(ChangesInput {
+        root: &root,
+        cwd: &cwd,
+        loc: &cmd.loc,
+        graph: &g,
+        report: report.as_ref(),
+        git: git.as_ref(),
+        tracked,
+        changed: &cmd.changed,
+        changed_from: &cmd.changed_from,
+        change_source: cmd.change_source.as_ref(),
+        cache_dirs: &cmd.cache_dirs,
+        steering: &cmd.steering,
+        no_steering: cmd.no_steering,
+    })?;
+    let ChangesOutput {
+        changes,
+        bare,
+        pre,
+        steer,
+        steering_changes,
+    } = stage;
     let t_changes = t0.elapsed();
     turborepo_trace_core::timing::mark("affected: changes");
 
