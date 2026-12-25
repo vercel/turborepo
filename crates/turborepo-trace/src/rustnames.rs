@@ -8,6 +8,69 @@
 use turborepo_trace_graph::{Engine, GraphView, NodeId, NodeSet, RefKind};
 use turborepo_trace_store::Graph;
 
+/// An edit confined to `#[cfg(test)]` changes the unit-test build, not the
+/// library that downstream crates link. A reader of the file as data
+/// observes the bytes, however, so it starts an ordinary walk of its own.
+#[cfg(feature = "rust")]
+pub(crate) fn scope_test_edits<V: GraphView>(
+    root: &std::path::Path,
+    engine: &Engine<'_, V>,
+    base: &crate::lockdiff::Git,
+    changes: &mut turborepo_trace_graph::ChangeSet,
+) {
+    use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+    use turborepo_trace_graph::ChangeKind;
+    use turborepo_trace_lang_rust::names::only_test_module_changed;
+
+    let g = engine.graph();
+    let Some(read_base) = base.reader() else {
+        return;
+    };
+    let candidates: Vec<_> = changes
+        .files
+        .iter()
+        .filter(|c| c.kind == ChangeKind::Modified && c.path.ends_with(".rs"))
+        .map(|c| c.path.as_str())
+        .collect();
+    // Batch base reads; bound the number of source blobs held by the Git cache.
+    if candidates.len() > 64 {
+        return;
+    }
+    base.preload(&candidates);
+    for path in candidates {
+        let Some(n) = g.node_by_path(path) else {
+            continue;
+        };
+        let Ok(text) = read_regular_file_bounded(root.join(path), MAX_CONFIG_FILE_BYTES) else {
+            continue;
+        };
+        if !text.contains("#[cfg(test)]") {
+            continue;
+        }
+        let Some(old) = read_base(path).and_then(|bytes| String::from_utf8(bytes).ok()) else {
+            continue;
+        };
+        if old.len() as u64 > MAX_CONFIG_FILE_BYTES || !only_test_module_changed(&old, &text) {
+            continue;
+        }
+        // The source also records itself as a resolution input. Do not
+        // turn that same edit back into an ordinary whole-file seed.
+        changes.spared.push((path.to_owned(), vec![n]));
+        let (readers, attrs) = engine.reverse().neighbors(n);
+        for (&reader, attr) in readers.iter().zip(attrs) {
+            if !matches!(attr.kind(), RefKind::Mod | RefKind::Package) {
+                changes.seeds.push((
+                    NodeId(reader),
+                    turborepo_trace_graph::Cause::Modified {
+                        path: path.to_owned(),
+                    },
+                ));
+            }
+        }
+        changes.test_only.insert(n);
+    }
+}
+
 /// A test target compiles its own module tree with `cfg(test)`. A package
 /// dependency (including the same package's library) is compiled without it.
 pub(crate) fn target_modules<V: GraphView>(engine: &Engine<'_, V>, root: NodeId) -> NodeSet {
