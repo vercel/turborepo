@@ -2583,8 +2583,9 @@ fn test_root_javascript_dependency_change_does_not_affect_cargo_tasks() {
 /// nightly override. Use the same toolchain that built the tests.
 fn inferred_test_run(dir: &Path, args: &[&str]) -> std::process::Output {
     let toolchain = active_rustup_toolchain().expect("test toolchain is managed by rustup");
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     run_turbo_with_env(
-        dir,
+        &dir,
         args,
         &[("TURBO_SCM_BASE", "HEAD"), ("RUSTUP_TOOLCHAIN", &toolchain)],
     )
