@@ -17,7 +17,6 @@ use tokio::{
 use tracing::{debug, instrument, trace};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 use turborepo_config::resolve_turbo_config_path;
-use turborepo_engine::TaskNode;
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_repository_watcher::{
     PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait, WatchStack,
@@ -32,6 +31,7 @@ use turborepo_run::{
 use turborepo_run_cache::{OutputWatcher, OutputWatcherError};
 use turborepo_scope::target_selector::InvalidSelectorError;
 use turborepo_signals::{ShutdownReason, SignalHandler, SubscriberGuard, listeners::get_signal};
+use turborepo_task_graph::TaskNode;
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
@@ -389,7 +389,7 @@ struct ImpactedTasks {
 /// Keep task-input and package-aware stop decisions aligned with the partial
 /// RunBuilder rerun, without depending on a running watcher or child process.
 struct WatchTaskSelection<'a> {
-    engine: &'a turborepo_task_filter::Engine,
+    engine: &'a turborepo_task_filter::TaskGraph,
     graph: &'a PackageGraph,
     repo_root: &'a AbsoluteSystemPath,
     global_deps: &'a [String],
