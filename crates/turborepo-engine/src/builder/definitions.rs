@@ -16,8 +16,8 @@ use wax::Program;
 
 use super::EngineBuilder;
 use crate::{
-    BuilderError, MissingPackageTaskError, MissingRootTaskInTurboJsonError, TaskDefinitionResult,
-    TurboJsonLoader, loader::ChainLoaderAdapter,
+    BuilderError, MissingPackageTaskError, MissingRootTaskInTurboJsonError, TurboJsonLoader,
+    loader::ChainLoaderAdapter,
 };
 
 /// Memo key for resolved task definitions: the turbo.json chain (by
