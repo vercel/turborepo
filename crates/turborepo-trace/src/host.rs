@@ -1,6 +1,7 @@
 //! The implementation of [`RepoModel`] over Turborepo's loaders.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     path::{Path, PathBuf},
@@ -113,6 +114,7 @@ struct SelectorScope {
     identity: PackageName,
     bare: String,
     qualified: Option<String>,
+    rel: String,
 }
 
 impl SelectorScope {
@@ -333,6 +335,7 @@ impl DiskModel {
                     identity: s.identity.clone(),
                     bare: s.bare.clone(),
                     qualified: s.qualified.clone(),
+                    rel: s.rel.clone(),
                 });
             }
         }
@@ -347,6 +350,7 @@ impl DiskModel {
                     identity,
                     bare: name,
                     qualified: None,
+                    rel: rel.clone(),
                 });
                 covered.insert(rel);
             }
@@ -358,6 +362,7 @@ impl DiskModel {
                 identity: s.identity.clone(),
                 bare: s.bare.clone(),
                 qualified: s.qualified.clone(),
+                rel: s.rel.clone(),
             });
         }
         let reader = TurboJsonReader::new(abs_root);
@@ -549,12 +554,14 @@ fn path_to_root(rel: &str) -> String {
 
 struct LoaderChain<'a> {
     state: &'a LoaderState,
+    visited: &'a RefCell<BTreeSet<PackageName>>,
 }
 
 impl<'a> ChainLoader<'a> for LoaderChain<'a> {
     type Error = TraceLoaderError;
 
     fn load(&self, package: &PackageName) -> Result<Option<&'a TurboJson>, Self::Error> {
+        self.visited.borrow_mut().insert(package.clone());
         if let Some(config) = self.state.prepared(package) {
             return match config {
                 LoadedConfig::Missing => Ok(None),
@@ -785,15 +792,23 @@ impl DiskModel {
         } else {
             primary.identity.clone()
         };
-        let resolver = ConfigResolver::new(LoaderChain { state: &state }, Validator::new());
+        let visited = RefCell::new(BTreeSet::new());
+        let resolver = ConfigResolver::new(
+            LoaderChain {
+                state: &state,
+                visited: &visited,
+            },
+            Validator::new(),
+        );
         let chain = match resolver.chain(&package) {
             Ok(chain) => chain,
             Err(e) => {
                 let mut files = root_files;
                 // Chain resolution may have read or probed extended configs in
-                // other packages before failing; keep every covered package's
-                // config probes as observations so creating or repairing one
-                // invalidates the cached error.
+                // other packages before failing; keep those packages' config
+                // probes as observations so creating or repairing one
+                // invalidates the cached error without retaining every
+                // workspace package for every failure.
                 let mut probe = |rel: &str| {
                     let dir = if rel == "." || rel.is_empty() {
                         root.to_path_buf()
@@ -804,8 +819,10 @@ impl DiskModel {
                         files.push(dir.join(name));
                     }
                 };
-                for rel in &state.covered {
-                    probe(rel);
+                for pkg in visited.borrow().iter() {
+                    if let Some(scope) = state.selectors.scope_for(pkg) {
+                        probe(&scope.rel);
+                    }
                 }
                 probe(query.rel);
                 files.sort();
