@@ -16,6 +16,10 @@ use turborepo_scope::{GitChangeDetector, ScopeChangeDetector, Selection, filter:
 use turborepo_turbo_json::TurboJson;
 use turborepo_types::{FilterMode, ScopeOpts};
 
+#[expect(
+    clippy::result_large_err,
+    reason = "scope resolution returns turborepo-scope's resolution error"
+)]
 pub fn change_detector<'a>(
     opts: &'a ScopeOpts,
     selection: &Selection,
@@ -74,6 +78,10 @@ pub(crate) fn has_committed_setup_lock(
             .unwrap_or(false)
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "scope resolution returns turborepo-scope's resolution error"
+)]
 pub fn resolve_packages_with_change_detector<T: GitChangeDetector>(
     selection: &Selection,
     turbo_root: &AbsoluteSystemPath,

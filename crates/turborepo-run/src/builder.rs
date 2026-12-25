@@ -1025,7 +1025,7 @@ impl RunBuilder {
             match MicrofrontendsConfigs::from_disk(&self.repo_root, &pkg_dep_graph) {
                 Ok(configs) => configs,
                 Err(err) => {
-                    return Err(Error::MicroFrontends(err));
+                    return Err(err.into());
                 }
             }
         };
@@ -2421,10 +2421,14 @@ mod origins_match_tests {
         };
 
         assert!(matches!(
-            error,
-            Error::Scope(ResolutionError::InvalidSelector(
-                turborepo_scope::InvalidSelectorError::EmptyTag
-            ))
+            &error,
+            Error::Graph(crate::GraphError::Scope(scope))
+                if matches!(
+                    scope.as_ref(),
+                    ResolutionError::InvalidSelector(
+                        turborepo_scope::InvalidSelectorError::EmptyTag
+                    )
+                )
         ));
     }
 
