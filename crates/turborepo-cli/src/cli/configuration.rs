@@ -5,7 +5,8 @@ use turborepo_turbo_json::RootConfig;
 
 use super::Args;
 use crate::config::{
-    ConfigurationOptions, Error as ConfigError, resolve_configuration_with_overrides_and_root,
+    ConfigLayer, Error as ConfigError, ResolvedConfig,
+    resolve_configuration_with_overrides_and_root,
 };
 
 /// The run flags whose values the resolved configuration reads, bare of the
@@ -32,8 +33,8 @@ pub(crate) const CONFIGURATION_FLAGS: &[&str] = &[
 ];
 
 /// Converts CLI args into the top-precedence configuration override layer.
-pub(crate) fn cli_overrides_from_args(args: &Args) -> Result<ConfigurationOptions, ConfigError> {
-    Ok(ConfigurationOptions {
+pub(crate) fn cli_overrides_from_args(args: &Args) -> Result<ConfigLayer, ConfigError> {
+    Ok(ConfigLayer {
         api_url: args.api.clone(),
         login_url: args.login.clone(),
         team_slug: args.team.clone(),
@@ -95,7 +96,7 @@ pub(crate) fn resolve_configuration_from_args(
     repo_root: &AbsoluteSystemPath,
     args: &Args,
     env: &crate::Env,
-) -> Result<ConfigurationOptions, ConfigError> {
+) -> Result<ResolvedConfig, ConfigError> {
     resolve_configuration_from_args_and_root(repo_root, args, env).map(|(config, _)| config)
 }
 
@@ -106,7 +107,7 @@ pub(crate) fn resolve_configuration_from_args_and_root(
     repo_root: &AbsoluteSystemPath,
     args: &Args,
     env: &crate::Env,
-) -> Result<(ConfigurationOptions, Option<RootConfig>), ConfigError> {
+) -> Result<(ResolvedConfig, Option<RootConfig>), ConfigError> {
     let overrides = cli_overrides_from_args(args)?;
     let (environment, file_inputs) = crate::cli::configuration_inputs(env)?;
     let (config, root_config) = resolve_configuration_with_overrides_and_root(

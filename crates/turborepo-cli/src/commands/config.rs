@@ -5,7 +5,7 @@ use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_turbo_json::RootConfig;
 use turborepo_types::{EnvMode, UIMode};
 
-use crate::{cli, config::ConfigurationOptions};
+use crate::{cli, config::ResolvedConfig};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,7 +34,7 @@ struct ConfigOutput<'a> {
 
 pub async fn run(
     repo_root: AbsoluteSystemPathBuf,
-    config: &ConfigurationOptions,
+    config: &ResolvedConfig,
     root_config: Option<&RootConfig>,
 ) -> Result<(), cli::Error> {
     let future_flags = root_config
@@ -68,12 +68,12 @@ pub async fn run(
             enabled: config.enabled(),
             ui: config.ui(),
             package_manager,
-            daemon: config.daemon,
+            daemon: config.configured_daemon(),
             env_mode: config.env_mode(),
             scm_base: config.scm_base(),
             scm_head: config.scm_head(),
             cache_dir: config.cache_dir(),
-            concurrency: config.concurrency.as_deref()
+            concurrency: config.configured_concurrency()
         })?
     );
     Ok(())
@@ -118,7 +118,7 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(root_config.unwrap().path, custom);
         assert!(flags.experimental_cargo_workspaces);
-        assert_eq!(config.daemon, Some(false));
+        assert_eq!(config.configured_daemon(), Some(false));
     }
 
     #[test]

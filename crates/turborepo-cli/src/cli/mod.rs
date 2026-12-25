@@ -6,7 +6,7 @@ use tracing::{debug, error, log::warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::SharedHttpClient;
 use turborepo_build_info::TurboState;
-use turborepo_config::{ConfigurationFileInputs, ConfigurationOptions};
+use turborepo_config::{ConfigurationFileInputs, ResolvedConfig};
 use turborepo_repository::inference::{RepoMode, RepoState};
 use turborepo_shim::Handoff;
 use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
@@ -210,7 +210,7 @@ fn should_maintain_agent_guidance(
 
 /// The configuration resolved once per invocation and shared by its consumers.
 struct ResolvedConfiguration {
-    config: ConfigurationOptions,
+    config: ResolvedConfig,
     root_config: Option<RootConfig>,
 }
 
