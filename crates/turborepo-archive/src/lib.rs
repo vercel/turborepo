@@ -501,6 +501,7 @@ impl Tree {
                     return Err(Error::LimitExceeded);
                 }
                 if is_dir {
+                    #[allow(unused_mut)]
                     let mut dir = fs::DirBuilder::new();
                     #[cfg(unix)]
                     dir.mode(0o700);

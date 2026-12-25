@@ -695,7 +695,14 @@ fn archive_source(
         })
     } else if path_info.is_symlink() {
         ensure_windows_parent_is_under_anchor(&anchor.real_path, &source_path)?;
-        let target = source_path.read_link()?.into_unix();
+        let target = source_path
+            .read_link()
+            .map_err(|source| Error::IO {
+                operation: "archive_source",
+                source,
+                backtrace: Backtrace::capture(),
+            })?
+            .into_unix();
         let header = CacheWriter::create_header(&path_info)?;
         Ok(ArchiveSource::Symlink { target, header })
     } else {
