@@ -61,7 +61,7 @@ fn installed_client_links_its_opaque_node() {
         root: r.clone(),
         members: crate::support::members(&r),
         out: Some(out.clone()),
-        externals: Externals::Opaque,
+        externals: Externals::Stop,
         threads: 2,
         ..Default::default()
     };

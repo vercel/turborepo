@@ -35,7 +35,7 @@ fn opts(root: &Path, out: &Path) -> GraphOptions {
         root: root.to_path_buf(),
         members: crate::support::members(root),
         out: Some(out.to_path_buf()),
-        externals: Externals::Opaque,
+        externals: Externals::Stop,
         threads: 2,
         ..Default::default()
     }

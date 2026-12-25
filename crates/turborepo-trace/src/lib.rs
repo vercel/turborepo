@@ -96,10 +96,12 @@ impl From<u8> for ExitCode {
 pub mod commands {
     use std::io::Write;
 
+    pub use turborepo_trace_core::Externals;
+
     use crate::{Error, ExitCode};
     pub use crate::{
         affected::{AffectedCmd, AffectedFormat, HarnessOptions, OnUncertain},
-        graph::{BuildCmd, BuildOpts, GraphExternals, GraphLoc},
+        graph::{BuildCmd, BuildOpts, GraphLoc},
         langs::LangArgs,
         lint::{LintCmd, LintFormat},
         selection::Mode,

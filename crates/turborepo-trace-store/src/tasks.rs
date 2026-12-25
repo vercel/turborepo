@@ -37,8 +37,8 @@ use std::{
 };
 
 use turborepo_trace_core::{
-    AnalyzedEdge, Edge, FileAnalysis, Phase, RefFlags, RefKind, Span, Target, Tracer, Uncertainty,
-    UncertaintyKind,
+    AnalyzedEdge, Edge, EdgeMark, FileAnalysis, Phase, RefFlags, RefKind, Span, Target, Tracer,
+    Uncertainty, UncertaintyKind,
     glob::{Glob, is_glob, matches},
     record::{self, Observations},
 };
@@ -275,6 +275,7 @@ impl<'a> Tasks<'a> {
                 flags: RefFlags::empty(),
                 span: Span::DUMMY,
                 spec: spec.into(),
+                mark: EdgeMark::None,
                 request: None,
                 uncertainty,
             },
@@ -304,8 +305,8 @@ impl<'a> Tasks<'a> {
     }
 
     /// The paths to look up for a path that a task names (an entry, an input, a
-    /// config), each with the specifier of its edge when it is not the path
-    /// itself:
+    /// config), each with the reading label of its edge when it is not the
+    /// path itself:
     ///
     /// - an absolute path that a command of the task writes out (`written`,
     ///   [`turborepo_trace_tasks::spec::TaskSpec::written`]): the files of the
@@ -328,11 +329,7 @@ impl<'a> Tasks<'a> {
                 .readings
                 .into_iter()
                 .map(|e| {
-                    let label = format!(
-                        "{}{}",
-                        turborepo_trace_core::output::ELSEWHERE_PREFIX,
-                        e.sentence(text, &e.rel)
-                    );
+                    let label = e.sentence(text, &e.rel);
                     (self.repo.join(&e.rel), Some(label))
                 })
                 .collect();
@@ -859,14 +856,14 @@ impl<'a> Tasks<'a> {
                     for (p, reading) in named.paths {
                         if self.tracer.fs().exists(&p) {
                             let id = self.tracer.intern(&p);
-                            edges.push(self.edge(
-                                &path,
-                                RefKind::Import,
-                                reading.unwrap_or_else(|| format!("entry {}", self.display(&p))),
-                                vec![id],
-                                Vec::new(),
-                                None,
-                            ));
+                            let (spec, mark) = match reading {
+                                Some(reading) => (reading, EdgeMark::Elsewhere),
+                                None => (format!("entry {}", self.display(&p)), EdgeMark::None),
+                            };
+                            let mut e =
+                                self.edge(&path, RefKind::Import, spec, vec![id], Vec::new(), None);
+                            e.edge.mark = mark;
+                            edges.push(e);
                         } else {
                             obs.missing.push(p);
                         }
@@ -893,14 +890,13 @@ impl<'a> Tasks<'a> {
                     for (p, reading) in named.paths {
                         if self.tracer.fs().exists(&p) {
                             let id = self.tracer.intern(&p);
-                            let e = self.edge(
-                                &path,
-                                RefKind::FsRead,
-                                reading.unwrap_or_else(|| format!("input {}", self.display(&p))),
-                                vec![id],
-                                Vec::new(),
-                                None,
-                            );
+                            let (spec, mark) = match reading {
+                                Some(reading) => (reading, EdgeMark::Elsewhere),
+                                None => (format!("input {}", self.display(&p)), EdgeMark::None),
+                            };
+                            let mut e =
+                                self.edge(&path, RefKind::FsRead, spec, vec![id], Vec::new(), None);
+                            e.edge.mark = mark;
                             // A file the task only reads: a data edge, unless another
                             // command also runs or copies it (then it is an entry or a
                             // plain input too).

@@ -45,8 +45,8 @@ use std::{
 };
 
 use turborepo_trace_core::{
-    AnalyzedEdge, Edge, FileAnalysis, FileId, Fsx, Phase, RefFlags, RefKind, Span, Target, Tracer,
-    Uncertainty, fsx,
+    AnalyzedEdge, Edge, EdgeMark, FileAnalysis, FileId, Fsx, Phase, RefFlags, RefKind, Span,
+    Target, Tracer, Uncertainty, fsx,
     record::{self, Observations},
 };
 use turborepo_trace_frameworks::{
@@ -2088,6 +2088,7 @@ impl<'a> Fw<'a> {
                     },
                     span: Span::DUMMY,
                     spec: e.spec.into(),
+                    mark: EdgeMark::None,
                     request: e.request.map(Into::into),
                     uncertainty: e.uncertainty,
                 },
@@ -2116,6 +2117,7 @@ impl<'a> Fw<'a> {
                     flags: RefFlags::empty(),
                     span: Span::DUMMY,
                     spec: format!("framework: {}", u.detail).into(),
+                    mark: EdgeMark::None,
                     request: None,
                     uncertainty: Some(u),
                 },
@@ -2607,6 +2609,7 @@ mod tests {
                     flags: RefFlags::empty(),
                     span: Span::new(0, 1),
                     spec: spec.into(),
+                    mark: EdgeMark::None,
                     request: None,
                     uncertainty: None,
                 },
@@ -2628,6 +2631,7 @@ mod tests {
                 flags: RefFlags::empty(),
                 span: Span::DUMMY,
                 spec: "prisma: schema.prisma".into(),
+                mark: EdgeMark::None,
                 request: None,
                 uncertainty: None,
             },

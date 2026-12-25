@@ -6,7 +6,7 @@
 
 use turborepo_trace_graph::{
     AffectedOptions, ChangeKind, ChangeSet, Disposition, Effect, Engine, GraphView, MemGraph,
-    NodeSet, Origin, RefKind, UncertaintyKind, Verdict,
+    NodeSet, Origin, ReadAssumption, RefKind, UncertaintyKind, Verdict,
 };
 
 /// One test per uncertain module:
@@ -200,5 +200,47 @@ fn strict_counts_everything() {
             "test/paramload.test.ts",
             "test/unresolved.test.ts"
         ]
+    );
+}
+
+/// The temporary and mount read policies read the typed assumption field, not
+/// the English sentence a reader sees in `detail`.
+#[test]
+fn read_assumptions_are_typed_not_matched_in_detail() {
+    let mut b = MemGraph::builder();
+    let typed = b.file("src/typed.ts");
+    let text_only = b.file("src/text_only.ts");
+    b.uncertainty(
+        typed,
+        UncertaintyKind::GeneratedFile,
+        1,
+        "detail without the sentence",
+    )
+    .uncertainty_assumption(ReadAssumption::Temp);
+    let text_detail = format!("/tmp/x {}", ReadAssumption::Temp.note());
+    b.uncertainty(text_only, UncertaintyKind::GeneratedFile, 2, &text_detail);
+    let g = b.build().unwrap();
+    let u = |path: &str| {
+        let n = g.node_by_path(path).unwrap();
+        g.uncertainties(n).next().unwrap()
+    };
+    let default = AffectedOptions::default();
+    assert_eq!(
+        default.disposition(&u("src/typed.ts"), Some("js")),
+        Disposition::Ignored
+    );
+    let open_temp = default.clone().temp_reads(false);
+    assert_eq!(
+        open_temp.disposition(&u("src/typed.ts"), Some("js")),
+        Disposition::Open
+    );
+    assert_eq!(
+        open_temp.disposition(&u("src/text_only.ts"), Some("js")),
+        Disposition::Ignored
+    );
+    let open_mount = default.mount_reads(false);
+    assert_eq!(
+        open_mount.disposition(&u("src/typed.ts"), Some("js")),
+        Disposition::Ignored
     );
 }

@@ -669,6 +669,7 @@ fn mapper_edges_read_what_the_import_reads() {
         line: 0,
         span: None,
         specifier: Some("vitest:resolve.alias foo -> bar -> /r/index.ts"),
+        mark: crate::vocab::EdgeMark::None,
         request: Some("foo -> bar"),
     };
     assert_eq!(crate::barrel::aliased_edge(&structured), Some("foo -> bar"));
@@ -682,6 +683,7 @@ fn hops() {
         line: 0,
         span: None,
         specifier: spec,
+        mark: crate::vocab::EdgeMark::None,
         request: None,
     };
     assert_eq!(hop("a.ts", &e(RefKind::Import, Some("./b"))), Hop::Load);
@@ -770,6 +772,7 @@ fn hops() {
         line: 0,
         span: None,
         specifier: Some("vitest:resolve.alias ./types.ts -> /repo/types.ts"),
+        mark: crate::vocab::EdgeMark::None,
         request: Some("./types.ts?raw"),
     };
     assert_eq!(hop("a.ts", &raw_request), Hop::Data);

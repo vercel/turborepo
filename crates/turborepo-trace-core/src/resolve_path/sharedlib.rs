@@ -4,7 +4,7 @@
 //! its package root (`*.so`, `*.so.*`, and `*.dylib` on macOS, `*.dll` on
 //! Windows; see [`turborepo_trace_core::platform::is_sharedlib_for`]), ignoring
 //! nested [`AssetRules::skip_dirs`]. The edge has kind [`RefKind::SharedLib`]
-//! and a spec `special-case sharedlib: <package>`.
+//! and a special-case spec `sharedlib: <package>`.
 //!
 //! ```ignore
 //! let libs = SharedLibs::new(&cx.options.platform(), RULES);
@@ -22,7 +22,7 @@ use std::{
 use crate::{
     ExtraEdge, FileId, Memo, RefKind, ResolveCx, Span, Target, Uncertainty, UncertaintyKind,
     platform::{Os, Platform, is_sharedlib_for},
-    resolve_path::assets::{AssetRules, GlobOut, special_spec},
+    resolve_path::assets::{AssetRules, GlobOut},
 };
 
 /// Whether `path` is a native binary whose package may ship shared libraries: a
@@ -110,14 +110,14 @@ impl SharedLibs {
         if g.matches.is_empty() {
             return None;
         }
-        let mut e = ExtraEdge::new(
+        let mut e = ExtraEdge::special_case(
             RefKind::SharedLib,
             Target::Glob {
                 pattern: g.pattern.clone().into(),
                 matches: g.matches.iter().map(|m| cx.intern(m)).collect(),
                 truncated: g.truncated,
             },
-            special_spec(format!("sharedlib: {name}")),
+            format!("sharedlib: {name}"),
         );
         if g.truncated {
             e = e.with_uncertainty(Uncertainty::new(

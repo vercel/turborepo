@@ -44,8 +44,8 @@ use std::{
 
 use serde::Serialize;
 
-use super::{SPECIAL_CASE_PREFIX, package_of};
-use crate::{FileId, Target, Trace, Uncertainty, lexkit::LineIndex};
+use super::package_of;
+use crate::{EdgeMark, FileId, Target, Trace, Uncertainty, lexkit::LineIndex};
 
 /// Schema version of the `json` format.
 pub const JSON_SCHEMA_VERSION: u32 = 1;
@@ -485,7 +485,7 @@ fn json_edge(trace: &Trace, e: &crate::Edge, lines: &mut Lines) -> JsonEdge {
         kind: e.kind.as_str(),
         phase: e.phase.as_str(),
         flags: e.flags.names().collect(),
-        spec: e.spec.to_string(),
+        spec: e.display_spec().into_owned(),
         span: [e.span.start, e.span.end],
         line: lines.line_col(trace, e.from, e.span.start).0,
         target: json_target(trace, &e.to),
@@ -508,7 +508,7 @@ fn json_uncertainty(
             .unwrap_or_default(),
         kind: u.kind.as_str(),
         detail: u.detail.to_string(),
-        spec: edge.map(|e| e.spec.to_string()),
+        spec: edge.map(|e| e.display_spec().into_owned()),
         span: [u.span.start, u.span.end],
         line,
         col,
@@ -796,11 +796,11 @@ pub fn write_summary(trace: &Trace, w: &mut dyn Write) -> io::Result<()> {
 
     // Special-case hits: spec -> (files, first referencing file).
     let mut special: BTreeMap<&str, (std::collections::BTreeSet<FileId>, String)> = BTreeMap::new();
-    let mut probes: Vec<(String, u32, u32, &str)> = Vec::new();
+    let mut probes: Vec<(String, u32, u32, String)> = Vec::new();
     for e in trace.edges() {
-        if let Some(rest) = e.spec.strip_prefix(SPECIAL_CASE_PREFIX) {
+        if e.mark == EdgeMark::SpecialCase {
             let entry = special
-                .entry(rest)
+                .entry(&*e.spec)
                 .or_insert_with(|| (Default::default(), pid(e.from)));
             match &e.to {
                 Target::File(id) | Target::Dir(id) => {
@@ -814,7 +814,7 @@ pub fn write_summary(trace: &Trace, w: &mut dyn Write) -> io::Result<()> {
                 .locate(trace, e.from, e.span.start)
                 .map(|(l, c, _)| (l, c))
                 .unwrap_or((0, 0));
-            probes.push((pid(e.from), line, col, &e.spec));
+            probes.push((pid(e.from), line, col, e.display_spec().into_owned()));
         }
     }
     if !special.is_empty() {
@@ -866,10 +866,11 @@ pub fn write_summary(trace: &Trace, w: &mut dyn Write) -> io::Result<()> {
                     .names()
                     .filter(|f| *f == "optional" || *f == "conditional")
                     .collect();
+                let spec = e.display_spec();
                 if flags.is_empty() {
-                    e.spec.to_string()
+                    spec.into_owned()
                 } else {
-                    format!("{} [{}]", e.spec, flags.join(", "))
+                    format!("{} [{}]", spec, flags.join(", "))
                 }
             })
             .unwrap_or_default();

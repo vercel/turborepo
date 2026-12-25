@@ -66,7 +66,7 @@ use std::{
     sync::Arc,
 };
 
-pub use build::{BuildReport, Externals, build};
+pub use build::{BuildReport, build};
 pub use compose::{
     Graph, Kept, LoadStats,
     bind::{BoundDep, BoundStats, BoundTarget, ClosedSite, ClosedTable},
@@ -76,6 +76,7 @@ pub use compose::{
     hints::{Hint, Hints, Loads, OTHER_TABLES},
 };
 pub use manifest::Manifest;
+pub use turborepo_trace_core::Externals;
 
 /// The default name of a graph directory. A directory of this name is never
 /// part of the analyzed tree, whichever build it belongs to: the walk does not
@@ -185,7 +186,7 @@ impl Default for GraphOptions {
             root: PathBuf::from("."),
             out: None,
             cache_dir: None,
-            externals: Externals::Opaque,
+            externals: Externals::Stop,
             conditions: Vec::new(),
             all_conditions: false,
             target: None,

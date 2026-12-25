@@ -194,7 +194,7 @@ impl Trace {
                 e.span,
                 e.kind,
                 target_key(&e.to, &key_path),
-                e.spec.clone(),
+                e.display_spec().into_owned(),
             )
         });
         // Normalize glob match order by path as well.

@@ -892,6 +892,7 @@ impl<G: GraphView> GraphView for Patched<'_, G> {
                 line: 0,
                 span: None,
                 specifier: Some(self.strings[l as usize].as_str()),
+                mark: crate::vocab::EdgeMark::None,
                 request: None,
             }))
     }
@@ -926,6 +927,7 @@ impl<G: GraphView> GraphView for Patched<'_, G> {
                 line: a.line,
                 span: None,
                 detail: a.detail.as_str(),
+                assumption: None,
                 scope: None,
                 effect: a.effect,
                 origin: a.origin,

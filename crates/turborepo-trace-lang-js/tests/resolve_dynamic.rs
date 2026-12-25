@@ -667,7 +667,8 @@ fn why_explains_special_case_files() {
     let WhyVia::Edge(e) = last.via else {
         panic!("edge expected")
     };
-    assert!(e.spec.starts_with("special-case sharp"), "{}", e.spec);
+    assert_eq!(e.mark, turborepo_trace_core::EdgeMark::SpecialCase);
+    assert!(e.spec.starts_with("sharp"), "{}", e.spec);
     assert!(matches!(e.kind, RefKind::Asset | RefKind::SharedLib));
     let lib = run
         .root

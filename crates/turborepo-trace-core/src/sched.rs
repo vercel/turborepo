@@ -4,8 +4,8 @@
 use std::{collections::HashSet, path::Path, sync::Arc};
 
 use crate::{
-    Edge, FileId, RawRef, RefFlags, RefKind, ResolveCx, Target, Uncertainty, UncertaintyKind,
-    trace::Shared,
+    Edge, EdgeMark, FileId, RawRef, RefFlags, RefKind, ResolveCx, Target, Uncertainty,
+    UncertaintyKind, trace::Shared,
 };
 
 #[cfg(feature = "trace-mode")]
@@ -104,6 +104,7 @@ impl Shared {
                     flags: r.flags,
                     span: r.span,
                     spec: spec.clone(),
+                    mark: EdgeMark::None,
                     request: None,
                     uncertainty: Some(u),
                 });
@@ -117,6 +118,7 @@ impl Shared {
                     flags: r.flags,
                     span: r.span,
                     spec: spec.clone(),
+                    mark: EdgeMark::None,
                     request: None,
                     uncertainty: uncertainty.clone(),
                 });
@@ -131,6 +133,7 @@ impl Shared {
                         flags: RefFlags::empty(),
                         span: r.span,
                         spec: spec.clone(),
+                        mark: EdgeMark::None,
                         request: None,
                         uncertainty: None,
                     });
@@ -160,6 +163,7 @@ impl Shared {
                     flags: r.flags | x.flags,
                     span: r.span,
                     spec: x.spec,
+                    mark: x.mark,
                     request: None,
                     uncertainty: x.uncertainty,
                 });
@@ -202,6 +206,7 @@ impl Shared {
                 flags: x.flags,
                 span: crate::Span::DUMMY,
                 spec: x.spec,
+                mark: x.mark,
                 request: None,
                 uncertainty: x.uncertainty,
             });

@@ -3,8 +3,8 @@
 use std::{borrow::Cow, collections::HashSet, path::Path, sync::Mutex};
 
 use turborepo_trace_core::{
-    Base, CachedExtraction, LangId, Origin, Part, Phase, RawRef, RefFlags, RefKind, Span,
-    Specifier, Tracer, Uncertainty, UncertaintyKind,
+    Base, CachedExtraction, EdgeMark, LangId, Origin, Part, Phase, RawRef, ReadAssumption,
+    RefFlags, RefKind, Span, Specifier, Tracer, Uncertainty, UncertaintyKind,
 };
 use turborepo_trace_graph as q;
 
@@ -77,6 +77,44 @@ pub fn edge_attr(kind: RefKind, phase: Phase, flags: RefFlags) -> u16 {
     attr.0
 }
 
+/// Every edge mark, in a fixed order (the index stored in shards).
+pub const EDGE_MARKS: [EdgeMark; 3] = EdgeMark::ALL;
+
+/// The stored index of an edge mark.
+#[allow(clippy::expect_used)]
+pub fn edge_mark_index(mark: EdgeMark) -> u8 {
+    EDGE_MARKS
+        .iter()
+        .position(|m| *m == mark)
+        .expect("listed edge mark") as u8
+}
+
+/// The edge mark of a stored index.
+pub fn query_edge_mark(i: u8) -> EdgeMark {
+    EDGE_MARKS.get(i as usize).copied().unwrap_or_default()
+}
+
+/// Every read assumption, with `None` first (the index stored in shards).
+pub const READ_ASSUMPTIONS: [Option<ReadAssumption>; 3] = [
+    None,
+    Some(ReadAssumption::Temp),
+    Some(ReadAssumption::Mount),
+];
+
+/// The stored index of a read assumption.
+#[allow(clippy::expect_used)]
+pub fn assumption_index(assumption: Option<ReadAssumption>) -> u8 {
+    READ_ASSUMPTIONS
+        .iter()
+        .position(|a| *a == assumption)
+        .expect("listed read assumption") as u8
+}
+
+/// The read assumption of a stored index.
+pub fn query_assumption(i: u8) -> Option<ReadAssumption> {
+    READ_ASSUMPTIONS.get(i as usize).copied().flatten()
+}
+
 /// An uncertainty record with a line.
 pub fn unc_rec(u: &Uncertainty, line: u32) -> UncRec {
     UncRec {
@@ -85,6 +123,7 @@ pub fn unc_rec(u: &Uncertainty, line: u32) -> UncRec {
         span: [u.span.start, u.span.end],
         detail: u.detail.to_string(),
         origin: origin_index(u.origin),
+        assumption: assumption_index(u.assumption),
     }
 }
 
@@ -126,7 +165,7 @@ fn unc_from(r: &ArchivedUncRec) -> Uncertainty {
         .get(r.kind as usize)
         .copied()
         .unwrap_or(UncertaintyKind::UnsupportedSyntax);
-    Uncertainty::new(
+    let mut u = Uncertainty::new(
         kind,
         Span::new(r.span[0].to_native(), r.span[1].to_native()),
         r.detail.as_str(),
@@ -136,7 +175,11 @@ fn unc_from(r: &ArchivedUncRec) -> Uncertainty {
             .get(r.origin as usize)
             .copied()
             .unwrap_or_default(),
-    )
+    );
+    if let Some(assumption) = query_assumption(r.assumption) {
+        u = u.with_assumption(assumption);
+    }
+    u
 }
 
 /// Serializes an extraction for the cache.
@@ -421,6 +464,17 @@ mod tests {
             assert_eq!(query_origin(i as u8), *o);
         }
         assert_eq!(query_origin(u8::MAX), Origin::Unknown);
+        assert_eq!(EDGE_MARKS, EdgeMark::ALL);
+        for (i, m) in EDGE_MARKS.iter().enumerate() {
+            assert_eq!(edge_mark_index(*m), i as u8);
+            assert_eq!(query_edge_mark(i as u8), *m);
+        }
+        assert_eq!(query_edge_mark(u8::MAX), EdgeMark::None);
+        for (i, a) in READ_ASSUMPTIONS.iter().enumerate() {
+            assert_eq!(assumption_index(*a), i as u8);
+            assert_eq!(query_assumption(i as u8), *a);
+        }
+        assert_eq!(query_assumption(u8::MAX), None);
         let a = q::EdgeAttr(edge_attr(
             RefKind::Require,
             Phase::Runtime,

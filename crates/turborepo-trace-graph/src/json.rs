@@ -12,7 +12,10 @@ use serde::{
 use crate::{
     mem::{BuildError, GraphBuilder, MemGraph},
     view::{GraphView, Membership, NodeId, PackageId, PackageVersion, Span},
-    vocab::{EdgeAttr, Effect, Origin, Phase, RefFlags, RefKind, UncertaintyKind},
+    vocab::{
+        EdgeAttr, EdgeMark, Effect, Origin, Phase, ReadAssumption, RefFlags, RefKind,
+        UncertaintyKind,
+    },
 };
 
 /// The `schema` field value.
@@ -85,6 +88,8 @@ struct InEdge<'a> {
     span: Option<[u32; 2]>,
     #[serde(default, borrow)]
     specifier: Option<Cow<'a, str>>,
+    #[serde(default)]
+    mark: EdgeMark,
     #[serde(default, borrow)]
     request: Option<Cow<'a, str>>,
 }
@@ -97,6 +102,8 @@ struct InUncertainty<'a> {
     line: u32,
     #[serde(default, borrow)]
     detail: Cow<'a, str>,
+    #[serde(default)]
+    assumption: Option<ReadAssumption>,
     #[serde(default, borrow)]
     scope: Option<InScope<'a>>,
     #[serde(default)]
@@ -200,6 +207,9 @@ impl<'de> Visitor<'de> for GraphVisitor<'_> {
                         e.span.map(|[start, end]| Span { start, end }),
                         e.specifier.as_deref(),
                     );
+                    if e.mark != EdgeMark::None {
+                        b.edge_mark(e.mark);
+                    }
                     if let Some(req) = e.request.as_deref() {
                         b.edge_request(req);
                     }
@@ -220,6 +230,9 @@ impl<'de> Visitor<'de> for GraphVisitor<'_> {
                         u.effect.unwrap_or(Effect::None),
                         u.origin.unwrap_or(Origin::Unknown),
                     );
+                    if let Some(assumption) = u.assumption {
+                        b.uncertainty_assumption(assumption);
+                    }
                     if let Some(f) = u.loading_file {
                         b.loading_file(NodeId(f));
                     }
@@ -341,6 +354,8 @@ struct OutEdge<'a> {
     span: Option<[u32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     specifier: Option<&'a str>,
+    #[serde(skip_serializing_if = "mark_is_none")]
+    mark: EdgeMark,
     #[serde(skip_serializing_if = "Option::is_none")]
     request: Option<&'a str>,
 }
@@ -353,6 +368,10 @@ fn no_flags(f: &RefFlags) -> bool {
     f.is_empty()
 }
 
+fn mark_is_none(m: &EdgeMark) -> bool {
+    *m == EdgeMark::None
+}
+
 #[derive(Serialize)]
 struct OutUncertainty<'a> {
     file: u32,
@@ -360,6 +379,9 @@ struct OutUncertainty<'a> {
     #[serde(skip_serializing_if = "is_zero")]
     line: u32,
     detail: &'a str,
+    /// Present for an assumption record.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assumption: Option<ReadAssumption>,
     /// Present for a covered uncertainty.
     #[serde(skip_serializing_if = "Option::is_none")]
     scope: Option<OutScope<'a>>,
@@ -464,6 +486,7 @@ impl<G: GraphView> Serialize for Export<'_, G> {
                         line: e.line,
                         span: e.span.map(|s| [s.start, s.end]),
                         specifier: e.specifier,
+                        mark: e.mark,
                         request: e.request,
                     })
                 })
@@ -478,6 +501,7 @@ impl<G: GraphView> Serialize for Export<'_, G> {
                         kind: u.kind,
                         line: u.line,
                         detail: u.detail,
+                        assumption: u.assumption,
                         scope: out_scope(u.scope),
                         effect: out_effect(u.effect),
                         origin: out_origin(u.origin),
@@ -584,6 +608,7 @@ pub fn write_ndjson<G: GraphView>(
                     line: e.line,
                     span: e.span.map(|s| [s.start, s.end]),
                     specifier: e.specifier,
+                    mark: e.mark,
                     request: e.request,
                 },
             })?;
@@ -599,6 +624,7 @@ pub fn write_ndjson<G: GraphView>(
                     kind: u.kind,
                     line: u.line,
                     detail: u.detail,
+                    assumption: u.assumption,
                     scope: out_scope(u.scope),
                     effect: out_effect(u.effect),
                     origin: out_origin(u.origin),

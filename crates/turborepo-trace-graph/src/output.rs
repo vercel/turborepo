@@ -35,6 +35,7 @@ use crate::{
     engine::{Engine, QueryResult},
     set::NodeSet,
     view::{GraphView, NodeId},
+    vocab::{EdgeMark, ReadAssumption},
 };
 
 /// Output format.
@@ -496,42 +497,23 @@ pub fn affected_why<G: GraphView>(g: &G, e: &EntryResult) -> String {
     }
 }
 
-/// How the specifier of an edge starts that stands for one reading of a path
-/// which leaves the repository by the way it is written (an absolute path, a
-/// climb above the root): the repository seen from another place. The graph
-/// store writes it (the core crate's `output::ELSEWHERE_PREFIX`, the same
-/// text); the rest is the reading in one sentence.
-pub const ELSEWHERE_PREFIX: &str = "elsewhere ";
-
-/// How the detail of the record ends that a read below a temporary directory
-/// keeps (the core crate's `output::TEMP_READ_NOTE`, the same text, written by
-/// the graph store).
-pub const TEMP_READ_NOTE: &str = "is below a temporary directory: what is there is made at run \
-                                  time, not a file of the repository";
-
-/// How the detail of the record ends that a read keeps whose path has a
-/// computed directory directly below a place the repository may be mounted at
-/// (the core crate's `output::MOUNT_READ_NOTE`, the same text, written by the
-/// graph store).
-pub const MOUNT_READ_NOTE: &str = "is below a directory that is computed directly below a place \
-                                   the repository may be mounted at: not read as a path of the \
-                                   repository";
-
 /// The assumption about a computed directory directly below a mount point,
 /// stated for an entry when one of its `notes` is such a read
-/// ([`MOUNT_READ_NOTE`]) that the policy ignores: one line of `--explain`.
+/// ([`ReadAssumption::Mount`]) that the policy ignores: one line of
+/// `--explain`.
 pub fn write_mount_assumption(
     notes: &[crate::change::UncertaintyNote],
     w: &mut dyn Write,
 ) -> io::Result<()> {
+    let assumption = ReadAssumption::Mount;
     let Some(n) = notes.iter().find(|n| {
         n.kind == crate::vocab::UncertaintyKind::GeneratedFile
             && n.disposition == crate::change::Disposition::Ignored
-            && n.detail.ends_with(MOUNT_READ_NOTE)
+            && n.assumption == Some(assumption)
     }) else {
         return Ok(());
     };
-    let path = show(n.detail.strip_suffix(MOUNT_READ_NOTE).unwrap_or("").trim());
+    let path = show(assumption.path(&n.detail));
     writeln!(
         w,
         "  assumed: a directory that is computed directly below a place the repository may be \
@@ -540,20 +522,21 @@ pub fn write_mount_assumption(
 }
 
 /// The assumption about paths below a temporary directory, stated for an entry
-/// when one of its `notes` is such a read ([`TEMP_READ_NOTE`]) that the policy
-/// ignores: one line of `--explain`.
+/// when one of its `notes` is such a read ([`ReadAssumption::Temp`]) that the
+/// policy ignores: one line of `--explain`.
 pub fn write_temp_assumption(
     notes: &[crate::change::UncertaintyNote],
     w: &mut dyn Write,
 ) -> io::Result<()> {
+    let assumption = ReadAssumption::Temp;
     let Some(n) = notes.iter().find(|n| {
         n.kind == crate::vocab::UncertaintyKind::GeneratedFile
             && n.disposition == crate::change::Disposition::Ignored
-            && n.detail.ends_with(TEMP_READ_NOTE)
+            && n.assumption == Some(assumption)
     }) else {
         return Ok(());
     };
-    let path = show(n.detail.strip_suffix(TEMP_READ_NOTE).unwrap_or("").trim());
+    let path = show(assumption.path(&n.detail));
     writeln!(
         w,
         "  assumed: a path below a temporary directory that the code writes out ({path}) names no \
@@ -571,8 +554,8 @@ pub fn elsewhere_steps<G: GraphView>(g: &G, witness: &[NodeId]) -> Vec<String> {
         let (target, reader) = (step[0], step[1]);
         let reading = g
             .out_edges(reader)
-            .filter(|e| e.to == Some(target))
-            .find_map(|e| e.specifier?.strip_prefix(ELSEWHERE_PREFIX));
+            .filter(|e| e.to == Some(target) && e.mark == EdgeMark::Elsewhere)
+            .find_map(|e| e.specifier);
         if let Some(reading) = reading {
             out.push(format!(
                 "{} refers to {}",

@@ -64,8 +64,8 @@
 //! repository is seen from another place ([`AssetRules::readings`],
 //! [`with_readings`]): every file that its trailing components name from the
 //! root (for a climb, the one path that follows the directories
-//! above the root). A reading that exists is an edge with the reading as its
-//! specifier ([`turborepo_trace_core::output::ELSEWHERE_PREFIX`]); one that
+//! above the root). A reading that exists is an edge marked
+//! [`EdgeMark::Elsewhere`] with the reading as its specifier; one that
 //! does not leaves the probes of its lookup. The same at every place, and an
 //! over-approximation rather than an assumption.
 //!
@@ -85,11 +85,11 @@ use std::{
 
 pub use crate::fs::is_temp_path;
 use crate::{
-    Base, ExtraEdge, FileId, Origin, PackageBoundary, Part, RawRef, RefFlags, RefKind, Resolution,
-    ResolveCx, Span, Specifier, Target, Uncertainty, UncertaintyKind, UncertaintyScope,
+    Base, EdgeMark, ExtraEdge, FileId, Origin, PackageBoundary, Part, RawRef, ReadAssumption,
+    RefFlags, RefKind, Resolution, ResolveCx, Span, Specifier, Target, Uncertainty,
+    UncertaintyKind, UncertaintyScope,
     eval::{ExpandOptions, Expansion, PatPart, expand_with},
     fs::{FileKind, normalize},
-    output::{ELSEWHERE_PREFIX, SPECIAL_CASE_PREFIX},
     resolve_path::{PathResolver, PathResolverConfig},
 };
 
@@ -457,7 +457,7 @@ impl AssetRules {
             // (`/app/${dir}/x.json`): mounted there, the path would be `*/x.json` from the
             // root, a glob over the whole repository, and is not read that way. An
             // assumption, so the read keeps a record that `--strict` counts
-            // ([`crate::output::MOUNT_READ_NOTE`]).
+            // ([`ReadAssumption::Mount`]).
             if self.computed_below_mount(r, first, parts.len(), parts.get(1), cx)
                 && host.uncertainty.is_none()
             {
@@ -694,7 +694,7 @@ impl AssetRules {
                     e.rel.clone()
                 };
                 Reading {
-                    label: format!("{ELSEWHERE_PREFIX}{}", e.sentence(shown, &what)),
+                    label: e.sentence(shown, &what),
                     rel: e.rel,
                 }
             })
@@ -731,10 +731,7 @@ impl AssetRules {
         }
         let e = crate::fs::mounted_at(spelled)?;
         Some(Reading {
-            label: format!(
-                "{ELSEWHERE_PREFIX}{}",
-                e.sentence(shown, "the files of the repository")
-            ),
+            label: e.sentence(shown, "the files of the repository"),
             rel: e.rel,
         })
     }
@@ -870,7 +867,7 @@ impl AssetRules {
 
     /// An asset-directory edge for package special cases: every asset below
     /// `dir`, with a [`UncertaintyKind::PatternTooBroad`] record when
-    /// truncated. `label` is prefixed with [`SPECIAL_CASE_PREFIX`].
+    /// truncated. The edge is marked [`EdgeMark::SpecialCase`].
     pub fn dir_edge(
         &self,
         dir: &Path,
@@ -879,7 +876,7 @@ impl AssetRules {
     ) -> ExtraEdge {
         let g = self.dir_glob(dir, cx);
         let truncated = g.truncated;
-        let mut e = ExtraEdge::new(RefKind::Asset, g.into_target(cx), special_spec(label));
+        let mut e = ExtraEdge::special_case(RefKind::Asset, g.into_target(cx), label);
         if truncated {
             e = e.with_uncertainty(Uncertainty::new(
                 UncertaintyKind::PatternTooBroad,
@@ -896,15 +893,16 @@ impl AssetRules {
 }
 
 /// The record of a read with a computed directory directly below a place the
-/// repository may be mounted at
-/// ([`turborepo_trace_core::output::MOUNT_READ_NOTE`]): ignored by default,
-/// open under `--strict`.
+/// repository may be mounted at ([`ReadAssumption::Mount`]): ignored by
+/// default, open under `--strict`.
 fn mount_record(r: &RawRef<'_>) -> Uncertainty {
+    let assumption = ReadAssumption::Mount;
     Uncertainty::new(
         UncertaintyKind::GeneratedFile,
         r.span,
-        format!("{} {}", r.spec, crate::output::MOUNT_READ_NOTE),
+        format!("{} {}", r.spec, assumption.note()),
     )
+    .with_assumption(assumption)
     .with_origin(Origin::Data)
 }
 
@@ -935,9 +933,9 @@ fn elsewhere_truncated(r: &RawRef<'_>, shown: &str) -> Uncertainty {
 /// A read, listing, glob or asset path is an external reference: an unresolved
 /// edge with the reference's specifier and no uncertainty of its own (the
 /// extractor's, if any, stays); below a temporary directory that the source
-/// writes out it keeps a `generated_file`
-/// record ([`turborepo_trace_core::output::TEMP_READ_NOTE`]: ignored by
-/// default). A module load keeps a record, because code runs that the graph
+/// writes out it keeps a `generated_file` record marked
+/// [`ReadAssumption::Temp`]: ignored by default. A module load keeps a record,
+/// because code runs that the graph
 /// does not have: open when the module comes from a temporary directory
 /// (generated at run time, from files the site does not name), and otherwise
 /// the record of a module that is not installed.
@@ -963,12 +961,14 @@ pub fn host_reference(
         // was made at run time. An assumption (a build step may copy a file of
         // the repository there), so it keeps a record that `--strict` counts.
         if absolute && is_temp_path(path) {
+            let assumption = ReadAssumption::Temp;
             return Resolution::unresolved(
                 Uncertainty::new(
                     UncertaintyKind::GeneratedFile,
                     r.span,
-                    format!("{} {}", r.spec, crate::output::TEMP_READ_NOTE),
+                    format!("{} {}", r.spec, assumption.note()),
                 )
+                .with_assumption(assumption)
                 .with_origin(Origin::Data),
             );
         }
@@ -1099,8 +1099,8 @@ pub struct Reading {
     /// The file or directory it may name, as a path from the repository root.
     /// Empty: the root itself ([`AssetRules::root_reading`]).
     pub rel: String,
-    /// The specifier of the edges to what is found there: [`ELSEWHERE_PREFIX`]
-    /// and the reading in one sentence.
+    /// The reading in one sentence; the edges to what is found there are
+    /// marked [`EdgeMark::Elsewhere`].
     pub label: String,
 }
 
@@ -1162,7 +1162,8 @@ pub fn with_readings(
             if matches!(t, Target::Unresolved) {
                 continue;
             }
-            let mut e = ExtraEdge::new(r.kind, t, reading.label.as_str());
+            let mut e =
+                ExtraEdge::new(r.kind, t, reading.label.as_str()).with_mark(EdgeMark::Elsewhere);
             e.uncertainty = record.take();
             host.extra.push(e);
             found = true;
@@ -1560,12 +1561,6 @@ pub fn pattern_parts(pat: &str) -> Vec<PatPart> {
     out
 }
 
-/// An [`ExtraEdge`] spec for a package special case: `label` with
-/// [`SPECIAL_CASE_PREFIX`], so `--format summary` lists the hit.
-pub fn special_spec(label: impl std::fmt::Display) -> Box<str> {
-    format!("{SPECIAL_CASE_PREFIX}{label}").into()
-}
-
 /// Removes duplicate file ids, keeping first occurrences.
 pub fn dedup_ids(ids: &mut smallvec::SmallVec<[FileId; 2]>) {
     let mut seen = std::collections::HashSet::new();
@@ -1879,16 +1874,17 @@ mod tests {
                 let res = rules.resolve_path(&raw(kind, "/tmp/out"), "/tmp/out", cx);
                 assert_eq!(&res.targets[..], [Target::Unresolved], "{kind}");
                 let u = res.uncertainty.expect("the record of a temporary path");
+                let detail = format!("/tmp/out {}", ReadAssumption::Temp.note());
                 assert_eq!(
-                    (u.kind, u.origin, &*u.detail),
+                    (u.kind, u.origin, u.detail.as_ref()),
                     (
                         UncertaintyKind::GeneratedFile,
                         Origin::Data,
-                        "/tmp/out is below a temporary directory: what is there is made at run \
-                         time, not a file of the repository"
+                        detail.as_str()
                     ),
                     "{kind}"
                 );
+                assert_eq!(u.assumption, Some(ReadAssumption::Temp), "{kind}");
                 for spec in ["../../other/x", "../../../tmp/x"] {
                     let res = rules.resolve_path(&raw(kind, spec), spec, cx);
                     assert_eq!(res, Resolution::target(Target::Unresolved), "{kind} {spec}");

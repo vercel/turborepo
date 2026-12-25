@@ -329,6 +329,8 @@ pub mod graph {
     #![allow(unused_imports)]
     use std::path::PathBuf;
 
+    use turborepo_trace::commands::Externals;
+
     use super::*;
     /// `graph build`.
     #[derive(Debug, Args)]
@@ -357,8 +359,8 @@ pub mod graph {
     pub struct BuildOpts {
         /// Third-party packages: `stop` keeps one opaque node per name@version
         /// (default); `follow` traces into them.
-        #[usage(long, value_enum, default = "stop")]
-        pub externals: GraphExternals,
+        #[usage(long, default = "stop", choices("stop", "follow"))]
+        pub externals: Externals,
         /// Resolution conditions, comma separated (JS `exports`).
         #[usage(long, delimiter = ',', value_name = "COND")]
         pub conditions: Vec<String>,
@@ -388,7 +390,7 @@ pub mod graph {
     impl From<BuildOpts> for turborepo_trace::commands::BuildOpts {
         fn from(c: BuildOpts) -> Self {
             Self {
-                externals: c.externals.into(),
+                externals: c.externals,
                 conditions: c.conditions,
                 all_conditions: c.all_conditions,
                 target: c.target,
@@ -397,21 +399,6 @@ pub mod graph {
                 threads: c.threads,
                 all_targets: c.all_targets,
                 lang: c.lang.into(),
-            }
-        }
-    }
-
-    #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-    pub enum GraphExternals {
-        Stop,
-        Follow,
-    }
-
-    impl From<GraphExternals> for turborepo_trace::commands::GraphExternals {
-        fn from(c: GraphExternals) -> Self {
-            match c {
-                GraphExternals::Stop => Self::Stop,
-                GraphExternals::Follow => Self::Follow,
             }
         }
     }

@@ -28,8 +28,10 @@ use turbopath::{MAX_TRACE_ARTIFACT_BYTES, read_regular_file_bounded_bytes};
 
 /// Version of the shard layout. Bump on any change to the types in this module.
 /// (46: `EdgeRec::request` carries the original module request separately from
-/// a human-readable framework edge label.)
-pub const FORMAT_VERSION: u32 = 47;
+/// a human-readable framework edge label. 48: `EdgeRec::mark` and the
+/// uncertainty `assumption` are typed fields instead of text prefixes and
+/// sentences.)
+pub const FORMAT_VERSION: u32 = 48;
 
 const MAGIC: &[u8; 8] = b"DTSHARD\0";
 const HEADER: usize = 32;
@@ -392,8 +394,10 @@ pub struct EdgeRec {
     pub attr: u16,
     /// Byte span of the reference.
     pub span: [u32; 2],
-    /// The specifier as written.
+    /// The specifier or display label without its mark prefix.
     pub spec: String,
+    /// Typed mark of the display label ([`crate::convert::EDGE_MARKS`]).
+    pub mark: u8,
     /// Original module request when `spec` is a human-readable framework label.
     pub request: Option<String>,
     /// Where it points.
@@ -488,6 +492,8 @@ pub struct UncRec {
     pub detail: String,
     /// Index into [`turborepo_trace_core::Origin::ALL`].
     pub origin: u8,
+    /// Index into [`crate::convert::READ_ASSUMPTIONS`].
+    pub assumption: u8,
 }
 
 /// An uncertainty of a shard file: [`UncRec`] with its detail interned in
@@ -511,6 +517,8 @@ pub struct FileUncRec {
     pub effect: u8,
     /// Index into [`turborepo_trace_core::Origin::ALL`].
     pub origin: u8,
+    /// Index into [`crate::convert::READ_ASSUMPTIONS`].
+    pub assumption: u8,
 }
 
 /// [`FileUncRec::effect`]: not raised by a reference.
@@ -1416,6 +1424,7 @@ mod tests {
                         attr: 7,
                         span: [1, 9],
                         spec: "./b".into(),
+                        mark: 0,
                         request: None,
                         target: TargetRec::Cross(CrossRec {
                             name: "react".into(),

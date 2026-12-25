@@ -82,4 +82,7 @@ pub use view::{
     Adjacency, Edge, GraphView, Membership, NodeId, PackageId, PackageInfo, PackageVersion, Span,
     Uncertainty,
 };
-pub use vocab::{EdgeAttr, EdgeFilter, Effect, Origin, Phase, RefFlags, RefKind, UncertaintyKind};
+pub use vocab::{
+    EdgeAttr, EdgeFilter, EdgeMark, Effect, Origin, Phase, ReadAssumption, RefFlags, RefKind,
+    UncertaintyKind,
+};

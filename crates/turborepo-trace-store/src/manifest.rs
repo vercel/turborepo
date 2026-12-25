@@ -7,7 +7,7 @@
 //!   "turbotrace": "0.1.0",
 //!   "format": 1,
 //!   "root": "/srv/repo",
-//!   "options": {"externals": "opaque", "conditions": [], "all_conditions": false,
+//!   "options": {"externals": "stop", "conditions": [], "all_conditions": false,
 //!               "include_types": true, "max_glob": 1000, "target": null},
 //!   "options_digest": "…",
 //!   "lockfiles": [{"path": "pnpm-lock.yaml", "hash": "…"}],
@@ -149,7 +149,7 @@ pub(crate) fn files_in(raw: &[u8]) -> impl Iterator<Item = &str> + '_ {
 /// Recorded options.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestOptions {
-    /// `opaque` or `follow`.
+    /// `stop`, `list`, or `follow`.
     pub externals: String,
     /// Resolution conditions.
     pub conditions: Vec<String>,

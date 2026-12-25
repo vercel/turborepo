@@ -47,7 +47,7 @@ fn graph_with_imports(imports: usize) -> (tempfile::TempDir, Graph) {
         root: r.to_path_buf(),
         members: crate::support::members(r),
         out: Some(out.clone()),
-        externals: Externals::Opaque,
+        externals: Externals::Stop,
         threads: 2,
         ..Default::default()
     };
