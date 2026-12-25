@@ -12,7 +12,8 @@ use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_task_id::{TaskId, TaskName};
 
 use crate::{
-    Error as TurboJsonError, HasConfigBeyondExtends, RawTaskDefinition, TurboJson, Validator,
+    Error as TurboJsonError, HasConfigBeyondExtends, RawTaskDefinition, TaskConfig, TurboJson,
+    Validator,
 };
 
 /// Loads `turbo.json` configurations for packages while walking an `extends`
@@ -208,8 +209,8 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
         let check_base = !task_name.is_package_task() || workspace.as_str() == task_id.package();
         for (config_package, config) in self.chain_with_packages(workspace)?.into_iter().rev() {
             let check_base = check_base || matches!(config_package, PackageName::Root);
-            if let Some(definition) = keys.matches(config, check_base).next_back() {
-                return Ok(if is_exclusion(definition) {
+            if let Some((definition, _)) = keys.matches(config, check_base).next_back() {
+                return Ok(if task_is_excluded(definition) {
                     TaskLookup::Excluded
                 } else {
                     TaskLookup::Defined
@@ -279,11 +280,11 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
                             },
                         )));
                     }
-                    if definition.has_config_beyond_extends() {
+                    if task_is_excluded(definition) {
+                        tasks.remove(task_name);
+                    } else {
                         tasks.insert(task_name.clone());
                         defined.insert(task_name.clone());
-                    } else {
-                        tasks.remove(task_name);
                     }
                 } else {
                     tasks.insert(task_name.clone());
@@ -468,14 +469,16 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
     }
 }
 
-struct TaskKeys {
+/// Configuration keys are independent of which spelling the graph uses for a
+/// package's internal ID.
+pub struct TaskKeys {
     bare: TaskName<'static>,
     qualified: Option<TaskName<'static>>,
     base: TaskName<'static>,
 }
 
 impl TaskKeys {
-    fn new(task_id: &TaskId<'_>, selectors: Option<(&str, String)>) -> Self {
+    pub fn new(task_id: &TaskId<'_>, selectors: Option<(&str, String)>) -> Self {
         let task = task_id.task();
         let bare_package = selectors
             .as_ref()
@@ -490,11 +493,16 @@ impl TaskKeys {
         }
     }
 
-    fn matches<'b>(
+    /// Returns the task definitions this config declares for the task, from
+    /// least to most specific, tagged with whether the key is package-scoped.
+    ///
+    /// An unscoped bare task name is a fallback, not a parent of a
+    /// package-scoped key.
+    pub fn matches<'b>(
         &self,
         config: &'b TurboJson,
         check_base: bool,
-    ) -> impl DoubleEndedIterator<Item = &'b RawTaskDefinition> {
+    ) -> impl DoubleEndedIterator<Item = (&'b RawTaskDefinition, bool)> {
         let bare = config.tasks.get(&self.bare);
         let qualified = self
             .qualified
@@ -509,11 +517,25 @@ impl TaskKeys {
         [first, qualified]
             .into_iter()
             .flatten()
-            .map(|entry| entry.as_inner())
+            .map(move |entry| (entry.as_inner(), scoped))
     }
 }
 
-fn is_exclusion(definition: &RawTaskDefinition) -> bool {
+/// Looks up the definition a single `turbo.json` declares for `task_id`,
+/// using the same key order as [`ConfigResolver::lookup`].
+pub fn task_definition(
+    config: &TurboJson,
+    task_id: &TaskId<'_>,
+) -> Result<Option<TaskConfig>, TurboJsonError> {
+    let keys = TaskKeys::new(task_id, None);
+    keys.matches(config, true)
+        .next_back()
+        .map(|(definition, _)| TaskConfig::from_raw(definition.clone(), &config.future_flags))
+        .transpose()
+}
+
+/// Reports whether a task definition is a bare `extends: false` exclusion.
+pub fn task_is_excluded(definition: &RawTaskDefinition) -> bool {
     definition
         .extends
         .as_ref()
@@ -857,6 +879,81 @@ mod tests {
 
         let err = lookup_task(&resolver, "app", "app#build").expect_err("invalid extends");
         assert!(matches!(err, ChainError::Validation { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn test_lookup_prefers_package_config_exclusion_over_root_scoped_key() {
+        let loader = TestLoader::new(vec![
+            (
+                "//",
+                json!({"tasks": {
+                    "build": {"cache": true},
+                    "web#build": {"cache": false}
+                }}),
+            ),
+            (
+                "web",
+                json!({"extends": ["//"], "tasks": {"build": {"extends": false}}}),
+            ),
+        ]);
+        let resolver = ConfigResolver::new(&loader, Validator::new());
+
+        assert_eq!(
+            lookup_task(&resolver, "web", "web#build").unwrap(),
+            TaskLookup::Excluded,
+            "the package configuration's exclusion wins over root's web#build key"
+        );
+        assert_eq!(
+            lookup_task(&resolver, "app", "app#build").unwrap(),
+            TaskLookup::Defined,
+            "another package's bare task name still defines the task"
+        );
+    }
+
+    #[test]
+    fn test_task_definition_uses_shared_key_order_and_reports_invalid_values() {
+        let root = turbo_json(
+            "turbo.json",
+            json!({"tasks": {
+                "build": {"cache": true},
+                "web#build": {"cache": false}
+            }}),
+        );
+
+        let web = TaskId::try_from("web#build").unwrap();
+        let definition = task_definition(&root, &web)
+            .unwrap()
+            .expect("package-qualified key resolves");
+        assert_eq!(definition.cache.map(|cache| *cache.as_inner()), Some(false));
+
+        let app = TaskId::try_from("app#build").unwrap();
+        let definition = task_definition(&root, &app)
+            .unwrap()
+            .expect("bare task name resolves for any package");
+        assert_eq!(definition.cache.map(|cache| *cache.as_inner()), Some(true));
+
+        let missing = TaskId::try_from("app#missing").unwrap();
+        assert!(task_definition(&root, &missing).unwrap().is_none());
+
+        let scoped_only = turbo_json(
+            "turbo.json",
+            json!({"tasks": {"web#build": {"cache": false}}}),
+        );
+        assert!(
+            task_definition(&scoped_only, &app).unwrap().is_none(),
+            "a key for another package does not define this task"
+        );
+
+        let invalid_command = turbo_json(
+            "turbo.json",
+            json!({"tasks": {"build": {"command": ["echo", "hi"]}}}),
+        );
+        let err = task_definition(&invalid_command, &app).expect_err("command requires flag");
+        assert!(
+            err.to_string()
+                .contains("futureFlags.experimentalTaskCommand"),
+            "diagnostic: {err}"
+        );
     }
 
     #[test]

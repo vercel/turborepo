@@ -8,8 +8,8 @@ use turborepo_repository::{
 };
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{
-    ConfigResolver, HasConfigBeyondExtends, ProcessedCommand, RawTaskDefinition, TaskConfig,
-    TaskLookup, TurboJson, Validator,
+    ConfigResolver, ProcessedCommand, TaskConfig, TaskKeys, TaskLookup, TurboJson, Validator,
+    task_is_excluded,
 };
 use turborepo_types::{TaskArgs, TaskCommandOverride, TaskDefinition};
 
@@ -197,12 +197,12 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             .map(|task| task.execution().clone())
             .unwrap_or(NativeTaskExecution::None);
         let selectors = self.package_graph.package_selectors(&package_name);
-        let keys = TaskKeys::new(task_id, selectors.as_ref());
+        let keys = TaskKeys::new(task_id, selectors);
         let excluded = turbo_json_chain
             .iter()
             .rev()
             .find_map(|config| keys.matches(config, true).next_back())
-            .is_some_and(|(definition, _)| is_exclusion(definition));
+            .is_some_and(|(definition, _)| task_is_excluded(definition));
         if excluded {
             native_execution = NativeTaskExecution::None;
         }
@@ -486,7 +486,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             .package_task_context(&package_name)
             .is_some_and(|context| context.native_tasks().registers(task_id.as_inner().task()));
         let selectors = self.package_graph.package_selectors(&package_name);
-        let keys = TaskKeys::new(task_id, selectors.as_ref());
+        let keys = TaskKeys::new(task_id, selectors);
         Ok(Self::resolve_task_definitions_from_chain(
             turbo_json_chain,
             task_id,
@@ -529,7 +529,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     .extends
                     .as_ref()
                     .is_some_and(|extends| !*extends.as_inner());
-                if !reset || definition.has_config_beyond_extends() {
+                if !task_is_excluded(raw) {
                     task_definitions.push((definition, index > 0 || scoped));
                 }
                 if reset {
@@ -592,60 +592,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let chains = self.config_resolver(turbo_json_loader);
         Ok(chains.chain(package_name)?)
     }
-}
-
-/// Configuration keys are independent of which spelling the graph uses
-/// for a package's internal ID.
-struct TaskKeys<'a> {
-    bare: TaskName<'a>,
-    qualified: Option<TaskName<'a>>,
-    base: TaskName<'a>,
-}
-
-impl<'a> TaskKeys<'a> {
-    fn new(id: &'a TaskId, selectors: Option<&'a (&str, String)>) -> Self {
-        let key = |package| TaskName::from(TaskId::new(package, id.task()));
-        Self {
-            bare: key(selectors.map_or(id.package(), |(bare, _)| *bare)),
-            qualified: selectors.map(|(_, qualified)| key(qualified)),
-            base: id.as_non_workspace_task_name(),
-        }
-    }
-
-    /// Scoped entries layer in increasing specificity. As before, an
-    /// unscoped entry is a fallback, not a parent of a scoped entry.
-    fn matches<'b>(
-        &self,
-        config: &'b TurboJson,
-        check_base: bool,
-    ) -> impl DoubleEndedIterator<Item = (&'b RawTaskDefinition, bool)>
-    where
-        'a: 'b,
-    {
-        let bare = config.tasks.get(&self.bare);
-        let qualified = self
-            .qualified
-            .as_ref()
-            .and_then(|key| config.tasks.get(key));
-        let scoped = bare.is_some() || qualified.is_some();
-        let first = if !scoped && check_base {
-            config.tasks.get(&self.base)
-        } else {
-            bare
-        };
-        [first, qualified]
-            .into_iter()
-            .flatten()
-            .map(move |entry| (entry.as_inner(), scoped))
-    }
-}
-
-fn is_exclusion(definition: &RawTaskDefinition) -> bool {
-    definition
-        .extends
-        .as_ref()
-        .is_some_and(|extends| !*extends.as_inner())
-        && !definition.has_config_beyond_extends()
 }
 
 /// Resolve a task's `command` override across the five precedence levels
