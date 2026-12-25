@@ -18,6 +18,7 @@ use std::{
 
 use bun::BunDetector;
 use itertools::{Either, Itertools};
+pub use javascript::{JsPackageManager, LockfileFormat, WorkspaceSource};
 use miette::{Diagnostic, NamedSource, SourceSpan};
 use node_semver::{SemverError, Version};
 use npm::NpmDetector;
@@ -26,46 +27,16 @@ use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPath};
 use turborepo_errors::Spanned;
 use turborepo_lockfiles::Lockfile;
-use turborepo_package_manager::{EntryError, Family, Spec, parse_entry, parse_spec};
+pub use turborepo_package_manager::Family;
+use turborepo_package_manager::{EntryError, Spec, parse_entry, parse_spec};
 
 use crate::{
     discovery,
     package_json::{self, PackageJson},
-    package_manager::{
-        javascript::{JsPackageManager, LockfileFormat, WorkspaceSource},
-        pnpm::PnpmDetector,
-        vlt::VltDetector,
-        yarn::YarnDetector,
-    },
+    package_manager::{pnpm::PnpmDetector, vlt::VltDetector, yarn::YarnDetector},
     repo_files::RepoFiles,
     workspaces::WorkspaceGlobs,
 };
-
-#[derive(Debug, PartialEq, Eq, Clone)]
-pub enum PackageManager {
-    Berry,
-    Npm,
-    Pnpm9,
-    Pnpm,
-    Pnpm6,
-    Yarn,
-    Bun,
-    /// vlt (<https://vlt.sh>)
-    Vlt,
-    /// nub (<https://nub.dev>). nub has no lockfile format of its own; it is
-    /// lockfile-compatible with whatever the project already uses. `lockfile`
-    /// holds the concrete package manager whose lockfile is present in the
-    /// repository, which lockfile operations delegate to. See [`nub`].
-    Nub {
-        lockfile: Box<PackageManager>,
-    },
-    /// aube (<https://aube.jdx.dev>) reads and writes existing lockfile formats
-    /// in place. `lockfile` holds the concrete package manager whose lockfile
-    /// is present in the repository, which lockfile operations delegate to.
-    Aube {
-        lockfile: Box<PackageManager>,
-    },
-}
 
 /// How a workspace resolves a package manager when its `package.json`
 /// declaration is missing or cannot be used.
@@ -89,7 +60,7 @@ pub enum PackageManagerFallback {
 
 #[derive(Debug)]
 pub struct MissingWorkspaceError {
-    package_manager: PackageManager,
+    package_manager: JsPackageManager,
 }
 
 impl std::error::Error for MissingWorkspaceError {}
@@ -110,33 +81,33 @@ impl Display for NoPackageManager {
 
 impl Display for MissingWorkspaceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let err = match self.package_manager {
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => {
+        let err = match self.package_manager.family() {
+            Family::Pnpm => {
                 "pnpm-workspace.yaml: no packages found. Turborepo requires pnpm workspaces and \
                  thus packages to be defined in the root pnpm-workspace.yaml"
             }
-            PackageManager::Yarn | PackageManager::Berry => {
+            Family::Yarn => {
                 "package.json: no workspaces found. Turborepo requires yarn workspaces to be \
                  defined in the root package.json"
             }
-            PackageManager::Npm => {
+            Family::Npm => {
                 "package.json: no workspaces found. Turborepo requires npm workspaces to be \
                  defined in the root package.json"
             }
-            PackageManager::Bun => {
+            Family::Bun => {
                 "package.json: no workspaces found. Turborepo requires bun workspaces to be \
                  defined in the root package.json"
             }
-            PackageManager::Vlt => {
+            Family::Vlt => {
                 "vlt.json, package.json or pnpm-workspace.yaml: no workspaces found. Turborepo \
                  requires vlt workspaces to be defined in the root vlt.json, package.json or \
                  pnpm-workspace.yaml"
             }
-            PackageManager::Nub { .. } => {
+            Family::Nub => {
                 "package.json: no workspaces found. Turborepo requires workspaces to be defined in \
                  the root package.json"
             }
-            PackageManager::Aube { .. } => {
+            Family::Aube => {
                 "aube-workspace.yaml or package.json: no packages found. Turborepo requires \
                  workspaces to be defined in the root aube-workspace.yaml or package.json"
             }
@@ -145,8 +116,8 @@ impl Display for MissingWorkspaceError {
     }
 }
 
-impl From<PackageManager> for MissingWorkspaceError {
-    fn from(value: PackageManager) -> Self {
+impl From<JsPackageManager> for MissingWorkspaceError {
+    fn from(value: JsPackageManager) -> Self {
         Self {
             package_manager: value,
         }
@@ -253,7 +224,7 @@ impl From<std::convert::Infallible> for Error {
 /// cannot show a version the resolver rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageManagerInfo<'a> {
-    manager: PackageManager,
+    manager: JsPackageManager,
     declared_version: Option<&'a str>,
 }
 
@@ -267,80 +238,55 @@ impl Display for PackageManagerInfo<'_> {
 }
 
 impl<'a> PackageManagerInfo<'a> {
-    pub(crate) fn into_manager_and_version(self) -> (PackageManager, Option<&'a str>) {
+    pub(crate) fn into_manager_and_version(self) -> (JsPackageManager, Option<&'a str>) {
         (self.manager, self.declared_version)
     }
 }
 
-impl PackageManager {
-    /// Returns the package manager responsible for lockfile operations.
-    pub fn lockfile_manager(&self) -> &PackageManager {
-        match self {
-            PackageManager::Aube { lockfile } => lockfile.as_ref(),
-            PackageManager::Nub { lockfile } => lockfile.as_ref(),
-            other => other,
-        }
-    }
-
+impl JsPackageManager {
     /// Whether this package manager uses a pnpm-family lockfile.
     pub fn is_pnpm_family(&self) -> bool {
-        LockfileFormat::from(self).is_pnpm()
+        self.lockfile_format().is_pnpm()
     }
 
-    /// Re-resolves the underlying lockfile manager for wrapper managers from
-    /// disk. No-op for other variants. Call after daemon proto round-trips that
+    /// Re-resolves the underlying lockfile format for wrapper managers from
+    /// disk. No-op for other managers. Call after daemon proto round-trips that
     /// cannot carry the underlying lockfile type.
     pub fn with_resolved_nub_lockfile(self, repo_root: &AbsoluteSystemPath) -> Self {
-        match self {
-            PackageManager::Aube { .. } => PackageManager::Aube {
-                lockfile: Box::new(aube::underlying_lockfile_manager(repo_root)),
-            },
-            PackageManager::Nub { .. } => PackageManager::Nub {
-                lockfile: Box::new(nub::underlying_lockfile_manager(repo_root)),
-            },
-            other => other,
+        match self.family() {
+            Family::Aube => Self::aube(aube::underlying_lockfile_manager(repo_root)),
+            Family::Nub => Self::nub(nub::underlying_lockfile_manager(repo_root)),
+            _ => self,
         }
     }
 
     pub fn supported_managers() -> &'static [Self] {
-        [
-            Self::Npm,
-            Self::Pnpm9,
-            Self::Pnpm,
-            Self::Pnpm6,
-            Self::Yarn,
-            Self::Berry,
-            Self::Bun,
-            Self::Vlt,
-        ]
-        .as_slice()
+        const SUPPORTED: [JsPackageManager; 8] = [
+            JsPackageManager::npm(),
+            JsPackageManager::pnpm9(),
+            JsPackageManager::pnpm(),
+            JsPackageManager::pnpm6(),
+            JsPackageManager::yarn(),
+            JsPackageManager::berry(),
+            JsPackageManager::bun(),
+            JsPackageManager::vlt(),
+        ];
+        &SUPPORTED
     }
 
     pub fn name(&self) -> &'static str {
-        match self {
-            PackageManager::Berry => "berry",
-            PackageManager::Npm => "npm",
-            PackageManager::Pnpm => "pnpm",
-            PackageManager::Pnpm6 => "pnpm6",
-            PackageManager::Pnpm9 => "pnpm9",
-            PackageManager::Yarn => "yarn",
-            PackageManager::Bun => "bun",
-            PackageManager::Vlt => "vlt",
-            PackageManager::Nub { .. } => "nub",
-            PackageManager::Aube { .. } => "aube",
+        match (self.family(), self.lockfile_format()) {
+            (Family::Pnpm, LockfileFormat::Pnpm(pnpm::PnpmVersion::Pnpm6)) => "pnpm6",
+            (Family::Pnpm, LockfileFormat::Pnpm(pnpm::PnpmVersion::Pnpm9)) => "pnpm9",
+            (Family::Pnpm, _) => "pnpm",
+            (Family::Yarn, LockfileFormat::Berry) => "berry",
+            (Family::Yarn, _) => "yarn",
+            (family, _) => family.name(),
         }
     }
 
     pub fn command(&self) -> &'static str {
-        match self {
-            PackageManager::Npm => "npm",
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => "pnpm",
-            PackageManager::Yarn | PackageManager::Berry => "yarn",
-            PackageManager::Bun => "bun",
-            PackageManager::Vlt => "vlt",
-            PackageManager::Nub { .. } => "nub",
-            PackageManager::Aube { .. } => "aube",
-        }
+        self.family().name()
     }
 
     /// Returns the set of globs for the workspace.
@@ -349,7 +295,7 @@ impl PackageManager {
         root_path: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
     ) -> Result<WorkspaceGlobs, Error> {
-        let globs = WorkspaceSource::from(self).read(root_path, repo_files);
+        let globs = self.workspace_source().read(root_path, repo_files);
         self.workspace_globs_from_configured(globs.globs)
     }
 
@@ -359,8 +305,8 @@ impl PackageManager {
         &self,
         configured: Result<Option<Vec<String>>, Error>,
     ) -> Result<WorkspaceGlobs, Error> {
-        let globs = configured?
-            .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?;
+        let globs =
+            configured?.ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(*self)))?;
         // Normalize globs by stripping leading "./" since paths are relative to the
         // root anyway and other parts of the codebase don't include the "./"
         // prefix. See https://github.com/vercel/turborepo/issues/8599
@@ -377,7 +323,7 @@ impl PackageManager {
         exclusions.extend(self.get_default_exclusions());
 
         // Yarn appends node_modules to every other glob specified
-        if *self == PackageManager::Yarn {
+        if self.family() == Family::Yarn && self.lockfile_format() == LockfileFormat::Yarn {
             inclusions
                 .iter()
                 .for_each(|inclusion| exclusions.push(format!("{inclusion}/node_modules/**")));
@@ -388,17 +334,17 @@ impl PackageManager {
     }
 
     pub fn get_default_exclusions(&self) -> impl Iterator<Item = String> {
-        let ignores = match self {
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => {
-                pnpm::get_default_exclusions()
+        let ignores = match (self.family(), self.lockfile_format()) {
+            (Family::Pnpm, _) => pnpm::get_default_exclusions(),
+            (Family::Bun, _) => ["**/node_modules", "**/.git"].as_slice(),
+            (Family::Yarn, LockfileFormat::Berry) => {
+                ["**/node_modules", "**/.git", "**/.yarn"].as_slice()
             }
-            PackageManager::Npm
-            | PackageManager::Vlt
-            | PackageManager::Nub { .. }
-            | PackageManager::Aube { .. } => ["**/node_modules/**"].as_slice(),
-            PackageManager::Bun => ["**/node_modules", "**/.git"].as_slice(),
-            PackageManager::Berry => ["**/node_modules", "**/.git", "**/.yarn"].as_slice(),
-            PackageManager::Yarn => [].as_slice(), // yarn does its own handling above
+            // Yarn classic does its own handling above
+            (Family::Yarn, _) => [].as_slice(),
+            (Family::Npm | Family::Vlt | Family::Nub | Family::Aube, _) => {
+                ["**/node_modules/**"].as_slice()
+            }
         };
         ignores.iter().map(|s| s.to_string())
     }
@@ -408,7 +354,7 @@ impl PackageManager {
         root_path: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
     ) -> AbsoluteSystemPathBuf {
-        root_path.join_component(WorkspaceSource::from(self).read_path(root_path, repo_files))
+        root_path.join_component(self.workspace_source().read_path(root_path, repo_files))
     }
 
     /// The files of `workspace_membership_paths` that this repository's
@@ -418,13 +364,15 @@ impl PackageManager {
         root_path: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
     ) -> Result<Vec<&'static str>, Error> {
-        Ok(WorkspaceSource::from(self).configuration_paths(root_path, repo_files))
+        Ok(self
+            .workspace_source()
+            .configuration_paths(root_path, repo_files))
     }
 
     /// Every file besides the package manifests that can change which
     /// packages the repository has.
     pub fn workspace_membership_paths(&self) -> Vec<&'static str> {
-        WorkspaceSource::from(self).membership_paths()
+        self.workspace_source().membership_paths()
     }
 
     /// Whether an install needs every workspace a `devDependencies` entry
@@ -433,7 +381,7 @@ impl PackageManager {
     /// has no install mode that skips `devDependencies` at all, so a copy of
     /// the repository without those workspaces must not name them.
     pub fn requires_dev_workspaces_on_install(&self) -> bool {
-        LockfileFormat::from(self).requires_dev_workspaces_on_install()
+        self.lockfile_format().requires_dev_workspaces_on_install()
     }
 
     /// Resolve the package manager from the declaration, falling back
@@ -475,7 +423,7 @@ impl PackageManager {
                     Err(detected_error)
                 }
                 PackageManagerFallback::DetectOrNpm => Ok(PackageManagerInfo {
-                    manager: PackageManager::Npm,
+                    manager: JsPackageManager::npm(),
                     declared_version: None,
                 }),
                 PackageManagerFallback::DetectKeepingDeclaration => {
@@ -515,15 +463,13 @@ impl PackageManager {
         // if version is a https attempt to check that instead
         if spec.version.starts_with("http") {
             let manager = match spec.family {
-                Family::Aube => PackageManager::Aube {
-                    lockfile: Box::new(aube::underlying_lockfile_manager(repo_root)),
-                },
-                Family::Npm => PackageManager::Npm,
-                Family::Bun => PackageManager::Bun,
-                Family::Vlt => PackageManager::Vlt,
-                Family::Nub => PackageManager::Nub {
-                    lockfile: Box::new(nub::underlying_lockfile_manager(repo_root)),
-                },
+                Family::Aube => {
+                    JsPackageManager::aube(aube::underlying_lockfile_manager(repo_root))
+                }
+                Family::Npm => JsPackageManager::npm(),
+                Family::Bun => JsPackageManager::bun(),
+                Family::Vlt => JsPackageManager::vlt(),
+                Family::Nub => JsPackageManager::nub(nub::underlying_lockfile_manager(repo_root)),
                 Family::Yarn => YarnDetector::new(repo_root)
                     .next()
                     .ok_or_else(|| Error::MissingPackageManager)??,
@@ -760,15 +706,15 @@ impl PackageManager {
         version: &Version,
     ) -> Result<Self, Error> {
         match family {
-            Family::Aube => Ok(PackageManager::Aube {
-                lockfile: Box::new(aube::underlying_lockfile_manager(repo_root)),
-            }),
-            Family::Npm => Ok(PackageManager::Npm),
-            Family::Bun => Ok(PackageManager::Bun),
-            Family::Vlt => Ok(PackageManager::Vlt),
-            Family::Nub => Ok(PackageManager::Nub {
-                lockfile: Box::new(nub::underlying_lockfile_manager(repo_root)),
-            }),
+            Family::Aube => Ok(JsPackageManager::aube(aube::underlying_lockfile_manager(
+                repo_root,
+            ))),
+            Family::Npm => Ok(JsPackageManager::npm()),
+            Family::Bun => Ok(JsPackageManager::bun()),
+            Family::Vlt => Ok(JsPackageManager::vlt()),
+            Family::Nub => Ok(JsPackageManager::nub(nub::underlying_lockfile_manager(
+                repo_root,
+            ))),
             Family::Yarn => YarnDetector::detect_berry_or_yarn(version),
             Family::Pnpm => PnpmDetector::detect_pnpm6_or_pnpm(version),
         }
@@ -800,7 +746,7 @@ impl PackageManager {
     }
 
     fn same_lockfile_family(left: &Self, right: &Self) -> bool {
-        LockfileFormat::from(left).same_family(LockfileFormat::from(right))
+        left.lockfile_format().same_family(right.lockfile_format())
     }
 
     fn invalid_dev_engines_package_manager_at(
@@ -992,13 +938,10 @@ impl PackageManager {
     /// Try to detect package manager based on configuration files and binaries
     /// installed on the system.
     pub fn detect_package_manager(repo_root: &AbsoluteSystemPath) -> Result<Self, Error> {
-        let native_aube =
-            repo_root
-                .join_component(aube::LOCKFILE)
-                .exists()
-                .then(|| PackageManager::Aube {
-                    lockfile: Box::new(aube::underlying_lockfile_manager(repo_root)),
-                });
+        let native_aube = repo_root
+            .join_component(aube::LOCKFILE)
+            .exists()
+            .then(|| JsPackageManager::aube(aube::underlying_lockfile_manager(repo_root)));
         // nub is recognized ONLY through the `packageManager` field /
         // `devEngines.packageManager` (handled in `get_package_manager`), never
         // from the presence of its lockfile: nub is lockfile-compatible with
@@ -1017,7 +960,7 @@ impl PackageManager {
 
         match detected_package_managers.as_slice() {
             [] => Err(NoPackageManager.into()),
-            [package_manager] => Ok(package_manager.clone()),
+            [package_manager] => Ok(*package_manager),
             _ => {
                 let managers = detected_package_managers
                     .iter()
@@ -1111,35 +1054,11 @@ impl PackageManager {
     }
 
     pub fn lockfile_name(&self) -> &'static str {
-        LockfileFormat::from(self).lockfile_name()
+        self.lockfile_format().lockfile_name()
     }
 
     pub fn workspace_configuration_path(&self) -> Option<&'static str> {
-        WorkspaceSource::from(self).configuration_path()
-    }
-
-    pub fn read_lockfile(
-        &self,
-        root_path: &AbsoluteSystemPath,
-        root_package_json: &PackageJson,
-        repo_files: &RepoFiles,
-    ) -> Result<Box<dyn Lockfile>, Error> {
-        JsPackageManager::from(self).read_lockfile(root_path, root_package_json, repo_files)
-    }
-
-    pub(crate) fn read_lockfile_with_globs(
-        &self,
-        root_path: &AbsoluteSystemPath,
-        root_package_json: &PackageJson,
-        repo_files: &RepoFiles,
-        globs: Option<&WorkspaceGlobs>,
-    ) -> Result<Box<dyn Lockfile>, Error> {
-        JsPackageManager::from(self).read_lockfile_with_globs(
-            root_path,
-            root_package_json,
-            repo_files,
-            globs,
-        )
+        self.workspace_source().configuration_path()
     }
 
     pub fn parse_lockfile(
@@ -1148,7 +1067,8 @@ impl PackageManager {
         contents: &[u8],
         yarnrc: Option<yarnrc::YarnRc>,
     ) -> Result<Box<dyn Lockfile>, Error> {
-        LockfileFormat::from(self).parse_lockfile(root_package_json, contents, yarnrc)
+        self.lockfile_format()
+            .parse_lockfile(root_package_json, contents, yarnrc)
     }
 
     pub fn prune_patched_packages<R: AsRef<RelativeUnixPath>>(
@@ -1157,16 +1077,14 @@ impl PackageManager {
         patches: &[R],
         repo_root: &AbsoluteSystemPath,
     ) -> PackageJson {
-        LockfileFormat::from(self).prune_patched_packages(package_json, patches, repo_root)
-    }
-
-    pub fn lockfile_path(&self, turbo_root: &AbsoluteSystemPath) -> AbsoluteSystemPathBuf {
-        JsPackageManager::from(self).lockfile_path(turbo_root)
+        self.lockfile_format()
+            .prune_patched_packages(package_json, patches, repo_root)
     }
 
     pub fn arg_separator(&self, user_args: &[impl AsRef<str>]) -> Option<&str> {
-        match self {
-            PackageManager::Yarn | PackageManager::Bun => {
+        match (self.family(), self.lockfile_format()) {
+            (Family::Yarn, LockfileFormat::Berry) => None,
+            (Family::Yarn, _) | (Family::Bun, _) => {
                 // Yarn and bun warn and swallows a "--" token. If the user is passing "--", we
                 // need to prepend our own so that the user's doesn't get
                 // swallowed. If they are not passing their own, we don't need
@@ -1179,14 +1097,11 @@ impl PackageManager {
             }
             // vlt reads unknown flags as its own, so script arguments always
             // go after a `--`.
-            PackageManager::Npm | PackageManager::Pnpm6 | PackageManager::Vlt => Some("--"),
+            (Family::Npm | Family::Vlt, _) => Some("--"),
+            (Family::Pnpm, LockfileFormat::Pnpm(pnpm::PnpmVersion::Pnpm6)) => Some("--"),
             // nub has a pnpm-compatible CLI, which forwards script arguments
             // without needing a `--` separator.
-            PackageManager::Pnpm
-            | PackageManager::Pnpm9
-            | PackageManager::Berry
-            | PackageManager::Nub { .. }
-            | PackageManager::Aube { .. } => None,
+            (Family::Pnpm | Family::Nub | Family::Aube, _) => None,
         }
     }
 
@@ -1196,54 +1111,62 @@ impl PackageManager {
     /// there's a package in the workspace with the name of `lib` and
     /// version `1.2.3` if this is true, then the local `lib` package will
     /// be used where `false` would use a `lib` package from the registry.
-    #[expect(
-        clippy::expect_used,
-        reason = "only pnpm variants are converted to PnpmVersion"
-    )]
     pub fn link_workspace_packages(
         &self,
         repo_root: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
     ) -> bool {
-        match self {
-            PackageManager::Berry => berry::link_workspace_packages(repo_root),
-            PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
-                let pnpm_version = pnpm::PnpmVersion::try_from(self)
-                    .expect("attempted to extract pnpm version from non-pnpm package manager");
-                pnpm::link_workspace_packages(pnpm_version, repo_root, repo_files)
-            }
-            // vlt links a workspace named by a plain range its version satisfies.
-            PackageManager::Yarn
-            | PackageManager::Bun
-            | PackageManager::Npm
-            | PackageManager::Vlt => true,
+        match self.family() {
             // nub links a local workspace package for a bare version specifier
             // (e.g. `"@repo/ui": "*"`), like npm/yarn/bun and unlike pnpm. It
             // does not require the `workspace:` protocol. Delegating to the
             // underlying lockfile format (pnpm) would default this to false and
             // drop every internal workspace edge declared without `workspace:`,
             // so resolve it from nub's own behavior instead.
-            PackageManager::Nub { .. } => true,
-            PackageManager::Aube { lockfile } => match lockfile.as_ref() {
-                PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
-                    let pnpm_version = pnpm::PnpmVersion::try_from(lockfile.as_ref())
-                        .expect("attempted to extract pnpm version from non-pnpm package manager");
+            Family::Nub => true,
+            Family::Aube => match self.lockfile_format() {
+                LockfileFormat::Pnpm(pnpm_version)
                     if repo_root
                         .join_component(aube::WORKSPACE_CONFIGURATION_PATH)
-                        .exists()
-                    {
-                        pnpm::link_workspace_packages_from_path(
-                            pnpm_version,
-                            repo_root,
-                            aube::WORKSPACE_CONFIGURATION_PATH,
-                            repo_files,
-                        )
-                    } else {
-                        lockfile.link_workspace_packages(repo_root, repo_files)
-                    }
+                        .exists() =>
+                {
+                    pnpm::link_workspace_packages_from_path(
+                        pnpm_version,
+                        repo_root,
+                        aube::WORKSPACE_CONFIGURATION_PATH,
+                        repo_files,
+                    )
                 }
-                _ => lockfile.link_workspace_packages(repo_root, repo_files),
+                format => Self::link_workspace_packages_for_lockfile(format, repo_root, repo_files),
             },
+            Family::Pnpm => Self::link_workspace_packages_for_lockfile(
+                self.lockfile_format(),
+                repo_root,
+                repo_files,
+            ),
+            // vlt links a workspace named by a plain range its version satisfies.
+            Family::Yarn => match self.lockfile_format() {
+                LockfileFormat::Berry => berry::link_workspace_packages(repo_root),
+                _ => true,
+            },
+            Family::Bun | Family::Npm | Family::Vlt => true,
+        }
+    }
+
+    fn link_workspace_packages_for_lockfile(
+        format: LockfileFormat,
+        repo_root: &AbsoluteSystemPath,
+        repo_files: &RepoFiles,
+    ) -> bool {
+        match format {
+            LockfileFormat::Berry => berry::link_workspace_packages(repo_root),
+            LockfileFormat::Pnpm(pnpm_version) => {
+                pnpm::link_workspace_packages(pnpm_version, repo_root, repo_files)
+            }
+            LockfileFormat::Npm
+            | LockfileFormat::Yarn
+            | LockfileFormat::Bun
+            | LockfileFormat::Vlt => true,
         }
     }
 
@@ -1254,10 +1177,10 @@ impl PackageManager {
         repo_root: &AbsoluteSystemPath,
         repo_files: &RepoFiles,
     ) -> Option<pnpm::PnpmCatalogs> {
-        match self.lockfile_manager() {
-            PackageManager::Vlt => vlt::read_catalogs(repo_root),
-            PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
-                if matches!(self, PackageManager::Aube { .. })
+        match self.lockfile_format() {
+            LockfileFormat::Vlt => vlt::read_catalogs(repo_root),
+            LockfileFormat::Pnpm(_) => {
+                if self.family() == Family::Aube
                     && repo_root
                         .join_component(aube::WORKSPACE_CONFIGURATION_PATH)
                         .exists()
@@ -1279,54 +1202,66 @@ impl PackageManager {
 
     /// Whether pnpm links workspace packages, using the settings a resolution
     /// already read from `pnpm-workspace.yaml`.
-    #[expect(
-        clippy::expect_used,
-        reason = "only pnpm variants are converted to PnpmVersion"
-    )]
     pub(crate) fn link_workspace_packages_resolved(
         &self,
         repo_root: &AbsoluteSystemPath,
         pnpm_file: Option<&pnpm::PnpmWorkspaceFile>,
     ) -> bool {
-        let pnpm_version = |manager: &PackageManager| {
-            pnpm::PnpmVersion::try_from(manager)
-                .expect("attempted to extract pnpm version from non-pnpm package manager")
-        };
-        match self {
-            PackageManager::Berry => berry::link_workspace_packages(repo_root),
-            PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
-                pnpm::link_workspace_packages_resolved(pnpm_version(self), repo_root, pnpm_file)
-            }
-            PackageManager::Yarn
-            | PackageManager::Bun
-            | PackageManager::Npm
-            | PackageManager::Vlt
-            | PackageManager::Nub { .. } => true,
-            PackageManager::Aube { lockfile } => match lockfile.as_ref() {
-                PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
+        match self.family() {
+            Family::Nub => true,
+            Family::Aube => match self.lockfile_format() {
+                LockfileFormat::Pnpm(pnpm_version) => {
                     if repo_root
                         .join_component(aube::WORKSPACE_CONFIGURATION_PATH)
                         .exists()
                     {
                         let aube_file = pnpm_file
                             .filter(|file| file.path() == aube::WORKSPACE_CONFIGURATION_PATH);
-                        pnpm::link_workspace_packages_resolved(
-                            pnpm_version(lockfile),
-                            repo_root,
-                            aube_file,
-                        )
+                        pnpm::link_workspace_packages_resolved(pnpm_version, repo_root, aube_file)
                     } else {
                         let pnpm_workspace = pnpm_file
                             .filter(|file| file.path() == pnpm::WORKSPACE_CONFIGURATION_PATH);
                         pnpm::link_workspace_packages_resolved(
-                            pnpm_version(lockfile),
+                            pnpm_version,
                             repo_root,
                             pnpm_workspace,
                         )
                     }
                 }
-                _ => lockfile.link_workspace_packages_resolved(repo_root, pnpm_file),
+                format => Self::link_workspace_packages_resolved_for_lockfile(
+                    format, repo_root, pnpm_file,
+                ),
             },
+            Family::Pnpm => match self.lockfile_format() {
+                LockfileFormat::Pnpm(pnpm_version) => {
+                    pnpm::link_workspace_packages_resolved(pnpm_version, repo_root, pnpm_file)
+                }
+                format => Self::link_workspace_packages_resolved_for_lockfile(
+                    format, repo_root, pnpm_file,
+                ),
+            },
+            Family::Yarn => match self.lockfile_format() {
+                LockfileFormat::Berry => berry::link_workspace_packages(repo_root),
+                _ => true,
+            },
+            Family::Bun | Family::Npm | Family::Vlt => true,
+        }
+    }
+
+    fn link_workspace_packages_resolved_for_lockfile(
+        format: LockfileFormat,
+        repo_root: &AbsoluteSystemPath,
+        pnpm_file: Option<&pnpm::PnpmWorkspaceFile>,
+    ) -> bool {
+        match format {
+            LockfileFormat::Berry => berry::link_workspace_packages(repo_root),
+            LockfileFormat::Pnpm(pnpm_version) => {
+                pnpm::link_workspace_packages_resolved(pnpm_version, repo_root, pnpm_file)
+            }
+            LockfileFormat::Npm
+            | LockfileFormat::Yarn
+            | LockfileFormat::Bun
+            | LockfileFormat::Vlt => true,
         }
     }
 
@@ -1336,10 +1271,10 @@ impl PackageManager {
         repo_root: &AbsoluteSystemPath,
         pnpm_file: Option<&pnpm::PnpmWorkspaceFile>,
     ) -> Option<pnpm::PnpmCatalogs> {
-        match self.lockfile_manager() {
-            PackageManager::Vlt => vlt::read_catalogs(repo_root),
-            PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
-                if matches!(self, PackageManager::Aube { .. })
+        match self.lockfile_format() {
+            LockfileFormat::Vlt => vlt::read_catalogs(repo_root),
+            LockfileFormat::Pnpm(_) => {
+                if self.family() == Family::Aube
                     && repo_root
                         .join_component(aube::WORKSPACE_CONFIGURATION_PATH)
                         .exists()
@@ -1433,11 +1368,11 @@ mod tests {
             with_yarn.join_components(&["packages", "ui", "package.json"]),
         ]);
         for mgr in &[
-            PackageManager::Berry,
-            PackageManager::Yarn,
-            PackageManager::Npm,
-            PackageManager::Bun,
-            PackageManager::Vlt,
+            JsPackageManager::berry(),
+            JsPackageManager::yarn(),
+            JsPackageManager::npm(),
+            JsPackageManager::bun(),
+            JsPackageManager::vlt(),
         ] {
             let found = mgr
                 .get_package_jsons(&with_yarn, &RepoFiles::new())
@@ -1455,7 +1390,7 @@ mod tests {
             basic.join_components(&["packages", "ui", "package.json"]),
         ]);
         basic_expected.sort();
-        for mgr in &[PackageManager::Pnpm, PackageManager::Pnpm6] {
+        for mgr in &[JsPackageManager::pnpm(), JsPackageManager::pnpm6()] {
             let found = mgr.get_package_jsons(&basic, &RepoFiles::new()).unwrap();
             let mut found = Vec::from_iter(found);
             found.sort();
@@ -1507,18 +1442,14 @@ mod tests {
         .unwrap();
 
         let package_managers = [
-            PackageManager::Npm,
-            PackageManager::Pnpm9,
-            PackageManager::Yarn,
-            PackageManager::Berry,
-            PackageManager::Bun,
-            PackageManager::Vlt,
-            PackageManager::Nub {
-                lockfile: Box::new(PackageManager::Npm),
-            },
-            PackageManager::Aube {
-                lockfile: Box::new(PackageManager::Npm),
-            },
+            JsPackageManager::npm(),
+            JsPackageManager::pnpm9(),
+            JsPackageManager::yarn(),
+            JsPackageManager::berry(),
+            JsPackageManager::bun(),
+            JsPackageManager::vlt(),
+            JsPackageManager::nub(JsPackageManager::npm().lockfile_format()),
+            JsPackageManager::aube(JsPackageManager::npm().lockfile_format()),
         ];
 
         for package_manager in package_managers {
@@ -1552,28 +1483,31 @@ mod tests {
             "fixtures",
         ]);
         for mgr in &[
-            PackageManager::Npm,
-            PackageManager::Yarn,
-            PackageManager::Berry,
-            PackageManager::Pnpm,
-            PackageManager::Pnpm6,
-            PackageManager::Vlt,
+            JsPackageManager::npm(),
+            JsPackageManager::yarn(),
+            JsPackageManager::berry(),
+            JsPackageManager::pnpm(),
+            JsPackageManager::pnpm6(),
+            JsPackageManager::vlt(),
         ] {
             let globs = mgr
                 .get_workspace_globs(&fixtures, &RepoFiles::new())
                 .unwrap();
             let ignores: HashSet<String> = HashSet::from_iter(globs.raw_exclusions);
-            let expected: &[&str] = match mgr {
-                PackageManager::Npm | PackageManager::Vlt => &["**/node_modules/**"],
-                PackageManager::Berry => &["**/node_modules", "**/.git", "**/.yarn"],
-                PackageManager::Bun => &["**/node_modules", "**/.git"],
-                PackageManager::Yarn => &["apps/*/node_modules/**", "packages/*/node_modules/**"],
-                PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => &[
+            let expected: &[&str] = match (mgr.family(), mgr.lockfile_format()) {
+                (Family::Npm | Family::Vlt | Family::Nub | Family::Aube, _) => {
+                    &["**/node_modules/**"]
+                }
+                (Family::Yarn, LockfileFormat::Berry) => {
+                    &["**/node_modules", "**/.git", "**/.yarn"]
+                }
+                (Family::Bun, _) => &["**/node_modules", "**/.git"],
+                (Family::Yarn, _) => &["apps/*/node_modules/**", "packages/*/node_modules/**"],
+                (Family::Pnpm, _) => &[
                     "**/node_modules/**",
                     "**/bower_components/**",
                     "packages/skip",
                 ],
-                PackageManager::Nub { .. } | PackageManager::Aube { .. } => &["**/node_modules/**"],
             };
             let expected: HashSet<String> =
                 HashSet::from_iter(expected.iter().map(|s| s.to_string()));
@@ -1720,7 +1654,7 @@ mod tests {
         ];
 
         for case in tests {
-            let result = PackageManager::parse_package_manager_string(&case.package_manager);
+            let result = JsPackageManager::parse_package_manager_string(&case.package_manager);
             let Ok((received_manager, received_version)) = result else {
                 assert!(case.expected_error, "{}: received error", case.name);
                 continue;
@@ -1777,7 +1711,7 @@ mod tests {
                         captures.name("version").unwrap().as_str(),
                     )
                 });
-                let result = PackageManager::parse_package_manager_string(&input);
+                let result = JsPackageManager::parse_package_manager_string(&input);
                 match expected {
                     Some(expected) => {
                         let (name, version) = result.unwrap();
@@ -1805,108 +1739,104 @@ mod tests {
             package_manager: Some(Spanned::new("npm@8.19.4".to_string())),
             ..Default::default()
         };
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Npm);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::npm());
 
         package_json.package_manager = Some(Spanned::new("yarn@2.0.0".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Berry);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::berry());
 
         package_json.package_manager = Some(Spanned::new(COREPACK_HASHED_YARN.to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Berry);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::berry());
 
         package_json.package_manager = Some(Spanned::new("yarn@1.9.0".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Yarn);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::yarn());
 
         package_json.package_manager = Some(Spanned::new("pnpm@6.0.0".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Pnpm6);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::pnpm6());
 
         package_json.package_manager = Some(Spanned::new("pnpm@7.2.0".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Pnpm);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::pnpm());
 
         package_json.package_manager = Some(Spanned::new("pnpm@9.12.3".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Pnpm9);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::pnpm9());
 
         package_json.package_manager = Some(Spanned::new("pnpm@10.0.0".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Pnpm9);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::pnpm9());
 
         package_json.package_manager = Some(Spanned::new("pnpm@11.0.0".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Pnpm9);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::pnpm9());
 
         package_json.package_manager = Some(Spanned::new("pnpm@12.0.0".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Pnpm9);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::pnpm9());
 
         package_json.package_manager = Some(Spanned::new("bun@1.0.1".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Bun);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::bun());
 
         package_json.package_manager = Some(Spanned::new("vlt@1.8.0".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Vlt);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::vlt());
 
         // nub has no lockfile of its own, so with none present it resolves to the
         // npm-compatible default lockfile.
         package_json.package_manager = Some(Spanned::new("nub@0.1.0".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(
             package_manager,
-            PackageManager::Nub {
-                lockfile: Box::new(PackageManager::Npm)
-            }
+            JsPackageManager::nub(JsPackageManager::npm().lockfile_format())
         );
 
         package_json.package_manager = Some(Spanned::new("aube@0.1.0".to_string()));
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(
             package_manager,
-            PackageManager::Aube {
-                lockfile: Box::new(PackageManager::Npm)
-            }
+            JsPackageManager::aube(JsPackageManager::npm().lockfile_format())
         );
 
         Ok(())
     }
 
-    #[test_case("npm", "10.5.0", PackageManager::Npm ; "npm")]
-    #[test_case("bun", "1.1.0", PackageManager::Bun ; "bun")]
-    #[test_case("vlt", "1.8.0", PackageManager::Vlt ; "vlt")]
-    #[test_case("yarn", "1.22.22", PackageManager::Yarn ; "yarn classic")]
-    #[test_case("yarn", "4.5.0", PackageManager::Berry ; "yarn berry")]
-    #[test_case("pnpm", "6.35.1", PackageManager::Pnpm6 ; "pnpm6")]
-    #[test_case("pnpm", "8.15.9", PackageManager::Pnpm ; "pnpm")]
-    #[test_case("pnpm", "9.12.3", PackageManager::Pnpm9 ; "pnpm9")]
-    #[test_case("pnpm", "10.0.0", PackageManager::Pnpm9 ; "pnpm10")]
-    #[test_case("pnpm", "11.0.0", PackageManager::Pnpm9 ; "pnpm11")]
-    #[test_case("pnpm", "12.0.0", PackageManager::Pnpm9 ; "pnpm12")]
-    #[test_case("pnpm", "9.12.3-alpha.0", PackageManager::Pnpm ; "pnpm prerelease")]
-    #[test_case("nub", "0.1.0", PackageManager::Nub { lockfile: Box::new(PackageManager::Npm) } ; "nub")]
-    #[test_case("aube", "0.1.0", PackageManager::Aube { lockfile: Box::new(PackageManager::Npm) } ; "aube")]
+    #[test_case("npm", "10.5.0", JsPackageManager::npm() ; "npm")]
+    #[test_case("bun", "1.1.0", JsPackageManager::bun() ; "bun")]
+    #[test_case("vlt", "1.8.0", JsPackageManager::vlt() ; "vlt")]
+    #[test_case("yarn", "1.22.22", JsPackageManager::yarn() ; "yarn classic")]
+    #[test_case("yarn", "4.5.0", JsPackageManager::berry() ; "yarn berry")]
+    #[test_case("pnpm", "6.35.1", JsPackageManager::pnpm6() ; "pnpm6")]
+    #[test_case("pnpm", "8.15.9", JsPackageManager::pnpm() ; "pnpm")]
+    #[test_case("pnpm", "9.12.3", JsPackageManager::pnpm9() ; "pnpm9")]
+    #[test_case("pnpm", "10.0.0", JsPackageManager::pnpm9() ; "pnpm10")]
+    #[test_case("pnpm", "11.0.0", JsPackageManager::pnpm9() ; "pnpm11")]
+    #[test_case("pnpm", "12.0.0", JsPackageManager::pnpm9() ; "pnpm12")]
+    #[test_case("pnpm", "9.12.3-alpha.0", JsPackageManager::pnpm() ; "pnpm prerelease")]
+    #[test_case("nub", "0.1.0", JsPackageManager::nub(JsPackageManager::npm().lockfile_format()) ; "nub")]
+    #[test_case("aube", "0.1.0", JsPackageManager::aube(JsPackageManager::npm().lockfile_format()) ; "aube")]
     // `devEngines.packageManager.version` is a semver range; the variant is
     // selected from the range's minimum satisfying version.
-    #[test_case("pnpm", "^9.0.0", PackageManager::Pnpm9 ; "pnpm9 caret range")]
-    #[test_case("pnpm", "9", PackageManager::Pnpm9 ; "pnpm9 major-only range")]
-    #[test_case("pnpm", ">=9.0.0 <10.0.0", PackageManager::Pnpm9 ; "pnpm9 comparator range")]
-    #[test_case("pnpm", ">=9.0.0 <10.0.0 || >=9.5.0 <10.0.0", PackageManager::Pnpm9 ; "pnpm9 same-major or range")]
-    #[test_case("pnpm", "^6.35.1", PackageManager::Pnpm6 ; "pnpm6 caret range")]
-    #[test_case("yarn", "^4.0.0", PackageManager::Berry ; "yarn berry range")]
-    #[test_case("yarn", "^1.22.0", PackageManager::Yarn ; "yarn classic range")]
+    #[test_case("pnpm", "^9.0.0", JsPackageManager::pnpm9() ; "pnpm9 caret range")]
+    #[test_case("pnpm", "9", JsPackageManager::pnpm9() ; "pnpm9 major-only range")]
+    #[test_case("pnpm", ">=9.0.0 <10.0.0", JsPackageManager::pnpm9() ; "pnpm9 comparator range")]
+    #[test_case("pnpm", ">=9.0.0 <10.0.0 || >=9.5.0 <10.0.0", JsPackageManager::pnpm9() ; "pnpm9 same-major or range")]
+    #[test_case("pnpm", "^6.35.1", JsPackageManager::pnpm6() ; "pnpm6 caret range")]
+    #[test_case("yarn", "^4.0.0", JsPackageManager::berry() ; "yarn berry range")]
+    #[test_case("yarn", "^1.22.0", JsPackageManager::yarn() ; "yarn classic range")]
     fn test_read_dev_engines_package_manager(
         name: &str,
         version: &str,
-        expected: PackageManager,
+        expected: JsPackageManager,
     ) -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
         let package_json = dev_engines_package_manager(json!(name), json!(version));
 
-        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
+        let package_manager = JsPackageManager::get_package_manager(&repo_root, &package_json)?;
 
         assert_eq!(package_manager, expected);
         for on_fail in [
@@ -1921,21 +1851,24 @@ mod tests {
                 }
             }));
             assert_eq!(
-                PackageManager::get_package_manager(&repo_root, &package_json)?,
+                JsPackageManager::get_package_manager(&repo_root, &package_json)?,
                 expected
             );
         }
         Ok(())
     }
 
-    #[test_case("npm", PackageManager::Npm ; "npm")]
-    #[test_case("bun", PackageManager::Bun ; "bun")]
-    #[test_case("vlt", PackageManager::Vlt ; "vlt")]
-    #[test_case("pnpm", PackageManager::Pnpm ; "pnpm URL retains lockfile detection")]
-    #[test_case("yarn", PackageManager::Yarn ; "yarn URL retains lockfile detection")]
-    #[test_case("nub", PackageManager::Nub { lockfile: Box::new(PackageManager::Pnpm9) } ; "nub underlying pnpm9")]
-    #[test_case("aube", PackageManager::Aube { lockfile: Box::new(PackageManager::Pnpm9) } ; "aube underlying pnpm9")]
-    fn test_all_family_url_declarations(name: &str, expected: PackageManager) -> Result<(), Error> {
+    #[test_case("npm", JsPackageManager::npm() ; "npm")]
+    #[test_case("bun", JsPackageManager::bun() ; "bun")]
+    #[test_case("vlt", JsPackageManager::vlt() ; "vlt")]
+    #[test_case("pnpm", JsPackageManager::pnpm() ; "pnpm URL retains lockfile detection")]
+    #[test_case("yarn", JsPackageManager::yarn() ; "yarn URL retains lockfile detection")]
+    #[test_case("nub", JsPackageManager::nub(JsPackageManager::pnpm9().lockfile_format()) ; "nub underlying pnpm9")]
+    #[test_case("aube", JsPackageManager::aube(JsPackageManager::pnpm9().lockfile_format()) ; "aube underlying pnpm9")]
+    fn test_all_family_url_declarations(
+        name: &str,
+        expected: JsPackageManager,
+    ) -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
         repo_root
             .join_component(pnpm::LOCKFILE)
@@ -1949,7 +1882,7 @@ mod tests {
             "packageManager": format!("{name}@https://example.com/a@b")
         }));
         assert_eq!(
-            PackageManager::get_package_manager(&repo_root, &package_json)?,
+            JsPackageManager::get_package_manager(&repo_root, &package_json)?,
             expected
         );
         Ok(())
@@ -1968,9 +1901,9 @@ mod tests {
             }
         }));
 
-        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
+        let package_manager = JsPackageManager::get_package_manager(&repo_root, &package_json)?;
 
-        assert_eq!(package_manager, PackageManager::Npm);
+        assert_eq!(package_manager, JsPackageManager::npm());
         Ok(())
     }
 
@@ -2001,7 +1934,7 @@ mod tests {
         let (_dir, repo_root) = temp_repo_root()?;
         let package_json = package_json(value);
 
-        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
 
         let Error::InvalidDevEnginesPackageManager { message, .. } = err else {
             panic!("expected InvalidDevEnginesPackageManager, got {err:?}");
@@ -2032,7 +1965,7 @@ mod tests {
         let (_dir, repo_root) = temp_repo_root()?;
         let contents = json!({"devEngines": {"packageManager": entry}}).to_string();
         let package_json = PackageJson::load_from_str(&contents, "package.json").unwrap();
-        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
         let Error::InvalidDevEnginesPackageManager {
             message,
             span: Some(span),
@@ -2062,7 +1995,7 @@ mod tests {
         let package_json = PackageJson::load_from_str(&contents, "package.json").unwrap();
         let declaration = package_json.package_manager.as_ref().unwrap();
         let (expected_span, expected_text) = declaration.span_and_text("package.json");
-        let err = PackageManager::parse_package_manager_string(declaration).unwrap_err();
+        let err = JsPackageManager::parse_package_manager_string(declaration).unwrap_err();
         let Error::InvalidPackageManager { span, text, .. } = err else {
             panic!("expected InvalidPackageManager, got {err:?}");
         };
@@ -2082,7 +2015,7 @@ mod tests {
 }"#;
         let package_json = PackageJson::load_from_str(contents, "package.json").unwrap();
 
-        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
 
         let Error::InvalidDevEnginesPackageManager {
             span: Some(span), ..
@@ -2101,7 +2034,7 @@ mod tests {
         let (_dir, repo_root) = temp_repo_root()?;
         let package_json = package_json(json!({}));
 
-        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
 
         assert!(matches!(err, Error::MissingPackageManager));
         assert!(err.to_string().contains("devEngines.packageManager"));
@@ -2114,11 +2047,11 @@ mod tests {
         std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
         let package_json = package_json(json!({}));
 
-        let err =
-            PackageManager::read_or_detect_package_manager(&package_json, &repo_root).unwrap_err();
+        let err = JsPackageManager::read_or_detect_package_manager(&package_json, &repo_root)
+            .unwrap_err();
         assert!(matches!(err, Error::MissingPackageManager));
 
-        let err = PackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)
+        let err = JsPackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)
             .unwrap_err();
         assert!(matches!(err, Error::MissingPackageManager));
         Ok(())
@@ -2128,52 +2061,52 @@ mod tests {
     fn package_manager_info_displays_raw_declaration_not_compatibility_name() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
         let cases = [
-            ("pnpm@10.0.0", PackageManager::Pnpm9, "pnpm@10.0.0"),
-            ("pnpm@11.0.0", PackageManager::Pnpm9, "pnpm@11.0.0"),
-            ("pnpm@12.0.0", PackageManager::Pnpm9, "pnpm@12.0.0"),
+            ("pnpm@10.0.0", JsPackageManager::pnpm9(), "pnpm@10.0.0"),
+            ("pnpm@11.0.0", JsPackageManager::pnpm9(), "pnpm@11.0.0"),
+            ("pnpm@12.0.0", JsPackageManager::pnpm9(), "pnpm@12.0.0"),
             (
                 "pnpm@12.0.0+sha512.abc",
-                PackageManager::Pnpm9,
+                JsPackageManager::pnpm9(),
                 "pnpm@12.0.0+sha512.abc",
             ),
-            ("yarn@4.5.0", PackageManager::Berry, "yarn@4.5.0"),
+            ("yarn@4.5.0", JsPackageManager::berry(), "yarn@4.5.0"),
         ];
         for (declaration, expected_manager, expected_display) in cases {
             let package_json = package_json(json!({"packageManager": declaration}));
             assert_eq!(
-                PackageManager::get_package_manager(&repo_root, &package_json)?,
+                JsPackageManager::get_package_manager(&repo_root, &package_json)?,
                 expected_manager,
                 "{declaration}"
             );
             let info =
-                PackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)?;
+                JsPackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)?;
             assert_eq!(info.to_string(), expected_display, "{declaration}");
             assert_eq!(
-                PackageManager::read_or_detect_package_manager(&package_json, &repo_root)?,
+                JsPackageManager::read_or_detect_package_manager(&package_json, &repo_root)?,
                 expected_manager,
                 "{declaration}"
             );
         }
 
         let prerelease = package_json(json!({"packageManager": "pnpm@12.0.0-alpha.1"}));
-        let prerelease_manager = PackageManager::get_package_manager(&repo_root, &prerelease)?;
+        let prerelease_manager = JsPackageManager::get_package_manager(&repo_root, &prerelease)?;
         assert_eq!(
-            PackageManager::read_or_detect_package_manager_info(&prerelease, &repo_root)?
+            JsPackageManager::read_or_detect_package_manager_info(&prerelease, &repo_root)?
                 .to_string(),
             "pnpm@12.0.0-alpha.1"
         );
         assert_eq!(
-            PackageManager::read_or_detect_package_manager(&prerelease, &repo_root)?,
+            JsPackageManager::read_or_detect_package_manager(&prerelease, &repo_root)?,
             prerelease_manager
         );
 
         let range = dev_engines_package_manager(json!("pnpm"), json!("^12.0.0"));
         assert_eq!(
-            PackageManager::get_package_manager(&repo_root, &range)?,
-            PackageManager::Pnpm9
+            JsPackageManager::get_package_manager(&repo_root, &range)?,
+            JsPackageManager::pnpm9()
         );
         assert_eq!(
-            PackageManager::read_or_detect_package_manager_info(&range, &repo_root)?.to_string(),
+            JsPackageManager::read_or_detect_package_manager_info(&range, &repo_root)?.to_string(),
             "pnpm@^12.0.0"
         );
         Ok(())
@@ -2190,11 +2123,11 @@ mod tests {
         }));
 
         assert_eq!(
-            PackageManager::get_package_manager(&repo_root, &package_json)?,
-            PackageManager::Pnpm
+            JsPackageManager::get_package_manager(&repo_root, &package_json)?,
+            JsPackageManager::pnpm()
         );
         assert_eq!(
-            PackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)?
+            JsPackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)?
                 .to_string(),
             "pnpm@8.15.9"
         );
@@ -2212,22 +2145,22 @@ mod tests {
             "packageManager": "pnpm@https://registry.npmjs.org/pnpm/-/pnpm-12.0.0.tgz"
         }));
         assert_eq!(
-            PackageManager::read_or_detect_package_manager_info(&url, &repo_root)?.to_string(),
+            JsPackageManager::read_or_detect_package_manager_info(&url, &repo_root)?.to_string(),
             "pnpm"
         );
         assert_eq!(
-            PackageManager::read_or_detect_package_manager(&url, &repo_root)?,
-            PackageManager::Pnpm
+            JsPackageManager::read_or_detect_package_manager(&url, &repo_root)?,
+            JsPackageManager::pnpm()
         );
 
         let rejected = package_json(json!({"packageManager": "pnpm@latest"}));
-        assert!(PackageManager::get_package_manager(&repo_root, &rejected).is_err());
+        assert!(JsPackageManager::get_package_manager(&repo_root, &rejected).is_err());
         let rejected_info =
-            PackageManager::read_or_detect_package_manager_info(&rejected, &repo_root)?;
+            JsPackageManager::read_or_detect_package_manager_info(&rejected, &repo_root)?;
         assert_eq!(rejected_info.to_string(), "pnpm");
         assert_eq!(
-            PackageManager::read_or_detect_package_manager(&rejected, &repo_root)?,
-            PackageManager::Pnpm
+            JsPackageManager::read_or_detect_package_manager(&rejected, &repo_root)?,
+            JsPackageManager::pnpm()
         );
         Ok(())
     }
@@ -2240,7 +2173,7 @@ mod tests {
             .create_with_contents("lockfileVersion: '9.0'\n")?;
         let package_json = dev_engines_package_manager(json!("pnpm"), json!(">=9.0.0"));
 
-        let err = PackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)
+        let err = JsPackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)
             .unwrap_err();
         let Error::InvalidDevEnginesPackageManager { message, .. } = err else {
             panic!("expected InvalidDevEnginesPackageManager, got {err:?}");
@@ -2258,8 +2191,8 @@ mod tests {
         std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
 
         assert_eq!(
-            PackageManager::detect_package_manager(&repo_root)?,
-            PackageManager::Npm
+            JsPackageManager::detect_package_manager(&repo_root)?,
+            JsPackageManager::npm()
         );
 
         std::fs::remove_file(repo_root.join_component(npm::LOCKFILE).as_std_path())?;
@@ -2269,8 +2202,8 @@ mod tests {
         )?;
 
         assert_eq!(
-            PackageManager::detect_package_manager(&repo_root)?,
-            PackageManager::Pnpm
+            JsPackageManager::detect_package_manager(&repo_root)?,
+            JsPackageManager::pnpm()
         );
         Ok(())
     }
@@ -2291,8 +2224,8 @@ mod tests {
         )?;
 
         assert_eq!(
-            PackageManager::detect_package_manager(&repo_root)?,
-            PackageManager::Pnpm
+            JsPackageManager::detect_package_manager(&repo_root)?,
+            JsPackageManager::pnpm()
         );
         Ok(())
     }
@@ -2305,12 +2238,10 @@ mod tests {
         // so the Nub variant must report true regardless of its pnpm9 lockfile.
         // Without this, every internal workspace edge declared without the
         // `workspace:` protocol is dropped from the graph.
-        assert!(!PackageManager::Pnpm9.link_workspace_packages(&repo_root, &RepoFiles::new()));
+        assert!(!JsPackageManager::pnpm9().link_workspace_packages(&repo_root, &RepoFiles::new()));
         assert!(
-            PackageManager::Nub {
-                lockfile: Box::new(PackageManager::Pnpm9)
-            }
-            .link_workspace_packages(&repo_root, &RepoFiles::new())
+            JsPackageManager::nub(JsPackageManager::pnpm9().lockfile_format())
+                .link_workspace_packages(&repo_root, &RepoFiles::new())
         );
         Ok(())
     }
@@ -2324,10 +2255,8 @@ mod tests {
         )?;
 
         assert_eq!(
-            PackageManager::detect_package_manager(&repo_root)?,
-            PackageManager::Aube {
-                lockfile: Box::new(PackageManager::Pnpm9)
-            }
+            JsPackageManager::detect_package_manager(&repo_root)?,
+            JsPackageManager::aube(JsPackageManager::pnpm9().lockfile_format())
         );
         Ok(())
     }
@@ -2365,15 +2294,13 @@ mod tests {
         )?;
         let package_json = PackageJson::load(&repo_root.join_component("package.json"))?;
 
-        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
+        let package_manager = JsPackageManager::get_package_manager(&repo_root, &package_json)?;
         let found: HashSet<AbsoluteSystemPathBuf> =
             HashSet::from_iter(package_manager.get_package_jsons(&repo_root, &RepoFiles::new())?);
 
         assert_eq!(
             package_manager,
-            PackageManager::Aube {
-                lockfile: Box::new(PackageManager::Pnpm9)
-            }
+            JsPackageManager::aube(JsPackageManager::pnpm9().lockfile_format())
         );
         assert_eq!(
             found,
@@ -2393,13 +2320,11 @@ mod tests {
         repo_root.join_component(pnpm::LOCKFILE).create()?;
         let package_json = dev_engines_package_manager(json!("nub"), json!("0.1.0"));
 
-        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
+        let package_manager = JsPackageManager::get_package_manager(&repo_root, &package_json)?;
 
         assert_eq!(
             package_manager,
-            PackageManager::Nub {
-                lockfile: Box::new(PackageManager::Pnpm)
-            }
+            JsPackageManager::nub(JsPackageManager::pnpm().lockfile_format())
         );
         Ok(())
     }
@@ -2432,15 +2357,13 @@ mod tests {
         )?;
         let package_json = PackageJson::load(&repo_root.join_component("package.json"))?;
 
-        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
+        let package_manager = JsPackageManager::get_package_manager(&repo_root, &package_json)?;
         let found: HashSet<AbsoluteSystemPathBuf> =
             HashSet::from_iter(package_manager.get_package_jsons(&repo_root, &RepoFiles::new())?);
 
         assert_eq!(
             package_manager,
-            PackageManager::Nub {
-                lockfile: Box::new(PackageManager::Pnpm9)
-            }
+            JsPackageManager::nub(JsPackageManager::pnpm9().lockfile_format())
         );
         assert_eq!(
             found,
@@ -2464,13 +2387,11 @@ mod tests {
             .create_with_contents("lockfileVersion: '9.0'\n")?;
         let package_json = dev_engines_package_manager(json!("nub"), json!("0.6.0"));
 
-        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
+        let package_manager = JsPackageManager::get_package_manager(&repo_root, &package_json)?;
 
         assert_eq!(
             package_manager,
-            PackageManager::Nub {
-                lockfile: Box::new(PackageManager::Bun)
-            }
+            JsPackageManager::nub(JsPackageManager::bun().lockfile_format())
         );
         assert_eq!(
             package_manager.lockfile_path(&repo_root),
@@ -2485,7 +2406,7 @@ mod tests {
         std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
         let package_json = dev_engines_package_manager(json!("pnpm"), json!("9.12.3"));
 
-        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
 
         assert!(matches!(
             err,
@@ -2502,7 +2423,7 @@ mod tests {
         std::fs::write(repo_root.join_component(pnpm::LOCKFILE).as_std_path(), "")?;
         let package_json = dev_engines_package_manager(json!("pnpm"), json!("9.12.3"));
 
-        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
 
         assert!(matches!(err, Error::MultiplePackageManagers { .. }));
         Ok(())
@@ -2514,13 +2435,13 @@ mod tests {
         std::fs::write(repo_root.join_component(vlt::LOCKFILE).as_std_path(), "{}")?;
 
         assert_eq!(
-            PackageManager::detect_package_manager(&repo_root)?,
-            PackageManager::Vlt
+            JsPackageManager::detect_package_manager(&repo_root)?,
+            JsPackageManager::vlt()
         );
 
         // a declaration has to agree with it
         let package_json = dev_engines_package_manager(json!("npm"), json!("10.5.0"));
-        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
         assert!(matches!(
             err,
             Error::PackageManagerLockfileMismatch { declared, detected, .. }
@@ -2540,13 +2461,13 @@ mod tests {
         // `devEngines.packageManager`.
         for declared in ["npm", "vlt"] {
             let package_json = dev_engines_package_manager(json!(declared), json!("10.5.0"));
-            let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+            let err = JsPackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
             assert!(matches!(
                 err,
                 Error::MultiplePackageManagers { managers } if managers == ["npm", "vlt"]
             ));
         }
-        let err = PackageManager::detect_package_manager(&repo_root).unwrap_err();
+        let err = JsPackageManager::detect_package_manager(&repo_root).unwrap_err();
         assert!(matches!(
             err,
             Error::MultiplePackageManagers { managers } if managers == ["npm", "vlt"]
@@ -2555,12 +2476,12 @@ mod tests {
         // the `packageManager` field settles it without looking at lockfiles
         let mut package_json = PackageJson::default();
         for (declared, expected) in [
-            ("npm@10.5.0", PackageManager::Npm),
-            ("vlt@1.9.0", PackageManager::Vlt),
+            ("npm@10.5.0", JsPackageManager::npm()),
+            ("vlt@1.9.0", JsPackageManager::vlt()),
         ] {
             package_json.package_manager = Some(Spanned::new(declared.to_string()));
             assert_eq!(
-                PackageManager::get_package_manager(&repo_root, &package_json)?,
+                JsPackageManager::get_package_manager(&repo_root, &package_json)?,
                 expected
             );
         }
@@ -2570,7 +2491,7 @@ mod tests {
     #[test]
     fn test_vlt_workspace_configuration() -> Result<(), Error> {
         let (_dir, repo_root) = temp_repo_root()?;
-        let vlt = PackageManager::Vlt;
+        let vlt = JsPackageManager::vlt();
         let repo_files = RepoFiles::new();
         let write = |file: &str, contents: &str| {
             std::fs::write(repo_root.join_component(file).as_std_path(), contents)
@@ -2625,17 +2546,15 @@ mod tests {
     #[test]
     fn test_requires_dev_workspaces_on_install() {
         for (manager, expected) in [
-            (PackageManager::Bun, true),
-            (PackageManager::Vlt, true),
+            (JsPackageManager::bun(), true),
+            (JsPackageManager::vlt(), true),
             (
-                PackageManager::Nub {
-                    lockfile: Box::new(PackageManager::Bun),
-                },
+                JsPackageManager::nub(JsPackageManager::bun().lockfile_format()),
                 true,
             ),
-            (PackageManager::Npm, false),
-            (PackageManager::Pnpm9, false),
-            (PackageManager::Berry, false),
+            (JsPackageManager::npm(), false),
+            (JsPackageManager::pnpm9(), false),
+            (JsPackageManager::berry(), false),
         ] {
             assert_eq!(
                 manager.requires_dev_workspaces_on_install(),
@@ -2667,7 +2586,7 @@ mod tests {
         let discovery = builder.build()?;
         let response = discovery.discover_packages().await.unwrap();
 
-        assert_eq!(response.package_manager, PackageManager::Npm);
+        assert_eq!(response.package_manager, JsPackageManager::npm());
         Ok(())
     }
 
@@ -2699,9 +2618,7 @@ mod tests {
 
         assert_eq!(
             response.package_manager,
-            PackageManager::Nub {
-                lockfile: Box::new(PackageManager::Pnpm9)
-            }
+            JsPackageManager::nub(JsPackageManager::pnpm9().lockfile_format())
         );
         Ok(())
     }
@@ -2723,16 +2640,16 @@ mod tests {
             "# This file is generated by running \"yarn install\" inside your \
              project.\n\n__metadata:\n  version: 6\n  cacheKey: 8\n",
         )?;
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Berry);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::berry());
 
         std::fs::write(
             lockfile_path.as_std_path(),
             "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile \
              v1\n",
         )?;
-        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
-        assert_eq!(package_manager, PackageManager::Yarn);
+        let package_manager = JsPackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, JsPackageManager::yarn());
 
         Ok(())
     }
@@ -2748,7 +2665,7 @@ mod tests {
         let lockfile_path = repo_root.join_component(yarn::LOCKFILE);
         std::fs::write(lockfile_path.as_std_path(), "not a yarn lockfile\n")?;
 
-        let err = PackageManager::get_package_manager(repo_root, &package_json).unwrap_err();
+        let err = JsPackageManager::get_package_manager(repo_root, &package_json).unwrap_err();
         assert!(matches!(err, Error::UnrecognizedYarnLockfile(_)));
 
         Ok(())
@@ -2802,7 +2719,7 @@ mod tests {
             r#"{"workspaces": ["./packages/*", "!./packages/excluded"]}"#,
         )?;
 
-        let pm = PackageManager::Npm;
+        let pm = JsPackageManager::npm();
         let globs = pm.get_workspace_globs(repo_root, &RepoFiles::new())?;
 
         // Verify the leading "./" is stripped from inclusions
@@ -2824,11 +2741,11 @@ mod tests {
         Ok(())
     }
 
-    #[test_case(PackageManager::Npm)]
-    #[test_case(PackageManager::Yarn)]
-    #[test_case(PackageManager::Bun)]
-    #[test_case(PackageManager::Vlt)]
-    fn test_link_workspace_packages_enabled_by_default(pm: PackageManager) {
+    #[test_case(JsPackageManager::npm())]
+    #[test_case(JsPackageManager::yarn())]
+    #[test_case(JsPackageManager::bun())]
+    #[test_case(JsPackageManager::vlt())]
+    fn test_link_workspace_packages_enabled_by_default(pm: JsPackageManager) {
         let tmpdir = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
         let actual = pm.link_workspace_packages(repo_root, &RepoFiles::new());
@@ -2847,9 +2764,7 @@ mod tests {
             .create_with_contents("packages:\n  - packages/*\nlinkWorkspacePackages: true\n")
             .unwrap();
 
-        let package_manager = PackageManager::Aube {
-            lockfile: Box::new(PackageManager::Pnpm9),
-        };
+        let package_manager = JsPackageManager::aube(JsPackageManager::pnpm9().lockfile_format());
 
         assert!(package_manager.link_workspace_packages(repo_root, &RepoFiles::new()));
     }

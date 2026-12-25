@@ -100,7 +100,7 @@ mod tests {
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
     use turborepo_microfrontends::TurborepoMfeConfig;
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
     };
 
     use super::{
@@ -138,7 +138,7 @@ mod tests {
             .create_with_contents("packages:\n  - 'apps/*'\n  - 'apps/*/packages/*'\n")
             .unwrap();
         PackageGraph::builder(root, package_json)
-            .with_package_manager(PackageManager::Pnpm)
+            .with_package_manager(JsPackageManager::pnpm())
             .build()
             .await
             .unwrap()
@@ -219,7 +219,7 @@ mod tests {
         }))
         .unwrap();
         let graph = PackageGraph::builder(&root, root_manifest)
-            .with_package_manager(PackageManager::Pnpm)
+            .with_package_manager(JsPackageManager::pnpm())
             .build()
             .await
             .unwrap();
@@ -288,7 +288,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_manager(PackageManager::Npm)
+        .with_package_manager(JsPackageManager::npm())
         .with_contributor(std::sync::Arc::new(AggregateContributor {
             root: root.clone(),
         }))

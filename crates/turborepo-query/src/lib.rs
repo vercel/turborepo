@@ -3,6 +3,7 @@ pub mod affected_tasks;
 mod boundaries;
 mod external_package;
 mod file;
+mod file_trace;
 mod package;
 mod package_graph;
 mod server;

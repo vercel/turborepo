@@ -237,7 +237,7 @@ mod tests {
         },
         package_graph::{PackageGraphBuilder, WorkspacePackage},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         test_support::StaticPackageDiscovery,
     };
 
@@ -256,7 +256,7 @@ mod tests {
         // incorrectly claim the child's files.
         let graph = PackageGraphBuilder::new(root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::from_workspace_paths(
-                PackageManager::Npm,
+                JsPackageManager::npm(),
                 [parent_manifest, child_manifest],
             )?)
             .build()
@@ -304,7 +304,7 @@ mod tests {
 
         let pkg_graph = PackageGraphBuilder::new(root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::from_workspace_paths(
-                PackageManager::Npm,
+                JsPackageManager::npm(),
                 [
                     root.join_component("package.json"),
                     root.join_components(&["packages", "lib-a", "package.json"]),
@@ -423,7 +423,7 @@ mod tests {
             manifests.insert(path.clone(), PackageJson::load(&path)?);
         }
         let mut builder = PackageGraphBuilder::new(root, root_package_json)
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(manifests));
         for (id, manifest) in native_packages {
             builder = builder.with_contributor(Arc::new(SharedDirContributor {
@@ -588,7 +588,7 @@ mod tests {
 
         let graph = PackageGraphBuilder::new(root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::from_workspace_paths(
-                PackageManager::Npm,
+                JsPackageManager::npm(),
                 [manifest],
             )?)
             .build()
@@ -619,7 +619,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             root_package_json,
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .build()
         .await?;
 
@@ -679,7 +679,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             PackageJson::default(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .build()
         .await?;
 
@@ -719,7 +719,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             PackageJson::default(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .build()
         .await?;
 
@@ -752,7 +752,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             PackageJson::default(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .build()
         .await?;
 
@@ -783,7 +783,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             PackageJson::default(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .build()
         .await?;
 
@@ -815,7 +815,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             PackageJson::default(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .build()
         .await?;
 
@@ -855,7 +855,7 @@ mod tests {
 
         let pkg_graph = PackageGraphBuilder::new(root, PackageJson::default())
             .with_package_discovery(StaticPackageDiscovery::from_workspace_paths(
-                PackageManager::Npm,
+                JsPackageManager::npm(),
                 [manifest],
             )?)
             .build()
