@@ -14,7 +14,7 @@ fn hashes(
     } else {
         SCM::new(root)
     };
-    let index = (backend == 1).then(|| scm.build_repo_index_eager().unwrap());
+    let index = (backend == 1).then(|| scm.build_repo_index(16).unwrap());
     scm.get_package_file_hashes(
         root,
         &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
@@ -56,7 +56,7 @@ fn linked_tracked_outputs_use_referent_contents_and_permissions() {
         ] {
             let scm = SCM::new(&root).with_file_hash_mode(mode);
             let read = || {
-                let index = indexed.then(|| scm.build_repo_index_eager().unwrap());
+                let index = indexed.then(|| scm.build_repo_index(16).unwrap());
                 scm.get_tracked_output_hashes(
                     &root,
                     &package,
@@ -106,7 +106,7 @@ fn explicit_link_selection_keeps_authored_provenance() {
         } else {
             SCM::new(&root)
         };
-        let index = (backend == 1).then(|| scm.build_repo_index_eager().unwrap());
+        let index = (backend == 1).then(|| scm.build_repo_index(16).unwrap());
         let hashes = scm
             .get_explicit_input_file_hashes(&root, &package, &["selected.txt"], index.as_ref())
             .unwrap();
@@ -149,7 +149,7 @@ fn linked_input_permission_mode_follows_referent() {
                 SCM::new(&root).with_file_hash_mode(mode)
             };
             let read = || {
-                let index = (backend == 1).then(|| scm.build_repo_index_eager().unwrap());
+                let index = (backend == 1).then(|| scm.build_repo_index(16).unwrap());
                 scm.get_package_file_hashes(
                     &root,
                     &package,
@@ -326,7 +326,7 @@ fn workspace_links_under_node_modules_are_not_followed() {
         } else {
             SCM::new(&root)
         };
-        let index = (mode == 1).then(|| scm.build_repo_index_eager().unwrap());
+        let index = (mode == 1).then(|| scm.build_repo_index(16).unwrap());
         let with_defaults = scm
             .get_package_file_hashes(
                 &root,
@@ -433,7 +433,7 @@ fn excluded_dirty_link_keeps_tracked_defaults() {
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(outside.join_component("target.txt"), &link).unwrap();
     let scm = SCM::new(&root);
-    let index = scm.build_repo_index_eager().unwrap();
+    let index = scm.build_repo_index(16).unwrap();
     for index in [None, Some(&index)] {
         let result = scm
             .get_package_file_hashes(
