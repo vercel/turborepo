@@ -325,7 +325,7 @@ mod tests {
     }
 
     fn package() -> AnchoredSystemPathBuf {
-        AnchoredSystemPathBuf::from_raw("packages/a").unwrap()
+        AnchoredSystemPathBuf::from_system_path(std::path::Path::new("packages/a")).unwrap()
     }
 
     fn names(hashes: &GitHashes) -> Vec<&str> {
@@ -422,7 +422,7 @@ mod tests {
             root: root.clone(),
             hash: sentinel,
         };
-        let package = AnchoredSystemPathBuf::from_raw("").unwrap();
+        let package = AnchoredSystemPathBuf::from_system_path(std::path::Path::new("")).unwrap();
         let spec = InputSpec::exact(&root, &package, &inputs).unwrap();
         let selected = select(&spec, &view).unwrap();
         let hashes = hash(&selected, &view, &HashPolicy::new(&root)).unwrap();
