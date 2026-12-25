@@ -8,9 +8,14 @@
 
 use std::path::{Path, PathBuf};
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_frameworks::nextjs::build::manifest::{
     BuildRouteKind, BuildRouter, Bundler, NextBuild, Runtime,
 };
+
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
 
 fn lab() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../turborepo-trace-testkit/fixtures/next-build/lab")
@@ -18,7 +23,7 @@ fn lab() -> PathBuf {
 
 fn load() -> NextBuild {
     let p = lab();
-    NextBuild::load_dist(&p, &p.join("dot-next")).expect("fixture build")
+    NextBuild::load_dist(&new_fs(), &p, &p.join("dot-next")).expect("fixture build")
 }
 
 #[test]
@@ -224,5 +229,5 @@ fn inventory_excludes_non_output() {
             .iter()
             .all(|f| !f.ends_with(".map") && !f.starts_with("cache/"))
     );
-    assert!(NextBuild::load_dist(&lab(), &lab().join("missing")).is_err());
+    assert!(NextBuild::load_dist(&new_fs(), &lab(), &lab().join("missing")).is_err());
 }

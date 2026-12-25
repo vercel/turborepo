@@ -56,7 +56,7 @@ pub mod specs;
 use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
 
 use serde::Serialize;
-use turborepo_trace_core::Fsx;
+use turborepo_trace_core::{DirCache, Fsx};
 
 pub use crate::spec::{Command, TaskRef};
 use crate::{
@@ -113,8 +113,8 @@ pub struct Task {
     pub deps: Vec<TaskId>,
     /// Filesystem observations made while recognizing this task's commands
     /// (config discovery probes, config reads), recorded through the shared
-    /// `DirCache` when the caller runs inside
-    /// [`turborepo_trace_core::fsx::with_fs`] with a recording cache.
+    /// `DirCache` carried by the [`turborepo_trace_core::Fsx`] handle passed to
+    /// discovery when it is a recording cache.
     /// Observations of task *discovery* (reading `package.json`, `turbo.json`)
     /// go to the caller's recording frame instead, since they are shared by
     /// every task of the package.
@@ -218,9 +218,15 @@ pub fn support_key() -> String {
 
 /// Discovers and analyzes every task of `ws`, with dependencies resolved.
 pub fn discover(ws: &Workspace, opts: &Options) -> TaskSet {
+    let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
+    discover_with_fs(&fs, ws, opts)
+}
+
+/// [`discover`] with a caller-provided file-access handle.
+pub fn discover_with_fs(fs: &Fsx, ws: &Workspace, opts: &Options) -> TaskSet {
     let mut tasks = Vec::new();
     for p in &ws.packages {
-        tasks.extend(analyze_package(ws, p, opts));
+        tasks.extend(analyze_package_with_fs(fs, ws, p, opts));
     }
     tasks.sort_by(|a, b| a.id.cmp(&b.id));
     let mut set = TaskSet {
@@ -234,10 +240,21 @@ pub fn discover(ws: &Workspace, opts: &Options) -> TaskSet {
 /// Discovers and analyzes the tasks of one package (dependencies unresolved).
 /// This is the unit the graph store caches per package shard.
 pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Task> {
+    let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
+    analyze_package_with_fs(&fs, ws, pkg, opts)
+}
+
+/// [`analyze_package`] with a caller-provided file-access handle.
+pub fn analyze_package_with_fs(
+    fs: &Fsx,
+    ws: &Workspace,
+    pkg: &Package,
+    opts: &Options,
+) -> Vec<Task> {
     let cx = SourceCx {
         workspace: ws,
         package: pkg,
-        fs: &Fsx,
+        fs,
     };
     // Merge contributions by id: definitions first, then augmentations.
     let mut defs: BTreeMap<TaskId, (Vec<&'static str>, Vec<sources::DiscoveredTask>)> =
@@ -322,7 +339,10 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 env.extend(d.env);
                 for line in &d.lines {
                     lines.push(line.clone());
-                    let parsed = shell::parse(line, &d.cwd, &env);
+                    let mut parsed = shell::parse(line, &d.cwd, &env);
+                    for cmd in &mut parsed.commands {
+                        cmd.repo_root = Some(ws.root.clone());
+                    }
                     if parsed.expansion_budget_exhausted {
                         // Expansions past the budget stay dynamic, so a later path
                         // can disappear even outside this package. Cover the
@@ -332,7 +352,7 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                     if !parsed.uncertainties.is_empty() {
                         // Skipped constructs (`case`, `eval`, functions) may run anything.
                         spec.membership(pkg.dir.clone(), "**", "unsupported shell syntax");
-                        runs::scan_unsupported_shell(line, &ws.root, &mut spec);
+                        runs::scan_unsupported_shell(fs, line, &ws.root, &mut spec);
                     }
                     let shell_issue = !parsed.uncertainties.is_empty();
                     opaque |= shell_issue;
@@ -348,7 +368,7 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                             scripts: &scripts,
                             depth: 0,
                             budget: &Budget::default(),
-                            fs: &Fsx,
+                            fs,
                         };
                         let before = (spec.parts.len(), footprint(&spec));
                         let rep = reg.recognize(cmd, &rcx, &mut spec);
@@ -478,7 +498,7 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
             format::drop_in_place_deps(&mut spec);
             // The whole-package fallback of a root task: the root package's own files,
             // unless the task works on the workspace.
-            fallback::settle(ws, pkg, &lines, &mut spec);
+            fallback::settle(fs, ws, pkg, &lines, &mut spec);
             spec.configs.extend(files.iter().cloned());
             files.sort();
             files.dedup();
@@ -499,67 +519,10 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 decided_by,
             }
         };
-    /// One task to analyze: its id, the sources that define it and their parts.
     type TaskDef = (TaskId, (Vec<&'static str>, Vec<sources::DiscoveredTask>));
     let defs: Vec<TaskDef> = defs.into_iter().collect();
-    // Tasks are independent (each records in its own frame): a package with many
-    // (a workspace root can hold hundreds of workflow jobs and scripts) is
-    // analyzed on several threads, each with this thread's shared dir cache and
-    // pause state, in task order.
-    const PARALLEL_MIN: usize = 16;
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(16);
-    if defs.len() < PARALLEL_MIN || threads < 2 {
-        return defs
-            .into_iter()
-            .map(|(id, (srcs, parts))| analyze_task(id, srcs, parts))
-            .collect();
-    }
-    let shared = {
-        let (a, b) = (
-            turborepo_trace_core::fsx::cache(),
-            turborepo_trace_core::fsx::cache(),
-        );
-        std::sync::Arc::ptr_eq(&a, &b).then_some(a)
-    };
-    let pauses = turborepo_trace_core::record::pauses();
-    let n = defs.len();
-    let work: Vec<std::sync::Mutex<Option<TaskDef>>> = defs
-        .into_iter()
-        .map(|d| std::sync::Mutex::new(Some(d)))
-        .collect();
-    let results: Vec<std::sync::Mutex<Option<Task>>> =
-        (0..n).map(|_| std::sync::Mutex::new(None)).collect();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..threads.min(n) {
-            scope.spawn(|| {
-                let run = || loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    let Some((id, (srcs, parts))) =
-                        work[i].lock().unwrap_or_else(|e| e.into_inner()).take()
-                    else {
-                        continue;
-                    };
-                    let t = turborepo_trace_core::record::with_pauses(pauses, || {
-                        analyze_task(id, srcs, parts)
-                    });
-                    *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
-                };
-                match &shared {
-                    Some(fs) => turborepo_trace_core::fsx::with_fs(fs, run),
-                    None => run(),
-                }
-            });
-        }
-    });
-    results
-        .into_iter()
-        .filter_map(|r| r.into_inner().unwrap_or_else(|e| e.into_inner()))
+    defs.into_iter()
+        .map(|(id, (srcs, parts))| analyze_task(id, srcs, parts))
         .collect()
 }
 
@@ -625,4 +588,9 @@ pub fn line_recognition_of(recs: &[Recognition], shell_issue: bool) -> Recogniti
         return Ignored;
     }
     Full
+}
+
+#[cfg(test)]
+pub(crate) fn test_fs() -> &'static Fsx {
+    Box::leak(Box::new(Fsx::default()))
 }

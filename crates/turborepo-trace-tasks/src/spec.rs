@@ -18,7 +18,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{Fsx, UncertaintyKind};
 
 /// Identifies a task across the repo.
 ///
@@ -429,7 +429,7 @@ pub const OUTPUT_DIRS: &[&str] = &[
 /// `.gitignore` files directly would bypass the recorded filesystem. The
 /// existence check goes through `fsx`, so it is recorded as a probe of the
 /// task: creating or deleting the file re-analyzes the task.
-pub fn write_kind(path: &Path, repo_root: &Path) -> OutputKind {
+pub fn write_kind(fs: &Fsx, path: &Path, repo_root: &Path) -> OutputKind {
     let Ok(rel) = path.strip_prefix(repo_root) else {
         return OutputKind::Artifact;
     };
@@ -438,7 +438,7 @@ pub fn write_kind(path: &Path, repo_root: &Path) -> OutputKind {
         .into_iter()
         .flat_map(|p| p.components())
         .any(|c| OUTPUT_DIRS.iter().any(|d| c.as_os_str() == *d));
-    if !in_output_dir && turborepo_trace_core::fsx::is_file(path) {
+    if !in_output_dir && fs.is_file(path) {
         OutputKind::InPlace
     } else {
         OutputKind::Artifact
@@ -1105,9 +1105,9 @@ impl TaskSpec {
     /// Adds a write by a generic command (`cp`/`mv` destination, `>`
     /// redirection, `touch`), classified by [`write_kind`]: an in-place
     /// edit of an existing source file, or an artifact.
-    pub fn write(&mut self, p: impl Into<PathBuf>, repo_root: &Path) {
+    pub fn write(&mut self, fs: &Fsx, p: impl Into<PathBuf>, repo_root: &Path) {
         let p = p.into();
-        let kind = write_kind(&p, repo_root);
+        let kind = write_kind(fs, &p, repo_root);
         self.outputs.push(Output::of_kind(p, kind));
     }
 
@@ -1526,6 +1526,10 @@ pub struct Command {
     /// so recovery does not treat their absence from `shell_env` as unset.
     #[serde(skip)]
     pub shell_unknown: Box<BTreeSet<String>>,
+    /// The repository root, for resolving paths written from its name
+    /// ([`turborepo_trace_core::fsx::join_written_at`]).
+    #[serde(skip)]
+    pub repo_root: Option<PathBuf>,
 }
 
 impl Command {
@@ -1561,7 +1565,7 @@ impl Command {
     /// repository and comes back in names what it names inside, wherever
     /// the checkout is ([`turborepo_trace_core::fsx::join_written`]).
     pub fn path(&self, p: &str) -> PathBuf {
-        turborepo_trace_core::fsx::join_written(&self.cwd, p)
+        turborepo_trace_core::fsx::join_written_at(self.repo_root.as_deref(), &self.cwd, p)
     }
 }
 
@@ -1608,7 +1612,7 @@ mod output_kind_tests {
         std::fs::write(root.join("package.json"), "{}").unwrap();
         std::fs::write(root.join("src/a.ts"), "").unwrap();
         std::fs::write(root.join("dist/a.js"), "").unwrap();
-        let k = |p: &str| write_kind(&root.join(p), &root);
+        let k = |p: &str| write_kind(crate::test_fs(), &root.join(p), &root);
         assert_eq!(k("package.json"), OutputKind::InPlace);
         assert_eq!(k("src/a.ts"), OutputKind::InPlace);
         // Missing, below a build dir, a directory, or outside the repo: an artifact.
@@ -1616,7 +1620,11 @@ mod output_kind_tests {
         assert_eq!(k("dist/a.js"), OutputKind::Artifact);
         assert_eq!(k("src"), OutputKind::Artifact);
         assert_eq!(
-            write_kind(&root.join("package.json"), Path::new("/elsewhere")),
+            write_kind(
+                crate::test_fs(),
+                &root.join("package.json"),
+                Path::new("/elsewhere")
+            ),
             OutputKind::Artifact
         );
         // The repo itself may live below a directory named like an output dir.
@@ -1624,7 +1632,7 @@ mod output_kind_tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("package.json"), "{}").unwrap();
         assert_eq!(
-            write_kind(&nested.join("package.json"), &nested),
+            write_kind(crate::test_fs(), &nested.join("package.json"), &nested),
             OutputKind::InPlace
         );
         let _ = std::fs::remove_dir_all(&root);

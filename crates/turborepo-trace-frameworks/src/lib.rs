@@ -46,11 +46,11 @@
 //!
 //! # File access
 //!
-//! Every adapter reads the filesystem through [`turborepo_trace_core::fsx`].
-//! Inside [`turborepo_trace_core::fsx::with_fs`]
-//! that is the tracer's shared dir cache, so the probes of config discovery
-//! (`jest.config.*` next to and above tests, `conftest.py` candidates, helper
-//! extension probing) and config reads are recorded like resolver probes.
+//! Every adapter reads the filesystem through a [`turborepo_trace_core::Fsx`]
+//! handle that carries the tracer's shared dir cache, so the probes of config
+//! discovery (`jest.config.*` next to and above tests, `conftest.py`
+//! candidates, helper extension probing) and config reads are recorded like
+//! resolver probes.
 
 // Every public item is documented.
 #![warn(missing_docs)]
@@ -176,28 +176,28 @@ pub const PYTHON: bool = cfg!(feature = "python");
 
 /// pytest's config file for a test at `probe` (`None` without the `python`
 /// feature).
-pub fn pytest_config_for(probe: &Path) -> Option<PathBuf> {
+pub fn pytest_config_for(fs: &Fsx, probe: &Path) -> Option<PathBuf> {
     #[cfg(feature = "python")]
     {
-        pytest::Pytest.config_for(probe, &Fsx)
+        pytest::Pytest.config_for(probe, fs)
     }
     #[cfg(not(feature = "python"))]
     {
-        let _ = probe;
+        let _ = (fs, probe);
         None
     }
 }
 
 /// What pytest reads of the config file `config` (`None` without the `python`
 /// feature: unknown).
-pub fn pytest_inputs(config: &Path) -> Option<FrameworkInputs> {
+pub fn pytest_inputs(fs: &Fsx, config: &Path) -> Option<FrameworkInputs> {
     #[cfg(feature = "python")]
     {
-        Some(pytest::Pytest.load(config, &Fsx))
+        Some(pytest::Pytest.load(config, fs))
     }
     #[cfg(not(feature = "python"))]
     {
-        let _ = config;
+        let _ = (fs, config);
         None
     }
 }

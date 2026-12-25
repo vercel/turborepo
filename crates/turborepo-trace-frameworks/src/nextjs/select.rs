@@ -215,21 +215,23 @@ pub struct ResolvedSite {
 /// parameter to a URL API) and scanning their call sites too, up to `levels`
 /// rounds.
 pub fn scan_sites(
+    fs: &turborepo_trace_core::Fsx,
     files: &[PathBuf],
     apis: &[UrlApi],
     resolver: &dyn ImportResolver,
 ) -> Vec<UrlSite> {
-    scan_sites_with(files, apis, resolver, 4).0
+    scan_sites_with(fs, files, apis, resolver, 4).0
 }
 
 /// [`scan_sites`] with the round limit; also returns the derived wrappers.
 pub fn scan_sites_with(
+    fs: &turborepo_trace_core::Fsx,
     files: &[PathBuf],
     apis: &[UrlApi],
     resolver: &dyn ImportResolver,
     levels: u32,
 ) -> (Vec<UrlSite>, Vec<Wrapper>) {
-    let cache = Files::new(resolver);
+    let cache = Files::new(resolver, fs);
     let mut out = Vec::new();
     let mut wrappers: Vec<Wrapper> = Vec::new();
     let mut new: Vec<Wrapper> = Vec::new();
@@ -426,11 +428,11 @@ impl GraphImports {
 }
 
 impl ImportResolver for GraphImports {
-    fn resolve(&self, from: &Path, spec: &str) -> Option<PathBuf> {
+    fn resolve(&self, fs: &turborepo_trace_core::Fsx, from: &Path, spec: &str) -> Option<PathBuf> {
         self.map
             .get(from)
             .and_then(|m| m.get(spec).cloned())
-            .or_else(|| ImportResolver::resolve(&self.simple, from, spec))
+            .or_else(|| ImportResolver::resolve(&self.simple, fs, from, spec))
     }
 }
 

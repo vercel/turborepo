@@ -336,6 +336,7 @@ pub struct SyntheticRepo {
     tmp: PathBuf,
     /// Script names of the root `package.json`.
     pub scripts: Vec<String>,
+    fs: Fsx,
 }
 
 impl SyntheticRepo {
@@ -369,6 +370,7 @@ impl SyntheticRepo {
             root,
             tmp,
             scripts: ["build", "test", "gen", "lint"].map(String::from).to_vec(),
+            fs: Fsx::default(),
         }
     }
 }
@@ -972,6 +974,7 @@ impl<'a> Gen<'a> {
                 shell_env: None,
                 shell_exports: None,
                 shell_unknown: Box::default(),
+                repo_root: None,
             },
             package_root,
             mode,
@@ -1108,7 +1111,7 @@ pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<
         scripts: &repo.scripts,
         depth: 0,
         budget: &Budget::default(),
-        fs: &Fsx,
+        fs: &repo.fs,
     };
     let confined = matches!(case.mode, Mode::Confined | Mode::Regression | Mode::Huge);
     let budget = max_call_time();
@@ -1131,7 +1134,7 @@ pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<
             .filter(|o| o.id() != r.id()),
     );
     for other in under_test {
-        if catch_unwind(AssertUnwindSafe(|| other.matches(&case.cmd))).unwrap_or(false)
+        if catch_unwind(AssertUnwindSafe(|| other.matches(&case.cmd, &repo.fs))).unwrap_or(false)
             && !other.programs().contains(&prog)
         {
             fail(
@@ -1153,7 +1156,7 @@ pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<
         spec.normalize();
         (rec, spec)
     };
-    let matched = catch_unwind(AssertUnwindSafe(|| r.matches(&case.cmd)));
+    let matched = catch_unwind(AssertUnwindSafe(|| r.matches(&case.cmd, &repo.fs)));
     match matched {
         Err(_) => fail(Prop::NoPanic, r.id(), "matches() panicked".into()),
         Ok(false) => {}
@@ -1347,8 +1350,9 @@ pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
     let root = root
         .canonicalize()
         .unwrap_or_else(|e| panic!("fixture dir {}: {e}", root.display()));
+    let fs = Fsx::default();
     let scripts: Vec<String> =
-        turborepo_trace_tasks::sources::read_json(&root.join("package.json"))
+        turborepo_trace_tasks::sources::read_json(&fs, &root.join("package.json"))
             .and_then(|m| {
                 m.get("scripts")
                     .and_then(|s| s.as_object())
@@ -1371,7 +1375,7 @@ pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: &fs,
         };
         let reps = parsed
             .commands

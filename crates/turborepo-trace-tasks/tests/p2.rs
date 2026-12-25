@@ -18,6 +18,10 @@ use turborepo_trace_tasks::{
     sources::{Workspace, gha::lint::lint_paths},
 };
 
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../turborepo-trace-testkit/fixtures/tasks")
@@ -292,7 +296,7 @@ fn github_actions() {
     // On push (paths: src/**, package.json) the filter misses lib/ (tsc include,
     // via `turbo run build`) and tools/; on pull_request (paths-ignore:
     // docs/**) nothing.
-    let lint = lint_paths(&set);
+    let lint = lint_paths(test_fs(), &set);
     let mut out = String::new();
     for f in &lint {
         writeln!(

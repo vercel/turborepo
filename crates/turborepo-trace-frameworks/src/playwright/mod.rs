@@ -103,25 +103,25 @@ impl Framework for Playwright {
         CONFIG_NAMES.contains(&n)
     }
 
-    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut visit = |d: &Path| {
-            if let Some(c) = fsx::first_existing(d, CONFIG_NAMES) {
+            if let Some(c) = fs.first_existing(d, CONFIG_NAMES) {
                 out.push(c);
             }
         };
-        if !fsx::walk_dirs(root, &mut visit) {
-            fsx::walk_real_dirs(root, &mut visit);
+        if !fs.walk_dirs(root, &mut visit) {
+            fs.walk_real_dirs(root, &mut visit);
             out.sort();
             out.dedup();
         }
         out
     }
 
-    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, fs: &Fsx) -> Option<PathBuf> {
         let mut d = test.parent();
         while let Some(dir) = d {
-            if let Some(c) = fsx::first_existing(dir, CONFIG_NAMES) {
+            if let Some(c) = fs.first_existing(dir, CONFIG_NAMES) {
                 return Some(c);
             }
             d = dir.parent();
@@ -129,8 +129,8 @@ impl Framework for Playwright {
         None
     }
 
-    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
-        load_config(config).0
+    fn load(&self, config: &Path, fs: &Fsx) -> FrameworkInputs {
+        load_config(fs, config).0
     }
 
     fn test_inputs(
@@ -233,8 +233,9 @@ const HELPER_DEPTH: u32 = 2;
 /// is the identity. Paths the factory builds from its own `__dirname`
 /// (`globalSetup`) are the factory's; `testDir` is relative to the config
 /// file's directory, as in Playwright.
-pub fn load_config(config: &Path) -> (FrameworkInputs, BaseUrls) {
+pub fn load_config(fs: &Fsx, config: &Path) -> (FrameworkInputs, BaseUrls) {
     let loaded = jsconfig::load(
+        fs,
         config,
         LoadOptions {
             helper_depth: HELPER_DEPTH,
@@ -291,7 +292,7 @@ pub fn load_config(config: &Path) -> (FrameworkInputs, BaseUrls) {
     ] {
         if let Some(items) = r.items(field) {
             for i in items {
-                if let Some(t) = crate::common::module_target(&i, &dir, &dir) {
+                if let Some(t) = crate::common::module_target(fs, &i, &dir, &dir) {
                     global.entries.push(InputRef { role, target: t });
                 }
             }
@@ -300,7 +301,7 @@ pub fn load_config(config: &Path) -> (FrameworkInputs, BaseUrls) {
     // A `testDir` written relative to the config without `..` is the same directory
     // of the tree wherever the checkout is.
     let plain = |s: &str| {
-        let repo = fsx::base().unwrap_or_else(|| PathBuf::from("/"));
+        let repo = fs.base().unwrap_or_else(|| PathBuf::from("/"));
         crate::location::stays_inside(&repo, &dir, s)
     };
     let (test_dir, test_dir_plain) = match r.string("testDir") {
@@ -334,15 +335,15 @@ pub fn load_config(config: &Path) -> (FrameworkInputs, BaseUrls) {
     // Projects past the count or byte budget are not allocated; the uncertainty
     // is the conservative result.
     let global = Arc::new(global);
-    let repo = fsx::base().unwrap_or_else(|| PathBuf::from("/"));
+    let repo = fs.base().unwrap_or_else(|| PathBuf::from("/"));
     let repo_s = repo.to_string_lossy().into_owned();
     // Read once. Each project's patterns decide whether they name the checkout;
     // inherited projects reuse the spec built from the base patterns.
     let config_names_repo = repo_s.len() > 1
-        && global
-            .config_files
-            .iter()
-            .any(|f| fsx::read_to_string(f).is_ok_and(|src| src.contains(repo_s.as_str())));
+        && global.config_files.iter().any(|f| {
+            fs.read_to_string(f)
+                .is_ok_and(|src| src.contains(repo_s.as_str()))
+        });
     let names_repo = |ps: &[TestPattern]| {
         ps.iter().any(|p| match p {
             TestPattern::Glob(s) => s.contains(repo_s.as_str()),
@@ -493,24 +494,27 @@ pub fn load_config(config: &Path) -> (FrameworkInputs, BaseUrls) {
 
 /// [`load_config`] and [`discover_specs`] for several configs, side by side, in
 /// the order of `configs`.
-pub fn load_configs(configs: &[PathBuf]) -> Vec<(FrameworkInputs, BaseUrls, Vec<PathBuf>)> {
+pub fn load_configs(
+    fs: &Fsx,
+    configs: &[PathBuf],
+) -> Vec<(FrameworkInputs, BaseUrls, Vec<PathBuf>)> {
     use rayon::prelude::*;
     configs
         .par_iter()
         .map(|c| {
-            let (inputs, base_urls) = load_config(c);
-            let specs = discover_specs(&inputs);
+            let (inputs, base_urls) = load_config(fs, c);
+            let specs = discover_specs(fs, &inputs);
             (inputs, base_urls, specs)
         })
         .collect()
 }
 
 /// Every spec of the config's projects (deduplicated, sorted).
-pub fn discover_specs(inputs: &FrameworkInputs) -> Vec<PathBuf> {
+pub fn discover_specs(fs: &Fsx, inputs: &FrameworkInputs) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = inputs
         .projects
         .iter()
-        .flat_map(|p| p.discovery.enumerate())
+        .flat_map(|p| p.discovery.enumerate(fs))
         .collect();
     out.sort();
     out.dedup();
@@ -551,7 +555,10 @@ mod tests {
         body.push_str("] };\n");
         let path = dir.join("playwright.config.js");
         std::fs::write(&path, body).expect("config");
-        let (inputs, urls) = load_config(&path);
+        let fs = turborepo_trace_core::Fsx::new(std::sync::Arc::new(
+            turborepo_trace_core::DirCache::new(),
+        ));
+        let (inputs, urls) = load_config(&fs, &path);
         assert_eq!(inputs.projects.len(), MAX_PROJECTS);
         assert_eq!(urls.0.len(), MAX_PROJECTS);
         assert!(

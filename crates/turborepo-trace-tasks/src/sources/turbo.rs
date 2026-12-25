@@ -34,7 +34,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::add_glob,
@@ -57,11 +57,11 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
 pub struct Turbo;
 
 /// Reads `turbo.json` or `turbo.jsonc` in `dir`: the path and the parsed value.
-pub fn read_turbo(dir: &Path) -> Option<(PathBuf, Option<Value>)> {
+pub fn read_turbo(fs: &Fsx, dir: &Path) -> Option<(PathBuf, Option<Value>)> {
     for n in ["turbo.json", "turbo.jsonc"] {
         let p = dir.join(n);
-        if fsx::is_file(&p) {
-            let v = fsx::read_to_string(&p).ok().and_then(|s| parse_jsonc(&s));
+        if fs.is_file(&p) {
+            let v = fs.read_to_string(&p).ok().and_then(|s| parse_jsonc(&s));
             return Some((p, v));
         }
     }
@@ -265,6 +265,7 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
 /// `spec`. `nested`: the directories of the workspace packages strictly inside
 /// `pkg_dir`.
 fn apply_def(
+    fs: &Fsx,
     def: &Value,
     pkg_dir: &Path,
     repo_root: &Path,
@@ -307,16 +308,22 @@ fn apply_def(
             if i == "$TURBO_DEFAULT$" {
                 declared.membership(pkg_dir.to_path_buf(), "**", "turbo inputs $TURBO_DEFAULT$");
             } else if let Some(r) = i.strip_prefix("$TURBO_ROOT$/") {
-                add_glob(repo_root, r, "turbo inputs", &mut declared);
+                add_glob(fs, repo_root, r, "turbo inputs", &mut declared);
             } else {
-                add_glob(pkg_dir, i, "turbo inputs", &mut declared);
+                add_glob(fs, pkg_dir, i, "turbo inputs", &mut declared);
             }
         }
         for n in neg {
             let n = n.trim_start_matches('!');
             match n.strip_prefix("$TURBO_ROOT$/") {
-                Some(r) => add_glob(repo_root, &format!("!{r}"), "turbo inputs", &mut declared),
-                None => add_glob(pkg_dir, &format!("!{n}"), "turbo inputs", &mut declared),
+                Some(r) => add_glob(
+                    fs,
+                    repo_root,
+                    &format!("!{r}"),
+                    "turbo inputs",
+                    &mut declared,
+                ),
+                None => add_glob(fs, pkg_dir, &format!("!{n}"), "turbo inputs", &mut declared),
             }
         }
         for m in &mut declared.memberships {
@@ -445,11 +452,11 @@ pub fn scope_outputs(outputs: Vec<Output>, pkg_dir: &Path, nested: &[PathBuf]) -
 }
 
 /// Adds root-level `globalDependencies`/`globalEnv` to `spec`.
-fn apply_globals(root: &Value, repo_root: &Path, spec: &mut TaskSpec) {
+fn apply_globals(fs: &Fsx, root: &Value, repo_root: &Path, spec: &mut TaskSpec) {
     // Hash inputs of every task, like `inputs`: read, not run or compiled.
     let mut declared = TaskSpec::default();
     for g in str_list(root.get("globalDependencies")) {
-        add_glob(repo_root, &g, "turbo globalDependencies", &mut declared);
+        add_glob(fs, repo_root, &g, "turbo globalDependencies", &mut declared);
     }
     for m in &mut declared.memberships {
         m.data = true;
@@ -471,7 +478,7 @@ impl TaskSource for Turbo {
 
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         let ws: &Workspace = cx.workspace;
-        let Some((root_file, root_val)) = read_turbo(&ws.root) else {
+        let Some((root_file, root_val)) = read_turbo(cx.fs, &ws.root) else {
             return Vec::new();
         };
         let mut files = vec![root_file.clone()];
@@ -486,7 +493,7 @@ impl TaskSource for Turbo {
         // `package.json`. Also at the repository root: a `[package]` in the root
         // manifest is a package like any other, named by its crate.
         let native = match &pkg.name {
-            None => super::native::package_name(&ws.root, &pkg.dir),
+            None => super::native::package_name(cx.fs, &ws.root, &pkg.dir),
             Some(_) => None,
         };
         if let Some(tasks) = tasks_of(&root_val) {
@@ -504,7 +511,7 @@ impl TaskSource for Turbo {
                 }
             }
         }
-        if !is_root && let Some((pf, pv)) = read_turbo(&pkg.dir) {
+        if !is_root && let Some((pf, pv)) = read_turbo(cx.fs, &pkg.dir) {
             files.push(pf.clone());
             match pv {
                 Some(pv) => {
@@ -514,7 +521,7 @@ impl TaskSource for Turbo {
                             continue;
                         }
                         if let Some(other) = ws.package(&e)
-                            && let Some((of, Some(ov))) = read_turbo(&other.dir)
+                            && let Some((of, Some(ov))) = read_turbo(cx.fs, &other.dir)
                         {
                             files.push(of);
                             if let Some(tasks) = tasks_of(&ov) {
@@ -545,8 +552,8 @@ impl TaskSource for Turbo {
             let mut t = DiscoveredTask::new(cx.script_id(&name), name.clone(), pkg.dir.clone());
             t.mode = Contribution::Augments;
             t.files = files.clone();
-            apply_def(&def, &pkg.dir, &ws.root, &nested, &mut t.spec);
-            apply_globals(&root_val, &ws.root, &mut t.spec);
+            apply_def(cx.fs, &def, &pkg.dir, &ws.root, &nested, &mut t.spec);
+            apply_globals(cx.fs, &root_val, &ws.root, &mut t.spec);
             out.push(t);
         }
         out
@@ -556,7 +563,7 @@ impl TaskSource for Turbo {
 /// An unreadable turbo config: every script of the package gets an uncertainty
 /// and the whole package as a membership (the config may declare anything).
 fn unreadable(cx: &SourceCx<'_>, file: &Path) -> Vec<DiscoveredTask> {
-    let scripts = crate::sources::read_json(&cx.package.dir.join("package.json"))
+    let scripts = crate::sources::read_json(cx.fs, &cx.package.dir.join("package.json"))
         .and_then(|m| {
             m.get("scripts")
                 .and_then(|s| s.as_object())

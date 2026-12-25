@@ -177,14 +177,12 @@ const SEGMENT_FILES: &[&str] = &[
 /// Whether Next.js calls the exported functions of `f` with request data: an
 /// App Router segment file, the middleware, or a file below a `pages`
 /// directory.
-fn is_route_file(f: &JsFile) -> bool {
+fn is_route_file(fs: &turborepo_trace_core::Fsx, f: &JsFile) -> bool {
     let stem = f.path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     SEGMENT_FILES.contains(&stem)
         || f.path.parent().is_some_and(|p| {
             // A `pages` directory of the repository, not one the checkout lives below.
-            turborepo_trace_core::fsx::local(p)
-                .components()
-                .any(|c| c.as_os_str() == "pages")
+            fs.local(p).components().any(|c| c.as_os_str() == "pages")
         })
 }
 
@@ -205,7 +203,7 @@ fn module_level_export(f: &JsFile, func: usize) -> bool {
 
 /// Whether the parameters of `f.funcs[func]` are supplied by the framework from
 /// a request: no code calls the function.
-pub fn request_entry(f: &JsFile, func: usize) -> bool {
+pub fn request_entry(fs: &turborepo_trace_core::Fsx, f: &JsFile, func: usize) -> bool {
     let fd = &f.funcs[func];
     // A server action: an export of a `'use server'` module, or a function whose
     // body starts with the directive.
@@ -218,7 +216,7 @@ pub fn request_entry(f: &JsFile, func: usize) -> bool {
     {
         return true;
     }
-    is_route_file(f) && module_level_export(f, func)
+    is_route_file(fs, f) && module_level_export(f, func)
 }
 
 /// Whether the function starting at token `start` is a JSX event handler
@@ -652,7 +650,7 @@ impl<'a, 'r> Walk<'a, 'r> {
         match f.lookup(name, at) {
             None => global(name, chain),
             Some(Decl::Param { func, param }) => {
-                let s = param_source(f, func, param, chain);
+                let s = param_source(self.files.fs, f, func, param, chain);
                 self.param_read |= s == Source::Param;
                 s
             }
@@ -775,12 +773,18 @@ impl<'a, 'r> Walk<'a, 'r> {
 
 /// The source of the parameter `f.funcs[func].params[param]`, read through
 /// `chain`.
-pub fn param_source(f: &JsFile, func: usize, param: usize, chain: &[&str]) -> Source {
+pub fn param_source(
+    fs: &turborepo_trace_core::Fsx,
+    f: &JsFile,
+    func: usize,
+    param: usize,
+    chain: &[&str],
+) -> Source {
     let fd = &f.funcs[func];
     let Some(p) = fd.params.get(param) else {
         return Source::Param;
     };
-    if request_entry(f, func) {
+    if request_entry(fs, f, func) {
         return Source::Request;
     }
     // An event: what the user entered, dropped or pasted, or what a message
@@ -838,7 +842,10 @@ mod tests {
 
     fn src(path: &str, code: &str, needle: &str) -> Source {
         let resolver = SimpleResolver::default();
-        let files = Files::new(&resolver);
+        let fs = turborepo_trace_core::Fsx::new(std::sync::Arc::new(
+            turborepo_trace_core::DirCache::new(),
+        ));
+        let files = Files::new(&resolver, &fs);
         let f = files.insert(JsFile::parse(
             std::path::Path::new(path),
             code.as_bytes().to_vec(),

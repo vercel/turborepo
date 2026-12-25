@@ -5,9 +5,8 @@
 //!
 //! - A recognizer **never executes** anything. It reads files only through the
 //!   context ([`RecognizeCx::read`], [`RecognizeCx::is_file`], ... which route
-//!   through [`turborepo_trace_core::fsx`], i.e. the tracer's shared `DirCache`
-//!   when the driver runs inside [`fsx::with_fs`]), so config discovery probes
-//!   are recorded.
+//!   through the [`turborepo_trace_core::Fsx`] handle carrying the shared
+//!   `DirCache`), so config discovery probes are recorded.
 //! - It only *adds* to the spec. Paths are absolute ([`Command::path`] resolves
 //!   against the command's cwd).
 //! - Any uncertainty a recognizer adds automatically gets the package directory
@@ -69,7 +68,7 @@ use std::{
 
 use serde::Serialize;
 pub use turborepo_trace_core::Fsx;
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{DirCache, UncertaintyKind, fsx};
 
 use crate::spec::{Command, EntryLang, OutputKind, TaskSpec};
 
@@ -234,7 +233,7 @@ pub trait Recognizer: Send + Sync {
     /// default matches [`Command::program_name`] against
     /// [`Recognizer::programs`]. Override to match on argv shape (`go
     /// generate`, `docker build`, `python -m grpc_tools.protoc`).
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         cmd.program_name()
             .is_some_and(|p| self.programs().contains(&p))
     }
@@ -524,7 +523,7 @@ pub fn strip_wrappers(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -
                     "pdm.lock",
                 ] {
                     if let Some(p) =
-                        crate::recognizers::util::find_up(&c.cwd, n, Some(cx.repo_root))
+                        crate::recognizers::util::find_up(cx.fs, &c.cwd, n, Some(cx.repo_root))
                     {
                         out.config(p);
                     }
@@ -694,11 +693,17 @@ impl Registry {
 
     /// The recognizer for `cmd` (already stripped of wrappers), if any.
     pub fn find(&self, cmd: &Command) -> Option<&'static dyn Recognizer> {
-        self.find_index(cmd).map(|i| self.recognizers[i])
+        let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
+        self.find_with(&fs, cmd)
     }
 
-    fn find_index(&self, cmd: &Command) -> Option<usize> {
-        self.recognizers.iter().position(|r| r.matches(cmd))
+    /// [`Registry::find`] with a caller-provided file-access handle.
+    pub fn find_with(&self, fs: &Fsx, cmd: &Command) -> Option<&'static dyn Recognizer> {
+        self.find_index(fs, cmd).map(|i| self.recognizers[i])
+    }
+
+    fn find_index(&self, fs: &Fsx, cmd: &Command) -> Option<usize> {
+        self.recognizers.iter().position(|r| r.matches(cmd, fs))
     }
 
     /// Recognizes one command: strips wrappers, dispatches, and for an unknown
@@ -794,7 +799,7 @@ impl Registry {
         // builtin or file utility of the same name does (`./scripts/test` is not
         // `test`, `./scripts/install` not `install`).
         let found = self
-            .find_index(&real)
+            .find_index(cx.fs, &real)
             .filter(|&i| i < self.fallbacks || !own_script(&real, &cx2));
         let generator = found.is_some_and(|i| i < self.generators);
         // Redirections: inputs and outputs, whatever the program. A generator's stdout
@@ -816,9 +821,9 @@ impl Registry {
                 if generator {
                     out.output_of_kind(p, OutputKind::Generated);
                 } else if r.op.contains(">>") {
-                    out.write(p, cx.repo_root);
+                    out.write(cx.fs, p, cx.repo_root);
                 } else {
-                    let kind = match crate::spec::write_kind(&p, cx.repo_root) {
+                    let kind = match crate::spec::write_kind(cx.fs, &p, cx.repo_root) {
                         OutputKind::InPlace => OutputKind::Generated,
                         k => k,
                     };
@@ -974,7 +979,7 @@ mod tests {
                 scripts: &[],
                 depth: 0,
                 budget: &budget,
-                fs: &Fsx,
+                fs: crate::test_fs(),
             };
             let mut out = TaskSpec::default();
             let rep = registry().recognize(&cmd, &cx, &mut out);
@@ -1019,7 +1024,9 @@ mod tests {
         cache.confine(&repo, []);
         let env = BTreeMap::new();
         let budget = Budget::new();
-        let workspace = crate::sources::Workspace::from_roots(&repo, Vec::<String>::new());
+        let fs = Fsx::new(cache);
+        let workspace =
+            crate::sources::Workspace::from_roots_with_fs(&fs, &repo, Vec::<String>::new());
         let cx = RecognizeCx {
             workspace: &workspace,
             repo_root: &repo,
@@ -1029,16 +1036,14 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &budget,
-            fs: &Fsx,
+            fs: &fs,
         };
         let frame = turborepo_trace_core::record::start();
-        let (content, found, hidden) = turborepo_trace_core::fsx::with_fs(&cache, || {
-            (
-                cx.read_to_string(&repo.join("a.txt")).unwrap(),
-                cx.is_file(&repo.join("a.txt")),
-                cx.is_file(&host.join("h.txt")),
-            )
-        });
+        let (content, found, hidden) = (
+            cx.read_to_string(&repo.join("a.txt")).unwrap(),
+            cx.is_file(&repo.join("a.txt")),
+            cx.is_file(&host.join("h.txt")),
+        );
         let obs = frame.finish();
         assert_eq!(content, "x");
         assert!(found);

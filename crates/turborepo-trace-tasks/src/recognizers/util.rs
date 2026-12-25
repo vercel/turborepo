@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_frameworks::jsconfig;
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
@@ -105,13 +105,13 @@ pub fn positionals<'a>(args: &[Arg<'a>]) -> Vec<&'a str> {
 
 /// Adds a path argument as an input: a glob becomes a membership of the cwd, a
 /// directory a `**` membership, anything else (existing or not) an input file.
-pub fn add_path_input(cmd: &Command, arg: &str, reason: &str, out: &mut TaskSpec) {
+pub fn add_path_input(fs: &Fsx, cmd: &Command, arg: &str, reason: &str, out: &mut TaskSpec) {
     if arg.contains('$') || arg.contains('`') {
         // A computed path: the registry adds the package directory for dynamic words.
         return;
     }
     if crate::glob::is_glob(arg) {
-        add_glob(&cmd.cwd, arg, reason, out);
+        add_glob(fs, &cmd.cwd, arg, reason, out);
         return;
     }
     let p = cmd.path(arg);
@@ -119,13 +119,13 @@ pub fn add_path_input(cmd: &Command, arg: &str, reason: &str, out: &mut TaskSpec
         // An absolute path the command writes out: not looked up where it lands on this
         // machine. A directory that it may name inside the repository is a membership,
         // like a directory inside; the files it may name are the input's readings.
-        for (dir, _) in fsx::readings(&p) {
-            if fsx::is_dir(&dir) {
+        for (dir, _) in fs.readings(&p) {
+            if fs.is_dir(&dir) {
                 out.membership(dir, "**", reason);
             }
         }
         out.input(p);
-    } else if fsx::is_dir(&p) {
+    } else if fs.is_dir(&p) {
         out.membership(p, "**", reason);
     } else {
         out.input(p);
@@ -156,7 +156,7 @@ fn excludes_left(out: &TaskSpec) -> usize {
 /// Adds a glob (relative to `base`, or absolute) as a membership rooted at its
 /// static prefix. A leading `!` adds an exclude to every membership whose
 /// directory contains it instead, up to [`MAX_TASK_EXCLUDES`].
-pub fn add_glob(base: &Path, pattern: &str, reason: &str, out: &mut TaskSpec) {
+pub fn add_glob(fs: &Fsx, base: &Path, pattern: &str, reason: &str, out: &mut TaskSpec) {
     if let Some(neg) = pattern.strip_prefix('!') {
         let (prefix, rest) = crate::glob::split_static_prefix(neg);
         let dir = fsx::join(base, prefix);
@@ -202,7 +202,7 @@ pub fn add_glob(base: &Path, pattern: &str, reason: &str, out: &mut TaskSpec) {
     let (prefix, rest) = crate::glob::split_static_prefix(pattern);
     let dir = fsx::join(base, prefix);
     if rest.is_empty() {
-        if fsx::is_dir(&dir) {
+        if fs.is_dir(&dir) {
             out.membership(dir, "**", reason);
         } else {
             out.input(dir);
@@ -215,30 +215,30 @@ pub fn add_glob(base: &Path, pattern: &str, reason: &str, out: &mut TaskSpec) {
 /// Adds existing-file positional arguments as inputs (for programs whose
 /// arguments are mostly paths), skipping words that look like options or
 /// values.
-pub fn add_existing_files(cmd: &Command, words: &[&str], out: &mut TaskSpec) {
+pub fn add_existing_files(fs: &Fsx, cmd: &Command, words: &[&str], out: &mut TaskSpec) {
     for w in words {
         if w.starts_with('-') || w.is_empty() {
             continue;
         }
         let p = cmd.path(w);
-        if fsx::is_file(&p) {
+        if fs.is_file(&p) {
             out.input(p);
         }
     }
 }
 
 /// Finds the first existing config among `names` in `dir`.
-pub fn find_config(dir: &Path, names: &[&str]) -> Option<PathBuf> {
-    fsx::first_existing(dir, names)
+pub fn find_config(fs: &Fsx, dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    fs.first_existing(dir, names)
 }
 
 /// The nearest ancestor of `dir` (inclusive) containing `name`, stopping at
 /// `stop` (inclusive) when given.
-pub fn find_up(dir: &Path, name: &str, stop: Option<&Path>) -> Option<PathBuf> {
+pub fn find_up(fs: &Fsx, dir: &Path, name: &str, stop: Option<&Path>) -> Option<PathBuf> {
     let mut d = Some(dir);
     while let Some(x) = d {
         let p = x.join(name);
-        if fsx::is_file(&p) {
+        if fs.is_file(&p) {
             return Some(p);
         }
         if stop.is_some_and(|s| s == x) {
@@ -260,8 +260,8 @@ pub fn add_code_config(p: &Path, out: &mut TaskSpec) {
 
 /// Loads a JS/TS/JSON config with the lang-js config evaluator: the value plus
 /// every file read (added as configs; code files also as entries).
-pub fn load_js_config(p: &Path, out: &mut TaskSpec) -> Option<ConfigVal> {
-    let l = jsconfig::load(p, jsconfig::LoadOptions::default());
+pub fn load_js_config(fs: &Fsx, p: &Path, out: &mut TaskSpec) -> Option<ConfigVal> {
+    let l = jsconfig::load(fs, p, jsconfig::LoadOptions::default());
     for f in &l.files {
         out.config(f.clone());
     }
@@ -313,21 +313,21 @@ fn collect_strings(v: &ConfigVal, out: &mut Vec<String>, complete: &mut bool, de
 /// Resolves a module-like entry (`./src/index.ts`, `src/index`) against `dir`:
 /// exact, with a JS/TS extension, or an `index` file. Returns the plain join
 /// when nothing exists (a probe).
-pub fn resolve_js_file(dir: &Path, spec: &str) -> PathBuf {
+pub fn resolve_js_file(fs: &Fsx, dir: &Path, spec: &str) -> PathBuf {
     let base = fsx::join(dir, spec);
-    if fsx::is_file(&base) {
+    if fs.is_file(&base) {
         return base;
     }
     let s = base.to_string_lossy().into_owned();
     for e in ["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"] {
         let p = PathBuf::from(format!("{s}.{e}"));
-        if fsx::is_file(&p) {
+        if fs.is_file(&p) {
             return p;
         }
     }
     for e in ["ts", "tsx", "js", "jsx", "mjs", "cjs"] {
         let p = base.join(format!("index.{e}"));
-        if fsx::is_file(&p) {
+        if fs.is_file(&p) {
             return p;
         }
     }
@@ -371,10 +371,22 @@ mod tests {
         let mut out = TaskSpec::default();
         let n = 1000;
         for i in 0..n {
-            add_glob(base, &format!("src/*{i}.ts"), "test files", &mut out);
+            add_glob(
+                crate::test_fs(),
+                base,
+                &format!("src/*{i}.ts"),
+                "test files",
+                &mut out,
+            );
         }
         for i in 0..n {
-            add_glob(base, &format!("!src/x{i}.ts"), "test files", &mut out);
+            add_glob(
+                crate::test_fs(),
+                base,
+                &format!("!src/x{i}.ts"),
+                "test files",
+                &mut out,
+            );
         }
         assert!(excludes(&out) <= MAX_TASK_EXCLUDES, "{}", excludes(&out));
         assert_eq!(out.memberships.len(), n, "no membership was dropped");
@@ -390,10 +402,16 @@ mod tests {
         let mut out = TaskSpec::default();
         let n = 1000;
         for _ in 0..n {
-            add_glob(base, "src/*.ts", "test files", &mut out);
+            add_glob(crate::test_fs(), base, "src/*.ts", "test files", &mut out);
         }
         for i in 0..n {
-            add_glob(base, &format!("!src/x{i}.ts"), "test files", &mut out);
+            add_glob(
+                crate::test_fs(),
+                base,
+                &format!("!src/x{i}.ts"),
+                "test files",
+                &mut out,
+            );
         }
         assert!(excludes(&out) <= MAX_TASK_EXCLUDES, "{}", excludes(&out));
         assert_eq!(broad_notes(&out), 1, "{:?}", out.uncertainties);
@@ -405,9 +423,27 @@ mod tests {
     fn ordinary_negations_apply_everywhere() {
         let base = Path::new("/repo/packages/app");
         let mut out = TaskSpec::default();
-        add_glob(base, "src/**/*.ts", "test files", &mut out);
-        add_glob(base, "src/lib/**/*.ts", "test files", &mut out);
-        add_glob(base, "!src/lib/gen", "test files", &mut out);
+        add_glob(
+            crate::test_fs(),
+            base,
+            "src/**/*.ts",
+            "test files",
+            &mut out,
+        );
+        add_glob(
+            crate::test_fs(),
+            base,
+            "src/lib/**/*.ts",
+            "test files",
+            &mut out,
+        );
+        add_glob(
+            crate::test_fs(),
+            base,
+            "!src/lib/gen",
+            "test files",
+            &mut out,
+        );
         let got: Vec<&[String]> = out.memberships.iter().map(|m| &m.exclude[..]).collect();
         assert_eq!(
             got,

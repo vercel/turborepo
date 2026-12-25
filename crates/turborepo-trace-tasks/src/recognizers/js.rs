@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_frameworks::nextjs::NextApp;
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
@@ -69,22 +69,22 @@ pub struct TsProject {
 
 /// Resolves a tsconfig path argument: a file, or a directory holding
 /// `tsconfig.json`.
-pub fn tsconfig_path(p: PathBuf) -> PathBuf {
-    if fsx::is_dir(&p) {
+pub fn tsconfig_path(fs: &Fsx, p: PathBuf) -> PathBuf {
+    if fs.is_dir(&p) {
         p.join("tsconfig.json")
     } else {
         p
     }
 }
 
-fn resolve_extends(dir: &Path, spec: &str) -> Option<PathBuf> {
+fn resolve_extends(fs: &Fsx, dir: &Path, spec: &str) -> Option<PathBuf> {
     if spec.starts_with('.') || spec.starts_with('/') {
         let p = fsx::join(dir, spec);
-        if fsx::is_file(&p) {
+        if fs.is_file(&p) {
             return Some(p);
         }
         let j = PathBuf::from(format!("{}.json", p.to_string_lossy()));
-        if fsx::is_file(&j) {
+        if fs.is_file(&j) {
             return Some(j);
         }
         return Some(p);
@@ -98,7 +98,7 @@ fn resolve_extends(dir: &Path, spec: &str) -> Option<PathBuf> {
             PathBuf::from(format!("{}.json", base.to_string_lossy())),
             base.join("tsconfig.json"),
         ] {
-            if fsx::is_file(&cand) {
+            if fs.is_file(&cand) {
                 return Some(cand);
             }
         }
@@ -108,12 +108,12 @@ fn resolve_extends(dir: &Path, spec: &str) -> Option<PathBuf> {
 }
 
 /// Loads `file` and its `extends` chain (depth-limited).
-pub fn load_tsconfig(file: &Path) -> TsProject {
+pub fn load_tsconfig(fs: &Fsx, file: &Path) -> TsProject {
     let mut p = TsProject {
         file: file.to_path_buf(),
         ..Default::default()
     };
-    load_into(file, &mut p, 0);
+    load_into(fs, file, &mut p, 0);
     p
 }
 
@@ -135,7 +135,7 @@ fn expand_config_dir(s: &str, leaf_dir: &Path) -> String {
     }
 }
 
-fn load_into(file: &Path, p: &mut TsProject, depth: usize) {
+fn load_into(fs: &Fsx, file: &Path, p: &mut TsProject, depth: usize) {
     if depth > 16 || p.configs.iter().any(|c| c == file) {
         return;
     }
@@ -143,11 +143,12 @@ fn load_into(file: &Path, p: &mut TsProject, depth: usize) {
     let dir = file.parent().unwrap_or(Path::new("/")).to_path_buf();
     let leaf_dir = p.file.parent().unwrap_or(Path::new("/")).to_path_buf();
     let l = turborepo_trace_frameworks::jsconfig::load(
+        fs,
         file,
         turborepo_trace_frameworks::jsconfig::LoadOptions::default(),
     );
     let Some(v) = l.value else {
-        if fsx::is_file(file) {
+        if fs.is_file(file) {
             p.problems
                 .push(format!("unreadable tsconfig {}", file.display()));
         }
@@ -182,7 +183,7 @@ fn load_into(file: &Path, p: &mut TsProject, depth: usize) {
                 .as_ref()
                 .and_then(|x| x.as_str().map(str::to_string))
             {
-                p.references.push(tsconfig_path(fsx::join(&dir, &s)));
+                p.references.push(tsconfig_path(fs, fsx::join(&dir, &s)));
             }
         }
     }
@@ -223,8 +224,8 @@ fn load_into(file: &Path, p: &mut TsProject, depth: usize) {
             if !(b.starts_with('.') || b.starts_with('/')) {
                 p.packages.push(package_name(&b).to_string());
             }
-            match resolve_extends(&dir, &b) {
-                Some(f) => load_into(&f, p, depth + 1),
+            match resolve_extends(fs, &dir, &b) {
+                Some(f) => load_into(fs, &f, p, depth + 1),
                 None => p.problems.push(format!("tsconfig base `{b}` not found")),
             }
         }
@@ -290,8 +291,8 @@ const DECLARATION_PATTERNS: &[&str] = &["**/*.d.*ts", "**/*.d.*ts.map"];
 /// (`*.d.ts` and maps) into `outDir`, so a runtime import of `outDir/index.js`
 /// is not its product. `exact_emit: false` (emit flags on the command line
 /// override the config) keeps the whole emit directories instead.
-fn ts_unit(file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit {
-    let (p, observations) = turborepo_trace_core::record::capture(|| load_tsconfig(file));
+fn ts_unit(fs: &Fsx, file: &Path, exact_emit: bool, kept: &mut usize) -> TsUnit {
+    let (p, observations) = turborepo_trace_core::record::capture(|| load_tsconfig(fs, file));
     // The enclosing frame (the task's) sees the same observations.
     turborepo_trace_core::record::replay(&observations);
     let cfg_dir = file.parent().unwrap_or(Path::new("/")).to_path_buf();
@@ -488,7 +489,9 @@ impl TsUnit {
 
 /// Reads the project `file` and, with `references`, every project it references
 /// (transitively, each once, at most [`MAX_TS_PROJECTS`]) into `units`.
+#[allow(clippy::too_many_arguments)]
 fn collect_ts_projects(
+    fs: &Fsx,
     file: &Path,
     references: bool,
     exact_emit: bool,
@@ -515,12 +518,12 @@ fn collect_ts_projects(
         return;
     }
     seen.push(file.to_path_buf());
-    let unit = ts_unit(file, exact_emit, kept);
+    let unit = ts_unit(fs, file, exact_emit, kept);
     let refs = unit.references.clone();
     units.push(unit);
     if references {
         for r in &refs {
-            collect_ts_projects(r, true, exact_emit, out, seen, units, kept);
+            collect_ts_projects(fs, r, true, exact_emit, out, seen, units, kept);
         }
     }
 }
@@ -528,8 +531,14 @@ fn collect_ts_projects(
 /// Adds a tsconfig project to `out`: configs, `files` inputs, `include`
 /// memberships (minus `exclude`), outputs; referenced projects too when
 /// `references` is true.
-pub fn add_ts_project(file: &Path, references: bool, out: &mut TaskSpec, seen: &mut Vec<PathBuf>) {
-    add_ts_projects(&[file.to_path_buf()], references, true, None, out, seen);
+pub fn add_ts_project(
+    fs: &Fsx,
+    file: &Path,
+    references: bool,
+    out: &mut TaskSpec,
+    seen: &mut Vec<PathBuf>,
+) {
+    add_ts_projects(fs, &[file.to_path_buf()], references, true, None, out, seen);
 }
 
 /// [`add_ts_project`] for several projects. With `part` (`tsc -b`: the part
@@ -539,6 +548,7 @@ pub fn add_ts_project(file: &Path, references: bool, out: &mut TaskSpec, seen: &
 /// writes for a project depends on that project and its references only,
 /// whichever task runs it.
 fn add_ts_projects(
+    fs: &Fsx,
     files: &[PathBuf],
     references: bool,
     exact_emit: bool,
@@ -552,7 +562,9 @@ fn add_ts_projects(
     // multiply it, and the parts clone the memberships again.
     let mut kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
     for f in files {
-        collect_ts_projects(f, references, exact_emit, out, seen, &mut units, &mut kept);
+        collect_ts_projects(
+            fs, f, references, exact_emit, out, seen, &mut units, &mut kept,
+        );
     }
     // A project is complete when it has no problem and every project it references
     // was read and is complete (to a fixed point: references may form cycles).
@@ -684,7 +696,9 @@ impl Recognizer for Tsc {
             let projects: Vec<PathBuf> = if pos.is_empty() {
                 vec![cmd.path("tsconfig.json")]
             } else {
-                pos.iter().map(|p| tsconfig_path(cmd.path(p))).collect()
+                pos.iter()
+                    .map(|p| tsconfig_path(cx.fs, cmd.path(p)))
+                    .collect()
             };
             // The compiler is part of what a project's outputs depend on: one part kind per
             // compiler.
@@ -694,10 +708,11 @@ impl Recognizer for Tsc {
                 format!("{TS_PROJECT}-{prog}")
             };
             let part = (exact_emit && prog != "tsc-alias").then_some((kind.as_str(), tool));
-            add_ts_projects(&projects, true, exact_emit, part, out, &mut seen);
+            add_ts_projects(cx.fs, &projects, true, exact_emit, part, out, &mut seen);
         } else if let Some(p) = opt(&args, &["-p", "--project"]) {
             add_ts_projects(
-                &[tsconfig_path(cmd.path(p))],
+                cx.fs,
+                &[tsconfig_path(cx.fs, cmd.path(p))],
                 false,
                 exact_emit,
                 None,
@@ -708,14 +723,14 @@ impl Recognizer for Tsc {
             // Explicit files: tsconfig is ignored.
             for f in pos {
                 if crate::glob::is_glob(f) {
-                    add_glob(&cmd.cwd, f, "tsc files", out);
+                    add_glob(cx.fs, &cmd.cwd, f, "tsc files", out);
                 } else {
                     out.entry(cmd.path(f), EntryLang::Js);
                 }
             }
         } else {
-            match find_up(&cmd.cwd, "tsconfig.json", Some(cx.repo_root)) {
-                Some(t) => add_ts_projects(&[t], false, exact_emit, None, out, &mut seen),
+            match find_up(cx.fs, &cmd.cwd, "tsconfig.json", Some(cx.repo_root)) {
+                Some(t) => add_ts_projects(cx.fs, &[t], false, exact_emit, None, out, &mut seen),
                 None => {
                     out.uncertain(UncertaintyKind::UnknownCommand, "tsc without a tsconfig");
                     cx.whole_package(out, "tsc without a tsconfig");
@@ -814,7 +829,7 @@ impl Recognizer for Next {
             Some(d) => cmd.path(d),
             None => cmd.cwd.clone(),
         };
-        let app = NextApp::load(&root);
+        let app = NextApp::load(cx.fs, &root);
         if let Some(f) = &app.config.file {
             add_code_config(f, out);
         }
@@ -851,7 +866,7 @@ impl Recognizer for Next {
                         out.membership(cmd.path(d), "**", "next lint --dir");
                     }
                 }
-                eslint_configs(&root, cx.repo_root, out);
+                eslint_configs(cx.fs, &root, cx.repo_root, out);
                 Recognition::Full
             }
             "info" | "telemetry" => Recognition::Ignored,
@@ -885,8 +900,8 @@ impl Recognizer for Next {
                 }
                 // `next build` type-checks the tsconfig project.
                 let ts = root.join("tsconfig.json");
-                if fsx::is_file(&ts) {
-                    add_ts_project(&ts, false, out, &mut Vec::new());
+                if cx.fs.is_file(&ts) {
+                    add_ts_project(cx.fs, &ts, false, out, &mut Vec::new());
                 }
                 if sub == "build" {
                     out.output(root.join(".next"));
@@ -965,7 +980,7 @@ impl Recognizer for Vite {
         };
         let config = match opt(&args, &["-c", "--config"]) {
             Some(c) => Some(cmd.path(c)),
-            None => find_config(&root, VITE_CONFIGS),
+            None => find_config(cx.fs, &root, VITE_CONFIGS),
         };
         let mut partial = false;
         let mut out_dir: Option<PathBuf> = None;
@@ -973,7 +988,7 @@ impl Recognizer for Vite {
         let mut public_dir: Option<PathBuf> = None;
         if let Some(c) = &config {
             let cfg_dir = c.parent().unwrap_or(&root).to_path_buf();
-            match load_js_config(c, out) {
+            match load_js_config(cx.fs, c, out) {
                 Some(v) if !matches!(v, ConfigVal::Function(_) | ConfigVal::Unknown(_)) => {
                     if let Some(r) = v
                         .field("root")
@@ -1024,14 +1039,14 @@ impl Recognizer for Vite {
         }
         if inputs_from_config.is_empty() {
             let index = root.join("index.html");
-            html_entry(&index, &root, out);
+            html_entry(cx.fs, &index, &root, out);
         } else {
             for i in &inputs_from_config {
                 let p = fsx::join(&root, i);
                 if p.extension().is_some_and(|e| e == "html") {
-                    html_entry(&p, &root, out);
+                    html_entry(cx.fs, &p, &root, out);
                 } else {
-                    out.entry(resolve_js_file(&root, i), EntryLang::Js);
+                    out.entry(resolve_js_file(cx.fs, &root, i), EntryLang::Js);
                 }
             }
         }
@@ -1063,9 +1078,9 @@ impl Recognizer for Vite {
 
 /// An HTML entry: the file is an input, and its local `<script src>` / `<link
 /// href>` targets are entries (absolute URLs are relative to `root`).
-pub fn html_entry(html: &Path, root: &Path, out: &mut TaskSpec) {
+pub fn html_entry(fs: &Fsx, html: &Path, root: &Path, out: &mut TaskSpec) {
     out.input(html.to_path_buf());
-    let Ok(src) = fsx::read_to_string(html) else {
+    let Ok(src) = fs.read_to_string(html) else {
         return;
     };
     let dir = html.parent().unwrap_or(root);
@@ -1097,7 +1112,7 @@ pub fn html_entry(html: &Path, root: &Path, out: &mut TaskSpec) {
             let p = fsx::normalize(&p);
             if EntryLang::of(&p) == EntryLang::Js {
                 out.entry(p, EntryLang::Js);
-            } else if fsx::is_file(&p) || attr == "src=" {
+            } else if fs.is_file(&p) || attr == "src=" {
                 out.input(p);
             }
         }
@@ -1160,6 +1175,7 @@ impl Recognizer for Tsup {
             Some(c) => Some(cmd.path(c)),
             None if flag(&args, &["--no-config"]) => None,
             None => find_config(
+                cx.fs,
                 &cmd.cwd,
                 if prog == "tsdown" {
                     &["tsdown.config.ts", "tsdown.config.js", "tsdown.config.mjs"]
@@ -1170,7 +1186,7 @@ impl Recognizer for Tsup {
         };
         let config_val = match &config {
             Some(c) => {
-                let v = load_js_config(c, out);
+                let v = load_js_config(cx.fs, c, out);
                 if v.is_none() {
                     partial = true;
                 }
@@ -1178,7 +1194,7 @@ impl Recognizer for Tsup {
             }
             None => {
                 let pj = cmd.cwd.join("package.json");
-                let v = crate::sources::read_json(&pj).and_then(|j| j.get(prog).cloned());
+                let v = crate::sources::read_json(cx.fs, &pj).and_then(|j| j.get(prog).cloned());
                 v.map(|j| json_to_config(&j))
             }
         };
@@ -1219,23 +1235,23 @@ impl Recognizer for Tsup {
         }
         for e in &entries {
             if crate::glob::is_glob(e) {
-                add_glob(&cmd.cwd, e, "tsup entry glob", out);
+                add_glob(cx.fs, &cmd.cwd, e, "tsup entry glob", out);
             } else {
-                out.entry(resolve_js_file(&cmd.cwd, e), EntryLang::Js);
+                out.entry(resolve_js_file(cx.fs, &cmd.cwd, e), EntryLang::Js);
             }
         }
         match opt(&args, &["--tsconfig"]) {
             Some(t) => out.config(cmd.path(t)),
             None => {
-                if let Some(t) = find_up(&cmd.cwd, "tsconfig.json", Some(cx.repo_root)) {
+                if let Some(t) = find_up(cx.fs, &cmd.cwd, "tsconfig.json", Some(cx.repo_root)) {
                     out.config(t);
                 }
             }
         }
         if flag(&args, &["--dts", "--dts-only", "--experimental-dts"]) {
             let ts = cmd.cwd.join("tsconfig.json");
-            if fsx::is_file(&ts) {
-                add_ts_project(&ts, false, out, &mut Vec::new());
+            if cx.fs.is_file(&ts) {
+                add_ts_project(cx.fs, &ts, false, out, &mut Vec::new());
             }
         }
         out.output(
@@ -1303,7 +1319,9 @@ impl Recognizer for Esbuild {
                 match (k, v) {
                     ("outfile" | "outdir" | "metafile", Some(v)) => out.output(cmd.path(v)),
                     ("tsconfig", Some(v)) => out.config(cmd.path(v)),
-                    ("inject", Some(v)) => out.entry(resolve_js_file(&cmd.cwd, v), EntryLang::Js),
+                    ("inject", Some(v)) => {
+                        out.entry(resolve_js_file(cx.fs, &cmd.cwd, v), EntryLang::Js)
+                    }
                     ("alias", Some(_)) | ("external", Some(_)) => {}
                     _ => {}
                 }
@@ -1320,12 +1338,12 @@ impl Recognizer for Esbuild {
             // `out=in` entry syntax.
             let src = a.split_once('=').map_or(a, |(_, s)| s);
             if w.glob || crate::glob::is_glob(src) {
-                add_glob(&cmd.cwd, src, "esbuild entry glob", out);
+                add_glob(cx.fs, &cmd.cwd, src, "esbuild entry glob", out);
             } else {
                 out.entry(cmd.path(src), EntryLang::of(Path::new(src)));
             }
         }
-        if let Some(t) = find_up(&cmd.cwd, "tsconfig.json", Some(cx.repo_root)) {
+        if let Some(t) = find_up(cx.fs, &cmd.cwd, "tsconfig.json", Some(cx.repo_root)) {
             out.config(t);
         }
         if !any || partial {
@@ -1422,9 +1440,9 @@ impl Recognizer for Rollup {
         }
         let mut partial = false;
         if use_config {
-            let c = config.or_else(|| find_config(&cmd.cwd, ROLLUP_CONFIGS));
+            let c = config.or_else(|| find_config(cx.fs, &cmd.cwd, ROLLUP_CONFIGS));
             match c {
-                Some(c) => match load_js_config(&c, out) {
+                Some(c) => match load_js_config(cx.fs, &c, out) {
                     Some(v) => {
                         let cfgs = match &v {
                             ConfigVal::Arr(a) => a.clone(),
@@ -1441,7 +1459,7 @@ impl Recognizer for Rollup {
                                     let (s, complete) = strings(&i);
                                     partial |= !complete;
                                     for x in s {
-                                        out.entry(resolve_js_file(&dir, &x), EntryLang::Js);
+                                        out.entry(resolve_js_file(cx.fs, &dir, &x), EntryLang::Js);
                                     }
                                 }
                                 None => partial = true,
@@ -1470,7 +1488,7 @@ impl Recognizer for Rollup {
             }
         }
         for x in inputs {
-            out.entry(resolve_js_file(&cmd.cwd, &x), EntryLang::Js);
+            out.entry(resolve_js_file(cx.fs, &cmd.cwd, &x), EntryLang::Js);
         }
         if partial {
             out.uncertain(
@@ -1548,7 +1566,7 @@ impl Recognizer for Webpack {
                     WEBPACK_CONFIGS.iter().map(|s| s.to_string()).collect()
                 };
                 let names: Vec<&str> = names.iter().map(String::as_str).collect();
-                find_config(&cmd.cwd, &names).into_iter().collect()
+                find_config(cx.fs, &cmd.cwd, &names).into_iter().collect()
             } else {
                 c.into_iter().map(|c| cmd.path(c)).collect()
             }
@@ -1559,7 +1577,7 @@ impl Recognizer for Webpack {
             .collect();
         let mut context = cmd.cwd.clone();
         for c in &configs {
-            match load_js_config(c, out) {
+            match load_js_config(cx.fs, c, out) {
                 Some(v) => {
                     for cfg in match &v {
                         ConfigVal::Arr(a) => a.clone(),
@@ -1602,7 +1620,7 @@ impl Recognizer for Webpack {
         }
         for e in &entries {
             if e.starts_with('.') || e.starts_with('/') {
-                out.entry(resolve_js_file(&context, e), EntryLang::Js);
+                out.entry(resolve_js_file(cx.fs, &context, e), EntryLang::Js);
             } else {
                 out.tool("npm", package_name(e));
             }
@@ -1687,12 +1705,12 @@ const PRETTIER_CONFIGS: &[&str] = &[
     ".editorconfig",
 ];
 
-fn eslint_configs(dir: &Path, repo_root: &Path, out: &mut TaskSpec) {
+fn eslint_configs(fs: &Fsx, dir: &Path, repo_root: &Path, out: &mut TaskSpec) {
     let mut d = Some(dir);
     while let Some(x) = d {
         for n in ESLINT_CONFIGS {
             let p = x.join(n);
-            if fsx::is_file(&p) {
+            if fs.is_file(&p) {
                 add_code_config(&p, out);
             }
         }
@@ -1795,13 +1813,15 @@ impl Recognizer for Lint {
             out.output(cmd.path(o));
         }
         match prog {
-            "eslint" | "xo" | "standard" | "oxlint" => eslint_configs(&cmd.cwd, cx.repo_root, out),
+            "eslint" | "xo" | "standard" | "oxlint" => {
+                eslint_configs(cx.fs, &cmd.cwd, cx.repo_root, out)
+            }
             "prettier" => {
                 let mut d = Some(cmd.cwd.as_path());
                 while let Some(x) = d {
                     for n in PRETTIER_CONFIGS {
                         let p = x.join(n);
-                        if fsx::is_file(&p) {
+                        if cx.fs.is_file(&p) {
                             add_code_config(&p, out);
                         }
                     }
@@ -1813,14 +1833,14 @@ impl Recognizer for Lint {
             }
             "biome" => {
                 for n in ["biome.json", "biome.jsonc"] {
-                    if let Some(p) = find_up(&cmd.cwd, n, Some(cx.repo_root)) {
+                    if let Some(p) = find_up(cx.fs, &cmd.cwd, n, Some(cx.repo_root)) {
                         out.config(p);
                     }
                 }
             }
             "oxfmt" => {
                 for n in [".oxfmtrc.json", ".oxfmtrc.jsonc"] {
-                    if let Some(p) = find_up(&cmd.cwd, n, Some(cx.repo_root)) {
+                    if let Some(p) = find_up(cx.fs, &cmd.cwd, n, Some(cx.repo_root)) {
                         out.config(p);
                     }
                 }
@@ -1836,7 +1856,7 @@ impl Recognizer for Lint {
                     "stylelint.config.mjs",
                     ".stylelintignore",
                 ] {
-                    if let Some(p) = find_up(&cmd.cwd, n, Some(cx.repo_root)) {
+                    if let Some(p) = find_up(cx.fs, &cmd.cwd, n, Some(cx.repo_root)) {
                         add_code_config(&p, out);
                     }
                 }
@@ -1894,7 +1914,7 @@ impl Recognizer for Lint {
             if cmd.argv.iter().any(|w| w.text == p && w.dynamic) {
                 continue;
             }
-            add_path_input(cmd, p, &format!("{prog} files"), out);
+            add_path_input(cx.fs, cmd, p, &format!("{prog} files"), out);
         }
         Recognition::Full
     }
@@ -1975,7 +1995,13 @@ mod tests {
             );
             let pkg = root.join("packages/tokens");
             let mut out = TaskSpec::default();
-            add_ts_project(&pkg.join("tsconfig.json"), true, &mut out, &mut Vec::new());
+            add_ts_project(
+                crate::test_fs(),
+                &pkg.join("tsconfig.json"),
+                true,
+                &mut out,
+                &mut Vec::new(),
+            );
             let outs: Vec<&Path> = out.outputs.iter().map(|o| o.path.as_path()).collect();
             assert!(
                 outs.contains(&pkg.join("out").as_path()),
@@ -2035,7 +2061,13 @@ mod tests {
             .collect();
         let root = tree("many", &borrowed);
         let mut out = TaskSpec::default();
-        add_ts_project(&root.join("tsconfig.json"), true, &mut out, &mut Vec::new());
+        add_ts_project(
+            crate::test_fs(),
+            &root.join("tsconfig.json"),
+            true,
+            &mut out,
+            &mut Vec::new(),
+        );
         for i in 0..n {
             let d = root.join(format!("packages/p{i}/src"));
             assert!(
@@ -2067,6 +2099,7 @@ mod tests {
         let root = tree("expansion", &[("tsconfig.json", cfg.as_str())]);
         let mut out = TaskSpec::default();
         add_ts_project(
+            crate::test_fs(),
             &root.join("tsconfig.json"),
             false,
             &mut out,
@@ -2096,6 +2129,7 @@ mod tests {
         let root = tree("repeated", &[("tsconfig.json", cfg)]);
         let mut out = TaskSpec::default();
         add_ts_project(
+            crate::test_fs(),
             &root.join("tsconfig.json"),
             false,
             &mut out,
@@ -2121,6 +2155,7 @@ mod tests {
         let root = tree("outdir-truncation", &[("tsconfig.json", cfg.as_str())]);
         let mut out = TaskSpec::default();
         add_ts_project(
+            crate::test_fs(),
             &root.join("tsconfig.json"),
             false,
             &mut out,
@@ -2164,6 +2199,7 @@ mod tests {
         let root = tree("unapplied-cap", &[("tsconfig.json", cfg.as_str())]);
         let mut out = TaskSpec::default();
         add_ts_project(
+            crate::test_fs(),
             &root.join("tsconfig.json"),
             false,
             &mut out,
@@ -2195,7 +2231,13 @@ mod tests {
             .map(|i| format!("**/e{i}.ts"))
             .collect();
         out.memberships.push(seed);
-        add_ts_project(&root.join("second.json"), false, &mut out, &mut Vec::new());
+        add_ts_project(
+            crate::test_fs(),
+            &root.join("second.json"),
+            false,
+            &mut out,
+            &mut Vec::new(),
+        );
         assert_eq!(out.memberships.len(), 2);
         assert!(
             out.memberships[1].exclude.is_empty(),
@@ -2248,7 +2290,13 @@ mod tests {
             .collect();
         let root = tree("shared-budget", &borrowed);
         let mut out = TaskSpec::default();
-        add_ts_project(&root.join("tsconfig.json"), true, &mut out, &mut Vec::new());
+        add_ts_project(
+            crate::test_fs(),
+            &root.join("tsconfig.json"),
+            true,
+            &mut out,
+            &mut Vec::new(),
+        );
         // Every project keeps its own root, so no membership collapses another.
         assert_eq!(out.memberships.len(), projects * 64);
         let kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
@@ -2303,7 +2351,13 @@ mod tests {
             .collect();
         let root = tree("ordinary-solution", &borrowed);
         let mut out = TaskSpec::default();
-        add_ts_project(&root.join("tsconfig.json"), true, &mut out, &mut Vec::new());
+        add_ts_project(
+            crate::test_fs(),
+            &root.join("tsconfig.json"),
+            true,
+            &mut out,
+            &mut Vec::new(),
+        );
         assert_eq!(out.memberships.len(), projects * 4);
         let kept: usize = out.memberships.iter().map(|m| m.exclude.len()).sum();
         assert_eq!(kept, projects * 4 * 12);

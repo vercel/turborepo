@@ -39,7 +39,7 @@ use std::{
 };
 
 use serde_json::Value;
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::add_glob,
@@ -121,7 +121,7 @@ fn uncertainty_bytes(u: &TaskUncertainty) -> usize {
 impl DockerActions {
     /// The cached explicit-context analysis of `df` in `dir`, or a conservative
     /// action-directory fallback when the shared work or byte budget is spent.
-    fn input(&self, ws: &Workspace, df: &Path, dir: &Path) -> Arc<DockerActionInput> {
+    fn input(&self, fs: &Fsx, ws: &Workspace, df: &Path, dir: &Path) -> Arc<DockerActionInput> {
         let key = (fsx::normalize(df), fsx::normalize(dir));
         if let Some(a) = self.cache.borrow().get(&key).cloned() {
             return a;
@@ -131,6 +131,7 @@ impl DockerActions {
         } else {
             self.analyses.set(self.analyses.get() + 1);
             let a = crate::sources::docker::analyze(
+                fs,
                 ws,
                 &key.0,
                 None,
@@ -219,7 +220,7 @@ impl TaskSource for Workflows {
         }
         let root = &cx.workspace.root;
         let dir = root.join(".github/workflows");
-        let Some(entries) = fsx::read_dir(&dir) else {
+        let Some(entries) = cx.fs.read_dir(&dir) else {
             return Vec::new();
         };
         let mut files: Vec<PathBuf> = entries
@@ -233,7 +234,7 @@ impl TaskSource for Workflows {
         let mut out = Vec::new();
         let actions = DockerActions::default();
         for f in files {
-            workflow(cx.workspace, &actions, &f, &mut out);
+            workflow(cx.fs, cx.workspace, &actions, &f, &mut out);
         }
         script::sanitize_lines(&mut out);
         out
@@ -437,10 +438,17 @@ fn static_matrix(job: &Value) -> BTreeMap<String, String> {
 }
 
 /// Adds every task of one workflow file to `out`.
-fn workflow(ws: &Workspace, actions: &DockerActions, file: &Path, out: &mut Vec<DiscoveredTask>) {
+fn workflow(
+    fs: &Fsx,
+    ws: &Workspace,
+    actions: &DockerActions,
+    file: &Path,
+    out: &mut Vec<DiscoveredTask>,
+) {
     let root = ws.root.as_path();
     let rel = repo_rel(root, file);
-    let doc = fsx::read_to_string(file)
+    let doc = fs
+        .read_to_string(file)
         .ok()
         .and_then(|s| parse_yaml(&s))
         .filter(Value::is_object);
@@ -460,14 +468,14 @@ fn workflow(ws: &Workspace, actions: &DockerActions, file: &Path, out: &mut Vec<
     let (paths, ignore) = paths_filters(&doc);
     for p in &paths {
         if p.starts_with('!') {
-            add_glob(root, p, PATHS_REASON, &mut filters);
+            add_glob(fs, root, p, PATHS_REASON, &mut filters);
             continue;
         }
         let (prefix, rest) = crate::glob::split_static_prefix(p);
         if rest.is_empty() {
             // A literal path: a directory covers everything below it, a file only itself.
             let abs = fsx::join(root, prefix);
-            if fsx::is_dir(&abs) {
+            if fs.is_dir(&abs) {
                 filters.membership(abs, "**", PATHS_REASON);
             } else {
                 let (d, f) = prefix.rsplit_once('/').unwrap_or(("", prefix));
@@ -504,10 +512,10 @@ fn workflow(ws: &Workspace, actions: &DockerActions, file: &Path, out: &mut Vec<
         let mut globs = Vec::new();
         hash_files(job, &mut globs);
         for g in globs {
-            add_glob(root, &g, "gha hashFiles", &mut base.spec);
+            add_glob(fs, root, &g, "gha hashFiles", &mut base.spec);
         }
         if let Some(u) = job.get("uses").and_then(scalar) {
-            reusable_workflow(root, &u, &mut base);
+            reusable_workflow(fs, root, &u, &mut base);
         }
         let mut env = wf_env.clone();
         static_env(job.get("env"), &mut env);
@@ -515,6 +523,7 @@ fn workflow(ws: &Workspace, actions: &DockerActions, file: &Path, out: &mut Vec<
         let matrix = static_matrix(job);
         let mut steps_out = Vec::new();
         let mut cx = StepsCx {
+            fs,
             ws,
             actions,
             docker_actions: BTreeSet::new(),
@@ -549,12 +558,12 @@ fn workflow(ws: &Workspace, actions: &DockerActions, file: &Path, out: &mut Vec<
 }
 
 /// `jobs.<id>.uses`: a reusable workflow.
-fn reusable_workflow(root: &Path, uses: &str, t: &mut DiscoveredTask) {
+fn reusable_workflow(fs: &Fsx, root: &Path, uses: &str, t: &mut DiscoveredTask) {
     if let Some(local) = uses.strip_prefix("./") {
         let p = root.join(local);
         let rel = repo_rel(root, &p);
         t.files.push(p.clone());
-        match fsx::read_to_string(&p).ok().and_then(|s| parse_yaml(&s)) {
+        match fs.read_to_string(&p).ok().and_then(|s| parse_yaml(&s)) {
             Some(doc) => {
                 if let Some(Value::Object(jobs)) = doc.get("jobs") {
                     for j in jobs.keys() {
@@ -600,6 +609,7 @@ const MAX_ACTION_EMITTED: u32 = 512;
 type ActionKey = (PathBuf, BTreeMap<String, String>, BTreeMap<String, String>);
 
 struct StepsCx<'a> {
+    fs: &'a Fsx,
     ws: &'a Workspace,
     actions: &'a DockerActions,
     /// `(Dockerfile, context)` already contributed to the current job.
@@ -713,6 +723,7 @@ impl StepsCx<'_> {
                         format!("run step with shell `{shell}`"),
                     );
                     crate::runs::scan_text(
+                        self.fs,
                         &run,
                         &format!("a `{shell}` step"),
                         self.root,
@@ -731,6 +742,7 @@ impl StepsCx<'_> {
                                 // A third-party action given a command (`command: pnpm test`
                                 // of a retry action) runs it.
                                 crate::runs::scan_text(
+                                    self.fs,
                                     &s,
                                     &format!("`with.{k}` of {uses}"),
                                     self.root,
@@ -773,7 +785,7 @@ impl StepsCx<'_> {
                         continue;
                     }
                     let p = fsx::join(self.root, line);
-                    if p.starts_with(self.root) && p != self.root && fsx::is_file(&p) {
+                    if p.starts_with(self.root) && p != self.root && self.fs.is_file(&p) {
                         base.spec.defines(p.clone());
                         base.spec.input(p);
                     }
@@ -783,7 +795,7 @@ impl StepsCx<'_> {
         };
         // A local action.
         let dir = fsx::join(self.root, local);
-        let Some(file) = fsx::first_existing(&dir, &["action.yml", "action.yaml"]) else {
+        let Some(file) = self.fs.first_existing(&dir, &["action.yml", "action.yaml"]) else {
             base.spec.input(dir.join("action.yml"));
             base.spec.uncertain(
                 UncertaintyKind::UnresolvedSpecifier,
@@ -794,7 +806,12 @@ impl StepsCx<'_> {
         if !self.files.contains(&file) {
             self.files.push(file.clone());
         }
-        let Some(doc) = fsx::read_to_string(&file).ok().and_then(|s| parse_yaml(&s)) else {
+        let Some(doc) = self
+            .fs
+            .read_to_string(&file)
+            .ok()
+            .and_then(|s| parse_yaml(&s))
+        else {
             base.spec.uncertain(
                 UncertaintyKind::ParseIncomplete,
                 format!("unreadable action {}", repo_rel(self.root, &file)),
@@ -876,8 +893,8 @@ impl StepsCx<'_> {
                         // directory as its context. Merge cached analysis so
                         // copied action-local inputs cover the job even if
                         // standalone context inference differs.
-                        if fsx::is_file(&df) {
-                            let input = self.actions.input(self.ws, &df, &dir);
+                        if self.fs.is_file(&df) {
+                            let input = self.actions.input(self.fs, self.ws, &df, &dir);
                             self.actions.add(&mut base.spec, &dir, &input);
                         }
                     }
@@ -893,7 +910,6 @@ impl StepsCx<'_> {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_core::Fsx;
 
     use super::*;
 
@@ -953,7 +969,7 @@ mod tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let tasks = Workflows.discover(&cx);
         assert_eq!(tasks.len(), 40);
@@ -1008,6 +1024,7 @@ mod tests {
         );
         let mut out = Vec::new();
         workflow(
+            crate::test_fs(),
             &Workspace::from_roots(&root, ["."]),
             &DockerActions::default(),
             &root.join(".github/workflows/ci.yml"),
@@ -1053,6 +1070,7 @@ mod tests {
         std::fs::write(&action, action_src).unwrap();
         let mut out = Vec::new();
         workflow(
+            crate::test_fs(),
             &Workspace::from_roots(&root, ["."]),
             &DockerActions::default(),
             &root.join(".github/workflows/ci.yml"),

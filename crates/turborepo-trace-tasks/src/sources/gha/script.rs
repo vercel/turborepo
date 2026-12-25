@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{Fsx, UncertaintyKind};
 
 use crate::{
     registry::{Recognition, RecognizeCx, Recognizer, registry},
@@ -132,11 +132,11 @@ impl Recognizer for ShellBuiltin {
     fn programs(&self) -> &'static [&'static str] {
         SHELL_BUILTINS
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, fs: &Fsx) -> bool {
         // Builtins the `noop` recognizer already knows (`echo`, `exit`, ...) stay its
         // own.
         cmd.program().is_some_and(|p| SHELL_BUILTINS.contains(&p))
-            && !crate::recognizers::fs::Ignore.matches(cmd)
+            && !crate::recognizers::fs::Ignore.matches(cmd, fs)
     }
     fn recognize(&self, _: &Command, _: &RecognizeCx<'_>, _: &mut TaskSpec) -> Recognition {
         Recognition::Ignored
@@ -765,7 +765,7 @@ impl Recognizer for ShellScript {
             "bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "source", ".",
         ]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         let Some(p) = cmd.program() else {
             return false;
         };
@@ -885,7 +885,10 @@ impl Recognizer for ShellScript {
                 // value, alongside the command-prefix environment. Unset outer
                 // names that only the child environment defines were already
                 // removed by recovery, as the outer shell would have done.
-                let parsed = shell::parse(&source, &cmd.cwd, &child_env);
+                let mut parsed = shell::parse(&source, &cmd.cwd, &child_env);
+                for c in &mut parsed.commands {
+                    c.repo_root = Some(cx.repo_root.to_path_buf());
+                }
                 if parsed.expansion_budget_exhausted {
                     out.membership(
                         cx.repo_root.to_path_buf(),
@@ -1047,7 +1050,10 @@ fn inline_script(
             env.insert((i + 1).to_string(), a.text.clone());
         }
     }
-    let parsed = shell::parse(&rw.text, &cmd.cwd, &env);
+    let mut parsed = shell::parse(&rw.text, &cmd.cwd, &env);
+    for c in &mut parsed.commands {
+        c.repo_root = Some(cx.repo_root.to_path_buf());
+    }
     let mut added = TaskSpec::default();
     if parsed.expansion_budget_exhausted {
         added.membership(
@@ -1058,7 +1064,7 @@ fn inline_script(
     }
     if !parsed.uncertainties.is_empty() {
         // Command substitutions and `eval` may start tests ([`crate::runs`]).
-        crate::runs::scan_unsupported_shell(&rw.text, cx.repo_root, &mut added);
+        crate::runs::scan_unsupported_shell(cx.fs, &rw.text, cx.repo_root, &mut added);
     }
     let mut r = Recognition::Full;
     for u in &parsed.uncertainties {
@@ -1094,7 +1100,7 @@ fn inline_script(
                     if rd.is_input() {
                         added.input(p);
                     } else if rd.op != "<<<" {
-                        added.write(p, cx.repo_root);
+                        added.write(cx.fs, p, cx.repo_root);
                     }
                 }
                 continue;
@@ -1157,7 +1163,6 @@ pub fn shebang_interpreter(src: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_core::Fsx;
 
     use super::*;
     use crate::registry::Budget;
@@ -1231,7 +1236,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let parsed = crate::shell::parse("local x=1; read -r y < in.txt; shift", root, &env);
         let mut out = TaskSpec::default();
@@ -1278,7 +1283,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let run = |script: &str| {
             let parsed = shell::parse(script, root, &env);
@@ -1696,7 +1701,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let mut out = TaskSpec::default();
         registry().recognize(&cmd, &cx, &mut out);

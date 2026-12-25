@@ -74,7 +74,13 @@ pub fn is_fallback(reason: &str) -> bool {
 /// Narrows the whole-repository fallbacks of a root-package task to the root
 /// package's own files, unless the task shows that it works on the workspace
 /// (see the module docs). `lines`: the task's command lines.
-pub(crate) fn settle(ws: &Workspace, pkg: &Package, lines: &[String], spec: &mut TaskSpec) {
+pub(crate) fn settle(
+    fs: &turborepo_trace_core::Fsx,
+    ws: &Workspace,
+    pkg: &Package,
+    lines: &[String],
+    spec: &mut TaskSpec,
+) {
     if pkg.dir != ws.root {
         return;
     }
@@ -113,7 +119,7 @@ pub(crate) fn settle(ws: &Workspace, pkg: &Package, lines: &[String], spec: &mut
         .entries
         .iter()
         .filter(|e| e.lang == EntryLang::Auto)
-        .filter_map(|e| turborepo_trace_core::fsx::read_to_string(&e.path).ok())
+        .filter_map(|e| fs.read_to_string(&e.path).ok())
         .filter(|s| s.len() <= MAX_SCRIPT)
         .collect();
     let root = ws.root.to_string_lossy();

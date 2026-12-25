@@ -30,8 +30,6 @@ use std::{
     sync::OnceLock,
 };
 
-use turborepo_trace_core::fsx;
-
 use crate::{
     recognizers::{run::package_name, util::resolve_js_file},
     registry::{WRAPPERS, registry},
@@ -333,14 +331,14 @@ fn reads_cwd(lx: &Lexed) -> bool {
 }
 
 /// Relative imports of a lexed file, resolved against `dir`.
-fn relative_imports(lx: &Lexed, dir: &Path) -> Vec<PathBuf> {
+fn relative_imports(fs: &turborepo_trace_core::Fsx, lx: &Lexed, dir: &Path) -> Vec<PathBuf> {
     lx.lits
         .iter()
         .filter(|l| {
             (l.value.starts_with("./") || l.value.starts_with("../"))
                 && ends_with_any(&l.ctx, &["require(", "import(", "from", "import"])
         })
-        .map(|l| resolve_js_file(dir, &l.value))
+        .map(|l| resolve_js_file(fs, dir, &l.value))
         .collect()
 }
 
@@ -356,7 +354,7 @@ fn dedup(v: Vec<&'static str>) -> Vec<&'static str> {
 }
 
 /// Scans the bin `entry` and its relative imports inside `pkg_dir`.
-pub fn scan(entry: &Path, pkg_dir: &Path) -> Scan {
+pub fn scan(fs: &turborepo_trace_core::Fsx, entry: &Path, pkg_dir: &Path) -> Scan {
     let mut s = Scan::default();
     let mut todo = vec![entry.to_path_buf()];
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
@@ -368,13 +366,13 @@ pub fn scan(entry: &Path, pkg_dir: &Path) -> Scan {
             continue;
         }
         if s.files.len() >= MAX_FILES {
-            s.capped |= f.starts_with(pkg_dir) && fsx::is_file(&f);
+            s.capped |= f.starts_with(pkg_dir) && fs.is_file(&f);
             continue;
         }
-        if !f.starts_with(pkg_dir) || !fsx::is_file(&f) {
+        if !f.starts_with(pkg_dir) || !fs.is_file(&f) {
             continue;
         }
-        let Ok(bytes) = fsx::read(&f) else { continue };
+        let Ok(bytes) = fs.read(&f) else { continue };
         let src = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_BYTES)]);
         let lx = lex(&src);
         let (st, wk) = file_tools(&lx);
@@ -390,7 +388,7 @@ pub fn scan(entry: &Path, pkg_dir: &Path) -> Scan {
         s.cwd |= reads_cwd(&lx);
         let dir = f.parent().unwrap_or(pkg_dir).to_path_buf();
         s.files.push(f);
-        let mut next = relative_imports(&lx, &dir);
+        let mut next = relative_imports(fs, &lx, &dir);
         next.reverse();
         todo.extend(next);
     }

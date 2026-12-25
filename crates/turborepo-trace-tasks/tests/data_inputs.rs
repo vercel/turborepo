@@ -11,11 +11,14 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     Options, Task, TaskSet, discover,
     spec::{Membership, OutputKind, TaskId, TaskSpec},
 };
+
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -134,7 +137,7 @@ fn tsc_emit_options_decide_what_is_only_read() {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: test_fs(),
         };
         let mut spec = TaskSpec::default();
         for c in &parsed.commands {

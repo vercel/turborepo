@@ -16,7 +16,7 @@ use std::{
     sync::Arc,
 };
 
-use turborepo_trace_core::{DirCache, Fsx, fsx};
+use turborepo_trace_core::{DirCache, Fsx};
 use turborepo_trace_frameworks::{
     FrameworkInputs, framework,
     location::{ProjectSpec, Tree, verdict},
@@ -31,10 +31,11 @@ fn write(root: &Path, rel: &str, content: &str) {
 /// Loads the jest config at `rel` as the graph build does: confined to the
 /// repository.
 fn load(repo: &Path, rel: &str) -> FrameworkInputs {
-    let fs = Arc::new(DirCache::new());
-    fs.confine(repo, []);
+    let cache = Arc::new(DirCache::new());
+    cache.confine(repo, []);
+    let fs = Fsx::new(cache);
     let jest = framework("jest").unwrap();
-    fsx::with_fs(&fs, || jest.load(&repo.join(rel), &Fsx))
+    jest.load(&repo.join(rel), &fs)
 }
 
 fn repo(name: &str) -> (tempfile::TempDir, PathBuf) {

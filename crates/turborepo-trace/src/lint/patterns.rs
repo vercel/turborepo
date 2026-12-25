@@ -22,7 +22,7 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
-use turborepo_trace_core::{DirCache, Fsx, fsx};
+use turborepo_trace_core::{DirCache, Fsx};
 use turborepo_trace_frameworks::{
     FrameworkInputs,
     location::{self, Culprit, DiscoverySpec, ProjectSpec, Tree, Verdict},
@@ -46,7 +46,8 @@ fn load(
 ) -> FrameworkInputs {
     let fs = Arc::new(DirCache::new());
     fs.confine(root, []);
-    fsx::with_fs(&fs, || fw.load(config, &Fsx))
+    let fs = Fsx::new(fs);
+    fw.load(config, &fs)
 }
 
 /// The repository's files (from the root, sorted): the nodes of the graph that
@@ -149,6 +150,7 @@ pub fn above_root(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
         .map(|(config, _, _)| config)
         .collect();
     let mut out: Vec<Finding> = Vec::new();
+    let fs = Fsx::new(Arc::new(DirCache::new()));
     for runner in RUNNERS {
         let Some(fw) = turborepo_trace_frameworks::framework(runner) else {
             continue;
@@ -159,12 +161,12 @@ pub fn above_root(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
         } else {
             files
                 .iter()
-                .filter(|rel| fw.is_config_file(&ctx.root.join(rel), &Fsx))
+                .filter(|rel| fw.is_config_file(&ctx.root.join(rel), &fs))
                 .collect()
         };
         for rel in configs {
             let config = ctx.root.join(rel);
-            if !fw.is_config_file(&config, &Fsx) {
+            if !fw.is_config_file(&config, &fs) {
                 continue;
             }
             let inputs = load(fw, ctx.root, &config);
@@ -237,14 +239,13 @@ pub fn above_root_note(root: &Path, rel: &str) -> Option<String> {
         let Some(fw) = turborepo_trace_frameworks::framework(runner) else {
             continue;
         };
-        let fs = Arc::new(DirCache::new());
-        fs.confine(root, []);
-        let Some(config) =
-            fsx::with_fs(&fs, || fw.config_for(&abs, &Fsx)).filter(|c| c.starts_with(root))
-        else {
+        let cache = Arc::new(DirCache::new());
+        cache.confine(root, []);
+        let fs = Fsx::new(cache);
+        let Some(config) = fw.config_for(&abs, &fs).filter(|c| c.starts_with(root)) else {
             continue;
         };
-        let inputs = fsx::with_fs(&fs, || fw.load(&config, &Fsx));
+        let inputs = fw.load(&config, &fs);
         for project in &inputs.projects {
             let Some((spec, fell_back)) = ProjectSpec::of(&project.discovery) else {
                 continue;
