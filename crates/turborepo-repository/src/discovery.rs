@@ -11,7 +11,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use crate::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback, ResolvedJavaScript},
     package_json::PackageJson,
-    package_manager::{self, PackageManager},
+    package_manager::{self, JsPackageManager},
     repo_files::RepoFiles,
 };
 
@@ -66,7 +66,7 @@ impl WorkspaceData {
 #[derive(Debug, Clone)]
 pub struct DiscoveryResponse {
     pub workspaces: Vec<WorkspaceData>,
-    pub package_manager: PackageManager,
+    pub package_manager: JsPackageManager,
 }
 
 #[derive(Debug)]
@@ -195,14 +195,14 @@ pub trait PackageDiscoveryBuilder {
 
 pub struct LocalPackageDiscovery {
     repo_root: AbsoluteSystemPathBuf,
-    package_manager: PackageManager,
+    package_manager: JsPackageManager,
     resolved: Option<ResolvedJavaScript>,
     discover_turbo_json: bool,
     repo_files: RepoFiles,
 }
 
 impl LocalPackageDiscovery {
-    pub fn new(repo_root: AbsoluteSystemPathBuf, package_manager: PackageManager) -> Self {
+    pub fn new(repo_root: AbsoluteSystemPathBuf, package_manager: JsPackageManager) -> Self {
         Self {
             repo_root,
             package_manager,
@@ -228,7 +228,7 @@ impl LocalPackageDiscovery {
 
 pub struct LocalPackageDiscoveryBuilder {
     repo_root: AbsoluteSystemPathBuf,
-    package_manager: Option<PackageManager>,
+    package_manager: Option<JsPackageManager>,
     resolved_javascript: Option<ResolvedJavaScript>,
     package_json: Option<PackageJson>,
     allow_missing_package_manager: bool,
@@ -239,7 +239,7 @@ pub struct LocalPackageDiscoveryBuilder {
 impl LocalPackageDiscoveryBuilder {
     pub fn new(
         repo_root: AbsoluteSystemPathBuf,
-        package_manager: Option<PackageManager>,
+        package_manager: Option<JsPackageManager>,
         package_json: Option<PackageJson>,
     ) -> Self {
         Self {
@@ -257,7 +257,7 @@ impl LocalPackageDiscoveryBuilder {
         self.allow_missing_package_manager = allow_missing_package_manager;
     }
 
-    pub fn with_package_manager(&mut self, package_manager: Option<PackageManager>) -> &mut Self {
+    pub fn with_package_manager(&mut self, package_manager: Option<JsPackageManager>) -> &mut Self {
         self.package_manager = package_manager;
         self
     }
@@ -288,13 +288,13 @@ impl PackageDiscoveryBuilder for LocalPackageDiscoveryBuilder {
             (Some(package_manager), resolved) => (package_manager, resolved),
             (None, Some(resolved)) => {
                 if self.allow_missing_package_manager {
-                    (resolved.package_manager().clone(), Some(resolved))
+                    (*resolved.package_manager(), Some(resolved))
                 } else {
                     let package_json = self.package_json.map(Ok).unwrap_or_else(|| {
                         PackageJson::load(&self.repo_root.join_component("package.json"))
                     })?;
                     let strict =
-                        PackageManager::get_package_manager(&self.repo_root, &package_json)?;
+                        JsPackageManager::get_package_manager(&self.repo_root, &package_json)?;
                     (strict, Some(resolved))
                 }
             }
@@ -308,7 +308,7 @@ impl PackageDiscoveryBuilder for LocalPackageDiscoveryBuilder {
                     &self.repo_files,
                     fallback,
                 )?;
-                (resolved.package_manager().clone(), Some(resolved))
+                (*resolved.package_manager(), Some(resolved))
             }
         };
 
@@ -522,15 +522,16 @@ mod local_tests {
     async fn turbo_json_discovery_can_be_disabled() {
         let (_dir, repo_root) = npm_workspace();
 
-        let with_turbo_json = LocalPackageDiscovery::new(repo_root.clone(), PackageManager::Npm)
-            .discover_packages()
-            .await
-            .unwrap();
+        let with_turbo_json =
+            LocalPackageDiscovery::new(repo_root.clone(), JsPackageManager::npm())
+                .discover_packages()
+                .await
+                .unwrap();
         assert_eq!(with_turbo_json.workspaces.len(), 1);
         assert!(with_turbo_json.workspaces[0].turbo_json.is_some());
 
         let mut builder =
-            LocalPackageDiscoveryBuilder::new(repo_root, Some(PackageManager::Npm), None);
+            LocalPackageDiscoveryBuilder::new(repo_root, Some(JsPackageManager::npm()), None);
         builder.with_turbo_json_discovery(false);
         let without_turbo_json = builder.build().unwrap().discover_packages().await.unwrap();
         assert_eq!(without_turbo_json.workspaces.len(), 1);
@@ -547,7 +548,7 @@ mod local_tests {
         turbo_json.remove_file().unwrap();
         turbo_jsonc.create_with_contents("{}").unwrap();
 
-        let discovery = LocalPackageDiscovery::new(repo_root.clone(), PackageManager::Npm)
+        let discovery = LocalPackageDiscovery::new(repo_root.clone(), JsPackageManager::npm())
             .discover_packages()
             .await
             .unwrap();
@@ -555,7 +556,7 @@ mod local_tests {
 
         turbo_json.create_with_contents("{}").unwrap();
 
-        let error = LocalPackageDiscovery::new(repo_root, PackageManager::Npm)
+        let error = LocalPackageDiscovery::new(repo_root, JsPackageManager::npm())
             .discover_packages()
             .await
             .unwrap_err();
@@ -578,7 +579,7 @@ mod caching_tests {
     fn test_caching_package_discovery() {
         let rt = Runtime::new().unwrap();
         rt.block_on(async {
-            let primary = StaticPackageDiscovery::empty(PackageManager::Npm);
+            let primary = StaticPackageDiscovery::empty(JsPackageManager::npm());
             let observed = primary.clone();
             let discovery = CachingPackageDiscovery::new(primary);
 

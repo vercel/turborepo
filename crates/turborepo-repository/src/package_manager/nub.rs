@@ -10,14 +10,20 @@
 //! a lockfile. A bare lockfile (nub's or any other) alone does not imply nub.
 //!
 //! Because Turborepo needs a parsed lockfile for pruning and cache hashing, the
-//! [`PackageManager::Nub`] variant carries the concrete package manager whose
-//! lockfile is present in the repository, and lockfile-related operations
-//! delegate to it. That parsing happens once nub is detected via the field;
-//! the lockfile name is never itself a detection signal.
+//! composed package manager keeps nub's binary family and the lockfile format
+//! present in the repository, and lockfile-related operations use that format.
+//! That parsing happens once nub is detected via the field; the lockfile name
+//! is never itself a detection signal.
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_METADATA_FILE_BYTES};
 
-use crate::package_manager::{PackageManager, bun, pnpm, yarn, yarn::YarnDetector};
+use crate::package_manager::{
+    bun,
+    javascript::LockfileFormat,
+    pnpm::{self, PnpmVersion},
+    yarn,
+    yarn::YarnDetector,
+};
 
 pub const LOCKFILE: &str = "nub.lock";
 pub const LEGACY_LOCKFILE: &str = "lock.yaml";
@@ -35,23 +41,25 @@ pub fn native_lockfile_path(repo_root: &AbsoluteSystemPath) -> Option<AbsoluteSy
 /// root, in priority order. Defaults to npm when no lockfile is found yet (e.g.
 /// a fresh nub project before the first install), matching nub's npm-compatible
 /// default lockfile.
-pub fn underlying_lockfile_manager(repo_root: &AbsoluteSystemPath) -> PackageManager {
+pub fn underlying_lockfile_manager(repo_root: &AbsoluteSystemPath) -> LockfileFormat {
     if repo_root.join_component(bun::LOCKFILE).exists() {
-        PackageManager::Bun
+        LockfileFormat::Bun
     } else if let Some(lockfile_path) = native_lockfile_path(repo_root) {
         lockfile_path
             .read_bounded(MAX_METADATA_FILE_BYTES)
             .map(|contents| pnpm::detect_from_lockfile_contents(&contents))
-            .unwrap_or(PackageManager::Pnpm)
+            .unwrap_or(LockfileFormat::Pnpm(PnpmVersion::Pnpm7And8))
     } else if repo_root.join_component(pnpm::LOCKFILE).exists() {
-        pnpm::detect_from_lockfile(repo_root).unwrap_or(PackageManager::Pnpm)
+        pnpm::detect_from_lockfile(repo_root)
+            .unwrap_or(LockfileFormat::Pnpm(PnpmVersion::Pnpm7And8))
     } else if repo_root.join_component(yarn::LOCKFILE).exists() {
         YarnDetector::new(repo_root)
             .detect_from_lockfile()
-            .unwrap_or(PackageManager::Yarn)
+            .map(|manager| manager.lockfile_format())
+            .unwrap_or(LockfileFormat::Yarn)
     } else {
         // npm's lockfile, or no lockfile at all -> treat as npm.
-        PackageManager::Npm
+        LockfileFormat::Npm
     }
 }
 
@@ -60,11 +68,12 @@ mod tests {
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_errors::Spanned;
+    use turborepo_package_manager::Family;
 
     use super::*;
     use crate::{
         package_json::PackageJson,
-        package_manager::{PackageManager, npm},
+        package_manager::{JsPackageManager, npm},
     };
 
     #[test]
@@ -74,16 +83,17 @@ mod tests {
 
         // A bare npm lockfile alone must NOT be detected as nub.
         repo_root.join_component(npm::LOCKFILE).create().unwrap();
-        let detected = PackageManager::detect_package_manager(&repo_root).unwrap();
-        assert_eq!(detected, PackageManager::Npm);
+        let detected = JsPackageManager::detect_package_manager(&repo_root).unwrap();
+        assert_eq!(detected, JsPackageManager::npm());
 
         // The `packageManager` field is the nub signal.
         let package_json = PackageJson {
             package_manager: Some(Spanned::new("nub@0.1.0".to_string())),
             ..Default::default()
         };
-        let pm = PackageManager::read_or_detect_package_manager(&package_json, &repo_root).unwrap();
-        assert!(matches!(pm, PackageManager::Nub { .. }));
+        let pm =
+            JsPackageManager::read_or_detect_package_manager(&package_json, &repo_root).unwrap();
+        assert_eq!(pm.family(), Family::Nub);
     }
 
     #[test]
@@ -98,9 +108,9 @@ mod tests {
             .join_component(LOCKFILE)
             .create_with_contents("lockfileVersion: '9.0'\n")
             .unwrap();
-        let detected = PackageManager::detect_package_manager(&repo_root);
+        let detected = JsPackageManager::detect_package_manager(&repo_root);
         assert!(
-            !matches!(detected, Ok(PackageManager::Nub { .. })),
+            !matches!(detected, Ok(ref pm) if pm.family() == Family::Nub),
             "a bare nub.lock must not be detected as nub, got {detected:?}"
         );
 
@@ -109,8 +119,9 @@ mod tests {
             package_manager: Some(Spanned::new("nub@0.1.0".to_string())),
             ..Default::default()
         };
-        let pm = PackageManager::read_or_detect_package_manager(&package_json, &repo_root).unwrap();
-        assert!(matches!(pm, PackageManager::Nub { .. }));
+        let pm =
+            JsPackageManager::read_or_detect_package_manager(&package_json, &repo_root).unwrap();
+        assert_eq!(pm.family(), Family::Nub);
     }
 
     #[test]
@@ -119,17 +130,17 @@ mod tests {
         let repo_root = AbsoluteSystemPathBuf::try_from(dir.path()).unwrap();
 
         // No lockfile yet -> npm default.
-        assert_eq!(underlying_lockfile_manager(&repo_root), PackageManager::Npm);
+        assert_eq!(underlying_lockfile_manager(&repo_root), LockfileFormat::Npm);
 
         repo_root.join_component(pnpm::LOCKFILE).create().unwrap();
         assert_eq!(
             underlying_lockfile_manager(&repo_root),
-            PackageManager::Pnpm
+            LockfileFormat::Pnpm(PnpmVersion::Pnpm7And8)
         );
 
         // bun takes priority when multiple are present.
         repo_root.join_component(bun::LOCKFILE).create().unwrap();
-        assert_eq!(underlying_lockfile_manager(&repo_root), PackageManager::Bun);
+        assert_eq!(underlying_lockfile_manager(&repo_root), LockfileFormat::Bun);
     }
 
     #[test]
@@ -147,7 +158,7 @@ mod tests {
 
         assert_eq!(
             underlying_lockfile_manager(&repo_root),
-            PackageManager::Berry
+            LockfileFormat::Berry
         );
     }
 
@@ -163,7 +174,7 @@ mod tests {
 
         assert_eq!(
             underlying_lockfile_manager(&repo_root),
-            PackageManager::Pnpm9
+            LockfileFormat::Pnpm(PnpmVersion::Pnpm9)
         );
     }
 
@@ -179,7 +190,7 @@ mod tests {
 
         assert_eq!(
             underlying_lockfile_manager(&repo_root),
-            PackageManager::Pnpm9
+            LockfileFormat::Pnpm(PnpmVersion::Pnpm9)
         );
     }
 
@@ -195,7 +206,7 @@ mod tests {
 
         assert_eq!(
             underlying_lockfile_manager(&repo_root),
-            PackageManager::Pnpm9
+            LockfileFormat::Pnpm(PnpmVersion::Pnpm9)
         );
     }
 

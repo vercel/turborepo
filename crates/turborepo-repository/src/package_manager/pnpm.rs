@@ -11,7 +11,10 @@ use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES, RelativeUnixPath, Rel
 use super::npmrc;
 use crate::{
     package_json::PackageJson,
-    package_manager::{Error, PackageManager},
+    package_manager::{
+        Error,
+        javascript::{JsPackageManager, LockfileFormat},
+    },
     repo_files::RepoFiles,
 };
 
@@ -45,27 +48,27 @@ impl<'a> PnpmDetector<'a> {
     }
 
     #[expect(clippy::expect_used, reason = "static semver ranges are valid")]
-    pub fn detect_pnpm6_or_pnpm(version: &Version) -> Result<PackageManager, Error> {
+    pub fn detect_pnpm6_or_pnpm(version: &Version) -> Result<JsPackageManager, Error> {
         let pnpm6_constraint: Range = "<7.0.0".parse().expect("valid version");
         let pnpm9_constraint: Range = ">=9.0.0-alpha.0".parse().expect("valid version");
         if pnpm6_constraint.satisfies(version) {
-            Ok(PackageManager::Pnpm6)
+            Ok(JsPackageManager::pnpm6())
         } else if pnpm9_constraint.satisfies(version) {
-            Ok(PackageManager::Pnpm9)
+            Ok(JsPackageManager::pnpm9())
         } else {
-            Ok(PackageManager::Pnpm)
+            Ok(JsPackageManager::pnpm())
         }
     }
 }
 
-/// Detect the pnpm variant from a `pnpm-lock.yaml` on disk.
-pub fn detect_from_lockfile(repo_root: &AbsoluteSystemPath) -> Result<PackageManager, Error> {
+/// Detect the pnpm version from a `pnpm-lock.yaml` on disk.
+pub fn detect_from_lockfile(repo_root: &AbsoluteSystemPath) -> Result<LockfileFormat, Error> {
     let lockfile_path = repo_root.join_component(LOCKFILE);
     let contents = lockfile_path.read()?;
     Ok(detect_from_lockfile_contents(&contents))
 }
 
-pub(crate) fn detect_from_lockfile_contents(contents: &[u8]) -> PackageManager {
+pub(crate) fn detect_from_lockfile_contents(contents: &[u8]) -> LockfileFormat {
     #[derive(Deserialize)]
     struct PnpmLockfileHeader {
         #[serde(rename = "lockfileVersion")]
@@ -79,7 +82,7 @@ pub(crate) fn detect_from_lockfile_contents(contents: &[u8]) -> PackageManager {
     detect_pnpm_from_lockfile_version(&header.lockfile_version)
 }
 
-fn detect_pnpm_from_lockfile_version(version: &str) -> PackageManager {
+fn detect_pnpm_from_lockfile_version(version: &str) -> LockfileFormat {
     let major = version
         .trim_matches('\'')
         .trim_matches('"')
@@ -87,14 +90,14 @@ fn detect_pnpm_from_lockfile_version(version: &str) -> PackageManager {
         .next()
         .unwrap_or_default();
     match major {
-        "9" => PackageManager::Pnpm9,
-        "6" => PackageManager::Pnpm6,
-        _ => PackageManager::Pnpm,
+        "9" => LockfileFormat::Pnpm(PnpmVersion::Pnpm9),
+        "6" => LockfileFormat::Pnpm(PnpmVersion::Pnpm6),
+        _ => LockfileFormat::Pnpm(PnpmVersion::Pnpm7And8),
     }
 }
 
 impl Iterator for PnpmDetector<'_> {
-    type Item = Result<PackageManager, Error>;
+    type Item = Result<JsPackageManager, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.found {
@@ -104,7 +107,7 @@ impl Iterator for PnpmDetector<'_> {
 
         let pnpm_lockfile = self.repo_root.join_component(LOCKFILE);
 
-        pnpm_lockfile.exists().then(|| Ok(PackageManager::Pnpm))
+        pnpm_lockfile.exists().then(|| Ok(JsPackageManager::pnpm()))
     }
 }
 
@@ -457,41 +460,6 @@ impl PnpmCatalogs {
     }
 }
 
-#[derive(Debug)]
-pub struct NotPnpmError {
-    package_manager: PackageManager,
-}
-
-impl std::fmt::Display for NotPnpmError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_fmt(format_args!(
-            "Package managers other than pnpm cannot have pnpm version: {:?}",
-            self.package_manager
-        ))
-    }
-}
-
-impl TryFrom<&'_ PackageManager> for PnpmVersion {
-    type Error = NotPnpmError;
-
-    fn try_from(value: &PackageManager) -> Result<Self, Self::Error> {
-        match value {
-            PackageManager::Pnpm9 => Ok(Self::Pnpm9),
-            PackageManager::Pnpm => Ok(Self::Pnpm7And8),
-            PackageManager::Pnpm6 => Ok(Self::Pnpm6),
-            PackageManager::Berry
-            | PackageManager::Yarn
-            | PackageManager::Npm
-            | PackageManager::Bun
-            | PackageManager::Vlt
-            | PackageManager::Nub { .. }
-            | PackageManager::Aube { .. } => Err(NotPnpmError {
-                package_manager: value.clone(),
-            }),
-        }
-    }
-}
-
 #[cfg(test)]
 mod test {
     use std::{collections::BTreeMap, fs::File};
@@ -509,8 +477,8 @@ mod test {
         let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
         let lockfile_path = repo_root.path().join(LOCKFILE);
         File::create(lockfile_path)?;
-        let package_manager = PackageManager::detect_package_manager(&repo_root_path)?;
-        assert_eq!(package_manager, PackageManager::Pnpm);
+        let package_manager = JsPackageManager::detect_package_manager(&repo_root_path)?;
+        assert_eq!(package_manager, JsPackageManager::pnpm());
 
         Ok(())
     }
@@ -603,12 +571,12 @@ mod test {
         );
     }
 
-    #[test_case("6.0.0", PackageManager::Pnpm6)]
-    #[test_case("7.0.0", PackageManager::Pnpm)]
-    #[test_case("8.0.0", PackageManager::Pnpm)]
-    #[test_case("9.0.0", PackageManager::Pnpm9)]
-    #[test_case("9.0.0-alpha.0", PackageManager::Pnpm9)]
-    fn test_version_detection(version: &str, expected: PackageManager) {
+    #[test_case("6.0.0", JsPackageManager::pnpm6())]
+    #[test_case("7.0.0", JsPackageManager::pnpm())]
+    #[test_case("8.0.0", JsPackageManager::pnpm())]
+    #[test_case("9.0.0", JsPackageManager::pnpm9())]
+    #[test_case("9.0.0-alpha.0", JsPackageManager::pnpm9())]
+    fn test_version_detection(version: &str, expected: JsPackageManager) {
         let version = Version::parse(version).unwrap();
         assert_eq!(
             PnpmDetector::detect_pnpm6_or_pnpm(&version).unwrap(),
