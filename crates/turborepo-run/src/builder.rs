@@ -1,5 +1,7 @@
+#[cfg(test)]
+use std::collections::HashMap;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     future::Future,
     io::ErrorKind,
     sync::Arc,
@@ -15,15 +17,15 @@ use turborepo_analytics::{AnalyticsHandle, start_analytics};
 use turborepo_api_client::{APIAuth, APIClient, CacheClient, SharedHttpClient};
 use turborepo_build_info::TurboState;
 use turborepo_cache::AsyncCache;
-use turborepo_engine::{Built, Engine, EngineBuilder, task_has_command, task_participates};
+#[cfg(test)]
+use turborepo_engine::Engine;
 use turborepo_env::EnvironmentVariableMap;
-use turborepo_errors::Spanned;
 use turborepo_process::ProcessManager;
+#[cfg(test)]
+use turborepo_repository::{bootstrap::Registry, change_mapper::PackageInclusionReason};
 use turborepo_repository::{
-    bootstrap::{EcosystemDescriptor, Registry, ecosystem_descriptors},
-    change_mapper::PackageInclusionReason,
     discovery::{CachingPackageDiscovery, LocalPackageDiscovery},
-    package_graph::{LazyPlan, PackageGraph, PackageName, TaskEntrypointPreference},
+    package_graph::{LazyPlan, PackageGraph, PackageName},
     package_json,
     repo_files::RepoFiles,
     toolchain::ToolchainId,
@@ -31,13 +33,13 @@ use turborepo_repository::{
 use turborepo_run_context::Workspace;
 use turborepo_run_summary::{ScmStatePrefetch, observability};
 use turborepo_scm::{GitState, LazyGitState, SCM};
-use turborepo_scope::{
-    ChangedFilesDetector, GitChangeDetector, GitRange, Selection, TargetSelector,
-    filter::ResolutionError, parse_target_selectors,
-};
+#[cfg(test)]
+use turborepo_scope::{ChangedFilesDetector, GitChangeDetector, Selection};
+use turborepo_scope::{GitRange, TargetSelector, filter::ResolutionError, parse_target_selectors};
 use turborepo_secret::Credential;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
+#[cfg(test)]
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors,
@@ -45,13 +47,17 @@ use turborepo_telemetry::events::{
     generic::{DaemonInitStatus, GenericEventBuilder},
     repo::{RepoEventBuilder, RepoType},
 };
-use turborepo_types::{FilterMode, TaskDefinition, TaskDefinitionHashInfo, TaskInputs, UIMode};
+#[cfg(test)]
+use turborepo_types::TaskDefinition;
+use turborepo_types::{FilterMode, TaskDefinitionHashInfo, TaskInputs, UIMode};
 use turborepo_vercel_api::CachingStatusResponse;
 use url::Url;
 
-use crate::opts::{Opts, RemoteCacheDisabledReason};
-
-pub(crate) type RunEngine = Engine<Built, TaskDefinition>;
+use crate::{
+    Error,
+    opts::{Opts, RemoteCacheDisabledReason},
+    plan::{self, PlannedTasks, RunEngine, SelectionStrategy, TaskPlanningInput},
+};
 
 /// Root lockfiles whose base-revision content change detection may read.
 /// Prefetching one that the package manager does not use only costs an
@@ -66,20 +72,6 @@ const CHANGE_PREFETCH_LOCKFILES: &[&str] = &[
     "vlt-lock.json",
     "uv.lock",
 ];
-
-type FilteredPackages = (
-    HashMap<PackageName, PackageInclusionReason>,
-    FilterMode,
-    HashSet<PackageName>,
-);
-
-#[derive(Default)]
-struct TaskEntrypointSelection {
-    candidates: HashSet<TaskId<'static>>,
-    selected: HashSet<TaskId<'static>>,
-    excluded: HashSet<TaskId<'static>>,
-    orchestration: HashMap<String, HashSet<TaskId<'static>>>,
-}
 
 struct RepoDiscovery {
     run_telemetry: GenericEventBuilder,
@@ -107,25 +99,6 @@ fn resolved_single_package(requested: bool, graph: &PackageGraph) -> bool {
     graph.resolved_single_package(requested)
 }
 
-/// Resolve CLI selectors against the current inventory. Re-read the original
-/// requests on each lazy graph pass and preserve unknown packages for engine
-/// errors.
-fn requested_tasks<'a>(
-    graph: &'a PackageGraph,
-    requests: &'a [String],
-) -> impl Iterator<Item = TaskName<'a>> {
-    requests.iter().flat_map(|request| {
-        TaskName::from(request.as_str())
-            .resolve_packages(&|name| graph.resolve_package_selector(name))
-    })
-}
-
-fn requested_package_tasks(graph: &PackageGraph, requests: &[String]) -> HashSet<TaskId<'static>> {
-    requested_tasks(graph, requests)
-        .filter_map(|task| task.task_id().map(TaskId::into_owned))
-        .collect()
-}
-
 struct ExecutionContextInput<'a> {
     pkg_dep_graph: Arc<PackageGraph>,
     lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
@@ -149,51 +122,8 @@ struct BuiltExecutionContext {
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
 }
 
-struct EngineSettlementInput<'a> {
-    pkg_dep_graph: Arc<PackageGraph>,
-    lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
-    turbo_json_loader: &'a UnifiedTurboJsonLoader,
-    root_turbo_json: &'a TurboJson,
-    env_at_execution_start: &'a EnvironmentVariableMap,
-    package_resolution_selection: &'a Selection,
-    scm: &'a SCM,
-    use_task_level_affected: bool,
-    has_task_level_affected_package_scope: bool,
-    needs_all_packages: bool,
-}
-
-struct SettledEngine {
-    pkg_dep_graph: Arc<PackageGraph>,
-    engine: RunEngine,
-    filtered_pkgs: HashMap<PackageName, PackageInclusionReason>,
-    filter_mode: FilterMode,
-    unqualified_entrypoint_packages: HashSet<PackageName>,
-    all_pkgs: Vec<PackageName>,
-    task_level_affected_package_scope: Option<HashSet<PackageName>>,
-}
-
-struct PassEngineContext<'a> {
-    root_turbo_json: &'a TurboJson,
-    engine_loader: &'a EngineTurboJsonLoader<'a>,
-    env_at_execution_start: &'a EnvironmentVariableMap,
-    needs_all_packages: bool,
-}
-
 type RemoteCachePreflight =
     tokio::task::JoinHandle<turborepo_api_client::Result<CachingStatusResponse>>;
-
-pub(crate) fn changed_files_for_affected_range<D: ChangedFilesDetector>(
-    detector: &D,
-    repo_root: &AbsoluteSystemPath,
-    from_ref: Option<&str>,
-    to_ref: Option<&str>,
-) -> Result<
-    Result<turborepo_types::TaskInputChanges, turborepo_scm::git::InvalidRange>,
-    turborepo_scm::Error,
-> {
-    let range = GitRange::affected(from_ref, to_ref);
-    detector.task_input_changes(repo_root, &range)
-}
 
 trait CacheStatusProbe: Send + Sync + 'static {
     fn check_caching_status(
@@ -377,35 +307,9 @@ use turborepo_task_access::TaskAccess;
 use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
 
 use crate::{
-    Error, ExecutionContext, PendingRepoIndex, RemoteCacheStatus, RemoteCacheUnavailableReason,
-    Run, RunBuilderInput, RunCache, RunServices, engine_loader::EngineTurboJsonLoader,
-    plan::SelectionStrategy, scope,
+    ExecutionContext, PendingRepoIndex, RemoteCacheStatus, RemoteCacheUnavailableReason, Run,
+    RunBuilderInput, RunCache, RunServices,
 };
-
-fn project_task_io_environment(
-    patterns: std::collections::BTreeMap<
-        turborepo_repository::task_contracts::TaskEnvironmentDomain,
-        Vec<&'static str>,
-    >,
-    environment: &EnvironmentVariableMap,
-) -> Result<
-    HashMap<
-        turborepo_repository::task_contracts::TaskEnvironmentDomain,
-        turborepo_repository::toolchain::TaskIOEnvironment,
-    >,
-    turborepo_env::Error,
-> {
-    patterns
-        .into_iter()
-        .map(|(domain, patterns)| {
-            let selected = environment.from_wildcards(&patterns)?;
-            Ok((
-                domain,
-                turborepo_repository::toolchain::TaskIOEnvironment::new(selected.into_inner()),
-            ))
-        })
-        .collect()
-}
 
 pub struct RunBuilder {
     processes: ProcessManager,
@@ -798,155 +702,9 @@ impl RunBuilder {
             || self.changed_files_for_watch.is_some()
             || self.add_all_tasks
             || self.selection_strategy().strict_entrypoints()
-            || selectors_require_complete_graph(selectors)
+            || plan::selectors_require_complete_graph(selectors)
             || (!self.opts.repo_opts.root_turbo_json_path.exists()
                 && (self.opts.repo_opts.allow_no_turbo_json || micro_frontend_configs.is_some()))
-    }
-
-    /// Resolve the set of packages that should participate in this run.
-    ///
-    /// Starts with the result of scope resolution (which handles `--filter`
-    /// and `--affected`), then layers on root-task inclusion:
-    ///
-    /// - **No filter** (`AllPackages`): root tasks defined in `turbo.json` are
-    ///   included automatically.
-    /// - **Exclude-only** (`ExcludeOnly`): semantically "all packages minus
-    ///   excluded ones" — root tasks are still included unless the root Turbo
-    ///   namespace itself was explicitly excluded (e.g. `--filter=!//` or
-    ///   `--filter=!{.}`). Root-directory syntax addresses this namespace even
-    ///   when no root JavaScript package exists.
-    /// - **Explicit selection** (`ExplicitSelection`): the user opted into
-    ///   specific packages — root tasks are not auto-injected.
-    ///
-    /// When `AllPackages` is active and every requested task uses
-    /// `package#task` syntax, the set is narrowed to only the referenced
-    /// packages.
-    pub(crate) fn calculate_filtered_packages(
-        repo_root: &AbsoluteSystemPath,
-        opts: &Opts,
-        selection: &Selection,
-        pkg_dep_graph: &PackageGraph,
-        scm: &SCM,
-        root_turbo_json: &TurboJson,
-        repo_files: &RepoFiles,
-    ) -> Result<FilteredPackages, Error> {
-        let change_detector = scope::change_detector(
-            &opts.scope_opts,
-            selection,
-            repo_root,
-            pkg_dep_graph,
-            scm,
-            root_turbo_json,
-            repo_files,
-        )?;
-        Self::calculate_filtered_packages_with_change_detector(
-            repo_root,
-            opts,
-            selection,
-            pkg_dep_graph,
-            change_detector,
-            root_turbo_json,
-        )
-    }
-
-    pub(crate) fn calculate_filtered_packages_with_change_detector<D: GitChangeDetector>(
-        repo_root: &AbsoluteSystemPath,
-        opts: &Opts,
-        selection: &Selection,
-        pkg_dep_graph: &PackageGraph,
-        change_detector: D,
-        root_turbo_json: &TurboJson,
-    ) -> Result<FilteredPackages, Error> {
-        let (mut filtered_pkgs, filter_mode) = scope::resolve_packages_with_change_detector(
-            selection,
-            repo_root,
-            pkg_dep_graph,
-            change_detector,
-        )
-        .map_err(|err| map_scope_error(repo_root, &opts.future_flags, err))?;
-
-        let should_include_root_tasks = match filter_mode {
-            FilterMode::AllPackages => true,
-            FilterMode::ExcludeOnly { root_excluded } => !root_excluded,
-            FilterMode::ExplicitSelection => false,
-        };
-
-        let task_names: Vec<_> = requested_tasks(pkg_dep_graph, &opts.run_opts.tasks).collect();
-        if should_include_root_tasks {
-            for mut task_name in task_names.iter().cloned() {
-                if !task_name.is_package_task() {
-                    task_name = task_name.into_root_task()
-                }
-
-                if root_turbo_json.tasks.contains_key(&task_name) {
-                    filtered_pkgs.insert(
-                        PackageName::Root,
-                        PackageInclusionReason::RootTask {
-                            task: task_name.to_string(),
-                        },
-                    );
-                    break;
-                }
-            }
-        }
-
-        if matches!(filter_mode, FilterMode::AllPackages) {
-            // When all tasks use package#task syntax, we can narrow the package
-            // set to only the referenced packages rather than the entire monorepo.
-            let all_package_qualified =
-                !task_names.is_empty() && task_names.iter().all(|t| t.is_package_task());
-            if all_package_qualified {
-                let target_packages: HashSet<PackageName> = task_names
-                    .iter()
-                    .filter_map(|t| t.package().map(PackageName::from))
-                    .collect();
-                filtered_pkgs.retain(|pkg, _| target_packages.contains(pkg));
-            }
-        }
-
-        let unqualified_entrypoint_packages = filtered_pkgs.keys().cloned().collect();
-
-        // Packages referenced by `pkg#task` CLI args are direct task graph
-        // entry points regardless of --filter. Add them to filtered_pkgs so
-        // the engine builder iterates their workspace.
-        for task_name in task_names {
-            if let Some(pkg) = task_name.package() {
-                filtered_pkgs.entry(PackageName::from(pkg)).or_insert(
-                    PackageInclusionReason::IncludedByFilter {
-                        filters: vec![task_name.to_string()],
-                    },
-                );
-            }
-        }
-
-        Ok((filtered_pkgs, filter_mode, unqualified_entrypoint_packages))
-    }
-
-    /// Packages whose turbo.json a scoped engine may consult: the filtered
-    /// packages plus the transitive package dependencies their topological
-    /// `^task` edges follow. Anything else loads lazily if engine traversal
-    /// ever reaches it, so this is only a pre-warm set, not a correctness
-    /// boundary.
-    fn scoped_preload_packages<'a>(
-        pkg_dep_graph: &PackageGraph,
-        filtered_pkgs: impl Iterator<Item = &'a PackageName>,
-    ) -> Vec<PackageName> {
-        let ordering = pkg_dep_graph.ordering_relationships();
-        let mut seen: HashSet<PackageName> = filtered_pkgs.cloned().collect();
-        let mut queue: Vec<PackageName> = seen.iter().cloned().collect();
-        while let Some(package) = queue.pop() {
-            // Unknown packages surface through engine construction, which
-            // resolves the same relationships.
-            let Ok(dependencies) = ordering.direct_dependencies(&package) else {
-                continue;
-            };
-            for dependency in dependencies {
-                if seen.insert(dependency.clone()) {
-                    queue.push(dependency.clone());
-                }
-            }
-        }
-        seen.into_iter().collect()
     }
 
     /// The change-detection queries scope resolution will make for
@@ -1366,41 +1124,6 @@ impl RunBuilder {
         }
         apply_probe_env_to_env(&mut env_at_execution_start, probe_env);
 
-        let selection = self.selection_strategy();
-        let has_tag_filter = selection.has_tag_filter();
-        let use_task_level_affected = selection.use_task_level_affected();
-        let has_task_level_affected_package_scope =
-            selection.has_task_level_affected_package_scope();
-
-        // Task-level affectedness replaces package-level affectedness. Resolve
-        // package constraints independently so SCM is queried only by the task
-        // detector and the final package list can come from selected tasks.
-        let base_selection =
-            Selection::from_scope_opts(&self.opts.scope_opts, self.filter_selectors.clone());
-        let package_resolution_selection = if use_task_level_affected || has_tag_filter {
-            let selection = base_selection.without_affected_range();
-            if has_tag_filter {
-                // Task tags cannot be resolved until definitions are loaded.
-                // Enumerate all namespaces (including lazy native owners), then
-                // apply the original selectors to the settled task graph.
-                selection
-                    .without_package_inference()
-                    .with_selectors([TargetSelector {
-                        name_pattern: "*".to_string(),
-                        raw: "*".to_string(),
-                        ..Default::default()
-                    }])
-            } else {
-                selection
-            }
-        } else {
-            base_selection
-        };
-
-        // Resolution knowledge is complete at package-graph construction, so
-        // scope filtering can read lockfile-affected packages without joining
-        // deferred closure work.
-
         let task_access = {
             let _span = tracing::info_span!("task_access_setup").entered();
             let ta = TaskAccess::new(
@@ -1414,31 +1137,30 @@ impl RunBuilder {
             ta
         };
 
-        let needs_all_packages = selection.needs_all_packages();
-
-        let settled = self
-            .settle_engine(EngineSettlementInput {
-                pkg_dep_graph,
-                lazy_plan,
-                turbo_json_loader,
-                root_turbo_json,
-                env_at_execution_start: &env_at_execution_start,
-                package_resolution_selection: &package_resolution_selection,
-                scm,
-                use_task_level_affected,
-                has_task_level_affected_package_scope,
-                needs_all_packages,
-            })
-            .await?;
-        let settled =
-            self.select_tasks(settled, selection, root_turbo_json, turbo_json_loader, scm)?;
-        self.finalize_engine(&settled, root_turbo_json, scm, untracked_scan_scope_tx)?;
-        let SettledEngine {
+        let planned = plan::plan_tasks(TaskPlanningInput {
+            repo_root: &self.repo_root,
+            opts: &self.opts,
+            filter_selectors: self.filter_selectors.as_ref(),
+            repo_files: &self.repo_files,
+            entrypoint_packages: self.entrypoint_packages.as_ref(),
+            changed_files_for_watch: self.changed_files_for_watch.as_ref(),
+            add_all_tasks: self.add_all_tasks,
+            should_validate_engine: self.should_validate_engine,
+            pkg_dep_graph,
+            lazy_plan,
+            turbo_json_loader,
+            root_turbo_json,
+            env_at_execution_start: &env_at_execution_start,
+            scm,
+        })
+        .await?;
+        self.finalize_engine(&planned, root_turbo_json, scm, untracked_scan_scope_tx)?;
+        let PlannedTasks {
             pkg_dep_graph,
             mut engine,
             filtered_pkgs,
             ..
-        } = settled;
+        } = planned;
 
         if let Some(affected_tests) = &self.affected_tests {
             let _span = tracing::info_span!("affected_tests").entered();
@@ -1495,7 +1217,7 @@ impl RunBuilder {
         // The loader captures topology-stable inputs from the graph — scope
         // directories and root scripts — and reads package configs lazily per
         // package. It never captures hash-relevant contracts: those reach the
-        // engine from the graph passed to `build_engine`, which by then is
+        // engine from the graph passed to task planning, which by then is
         // authoritative for every scope the run consults.
         let turbo_json_loader = {
             let _span = tracing::info_span!("turbo_json_loader_setup").entered();
@@ -1571,547 +1293,22 @@ impl RunBuilder {
         Ok((turbo_json_loader, task_access_enabled))
     }
 
-    /// Settles package selection, the package graph, and the engine against
-    /// the run's metadata demands, then validates the settled graph.
-    async fn settle_engine(
-        &self,
-        input: EngineSettlementInput<'_>,
-    ) -> Result<SettledEngine, Error> {
-        let EngineSettlementInput {
-            mut pkg_dep_graph,
-            mut lazy_plan,
-            turbo_json_loader,
-            root_turbo_json,
-            env_at_execution_start,
-            package_resolution_selection,
-            scm,
-            use_task_level_affected,
-            has_task_level_affected_package_scope,
-            needs_all_packages,
-        } = input;
-
-        // The task graph is finalized only after the run's metadata demands
-        // settle. Each pass recomputes package selection and the engine over
-        // the current graph; engine construction records the owner of any
-        // inventory-only scope it had to consult, that owner is loaded, and
-        // the pass repeats with authoritative facts. Loading is monotone, so
-        // the loop terminates; the final selection below runs exactly once,
-        // on the settled graph and engine — no frozen task set, no post-hoc
-        // reconciliation.
-        let engine_loader = EngineTurboJsonLoader::new(turbo_json_loader);
-        let pass = PassEngineContext {
-            root_turbo_json,
-            engine_loader: &engine_loader,
-            env_at_execution_start,
-            needs_all_packages,
-        };
-        let mut engine;
-        let mut filtered_pkgs;
-        let mut filter_mode;
-        let mut unqualified_entrypoint_packages;
-        let mut entrypoint_exclusions;
-        let mut all_pkgs;
-        let mut task_level_affected_package_scope;
-        loop {
-            let (resolution, mode, entrypoint_packages) = {
-                let _span = tracing::info_span!("calculate_filtered_packages").entered();
-                Self::calculate_filtered_packages(
-                    &self.repo_root,
-                    &self.opts,
-                    package_resolution_selection,
-                    &pkg_dep_graph,
-                    scm,
-                    root_turbo_json,
-                    &self.repo_files,
-                )?
-            };
-            filtered_pkgs = resolution;
-            filter_mode = mode;
-            unqualified_entrypoint_packages = entrypoint_packages;
-            if use_task_level_affected {
-                filter_mode = FilterMode::ExplicitSelection;
-            }
-
-            // Narrowing: the existing package filter resolver matched this
-            // selection against the inventory's exact identities (names,
-            // directories, globs, negation — none of which need edges). Load
-            // exactly the owners of the inventory-only scopes the selection
-            // named, then recompute: identities do not change on load.
-            //
-            // The root's internal dependencies are hashed into every task —
-            // their package directories feed the global hash regardless of
-            // any `^task` edges — so their closure must be settled before
-            // the run finalizes. An inventory-only scope inside the closure
-            // has unknown outgoing edges: loading its owner can grow the
-            // closure (and the hashed directory set) further, so each pass
-            // re-checks until the closure reaches no unloaded scope.
-            // Identity-only consumers (plain `ls`) have no task metadata or
-            // hashing demands. Selecting an inventory scope is not itself a
-            // reason to load its owner. Task/edge queries still load through
-            // whole-graph requirements above or their requested tasks here.
-            if (!self.opts.run_opts.tasks.is_empty() || needs_all_packages)
-                && let Some(plan) = lazy_plan.as_mut()
-            {
-                let mut owners_to_load: HashSet<ToolchainId> = filtered_pkgs
-                    .keys()
-                    .filter_map(|package| pkg_dep_graph.unloaded_scope_owner(package))
-                    .cloned()
-                    .collect();
-                owners_to_load.extend(
-                    pkg_dep_graph
-                        .root_internal_package_dependencies()
-                        .into_iter()
-                        .filter_map(|package| pkg_dep_graph.unloaded_scope_owner(&package.name))
-                        .cloned(),
-                );
-                if !owners_to_load.is_empty() {
-                    pkg_dep_graph = Arc::new(plan.load(&owners_to_load).await?);
-                    continue;
-                }
-            }
-
-            // The root Turbo task namespace exists independently of a root
-            // JavaScript package scope. Non-root namespaces, including
-            // aggregate scopes, come from authoritative repository knowledge.
-            let task_namespace_packages: Vec<_> = std::iter::once(PackageName::Root)
-                .chain(
-                    pkg_dep_graph
-                        .package_scope_directories()
-                        .map(|(name, _)| name)
-                        .filter(|name| name != &PackageName::Root),
-                )
-                .collect();
-            task_level_affected_package_scope = if has_task_level_affected_package_scope {
-                Some(filtered_pkgs.keys().cloned().collect())
-            } else {
-                None
-            };
-
-            entrypoint_exclusions = self.pass_entrypoint_exclusions(
-                &pkg_dep_graph,
-                &unqualified_entrypoint_packages,
-                &task_namespace_packages,
-                &filter_mode,
-                needs_all_packages,
-            );
-
-            // Config preloading overlaps engine construction. Repository-wide
-            // engines consult every package's config, but scoped engines only
-            // consult the filtered packages and the dependency closure their
-            // `^task` edges follow, so narrow runs skip preloading unrelated
-            // packages and let the engine load anything else lazily.
-            turborepo_rayon_compat::block_in_place(|| {
-                let _span = tracing::info_span!("turbo_json_preload").entered();
-                if needs_all_packages {
-                    turbo_json_loader.preload_all();
-                } else {
-                    let packages =
-                        Self::scoped_preload_packages(&pkg_dep_graph, filtered_pkgs.keys());
-                    turbo_json_loader.preload_packages(packages);
-                }
-            });
-
-            // When task-level filtering or add_all_tasks is active, the engine
-            // must contain tasks for ALL packages so that tasks in packages
-            // not flagged by package-level scope resolution can still be
-            // matched. The task-level filter (below) does the pruning when
-            // needed.
-            //
-            // Inventory-only scopes are excluded from the repository-wide
-            // workspace set: package-level resolution already loaded every
-            // scope the selectors named (inventory identities are exact), so
-            // an unloaded scope's tasks can only enter this run through a
-            // dependency edge — and engine construction demands the owner for
-            // exactly those. Whole-workspace enumeration therefore never
-            // demands unrelated native owners.
-            all_pkgs = if needs_all_packages {
-                task_namespace_packages
-                    .into_iter()
-                    .filter(|package| pkg_dep_graph.unloaded_scope_owner(package).is_none())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let (built_engine, demands) = self.build_pass_engine(
-                &mut pkg_dep_graph,
-                &pass,
-                &all_pkgs,
-                &filtered_pkgs,
-                &entrypoint_exclusions,
-            )?;
-            engine = built_engine;
-
-            // Settle: load the owners construction had to consult and repeat
-            // the pass. A reused complete snapshot has no inventory-only
-            // scopes, so it records no demands.
-            let newly_demanded = Self::newly_demanded_owners(lazy_plan.as_ref(), &demands);
-            if newly_demanded.is_empty() {
-                break;
-            }
-            let Some(plan) = lazy_plan.as_mut() else {
-                unreachable!("metadata demands require a construction plan");
-            };
-            pkg_dep_graph = Arc::new(plan.load(&newly_demanded).await?);
-        }
-
-        // Validate the settled graph: the inventory graph and every
-        // intermediate recomputation are provisional by construction, so
-        // the invariant check belongs on the graph the run finalizes.
-        {
-            let _span = tracing::info_span!("pkg_dep_graph_validate").entered();
-            pkg_dep_graph.validate()?;
-        }
-
-        Ok(SettledEngine {
-            pkg_dep_graph,
-            engine,
-            filtered_pkgs,
-            filter_mode,
-            unqualified_entrypoint_packages,
-            all_pkgs,
-            task_level_affected_package_scope,
-        })
-    }
-
-    /// Computes one settlement pass's task entrypoint exclusions. Explicitly
-    /// requested package tasks are never excluded, and repository-wide
-    /// engines exclude nothing.
-    fn pass_entrypoint_exclusions(
-        &self,
-        pkg_dep_graph: &PackageGraph,
-        unqualified_entrypoint_packages: &HashSet<PackageName>,
-        task_namespace_packages: &[PackageName],
-        filter_mode: &FilterMode,
-        needs_all_packages: bool,
-    ) -> HashSet<TaskId<'static>> {
-        let mut scoped_entrypoint_exclusions = self.task_entrypoint_exclusions(
-            pkg_dep_graph,
-            unqualified_entrypoint_packages.iter(),
-            task_namespace_packages.iter(),
-            filter_mode,
-        );
-        let explicitly_requested_tasks =
-            requested_package_tasks(pkg_dep_graph, &self.opts.run_opts.tasks);
-        scoped_entrypoint_exclusions
-            .retain(|task_id| !explicitly_requested_tasks.contains(task_id));
-
-        if needs_all_packages {
-            HashSet::new()
-        } else {
-            scoped_entrypoint_exclusions
-        }
-    }
-
-    /// Builds one settlement pass's engine, rebuilding it without package
-    /// dependencies for `--parallel`, and returns the owners it demanded.
-    fn build_pass_engine(
-        &self,
-        pkg_dep_graph: &mut Arc<PackageGraph>,
-        pass: &PassEngineContext<'_>,
-        all_pkgs: &[PackageName],
-        filtered_pkgs: &HashMap<PackageName, PackageInclusionReason>,
-        entrypoint_exclusions: &HashSet<TaskId<'static>>,
-    ) -> Result<(RunEngine, HashSet<ToolchainId>), Error> {
-        let needs_all_packages = pass.needs_all_packages;
-        let engine_pkgs: Box<dyn Iterator<Item = &PackageName>> = if needs_all_packages {
-            Box::new(all_pkgs.iter())
-        } else {
-            Box::new(filtered_pkgs.keys())
-        };
-
-        let (mut engine, mut demands) = self.build_engine(
-            pkg_dep_graph,
-            pass.root_turbo_json,
-            engine_pkgs,
-            entrypoint_exclusions,
-            pass.engine_loader,
-            pass.env_at_execution_start,
-        )?;
-
-        // --parallel removes inter-package dependencies from the package
-        // graph, requiring a fresh engine build. Affected filtering runs
-        // once afterward rather than on both engines to avoid a
-        // redundant SCM query.
-        if self.opts.run_opts.parallel {
-            // A --parallel run never reuses a shared package graph (watch
-            // graph sharing opts out for parallel), so this Arc is uniquely
-            // owned here.
-            let Some(graph) = Arc::get_mut(pkg_dep_graph) else {
-                unreachable!("--parallel runs never reuse a shared package graph");
-            };
-            graph.remove_package_dependencies();
-            let engine_pkgs: Box<dyn Iterator<Item = &PackageName>> = if needs_all_packages {
-                Box::new(all_pkgs.iter())
-            } else {
-                Box::new(filtered_pkgs.keys())
-            };
-            let (rebuilt_engine, rebuilt_demands) = self.build_engine(
-                pkg_dep_graph,
-                pass.root_turbo_json,
-                engine_pkgs,
-                entrypoint_exclusions,
-                pass.engine_loader,
-                pass.env_at_execution_start,
-            )?;
-            engine = rebuilt_engine;
-            demands.extend(rebuilt_demands);
-        }
-
-        Ok((engine, demands))
-    }
-
-    /// Owners demanded by engine construction that the plan has not loaded.
-    fn newly_demanded_owners(
-        lazy_plan: Option<&LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
-        demands: &HashSet<ToolchainId>,
-    ) -> HashSet<ToolchainId> {
-        match lazy_plan {
-            Some(plan) => {
-                let loaded = plan.loaded_owners();
-                demands
-                    .iter()
-                    .filter(|owner| !loaded.contains(*owner))
-                    .cloned()
-                    .collect()
-            }
-            None => {
-                debug_assert!(
-                    demands.is_empty(),
-                    "a complete graph snapshot cannot produce metadata demands"
-                );
-                HashSet::new()
-            }
-        }
-    }
-
-    /// Applies task-level filtering, affectedness, and entrypoint selection to
-    /// the settled engine.
-    fn select_tasks(
-        &self,
-        settled: SettledEngine,
-        selection: SelectionStrategy,
-        root_turbo_json: &TurboJson,
-        turbo_json_loader: &UnifiedTurboJsonLoader,
-        scm: &SCM,
-    ) -> Result<SettledEngine, Error> {
-        let SettledEngine {
-            pkg_dep_graph,
-            mut engine,
-            mut filtered_pkgs,
-            mut filter_mode,
-            unqualified_entrypoint_packages,
-            all_pkgs,
-            task_level_affected_package_scope,
-        } = settled;
-        let use_task_level_filter = selection.use_task_level_filter();
-        let use_task_level_affected = selection.use_task_level_affected();
-        let needs_all_packages = selection.needs_all_packages();
-
-        let managed_setup = scope::has_committed_setup_lock(&self.repo_root, scm, root_turbo_json);
-
-        // Task-level filter: resolve --filter and/or --affected against the task graph.
-        if use_task_level_filter {
-            let task_entrypoints = selection.strict_entrypoints().then(|| {
-                self.command_task_entrypoints(
-                    &engine,
-                    &pkg_dep_graph,
-                    &all_pkgs.iter().cloned().collect(),
-                )
-            });
-            let excluded_entrypoints = HashSet::new();
-            let selectors = self.filter_selectors.as_ref();
-            let has_tag_filter = selection.has_tag_filter();
-            let mut package_selections = HashMap::new();
-            if has_tag_filter && !selection.filter_using_tasks() {
-                // Keep ordinary filters on their existing package resolver,
-                // including package graph traversal and cwd inference.
-                for selector in selectors.iter().filter(|selector| selector.tag.is_none()) {
-                    let mut package_selector = selector.clone();
-                    package_selector.exclude = false;
-                    let package_selection =
-                        Selection::from_scope_opts(&self.opts.scope_opts, [package_selector])
-                            .without_affected_range();
-                    let detector = scope::change_detector(
-                        &self.opts.scope_opts,
-                        &package_selection,
-                        &self.repo_root,
-                        &pkg_dep_graph,
-                        scm,
-                        root_turbo_json,
-                        &self.repo_files,
-                    )?;
-                    let (packages, _) = scope::resolve_packages_with_change_detector(
-                        &package_selection,
-                        &self.repo_root,
-                        &pkg_dep_graph,
-                        detector,
-                    )?;
-                    package_selections.insert(selector.raw.clone(), packages.into_keys().collect());
-                }
-            }
-
-            let affected_constraint =
-                if let Some(affected_range) = &self.opts.scope_opts.affected_range {
-                    if selection.affected_uses_task_inputs() {
-                        Some(turborepo_task_filter::resolve_affected_tasks(
-                            &engine,
-                            affected_range,
-                            &pkg_dep_graph,
-                            scm,
-                            &self.repo_root,
-                            root_turbo_json.global_deps_for_hash(),
-                            managed_setup,
-                        )?)
-                    } else {
-                        // Adding a tag must not opt --affected into task-input semantics.
-                        let package_selection =
-                            Selection::from_scope_opts(&self.opts.scope_opts, Vec::new())
-                                .without_package_inference();
-                        let (packages, _, _) = Self::calculate_filtered_packages(
-                            &self.repo_root,
-                            &self.opts,
-                            &package_selection,
-                            &pkg_dep_graph,
-                            scm,
-                            root_turbo_json,
-                            &self.repo_files,
-                        )?;
-                        Some(engine.task_ids_for_packages(&packages.into_keys().collect()))
-                    }
-                } else {
-                    None
-                };
-
-            let package_has_tag = |package: &PackageName, label: &str| {
-                turbo_json_loader
-                    .load(package)
-                    .ok()
-                    .and_then(|json| json.tags.as_ref())
-                    .is_some_and(|tags| {
-                        tags.iter().any(|tag| {
-                            // Package tags are still plain biome strings, whose
-                            // JSON escapes are preserved by the config parser.
-                            // Decode at this generic access boundary so they
-                            // match the literal labels used by task selectors.
-                            turborepo_unescape::UnescapedString::from_escaped(
-                                tag.as_inner().clone(),
-                            )
-                            .is_ok_and(|tag| tag.as_ref() == label)
-                        })
-                    })
-            };
-
-            let package_tasks = requested_package_tasks(&pkg_dep_graph, &self.opts.run_opts.tasks);
-            engine = turborepo_task_filter::filter_engine_to_tasks_with_context(
-                engine,
-                selectors,
-                turborepo_task_filter::TaskFilterConstraints {
-                    affected: affected_constraint.as_ref(),
-                    always_include: &package_tasks,
-                    entrypoints: task_entrypoints
-                        .as_ref()
-                        .map(|selection| &selection.candidates),
-                    excluded_entrypoints: task_entrypoints
-                        .as_ref()
-                        .map_or(&excluded_entrypoints, |selection| &selection.excluded),
-                    orchestration_entrypoints: task_entrypoints
-                        .as_ref()
-                        .map(|selection| &selection.orchestration),
-                },
-                &pkg_dep_graph,
-                scm,
-                &self.repo_root,
-                &turborepo_task_filter::TaskSelectorContext {
-                    global_deps: root_turbo_json.global_deps_for_hash(),
-                    managed_setup,
-                    package_has_tag: &package_has_tag,
-                    package_selections: &package_selections,
-                },
-            )
-            .map_err(|error| {
-                map_task_filter_error(&self.repo_root, &self.opts.future_flags, error)
-            })?;
-            if has_tag_filter {
-                let selected_packages: HashSet<_> = engine
-                    .task_ids()
-                    .map(|task| PackageName::from(task.package()))
-                    .collect();
-                filtered_pkgs.retain(|package, _| selected_packages.contains(package));
-                // The broad discovery filter must not turn an exclude-only
-                // invocation into explicit selection (native entrypoint
-                // preferences depend on this distinction).
-                if selectors.iter().all(|selector| selector.exclude)
-                    && self.opts.scope_opts.affected_range.is_none()
-                    && self.opts.scope_opts.pkg_inference_root.is_none()
-                {
-                    filter_mode = FilterMode::ExcludeOnly {
-                        root_excluded: !selected_packages.contains(&PackageName::Root),
-                    };
-                }
-            }
-        }
-
-        // Task-level --affected detection (separate from --filter).
-        if use_task_level_affected {
-            let (affected_engine, selected_packages) = self.filter_engine_to_affected_tasks(
-                engine,
-                &pkg_dep_graph,
-                root_turbo_json,
-                scm,
-                task_level_affected_package_scope.as_ref(),
-                managed_setup,
-            )?;
-            engine = affected_engine;
-            if let Some(selected_packages) = selected_packages {
-                filtered_pkgs.retain(|package, _| selected_packages.contains(package));
-            }
-        }
-
-        if needs_all_packages {
-            engine = self.select_engine_task_entrypoints(engine, &pkg_dep_graph, &filter_mode);
-        }
-
-        if selection.strict_entrypoints() && !use_task_level_filter && !self.add_all_tasks {
-            let task_entrypoints = self.command_task_entrypoints(
-                &engine,
-                &pkg_dep_graph,
-                &unqualified_entrypoint_packages,
-            );
-            engine = turborepo_task_filter::retain_strict_task_graph(
-                engine,
-                &pkg_dep_graph,
-                task_entrypoints.selected,
-                &task_entrypoints.orchestration,
-            );
-        }
-
-        Ok(SettledEngine {
-            pkg_dep_graph,
-            engine,
-            filtered_pkgs,
-            filter_mode,
-            unqualified_entrypoint_packages,
-            all_pkgs,
-            task_level_affected_package_scope,
-        })
-    }
-
     /// Scopes the untracked-file scan to the final engine and validates it.
     fn finalize_engine(
         &self,
-        settled: &SettledEngine,
+        planned: &PlannedTasks,
         root_turbo_json: &TurboJson,
         scm: &SCM,
         untracked_scan_scope_tx: Option<
             tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>,
         >,
     ) -> Result<(), Error> {
-        let SettledEngine {
+        let PlannedTasks {
             pkg_dep_graph,
             engine,
             filter_mode,
             ..
-        } = settled;
+        } = planned;
         // The engine is final: every task the run will hash is known. Send
         // the untracked scan its scope. Provably package-local runs walk
         // only the participating packages' directories (plus the root
@@ -2480,382 +1677,6 @@ impl RunBuilder {
             analytics_handle,
         ))
     }
-
-    /// Returns a new engine containing only tasks whose declared `inputs`
-    /// globs match the changed files (plus their transitive dependents).
-    /// Called after the engine is built via the normal scope resolution path.
-    ///
-    /// `scm.changed_files()` returns a `Result<Result<..>>`: the outer error
-    /// is an SCM communication failure (propagated via `?`), the inner error
-    /// means the change set couldn't be computed (e.g. invalid ref, shallow
-    /// clone). In the inner-error case, filtering is skipped and all tasks
-    /// run — a fail-open to prevent `--affected` from silently dropping tasks
-    /// when git state is ambiguous.
-    #[tracing::instrument(skip_all)]
-    fn filter_engine_to_affected_tasks(
-        &self,
-        engine: RunEngine,
-        pkg_dep_graph: &PackageGraph,
-        root_turbo_json: &TurboJson,
-        change_detector: &impl ChangedFilesDetector,
-        package_scope: Option<&HashSet<PackageName>>,
-        managed_setup: bool,
-    ) -> Result<(RunEngine, Option<HashSet<PackageName>>), Error> {
-        let (from_ref, to_ref) = self
-            .opts
-            .scope_opts
-            .affected_range
-            .as_ref()
-            .ok_or(Error::MissingAffectedRange)?;
-        let range = GitRange::affected(from_ref.as_deref(), to_ref.as_deref());
-        let maybe_changed_files = changed_files_for_affected_range(
-            change_detector,
-            &self.repo_root,
-            from_ref.as_deref(),
-            to_ref.as_deref(),
-        )?;
-
-        match maybe_changed_files {
-            Ok(changed_files) => {
-                let total_tasks = engine.task_ids().count();
-                let affected_tasks = turborepo_task_filter::affected_task_ids_with_managed_setup(
-                    &engine,
-                    pkg_dep_graph,
-                    &changed_files,
-                    root_turbo_json.global_deps_for_hash(),
-                    managed_setup,
-                    || {
-                        change_detector.lockfile_contents(
-                            &self.repo_root,
-                            pkg_dep_graph,
-                            &range,
-                            &changed_files.files,
-                        )
-                    },
-                );
-                tracing::info!(
-                    total_tasks,
-                    affected_tasks = affected_tasks.len(),
-                    changed_files = changed_files.files.len(),
-                    "task-level affected detection complete"
-                );
-                // Scope affected entrypoints before retaining their execution
-                // dependencies. Scoping the fully expanded execution graph
-                // would incorrectly promote unaffected upstream dependencies
-                // to selected tasks.
-                let mut affected_entrypoints = engine.collect_task_dependents(&affected_tasks);
-                affected_entrypoints.extend(affected_tasks);
-                if let Some(package_scope) = package_scope {
-                    let scoped_tasks = engine.task_ids_for_packages(package_scope);
-                    affected_entrypoints.retain(|task| scoped_tasks.contains(task));
-                }
-                let selected_packages = affected_entrypoints
-                    .iter()
-                    .map(|task| PackageName::from(task.package()))
-                    .collect();
-                let affected_entrypoints =
-                    turborepo_task_filter::expand_with_siblings(&engine, affected_entrypoints);
-                Ok((
-                    engine.retain_filtered_tasks(&affected_entrypoints),
-                    Some(selected_packages),
-                ))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = ?e,
-                    "SCM returned invalid change set; skipping task-level filtering"
-                );
-                turborepo_log::warn(
-                    turborepo_log::Source::turbo(turborepo_log::Subsystem::Scm),
-                    "--affected could not determine changed files. All tasks will run. Check your \
-                     git fetch depth.",
-                )
-                .field("error", format!("{e:?}"))
-                .emit();
-                let Some(package_scope) = package_scope else {
-                    return Ok((engine, None));
-                };
-                let scoped_tasks = engine.task_ids_for_packages(package_scope);
-                let scoped_tasks =
-                    turborepo_task_filter::expand_with_siblings(&engine, scoped_tasks);
-                Ok((engine.retain_filtered_tasks(&scoped_tasks), None))
-            }
-        }
-    }
-
-    fn task_entrypoint_exclusions<'a>(
-        &self,
-        pkg_dep_graph: &PackageGraph,
-        candidates: impl Iterator<Item = &'a PackageName>,
-        exclusion_candidates: impl Iterator<Item = &'a PackageName>,
-        filter_mode: &FilterMode,
-    ) -> HashSet<TaskId<'static>> {
-        let candidates: Vec<_> = candidates.cloned().collect();
-        let exclusion_candidates: Vec<_> = exclusion_candidates.cloned().collect();
-        self.opts
-            .run_opts
-            .tasks
-            .iter()
-            .map(|requested| TaskName::from(requested.as_str()))
-            .filter(|task| task.package().is_none())
-            .flat_map(|task| {
-                self.task_entrypoint_exclusions_for_task(
-                    pkg_dep_graph,
-                    &task,
-                    &candidates,
-                    &exclusion_candidates,
-                    filter_mode,
-                )
-            })
-            .collect()
-    }
-
-    fn command_task_entrypoints(
-        &self,
-        engine: &RunEngine,
-        pkg_dep_graph: &PackageGraph,
-        candidate_packages: &HashSet<PackageName>,
-    ) -> TaskEntrypointSelection {
-        let mut selection = TaskEntrypointSelection::default();
-
-        for task in requested_tasks(pkg_dep_graph, &self.opts.run_opts.tasks) {
-            if let Some(task_id) = task.task_id().map(TaskId::into_owned) {
-                if engine.task_definition(&task_id).is_some() {
-                    selection.candidates.insert(task_id.clone());
-                    selection.selected.insert(task_id.clone());
-                    if !task_has_command(engine, pkg_dep_graph, &task_id) {
-                        selection
-                            .orchestration
-                            .entry(task.to_string())
-                            .or_default()
-                            .insert(task_id);
-                    }
-                }
-                continue;
-            }
-
-            let has_participant = pkg_dep_graph
-                .package_task_contexts()
-                .any(|context| context.native_tasks().participates(task.task()))
-                || engine.task_ids().any(|task_id| {
-                    task_id.task() == task.task()
-                        && task_participates(engine, pkg_dep_graph, task_id)
-                });
-
-            for package in candidate_packages {
-                let task_id = TaskId::new(package.as_ref(), task.task()).into_owned();
-                if engine.task_definition(&task_id).is_none() {
-                    continue;
-                }
-
-                selection.candidates.insert(task_id.clone());
-                if !has_participant || task_participates(engine, pkg_dep_graph, &task_id) {
-                    selection.selected.insert(task_id.clone());
-                    if !has_participant {
-                        selection
-                            .orchestration
-                            .entry(task.task().to_string())
-                            .or_default()
-                            .insert(task_id);
-                    }
-                } else {
-                    selection.excluded.insert(task_id);
-                }
-            }
-        }
-
-        selection
-    }
-
-    fn task_entrypoint_exclusions_for_task(
-        &self,
-        pkg_dep_graph: &PackageGraph,
-        task: &TaskName,
-        candidates: &[PackageName],
-        exclusion_candidates: &[PackageName],
-        filter_mode: &FilterMode,
-    ) -> HashSet<TaskId<'static>> {
-        let preference = match filter_mode {
-            FilterMode::AllPackages => TaskEntrypointPreference::Always,
-            FilterMode::ExcludeOnly { .. } => TaskEntrypointPreference::Never,
-            FilterMode::ExplicitSelection => TaskEntrypointPreference::WhenSingleCandidate,
-        };
-        pkg_dep_graph
-            .task_entrypoint_exclusions(task.task(), candidates, exclusion_candidates, preference)
-            .into_iter()
-            .map(|name| TaskId::new(name.as_str(), task.task()).into_owned())
-            .collect()
-    }
-
-    fn select_engine_task_entrypoints(
-        &self,
-        engine: RunEngine,
-        pkg_dep_graph: &PackageGraph,
-        filter_mode: &FilterMode,
-    ) -> RunEngine {
-        let package_tasks = requested_package_tasks(pkg_dep_graph, &self.opts.run_opts.tasks);
-        let mut exclusions = HashSet::new();
-        for requested in &self.opts.run_opts.tasks {
-            let task = TaskName::from(requested.as_str());
-            if task.package().is_some() {
-                continue;
-            }
-            let candidates: Vec<_> = engine
-                .task_ids()
-                .filter(|task_id| {
-                    task_id.task() == task.task() && !package_tasks.contains(*task_id)
-                })
-                .map(|task_id| PackageName::from(task_id.package()))
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            exclusions.extend(self.task_entrypoint_exclusions_for_task(
-                pkg_dep_graph,
-                &task,
-                &candidates,
-                &candidates,
-                filter_mode,
-            ));
-        }
-        if exclusions.is_empty() {
-            return engine;
-        }
-        // Native-task preferences select entrypoints, not the dependency closure.
-        // Keep excluded entrypoints when a retained task depends on them or schedules
-        // them with `with`. Dependencies may themselves have `with` siblings, so
-        // alternate both closures until no new tasks are added.
-        let mut retained_tasks: HashSet<TaskId<'static>> = engine
-            .task_ids()
-            .filter(|task_id| !exclusions.contains(*task_id))
-            .cloned()
-            .collect();
-        loop {
-            let previous_len = retained_tasks.len();
-            retained_tasks = turborepo_task_filter::expand_with_siblings(&engine, retained_tasks);
-            let dependencies = engine.collect_task_dependencies(&retained_tasks);
-            retained_tasks.extend(dependencies);
-            if retained_tasks.len() == previous_len {
-                break;
-            }
-        }
-        engine.retain_filtered_tasks(&retained_tasks)
-    }
-
-    #[tracing::instrument(skip_all)]
-    /// Build the engine for the current graph, returning it together with
-    /// the owners of inventory-only scopes whose task metadata construction
-    /// consulted. The demands are internal orchestration state: the caller
-    /// loads the owners and rebuilds until no new demands arise, so the
-    /// finalized engine never contains a task resolved against
-    /// inventory-only metadata.
-    fn build_engine<'a>(
-        &self,
-        pkg_dep_graph: &PackageGraph,
-        root_turbo_json: &TurboJson,
-        filtered_pkgs: impl Iterator<Item = &'a PackageName>,
-        entrypoint_exclusions: &HashSet<TaskId<'static>>,
-        turbo_json_loader: &impl turborepo_engine::TurboJsonLoader,
-        environment: &EnvironmentVariableMap,
-    ) -> Result<(RunEngine, HashSet<ToolchainId>), Error> {
-        let tasks = requested_tasks(pkg_dep_graph, &self.opts.run_opts.tasks)
-            .map(|task| Spanned::new(task.into_owned()));
-        // Inverse of global_deps_for_hash: when globalConfiguration is on,
-        // global deps are embedded in per-task inputs via prepend_global_inputs.
-        let global_deps_for_task_inputs = if self.opts.future_flags.global_configuration {
-            root_turbo_json.global_deps.clone()
-        } else {
-            Vec::new()
-        };
-        let task_io_environment =
-            project_task_io_environment(pkg_dep_graph.task_io_env_vars_by_domain(), environment)
-                .map_err(Error::Env)?;
-        let mut builder = EngineBuilder::new(
-            &self.repo_root,
-            pkg_dep_graph,
-            turbo_json_loader,
-            self.opts.run_opts.single_package,
-        )
-        .with_root_tasks(root_turbo_json.tasks.keys().cloned())
-        .with_tasks_only(self.opts.run_opts.only)
-        .with_entrypoint_exclusions(entrypoint_exclusions.clone())
-        .with_workspaces(filtered_pkgs.cloned().collect())
-        .with_future_flags(self.opts.future_flags)
-        .with_global_deps(global_deps_for_task_inputs)
-        .with_global_env(root_turbo_json.global_env.clone())
-        .with_task_io_context(
-            self.opts.run_opts.pass_through_args.clone(),
-            self.opts.run_opts.tasks.clone(),
-            task_io_environment,
-        )
-        .with_tasks(tasks);
-
-        if self.add_all_tasks {
-            builder = builder.add_all_tasks();
-        }
-
-        if !self.should_validate_engine {
-            builder = builder.do_not_validate_engine();
-        }
-
-        let (mut engine, unloaded_demands) = builder.build_with_unloaded_demands()?;
-
-        // In watch mode with the future flag, filter the engine to only tasks
-        // whose declared inputs match the changed files.
-        //
-        // When active, this REPLACES create_engine_for_subgraph because
-        // the entrypoint packages (from file watcher events) may not overlap
-        // with the affected tasks (e.g. a $TURBO_ROOT$ input in another
-        // package changes but the watcher only reports the package containing
-        // the file).
-        let watch_task_filtered = if let Some(ref changed_files) = self.changed_files_for_watch {
-            if self.selection_strategy().use_watch_task_level_filter() {
-                let filter = turborepo_task_filter::resolve_watch_task_filter(
-                    &engine,
-                    pkg_dep_graph,
-                    &self.repo_root,
-                    changed_files,
-                    root_turbo_json.global_deps_for_hash(),
-                );
-                tracing::info!(
-                    total_tasks = engine.task_ids().count(),
-                    affected_tasks = filter.directly_affected.len(),
-                    changed_files = filter.existing_files.len(),
-                    "watch task-level input filtering complete"
-                );
-                engine = engine.retain_watch_affected_tasks(&filter.directly_affected);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
-        // If we have an initial task, we prune out the engine to only
-        // tasks that are reachable from that initial task.
-        if !watch_task_filtered && let Some(entrypoint_packages) = &self.entrypoint_packages {
-            engine = engine.create_engine_for_subgraph(entrypoint_packages);
-        }
-
-        Ok((engine, unloaded_demands))
-    }
-}
-
-/// Whether any selector's answer depends on the package graph's edges or on
-/// git history: dependency (`pkg...`) or dependents (`...pkg`) expansion,
-/// match-dependencies (`pkg...[range]` — a reverse traversal, despite the
-/// name), or git ranges. Such queries cannot be narrowed against an
-/// inventory graph, whose edges are only the always-loaded JavaScript ones.
-/// Tags also require every owner's task catalogue before building the loader.
-/// The run conservatively loads every native owner for these selectors.
-fn selectors_require_complete_graph(selectors: &[TargetSelector]) -> bool {
-    selectors.iter().any(|selector| {
-        selector.include_dependencies
-            || selector.include_dependents
-            || selector.match_dependencies
-            || selector.git_range.is_some()
-            || selector.tag.is_some()
-    })
 }
 
 /// Whether every file this task hashes stays inside its package directory.
@@ -2879,59 +1700,6 @@ fn task_inputs_are_package_local(inputs: &TaskInputs) -> bool {
 /// directory, can match files outside that directory.
 fn glob_escapes_package(glob: &str) -> bool {
     glob.contains("$TURBO_ROOT$") || glob.split('/').any(|segment| segment == "..")
-}
-
-/// Point a filter that matched no package at an ecosystem whose root this
-/// repository defines but this run has not enabled. Which ecosystems exist,
-/// where their root lives, and how their opt-in reads all travel with each
-/// ecosystem's declaration.
-/// A filter that names a package an unenabled ecosystem would provide is a
-/// likely mistake when the repository defines that ecosystem's root; point at
-/// the opt-in.
-fn map_scope_error(
-    repo_root: &AbsoluteSystemPath,
-    future_flags: &turborepo_turbo_json::FutureFlags,
-    error: ResolutionError,
-) -> Error {
-    match error {
-        ResolutionError::NoPackagesMatchedWithName(name) => {
-            disabled_ecosystem_error(repo_root, future_flags, &name).unwrap_or(Error::Scope(
-                ResolutionError::NoPackagesMatchedWithName(name),
-            ))
-        }
-        error => Error::Scope(error),
-    }
-}
-
-fn map_task_filter_error(
-    repo_root: &AbsoluteSystemPath,
-    future_flags: &turborepo_turbo_json::FutureFlags,
-    error: turborepo_task_filter::Error,
-) -> Error {
-    match error {
-        turborepo_task_filter::Error::Scm(error) => Error::Scm(error),
-        turborepo_task_filter::Error::Scope(error) => {
-            map_scope_error(repo_root, future_flags, *error)
-        }
-    }
-}
-
-fn disabled_ecosystem_error(
-    repo_root: &AbsoluteSystemPath,
-    future_flags: &turborepo_turbo_json::FutureFlags,
-    name: &str,
-) -> Option<Error> {
-    let enabled = Registry::from_flags(future_flags);
-    ecosystem_descriptors()
-        .iter()
-        .find(|descriptor| {
-            !enabled.is_enabled(&descriptor.id()) && descriptor.defines_root(repo_root)
-        })
-        .and_then(EcosystemDescriptor::disabled_package_help)
-        .map(|help| Error::PackageInDisabledEcosystem {
-            name: name.to_owned(),
-            help,
-        })
 }
 
 fn origins_match(url1: &str, url2: &str) -> bool {
@@ -2981,7 +1749,7 @@ mod task_io_context_tests {
     use turborepo_repository::task_contracts::TaskEnvironmentDomain;
     use turborepo_types::EnvMode;
 
-    use super::project_task_io_environment;
+    use crate::plan::project_task_io_environment;
 
     #[test]
     fn empty_contract_patterns_are_excluded_from_task_io_projection() {
@@ -3565,7 +2333,7 @@ mod origins_match_tests {
                 &builder.opts.scope_opts,
                 builder.filter_selectors.clone(),
             );
-            let (packages, _, _) = RunBuilder::calculate_filtered_packages(
+            let (packages, _, _) = crate::plan::calculate_filtered_packages(
                 &repo_root,
                 &builder.opts,
                 &selection,
@@ -3584,7 +2352,12 @@ mod origins_match_tests {
                 .iter()
                 .map(|pkg| TaskId::new(pkg, "test").into_owned())
                 .collect();
-            let selection = builder.command_task_entrypoints(&engine, &graph, &HashSet::new());
+            let selection = crate::plan::command_task_entrypoints(
+                &builder.opts,
+                &engine,
+                &graph,
+                &HashSet::new(),
+            );
             assert_eq!(selection.selected, expected_ids, "{selector}");
         }
     }
@@ -3735,7 +2508,7 @@ mod origins_match_tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let selection = Selection::from_scope_opts(&opts.scope_opts, Vec::new());
 
-        let (packages, mode, _) = RunBuilder::calculate_filtered_packages_with_change_detector(
+        let (packages, mode, _) = crate::plan::calculate_filtered_packages_with_change_detector(
             &repo_root,
             &opts,
             &selection,
@@ -3763,7 +2536,7 @@ mod origins_match_tests {
         let selection = Selection::from_scope_opts(&opts.scope_opts, selectors);
         let calls = Arc::new(Mutex::new(Vec::new()));
 
-        let (packages, mode, _) = RunBuilder::calculate_filtered_packages_with_change_detector(
+        let (packages, mode, _) = crate::plan::calculate_filtered_packages_with_change_detector(
             &repo_root,
             &opts,
             &selection,
@@ -3800,7 +2573,7 @@ mod origins_match_tests {
         let selectors = parsed(opts.scope_opts.get_filters());
         let selection = Selection::from_scope_opts(&opts.scope_opts, selectors);
 
-        let error = RunBuilder::calculate_filtered_packages_with_change_detector(
+        let error = crate::plan::calculate_filtered_packages_with_change_detector(
             &repo_root,
             &opts,
             &selection,
@@ -3843,7 +2616,7 @@ mod origins_match_tests {
         let selectors = parsed(opts.scope_opts.get_filters());
         let selection = Selection::from_scope_opts(&opts.scope_opts, selectors);
 
-        let error = RunBuilder::calculate_filtered_packages_with_change_detector(
+        let error = crate::plan::calculate_filtered_packages_with_change_detector(
             &repo_root,
             &opts,
             &selection,
@@ -3905,7 +2678,7 @@ mod origins_match_tests {
         let files =
             HashSet::from([AnchoredSystemPathBuf::from_raw("apps/web/src/index.ts").unwrap()]);
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let detected = changed_files_for_affected_range(
+        let detected = crate::plan::changed_files_for_affected_range(
             &FixedChangedFiles {
                 files: files.clone(),
                 calls: calls.clone(),
@@ -3987,22 +2760,23 @@ mod origins_match_tests {
         engine.task_graph_mut().add_edge(app_index, lib_index, ());
 
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let (filtered, selected_packages) = builder
-            .filter_engine_to_affected_tasks(
-                engine.seal(),
-                &graph,
-                &TurboJson::default(),
-                &FixedChangedFiles {
-                    files: HashSet::from([AnchoredSystemPathBuf::from_raw(
-                        "packages/lib/src/index.ts",
-                    )
-                    .unwrap()]),
-                    calls: calls.clone(),
-                },
-                None,
-                false,
-            )
-            .unwrap();
+        let (filtered, selected_packages) = crate::plan::filter_engine_to_affected_tasks(
+            &repo_root,
+            &builder.opts,
+            engine.seal(),
+            &graph,
+            &TurboJson::default(),
+            &FixedChangedFiles {
+                files: HashSet::from([AnchoredSystemPathBuf::from_raw(
+                    "packages/lib/src/index.ts",
+                )
+                .unwrap()]),
+                calls: calls.clone(),
+            },
+            None,
+            false,
+        )
+        .unwrap();
 
         assert!(filtered.task_definition(&lib_build).is_some());
         assert!(filtered.task_definition(&app_build).is_some());
@@ -4037,54 +2811,57 @@ mod origins_match_tests {
         ]);
 
         let library_scope = HashSet::from([PackageName::from("lib")]);
-        let (filtered, selected) = builder
-            .filter_engine_to_affected_tasks(
-                task_engine(&definitions, &edges),
-                &graph,
-                &TurboJson::default(),
-                &FixedChangedFiles {
-                    files: files.clone(),
-                    calls: Arc::new(Mutex::new(Vec::new())),
-                },
-                Some(&library_scope),
-                false,
-            )
-            .unwrap();
+        let (filtered, selected) = crate::plan::filter_engine_to_affected_tasks(
+            &repo_root,
+            &builder.opts,
+            task_engine(&definitions, &edges),
+            &graph,
+            &TurboJson::default(),
+            &FixedChangedFiles {
+                files: files.clone(),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            },
+            Some(&library_scope),
+            false,
+        )
+        .unwrap();
         assert!(filtered.task_ids().next().is_none());
         assert!(selected.unwrap().is_empty());
 
         let app_scope = HashSet::from([PackageName::from("app")]);
-        let (filtered, selected) = builder
-            .filter_engine_to_affected_tasks(
-                task_engine(&definitions, &edges),
-                &graph,
-                &TurboJson::default(),
-                &FixedChangedFiles {
-                    files: files.clone(),
-                    calls: Arc::new(Mutex::new(Vec::new())),
-                },
-                Some(&app_scope),
-                false,
-            )
-            .unwrap();
+        let (filtered, selected) = crate::plan::filter_engine_to_affected_tasks(
+            &repo_root,
+            &builder.opts,
+            task_engine(&definitions, &edges),
+            &graph,
+            &TurboJson::default(),
+            &FixedChangedFiles {
+                files: files.clone(),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            },
+            Some(&app_scope),
+            false,
+        )
+        .unwrap();
         assert!(filtered.task_definition(&app_build).is_some());
         assert!(filtered.task_definition(&lib_build).is_some());
         assert_eq!(selected.unwrap(), app_scope);
 
         let no_test_scope = HashSet::from([PackageName::from("lib-no-test")]);
-        let (filtered, selected) = builder
-            .filter_engine_to_affected_tasks(
-                task_engine(&definitions, &edges),
-                &graph,
-                &TurboJson::default(),
-                &FixedChangedFiles {
-                    files,
-                    calls: Arc::new(Mutex::new(Vec::new())),
-                },
-                Some(&no_test_scope),
-                false,
-            )
-            .unwrap();
+        let (filtered, selected) = crate::plan::filter_engine_to_affected_tasks(
+            &repo_root,
+            &builder.opts,
+            task_engine(&definitions, &edges),
+            &graph,
+            &TurboJson::default(),
+            &FixedChangedFiles {
+                files,
+                calls: Arc::new(Mutex::new(Vec::new())),
+            },
+            Some(&no_test_scope),
+            false,
+        )
+        .unwrap();
         assert!(filtered.task_definition(&no_test_build).is_some());
         assert!(filtered.task_definition(&app_build).is_none());
         assert!(filtered.task_definition(&lib_build).is_none());
@@ -4108,19 +2885,20 @@ mod origins_match_tests {
         let definitions = [(test_task.clone(), task_with_inputs(&["../../shared.txt"]))];
 
         for (file, expected) in [("shared.txt", true), ("package.json", false)] {
-            let (filtered, selected) = builder
-                .filter_engine_to_affected_tasks(
-                    task_engine(&definitions, &[]),
-                    &graph,
-                    &TurboJson::default(),
-                    &FixedChangedFiles {
-                        files: HashSet::from([AnchoredSystemPathBuf::from_raw(file).unwrap()]),
-                        calls: Arc::new(Mutex::new(Vec::new())),
-                    },
-                    None,
-                    false,
-                )
-                .unwrap();
+            let (filtered, selected) = crate::plan::filter_engine_to_affected_tasks(
+                &repo_root,
+                &builder.opts,
+                task_engine(&definitions, &[]),
+                &graph,
+                &TurboJson::default(),
+                &FixedChangedFiles {
+                    files: HashSet::from([AnchoredSystemPathBuf::from_raw(file).unwrap()]),
+                    calls: Arc::new(Mutex::new(Vec::new())),
+                },
+                None,
+                false,
+            )
+            .unwrap();
 
             assert_eq!(
                 filtered.task_definition(&test_task).is_some(),
@@ -4154,10 +2932,7 @@ mod origins_match_tests {
         let closure = |seeds: &[&str]| {
             let owned: Vec<PackageName> =
                 seeds.iter().map(|name| PackageName::from(*name)).collect();
-            names(super::RunBuilder::scoped_preload_packages(
-                &graph,
-                owned.iter(),
-            ))
+            names(crate::plan::scoped_preload_packages(&graph, owned.iter()))
         };
 
         assert_eq!(closure(&["a"]), ["a", "b", "c"]);
@@ -4265,7 +3040,7 @@ mod origins_match_tests {
 mod lazy_selector_tests {
     use turborepo_scope::TargetSelector;
 
-    use super::selectors_require_complete_graph;
+    use crate::plan::selectors_require_complete_graph;
 
     fn selectors(patterns: &[&str]) -> Vec<TargetSelector> {
         turborepo_scope::parse_target_selectors(patterns).unwrap()
