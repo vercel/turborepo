@@ -9,13 +9,43 @@ use turborepo_daemon::{
 };
 use turborepo_repository_watcher::package_changes_watcher::PackageChangesWatcher;
 use turborepo_style::{BOLD_GREEN, BOLD_RED, GREY, color};
+use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
 
-use super::RunCtx;
-use crate::cli::DaemonCommand;
+use super::ConfigCtx;
+use crate::cli::{CliCommand, DaemonCommand, Error as CliError};
 
 const DAEMON_NOT_RUNNING_MESSAGE: &str =
     "daemon is not running, run `turbo daemon start` to start it";
+
+/// Runs `turbo daemon`, either the server or one lifecycle client command.
+pub(crate) struct Daemon<'a> {
+    pub command: Option<DaemonCommand>,
+    pub idle_time: &'a str,
+    pub turbo_json_path: Option<&'a camino::Utf8Path>,
+    pub logger: &'a TurboSubscriber,
+}
+
+impl CliCommand for Daemon<'_> {
+    type Context = ConfigCtx;
+    const NAME: &'static str = "daemon";
+
+    async fn run(self, base: ConfigCtx, event: CommandEventBuilder) -> Result<i32, CliError> {
+        event.track_ui_mode(base.ui_mode());
+        let Daemon {
+            command,
+            idle_time,
+            turbo_json_path,
+            logger,
+        } = self;
+        let turbo_json_path = turbo_json_path.map(camino::Utf8Path::to_owned);
+        match command {
+            Some(command) => daemon_client(&command, &base, turbo_json_path).await?,
+            None => daemon_server(&base, idle_time, turbo_json_path, logger).await?,
+        }
+        Ok(0)
+    }
+}
 
 /// Converts an optional turbo.json path to an absolute system path.
 fn convert_turbo_json_path(
@@ -39,7 +69,7 @@ fn convert_turbo_json_path(
 /// Runs the daemon command.
 pub async fn daemon_client(
     command: &DaemonCommand,
-    base: &RunCtx,
+    base: &ConfigCtx,
     custom_turbo_json_path: Option<camino::Utf8PathBuf>,
 ) -> Result<(), DaemonError> {
     let custom_turbo_json_path = convert_turbo_json_path(custom_turbo_json_path.as_deref())?;
@@ -162,8 +192,8 @@ pub async fn daemon_client(
 
 #[tracing::instrument(skip(base, logging), fields(repo_root = %base.repo_root))]
 pub async fn daemon_server(
-    base: &RunCtx,
-    idle_time: &String,
+    base: &ConfigCtx,
+    idle_time: &str,
     turbo_json_path: Option<camino::Utf8PathBuf>,
     logging: &TurboSubscriber,
 ) -> Result<(), DaemonError> {
@@ -189,7 +219,7 @@ pub async fn daemon_server(
         CloseReason::Interrupt
     });
     let custom_turbo_json_path = convert_turbo_json_path(turbo_json_path.as_deref())?;
-    let allow_no_package_manager = base.opts().repo_opts.allow_no_package_manager;
+    let allow_no_package_manager = base.repo_opts().allow_no_package_manager;
     serve(
         base.repo_root.clone(),
         timeout,
@@ -198,7 +228,7 @@ pub async fn daemon_server(
         allow_no_package_manager,
         {
             let graph_features = turborepo_repository::repository_loader::RepositoryLoader::new(
-                &base.opts().future_flags,
+                &base.future_flags(),
             );
             move |args| {
                 PackageChangesWatcher::new(
