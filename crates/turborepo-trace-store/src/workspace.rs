@@ -449,5 +449,4 @@ mod tests {
         assert_eq!(w.owner("services/sandbox/a.ts"), 0);
         assert_eq!(w.owner("x.ts"), 0);
     }
-
 }
