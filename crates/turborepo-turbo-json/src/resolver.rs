@@ -40,6 +40,8 @@ where
     #[error(transparent)]
     #[diagnostic(transparent)]
     MissingTurboJsonExtends(Box<MissingTurboJsonExtends>),
+    #[error("Could not find a root turbo.json.")]
+    MissingRootTurboJson,
     #[error(transparent)]
     #[diagnostic(transparent)]
     AmbiguousExtends(Box<AmbiguousExtends>),
@@ -348,6 +350,9 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
                             text,
                         },
                     )));
+                }
+                if matches!(package_name, PackageName::Root) {
+                    return Err(ChainError::MissingRootTurboJson);
                 }
                 if configs.is_empty() {
                     // If there is no package turbo.json extend from root by default
@@ -918,5 +923,51 @@ mod tests {
         let mut names: Vec<_> = names.iter().map(ToString::to_string).collect();
         names.sort();
         assert_eq!(names, vec!["build", "local", "test"]);
+    }
+
+    #[test]
+    fn test_chain_reports_missing_root() {
+        let loader = TestLoader::new(vec![]);
+        let resolver = ConfigResolver::new(&loader, Validator::new());
+        let workspace = PackageName::from("app");
+
+        let err = resolver
+            .chain(&workspace)
+            .expect_err("missing root must fail");
+        assert!(
+            matches!(err, ChainError::MissingRootTurboJson),
+            "got {err:?}"
+        );
+
+        let err = resolver
+            .task_names(&workspace, &HashSet::new())
+            .expect_err("missing root must fail");
+        assert!(
+            matches!(err, ChainError::MissingRootTurboJson),
+            "got {err:?}"
+        );
+
+        let task_name = TaskName::from("build").into_owned();
+        let task_id = TaskId::try_from("app#build").unwrap();
+        let err = resolver
+            .lookup(&workspace, &task_name, &task_id)
+            .expect_err("missing root must fail");
+        assert!(
+            matches!(err, ChainError::MissingRootTurboJson),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_chain_reports_missing_root_when_extends_requests_it() {
+        let loader = TestLoader::new(vec![("app", json!({"extends": ["//"], "tasks": {}}))]);
+        let resolver = ConfigResolver::new(&loader, Validator::new());
+        let err = resolver
+            .chain(&PackageName::from("app"))
+            .expect_err("missing root requested by extends must fail");
+        match err {
+            ChainError::MissingTurboJsonExtends(err) => assert_eq!(err.package_name, "//"),
+            other => panic!("expected MissingTurboJsonExtends, got {other:?}"),
+        }
     }
 }

@@ -597,3 +597,35 @@ fn test_missing_workspace_turbo_json_fallback() {
     };
     assert_eq!(all_dependencies(&engine), expected);
 }
+
+#[test]
+fn test_missing_root_turbo_json_reports_missing_config() {
+    let repo_root_dir = TempDir::with_prefix("repo").unwrap();
+    let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
+    let package_graph = mock_package_graph(
+        &repo_root,
+        package_jsons! {
+            repo_root,
+            "app" => []
+        },
+    );
+    let loader = TestTurboJsonLoader::new(HashMap::new());
+
+    let err = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
+        .add_all_tasks()
+        .with_workspaces(vec![PackageName::from("app")])
+        .build()
+        .expect_err("missing root turbo.json must fail task listing");
+    assert!(err.is_no_turbo_json(), "got {err:?}");
+
+    let task_name = TaskName::from("build");
+    let task_id = TaskId::try_from("app#build").unwrap();
+    let err = EngineBuilder::has_task_definition_in_run(
+        &loader,
+        &PackageName::from("app"),
+        &task_name,
+        &task_id,
+    )
+    .expect_err("missing root turbo.json must fail existence check");
+    assert!(err.is_no_turbo_json(), "got {err:?}");
+}

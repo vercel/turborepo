@@ -115,6 +115,9 @@ impl From<turborepo_turbo_json::ChainError<Error>> for Error {
             ChainError::Load(err) => err,
             ChainError::CyclicExtends(err) => Error::CyclicExtends(err),
             ChainError::MissingTurboJsonExtends(err) => Error::MissingTurboJsonExtends(err),
+            ChainError::MissingRootTurboJson => {
+                Error::TurboJson(turborepo_turbo_json::Error::NoTurboJSON)
+            }
             ChainError::AmbiguousExtends(err) => (*err).into(),
             ChainError::Validation { errors } => Error::Validation {
                 errors: errors
