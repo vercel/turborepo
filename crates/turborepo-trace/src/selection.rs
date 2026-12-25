@@ -30,9 +30,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use turborepo_trace_core::glob::Glob;
 use turborepo_trace_graph::{
     AffectedReport, Cause, Change, EntryResult, GraphView, NodeId, NodeSet, PackageId,
-    PackageVersion, Verdict, glob::Glob,
+    PackageVersion, Verdict,
 };
 use turborepo_trace_store::Graph;
 
@@ -746,7 +747,7 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
             // writes its outputs (a build the task depends on, a `pre` script):
             // the compiled test files it finds there are no files of the graph.
             if node_test {
-                let (searched, _) = turborepo_trace_tasks::glob::split_static_prefix(d);
+                let (searched, _) = turborepo_trace_core::glob::split_static_prefix(d);
                 let searched = searched.trim_end_matches('/');
                 let within = |inner: &str, outer: &str| {
                     outer.is_empty()
@@ -1001,7 +1002,7 @@ fn launch_leaves_package(glob: &str, package_dir: &str) -> bool {
     if glob.split('/').any(|seg| seg == "..") {
         return true;
     }
-    let (prefix, _) = turborepo_trace_tasks::glob::split_static_prefix(glob);
+    let (prefix, _) = turborepo_trace_core::glob::split_static_prefix(glob);
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
         return true;

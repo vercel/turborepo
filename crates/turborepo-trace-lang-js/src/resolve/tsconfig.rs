@@ -933,7 +933,7 @@ impl Pattern {
         };
         Pattern {
             any_file: glob.ends_with('*'),
-            glob: Glob::new(&glob),
+            glob: Glob::new_lenient(&glob),
             exact,
         }
     }
@@ -945,7 +945,7 @@ impl Pattern {
         if self.any_file && !ext_allowed {
             return false;
         }
-        self.glob.matches(path.as_bytes())
+        self.glob.matches(path)
     }
 }
 

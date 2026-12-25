@@ -242,7 +242,7 @@ impl TreeIndex {
     pub fn listing(
         &self,
         dir: &Path,
-        glob: Option<&turborepo_trace_graph::glob::Glob>,
+        glob: Option<&turborepo_trace_core::glob::Glob>,
         lit: Option<&str>,
         budget: usize,
         max_outside: usize,
@@ -508,9 +508,7 @@ mod tests {
                 let want = membership_listing_in(&fs, &d, pattern, Some(&walked));
                 let got = ix.listing(
                     &d,
-                    turborepo_trace_graph::glob::Glob::new(pattern)
-                        .ok()
-                        .as_ref(),
+                    turborepo_trace_core::glob::Glob::new(pattern).ok().as_ref(),
                     crate::build::required_literal(pattern),
                     200_000,
                     100_000,
@@ -716,9 +714,7 @@ mod tests {
                 let want = membership_listing_in(&fs, &d, pattern, Some(&walked));
                 let got = ix.listing(
                     &d,
-                    turborepo_trace_graph::glob::Glob::new(pattern)
-                        .ok()
-                        .as_ref(),
+                    turborepo_trace_core::glob::Glob::new(pattern).ok().as_ref(),
                     crate::build::required_literal(pattern),
                     200_000,
                     100_000,
@@ -739,9 +735,7 @@ mod tests {
         let root = |pattern: &str| {
             ix.listing(
                 &r,
-                turborepo_trace_graph::glob::Glob::new(pattern)
-                    .ok()
-                    .as_ref(),
+                turborepo_trace_core::glob::Glob::new(pattern).ok().as_ref(),
                 crate::build::required_literal(pattern),
                 200_000,
                 100_000,

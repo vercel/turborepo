@@ -9,10 +9,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+use turborepo_trace_core::glob::{Glob, is_glob};
 use turborepo_trace_graph::{
     AffectedOptions, Change, ChangeKind, ChangeSet, EdgeFilter, Engine, EngineOptions, GraphView,
     NodeId, NodeSet, Policy, RefFlags, Verdict,
-    glob::{Glob, is_glob},
 };
 use turborepo_trace_store::Graph;
 
