@@ -210,20 +210,33 @@ mod tests {
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../packages/turbo-utils/src/generated/repo-description.ts");
-        let generated = std::fs::read_to_string(&path).unwrap();
-        for declaration in [
+        let declarations = [
             RepoDescription::decl(),
             RepoPackageManager::decl(),
             RepoPackage::decl(),
             RegistryCommand::decl(),
             PackageManagerVariant::decl(),
             Family::decl(),
-        ] {
-            assert!(
-                generated.contains(&format!("export {declaration}")),
-                "generated TypeScript is missing {declaration}"
-            );
+        ];
+        // `#[ts(export)]` writes this file from a generated test that runs in
+        // parallel with this one; retry until a complete write is visible.
+        let mut last_missing = None;
+        for _ in 0..100 {
+            let Ok(generated) = std::fs::read_to_string(&path) else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            };
+            last_missing = declarations
+                .iter()
+                .find(|declaration| !generated.contains(&format!("export {declaration}")))
+                .cloned();
+            if last_missing.is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let declaration = last_missing.expect("file never became readable");
+        panic!("generated TypeScript is missing {declaration}");
     }
 
     #[test]
