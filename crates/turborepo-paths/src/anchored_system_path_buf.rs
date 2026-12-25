@@ -65,13 +65,6 @@ impl fmt::Display for AnchoredSystemPathBuf {
     }
 }
 
-// TODO: perhaps we ought to be converting to a unix path?
-impl<'a> From<&'a AnchoredSystemPathBuf> for wax::CandidatePath<'a> {
-    fn from(path: &'a AnchoredSystemPathBuf) -> Self {
-        path.0.as_std_path().into()
-    }
-}
-
 impl AnchoredSystemPathBuf {
     /// Note: This does not handle resolutions, so `../` in a path won't
     /// resolve.

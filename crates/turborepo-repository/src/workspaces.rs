@@ -144,8 +144,7 @@ impl WorkspaceGlobs {
         target: &AbsoluteSystemPath,
     ) -> Result<bool, PathError> {
         let search_value = root.anchor(target)?;
-        let search_value = search_value.to_unix();
-        Ok(self.directory_matcher.is_match(search_value.as_str()))
+        Ok(self.directory_matcher.is_match(&search_value))
     }
 
     pub fn get_package_jsons(
