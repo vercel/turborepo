@@ -3,8 +3,8 @@
 //! The command is gated by `TURBO_EXPERIMENTAL_TRACE`, read here, directly
 //! from the environment. Without it, `turbo trace ...` is parsed as `turbo run
 //! trace ...` (`Args::new`), as before the command existed, so a task named
-//! `trace` still runs. It is not a configuration key, not in `TURBO_MAPPING`
-//! and not a task-hash input.
+//! `trace` still runs. It is not a configuration key, not a configuration
+//! environment variable, and not a task-hash input.
 #![allow(clippy::disallowed_methods)]
 
 use std::{env, io::Write, time::Instant};

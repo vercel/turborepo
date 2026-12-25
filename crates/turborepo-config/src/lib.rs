@@ -211,23 +211,12 @@ pub enum Error {
     // ============================================================
     #[error("{0} is not UTF8.")]
     Encoding(String),
-    #[error("TURBO_SIGNATURE should be either 1 or 0.")]
-    InvalidSignature,
-    #[error("TURBO_REMOTE_CACHE_TIMEOUT: Error parsing timeout.")]
-    InvalidRemoteCacheTimeout(#[source] std::num::ParseIntError),
-    #[error("TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT: Error parsing timeout.")]
-    InvalidUploadTimeout(#[source] std::num::ParseIntError),
-    #[error("TURBO_PREFLIGHT should be either 1 or 0.")]
-    InvalidPreflight,
-    #[error("TURBO_LOG_ORDER should be one of: {0}")]
-    InvalidLogOrder(String),
-    #[error(
-        "TURBO_TUI_SCROLLBACK_LENGTH: Invalid value. Use a number for how many lines to keep in \
-         scrollback."
-    )]
-    InvalidTuiScrollbackLength(#[source] std::num::ParseIntError),
-    #[error("TURBO_SSO_LOGIN_CALLBACK_PORT: Invalid value. Use a number for the callback port.")]
-    InvalidSsoLoginCallbackPort(#[source] std::num::ParseIntError),
+    #[error("Invalid value for {name}: `{value}`. Expected {expected}.")]
+    InvalidEnvVar {
+        name: &'static str,
+        value: String,
+        expected: &'static str,
+    },
     #[error("Invalid experimentalOtel configuration: {message}")]
     InvalidExperimentalOtelConfig { message: String },
 
@@ -885,7 +874,7 @@ impl TurborepoConfigBuilder {
         };
         let local_config = ConfigFile::local_config(&self.repo_root);
         let env_vars = environment;
-        let env_var_config = EnvVars::new(&env_vars)?;
+        let env_var_config = EnvVars::new(&env_vars);
         let override_env_var_config = OverrideEnvVars::new(&env_vars)?;
 
         let sources: [(ConfigurationSource, Box<dyn ResolvedConfigurationOptions>); 5] = [
@@ -1095,6 +1084,35 @@ mod test {
 
         let config = builder.build().unwrap();
         assert_eq!(config.log_order(), LogOrder::Stream);
+    }
+
+    #[test]
+    fn test_environment_timeout_precedence_and_empty_inheritance() {
+        let tmp_dir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents(r#"{"remoteCache":{"timeout":123}}"#)
+            .unwrap();
+
+        let build_with_timeout = |timeout: Option<&str>| {
+            let mut env: HashMap<OsString, OsString> = HashMap::new();
+            if let Some(timeout) = timeout {
+                env.insert("turbo_remote_cache_timeout".into(), timeout.into());
+            }
+            TurborepoConfigBuilder {
+                repo_root: repo_root.clone(),
+                override_config: ConfigurationOptions::default(),
+                global_config_path: None,
+                environment: Some(env),
+            }
+            .build()
+            .unwrap()
+        };
+
+        assert_eq!(build_with_timeout(None).timeout(), 123);
+        assert_eq!(build_with_timeout(Some("")).timeout(), 123);
+        assert_eq!(build_with_timeout(Some("45")).timeout(), 45);
     }
 
     #[test]
