@@ -5,7 +5,8 @@ import {
   PackageDetails,
   PackageManager,
   StaticWorkspace,
-  Workspace
+  Workspace,
+  editTurboJson
 } from "../js/dist/index.js";
 
 const nativeLibExports = [
@@ -13,7 +14,8 @@ const nativeLibExports = [
   PackageDetails,
   PackageManager,
   StaticWorkspace,
-  Workspace
+  Workspace,
+  editTurboJson
 ];
 
 describe("exports", () => {

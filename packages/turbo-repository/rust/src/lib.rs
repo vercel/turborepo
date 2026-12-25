@@ -5,10 +5,13 @@ use std::{
     sync::Arc,
 };
 
-use either::Either;
-use napi::Error;
+use either::Either as RustEither;
+use napi::{Error, bindgen_prelude::Either};
 use napi_derive::napi;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
+use turborepo_json_rewrite::{
+    Edit as JsonRewriteEdit, PathSegment as JsonPathSegment, apply_edits as apply_json_edits,
+};
 use turborepo_lockfiles::{Package as ResolvedPackage, PackageSource as CorePackageSource};
 use turborepo_repository::{
     change_mapper::{
@@ -23,6 +26,51 @@ use turborepo_scm::SCM;
 use turborepo_scope::{ChangedFilesDetector, GitRange};
 mod internal;
 mod static_workspace;
+
+#[napi(string_enum = "lowercase")]
+#[derive(Clone, Copy)]
+pub enum JsonEditKind {
+    Set,
+    Delete,
+    Rename,
+}
+
+/// One edit to a JSON/JSONC document. `valueJson` is the serialized JSON
+/// value for a `set` edit.
+#[napi(object)]
+pub struct TurboJsonEdit {
+    pub kind: JsonEditKind,
+    pub path: Vec<Either<String, i32>>,
+    pub value_json: Option<String>,
+    pub to: Option<String>,
+}
+
+/// Apply edits to a JSON/JSONC document, preserving comments and formatting.
+#[napi]
+pub fn edit_turbo_json(text: String, edits: Vec<TurboJsonEdit>) -> Result<String, Error> {
+    let edits = edits
+        .into_iter()
+        .map(|edit| {
+            let path = edit
+                .path
+                .into_iter()
+                .map(|segment| match segment {
+                    Either::A(key) => JsonPathSegment::Key(key),
+                    Either::B(index) => JsonPathSegment::Index(i64::from(index)),
+                })
+                .collect::<Vec<_>>();
+            match edit.kind {
+                JsonEditKind::Set => JsonRewriteEdit::Set {
+                    path,
+                    value_json: edit.value_json,
+                },
+                JsonEditKind::Delete => JsonRewriteEdit::Delete { path },
+                JsonEditKind::Rename => JsonRewriteEdit::Rename { path, to: edit.to },
+            }
+        })
+        .collect::<Vec<_>>();
+    apply_json_edits(&text, &edits).map_err(|error| Error::from_reason(error.to_string()))
+}
 
 #[cfg(test)]
 mod affected_packages_tests;
@@ -512,9 +560,9 @@ impl Workspace {
 
         // Create a ChangeMapper with no ignore patterns
         let change_detector = if base.is_some() {
-            Either::Left(DefaultPackageChangeMapperWithLockfile::new(graph))
+            RustEither::Left(DefaultPackageChangeMapperWithLockfile::new(graph))
         } else {
-            Either::Right(DefaultPackageChangeMapper::new(graph))
+            RustEither::Right(DefaultPackageChangeMapper::new(graph))
         };
         let mapper = ChangeMapper::new(graph, vec![], change_detector);
 

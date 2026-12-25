@@ -26,6 +26,7 @@ mod closed_pipe_test;
 mod colocated_task_logs_test;
 mod command_bin_test;
 mod command_devtools_test;
+mod command_docs_test;
 mod command_get_mfe_port_test;
 mod command_link_test;
 mod command_logout_test;

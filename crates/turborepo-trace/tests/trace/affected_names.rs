@@ -190,6 +190,38 @@ fn resolving_jest_does_not_load_manifest_strings_into_every_test() {
 }
 
 #[test]
+fn large_runtime_manifests_name_paths_beyond_the_data_file_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(r, "package.json", r#"{"name":"demo"}"#);
+    write(r, "jest.config.js", "module.exports = {};");
+    write(r, "data/input.txt", "example");
+    write(r, "other.txt", "unrelated");
+    write(
+        r,
+        "read.test.js",
+        r#"const fs = require('fs');
+           function read(p) { return fs.readFileSync(p); }
+           test('reads the configured file', () => read(require('./package-lock.json').file));"#,
+    );
+    let manifest = |path: &str| {
+        format!(
+            r#"{{"padding":[{}0],"file":"{path}"}}"#,
+            "1,\n".repeat(100_000)
+        )
+    };
+    write(r, "package-lock.json", &manifest("data/input.txt"));
+    assert!(affected(r, &["--changed", "other.txt"]).is_empty());
+    assert_eq!(
+        affected(r, &["--changed", "data/input.txt"]),
+        ["read.test.js"]
+    );
+    write(r, "package-lock.json", &manifest("other.txt"));
+    assert_eq!(affected(r, &["--changed", "other.txt"]), ["read.test.js"]);
+    assert!(affected(r, &["--changed", "data/input.txt"]).is_empty());
+}
+
+#[test]
 fn an_oversized_manifest_keeps_its_runtime_reader_selected_without_rust_tests() {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
