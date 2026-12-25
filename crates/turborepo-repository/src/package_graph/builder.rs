@@ -2872,6 +2872,22 @@ mod test {
         );
     }
 
+    struct MockDiscovery;
+    impl PackageDiscovery for MockDiscovery {
+        fn discover_packages(&self) -> crate::discovery::DiscoveryFuture<'_> {
+            Box::pin(async {
+                Ok(crate::discovery::DiscoveryResponse {
+                    package_manager: crate::package_manager::PackageManager::Npm,
+                    workspaces: vec![],
+                })
+            })
+        }
+
+        fn discover_packages_blocking(&self) -> crate::discovery::DiscoveryFuture<'_> {
+            self.discover_packages()
+        }
+    }
+
     #[tokio::test]
     async fn lazy_inventory_preserves_package_json_contract_classification() {
         for declares_package_json in [false, true] {
