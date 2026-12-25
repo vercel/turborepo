@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import yaml from "js-yaml";
 import { sync } from "fast-glob";
 import type {
   BaseSchemaV1,
@@ -10,10 +9,9 @@ import type {
   PipelineV2
 } from "@turbo/types";
 import * as logger from "./logger";
-import { getTurboRoot, clearTurboRootCache } from "./get-turbo-root";
+import { describeRepo } from "./describe-repo";
 import { readTurboJson } from "./turbo-json";
-import { readVltConfigFile } from "./vlt";
-import type { PackageJson, PNPMWorkspaceConfig, VltConfig } from "./types";
+import type { PackageJson } from "./types";
 
 const ROOT_GLOB = "{turbo.json,turbo.jsonc}";
 const ROOT_WORKSPACE_GLOB = "package.json";
@@ -117,67 +115,7 @@ interface Options {
 const turboConfigsCache: Record<string, TurboConfigs> = {};
 const workspaceConfigCache: Record<string, Array<WorkspaceConfig>> = {};
 
-// A quick and dirty workspace parser
-// TODO: after @turbo/workspace-convert is merged, we can leverage those utils here
-function getWorkspaceGlobs(root: string): Array<string> {
-  try {
-    // vlt reads the "workspaces" field of vlt.json before any other workspace config
-    const vltConfig = readVltConfigFile(path.join(root, "vlt.json")) as
-      | VltConfig
-      | undefined;
-    if (
-      vltConfig &&
-      typeof vltConfig === "object" &&
-      !Array.isArray(vltConfig)
-    ) {
-      const { workspaces } = vltConfig;
-
-      if (typeof workspaces === "string") {
-        return [workspaces];
-      }
-
-      if (Array.isArray(workspaces)) {
-        return workspaces;
-      }
-
-      // named workspace groups
-      if (workspaces) {
-        return Object.values(workspaces).flat();
-      }
-    }
-    if (fs.existsSync(path.join(root, "pnpm-workspace.yaml"))) {
-      const workspaceConfig = yaml.load(
-        fs.readFileSync(path.join(root, "pnpm-workspace.yaml"), "utf8")
-      ) as PNPMWorkspaceConfig;
-
-      return workspaceConfig.packages || [];
-    }
-    const packageJson = JSON.parse(
-      fs.readFileSync(path.join(root, "package.json"), "utf8")
-    ) as PackageJson;
-    if (packageJson.workspaces) {
-      // vlt also takes a single glob here, which the other package managers do not
-      if (typeof packageJson.workspaces === "string") {
-        return [packageJson.workspaces];
-      }
-
-      // support nested packages workspace format
-      if ("packages" in packageJson.workspaces) {
-        return packageJson.workspaces.packages || [];
-      }
-
-      if (Array.isArray(packageJson.workspaces)) {
-        return packageJson.workspaces;
-      }
-    }
-    return [];
-  } catch (e) {
-    return [];
-  }
-}
-
 export function getTurboConfigs(cwd?: string, opts?: Options): TurboConfigs {
-  const turboRoot = getTurboRoot(cwd, opts);
   const configs: TurboConfigs = [];
 
   const cacheEnabled = opts?.cache ?? true;
@@ -185,10 +123,21 @@ export function getTurboConfigs(cwd?: string, opts?: Options): TurboConfigs {
     return turboConfigsCache[cwd];
   }
 
+  let turboRoot: string | undefined;
+  let workspaceGlobs: Array<string> = [];
+  try {
+    const description = describeRepo(cwd ?? process.cwd(), {
+      fallback: "detect-or-npm",
+      findRoot: true
+    });
+    turboRoot = description.root;
+    workspaceGlobs = description.globs.filter(isSafeWorkspaceGlob);
+  } catch {
+    turboRoot = undefined;
+  }
+
   // parse workspaces
   if (turboRoot) {
-    const workspaceGlobs =
-      getWorkspaceGlobs(turboRoot).filter(isSafeWorkspaceGlob);
     const workspaceConfigGlobs = workspaceGlobs.map(
       (glob) => `${glob}/${ROOT_GLOB}`
     );
@@ -264,7 +213,6 @@ export function getWorkspaceConfigs(
   cwd?: string,
   opts?: Options
 ): Array<WorkspaceConfig> {
-  const turboRoot = getTurboRoot(cwd, opts);
   const configs: Array<WorkspaceConfig> = [];
 
   const cacheEnabled = opts?.cache ?? true;
@@ -272,10 +220,21 @@ export function getWorkspaceConfigs(
     return workspaceConfigCache[cwd];
   }
 
+  let turboRoot: string | undefined;
+  let workspaceGlobs: Array<string> = [];
+  try {
+    const description = describeRepo(cwd ?? process.cwd(), {
+      fallback: "detect-or-npm",
+      findRoot: true
+    });
+    turboRoot = description.root;
+    workspaceGlobs = description.globs.filter(isSafeWorkspaceGlob);
+  } catch {
+    turboRoot = undefined;
+  }
+
   // parse workspaces
   if (turboRoot) {
-    const workspaceGlobs =
-      getWorkspaceGlobs(turboRoot).filter(isSafeWorkspaceGlob);
     const workspaceConfigGlobs = workspaceGlobs.map(
       (glob) => `${glob}/package.json`
     );
@@ -393,5 +352,4 @@ export function clearConfigCaches(): void {
     // eslint-disable-next-line @typescript-eslint/no-dynamic-delete -- This is safe.
     delete workspaceConfigCache[key];
   }
-  clearTurboRootCache();
 }

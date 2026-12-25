@@ -38,23 +38,6 @@ export function generateConvertMatrix() {
   return matrix;
 }
 
-export function generateDetectMatrix() {
-  const matrix = [];
-  for (const project of PACKAGE_MANAGERS) {
-    for (const manager of PACKAGE_MANAGERS) {
-      for (const type of REPO_TYPES) {
-        matrix.push({
-          project,
-          manager,
-          type,
-          result: project === manager
-        });
-      }
-    }
-  }
-  return matrix;
-}
-
 export function generateCreateMatrix() {
   const matrix = [];
   for (const project of PACKAGE_MANAGERS) {
@@ -81,14 +64,10 @@ export function generateReadMatrix() {
   const matrix = [];
   for (const fixtureManager of PACKAGE_MANAGERS) {
     for (const fixtureType of REPO_TYPES) {
-      for (const toManager of PACKAGE_MANAGERS) {
-        matrix.push({
-          fixtureManager,
-          fixtureType,
-          toManager,
-          shouldThrow: fixtureManager !== toManager
-        });
-      }
+      matrix.push({
+        fixtureManager,
+        fixtureType
+      });
     }
   }
 

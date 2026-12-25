@@ -3,26 +3,18 @@ import fs from "fs-extra";
 import { ConvertError } from "../errors";
 import { updateDependencies } from "../update-dependencies";
 import type {
-  DetectArgs,
-  ReadArgs,
   CreateArgs,
   RemoveArgs,
   CleanArgs,
-  Project,
   ConvertArgs,
   ManagerHandler,
   Manager
 } from "../types";
 import {
   getMainStep,
-  getWorkspaceInfo,
   getPackageJson,
-  expandWorkspaces,
-  getWorkspacePackageManager,
   setPackageManagerDeclaration,
   removePackageManagerDeclaration,
-  expandPaths,
-  parseWorkspacePackages,
   removeLockFile
 } from "../utils";
 
@@ -30,57 +22,6 @@ const PACKAGE_MANAGER_DETAILS: Manager = {
   name: "npm",
   lock: "package-lock.json"
 };
-
-/**
- * Check if a given project is using npm workspaces
- * Verify by checking for the existence of:
- *  1. package-lock.json
- *  2. Package manager declaration in package.json
- */
-// eslint-disable-next-line @typescript-eslint/require-await -- must match the detect type signature
-async function detect(args: DetectArgs): Promise<boolean> {
-  const lockFile = path.join(args.workspaceRoot, PACKAGE_MANAGER_DETAILS.lock);
-  const packageManager = getWorkspacePackageManager({
-    workspaceRoot: args.workspaceRoot
-  });
-  return (
-    fs.existsSync(lockFile) || packageManager === PACKAGE_MANAGER_DETAILS.name
-  );
-}
-
-/**
-  Read workspace data from npm workspaces into generic format
-*/
-async function read(args: ReadArgs): Promise<Project> {
-  const isNpm = await detect(args);
-  if (!isNpm) {
-    throw new ConvertError("Not an npm project", {
-      type: "package_manager-unexpected"
-    });
-  }
-
-  const packageJson = getPackageJson(args);
-  const { name, description } = getWorkspaceInfo(args);
-  const workspaceGlobs = parseWorkspacePackages({
-    workspaces: packageJson.workspaces
-  });
-  return {
-    name,
-    description,
-    packageManager: PACKAGE_MANAGER_DETAILS.name,
-    paths: expandPaths({
-      root: args.workspaceRoot,
-      lockFile: PACKAGE_MANAGER_DETAILS.lock
-    }),
-    workspaceData: {
-      globs: workspaceGlobs,
-      workspaces: expandWorkspaces({
-        workspaceGlobs,
-        ...args
-      })
-    }
-  };
-}
 
 /**
  * Create npm workspaces from generic format
@@ -273,8 +214,6 @@ async function convertLock(args: ConvertArgs): Promise<void> {
 }
 
 export const npm: ManagerHandler = {
-  detect,
-  read,
   create,
   remove,
   clean,

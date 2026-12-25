@@ -1,108 +1,26 @@
 import path from "node:path";
 import fs from "fs-extra";
-import { ConvertError } from "../errors";
 import { updateDependencies } from "../update-dependencies";
 import type {
-  DetectArgs,
-  ReadArgs,
   CreateArgs,
   RemoveArgs,
   ConvertArgs,
   CleanArgs,
-  Project,
   ManagerHandler,
   Manager
 } from "../types";
 import {
   getMainStep,
-  getWorkspaceInfo,
   getPackageJson,
-  expandPaths,
-  expandWorkspaces,
-  getWorkspacePackageManager,
   setPackageManagerDeclaration,
   removePackageManagerDeclaration,
-  parseWorkspacePackages,
-  getAubeWorkspaces,
-  getUnderlyingLockfileManager,
-  getUnderlyingLockfileName,
   removeLockFile
 } from "../utils";
-import { npm } from "./npm";
-import { pnpm } from "./pnpm";
-import { yarn } from "./yarn";
-import { bun } from "./bun";
 
 const PACKAGE_MANAGER_DETAILS: Manager = {
   name: "aube",
   lock: "package-lock.json"
 };
-
-const UNDERLYING_MANAGERS = {
-  npm,
-  pnpm,
-  yarn,
-  bun
-} as const;
-
-// eslint-disable-next-line @typescript-eslint/require-await -- must match the detect type signature
-async function detect(args: DetectArgs): Promise<boolean> {
-  return (
-    getWorkspacePackageManager({ workspaceRoot: args.workspaceRoot }) ===
-    PACKAGE_MANAGER_DETAILS.name
-  );
-}
-
-async function read(args: ReadArgs): Promise<Project> {
-  if (!(await detect(args))) {
-    throw new ConvertError("Not an aube project", {
-      type: "package_manager-unexpected"
-    });
-  }
-
-  const underlying = getUnderlyingLockfileManager({
-    workspaceRoot: args.workspaceRoot
-  });
-  const underlyingHandler = UNDERLYING_MANAGERS[underlying];
-
-  if (await underlyingHandler.detect(args)) {
-    const project = await underlyingHandler.read(args);
-    return { ...project, packageManager: PACKAGE_MANAGER_DETAILS.name };
-  }
-
-  const packageJson = getPackageJson(args);
-  const { name, description } = getWorkspaceInfo(args);
-  const lockfile = getUnderlyingLockfileName({
-    workspaceRoot: args.workspaceRoot
-  });
-  const aubeGlobs = getAubeWorkspaces(args);
-  let workspaceConfig: string | undefined;
-  let workspaceGlobs = parseWorkspacePackages({
-    workspaces: packageJson.workspaces
-  });
-  if (aubeGlobs.length > 0) {
-    workspaceConfig = "aube-workspace.yaml";
-    workspaceGlobs = aubeGlobs;
-  }
-
-  return {
-    name,
-    description,
-    packageManager: PACKAGE_MANAGER_DETAILS.name,
-    paths: expandPaths({
-      root: args.workspaceRoot,
-      lockFile: lockfile,
-      workspaceConfig
-    }),
-    workspaceData: {
-      globs: workspaceGlobs,
-      workspaces: expandWorkspaces({
-        workspaceGlobs,
-        ...args
-      })
-    }
-  };
-}
 
 // eslint-disable-next-line @typescript-eslint/require-await -- must match the create type signature
 async function create(args: CreateArgs): Promise<void> {
@@ -234,8 +152,6 @@ async function convertLock(args: ConvertArgs): Promise<void> {
 }
 
 export const aube: ManagerHandler = {
-  detect,
-  read,
   create,
   remove,
   clean,

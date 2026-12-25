@@ -8,8 +8,6 @@ import { yarn } from "./yarn";
 import { bun } from "./bun";
 import { vlt } from "./vlt";
 
-// Detection runs in this order. vlt must come before pnpm because it can
-// read its workspaces from pnpm-workspace.yaml, which pnpm also detects.
 export const MANAGERS: Record<PackageManager, ManagerHandler> = {
   aube,
   nub,
