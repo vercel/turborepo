@@ -18,6 +18,7 @@ use std::{
 use globwalk::{Settings, ValidatedGlob};
 use indicatif::ProgressBar;
 use miette::{Diagnostic, NamedSource, Report, SourceSpan};
+use oxc_ast::ast::{Argument, Expression, Statement};
 use rayon::prelude::*;
 pub use tags::{ProcessedPermissions, ProcessedRule, ProcessedRulesMap};
 use thiserror::Error;
@@ -32,7 +33,7 @@ use turborepo_repository::{
 };
 use turborepo_scm::{GitCli, IgnoreSnapshot};
 use turborepo_style::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
-use turborepo_trace_core::{Language, Span};
+use turborepo_trace_core::{Language, RefKind, Span};
 use turborepo_trace_lang_js::{Comment, Imports, JsLanguage};
 pub use turborepo_turbo_json::{BoundariesConfig, Permissions, Rule, RulesMap};
 
@@ -457,13 +458,121 @@ impl BoundariesResult {
 ///
 /// Imports whose specifier is not a literal (a pattern, alternatives or
 /// unknown) are left out: a boundaries rule checks a concrete specifier.
-fn extract_imports<'a>(file_path: &AbsoluteSystemPath, source: &'a str) -> Imports<'a> {
+fn extract_imports<'a>(
+    file_path: &AbsoluteSystemPath,
+    source: &'a str,
+) -> Result<Imports<'a>, String> {
     let _span = debug_span!("extract_imports", path = %file_path).entered();
+    let allocator = oxc_allocator::Allocator::default();
+    let mut source_type =
+        oxc_span::SourceType::from_path(file_path.as_std_path()).unwrap_or_default();
+    if source_type.is_javascript() {
+        source_type = source_type.with_jsx(true);
+    }
+    let parsed = oxc_parser::Parser::new(&allocator, source, source_type).parse();
+    if parsed.fatal_error {
+        let messages: Vec<String> = parsed.diagnostics.iter().map(ToString::to_string).collect();
+        return Err(if messages.is_empty() {
+            "parser panicked".to_string()
+        } else {
+            messages.join(", ")
+        });
+    }
+
     let mut found = turborepo_trace_lang_js::imports(source.as_bytes(), file_path.as_std_path());
     found
         .imports
         .retain(|import| import.specifier.as_literal().is_some());
-    found
+
+    // A CommonJS `require` belongs to its enclosing variable declaration for
+    // `@boundaries-ignore`: a comment above a multiline declaration must attach
+    // to the declaration, not to the call on its last line.
+    let require_spans = require_statement_spans(&parsed.program.body);
+    for import in &mut found.imports {
+        if import.kind == RefKind::Require
+            && let Some(statement_span) = require_spans.get(&import.statement_span.start)
+        {
+            import.statement_span = *statement_span;
+        }
+    }
+    Ok(found)
+}
+
+fn require_statement_spans(statements: &[Statement]) -> HashMap<u32, Span> {
+    let mut spans = HashMap::new();
+    collect_require_statement_spans(statements, &mut spans);
+    spans
+}
+
+fn collect_require_statement_spans(statements: &[Statement], spans: &mut HashMap<u32, Span>) {
+    for statement in statements {
+        match statement {
+            Statement::VariableDeclaration(declaration) => {
+                for declarator in &declaration.declarations {
+                    let Some(Expression::CallExpression(call)) = &declarator.init else {
+                        continue;
+                    };
+                    let Expression::Identifier(callee) = &call.callee else {
+                        continue;
+                    };
+                    if callee.name != "require"
+                        || !matches!(call.arguments.first(), Some(Argument::StringLiteral(_)))
+                    {
+                        continue;
+                    }
+                    spans.insert(
+                        call.span.start,
+                        Span::new(declaration.span.start, declaration.span.end),
+                    );
+                }
+            }
+            Statement::BlockStatement(block) => {
+                collect_require_statement_spans(&block.body, spans);
+            }
+            Statement::IfStatement(if_statement) => {
+                collect_require_statement_spans(
+                    std::slice::from_ref(&if_statement.consequent),
+                    spans,
+                );
+                if let Some(alternate) = &if_statement.alternate {
+                    collect_require_statement_spans(std::slice::from_ref(alternate), spans);
+                }
+            }
+            Statement::TryStatement(try_statement) => {
+                collect_require_statement_spans(&try_statement.block.body, spans);
+                if let Some(handler) = &try_statement.handler {
+                    collect_require_statement_spans(&handler.body.body, spans);
+                }
+                if let Some(finalizer) = &try_statement.finalizer {
+                    collect_require_statement_spans(&finalizer.body, spans);
+                }
+            }
+            Statement::ForStatement(for_statement) => {
+                collect_require_statement_spans(std::slice::from_ref(&for_statement.body), spans);
+            }
+            Statement::ForInStatement(for_in) => {
+                collect_require_statement_spans(std::slice::from_ref(&for_in.body), spans);
+            }
+            Statement::ForOfStatement(for_of) => {
+                collect_require_statement_spans(std::slice::from_ref(&for_of.body), spans);
+            }
+            Statement::WhileStatement(while_statement) => {
+                collect_require_statement_spans(std::slice::from_ref(&while_statement.body), spans);
+            }
+            Statement::DoWhileStatement(do_while) => {
+                collect_require_statement_spans(std::slice::from_ref(&do_while.body), spans);
+            }
+            Statement::SwitchStatement(switch) => {
+                for case in &switch.cases {
+                    collect_require_statement_spans(&case.consequent, spans);
+                }
+            }
+            Statement::LabeledStatement(labeled) => {
+                collect_require_statement_spans(std::slice::from_ref(&labeled.body), spans);
+            }
+            _ => {}
+        }
+    }
 }
 
 pub struct BoundariesChecker;
@@ -960,7 +1069,18 @@ impl BoundariesChecker {
         let Imports {
             imports: file_imports,
             comments,
-        } = extract_imports(file_path, &file_content);
+        } = match extract_imports(file_path, &file_content) {
+            Ok(imports) => imports,
+            Err(message) => {
+                return Ok((
+                    vec![BoundariesDiagnostic::ParseError(
+                        file_path.to_owned(),
+                        message,
+                    )],
+                    Vec::new(),
+                ));
+            }
+        };
 
         let mut diagnostics = Vec::new();
         let mut warnings = Vec::new();
@@ -1015,7 +1135,7 @@ mod tests {
              Greeting = () => <div>{helper()}</div>;"
         };
 
-        let imports = extract_imports(&path, source);
+        let imports = extract_imports(&path, source).unwrap();
 
         assert_eq!(imports.imports.len(), 1);
         let import = &imports.imports[0];
@@ -1034,6 +1154,62 @@ mod tests {
             .as_deref(),
             Some(" example")
         );
+    }
+
+    #[test]
+    fn multiline_commonjs_declaration_keeps_its_leading_ignore_comment() {
+        let source = "// @boundaries-ignore implicit dependency\nconst {\n  foo,\n} = \
+                      require('undeclared');\n";
+        let imports = extract_at(source);
+        assert_eq!(imports.imports.len(), 1);
+        let reason = BoundariesChecker::get_ignored_comment(
+            &imports.comments,
+            source,
+            imports.imports[0].statement_span,
+        );
+        assert_eq!(reason.as_deref(), Some(" implicit dependency"));
+    }
+
+    #[test]
+    fn fatal_parse_errors_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = AbsoluteSystemPath::new(tmp.path().to_str().unwrap())
+            .unwrap()
+            .join_component("index.ts");
+        let error = extract_imports(&path, "const value = `unterminated").unwrap_err();
+        assert!(!error.is_empty());
+    }
+
+    #[test]
+    fn malformed_files_report_a_parse_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        let package_name = PackageName::Other("app".into());
+        let package_directory = repo_root.join_components(&["packages", "app"]);
+        package_directory.create_dir_all().unwrap();
+        let index_path = package_directory.join_component("index.ts");
+        index_path
+            .create_with_contents("const value = `unterminated")
+            .unwrap();
+
+        let graph = MockGraph::new(vec![package_name.clone()]);
+        let filtered = HashSet::from([package_name]);
+        let result = BoundariesChecker::check_boundaries(
+            &BoundariesContext {
+                repo_root,
+                pkg_dep_graph: &graph,
+                turbo_json_provider: &MockTurboJson,
+                root_boundaries_config: None,
+                filtered_pkgs: &filtered,
+            },
+            false,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            result.diagnostics.as_slice(),
+            [BoundariesDiagnostic::ParseError(path, _)] if *path == index_path
+        ));
     }
 
     #[test_case::test_case("./helper.js", false ; "local import")]
@@ -1127,7 +1303,7 @@ mod tests {
             .join_component(&format!("index.{extension}"));
         let source = "import { value } from './helper.js'; export const result = <number>value;";
 
-        let imports = extract_imports(&path, source);
+        let imports = extract_imports(&path, source).unwrap();
 
         assert_eq!(imports.imports.len(), 1);
         assert_eq!(
@@ -1148,7 +1324,7 @@ mod tests {
             .unwrap()
             .join_component("index.ts");
 
-        let imports = extract_imports(&path, source);
+        let imports = extract_imports(&path, source).unwrap();
         let specifiers: HashSet<_> = imports
             .imports
             .iter()
@@ -1171,7 +1347,7 @@ mod tests {
         let path = AbsoluteSystemPath::new(tmp.path().to_str().unwrap())
             .unwrap()
             .join_component("index.ts");
-        extract_imports(&path, source)
+        extract_imports(&path, source).unwrap()
     }
 
     #[test]
