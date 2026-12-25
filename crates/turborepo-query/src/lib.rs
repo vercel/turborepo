@@ -3,6 +3,7 @@ pub mod affected_tasks;
 mod boundaries;
 mod external_package;
 mod file;
+mod file_trace;
 mod package;
 mod package_graph;
 mod server;
@@ -18,12 +19,12 @@ use std::{
 use async_graphql::*;
 use axum::{response, response::IntoResponse};
 use external_package::ExternalPackage;
+use file_trace::TraceError;
 use itertools::Itertools;
 use package::Package;
 use package_graph::{Edge, PackageGraph};
 pub use server::run_server;
 use tokio::select;
-use turbo_trace::TraceError;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 pub use turborepo_query_api::{
     AffectedPackagesError, BoundariesFuture, QueryErrorLocation, QueryResult, QueryRun,
