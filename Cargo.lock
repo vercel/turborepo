@@ -7999,14 +7999,13 @@ dependencies = [
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
+ "oxc_resolver 11.24.3",
  "oxc_span",
- "oxc_syntax",
  "rayon",
  "tempfile",
  "test-case",
  "thiserror 2.0.18",
  "tracing",
- "turbo-trace",
  "turbopath",
  "turborepo-errors",
  "turborepo-lockfiles",
@@ -8016,8 +8015,9 @@ dependencies = [
  "turborepo-scm",
  "turborepo-stdio",
  "turborepo-style",
+ "turborepo-trace-core",
+ "turborepo-trace-lang-js",
  "turborepo-turbo-json",
- "unrs_resolver",
 ]
 
 [[package]]

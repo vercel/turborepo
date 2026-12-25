@@ -160,6 +160,54 @@ fn dependency_outputs_allows_empty_topological_selector_when_no_tasks_match() {
 }
 
 #[test]
+fn dependency_outputs_allows_empty_topological_selector_when_package_edges_ignored() {
+    let repo_root_dir = TempDir::new().unwrap();
+    let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
+    let package_graph = mock_package_graph(
+        &repo_root,
+        package_jsons! {
+            repo_root,
+            "app" => ["util"],
+            "util" => []
+        },
+    );
+    let loader = TestTurboJsonLoader::new(HashMap::from([(
+        PackageName::Root,
+        turbo_json(json!({
+            "tasks": {
+                "build": { "outputs": ["dist/**"] },
+                "codegen": {},
+                "app#build": {
+                    "dependsOn": ["^build", "codegen"],
+                    "inputs": [{ "mode": "dependencyOutputs", "from": ["^build"] }]
+                }
+            }
+        })),
+    )]));
+    let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
+        .with_workspaces(vec![PackageName::from("app"), PackageName::from("util")])
+        .with_tasks(Some(Spanned::new(TaskName::from("build"))))
+        .ignore_package_dependencies()
+        .build()
+        .unwrap();
+
+    let app_build = TaskId::new("app", "build");
+    assert!(
+        engine
+            .dependency_output_producers_for_selector(&app_build, "^build")
+            .is_empty()
+    );
+    assert!(
+        engine
+            .dependencies(&app_build)
+            .unwrap()
+            .iter()
+            .any(|node| matches!(node, TaskNode::Task(id) if id.to_string() == "app#codegen")),
+        "the retained same-package dependency must not reject the empty topological selector"
+    );
+}
+
+#[test]
 fn dependency_outputs_rejects_selector_without_matching_dependency_task() {
     let error = dependency_outputs_engine(
         |repo_root| {
