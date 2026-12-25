@@ -1568,7 +1568,7 @@ impl Recognizer for Gqlgen {
 mod tests {
     use std::collections::BTreeMap;
 
-    use turborepo_trace_core::fsx;
+    use turborepo_trace_core::{Fsx, fsx};
 
     use super::*;
     use crate::{
@@ -1705,6 +1705,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &budget,
+            fs: &Fsx,
         };
         let mut out = TaskSpec::default();
         let rec = GoGenerate.recognize(&cmd, &cx, &mut out);
@@ -1757,6 +1758,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &budget,
+            fs: &Fsx,
         };
         let mut out = TaskSpec::default();
         OapiCodegen.recognize(&cmd, &cx, &mut out);
