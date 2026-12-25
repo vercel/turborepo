@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use turborepo_trace_core::path_glob::Glob;
+use turborepo_trace_core::glob::Glob;
 
 /// The directories below `root` whose `package.json` is a workspace member, in
 /// sorted order, relative to `root` and `/`-separated.
