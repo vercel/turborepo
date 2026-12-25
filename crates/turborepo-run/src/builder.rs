@@ -1,22 +1,15 @@
 #[cfg(test)]
 use std::collections::HashMap;
-use std::{
-    collections::HashSet,
-    future::Future,
-    io::ErrorKind,
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::{collections::HashSet, io::ErrorKind, sync::Arc, time::SystemTime};
 
 use chrono::Local;
 use tracing::Instrument;
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, RelativeUnixPathBuf,
 };
-use turborepo_analytics::{AnalyticsHandle, start_analytics};
-use turborepo_api_client::{APIAuth, APIClient, CacheClient, SharedHttpClient};
+use turborepo_analytics::AnalyticsHandle;
+use turborepo_api_client::{APIAuth, SharedHttpClient};
 use turborepo_build_info::TurboState;
-use turborepo_cache::AsyncCache;
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_process::ProcessManager;
 #[cfg(test)]
@@ -28,12 +21,11 @@ use turborepo_repository::{
     toolchain::ToolchainId,
 };
 use turborepo_run_context::Workspace;
-use turborepo_run_summary::{ScmStatePrefetch, observability};
-use turborepo_scm::{GitState, LazyGitState, SCM};
+use turborepo_run_summary::ScmStatePrefetch;
+use turborepo_scm::SCM;
 #[cfg(test)]
 use turborepo_scope::{ChangedFilesDetector, GitChangeDetector, Selection};
 use turborepo_scope::{GitRange, TargetSelector, filter::ResolutionError, parse_target_selectors};
-use turborepo_secret::Credential;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
 #[cfg(test)]
@@ -49,12 +41,10 @@ use turborepo_telemetry::events::{
 #[cfg(test)]
 use turborepo_types::TaskDefinition;
 use turborepo_types::{FilterMode, TaskDefinitionHashInfo, TaskInputs, UIMode};
-use turborepo_vercel_api::CachingStatusResponse;
-use url::Url;
 
 use crate::{
     Error,
-    opts::{Opts, RemoteCacheDisabledReason},
+    opts::Opts,
     plan::{self, PlannedTasks, RunEngine, SelectionStrategy, TaskPlanningInput},
 };
 
@@ -107,197 +97,17 @@ struct ExecutionContextInput<'a> {
     turbo_json_loader: &'a TurboJsonLoader,
     root_turbo_json: &'a TurboJson,
     task_access_enabled: bool,
-    async_cache: AsyncCache,
-    scm_state: LazyGitState,
+    cache: Option<&'a CacheHandle>,
     probe_env: &'a turborepo_repository::toolchain::ProbeEnv,
 }
 
 struct BuiltExecutionContext {
     pkg_dep_graph: Arc<PackageGraph>,
-    task_access: TaskAccess,
+    task_access: Option<TaskAccess>,
     env_at_execution_start: EnvironmentVariableMap,
     filtered_pkgs: HashSet<PackageName>,
     engine: Arc<RunEngine>,
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
-}
-
-type RemoteCachePreflight =
-    tokio::task::JoinHandle<turborepo_api_client::Result<CachingStatusResponse>>;
-
-trait CacheStatusProbe: Send + Sync + 'static {
-    fn check_caching_status(
-        &self,
-        token: &Credential,
-        team_id: Option<&str>,
-        team_slug: Option<&str>,
-    ) -> impl Future<Output = turborepo_api_client::Result<CachingStatusResponse>> + Send;
-}
-
-impl CacheStatusProbe for APIClient {
-    fn check_caching_status(
-        &self,
-        token: &Credential,
-        team_id: Option<&str>,
-        team_slug: Option<&str>,
-    ) -> impl Future<Output = turborepo_api_client::Result<CachingStatusResponse>> + Send {
-        CacheClient::get_caching_status(self, token, team_id, team_slug)
-    }
-}
-
-/// `read_only_tx` fires if the server reports the token as read-only, which
-/// can happen after the run has started; dropping it signals nothing.
-fn start_remote_cache_preflight(
-    client: impl CacheStatusProbe,
-    token: Credential,
-    team_id: Option<String>,
-    team_slug: Option<String>,
-    read_only_tx: tokio::sync::oneshot::Sender<()>,
-) -> RemoteCachePreflight {
-    tokio::spawn(
-        async move {
-            let result = client
-                .check_caching_status(&token, team_id.as_deref(), team_slug.as_deref())
-                .await;
-            if result.as_ref().is_ok_and(|response| response.read_only) {
-                let _ = read_only_tx.send(());
-            }
-            result
-        }
-        .instrument(tracing::info_span!("remote_cache_preflight")),
-    )
-}
-
-#[tracing::instrument(skip_all)]
-async fn resolve_remote_cache_status(
-    remote_cache_disabled_reason: Option<RemoteCacheDisabledReason>,
-    preflight_handle: Option<RemoteCachePreflight>,
-) -> RemoteCacheStatus {
-    use turborepo_vercel_api::CachingStatus;
-
-    if let Some(reason) = remote_cache_disabled_reason {
-        return RemoteCacheStatus::Disabled(reason);
-    }
-
-    let Some(handle) = preflight_handle else {
-        return RemoteCacheStatus::Enabled;
-    };
-
-    // Wait at most 250ms for the preflight check. This runs concurrently
-    // with graph building so in practice it's almost always done by now.
-    // If it's not, fall back to "enabled" — the connection warmup still
-    // benefits later cache operations.
-    let result = tokio::time::timeout(Duration::from_millis(250), handle).await;
-    match result {
-        Ok(Ok(Ok(response))) => match response.status {
-            CachingStatus::Enabled if response.read_only => RemoteCacheStatus::EnabledReadOnly,
-            CachingStatus::Enabled => RemoteCacheStatus::Enabled,
-            CachingStatus::Disabled => {
-                RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::DisabledForTeam)
-            }
-            CachingStatus::OverLimit => {
-                RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::UsageLimitExceeded)
-            }
-            CachingStatus::Paused => {
-                RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::SpendingPaused)
-            }
-        },
-        Ok(Ok(Err(api_err))) => map_api_error_to_status(api_err),
-        Ok(Err(_join_err)) => {
-            tracing::debug!("Remote cache preflight task panicked; assuming enabled");
-            RemoteCacheStatus::Enabled
-        }
-        Err(_timeout) => {
-            tracing::debug!("Remote cache preflight timed out after 250ms; assuming enabled");
-            RemoteCacheStatus::Enabled
-        }
-    }
-}
-
-/// A run whose configuration skips remote writes (`remote:r`, the deprecated
-/// read-only setting, or `--no-cache`) only reads from the remote cache.
-fn apply_configured_read_only(status: RemoteCacheStatus, remote_write: bool) -> RemoteCacheStatus {
-    match status {
-        RemoteCacheStatus::Enabled if !remote_write => RemoteCacheStatus::EnabledReadOnly,
-        status => status,
-    }
-}
-
-fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatus {
-    use RemoteCacheUnavailableReason::AuthenticationFailed;
-
-    if err.is_auth_rejection() {
-        return RemoteCacheStatus::Unavailable(AuthenticationFailed);
-    }
-
-    match &err {
-        turborepo_api_client::Error::SavedVercelCredentialDestination => {
-            RemoteCacheStatus::Unavailable(
-                RemoteCacheUnavailableReason::SavedVercelCredentialDestination,
-            )
-        }
-        turborepo_api_client::Error::ReqwestError(e) if e.is_connect() || e.is_timeout() => {
-            RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::CouldNotConnect)
-        }
-        turborepo_api_client::Error::ReqwestError(e) => {
-            if let Some(status) = e.status() {
-                // A bare 401 is reported as an authentication failure here, but
-                // it is not a rejection: the cache turns a rejection into a
-                // permanent disable, which a missing header must not cause.
-                if status == reqwest::StatusCode::UNAUTHORIZED {
-                    return RemoteCacheStatus::Unavailable(AuthenticationFailed);
-                }
-                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    return RemoteCacheStatus::Unavailable(
-                        RemoteCacheUnavailableReason::UsageLimitExceeded,
-                    );
-                }
-                if status.is_server_error() {
-                    return RemoteCacheStatus::Unavailable(
-                        RemoteCacheUnavailableReason::UnexpectedServerError,
-                    );
-                }
-            }
-            RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::CouldNotConnect)
-        }
-        turborepo_api_client::Error::CacheDisabled { status, .. } => {
-            use turborepo_vercel_api::CachingStatus;
-            match status {
-                CachingStatus::Disabled => {
-                    RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::DisabledForTeam)
-                }
-                CachingStatus::OverLimit => {
-                    RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::UsageLimitExceeded)
-                }
-                CachingStatus::Paused => {
-                    RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::SpendingPaused)
-                }
-                CachingStatus::Enabled => RemoteCacheStatus::Enabled,
-            }
-        }
-        turborepo_api_client::Error::InvalidJson { .. }
-        | turborepo_api_client::Error::UnknownCachingStatus(..)
-        | turborepo_api_client::Error::UnknownStatus { .. } => {
-            RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::UnexpectedServerError)
-        }
-        _ => RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::CouldNotConnect),
-    }
-}
-
-struct RunServicesInput<'a> {
-    preflight_handle: Option<RemoteCachePreflight>,
-    async_cache: AsyncCache,
-    scm_state: LazyGitState,
-    scm_state_task: Option<tokio::task::JoinHandle<Option<String>>>,
-    scm: &'a SCM,
-    repo_index: &'a PendingRepoIndex,
-    analytics_handle: Option<AnalyticsHandle>,
-}
-
-struct BuiltRunServices {
-    run_cache: Arc<RunCache>,
-    remote_cache_status: RemoteCacheStatus,
-    observability_handle: Option<observability::Handle>,
-    analytics_handle: Option<AnalyticsHandle>,
 }
 
 use turborepo_microfrontends_config::MicrofrontendsConfigs;
@@ -306,8 +116,8 @@ use turborepo_task_access::TaskAccess;
 use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonLoader, TurboJsonReader};
 
 use crate::{
-    ExecutionContext, PendingRepoIndex, RemoteCacheStatus, RemoteCacheUnavailableReason, Run,
-    RunBuilderInput, RunCache, RunServices,
+    PendingRepoIndex, Run, RunBuilderInput, RunServices, TaskPlan,
+    session::{self, CacheHandle, RunSession, RunSessionInput},
 };
 
 pub struct RunBuilder {
@@ -523,33 +333,6 @@ impl RunBuilder {
 
     fn will_execute_tasks(&self) -> bool {
         self.opts.run_opts.dry_run.is_none() && self.opts.run_opts.graph.is_none()
-    }
-
-    fn should_initialize_http_client(&self) -> bool {
-        self.api_auth.as_ref().is_some_and(APIAuth::is_linked)
-            || (self.opts.cache_opts.cache.remote.should_use() && self.api_auth.is_some())
-    }
-
-    fn api_client_from_http(&self, http_client: turborepo_api_client::HttpClient) -> APIClient {
-        let timeout = self.opts.api_client_opts.timeout;
-        let upload_timeout = self.opts.api_client_opts.upload_timeout;
-
-        APIClient::new_with_client(
-            http_client,
-            &self.opts.api_client_opts.api_url,
-            if timeout > 0 {
-                Some(Duration::from_secs(timeout))
-            } else {
-                None
-            },
-            if upload_timeout > 0 {
-                Some(Duration::from_secs(upload_timeout))
-            } else {
-                None
-            },
-            self.version,
-            self.opts.api_client_opts.preflight,
-        )
     }
 
     /// The scan prefix for untracked-file discovery: the repo root anchored
@@ -908,9 +691,7 @@ impl RunBuilder {
         // language server and the `turbo daemon` commands.
         run_telemetry.track_daemon_init(DaemonInitStatus::Disabled);
 
-        if self.should_initialize_http_client() {
-            self.http_client.activate();
-        }
+        session::warm_http_client(&self.opts, &self.api_auth, &self.http_client, true);
 
         // A shared graph that still carries inventory-only scopes has no
         // construction plan attached (snapshots never retain live toolchains),
@@ -1103,8 +884,7 @@ impl RunBuilder {
             turbo_json_loader,
             root_turbo_json,
             task_access_enabled,
-            async_cache,
-            scm_state,
+            cache,
             probe_env,
         } = input;
 
@@ -1117,17 +897,22 @@ impl RunBuilder {
         }
         apply_probe_env_to_env(&mut env_at_execution_start, probe_env);
 
-        let task_access = {
+        let task_access = if let Some(cache) = cache {
             let _span = tracing::info_span!("task_access_setup").entered();
             let ta = TaskAccess::new(
                 self.repo_root.clone(),
-                async_cache.clone(),
+                cache.async_cache().clone(),
                 scm,
                 task_access_enabled,
-                scm_state.clone(),
+                cache.scm_state().clone(),
             );
-            ta.restore_config().await;
-            ta
+            if task_access_enabled {
+                ta.restore_config().await;
+            }
+            Some(ta)
+        } else {
+            debug_assert!(!task_access_enabled, "task access needs a cache handle");
+            None
         };
 
         let planned = plan::plan_tasks(TaskPlanningInput {
@@ -1345,146 +1130,40 @@ impl RunBuilder {
         Ok(())
     }
 
-    async fn build_run_services(
-        &self,
-        input: RunServicesInput<'_>,
-    ) -> Result<BuiltRunServices, Error> {
-        let RunServicesInput {
-            preflight_handle,
-            async_cache,
-            scm_state,
-            scm_state_task,
-            scm,
-            repo_index,
-            analytics_handle,
-        } = input;
-        let remote_cache_status = apply_configured_read_only(
-            resolve_remote_cache_status(self.opts.remote_cache_disabled_reason, preflight_handle)
-                .await,
-            self.opts.cache_opts.cache.remote.write,
-        );
-
-        let run_cache = Arc::new(RunCache::new(
-            async_cache,
-            &self.repo_root,
-            self.opts.runcache_opts,
-            &self.opts.cache_opts,
-            self.output_watcher.clone(),
-            self.color_config,
-            self.opts.run_opts.dry_run.is_some(),
-            scm_state.clone(),
-        ));
-
-        // futureFlags are hard gates: reject observability config when disabled.
-        if let Some(obs_opts) = &self.opts.experimental_observability
-            && obs_opts.otel.is_some()
-            && !self.opts.future_flags.experimental_observability
-        {
-            return Err(turborepo_config::Error::InvalidExperimentalOtelConfig {
-                message: "experimentalObservability.otel is configured but \
-                          futureFlags.experimentalObservability is not enabled in turbo.json."
-                    .to_string(),
-            }
-            .into());
-        }
-
-        let observability_handle = self
-            .opts
-            .experimental_observability
-            .as_ref()
-            .and_then(|opts| {
-                let token = opts.otel.as_ref().and_then(|otel| {
-                    if !otel.use_remote_cache_token.unwrap_or(false) {
-                        return None;
-                    }
-                    let endpoint = otel.endpoint.as_deref().unwrap_or("");
-                    let api_url = &self.opts.api_client_opts.api_url;
-                    if !origins_match(endpoint, api_url) {
-                        tracing::warn!(
-                            "use_remote_cache_token is enabled but the OTEL endpoint ({endpoint}) \
-                             does not match the API URL ({api_url}). Skipping cache token \
-                             injection to prevent sending credentials to an unrelated endpoint."
-                        );
-                        return None;
-                    }
-                    let credential = &self.api_auth.as_ref()?.token;
-                    if let Ok(url) = url::Url::parse(endpoint) {
-                        if let Err(error) =
-                            turborepo_api_client::validate_credential_destination(credential, &url)
-                        {
-                            tracing::warn!("Skipping OTEL cache token injection: {error}");
-                            return None;
-                        }
-                    } else {
-                        return None;
-                    }
-                    Some(credential)
-                });
-                observability::Handle::try_init(opts, token)
-            });
-        if let Some(scm_state_task) = scm_state_task {
-            let scm_state = scm_state.clone();
-            let scm = scm.clone();
-            let repo_index = repo_index.clone();
-            tokio::spawn(
-                async move {
-                    let sha = scm_state_task.await.ok().flatten();
-                    let repo_index = repo_index.get().await;
-                    let dirty_hash =
-                        tokio::task::spawn_blocking(move || match repo_index.as_ref() {
-                            Some(repo_index) => scm.get_dirty_hash_from_repo_index(repo_index),
-                            None => scm.get_dirty_hash(),
-                        })
-                        .await
-                        .ok()
-                        .flatten();
-                    let state = if sha.is_some() || dirty_hash.is_some() {
-                        Some(GitState { sha, dirty_hash })
-                    } else {
-                        None
-                    };
-                    scm_state.resolve(state);
-                }
-                .instrument(tracing::info_span!("capture_scm_state")),
-            );
-        } else {
-            scm_state.resolve(None);
-        }
-
-        Ok(BuiltRunServices {
-            run_cache,
-            remote_cache_status,
-            observability_handle,
-            analytics_handle,
-        })
-    }
-
-    #[tracing::instrument(skip(self, signal_handler))]
-    pub async fn build(
+    /// Discover the repository and validate configuration shared by every
+    /// command, whether or not it opens a full run session.
+    async fn discover_resolved(
         mut self,
-        signal_handler: &SignalHandler,
-        telemetry: CommandEventBuilder,
-    ) -> Result<(Run, Option<AnalyticsHandle>), Error> {
-        tracing::trace!(
-            platform = %TurboState::platform_name(),
-            start_time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |duration| duration.as_micros()),
-            turbo_version = %TurboState::version(),
-            numcpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
-            "performing run on {:?}",
-            TurboState::platform_name(),
-        );
-        let start_at = Local::now();
-        // Reject stale managed state before graph/probe work or HTTP activation,
-        // and carry the freshly validated overrides onto each toolchain probe
-        // without mutating the process environment.
+        telemetry: &CommandEventBuilder,
+    ) -> Result<
+        (
+            Self,
+            RepoDiscovery,
+            turborepo_repository::toolchain::ProbeEnv,
+        ),
+        Error,
+    > {
         let probe_env = match &self.managed_environment {
             Some(tools) => tools.probe_env().map_err(Error::ManagedTools)?,
             None => turborepo_repository::toolchain::ProbeEnv::default(),
         };
+        let discovery = Box::pin(self.discover_repo(telemetry, &probe_env)).await?;
+        self.opts = (*discovery.opts).clone();
+        session::validate_observability_config(&self.opts)?;
+        Ok((self, discovery, probe_env))
+    }
 
+    async fn finish_plan(
+        self,
+        discovery: RepoDiscovery,
+        start_at: chrono::DateTime<Local>,
+        cache: Option<&CacheHandle>,
+        observability_enabled: bool,
+        probe_env: &turborepo_repository::toolchain::ProbeEnv,
+    ) -> Result<TaskPlan, Error> {
         let RepoDiscovery {
             run_telemetry,
-            opts,
+            opts: _,
             workspace,
             task_access_enabled,
             lazy_plan,
@@ -1492,14 +1171,7 @@ impl RunBuilder {
             micro_frontend_configs,
             repo_index,
             untracked_scan_scope_tx,
-        } = self.discover_repo(&telemetry, &probe_env).await?;
-
-        // Graph construction may override stale inference or --single-package
-        // when contributors supply additional execution scopes. Discovery
-        // returns that authoritative mode as a resolved options value, so
-        // loader, scope/engine construction, and the final run/summary options
-        // align. Lazy loading preserves scope identities.
-        self.opts = *opts;
+        } = discovery;
         let Workspace {
             repo_root,
             color_config,
@@ -1509,82 +1181,6 @@ impl RunBuilder {
             turbo_json_loader,
             root_turbo_json,
         } = *workspace;
-
-        // SCM-independent work runs while the background scm_task continues.
-        // The await is deferred until just before the first SCM consumer,
-        // letting API client resolution, cache init, turbo.json loading,
-        // validation, env inference, and turbo.json preloading overlap with
-        // tracked git-index construction.
-
-        let api_client = if self.should_initialize_http_client() {
-            let _span = tracing::info_span!("resolve_api_client").entered();
-            let http_client = self.http_client.get_or_init().await?;
-            Some(self.api_client_from_http(http_client))
-        } else {
-            None
-        };
-
-        let (read_only_tx, read_only_rx) = tokio::sync::oneshot::channel();
-        let preflight_handle = if self.opts.remote_cache_disabled_reason.is_none() {
-            if let (Some(client), Some(auth)) = (api_client.clone(), self.api_auth.as_ref()) {
-                Some(start_remote_cache_preflight(
-                    client,
-                    auth.token.clone(),
-                    auth.team_id.clone(),
-                    auth.team_slug.clone(),
-                    read_only_tx,
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        let (analytics_sender, analytics_handle) = self
-            .api_auth
-            .as_ref()
-            .filter(|auth| auth.is_linked())
-            .and_then(|auth| {
-                api_client
-                    .clone()
-                    .map(|api_client| start_analytics(auth.clone(), api_client))
-            })
-            .unzip();
-
-        let scm_state = LazyGitState::new();
-        // The SCM state is provenance for cache writes. Runs that execute no
-        // tasks (dry and graph runs) never write, so skip the git subprocesses.
-        let capture_scm_state = !self.skip_repo_index_and_scm_state && self.will_execute_tasks();
-        let scm_state_task = capture_scm_state.then(|| {
-            let scm = scm.clone();
-            let repo_root = repo_root.clone();
-            tokio::task::spawn_blocking(move || {
-                let _span = tracing::info_span!("capture_scm_sha").entered();
-                scm.get_current_sha(&repo_root).ok()
-            })
-        });
-
-        let async_cache = {
-            let _span = tracing::info_span!("async_cache_new").entered();
-            AsyncCache::new(
-                &self.opts.cache_opts,
-                &repo_root,
-                api_client.clone(),
-                self.api_auth.clone(),
-                analytics_sender,
-            )?
-        };
-        // Apply a read-only status whenever the preflight resolves, without
-        // delaying the run on it. Uploads that start afterwards are skipped.
-        if preflight_handle.is_some() {
-            let async_cache = async_cache.clone();
-            tokio::spawn(async move {
-                if read_only_rx.await.is_ok() {
-                    async_cache.disable_remote_writes();
-                }
-            });
-        }
 
         let BuiltExecutionContext {
             pkg_dep_graph,
@@ -1603,26 +1199,8 @@ impl RunBuilder {
                 turbo_json_loader: &turbo_json_loader,
                 root_turbo_json: &root_turbo_json,
                 task_access_enabled,
-                async_cache: async_cache.clone(),
-                scm_state: scm_state.clone(),
-                probe_env: &probe_env,
-            })
-            .await?;
-
-        let BuiltRunServices {
-            run_cache,
-            remote_cache_status,
-            observability_handle,
-            analytics_handle,
-        } = self
-            .build_run_services(RunServicesInput {
-                preflight_handle,
-                async_cache,
-                scm_state,
-                scm_state_task,
-                scm: &scm,
-                repo_index: &repo_index,
-                analytics_handle,
+                cache,
+                probe_env,
             })
             .await?;
 
@@ -1636,35 +1214,139 @@ impl RunBuilder {
             root_turbo_json,
         });
 
+        Ok(TaskPlan {
+            workspace,
+            repo_files: self.repo_files,
+            opts: Arc::new(self.opts),
+            filter_selectors: self.filter_selectors,
+            env_at_execution_start,
+            managed_environment: self.managed_environment,
+            filtered_pkgs,
+            engine,
+            micro_frontend_configs,
+            task_access,
+            repo_index,
+            run_telemetry,
+            scm_state_prefetch: Arc::new(std::sync::Mutex::new(scm_state_prefetch)),
+            hash_inputs: Arc::new(tokio::sync::OnceCell::new()),
+            start_at,
+            observability_enabled,
+            held_cache: None,
+        })
+    }
+
+    /// Plan a command's tasks without opening a run session. Commands that
+    /// only list or inspect the repository stop here; task access keeps one
+    /// cache handle when it is enabled for the repository.
+    pub async fn plan(self, telemetry: CommandEventBuilder) -> Result<TaskPlan, Error> {
+        let start_at = Local::now();
+        let (builder, discovery, probe_env) = self.discover_resolved(&telemetry).await?;
+        let mut cache = if discovery.task_access_enabled {
+            Some(
+                CacheHandle::open(
+                    discovery.workspace.as_ref(),
+                    &builder.opts,
+                    builder.api_auth.clone(),
+                    &builder.http_client,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let mut plan = builder
+            .finish_plan(discovery, start_at, cache.as_ref(), false, &probe_env)
+            .await?;
+        if let Some(cache) = &mut cache {
+            let _ = cache.resolve_remote_cache_status().await;
+            plan.held_cache = Some(cache.async_cache().clone());
+        }
+        Ok(plan)
+    }
+
+    /// Plan a command's tasks and keep only the cache handle, as `turbo trace`
+    /// uses it for its graph transport. The plan and the cache share one
+    /// handle when task access is enabled.
+    pub async fn plan_with_cache(
+        self,
+        telemetry: CommandEventBuilder,
+    ) -> Result<(TaskPlan, CacheHandle), Error> {
+        let start_at = Local::now();
+        let (builder, discovery, probe_env) = self.discover_resolved(&telemetry).await?;
+        let mut cache = CacheHandle::open(
+            discovery.workspace.as_ref(),
+            &builder.opts,
+            builder.api_auth.clone(),
+            &builder.http_client,
+        )
+        .await?;
+        let plan = builder
+            .finish_plan(discovery, start_at, Some(&cache), false, &probe_env)
+            .await?;
+        let _ = cache.resolve_remote_cache_status().await;
+        Ok((plan, cache))
+    }
+
+    #[tracing::instrument(skip(self, signal_handler))]
+    pub async fn build(
+        self,
+        signal_handler: &SignalHandler,
+        telemetry: CommandEventBuilder,
+    ) -> Result<(Run, Option<AnalyticsHandle>), Error> {
+        tracing::trace!(
+            platform = %TurboState::platform_name(),
+            start_time = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_micros()),
+            turbo_version = %TurboState::version(),
+            numcpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
+            "performing run on {:?}",
+            TurboState::platform_name(),
+        );
+        let start_at = Local::now();
+        let (builder, discovery, probe_env) = self.discover_resolved(&telemetry).await?;
+
+        let capture_scm_state =
+            !builder.skip_repo_index_and_scm_state && builder.will_execute_tasks();
+        let processes = builder.processes.clone();
+        let query_server = builder.query_server.clone();
+        let output_watcher = builder.output_watcher.clone();
+        let api_auth = builder.api_auth.clone();
+        let (mut session, analytics_handle) = RunSession::open(RunSessionInput {
+            workspace: discovery.workspace.as_ref(),
+            opts: &builder.opts,
+            api_auth,
+            http_client: &builder.http_client,
+            scm: &discovery.workspace.scm,
+            repo_index: &discovery.repo_index,
+            output_watcher,
+            capture_scm_state,
+        })
+        .await?;
+
+        let observability_enabled = session.observability_handle().is_some();
+        let plan = builder
+            .finish_plan(
+                discovery,
+                start_at,
+                Some(session.cache()),
+                observability_enabled,
+                &probe_env,
+            )
+            .await?;
+        let remote_cache_status = session.resolve_remote_cache_status().await;
+
         Ok((
             Run {
-                workspace,
-                repo_files: self.repo_files.clone(),
-                execution: ExecutionContext {
-                    start_at,
-                    opts: Arc::new(self.opts),
-                    filter_selectors: self.filter_selectors.clone(),
-                    env_at_execution_start,
-                    managed_environment: self.managed_environment,
-                    filtered_pkgs,
-                    remote_cache_status,
-                    engine,
-                    task_access,
-                    micro_frontend_configs,
-                },
+                plan: Arc::new(plan),
+                session,
+                remote_cache_status,
                 services: RunServices {
-                    processes: self.processes,
-                    run_telemetry,
-                    api_auth: self.api_auth,
-                    run_cache,
+                    processes,
                     signal_handler: signal_handler.clone(),
-                    repo_index,
-                    scm_state_prefetch: Arc::new(std::sync::Mutex::new(scm_state_prefetch)),
-                    observability_handle,
-                    query_server: self.query_server,
+                    query_server,
                     shutdown_started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
-                hash_inputs: Arc::new(tokio::sync::OnceCell::new()),
             },
             analytics_handle,
         ))
@@ -1692,22 +1374,6 @@ fn task_inputs_are_package_local(inputs: &TaskInputs) -> bool {
 /// directory, can match files outside that directory.
 fn glob_escapes_package(glob: &str) -> bool {
     glob.contains("$TURBO_ROOT$") || glob.split('/').any(|segment| segment == "..")
-}
-
-fn origins_match(url1: &str, url2: &str) -> bool {
-    let (Ok(url1), Ok(url2)) = (Url::parse(url1), Url::parse(url2)) else {
-        return false;
-    };
-
-    if has_userinfo(&url1) || has_userinfo(&url2) {
-        return false;
-    }
-
-    url1.origin() == url2.origin()
-}
-
-fn has_userinfo(url: &Url) -> bool {
-    !url.username().is_empty() || url.password().is_some()
 }
 
 fn apply_config_dirs_to_env(
@@ -1978,7 +1644,10 @@ mod origins_match_tests {
     use turborepo_task_graph::Building;
 
     use super::*;
-    use crate::opts::{Ambient, RunInvocation};
+    use crate::{
+        opts::{Ambient, RunInvocation},
+        session::origins_match,
+    };
 
     fn parsed<S: AsRef<str>>(patterns: &[S]) -> Vec<TargetSelector> {
         parse_target_selectors(patterns).unwrap()
@@ -3063,11 +2732,14 @@ mod remote_cache_status_tests {
     use turborepo_secret::Credential;
     use turborepo_vercel_api::{CachingStatus, CachingStatusResponse};
 
-    use super::{
-        CacheStatusProbe, RemoteCacheStatus, RemoteCacheUnavailableReason,
-        apply_configured_read_only, resolve_remote_cache_status, start_remote_cache_preflight,
+    use crate::{
+        RemoteCacheStatus, RemoteCacheUnavailableReason,
+        opts::RemoteCacheDisabledReason,
+        session::{
+            CacheStatusProbe, apply_configured_read_only, resolve_remote_cache_status,
+            start_remote_cache_preflight,
+        },
     };
-    use crate::opts::RemoteCacheDisabledReason;
 
     struct StubCacheStatusProbe(Mutex<Option<turborepo_api_client::Result<CachingStatusResponse>>>);
 

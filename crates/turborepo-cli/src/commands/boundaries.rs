@@ -5,7 +5,6 @@ use miette::{Report, SourceSpan};
 use turbopath::AbsoluteSystemPath;
 use turborepo_boundaries::{BoundariesChecker, BoundariesContext};
 use turborepo_run::{boundaries::RunTurboJsonProvider, builder::RunBuilder};
-use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_style::{BOLD_GREEN, color};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
@@ -26,12 +25,9 @@ impl CliCommand for Boundaries {
 
     async fn run(self, base: RunCtx, telemetry: CommandEventBuilder) -> Result<i32, cli::Error> {
         let Boundaries { ignore, reason } = self;
-        let signal = get_signal()?;
-        let handler = SignalHandler::new(signal);
-
-        let (run, _analytics) = RunBuilder::new(base.discovery_builder_input()?, None)?
+        let run = RunBuilder::new(base.discovery_builder_input()?, None)?
             .do_not_validate_engine()
-            .build(&handler, telemetry)
+            .plan(telemetry)
             .await?;
 
         let turbo_json_provider = RunTurboJsonProvider::new(run.turbo_json_loader());
