@@ -6,12 +6,13 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+use turborepo_trace_core::glob::{Glob, escape, is_glob};
+
 use crate::{
     change::{
         AffectedOptions, AffectedReport, Cause, Change, ChangeKind, ChangeSet, Disposition,
         EntryResult, Policy, UncertainSite, UncertaintyCounts, UncertaintyNote, Verdict,
     },
-    glob::{Glob, is_glob},
     index::{InputIndex, MembershipIndex, ProbeIndex},
     parse::{Expr, ExprKind, QueryError, SetOp, SrcSpan, parse},
     set::NodeSet,
@@ -638,7 +639,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
     /// went, which the change names.
     ///
     /// The name is the one the record's pattern says, whatever characters it is
-    /// made of ([`crate::glob::escape`]): a directory called `[id]` is
+    /// made of ([`escape`]): a directory called `[id]` is
     /// asked for by that name, and its record is the pattern `\[id]`.
     pub fn match_dir(&self, path: &str, f: &mut dyn FnMut(NodeId, &str, &str)) {
         let (parent, name) = match path.rfind('/') {
@@ -648,7 +649,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
         if name.is_empty() {
             return;
         }
-        let pattern_of_name = crate::glob::escape(name);
+        let pattern_of_name = escape(name);
         if self.g.has_lookups() {
             self.g.membership_lookup(parent, &mut |n, d, pattern| {
                 if pattern == pattern_of_name {

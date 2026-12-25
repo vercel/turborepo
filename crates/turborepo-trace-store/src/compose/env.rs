@@ -158,11 +158,9 @@ use std::{
 use turborepo_trace_core::{
     Phase, RefFlags, RefKind,
     env::{EnvAlt, EnvBase, EnvCall, EnvFact, EnvFrom, EnvName, EnvPart, EnvValue},
-};
-use turborepo_trace_graph::{
-    self as q, EdgeAttr, GraphView, NodeId, Patch,
     glob::{Glob, is_glob},
 };
+use turborepo_trace_graph::{self as q, EdgeAttr, GraphView, NodeId, Patch};
 
 use super::{
     Graph, NONE,
