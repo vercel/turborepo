@@ -26,27 +26,35 @@ pub(crate) fn scope_test_edits<V: GraphView>(
     let Some(read_base) = base.reader() else {
         return;
     };
-    let candidates: Vec<_> = changes
-        .files
-        .iter()
-        .filter(|c| c.kind == ChangeKind::Modified && c.path.ends_with(".rs"))
-        .map(|c| c.path.as_str())
-        .collect();
-    // Batch base reads; bound the number of source blobs held by the Git cache.
-    if candidates.len() > 64 {
-        return;
-    }
-    base.preload(&candidates);
-    for path in candidates {
+    // Bound each revision as a batch, not just individual files. Only ask
+    // Git about files that can actually use the test-only walk.
+    let mut remaining = MAX_CONFIG_FILE_BYTES;
+    let mut candidates = Vec::new();
+    for c in &changes.files {
+        if c.kind != ChangeKind::Modified || !c.path.ends_with(".rs") {
+            continue;
+        }
+        let path = c.path.as_str();
         let Some(n) = g.node_by_path(path) else {
             continue;
         };
-        let Ok(text) = read_regular_file_bounded(root.join(path), MAX_CONFIG_FILE_BYTES) else {
+        let Ok(text) = read_regular_file_bounded(root.join(path), remaining) else {
             continue;
         };
-        if !text.contains("#[cfg(test)]") {
-            continue;
+        remaining -= text.len() as u64;
+        if text.contains("#[cfg(test)]") {
+            candidates.push((path, n, text));
+            if candidates.len() == 64 {
+                break;
+            }
         }
+    }
+    let paths: Vec<_> = candidates.iter().map(|(path, _, _)| *path).collect();
+    if !base.blobs_fit(&paths, MAX_CONFIG_FILE_BYTES) {
+        return;
+    }
+    base.preload(&paths);
+    for (path, n, text) in candidates {
         let Some(old) = read_base(path).and_then(|bytes| String::from_utf8(bytes).ok()) else {
             continue;
         };

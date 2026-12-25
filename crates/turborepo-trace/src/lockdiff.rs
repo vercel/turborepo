@@ -468,24 +468,20 @@ impl Git {
         }
     }
 
-    /// Which of the root-relative `dirs` are directories in the base's tree,
-    /// with one `git cat-file --batch-check` process. With several merge
-    /// bases: in the tree of every one of them (the changes are the union
-    /// of the diffs against each, and a directory that one base lacks was
-    /// made since that base). `None` when that cannot be told (a failed
-    /// run).
-    pub fn dirs_at_base(&self, dirs: &[&str]) -> Option<Vec<bool>> {
+    /// Get object metadata without reading historical file contents.
+    fn batch_check(&self, paths: &[&str]) -> Option<String> {
         use std::io::Write as _;
         // (A name with a line break cannot be asked for this way: not known.)
-        if dirs.iter().any(|d| d.contains('\n')) {
+        if paths.iter().any(|d| d.contains('\n')) {
             return None;
         }
-        // Base by base, the directories in order.
+        // Base by base, the paths in order.
         let input: String = self
             .bases
             .iter()
             .flat_map(|base| {
-                dirs.iter()
+                paths
+                    .iter()
                     .map(move |d| format!("{base}:{}{d}\n", self.prefix))
             })
             .collect();
@@ -507,8 +503,40 @@ impl Git {
         let out = child.wait_with_output();
         let _ = writer.join();
         let out = out.ok().filter(|o| o.status.success())?;
-        // Per request, in order: `<object> <type> <size>`, or `<request> missing`.
-        let text = String::from_utf8_lossy(&out.stdout);
+        String::from_utf8(out.stdout).ok()
+    }
+
+    /// Check the whole batch before `preload` buffers any blobs. A missing
+    /// object, ambiguous base or directory cannot establish a source diff.
+    #[cfg(feature = "rust")]
+    pub(crate) fn blobs_fit(&self, paths: &[&str], mut bytes: u64) -> bool {
+        if self.bases.len() != 1 || paths.is_empty() {
+            return false;
+        }
+        let Some(text) = self.batch_check(paths) else {
+            return false;
+        };
+        let mut lines = text.lines();
+        for _ in paths {
+            let Some((_, size)) = lines.next().and_then(|l| l.split_once(" blob ")) else {
+                return false;
+            };
+            let Some(left) = size.parse().ok().and_then(|size| bytes.checked_sub(size)) else {
+                return false;
+            };
+            bytes = left;
+        }
+        lines.next().is_none()
+    }
+
+    /// Which of the root-relative `dirs` are directories in the base's tree,
+    /// with one `git cat-file --batch-check` process. With several merge
+    /// bases: in the tree of every one of them (the changes are the union
+    /// of the diffs against each, and a directory that one base lacks was
+    /// made since that base). `None` when that cannot be told (a failed
+    /// run).
+    pub fn dirs_at_base(&self, dirs: &[&str]) -> Option<Vec<bool>> {
+        let text = self.batch_check(dirs)?;
         let answers: Vec<bool> = text
             .lines()
             .map(|l| l.split(' ').nth(1) == Some("tree") && !l.ends_with(" missing"))
@@ -1130,6 +1158,41 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "rust")]
+    #[test]
+    fn base_blob_budget_counts_all_files_and_rejects_non_blobs() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "-q"])?;
+        std::fs::create_dir(root.join("src"))?;
+        std::fs::write(root.join("src/a.rs"), "abc")?;
+        std::fs::write(root.join("src/b.rs"), "defg")?;
+        git(root, &["add", "src"])?;
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        )?;
+        let base = Git::new(root, "HEAD", true)?;
+        let paths = ["src/a.rs", "src/b.rs"];
+        assert!(base.blobs_fit(&paths, 7));
+        assert!(!base.blobs_fit(&paths, 6));
+        assert!(!base.blobs_fit(&["src"], 1024));
+        assert!(!base.blobs_fit(&["missing.rs"], 1024));
+        assert_eq!(
+            base.dirs_at_base(&["src", "src/a.rs"]),
+            Some(vec![true, false])
+        );
+        Ok(())
+    }
 
     #[test]
     fn helpers() {
