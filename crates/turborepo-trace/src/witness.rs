@@ -199,11 +199,6 @@ fn source_line(root: &Path, file: &str, line: u32) -> Option<Code> {
     })
 }
 
-fn reason_of(g: &Graph, e: &EntryResult) -> Reason {
-    let (class, via) = crate::selection::reason_of(g, e);
-    crate::api::reason(class, via.as_deref())
-}
-
 /// `FileChanged docs/a.md`.
 fn reason_text(r: &Reason) -> String {
     let v = serde_json::to_value(r).unwrap_or_default();
@@ -413,7 +408,7 @@ impl Input<'_> {
             }));
         }
         Witness {
-            reason: reason_of(self.g, e),
+            reason: Reason::from_cause(self.g, e),
             link,
             no_change,
             changed,

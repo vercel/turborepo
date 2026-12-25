@@ -326,7 +326,7 @@ impl Fixture {
 
     fn index(&self, scm: &SCM, backend: Backend) -> Option<RepoGitIndex> {
         match backend {
-            Backend::Index => scm.build_repo_index_eager(),
+            Backend::Index => scm.build_repo_index(REPO_INDEX_THRESHOLD),
             Backend::Production => scm.build_repo_index(self.packages),
             Backend::PerPackageGit | Backend::Manual | Backend::Fallback => None,
         }

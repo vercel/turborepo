@@ -81,7 +81,6 @@ fn missing_files_remain_optional_only_for_discovery() {
 enum Backend {
     Git,
     Index,
-    SubprocessIndex,
     Manual,
     Fallback,
 }
@@ -99,11 +98,7 @@ fn package_hash(
         _ => SCM::new(root).with_file_hash_mode(mode),
     };
     let index = match backend {
-        Backend::Index => Some(scm.build_repo_index_eager().unwrap()),
-        Backend::SubprocessIndex => Some(
-            scm.build_repo_index_from_subprocesses(&[path("packages/pkg")])
-                .unwrap(),
-        ),
+        Backend::Index => Some(scm.build_repo_index(16).unwrap()),
         Backend::Fallback => {
             let SCM::Git(git) = &mut scm else {
                 panic!("expected Git")
@@ -181,7 +176,6 @@ fn executable_permissions_across_backends_and_inputs() {
             for backend in [
                 Backend::Git,
                 Backend::Index,
-                Backend::SubprocessIndex,
                 Backend::Manual,
                 Backend::Fallback,
             ] {
@@ -242,7 +236,6 @@ fn exact_inputs_hash_executable_permissions_without_package_defaults() {
     for backend in [
         Backend::Git,
         Backend::Index,
-        Backend::SubprocessIndex,
         Backend::Manual,
         Backend::Fallback,
     ] {
@@ -252,11 +245,7 @@ fn exact_inputs_hash_executable_permissions_without_package_defaults() {
                 _ => SCM::new(&root).with_file_hash_mode(mode),
             };
             let index = match backend {
-                Backend::Index => Some(scm.build_repo_index_eager().unwrap()),
-                Backend::SubprocessIndex => Some(
-                    scm.build_repo_index_from_subprocesses(&[path("packages/pkg")])
-                        .unwrap(),
-                ),
+                Backend::Index => Some(scm.build_repo_index(16).unwrap()),
                 Backend::Fallback => {
                     let SCM::Git(git) = &mut scm else {
                         panic!("expected Git")
