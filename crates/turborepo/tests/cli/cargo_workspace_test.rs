@@ -2850,6 +2850,22 @@ fn test_inferred_workspace_test_runs_only_selected_integration_binaries() {
 }
 
 #[test]
+fn test_inferred_workspace_test_scopes_a_member_manifest_edit() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let manifest = dir.join("crates/app/Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[features]\ndefault = ['extra']\nextra = []\n");
+    fs::write(manifest, text).unwrap();
+
+    // Only app gains a feature. Its dependency lib-a still builds as before.
+    let command = workspace_test_command(dir);
+    assert!(command.contains("--exclude lib-a"), "{command}");
+    assert!(command.contains("app/extra"), "{command}");
+}
+
+#[test]
 fn test_inferred_workspace_test_keeps_features_enabled_by_an_excluded_member() {
     let tempdir = cargo_tempdir();
     let dir = tempdir.path();
