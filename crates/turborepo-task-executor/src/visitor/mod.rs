@@ -938,7 +938,7 @@ mod recursive_script_tests {
     use turborepo_repository::{
         package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
     };
     use turborepo_spanned::Spanned;
     use turborepo_task_id::TaskId;
@@ -974,7 +974,7 @@ mod recursive_script_tests {
             ..Default::default()
         };
         let graph = PackageGraph::builder(&root, root_manifest)
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["packages", "util", "package.json"]),
                 member_manifest,

@@ -402,7 +402,7 @@ mod test {
     use turbopath::AbsoluteSystemPath;
     use turborepo_repository::{
         bootstrap::Registry, discovery::WorkspaceData, package_graph::PackageGraph,
-        package_json::PackageJson, package_manager::PackageManager,
+        package_json::PackageJson, package_manager::JsPackageManager,
         test_support::StaticPackageDiscovery, toolchain::ToolchainId,
     };
     use turborepo_spanned::Spanned;
@@ -444,7 +444,7 @@ mod test {
             })
             .collect();
 
-        StaticPackageDiscovery::new(PackageManager::Pnpm, workspaces)
+        StaticPackageDiscovery::new(JsPackageManager::pnpm(), workspaces)
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -9,7 +9,7 @@ use turbopath::AbsoluteSystemPathBuf;
 
 use crate::{
     discovery::{DiscoveryFuture, DiscoveryResponse, Error, PackageDiscovery, WorkspaceData},
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
 };
 
 /// A [`PackageDiscovery`] that returns one fixed response without reading the
@@ -21,7 +21,7 @@ pub struct StaticPackageDiscovery {
 }
 
 impl StaticPackageDiscovery {
-    pub fn new(package_manager: PackageManager, workspaces: Vec<WorkspaceData>) -> Self {
+    pub fn new(package_manager: JsPackageManager, workspaces: Vec<WorkspaceData>) -> Self {
         Self {
             response: DiscoveryResponse {
                 package_manager,
@@ -31,11 +31,14 @@ impl StaticPackageDiscovery {
         }
     }
 
-    pub fn empty(package_manager: PackageManager) -> Self {
+    pub fn empty(package_manager: JsPackageManager) -> Self {
         Self::new(package_manager, Vec::new())
     }
 
-    pub fn from_workspace_paths<I>(package_manager: PackageManager, paths: I) -> Result<Self, Error>
+    pub fn from_workspace_paths<I>(
+        package_manager: JsPackageManager,
+        paths: I,
+    ) -> Result<Self, Error>
     where
         I: IntoIterator<Item = AbsoluteSystemPathBuf>,
     {

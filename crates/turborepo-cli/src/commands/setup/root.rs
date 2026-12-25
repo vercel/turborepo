@@ -6,7 +6,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES
 use turborepo_repository::{
     bootstrap::{BootstrapError, BootstrapWorkspace, Registry},
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     repo_files::RepoFiles,
 };
 use turborepo_turbo_json::{FutureFlags, RawPackageTurboJson, RootConfig, SetupPolicy};
@@ -266,14 +266,14 @@ fn check_nested_markers(
         }
         // Read native JS globs without detecting or executing a package manager.
         let manager = if root.join_component("pnpm-workspace.yaml").exists() {
-            Some(PackageManager::Pnpm)
+            Some(JsPackageManager::pnpm())
         } else if root.join_component("package.json").exists() {
             let path = root.join_component("package.json");
             let package = PackageJson::load(&path).map_err(|e| marker_error(&path, e))?;
             package
                 .other
                 .contains_key("workspaces")
-                .then_some(PackageManager::Npm)
+                .then_some(JsPackageManager::npm())
         } else {
             None
         };

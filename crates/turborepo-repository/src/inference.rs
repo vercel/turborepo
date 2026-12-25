@@ -254,7 +254,7 @@ mod test {
     use crate::{
         bootstrap::{BootstrapError, BootstrapWorkspace, Registry, ToolchainBootstrap},
         package_json::PackageJson,
-        package_manager::{self, PackageManager},
+        package_manager::{self, JsPackageManager},
         repo_files::RepoFiles,
         toolchain::{
             DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackageScope,
@@ -535,7 +535,7 @@ mod test {
                 javascript_repo(
                     &monorepo_root,
                     RepoMode::MultiPackage,
-                    Ok(PackageManager::Npm),
+                    Ok(JsPackageManager::npm()),
                 ),
             ),
             (
@@ -543,7 +543,7 @@ mod test {
                 javascript_repo(
                     &monorepo_root,
                     RepoMode::MultiPackage,
-                    Ok(PackageManager::Npm),
+                    Ok(JsPackageManager::npm()),
                 ),
             ),
             (
@@ -551,7 +551,7 @@ mod test {
                 javascript_repo(
                     &monorepo_root,
                     RepoMode::MultiPackage,
-                    Ok(PackageManager::Npm),
+                    Ok(JsPackageManager::npm()),
                 ),
             ),
             (
@@ -584,7 +584,7 @@ mod test {
                 javascript_repo(
                     &standalone_monorepo,
                     RepoMode::MultiPackage,
-                    Ok(PackageManager::Npm),
+                    Ok(JsPackageManager::npm()),
                 ),
             ),
             (
@@ -592,7 +592,7 @@ mod test {
                 javascript_repo(
                     &standalone_monorepo,
                     RepoMode::MultiPackage,
-                    Ok(PackageManager::Npm),
+                    Ok(JsPackageManager::npm()),
                 ),
             ),
         ];

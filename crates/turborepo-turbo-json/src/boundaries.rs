@@ -6,9 +6,7 @@ use serde::Serialize;
 use ts_rs::TS;
 use turborepo_spanned::{Spanned, WithMetadata};
 
-/// Configuration for `turbo boundaries`.
-///
-/// Allows users to restrict a package's dependencies and dependents.
+/// Configuration for `turbo boundaries` that is specific to this package
 #[derive(Serialize, Default, Debug, Clone, Deserializable, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename_all = "camelCase")]
@@ -19,6 +17,7 @@ pub struct BoundariesConfig {
     /// Restricts which packages can import a tag and which packages a tag can
     /// import.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<BoundariesRulesMapSchema>")]
     #[ts(optional)]
     pub tags: Option<Spanned<RulesMap>>,
 
@@ -48,6 +47,11 @@ pub struct BoundariesConfig {
 
 /// A map of tag names to their boundary rules.
 pub type RulesMap = BTreeMap<String, Spanned<Rule>>;
+
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+#[schemars(rename = "BoundariesRulesMap")]
+struct BoundariesRulesMapSchema(RulesMap);
 
 /// Boundary rules for a tag.
 ///

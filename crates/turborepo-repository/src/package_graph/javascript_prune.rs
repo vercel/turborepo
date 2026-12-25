@@ -19,7 +19,7 @@ use crate::{
     },
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
     package_json::PackageJson,
-    package_manager::{PackageManager, npmrc::NpmRc},
+    package_manager::{JsPackageManager, npmrc::NpmRc},
     prune_knowledge::{
         Error as PruneKnowledgeError, PruneCopy, PruneDomain, PruneDomainId, PruneFile,
         PruneFileTarget, PruneOptions, PrunePlan,
@@ -145,7 +145,7 @@ fn collect_patch_paths(
     lockfile: &dyn Lockfile,
     root_package_json: &PackageJson,
     repo_root: &AbsoluteSystemPath,
-    package_manager: &PackageManager,
+    package_manager: &JsPackageManager,
     pnpm_workspace_config: Option<&str>,
 ) -> Result<Vec<RelativeUnixPathBuf>, PruneError> {
     let mut patches = lockfile.patches()?;
@@ -284,7 +284,7 @@ struct JavaScriptPrunePackage {
 pub(crate) struct JavaScriptPruneKnowledge {
     domain: PruneDomainId,
     repo_root: AbsoluteSystemPathBuf,
-    package_manager: PackageManager,
+    package_manager: JsPackageManager,
     lockfile: Option<Arc<dyn Lockfile>>,
     uses_per_workspace_lockfiles: bool,
     root_definition: String,
@@ -310,7 +310,7 @@ impl JavaScriptPruneKnowledge {
         repo_root: &AbsoluteSystemPath,
         knowledge: &RepositoryKnowledge,
         relationships: &RelationshipKnowledge,
-        package_manager: &PackageManager,
+        package_manager: &JsPackageManager,
         root_package_json: &PackageJson,
         workspace_manifest_contents: Option<&HashMap<AnchoredSystemPathBuf, String>>,
         lockfile: Option<Arc<dyn Lockfile>>,
@@ -445,7 +445,7 @@ impl JavaScriptPruneKnowledge {
         Self {
             domain: PRUNE_DOMAIN.clone(),
             repo_root: repo_root.to_owned(),
-            package_manager: package_manager.clone(),
+            package_manager: *package_manager,
             lockfile,
             uses_per_workspace_lockfiles,
             root_definition: root_definition.clone(),
@@ -776,13 +776,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
         test_support::StaticPackageDiscovery,
     };
 
     fn graph_with_manifests(
         root: &AbsoluteSystemPathBuf,
-        package_manager: PackageManager,
+        package_manager: JsPackageManager,
         root_manifest: serde_json::Value,
         manifests: HashMap<AbsoluteSystemPathBuf, PackageJson>,
     ) -> PackageGraph {
@@ -923,7 +923,7 @@ mod tests {
 
         let graph = graph_with_manifests(
             &root,
-            PackageManager::Npm,
+            JsPackageManager::npm(),
             json!({
                 "name": "repo",
                 "packageManager": "npm@10.5.0",
@@ -1001,7 +1001,7 @@ mod tests {
         }
         let graph = graph_with_manifests(
             &root,
-            PackageManager::Vlt,
+            JsPackageManager::vlt(),
             json!({
                 "name": "repo",
                 "packageManager": "vlt@1.9.0",
@@ -1081,7 +1081,7 @@ mod tests {
 
         let graph = graph_with_manifests(
             &root,
-            PackageManager::Npm,
+            JsPackageManager::npm(),
             json!({
                 "name": "repo",
                 "packageManager": "npm@10.5.0",
@@ -1149,7 +1149,7 @@ mod tests {
 
         let graph = graph_with_manifests(
             &root,
-            PackageManager::Pnpm9,
+            JsPackageManager::pnpm9(),
             json!({"name": "repo", "packageManager": "pnpm@9.0.0"}),
             HashMap::from([(
                 app_manifest_path.clone(),
@@ -1229,7 +1229,7 @@ mod tests {
         }
         let graph = graph_with_manifests(
             &root,
-            PackageManager::Vlt,
+            JsPackageManager::vlt(),
             json!({
                 "name": "repo",
                 "packageManager": "vlt@1.9.0",
@@ -1324,7 +1324,7 @@ mod tests {
         }
         let graph = graph_with_manifests(
             &root,
-            PackageManager::Vlt,
+            JsPackageManager::vlt(),
             json!({
                 "name": "repo",
                 "packageManager": "vlt@1.9.0",

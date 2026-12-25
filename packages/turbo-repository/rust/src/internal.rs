@@ -12,7 +12,7 @@ use turborepo_repository::{
     inference::{self, RepoMode as WorkspaceType, RepoState as WorkspaceState},
     package_graph::{PackageGraph, lockfile_closure},
     package_json::{DependencyKind, PackageJson},
-    package_manager,
+    package_manager::{self, JsPackageManager, LockfileFormat},
     repo_files::RepoFiles,
     repository_loader::{LoadOptions, RepositoryLoader},
 };
@@ -43,7 +43,7 @@ enum DirectLockfileRead {
 /// repositories opened with `skipPackageGraph`.
 pub(crate) struct DirectLockfile {
     workspace_root: AbsoluteSystemPathBuf,
-    package_manager: package_manager::PackageManager,
+    package_manager: JsPackageManager,
     root_package_json: PackageJson,
     lockfile: DirectLockfileRead,
     repo_files: RepoFiles,
@@ -52,7 +52,7 @@ pub(crate) struct DirectLockfile {
 impl DirectLockfile {
     fn new(
         workspace_root: &turbopath::AbsoluteSystemPath,
-        package_manager: &package_manager::PackageManager,
+        package_manager: &JsPackageManager,
         package_json: &PackageJson,
     ) -> Self {
         let repo_files = RepoFiles::new();
@@ -60,10 +60,8 @@ impl DirectLockfile {
         let lockfile = match lockfile {
             Ok(lockfile) => DirectLockfileRead::Loaded(lockfile),
             Err(package_manager::Error::LockfileMissing(_))
-                if matches!(
-                    package_manager.lockfile_manager(),
-                    package_manager::PackageManager::Bun
-                ) && workspace_root.join_component("bun.lockb").exists() =>
+                if package_manager.lockfile_format() == LockfileFormat::Bun
+                    && workspace_root.join_component("bun.lockb").exists() =>
             {
                 DirectLockfileRead::Unreadable {
                     kind: LockfileErrorKind::UnsupportedBunLockfile,
@@ -81,7 +79,7 @@ impl DirectLockfile {
         };
         Self {
             workspace_root: workspace_root.to_owned(),
-            package_manager: package_manager.clone(),
+            package_manager: *package_manager,
             root_package_json: package_json.clone(),
             lockfile,
             repo_files,
@@ -368,7 +366,7 @@ impl Workspace {
             if resolved.workspace_globs().is_some() {
                 workspace_state.mode = WorkspaceType::MultiPackage;
             }
-            javascript.package_manager = Ok(resolved.package_manager().clone());
+            javascript.package_manager = Ok(*resolved.package_manager());
         }
         let is_multi_package = workspace_state.mode == WorkspaceType::MultiPackage;
         let root_package_json = javascript.package_json.clone();
@@ -384,8 +382,8 @@ impl Workspace {
         let package_manager_name = package_manager.name();
 
         let workspace_root = &workspace_state.root;
-        let lockfile_manager = package_manager.lockfile_manager();
-        let lockfile_path = if matches!(lockfile_manager, package_manager::PackageManager::Bun)
+        let lockfile_format = package_manager.lockfile_format();
+        let lockfile_path = if lockfile_format == LockfileFormat::Bun
             && !workspace_root.join_component("bun.lock").exists()
             && workspace_root.join_component("bun.lockb").exists()
         {
@@ -394,19 +392,12 @@ impl Workspace {
             package_manager.lockfile_path(workspace_root)
         }
         .to_string();
-        let lockfile_format = match lockfile_manager {
-            package_manager::PackageManager::Npm => "npm",
-            package_manager::PackageManager::Pnpm
-            | package_manager::PackageManager::Pnpm6
-            | package_manager::PackageManager::Pnpm9 => "pnpm",
-            package_manager::PackageManager::Yarn => "yarn",
-            package_manager::PackageManager::Berry => "yarn",
-            package_manager::PackageManager::Bun => "bun",
-            package_manager::PackageManager::Vlt => "vlt",
-            package_manager::PackageManager::Nub { .. }
-            | package_manager::PackageManager::Aube { .. } => {
-                unreachable!("lockfile_manager returns a concrete package manager")
-            }
+        let lockfile_format = match lockfile_format {
+            LockfileFormat::Npm => "npm",
+            LockfileFormat::Pnpm(_) => "pnpm",
+            LockfileFormat::Yarn | LockfileFormat::Berry => "yarn",
+            LockfileFormat::Bun => "bun",
+            LockfileFormat::Vlt => "vlt",
         }
         .to_string();
         let turbo_json = match load_from_path(
@@ -428,7 +419,7 @@ impl Workspace {
             let observation = features.observe_root(workspace_root)?;
             let mut options = LoadOptions::new()
                 .with_single_package_mode(!is_multi_package)
-                .with_package_manager(package_manager.clone());
+                .with_package_manager(*package_manager);
             // Hand the already-parsed lockfile to the graph so it is not read
             // and parsed a second time. Single-package graphs skip lockfile
             // resolution entirely, so direct ownership is kept there. The
@@ -436,10 +427,7 @@ impl Workspace {
             // inside the builder, so the transfer is only valid when that
             // resolution is an identity.
             if is_multi_package
-                && package_manager
-                    .clone()
-                    .with_resolved_nub_lockfile(workspace_root)
-                    == *package_manager
+                && (*package_manager).with_resolved_nub_lockfile(workspace_root) == *package_manager
                 && let Some(loaded) = lockfile.take_loaded()
             {
                 options = options.with_lockfile(loaded);
@@ -488,8 +476,7 @@ impl Workspace {
 /// swallowed rather than surfaced as an error.
 fn detect_package_manager_version(package_json: &PackageJson) -> Option<String> {
     if let Some(field) = &package_json.package_manager
-        && let Ok((_, version)) =
-            package_manager::PackageManager::parse_package_manager_string(field)
+        && let Ok((_, version)) = JsPackageManager::parse_package_manager_string(field)
         && !version.starts_with("http")
     {
         return Some(version.to_string());
@@ -601,7 +588,7 @@ mod tests {
             ),
         ]);
         let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_manager(package_manager::PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(package_jsons))
             .with_allow_no_package_manager(true)
             .build()
@@ -623,7 +610,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::new(temp.path().to_string_lossy().to_string()).unwrap();
         let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_manager(package_manager::PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::new()))
             .with_allow_no_package_manager(true)
             .with_contributor(Arc::new(CustomPackageJsonContributor {

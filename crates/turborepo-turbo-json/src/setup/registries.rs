@@ -34,8 +34,8 @@ pub enum BuiltinRegistry {
 type SpannedString = Spanned<String>;
 
 /// A registry that `turbo setup` asks where an additional tool comes from.
-/// The string `"aqua"` is the registry built into `turbo`. An object is a
-/// registry file in the repository.
+/// `"aqua"` is the registry built into `turbo`. An object is a registry file
+/// in the repository.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(untagged)]
 #[schemars(rename = "SetupRegistry")]

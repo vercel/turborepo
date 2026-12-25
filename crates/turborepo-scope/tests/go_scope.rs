@@ -16,7 +16,7 @@ use turborepo_repository::{
     change_mapper::PackageInclusionReason,
     package_graph::{PackageGraph, PackageName},
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     relationships::{DependencyKind, Relationship},
     toolchain::{
         DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
@@ -115,7 +115,7 @@ fn go_graph(root: &AbsoluteSystemPath) -> PackageGraph {
 fn colocated_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     let javascript = root.join_components(&["packages", "lib", "package.json"]);
     let response = turborepo_repository::discovery::DiscoveryResponse {
-        package_manager: PackageManager::Npm,
+        package_manager: JsPackageManager::npm(),
         workspaces: vec![
             turborepo_repository::discovery::WorkspaceData::new(javascript.clone(), None).unwrap(),
         ],

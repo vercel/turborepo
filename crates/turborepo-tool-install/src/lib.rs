@@ -742,7 +742,15 @@ fn sync_entry(path: &Path, is_dir: bool) -> Result<(), Error> {
     #[cfg(target_vendor = "apple")]
     {
         let _ = is_dir;
-        rustix::fs::fsync(File::open(path)?).map_err(io::Error::from)?;
+        rustix::fs::fsync(File::open(path).map_err(|source| crate::Error::Io {
+            operation: "sync_entry",
+            source,
+        })?)
+        .map_err(io::Error::from)
+        .map_err(|source| crate::Error::Io {
+            operation: "sync_entry",
+            source,
+        })?;
     }
     #[cfg(not(target_vendor = "apple"))]
     if is_dir {
@@ -785,7 +793,15 @@ fn sync_tree(root: &Path) -> Result<(), Error> {
     }
     // Each F_FULLFSYNC flushes the whole drive cache, so one here covers the tree.
     #[cfg(target_vendor = "apple")]
-    rustix::fs::fcntl_fullfsync(File::open(root)?).map_err(io::Error::from)?;
+    rustix::fs::fcntl_fullfsync(File::open(root).map_err(|source| crate::Error::Io {
+        operation: "sync_tree",
+        source,
+    })?)
+    .map_err(io::Error::from)
+    .map_err(|source| crate::Error::Io {
+        operation: "sync_tree",
+        source,
+    })?;
     Ok(())
 }
 

@@ -6,7 +6,7 @@ use turborepo_repository::{
     discovery::{DiscoveryResponse, WorkspaceData},
     package_graph::{PackageGraph, PackageName},
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     toolchain::{
         DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
         DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
@@ -94,7 +94,7 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
 
     let web_manifest = root.join_components(&["packages", "web", "package.json"]);
     let discovery = DiscoveryResponse {
-        package_manager: PackageManager::Npm,
+        package_manager: JsPackageManager::npm(),
         workspaces: vec![WorkspaceData::new(web_manifest.clone(), None).unwrap()],
     };
     let mut builder = PackageGraph::builder(&root, PackageJson::default())

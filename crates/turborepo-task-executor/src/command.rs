@@ -692,7 +692,7 @@ mod tests {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
     use turborepo_microfrontends::TurborepoMfeConfig as MfeConfig;
     use turborepo_repository::{
-        bootstrap::Registry, package_json::PackageJson, package_manager::PackageManager,
+        bootstrap::Registry, package_json::PackageJson, package_manager::JsPackageManager,
         toolchain::ToolchainId,
     };
     use turborepo_spanned::Spanned;
@@ -841,7 +841,7 @@ mod tests {
             .unwrap()
             .join_component("package.json");
         PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(package_path, package_json)])))
             .with_allow_no_package_manager(true)
             .build()
@@ -854,7 +854,7 @@ mod tests {
         root_json: PackageJson,
     ) -> PackageGraph {
         PackageGraph::builder(repo_root, root_json)
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::new()))
             .with_allow_no_package_manager(true)
             .build()

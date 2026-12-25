@@ -136,7 +136,7 @@ mod tests {
 
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
         test_support::StaticPackageDiscovery,
     };
     use turborepo_spanned::Spanned;
@@ -157,7 +157,7 @@ mod tests {
             pkgs.insert(path, pkg);
         }
         PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(pkgs))
             .build()
             .await

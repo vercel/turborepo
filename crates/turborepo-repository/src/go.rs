@@ -2280,7 +2280,7 @@ mod tests {
         discovery::DiscoveryResponse,
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         test_support::StaticPackageDiscovery,
     };
 
@@ -5491,7 +5491,7 @@ mod tests {
         let javascript = root.join_components(&["packages", "js-pkg", "package.json"]);
         let lib_javascript = root.join_components(&["packages", "lib", "package.json"]);
         let response = StaticPackageDiscovery::from(DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: vec![
                 crate::discovery::WorkspaceData::new(javascript.clone(), None).unwrap(),
                 crate::discovery::WorkspaceData::new(lib_javascript.clone(), None).unwrap(),
@@ -5612,7 +5612,7 @@ mod tests {
         };
         let javascript = root.join_components(&["packages", "js-pkg", "package.json"]);
         let response = StaticPackageDiscovery::from(DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: vec![
                 crate::discovery::WorkspaceData::new(javascript.clone(), None).unwrap(),
             ],

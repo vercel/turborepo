@@ -625,7 +625,10 @@ impl Tree {
                     nix::sys::stat::Mode::from_bits_truncate(0o777),
                     nix::sys::stat::FchmodatFlags::NoFollowSymlink,
                 )
-                .map_err(io::Error::from)?;
+                .map_err(|source| crate::Error::Io {
+                    operation: "finish_links",
+                    source: io::Error::from(source),
+                })?;
             }
         }
         Ok(())

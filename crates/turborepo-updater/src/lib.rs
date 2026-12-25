@@ -9,7 +9,7 @@ use semver::Version as SemVerVersion;
 use serde::{Deserialize, de::DeserializeOwned};
 use thiserror::Error as ThisError;
 use turborepo_http::ClientConfig;
-use turborepo_repository::package_manager::PackageManager;
+use turborepo_repository::package_manager::{Family, JsPackageManager};
 use update_informer::{
     Check, Package, Registry, Result as UpdateResult, Version,
     http_client::{GenericHttpClient, HeaderMap, HttpClient},
@@ -181,7 +181,7 @@ pub struct UpdateCheckConfig<'a> {
     /// Interval between update checks. Defaults to 24 hours.
     pub interval: Option<Duration>,
     /// The package manager being used.
-    pub package_manager: &'a PackageManager,
+    pub package_manager: &'a JsPackageManager,
     /// Whether update notifications are disabled via config.
     pub config_no_update: bool,
 }
@@ -202,18 +202,14 @@ pub fn display_update_check(config: UpdateCheckConfig) -> Result<(), UpdateNotif
     if let Ok(Some(version)) = version {
         let latest_version = version.to_string();
 
-        let update_cmd = match config.package_manager {
-            PackageManager::Npm => style("npx @turbo/codemod@latest update").cyan().bold(),
-            PackageManager::Yarn | PackageManager::Berry => {
-                style("yarn dlx @turbo/codemod@latest update").cyan().bold()
-            }
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => {
-                style("pnpm dlx @turbo/codemod@latest update").cyan().bold()
-            }
-            PackageManager::Bun => style("bunx @turbo/codemod@latest update").cyan().bold(),
-            PackageManager::Vlt => style("vlx @turbo/codemod@latest update").cyan().bold(),
-            PackageManager::Nub { .. } => style("nubx @turbo/codemod@latest update").cyan().bold(),
-            PackageManager::Aube { .. } => style("aubx @turbo/codemod@latest update").cyan().bold(),
+        let update_cmd = match config.package_manager.family() {
+            Family::Npm => style("npx @turbo/codemod@latest update").cyan().bold(),
+            Family::Yarn => style("yarn dlx @turbo/codemod@latest update").cyan().bold(),
+            Family::Pnpm => style("pnpm dlx @turbo/codemod@latest update").cyan().bold(),
+            Family::Bun => style("bunx @turbo/codemod@latest update").cyan().bold(),
+            Family::Vlt => style("vlx @turbo/codemod@latest update").cyan().bold(),
+            Family::Nub => style("nubx @turbo/codemod@latest update").cyan().bold(),
+            Family::Aube => style("aubx @turbo/codemod@latest update").cyan().bold(),
         };
 
         let msg = format!(

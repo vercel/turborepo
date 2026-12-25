@@ -84,9 +84,21 @@ pub struct RawToolchainSetupPolicy {
 #[deserializable(unknown_fields = "deny")]
 pub struct RawSetupPolicy {
     /// How `turbo setup` prepares tools for every toolchain.
+    ///
+    /// - `"managed"`: Provision the locked version for this repository.
+    /// - `"skip"`: Neither provision nor verify the tool, which also skips the
+    ///   toolchain's dependencies.
+    ///
+    /// Without `setup`, `turbo setup` infers what to prepare from native
+    /// declaration files, and detected tools are managed. Toolchain keys
+    /// override root values.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Spanned<ToolPolicy>>,
     /// How `turbo setup` prepares dependencies for every toolchain.
+    ///
+    /// - `"locked"`: Install from the committed ecosystem lockfile without
+    ///   changing it.
+    /// - `"skip"`: Do not install dependencies.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dependencies: Option<Spanned<DependencyPolicy>>,
     /// Setup policy for the JavaScript toolchain.
@@ -124,7 +136,8 @@ pub struct RawSetupPolicy {
     /// one at a time. Without it, every toolchain's installer runs at the
     /// same time. Set it when one ecosystem's install needs another's
     /// dependencies, such as a Python build hook that runs npm. It must list
-    /// each of the repository's toolchains exactly once.
+    /// each of the repository's toolchains exactly once; a missing, unknown,
+    /// or repeated toolchain is an error.
     #[serde(
         rename = "dependencyInstallOrder",
         skip_serializing_if = "Option::is_none"

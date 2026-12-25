@@ -9,7 +9,7 @@ use tracing::debug;
 use turbopath::AbsoluteSystemPath;
 
 use crate::{
-    package_manager::{Error, PackageManager, pnpm, pnpm::PnpmCatalogs},
+    package_manager::{Error, javascript::JsPackageManager, pnpm, pnpm::PnpmCatalogs},
     repo_files::RepoFiles,
 };
 
@@ -35,7 +35,7 @@ impl<'a> VltDetector<'a> {
 }
 
 impl Iterator for VltDetector<'_> {
-    type Item = Result<PackageManager, Error>;
+    type Item = Result<JsPackageManager, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.found {
@@ -46,7 +46,7 @@ impl Iterator for VltDetector<'_> {
         self.repo_root
             .join_component(LOCKFILE)
             .exists()
-            .then_some(Ok(PackageManager::Vlt))
+            .then_some(Ok(JsPackageManager::vlt()))
     }
 }
 
@@ -514,7 +514,7 @@ mod tests {
         assert!(VltDetector::new(&repo_root).next().is_none());
         repo_root.join_component(LOCKFILE).create().unwrap();
         let mut detector = VltDetector::new(&repo_root);
-        assert_eq!(detector.next().unwrap().unwrap(), PackageManager::Vlt);
+        assert_eq!(detector.next().unwrap().unwrap(), JsPackageManager::vlt());
         assert!(detector.next().is_none());
     }
 }

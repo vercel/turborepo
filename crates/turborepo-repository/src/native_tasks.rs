@@ -13,7 +13,7 @@ use crate::{
     knowledge::RepositoryKnowledge,
     package_graph::PackageTaskContext,
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     toolchain::{TaskCommand, TaskDefaults, override_task_command, package_manager_command},
 };
 
@@ -555,7 +555,7 @@ pub fn observation_from_package_json(
 pub fn resolve_task_command(
     context: &PackageTaskContext<'_>,
     task: &NativeTask,
-    package_manager: Option<&PackageManager>,
+    package_manager: Option<&JsPackageManager>,
     package_manager_binary: Option<&std::path::Path>,
     tool_binary: Option<&std::path::Path>,
     pass_through_args: Option<&[String]>,
@@ -632,7 +632,7 @@ fn append_pass_through(
     args: &mut Vec<OsString>,
     layout: &NativeCommandArguments,
     pass_through_args: Option<&[String]>,
-    package_manager: Option<&PackageManager>,
+    package_manager: Option<&JsPackageManager>,
 ) {
     let Some(pass_through_args) = pass_through_args else {
         return;

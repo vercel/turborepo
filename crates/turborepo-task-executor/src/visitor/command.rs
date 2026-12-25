@@ -16,7 +16,7 @@ mod test {
     use turborepo_microfrontends_config::MicrofrontendsConfigs;
     use turborepo_process::Command;
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
     };
     use turborepo_task_id::TaskId;
 
@@ -150,7 +150,7 @@ mod test {
             ..Default::default()
         };
         let package_graph = PackageGraph::builder(&repo_root, PackageJson::default())
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(std::collections::HashMap::from([(
                 repo_root.join_components(&["web", "package.json"]),
                 package_json,

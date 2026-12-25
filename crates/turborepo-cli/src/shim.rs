@@ -11,7 +11,7 @@ use thiserror::Error;
 use turbo_updater::{UpdateCheckConfig, display_update_check};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_dirs::ConfigDirs;
-use turborepo_repository::package_manager::PackageManager;
+use turborepo_repository::package_manager::JsPackageManager;
 use turborepo_shim::{HandOffKind, Plan, PlanError, ShimArgs, UpdateCheck};
 use turborepo_style::ColorConfig;
 use turborepo_tracing::TurboSubscriber;
@@ -213,10 +213,8 @@ fn set_miette_hook(color_config: ColorConfig) {
 }
 
 fn try_check_for_updates(env: &Env, update: &UpdateCheck) {
-    let package_manager = update
-        .package_manager
-        .as_ref()
-        .unwrap_or(&PackageManager::Npm);
+    let npm = JsPackageManager::npm();
+    let package_manager = update.package_manager.as_ref().unwrap_or(&npm);
     let footer = "Follow @turborepo for updates: https://x.com/turborepo";
     let interval = if update.force_update_check {
         Some(Duration::ZERO)

@@ -608,7 +608,7 @@ mod test {
     use turborepo_microfrontends::MICROFRONTENDS_PACKAGE;
     use turborepo_repository::{
         bootstrap::Registry, package_graph::PackageGraph, package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
     };
     use turborepo_turbo_json::{TurboJsonLoader, TurboJsonReader};
 
@@ -808,7 +808,7 @@ mod test {
         }))
         .unwrap();
         let graph = PackageGraph::builder(&root, root_package_json)
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .build()
             .await
             .unwrap();
@@ -856,7 +856,7 @@ mod test {
         let manifest = PackageJson::from_value(json!({"name": "member"})).unwrap();
         let path = root.join_components(&["packages", "web", "package.json"]);
         let graph = PackageGraph::builder(&root, PackageJson::default())
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(path, manifest)])))
             .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build_lazy()
@@ -981,7 +981,7 @@ mod test {
         .unwrap();
         let package_path = root.join_components(&["packages", "mfe", "package.json"]);
         let graph = PackageGraph::builder(&root, root_package_json)
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(package_path, mfe_package_json)])))
             .build()
             .await

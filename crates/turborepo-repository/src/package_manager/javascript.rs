@@ -1,11 +1,10 @@
 //! The JavaScript package manager, composed from the questions it answers.
 //!
-//! [`PackageManager`] is one enum that answers 3 questions: which binary to
-//! run, which lockfile format to parse, and where the workspaces are listed.
-//! [`JsPackageManager`] holds one value per question so that code needing one
-//! answer stops matching on the enum. [`LockfileFormat`] owns reading,
-//! parsing, and pruning lockfiles, and [`WorkspaceSource`] owns reading the
-//! workspaces.
+//! [`JsPackageManager`] holds one value per question: which binary to run
+//! ([`Family`]), which lockfile format to parse ([`LockfileFormat`]), and where
+//! the workspaces are listed ([`WorkspaceSource`]). [`LockfileFormat`] owns
+//! reading, parsing, and pruning lockfiles, and [`WorkspaceSource`] owns
+//! reading the workspaces.
 
 use std::fs;
 
@@ -17,7 +16,7 @@ use turborepo_lockfiles::Lockfile;
 use turborepo_package_manager::Family;
 
 use super::{
-    Error, PackageManager, aube, bun, npm, npmrc, nub,
+    Error, aube, bun, npm, npmrc, nub,
     pnpm::{self, PnpmVersion},
     vlt, yarn, yarnrc,
 };
@@ -55,7 +54,7 @@ impl LockfileFormat {
     }
 
     /// Whether this format is in the pnpm lockfile family.
-    pub fn is_pnpm(self) -> bool {
+    pub const fn is_pnpm(self) -> bool {
         matches!(self, LockfileFormat::Pnpm(_))
     }
 
@@ -219,14 +218,8 @@ impl LockfileFormat {
 
         let globs = match globs {
             Some(globs) => globs.clone(),
-            None => {
-                let pnpm_manager = match version {
-                    PnpmVersion::Pnpm6 => PackageManager::Pnpm6,
-                    PnpmVersion::Pnpm7And8 => PackageManager::Pnpm,
-                    PnpmVersion::Pnpm9 => PackageManager::Pnpm9,
-                };
-                pnpm_manager.get_workspace_globs(root_path, repo_files)?
-            }
+            None => JsPackageManager::new(Family::Pnpm, LockfileFormat::Pnpm(version))
+                .get_workspace_globs(root_path, repo_files)?,
         };
         let workspace_package_jsons: Vec<_> = globs.get_package_jsons(root_path)?.collect();
 
@@ -265,26 +258,6 @@ impl LockfileFormat {
         lockfile.merge_per_workspace_lockfiles(&refs)?;
 
         Ok(Some(Box::new(lockfile)))
-    }
-}
-
-/// A manager without a lockfile of its own takes the format of the manager it
-/// delegates to.
-impl From<&PackageManager> for LockfileFormat {
-    fn from(manager: &PackageManager) -> Self {
-        match manager {
-            PackageManager::Pnpm6 => LockfileFormat::Pnpm(PnpmVersion::Pnpm6),
-            PackageManager::Pnpm => LockfileFormat::Pnpm(PnpmVersion::Pnpm7And8),
-            PackageManager::Pnpm9 => LockfileFormat::Pnpm(PnpmVersion::Pnpm9),
-            PackageManager::Npm => LockfileFormat::Npm,
-            PackageManager::Yarn => LockfileFormat::Yarn,
-            PackageManager::Berry => LockfileFormat::Berry,
-            PackageManager::Bun => LockfileFormat::Bun,
-            PackageManager::Vlt => LockfileFormat::Vlt,
-            PackageManager::Nub { lockfile } | PackageManager::Aube { lockfile } => {
-                Self::from(lockfile.as_ref())
-            }
-        }
     }
 }
 
@@ -428,6 +401,30 @@ impl WorkspaceSource {
         files: &[WorkspaceFile::Vlt],
     };
 
+    /// Derive the workspace source from the two questions it depends on: the
+    /// manager's family and the lockfile format it reads.
+    const fn for_manager(family: Family, lockfile_format: LockfileFormat) -> Self {
+        match family {
+            Family::Pnpm => Self::PNPM,
+            Family::Nub => {
+                if lockfile_format.is_pnpm() {
+                    Self::NUB_OVER_PNPM
+                } else {
+                    Self::PACKAGE_JSON
+                }
+            }
+            Family::Aube => {
+                if lockfile_format.is_pnpm() {
+                    Self::AUBE_OVER_PNPM
+                } else {
+                    Self::AUBE
+                }
+            }
+            Family::Vlt => Self::VLT,
+            Family::Npm | Family::Yarn | Family::Bun => Self::PACKAGE_JSON,
+        }
+    }
+
     /// The path of the file this source names first, relative to the
     /// repository root.
     pub fn path(self) -> &'static str {
@@ -561,23 +558,6 @@ fn package_json_globs(root_path: &AbsoluteSystemPath) -> Result<Option<Vec<Strin
     }
 }
 
-impl From<&PackageManager> for WorkspaceSource {
-    fn from(manager: &PackageManager) -> Self {
-        match manager {
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => Self::PNPM,
-            PackageManager::Nub { lockfile } if lockfile.is_pnpm_family() => Self::NUB_OVER_PNPM,
-            PackageManager::Aube { lockfile } if lockfile.is_pnpm_family() => Self::AUBE_OVER_PNPM,
-            PackageManager::Aube { .. } => Self::AUBE,
-            PackageManager::Vlt => Self::VLT,
-            PackageManager::Npm
-            | PackageManager::Yarn
-            | PackageManager::Berry
-            | PackageManager::Bun
-            | PackageManager::Nub { .. } => Self::PACKAGE_JSON,
-        }
-    }
-}
-
 /// One package manager, one field per question it answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JsPackageManager {
@@ -587,6 +567,58 @@ pub struct JsPackageManager {
 }
 
 impl JsPackageManager {
+    /// Compose a package manager from its binary family and lockfile format.
+    /// The workspace source follows from those two.
+    pub const fn new(family: Family, lockfile_format: LockfileFormat) -> Self {
+        Self {
+            family,
+            lockfile_format,
+            workspace_source: WorkspaceSource::for_manager(family, lockfile_format),
+        }
+    }
+
+    pub const fn npm() -> Self {
+        Self::new(Family::Npm, LockfileFormat::Npm)
+    }
+
+    pub const fn pnpm() -> Self {
+        Self::new(Family::Pnpm, LockfileFormat::Pnpm(PnpmVersion::Pnpm7And8))
+    }
+
+    pub const fn pnpm6() -> Self {
+        Self::new(Family::Pnpm, LockfileFormat::Pnpm(PnpmVersion::Pnpm6))
+    }
+
+    pub const fn pnpm9() -> Self {
+        Self::new(Family::Pnpm, LockfileFormat::Pnpm(PnpmVersion::Pnpm9))
+    }
+
+    pub const fn yarn() -> Self {
+        Self::new(Family::Yarn, LockfileFormat::Yarn)
+    }
+
+    pub const fn berry() -> Self {
+        Self::new(Family::Yarn, LockfileFormat::Berry)
+    }
+
+    pub const fn bun() -> Self {
+        Self::new(Family::Bun, LockfileFormat::Bun)
+    }
+
+    pub const fn vlt() -> Self {
+        Self::new(Family::Vlt, LockfileFormat::Vlt)
+    }
+
+    /// A wrapper manager that runs its own binary over another manager's
+    /// lockfile format.
+    pub const fn nub(lockfile_format: LockfileFormat) -> Self {
+        Self::new(Family::Nub, lockfile_format)
+    }
+
+    pub const fn aube(lockfile_format: LockfileFormat) -> Self {
+        Self::new(Family::Aube, lockfile_format)
+    }
+
     /// The binary to run.
     pub fn family(&self) -> Family {
         self.family
@@ -667,28 +699,6 @@ impl JsPackageManager {
     }
 }
 
-impl From<&PackageManager> for JsPackageManager {
-    fn from(manager: &PackageManager) -> Self {
-        Self {
-            family: family(manager),
-            lockfile_format: LockfileFormat::from(manager),
-            workspace_source: WorkspaceSource::from(manager),
-        }
-    }
-}
-
-fn family(manager: &PackageManager) -> Family {
-    match manager {
-        PackageManager::Aube { .. } => Family::Aube,
-        PackageManager::Berry | PackageManager::Yarn => Family::Yarn,
-        PackageManager::Bun => Family::Bun,
-        PackageManager::Npm => Family::Npm,
-        PackageManager::Nub { .. } => Family::Nub,
-        PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => Family::Pnpm,
-        PackageManager::Vlt => Family::Vlt,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -709,60 +719,58 @@ mod tests {
     const MINIMAL_VLT_LOCKFILE: &str =
         r#"{"lockfileVersion":1,"options":{},"nodes":{},"edges":{}}"#;
 
-    #[test_case(PackageManager::Berry, "yarn", "yarn.lock", "package.json"; "berry")]
-    #[test_case(PackageManager::Npm, "npm", "package-lock.json", "package.json"; "npm")]
-    #[test_case(PackageManager::Pnpm9, "pnpm", "pnpm-lock.yaml", "pnpm-workspace.yaml"; "pnpm9")]
-    #[test_case(PackageManager::Pnpm, "pnpm", "pnpm-lock.yaml", "pnpm-workspace.yaml"; "pnpm")]
-    #[test_case(PackageManager::Pnpm6, "pnpm", "pnpm-lock.yaml", "pnpm-workspace.yaml"; "pnpm6")]
-    #[test_case(PackageManager::Yarn, "yarn", "yarn.lock", "package.json"; "yarn")]
-    #[test_case(PackageManager::Bun, "bun", "bun.lock", "package.json"; "bun")]
-    #[test_case(PackageManager::Vlt, "vlt", "vlt-lock.json", "vlt.json"; "vlt")]
+    #[test_case(JsPackageManager::berry(), "yarn", "yarn.lock", "package.json"; "berry")]
+    #[test_case(JsPackageManager::npm(), "npm", "package-lock.json", "package.json"; "npm")]
+    #[test_case(JsPackageManager::pnpm9(), "pnpm", "pnpm-lock.yaml", "pnpm-workspace.yaml"; "pnpm9")]
+    #[test_case(JsPackageManager::pnpm(), "pnpm", "pnpm-lock.yaml", "pnpm-workspace.yaml"; "pnpm")]
+    #[test_case(JsPackageManager::pnpm6(), "pnpm", "pnpm-lock.yaml", "pnpm-workspace.yaml"; "pnpm6")]
+    #[test_case(JsPackageManager::yarn(), "yarn", "yarn.lock", "package.json"; "yarn")]
+    #[test_case(JsPackageManager::bun(), "bun", "bun.lock", "package.json"; "bun")]
+    #[test_case(JsPackageManager::vlt(), "vlt", "vlt-lock.json", "vlt.json"; "vlt")]
     #[test_case(
-        PackageManager::Nub { lockfile: Box::new(PackageManager::Pnpm9) },
+        JsPackageManager::nub(LockfileFormat::Pnpm(PnpmVersion::Pnpm9)),
         "nub",
         "pnpm-lock.yaml",
         "pnpm-workspace.yaml";
         "nub over pnpm"
     )]
     #[test_case(
-        PackageManager::Nub { lockfile: Box::new(PackageManager::Npm) },
+        JsPackageManager::nub(LockfileFormat::Npm),
         "nub",
         "package-lock.json",
         "package.json";
         "nub over npm"
     )]
     #[test_case(
-        PackageManager::Aube { lockfile: Box::new(PackageManager::Pnpm9) },
+        JsPackageManager::aube(LockfileFormat::Pnpm(PnpmVersion::Pnpm9)),
         "aube",
         "pnpm-lock.yaml",
         "aube-workspace.yaml";
         "aube over pnpm"
     )]
     #[test_case(
-        PackageManager::Aube { lockfile: Box::new(PackageManager::Npm) },
+        JsPackageManager::aube(LockfileFormat::Npm),
         "aube",
         "package-lock.json",
         "aube-workspace.yaml";
         "aube over npm"
     )]
     fn names_the_binary_the_lockfile_and_the_workspace_source(
-        manager: PackageManager,
+        manager: JsPackageManager,
         family: &str,
         lockfile: &str,
         workspaces: &str,
     ) {
-        let js = JsPackageManager::from(&manager);
-
-        assert_eq!(js.family().name(), family);
-        assert_eq!(js.family().name(), manager.command());
-        assert_eq!(js.lockfile_format().lockfile_name(), lockfile);
+        assert_eq!(manager.family().name(), family);
+        assert_eq!(manager.family().name(), manager.command());
+        assert_eq!(manager.lockfile_format().lockfile_name(), lockfile);
         assert_eq!(
-            js.lockfile_format().lockfile_name(),
+            manager.lockfile_format().lockfile_name(),
             manager.lockfile_name()
         );
-        assert_eq!(js.workspace_source().path(), workspaces);
+        assert_eq!(manager.workspace_source().path(), workspaces);
         assert_eq!(
-            js.workspace_source().path(),
+            manager.workspace_source().path(),
             manager
                 .workspace_configuration_path()
                 .unwrap_or("package.json")
@@ -772,13 +780,11 @@ mod tests {
     #[test]
     fn keeps_the_pnpm_major_each_variant_encodes() {
         for (manager, version) in [
-            (PackageManager::Pnpm6, PnpmVersion::Pnpm6),
-            (PackageManager::Pnpm, PnpmVersion::Pnpm7And8),
-            (PackageManager::Pnpm9, PnpmVersion::Pnpm9),
+            (JsPackageManager::pnpm6(), PnpmVersion::Pnpm6),
+            (JsPackageManager::pnpm(), PnpmVersion::Pnpm7And8),
+            (JsPackageManager::pnpm9(), PnpmVersion::Pnpm9),
         ] {
-            let js = JsPackageManager::from(&manager);
-            assert_eq!(js.lockfile_format(), LockfileFormat::Pnpm(version));
-            assert_eq!(PnpmVersion::try_from(&manager).ok(), Some(version));
+            assert_eq!(manager.lockfile_format(), LockfileFormat::Pnpm(version));
         }
     }
 
@@ -940,9 +946,7 @@ mod tests {
         )
         .unwrap();
 
-        let aube_npm = PackageManager::Aube {
-            lockfile: Box::new(PackageManager::Npm),
-        };
+        let aube_npm = JsPackageManager::aube(LockfileFormat::Npm);
         assert_eq!(
             aube_npm.lockfile_path(root),
             root.join_component(npm::LOCKFILE)
@@ -951,9 +955,7 @@ mod tests {
             .read_lockfile(root, &PackageJson::default(), &RepoFiles::new())
             .expect("non-pnpm aube must read package-lock.json instead of YAML aube-lock.yaml");
 
-        let aube_pnpm = PackageManager::Aube {
-            lockfile: Box::new(PackageManager::Pnpm9),
-        };
+        let aube_pnpm = JsPackageManager::aube(LockfileFormat::Pnpm(PnpmVersion::Pnpm9));
         assert_eq!(
             aube_pnpm.lockfile_path(root),
             root.join_component(aube::LOCKFILE)
@@ -1014,7 +1016,7 @@ mod tests {
         Ok(())
     }
 
-    fn workspaces_for(manager: PackageManager, workspaces: &str) -> Option<Vec<String>> {
+    fn workspaces_for(manager: JsPackageManager, workspaces: &str) -> Option<Vec<String>> {
         let dir = TempDir::new().unwrap();
         let root = AbsoluteSystemPath::from_std_path(dir.path()).unwrap();
         std::fs::write(
@@ -1023,29 +1025,27 @@ mod tests {
         )
         .unwrap();
 
-        WorkspaceSource::from(&manager)
+        manager
+            .workspace_source()
             .configured_globs(root, &RepoFiles::new())
             .unwrap()
     }
 
-    #[test_case(PackageManager::Npm; "npm")]
-    #[test_case(PackageManager::Yarn; "yarn")]
-    #[test_case(PackageManager::Berry; "berry")]
-    #[test_case(PackageManager::Bun; "bun")]
-    #[test_case(PackageManager::Nub { lockfile: Box::new(PackageManager::Npm) }; "nub")]
-    #[test_case(PackageManager::Aube { lockfile: Box::new(PackageManager::Npm) }; "aube")]
-    fn package_json_workspaces_read_the_same_for_every_manager(manager: PackageManager) {
+    #[test_case(JsPackageManager::npm(); "npm")]
+    #[test_case(JsPackageManager::yarn(); "yarn")]
+    #[test_case(JsPackageManager::berry(); "berry")]
+    #[test_case(JsPackageManager::bun(); "bun")]
+    #[test_case(JsPackageManager::nub(LockfileFormat::Npm); "nub")]
+    #[test_case(JsPackageManager::aube(LockfileFormat::Npm); "aube")]
+    fn package_json_workspaces_read_the_same_for_every_manager(manager: JsPackageManager) {
         let expected = Some(vec!["packages/**".to_string()]);
+        assert_eq!(workspaces_for(manager, r#"["packages/**"]"#), expected);
         assert_eq!(
-            workspaces_for(manager.clone(), r#"["packages/**"]"#),
+            workspaces_for(manager, r#"{ "packages": ["packages/**"] }"#),
             expected
         );
-        assert_eq!(
-            workspaces_for(manager.clone(), r#"{ "packages": ["packages/**"] }"#),
-            expected
-        );
-        assert_eq!(workspaces_for(manager.clone(), "[]"), None);
-        assert_eq!(workspaces_for(manager.clone(), "\"packages/**\""), None);
+        assert_eq!(workspaces_for(manager, "[]"), None);
+        assert_eq!(workspaces_for(manager, "\"packages/**\""), None);
     }
 
     #[test]
@@ -1064,10 +1064,8 @@ mod tests {
         )
         .unwrap();
 
-        let aube = PackageManager::Aube {
-            lockfile: Box::new(PackageManager::Pnpm9),
-        };
-        let source = WorkspaceSource::from(&aube);
+        let aube = JsPackageManager::aube(LockfileFormat::Pnpm(PnpmVersion::Pnpm9));
+        let source = aube.workspace_source();
         let repo_files = RepoFiles::new();
 
         assert_eq!(
@@ -1119,12 +1117,13 @@ mod tests {
         let repo_files = RepoFiles::new();
 
         for manager in [
-            PackageManager::Pnpm,
-            PackageManager::Pnpm6,
-            PackageManager::Pnpm9,
+            JsPackageManager::pnpm(),
+            JsPackageManager::pnpm6(),
+            JsPackageManager::pnpm9(),
         ] {
             assert_eq!(
-                WorkspaceSource::from(&manager)
+                manager
+                    .workspace_source()
                     .configured_globs(root, &repo_files)
                     .unwrap(),
                 None,
@@ -1134,12 +1133,198 @@ mod tests {
 
         // nub reads package.json's workspaces when pnpm-workspace.yaml is absent.
         assert_eq!(
-            WorkspaceSource::from(&PackageManager::Nub {
-                lockfile: Box::new(PackageManager::Pnpm9),
-            })
-            .configured_globs(root, &repo_files)
-            .unwrap(),
+            JsPackageManager::nub(LockfileFormat::Pnpm(PnpmVersion::Pnpm9))
+                .workspace_source()
+                .configured_globs(root, &repo_files)
+                .unwrap(),
             Some(vec!["npm/*".to_string()])
         );
+    }
+    #[test]
+    fn derives_the_shared_policy_from_family_and_lockfile_format() {
+        struct Policy {
+            manager: JsPackageManager,
+            name: &'static str,
+            command: &'static str,
+            exclusions: &'static [&'static str],
+            arg_separator: (Option<&'static str>, Option<&'static str>),
+            workspace: &'static str,
+            lockfile: &'static str,
+            pnpm: bool,
+            requires_dev_workspaces: bool,
+        }
+
+        let cases = [
+            Policy {
+                manager: JsPackageManager::npm(),
+                name: "npm",
+                command: "npm",
+                exclusions: &["**/node_modules/**"],
+                arg_separator: (Some("--"), Some("--")),
+                workspace: "package.json",
+                lockfile: "package-lock.json",
+                pnpm: false,
+                requires_dev_workspaces: false,
+            },
+            Policy {
+                manager: JsPackageManager::yarn(),
+                name: "yarn",
+                command: "yarn",
+                exclusions: &[],
+                arg_separator: (None, Some("--")),
+                workspace: "package.json",
+                lockfile: "yarn.lock",
+                pnpm: false,
+                requires_dev_workspaces: false,
+            },
+            Policy {
+                manager: JsPackageManager::berry(),
+                name: "berry",
+                command: "yarn",
+                exclusions: &["**/node_modules", "**/.git", "**/.yarn"],
+                arg_separator: (None, None),
+                workspace: "package.json",
+                lockfile: "yarn.lock",
+                pnpm: false,
+                requires_dev_workspaces: false,
+            },
+            Policy {
+                manager: JsPackageManager::pnpm(),
+                name: "pnpm",
+                command: "pnpm",
+                exclusions: &["**/node_modules/**", "**/bower_components/**"],
+                arg_separator: (None, None),
+                workspace: "pnpm-workspace.yaml",
+                lockfile: "pnpm-lock.yaml",
+                pnpm: true,
+                requires_dev_workspaces: false,
+            },
+            Policy {
+                manager: JsPackageManager::pnpm6(),
+                name: "pnpm6",
+                command: "pnpm",
+                exclusions: &["**/node_modules/**", "**/bower_components/**"],
+                arg_separator: (Some("--"), Some("--")),
+                workspace: "pnpm-workspace.yaml",
+                lockfile: "pnpm-lock.yaml",
+                pnpm: true,
+                requires_dev_workspaces: false,
+            },
+            Policy {
+                manager: JsPackageManager::pnpm9(),
+                name: "pnpm9",
+                command: "pnpm",
+                exclusions: &["**/node_modules/**", "**/bower_components/**"],
+                arg_separator: (None, None),
+                workspace: "pnpm-workspace.yaml",
+                lockfile: "pnpm-lock.yaml",
+                pnpm: true,
+                requires_dev_workspaces: false,
+            },
+            Policy {
+                manager: JsPackageManager::bun(),
+                name: "bun",
+                command: "bun",
+                exclusions: &["**/node_modules", "**/.git"],
+                arg_separator: (None, Some("--")),
+                workspace: "package.json",
+                lockfile: "bun.lock",
+                pnpm: false,
+                requires_dev_workspaces: true,
+            },
+            Policy {
+                manager: JsPackageManager::vlt(),
+                name: "vlt",
+                command: "vlt",
+                exclusions: &["**/node_modules/**"],
+                arg_separator: (Some("--"), Some("--")),
+                workspace: "vlt.json",
+                lockfile: "vlt-lock.json",
+                pnpm: false,
+                requires_dev_workspaces: true,
+            },
+            Policy {
+                manager: JsPackageManager::nub(LockfileFormat::Npm),
+                name: "nub",
+                command: "nub",
+                exclusions: &["**/node_modules/**"],
+                arg_separator: (None, None),
+                workspace: "package.json",
+                lockfile: "package-lock.json",
+                pnpm: false,
+                requires_dev_workspaces: false,
+            },
+            Policy {
+                manager: JsPackageManager::nub(LockfileFormat::Pnpm(PnpmVersion::Pnpm9)),
+                name: "nub",
+                command: "nub",
+                exclusions: &["**/node_modules/**"],
+                arg_separator: (None, None),
+                workspace: "pnpm-workspace.yaml",
+                lockfile: "pnpm-lock.yaml",
+                pnpm: true,
+                requires_dev_workspaces: false,
+            },
+            Policy {
+                manager: JsPackageManager::aube(LockfileFormat::Npm),
+                name: "aube",
+                command: "aube",
+                exclusions: &["**/node_modules/**"],
+                arg_separator: (None, None),
+                workspace: "aube-workspace.yaml",
+                lockfile: "package-lock.json",
+                pnpm: false,
+                requires_dev_workspaces: false,
+            },
+            Policy {
+                manager: JsPackageManager::aube(LockfileFormat::Pnpm(PnpmVersion::Pnpm9)),
+                name: "aube",
+                command: "aube",
+                exclusions: &["**/node_modules/**"],
+                arg_separator: (None, None),
+                workspace: "aube-workspace.yaml",
+                lockfile: "pnpm-lock.yaml",
+                pnpm: true,
+                requires_dev_workspaces: false,
+            },
+        ];
+
+        let no_args: [&str; 0] = [];
+        let dash = ["--"];
+        for case in cases {
+            let manager = case.manager;
+            assert_eq!(manager.name(), case.name, "{manager:?}");
+            assert_eq!(manager.command(), case.command, "{manager:?}");
+            assert_eq!(
+                manager.get_default_exclusions().collect::<Vec<_>>(),
+                case.exclusions
+                    .iter()
+                    .map(|exclusion| exclusion.to_string())
+                    .collect::<Vec<_>>(),
+                "{manager:?}"
+            );
+            assert_eq!(
+                manager.arg_separator(&no_args),
+                case.arg_separator.0,
+                "{manager:?}"
+            );
+            assert_eq!(
+                manager.arg_separator(&dash),
+                case.arg_separator.1,
+                "{manager:?}"
+            );
+            assert_eq!(
+                manager.workspace_source().path(),
+                case.workspace,
+                "{manager:?}"
+            );
+            assert_eq!(manager.lockfile_name(), case.lockfile, "{manager:?}");
+            assert_eq!(manager.is_pnpm_family(), case.pnpm, "{manager:?}");
+            assert_eq!(
+                manager.requires_dev_workspaces_on_install(),
+                case.requires_dev_workspaces,
+                "{manager:?}"
+            );
+        }
     }
 }

@@ -78,7 +78,7 @@ mod tests {
     use serde_json::json;
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
     };
 
     use super::*;
@@ -106,7 +106,7 @@ mod tests {
             "scripts": { "dev": "next dev", "empty": "" }
         }));
         let graph = PackageGraph::builder(&root, root_manifest)
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(package_path, web_manifest)])))
             .with_allow_no_package_manager(true)
             .build()
