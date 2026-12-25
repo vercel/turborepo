@@ -18,6 +18,7 @@ use crate::{
 pub struct ResolvedJavaScript {
     package_manager: JsPackageManager,
     declared_version: Option<String>,
+    configured_globs: Option<Vec<String>>,
     globs: Result<WorkspaceGlobs, std::sync::Arc<package_manager::Error>>,
     pnpm: Option<pnpm::PnpmWorkspaceFile>,
 }
@@ -45,6 +46,11 @@ impl ResolvedJavaScript {
             Some(version) => format!("{}@{version}", self.package_manager.command()),
             None => self.package_manager.command().to_string(),
         }
+    }
+
+    /// The workspace globs exactly as configured, before default exclusions.
+    pub fn configured_globs(&self) -> Option<&[String]> {
+        self.configured_globs.as_deref()
     }
 
     /// The workspace globs read with this resolution, when they are usable.
@@ -97,6 +103,7 @@ impl JavaScriptWorkspace {
                 .into_manager_and_version();
         let declared_version = declared_version.map(str::to_owned);
         let read = package_manager.workspace_source().read(dir, repo_files);
+        let configured_globs = read.globs.as_ref().ok().and_then(Clone::clone);
         let pnpm = read.pnpm;
         let globs = package_manager
             .workspace_globs_from_configured(read.globs)
@@ -104,6 +111,7 @@ impl JavaScriptWorkspace {
         Ok(ResolvedJavaScript {
             package_manager,
             declared_version,
+            configured_globs,
             globs,
             pnpm,
         })
