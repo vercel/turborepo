@@ -2,6 +2,13 @@
 # Existing transitive dependency versions have not been aligned yet. Warn on
 # duplicates so they stay visible without blocking unrelated dependency updates.
 multiple-versions = "warn"
+# `globwalk` owns Turborepo's glob rules. Every other crate uses its `PatternSet`
+# and `Matcher` instead of depending on `wax` directly.
+deny = [
+  { crate = "wax", wrappers = [
+    "globwalk",
+  ], reason = "Use globwalk's PatternSet and Matcher instead of wax directly" },
+]
 # Workspace-inherited internal dependencies are path-only today, which
 # cargo-deny treats as wildcard requirements. Keep this off until those
 # workspace entries declare versions.

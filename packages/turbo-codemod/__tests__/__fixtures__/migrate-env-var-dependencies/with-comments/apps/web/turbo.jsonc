@@ -1,0 +1,16 @@
+{
+  // Workspace web comment
+  "extends": ["//"],
+  "pipeline": {
+    // Workspace task comment
+    "build": {
+      // Old depends comment
+      "dependsOn": ["build", "$ENV_2"],
+      // Existing env comment
+      "env": [
+        // Keep workspace env note
+        "ENV_1"
+      ]
+    }
+  }
+}
