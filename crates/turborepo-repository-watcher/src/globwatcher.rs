@@ -229,12 +229,11 @@ impl GlobSet {
     }
 
     pub fn matches(&self, input: &RelativeUnixPath) -> bool {
-        let path = input.as_str();
-        self.include.values().any(|glob| glob.is_match(path)) && !self.is_excluded(input)
+        self.include.values().any(|glob| glob.is_match(input)) && !self.is_excluded(input)
     }
 
     fn is_excluded(&self, input: &RelativeUnixPath) -> bool {
-        self.exclude.is_excluded(input.as_str())
+        self.exclude.is_excluded(input)
     }
 }
 
@@ -1036,7 +1035,7 @@ fn invalidate_path_candidates(
                 continue;
             };
             inspected += 1;
-            if !glob.is_match(path.as_str()) {
+            if !glob.is_match(path) {
                 continue;
             }
 

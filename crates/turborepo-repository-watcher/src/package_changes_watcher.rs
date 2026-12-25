@@ -496,10 +496,9 @@ fn classify_changed_files(
             },
         );
         let deleted_global_input = matcher.is_ok_and(|matcher| {
-            changed_files.iter().any(|path| {
-                matcher.is_match(path.clean().to_unix().as_str())
-                    && !repo_root.resolve(path).exists()
-            })
+            changed_files
+                .iter()
+                .any(|path| matcher.is_match(&path.clean()) && !repo_root.resolve(path).exists())
         });
         if deleted_global_input {
             return FileChangeAction::GlobalInputDeleted;

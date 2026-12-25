@@ -335,7 +335,7 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
     ) -> Result<HashSet<&'b AnchoredSystemPathBuf>, ChangeMapError> {
         let matcher = PatternSet::new(&[] as &[String], &self.ignore_patterns).matcher()?;
         Ok(changed_files
-            .filter(move |f| !matcher.is_excluded(f.to_unix().as_str()))
+            .filter(move |f| !matcher.is_excluded(*f))
             .collect())
     }
 

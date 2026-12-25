@@ -30,8 +30,7 @@ fn excluded_link(
     let Ok(relative) = root.anchor(path) else {
         return false;
     };
-    let relative = relative.to_unix();
-    exclude_matcher.is_excluded(relative.as_str())
+    exclude_matcher.is_excluded(&relative)
 }
 
 fn exclusion_matcher(excludes: &[PackageInput]) -> Result<Option<Matcher>, Error> {
@@ -707,9 +706,8 @@ impl GitRepo {
         let mut outside_root = Vec::new();
         for entry in &files {
             if let Some(exact_exclusions) = exact_exclusions.as_ref() {
-                let repo_relative =
-                    AnchoredSystemPathBuf::relative_path_between(turbo_root, entry).to_unix();
-                if exact_exclusions.is_excluded(repo_relative.as_str()) {
+                let repo_relative = AnchoredSystemPathBuf::relative_path_between(turbo_root, entry);
+                if exact_exclusions.is_excluded(&repo_relative) {
                     continue;
                 }
             }
@@ -911,7 +909,7 @@ impl GitRepo {
                 else {
                     return true;
                 };
-                !exclude_matcher.is_excluded(&repo_path)
+                !exclude_matcher.is_excluded(&*repo_path)
             });
         }
 

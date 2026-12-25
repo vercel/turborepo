@@ -33,7 +33,7 @@ impl DirectoryMatcher {
     }
 
     fn matches_path(&self, path: &AnchoredSystemPath) -> bool {
-        self.matcher.is_match(path.to_unix().as_str())
+        self.matcher.is_match(path)
     }
 }
 

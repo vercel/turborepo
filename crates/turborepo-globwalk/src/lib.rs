@@ -20,7 +20,10 @@ use path_slash::PathExt;
 use rayon::prelude::*;
 use regex::regex;
 use tracing::debug;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathError, RelativeUnixPath};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
+    PathError, RelativeUnixPath, RelativeUnixPathBuf,
+};
 use wax::{
     BuildError, Glob, Program,
     walk::{FileIterator, FilterAny, LinkBehavior, WalkBehavior},
@@ -755,6 +758,61 @@ fn normalize_matcher_pattern(pattern: &str) -> Cow<'_, str> {
     }
 }
 
+/// A path a [`Matcher`] tests, normalized to the repo-root-relative,
+/// Unix-separated spelling the matcher compiles its patterns for.
+///
+/// Text is read as that spelling already. The `turbopath` types are normalized
+/// here, so callers pass the typed path they hold instead of converting it.
+/// Absolute paths are not accepted: a matcher tests a path relative to the
+/// selection's root and has no root with which to make an absolute path
+/// relative.
+pub trait MatchPath {
+    fn match_path(&self) -> Cow<'_, str>;
+}
+
+impl MatchPath for str {
+    fn match_path(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl MatchPath for String {
+    fn match_path(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self.as_str())
+    }
+}
+
+impl MatchPath for RelativeUnixPath {
+    fn match_path(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self.as_str())
+    }
+}
+
+impl MatchPath for RelativeUnixPathBuf {
+    fn match_path(&self) -> Cow<'_, str> {
+        MatchPath::match_path(&**self)
+    }
+}
+
+impl MatchPath for AnchoredSystemPath {
+    fn match_path(&self) -> Cow<'_, str> {
+        #[cfg(windows)]
+        {
+            Cow::Owned(self.to_unix().into_inner())
+        }
+        #[cfg(not(windows))]
+        {
+            Cow::Borrowed(self.as_str())
+        }
+    }
+}
+
+impl MatchPath for AnchoredSystemPathBuf {
+    fn match_path(&self) -> Cow<'_, str> {
+        MatchPath::match_path(&**self)
+    }
+}
+
 /// Tests whether a repo-root-relative, Unix-separated path is selected by a
 /// [`PatternSet`], without reading the disk. A path [`PatternSet::walk`]
 /// yields is always matched.
@@ -836,13 +894,16 @@ impl Matcher {
     }
 
     /// Whether the set excludes `path`, regardless of its inclusions.
-    pub fn is_excluded(&self, path: &str) -> bool {
-        self.exclude.iter().any(|pattern| pattern.is_match(path))
+    pub fn is_excluded(&self, path: &(impl MatchPath + ?Sized)) -> bool {
+        let path = path.match_path();
+        self.exclude.iter().any(|pattern| pattern.is_match(&path))
     }
 
     /// Whether the set selects `path`.
-    pub fn is_match(&self, path: &str) -> bool {
-        !self.is_excluded(path) && self.include.iter().any(|pattern| pattern.is_match(path))
+    pub fn is_match(&self, path: &(impl MatchPath + ?Sized)) -> bool {
+        let path = path.match_path();
+        !self.exclude.iter().any(|pattern| pattern.is_match(&path))
+            && self.include.iter().any(|pattern| pattern.is_match(&path))
     }
 }
 
@@ -5134,7 +5195,7 @@ mod pattern_set_test {
 
     use path_slash::PathExt as _;
     use tempfile::TempDir;
-    use turbopath::AbsoluteSystemPathBuf;
+    use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPathBuf};
 
     use crate::{PatternSet, Settings, WalkError, WalkType, globwalk_with_settings};
 
@@ -5240,7 +5301,7 @@ mod pattern_set_test {
             let matcher = patterns.matcher().unwrap();
             let matched: HashSet<String> = candidates
                 .iter()
-                .filter(|path| matcher.is_match(path))
+                .filter(|path| matcher.is_match(path.as_str()))
                 .cloned()
                 .collect();
             let walked = walked(&patterns, &root, WalkType::All);
@@ -5278,6 +5339,45 @@ mod pattern_set_test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn typed_paths_match_the_same_as_text() {
+        let tmp = setup();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let patterns = PatternSet::new(
+            &["pkg/**/*"],
+            &["**/node_modules/**", "pkg/src/inner", "pkg/src/.turbo"],
+        );
+        let matcher = patterns.matcher().unwrap();
+        let walked = walked(&patterns, &root, WalkType::All);
+
+        for path in entries(tmp.path()) {
+            let anchored =
+                AnchoredSystemPathBuf::from_raw(path.replace('/', std::path::MAIN_SEPARATOR_STR))
+                    .unwrap();
+            let unix = RelativeUnixPathBuf::new(path.clone()).unwrap();
+            let expected = walked.contains(&path);
+            assert_eq!(matcher.is_match(path.as_str()), expected, "text {path:?}");
+            assert_eq!(matcher.is_match(&unix), expected, "unix {path:?}");
+            assert_eq!(matcher.is_match(&anchored), expected, "anchored {path:?}");
+        }
+
+        let excluded = AnchoredSystemPathBuf::from_raw(
+            ["pkg", "src", "inner", "util.ts"].join(std::path::MAIN_SEPARATOR_STR),
+        )
+        .unwrap();
+        let outside = RelativeUnixPathBuf::new("other/src/index.ts").unwrap();
+        assert!(matcher.is_excluded(&excluded));
+        assert!(!matcher.is_match(&excluded));
+        assert!(!matcher.is_match(&outside));
+        assert!(!matcher.is_excluded(&outside));
+
+        let cased = AnchoredSystemPathBuf::from_raw(
+            ["PKG", "src", "index.ts"].join(std::path::MAIN_SEPARATOR_STR),
+        )
+        .unwrap();
+        assert_eq!(matcher.is_match(&cased), cfg!(windows));
     }
 
     #[test]
@@ -5321,7 +5421,11 @@ mod pattern_set_test {
         for include in [&["."][..], &[""][..]] {
             let patterns = PatternSet::new(include, &[]);
             let matcher = patterns.matcher().unwrap();
-            assert!(candidates.iter().all(|path| matcher.is_match(path)));
+            assert!(
+                candidates
+                    .iter()
+                    .all(|path| matcher.is_match(path.as_str()))
+            );
             assert_eq!(
                 walked(&patterns, &root, WalkType::Files),
                 files,

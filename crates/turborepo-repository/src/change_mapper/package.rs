@@ -201,10 +201,7 @@ impl PackageChangeMapper for GlobalDepsPackageChangeMapper {
         // take precedence over package ownership and lockfile handling: a global
         // file inside a package, or a lockfile listed as global, still changes
         // every package.
-        if self
-            .global_deps_matcher
-            .is_match(path.clean().to_unix().as_str())
-        {
+        if self.global_deps_matcher.is_match(&path.clean()) {
             return PackageMapping::All(AllPackageChangeReason::GlobalDepsChanged {
                 file: path.to_owned(),
             });
