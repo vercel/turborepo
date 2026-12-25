@@ -104,7 +104,7 @@ struct ExecutionContextInput<'a> {
     scm: &'a SCM,
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
-    turbo_json_loader: &'a UnifiedTurboJsonLoader,
+    turbo_json_loader: &'a TurboJsonLoader,
     root_turbo_json: &'a TurboJson,
     task_access_enabled: bool,
     async_cache: AsyncCache,
@@ -300,10 +300,10 @@ struct BuiltRunServices {
     analytics_handle: Option<AnalyticsHandle>,
 }
 
-use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
+use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_task_access::TaskAccess;
-use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
+use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonLoader, TurboJsonReader};
 
 use crate::{
     ExecutionContext, PendingRepoIndex, RemoteCacheStatus, RemoteCacheUnavailableReason, Run,
@@ -1201,7 +1201,7 @@ impl RunBuilder {
         has_root_package_json: bool,
         is_single_package: bool,
         micro_frontend_configs: &Option<MicrofrontendsConfigs>,
-    ) -> Result<(UnifiedTurboJsonLoader, bool), Error> {
+    ) -> Result<(TurboJsonLoader, bool), Error> {
         let root_turbo_json_path = self.opts.repo_opts.root_turbo_json_path.clone();
         let root_native_tasks = pkg_dep_graph
             .package_task_context(&PackageName::Root)
@@ -1224,11 +1224,7 @@ impl RunBuilder {
                 let root_scripts = root_native_tasks
                     .map(|tasks| tasks.script_names())
                     .unwrap_or_default();
-                UnifiedTurboJsonLoader::task_access(
-                    reader,
-                    root_turbo_json_path.clone(),
-                    root_scripts,
-                )
+                TurboJsonLoader::task_access(reader, root_turbo_json_path.clone(), root_scripts)
             } else if is_single_package {
                 let root_scripts = pkg_dep_graph
                     .package_task_context(&PackageName::Root)
@@ -1242,11 +1238,7 @@ impl RunBuilder {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                UnifiedTurboJsonLoader::single_package(
-                    reader,
-                    root_turbo_json_path.clone(),
-                    root_scripts,
-                )
+                TurboJsonLoader::single_package(reader, root_turbo_json_path.clone(), root_scripts)
             } else if self.root_config.is_none()
                 && !root_turbo_json_path.exists()
                 &&
@@ -1267,21 +1259,28 @@ impl RunBuilder {
                         Ok((package, scripts))
                     })
                     .collect::<Result<_, Error>>()?;
-                UnifiedTurboJsonLoader::workspace_no_turbo_json(
-                    reader,
-                    pkg_dep_graph.package_scope_directories(),
-                    package_scripts,
-                    micro_frontend_configs.clone(),
-                )
+                match micro_frontend_configs.clone() {
+                    Some(micro_frontends) => TurboJsonLoader::workspace_no_turbo_json_with_updater(
+                        reader,
+                        pkg_dep_graph.package_scope_directories(),
+                        package_scripts,
+                        micro_frontends,
+                    ),
+                    None => TurboJsonLoader::workspace_no_turbo_json(
+                        reader,
+                        pkg_dep_graph.package_scope_directories(),
+                        package_scripts,
+                    ),
+                }
             } else if let Some(micro_frontends) = &micro_frontend_configs {
-                UnifiedTurboJsonLoader::workspace_with_microfrontends(
+                TurboJsonLoader::workspace_with_updater(
                     reader,
                     root_turbo_json_path.clone(),
                     pkg_dep_graph.package_scope_directories(),
                     micro_frontends.clone(),
                 )
             } else {
-                UnifiedTurboJsonLoader::workspace(
+                TurboJsonLoader::workspace(
                     reader,
                     root_turbo_json_path.clone(),
                     pkg_dep_graph.package_scope_directories(),
@@ -2186,7 +2185,7 @@ mod origins_match_tests {
             version: "test",
             scm: SCM::Manual(turborepo_scm::FileHashMode::ContentOnly),
             pkg_dep_graph,
-            turbo_json_loader: UnifiedTurboJsonLoader::noop(HashMap::from([(
+            turbo_json_loader: TurboJsonLoader::noop(HashMap::from([(
                 PackageName::Root,
                 TurboJson::default(),
             )])),

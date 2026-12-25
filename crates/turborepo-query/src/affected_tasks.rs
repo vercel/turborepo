@@ -371,7 +371,6 @@ mod tests {
 
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
     use turborepo_engine::Building;
-    use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
     use turborepo_query_api::{AffectedPackagesError, BoundariesFuture};
     use turborepo_repository::{
         change_mapper::{
@@ -388,7 +387,7 @@ mod tests {
     use turborepo_scm::SCM;
     use turborepo_style::ColorConfig;
     use turborepo_task_id::TaskId;
-    use turborepo_turbo_json::TurboJson;
+    use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
     use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputs};
 
     use super::*;
@@ -448,7 +447,7 @@ mod tests {
         pkg_dep_graph: PackageGraph,
         root_turbo_json: TurboJson,
     ) -> Workspace {
-        let turbo_json_loader = UnifiedTurboJsonLoader::noop(HashMap::from([(
+        let turbo_json_loader = TurboJsonLoader::noop(HashMap::from([(
             PackageName::Root,
             root_turbo_json.clone(),
         )]));
@@ -1271,7 +1270,7 @@ mod tests {
             ));
             config
         };
-        run.workspace.turbo_json_loader = UnifiedTurboJsonLoader::noop(HashMap::from([
+        run.workspace.turbo_json_loader = TurboJsonLoader::noop(HashMap::from([
             (PackageName::Root, run.workspace.root_turbo_json.clone()),
             (
                 PackageName::from("app-a"),
@@ -1323,7 +1322,7 @@ mod tests {
             ));
             config
         };
-        run.workspace.turbo_json_loader = UnifiedTurboJsonLoader::noop(HashMap::from([
+        run.workspace.turbo_json_loader = TurboJsonLoader::noop(HashMap::from([
             (PackageName::Root, run.workspace.root_turbo_json.clone()),
             (
                 PackageName::from("app-a"),

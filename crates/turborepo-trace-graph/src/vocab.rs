@@ -1,16 +1,9 @@
 //! Edge and uncertainty vocabulary.
 //!
-//! These mirror `turborepo_trace_core::{RefKind, Phase, RefFlags,
-//! UncertaintyKind}`. They are not re-exported from core, for two reasons:
-//!
-//! - **Build isolation.** Depending on `turborepo-trace-core` would make this
-//!   crate rebuild with every change to core, and would pull core's whole
-//!   dependency tree into a crate that only needs five enums.
-//! - **The names are the contract.** Every graph format (JSON, SQLite, the
-//!   shard store's symbolic edges) carries these as stable snake_case strings,
-//!   and core already exposes the same strings through `as_str()`. Converting
-//!   is `RefKind::parse(core_kind.as_str())`, which a unit test in the store
-//!   crate can pin against `turborepo_trace_core::RefKind::ALL`.
+//! The reference kinds, phases, uncertainty kinds and origins are the core
+//! crate's vocabulary, re-exported here. Their stable snake_case names are the
+//! format of every graph (JSON and the shard store's symbolic edges), so they
+//! live once, in `turborepo_trace_core::model`.
 //!
 //! The query engine packs kind, phase and flags of an edge into a 16-bit
 //! [`EdgeAttr`], which lives next to the target in the adjacency arrays so that
@@ -19,6 +12,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+pub use turborepo_trace_core::{Origin, Phase, RefKind, UncertaintyKind};
 
 macro_rules! str_enum {
     (
@@ -34,7 +28,7 @@ macro_rules! str_enum {
             /// Every value, in declaration order (the order of the packed discriminant).
             pub const ALL: &'static [$name] = &[$($name::$variant),*];
 
-            /// Stable snake_case name, identical to `turborepo_trace_core`'s `as_str()`.
+            /// Stable snake_case name.
             pub const fn as_str(self) -> &'static str {
                 match self { $($name::$variant => $s,)* }
             }
@@ -71,101 +65,6 @@ macro_rules! str_enum {
 }
 
 str_enum! {
-    /// What a reference means to the program that contains it (core `RefKind`).
-    pub enum RefKind {
-        /// Static import.
-        Import = "import",
-        /// CommonJS `require()`.
-        Require = "require",
-        /// `import()` and other lazy module loads.
-        DynamicImport = "dynamic_import",
-        /// `export ... from`.
-        ReExport = "re_export",
-        /// Go package fan-out.
-        Package = "package",
-        /// Rust `mod x;`.
-        Mod = "mod",
-        /// Compile-time embedding.
-        Embed = "embed",
-        /// Runtime file read.
-        FsRead = "fs_read",
-        /// Runtime directory read.
-        FsReadDir = "fs_read_dir",
-        /// Worker script.
-        Worker = "worker",
-        /// Child process script.
-        ChildProcess = "child_process",
-        /// Native addon.
-        NativeAddon = "native_addon",
-        /// Shared library.
-        SharedLib = "shared_lib",
-        /// Manifest consulted during resolution.
-        Manifest = "manifest",
-        /// Static asset referenced by location.
-        Asset = "asset",
-    }
-}
-
-impl RefKind {
-    /// The phase a reference of this kind has unless stated otherwise (as in
-    /// core).
-    pub const fn default_phase(self) -> Phase {
-        match self {
-            RefKind::Embed | RefKind::Mod | RefKind::Package => Phase::Build,
-            _ => Phase::Runtime,
-        }
-    }
-}
-
-str_enum! {
-    /// When a file is needed (core `Phase`).
-    pub enum Phase {
-        /// Needed to run the program.
-        Runtime = "runtime",
-        /// Needed only to compile it.
-        Build = "build",
-    }
-}
-
-str_enum! {
-    /// Categories of uncertainty (core `UncertaintyKind`).
-    pub enum UncertaintyKind {
-        /// `require(x)`: nothing known.
-        ComputedSpecifier = "computed_specifier",
-        /// `require('./a/' + x)`: narrowed to a glob.
-        PartialSpecifier = "partial_specifier",
-        /// Glob over the match limit, truncated.
-        PatternTooBroad = "pattern_too_broad",
-        /// Literal, but resolution failed.
-        UnresolvedSpecifier = "unresolved_specifier",
-        /// Aliased or shadowed loader.
-        AliasedLoader = "aliased_loader",
-        /// `eval`, `new Function`, `exec`, proc macros.
-        EvalLike = "eval_like",
-        /// Environment-dependent path.
-        EnvDependent = "env_dependent",
-        /// Relative fs path not anchored to the file.
-        CwdDependent = "cwd_dependent",
-        /// Exports conditions, build tags, cfg.
-        ConditionalResolution = "conditional_resolution",
-        /// Generated file.
-        GeneratedFile = "generated_file",
-        /// Resolves only case-insensitively.
-        CaseMismatch = "case_mismatch",
-        /// Lexer error recovery or unreadable file.
-        ParseIncomplete = "parse_incomplete",
-        /// Construct deliberately not modelled.
-        UnsupportedSyntax = "unsupported_syntax",
-        /// Resolved outside the trace base.
-        OutsideBase = "outside_base",
-        /// A build-task command no recognizer knows.
-        UnknownCommand = "unknown_command",
-        /// Shell syntax in a task command that is not modelled.
-        ShellUnsupported = "shell_unsupported",
-    }
-}
-
-str_enum! {
     /// What an uncertain reference does with its target. Derived from the kind of the
     /// reference that raised the uncertainty.
     pub enum Effect {
@@ -188,28 +87,6 @@ impl Effect {
             RefKind::Manifest => Effect::None,
             _ => Effect::Load,
         }
-    }
-}
-
-str_enum! {
-    /// Where the unknown part of an uncertain reference's value comes from (core `Origin`).
-    pub enum Origin {
-        /// Not analyzed, or the analysis could not tell.
-        Unknown = "unknown",
-        /// A function parameter bound by callers the file's analysis can't see.
-        Param = "param",
-        /// The environment.
-        Env = "env",
-        /// The process working directory.
-        Cwd = "cwd",
-        /// The command line.
-        Argv = "argv",
-        /// A binding imported from another module.
-        Imported = "imported",
-        /// The result of a call the analysis can't evaluate.
-        Call = "call",
-        /// Data only known at runtime.
-        Data = "data",
     }
 }
 
@@ -254,12 +131,13 @@ impl RefFlags {
     /// else. Not a named flag.
     pub const LISTED: RefFlags = RefFlags(1 << 7);
 
+    const NAMED_NAMES: [&str; 5] = ["optional", "conditional", "lazy", "type_only", "data"];
     const NAMED: [(RefFlags, &'static str); 5] = [
-        (RefFlags::OPTIONAL, "optional"),
-        (RefFlags::CONDITIONAL, "conditional"),
-        (RefFlags::LAZY, "lazy"),
-        (RefFlags::TYPE_ONLY, "type_only"),
-        (RefFlags::DATA, "data"),
+        (RefFlags::OPTIONAL, Self::NAMED_NAMES[0]),
+        (RefFlags::CONDITIONAL, Self::NAMED_NAMES[1]),
+        (RefFlags::LAZY, Self::NAMED_NAMES[2]),
+        (RefFlags::TYPE_ONLY, Self::NAMED_NAMES[3]),
+        (RefFlags::DATA, Self::NAMED_NAMES[4]),
     ];
 
     /// The raw bits (same bit positions as core).
@@ -267,8 +145,8 @@ impl RefFlags {
         self.0
     }
 
-    /// From raw bits; unknown bits are dropped (core's bit 5, `NAMES`, is not a
-    /// query flag).
+    /// From raw bits of the query flag byte (bits 0..4 core's named flags,
+    /// bit 5 `LOCATED`, bits 6 and 7 `BYTES` and `LISTED`).
     pub const fn from_bits_truncate(bits: u8) -> Self {
         RefFlags(bits)
     }
@@ -341,10 +219,7 @@ impl<'de> Deserialize<'de> for RefFlags {
                 let mut flags = RefFlags::NONE;
                 while let Some(name) = seq.next_element::<std::borrow::Cow<'de, str>>()? {
                     flags |= RefFlags::parse(&name).ok_or_else(|| {
-                        serde::de::Error::unknown_variant(
-                            &name,
-                            &["optional", "conditional", "lazy", "type_only"],
-                        )
+                        serde::de::Error::unknown_variant(&name, &RefFlags::NAMED_NAMES)
                     })?;
                 }
                 Ok(flags)
@@ -413,13 +288,13 @@ impl EdgeAttr {
             Phase::Runtime => 0,
             Phase::Build => Self::PHASE_BIT,
         };
-        EdgeAttr(kind.index() as u16 | p | ((flags.bits() as u16) << 8))
+        EdgeAttr(kind as u16 | p | ((flags.bits() as u16) << 8))
     }
 
     /// The reference kind.
     #[inline]
     pub fn kind(self) -> RefKind {
-        RefKind::from_index((self.0 & 0x0f) as u8)
+        RefKind::ALL[(self.0 & 0x0f) as usize]
     }
 
     /// The phase.
@@ -477,14 +352,14 @@ impl EdgeFilter {
     /// Only the given kinds.
     pub fn kinds(kinds: impl IntoIterator<Item = RefKind>) -> Self {
         let mut f = Self::ALL;
-        f.kinds = kinds.into_iter().fold(0, |m, k| m | (1 << k.index()));
+        f.kinds = kinds.into_iter().fold(0, |m, k| m | (1u16 << (k as u8)));
         f
     }
 
     /// Only the given phases.
     pub fn phases(phases: impl IntoIterator<Item = Phase>) -> Self {
         let mut f = Self::ALL;
-        f.phases = phases.into_iter().fold(0, |m, p| m | (1 << p.index()));
+        f.phases = phases.into_iter().fold(0, |m, p| m | (1u8 << (p as u8)));
         f
     }
 
@@ -523,22 +398,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_round_trip() {
-        for k in RefKind::ALL {
-            assert_eq!(RefKind::parse(k.as_str()), Some(*k));
-            assert_eq!(RefKind::from_index(k.index()), *k);
-        }
-        for k in UncertaintyKind::ALL {
-            assert_eq!(UncertaintyKind::parse(k.as_str()), Some(*k));
-        }
-        assert_eq!(RefKind::ALL.len(), 15);
-        assert_eq!(UncertaintyKind::ALL.len(), 16);
-    }
-
-    #[test]
     fn attr_packing() {
-        for &k in RefKind::ALL {
-            for &p in Phase::ALL {
+        for k in RefKind::ALL {
+            for p in Phase::ALL {
                 let f = RefFlags::LAZY | RefFlags::TYPE_ONLY;
                 let a = EdgeAttr::new(k, p, f);
                 assert_eq!((a.kind(), a.phase(), a.flags()), (k, p, f));
@@ -560,6 +422,11 @@ mod tests {
         let f: RefFlags = serde_json::from_str(r#"["lazy","optional"]"#).unwrap();
         assert_eq!(f, RefFlags::LAZY | RefFlags::OPTIONAL);
         assert_eq!(serde_json::to_string(&f).unwrap(), r#"["optional","lazy"]"#);
-        assert!(serde_json::from_str::<RefFlags>(r#"["nope"]"#).is_err());
+        let err = serde_json::from_str::<RefFlags>(r#"["nope"]"#)
+            .unwrap_err()
+            .to_string();
+        for name in RefFlags::all_names() {
+            assert!(err.contains(name), "{err}");
+        }
     }
 }
