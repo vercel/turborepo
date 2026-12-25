@@ -186,7 +186,7 @@ pub trait ConfigProvider: Send + Sync {
 /// Minimal configuration options needed by the shim.
 ///
 /// This struct contains only the configuration fields that the shim needs,
-/// avoiding a dependency on the full `ConfigurationOptions` from
+/// avoiding a dependency on the full `ResolvedConfig` from
 /// `turborepo-cli`.
 #[derive(Debug, Default, Clone)]
 pub struct ShimConfigurationOptions {
