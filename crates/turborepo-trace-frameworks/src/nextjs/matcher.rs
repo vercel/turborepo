@@ -22,6 +22,7 @@ use std::{
 };
 
 use serde::Serialize;
+use turborepo_trace_core::fsx::PathFsx;
 
 use super::{
     config::{Cond, NextConfig, Rule},
@@ -30,7 +31,6 @@ use super::{
     routes::{RouteKind, RouteTable, Router, Seg},
     urlpat::{Origin, Part, Unresolved, UrlPat, always_matches, overlaps},
 };
-use crate::fsx::PathFsx;
 
 const SENTINEL: &str = "__dtp__";
 const MAX_DEPTH: u32 = 6;

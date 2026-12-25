@@ -33,19 +33,20 @@
 //! rootdir's `pyproject.toml` (`[project]` or `[tool.poetry]` `name`) is the
 //! [`crate::PackageRef`] (`pypi`).
 //!
-//! Files are read through [`crate::fsx`] (the shared dir cache when one is
-//! active).
+//! Files are read through [`turborepo_trace_core::fsx`] (the shared dir cache
+//! when one is active).
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{
+    UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 
 pub use crate::iniconf::{IniValue, ini_section, toml_table};
 use crate::{
     Framework,
     common::ModuleResolver,
-    fsx,
-    fsx::PathFsx,
     inputs::{
         FrameworkInputs, FrameworkUncertainty, GlobalInputs, ImportRoots, InputRef, InputRole,
         MembershipSpec, PackageRef, Project, ResolutionOverrides, Target, TestDiscovery,

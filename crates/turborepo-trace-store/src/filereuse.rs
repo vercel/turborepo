@@ -48,8 +48,8 @@
 //!    that *finds* the file's config accessed (the manifests on the way, each
 //!    asked for a `jest` key). The records are complete by construction: the
 //!    adapters reach the file system through one module, which logs what they
-//!    ask (`turborepo_trace_frameworks::fsx::with_log`). A package without a
-//!    test has them all.
+//!    ask (`turborepo_trace_core::fsx::with_log`). A package without a test has
+//!    them all.
 //! 3. Target classification and normalization ([`crate::build::assemble`])
 //!    depend on the reached files (present, and owned as before:
 //!    [`crate::build::found_digest`]), the package links (the identity found
