@@ -71,7 +71,7 @@ use std::{
     path::Path,
 };
 
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::fsx;
 
 use crate::sources::{DiscoveredTask, SourceCx, TaskSource, taskfile::repo_rel, turbo::read_turbo};
 

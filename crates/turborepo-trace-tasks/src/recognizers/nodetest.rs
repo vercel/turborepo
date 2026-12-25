@@ -31,10 +31,8 @@
 
 use std::path::Path;
 
-use turborepo_trace_frameworks::{
-    fsx,
-    nodetest::{self, Parsed, Run},
-};
+use turborepo_trace_core::fsx;
+use turborepo_trace_frameworks::nodetest::{self, Parsed, Run};
 
 use crate::{
     registry::{RecognizeCx, strip_wrappers},

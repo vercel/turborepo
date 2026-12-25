@@ -6,11 +6,11 @@ import {
   resolveTurboConfigPath
 } from "@turbo/utils/get-turbo-configs";
 import type { PipelineV1, SchemaV1 } from "@turbo/types";
-import { getTransformerHelpers } from "../utils/get-transformer-helpers";
-import type { TransformerResults } from "../runner";
-import type { Transformer, TransformerArgs } from "../types";
-import { loadTurboJson } from "../utils/load-turbo-json";
-import { isPipelineKeyMissing } from "../utils/is-pipeline-key-missing";
+import { getTransformerHelpers } from "../../utils/get-transformer-helpers";
+import type { TransformerResults } from "../../runner";
+import type { Transformer, TransformerArgs } from "../../types";
+import { loadTurboJson } from "../../utils/load-turbo-json";
+import { isPipelineKeyMissing } from "../../utils/is-pipeline-key-missing";
 
 // transformer details
 const TRANSFORMER = "migrate-env-var-dependencies";

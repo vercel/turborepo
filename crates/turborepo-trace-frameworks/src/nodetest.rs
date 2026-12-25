@@ -105,11 +105,13 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{
+    UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 
 use crate::{
-    Framework, ModuleResolver, fsx,
-    fsx::PathFsx,
+    Framework, ModuleResolver,
     inputs::{
         EdgeKind, FrameworkInputs, FrameworkUncertainty, GlobalInputs, ImplicitEdge, InputRef,
         InputRole, MembershipSpec, Project, SnapshotPolicy, Target, TestDiscovery, TestInputs,

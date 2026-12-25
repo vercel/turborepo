@@ -119,7 +119,11 @@ impl RepositoryContributor for DeclaredDependencyContributor {
                         .with_native_relationships(vec![Relationship::internal(
                             "native",
                             DependencyKind::Production,
-                        )]),
+                        )])
+                        .with_task_contract(
+                            turborepo_repository::task_contracts::ScopeTaskContract::empty()
+                                .with_package_json_scope(),
+                        ),
                 ],
                 vec![WorkspaceRoot::new(
                     "declared-relationships",
@@ -132,10 +136,10 @@ impl RepositoryContributor for DeclaredDependencyContributor {
     fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
         Box::pin(async move {
             Ok(DiscoveredPackageScopes::new(
-                vec![DiscoveredPackageScope::new(
-                    Some(self.name.to_string()),
-                    self.manifest_path(),
-                )],
+                vec![
+                    DiscoveredPackageScope::new(Some(self.name.to_string()), self.manifest_path())
+                        .with_package_json_scope(),
+                ],
                 vec![WorkspaceRoot::new(
                     "declared-relationships",
                     self.repo_root.clone(),

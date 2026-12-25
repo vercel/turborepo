@@ -181,7 +181,9 @@ impl RelationshipIndex {
                     PackageName::Root => RootDependencyInputs::for_namespace(true, None),
                     PackageName::Other(identity) => RootDependencyInputs::for_namespace(
                         false,
-                        repository.scope(identity).map(|scope| scope.toolchain()),
+                        repository
+                            .scope(identity)
+                            .map(|scope| scope.task_contract()),
                     ),
                 };
                 inputs == RootDependencyInputs::Inherited
@@ -691,6 +693,11 @@ mod tests {
                 definition_path: root.join_components(&[identity, "package.json"]),
                 toolchain: toolchain.clone(),
                 scope_kind: ScopeKind::Package,
+                task_contract: if with_javascript_root {
+                    crate::task_contracts::ScopeTaskContract::javascript()
+                } else {
+                    crate::task_contracts::ScopeTaskContract::empty()
+                },
             })
             .collect();
         let repository = RepositoryKnowledge::build(

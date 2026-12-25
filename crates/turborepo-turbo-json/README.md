@@ -17,7 +17,7 @@ turbo.json file
 
 Key types:
 - `RawTurboJson` - Unprocessed turbo.json structure
-- `ProcessedTaskDefinition` - Validated task configuration
+- `TaskConfig` - Task configuration after each key is parsed
 - `TurboJsonLoader` - Handles loading and extending configs
 
 Supports:

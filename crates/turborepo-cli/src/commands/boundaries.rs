@@ -9,10 +9,10 @@ use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_style::{BOLD_GREEN, color};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
-use crate::{cli, cli::BoundariesIgnore, commands::CommandBase};
+use crate::{cli, cli::BoundariesIgnore, commands::RunCtx};
 
 pub async fn run(
-    base: CommandBase,
+    base: RunCtx,
     telemetry: CommandEventBuilder,
     ignore: Option<BoundariesIgnore>,
     reason: Option<String>,

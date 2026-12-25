@@ -6,11 +6,11 @@ import {
   resolveTurboConfigPath
 } from "@turbo/utils/get-turbo-configs";
 import type { SchemaV1 } from "@turbo/types";
-import type { Transformer, TransformerArgs } from "../types";
-import { getTransformerHelpers } from "../utils/get-transformer-helpers";
-import type { TransformerResults } from "../runner";
-import { loadTurboJson } from "../utils/load-turbo-json";
-import { isPipelineKeyMissing } from "../utils/is-pipeline-key-missing";
+import type { Transformer, TransformerArgs } from "../../types";
+import { getTransformerHelpers } from "../../utils/get-transformer-helpers";
+import type { TransformerResults } from "../../runner";
+import { loadTurboJson } from "../../utils/load-turbo-json";
+import { isPipelineKeyMissing } from "../../utils/is-pipeline-key-missing";
 
 const DEFAULT_OUTPUTS = ["dist/**", "build/**"];
 

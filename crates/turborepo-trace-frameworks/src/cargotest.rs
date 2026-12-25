@@ -28,14 +28,16 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{Platform, Specifier, TraceOptions, UncertaintyKind};
+use turborepo_trace_core::{
+    Platform, Specifier, TraceOptions, UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 use turborepo_trace_lang_rust::{
     CargoProject, CrateIdentity, Package, build_script_inputs, manifest::TargetKind,
 };
 
 use crate::{
-    Framework, ModuleResolver, fsx,
-    fsx::PathFsx,
+    Framework, ModuleResolver,
     inputs::{
         FrameworkInputs, FrameworkUncertainty, GlobalInputs, InputRef, InputRole, MembershipSpec,
         PackageRef, Project, ResolutionOverrides, SnapshotPolicy, Target, TestDiscovery,

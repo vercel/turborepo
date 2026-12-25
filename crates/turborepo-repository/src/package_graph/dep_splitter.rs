@@ -300,9 +300,6 @@ pub(crate) fn classify_manifests(
     let mut workspaces = HashMap::with_capacity(manifests.len());
     let mut directories = Vec::with_capacity(manifests.len());
     for (manifest_path, package_json) in manifests {
-        if manifest_path.as_path().file_name() != Some("package.json".as_ref()) {
-            continue;
-        }
         let Some(directory) = manifest_path.parent() else {
             continue;
         };
@@ -536,6 +533,8 @@ mod test {
                     definition_path: root.join_components(&["apps", "web", "package.json"]),
                     toolchain: custom.clone(),
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty()
+                        .with_package_json_scope(),
                 },
                 PackageScopeObservation {
                     identity: Some("rust".to_string()),
@@ -543,6 +542,7 @@ mod test {
                     definition_path: root.join_components(&["crates", "rust", "Cargo.toml"]),
                     toolchain: ToolchainId::JAVASCRIPT,
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
                 },
             ],
             &[
@@ -677,6 +677,7 @@ mod test {
                     definition_path: root.join_components(&["apps", "web", "package.json"]),
                     toolchain: ToolchainId::JAVASCRIPT,
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::javascript(),
                 },
                 PackageScopeObservation {
                     identity: Some("native".to_string()),
@@ -684,6 +685,7 @@ mod test {
                     definition_path: root.join_components(&["apps", "native", "Cargo.toml"]),
                     toolchain: ToolchainId::JAVASCRIPT,
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
                 },
             ],
             &[WorkspaceRootObservation::new(
