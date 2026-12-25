@@ -88,8 +88,9 @@ impl From<u8> for ExitCode {
     }
 }
 
-/// The full option set of each command and `graph build`, for the crate's
-/// tests. The test harness drives the library through these options.
+/// The option set of each command and `graph build`, for the crate's tests.
+/// The test harness drives the library through these options and owns the
+/// `affected` options that only its command line sets (`HarnessOptions`).
 /// `turbo trace` uses the typed API at the crate root.
 #[doc(hidden)]
 pub mod commands {
@@ -97,7 +98,7 @@ pub mod commands {
 
     use crate::{Error, ExitCode};
     pub use crate::{
-        affected::{AffectedCmd, AffectedFormat, OnUncertain},
+        affected::{AffectedCmd, AffectedFormat, HarnessOptions, OnUncertain},
         graph::{BuildCmd, BuildOpts, GraphExternals, GraphLoc},
         langs::LangArgs,
         lint::{LintCmd, LintFormat},
@@ -106,8 +107,12 @@ pub mod commands {
     };
 
     /// `affected`.
-    pub fn affected(cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode, Error> {
-        finish(crate::affected::cmd_affected(cmd, out))
+    pub fn affected<H: HarnessOptions + ?Sized>(
+        cmd: AffectedCmd,
+        harness: &H,
+        out: &mut dyn Write,
+    ) -> Result<ExitCode, Error> {
+        finish(crate::affected::cmd_affected(cmd, harness, out))
     }
 
     /// `lint`.
