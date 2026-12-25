@@ -169,8 +169,8 @@ pub async fn run(
     include_schema: bool,
     query_server: &dyn QueryServer,
 ) -> Result<i32, cli::Error> {
-    // `turbo query ls` builds its own Run with filter/affected opts,
-    // so handle it before constructing the general-purpose query Run.
+    // `turbo query ls` plans its own tasks with filter/affected opts,
+    // so handle it before constructing the general-purpose query plan.
     if let Some(QuerySubcommand::Ls(ls_args)) = subcommand {
         ls::run(
             base,
@@ -190,8 +190,8 @@ pub async fn run(
     let run_builder = RunBuilder::new(base.managed_builder_input()?, None)?
         .add_all_tasks()
         .do_not_validate_engine();
-    let (run, _analytics) = run_builder.build(&handler, telemetry).await?;
-    let query_run: Arc<dyn QueryRun> = run.plan();
+    let plan = run_builder.plan(telemetry).await?;
+    let query_run: Arc<dyn QueryRun> = Arc::new(plan);
 
     if let Some(subcommand) = subcommand {
         match &subcommand {
