@@ -352,7 +352,7 @@ impl PackageDiscovery for LocalPackageDiscovery {
                     package_manager::Error::Workspace(_) => {
                         return Ok(DiscoveryResponse {
                             workspaces: vec![],
-                            package_manager: self.package_manager.clone(),
+                            package_manager: self.package_manager,
                         });
                     }
                     _ => {
@@ -369,7 +369,7 @@ impl PackageDiscovery for LocalPackageDiscovery {
                     Err(package_manager::Error::Workspace(_)) => {
                         return Ok(DiscoveryResponse {
                             workspaces: vec![],
-                            package_manager: self.package_manager.clone(),
+                            package_manager: self.package_manager,
                         });
                     }
                     Err(e) => return Err(Error::Failed(Box::new(e))),
@@ -384,7 +384,7 @@ impl PackageDiscovery for LocalPackageDiscovery {
                         .into_iter()
                         .map(|package_json| WorkspaceData::new(package_json, None))
                         .collect::<Result<_, _>>()?,
-                    package_manager: self.package_manager.clone(),
+                    package_manager: self.package_manager,
                 });
             }
 
@@ -405,7 +405,7 @@ impl PackageDiscovery for LocalPackageDiscovery {
             .collect::<Result<Vec<_>, _>>()
             .map(|workspaces| DiscoveryResponse {
                 workspaces,
-                package_manager: self.package_manager.clone(),
+                package_manager: self.package_manager,
             })
         })
     }
