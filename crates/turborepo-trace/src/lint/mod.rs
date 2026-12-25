@@ -520,7 +520,7 @@ fn set_severity(
     Ok(())
 }
 
-fn settings(cmd: &LintCmd, root: &Path) -> Result<Settings> {
+fn settings(cmd: &LintCmd, root: &Path, cwd: &Path) -> Result<Settings> {
     #[cfg(feature = "lint-harness")]
     let conf = if cmd.no_config {
         config::Config::default()
@@ -564,8 +564,8 @@ fn settings(cmd: &LintCmd, root: &Path) -> Result<Settings> {
     let baseline = if cmd.no_baseline {
         None
     } else if let Some(p) = &cmd.baseline {
-        // Like every path on the command line: relative to the current directory.
-        let cwd = std::env::current_dir().context("cannot read current directory")?;
+        // Like every path on the command line: relative to the request's working
+        // directory.
         Some((cwd.join(p), p.display().to_string()))
     } else {
         // In the configuration: relative to the repository root.
@@ -578,7 +578,7 @@ fn settings(cmd: &LintCmd, root: &Path) -> Result<Settings> {
     #[cfg(not(feature = "lint-harness"))]
     let baseline = {
         // `turbo trace lint` reads no baseline file and no configuration file.
-        let _ = root;
+        let _ = (root, cwd);
         None
     };
     Ok(Settings {
@@ -596,8 +596,9 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
     let t0 = Instant::now();
     let (root, _) = cmd.loc.resolve()?;
     let root = std::fs::canonicalize(&root).unwrap_or(root);
+    let cwd = cmd.loc.working_dir(&root);
     // Before the graph: a wrong rule name or severity fails at once.
-    let set = settings(&cmd, &root)?;
+    let set = settings(&cmd, &root, &cwd)?;
     if cmd.list_rules {
         for r in RULES {
             writeln!(
@@ -622,7 +623,7 @@ pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
     let t_derived = t.elapsed();
     let engine = Engine::with_options(&dg, opts);
     let t = Instant::now();
-    let entries = collect_entries(&g, &root, &[], &[], &set.tests)?;
+    let entries = collect_entries(&g, &root, &cwd, &[], &[], &set.tests)?;
     let runtime = runtime_entries(&g, &root, &entries.set);
     let t_entries = t.elapsed();
 

@@ -85,13 +85,13 @@ impl TracerBuilder {
         self
     }
 
-    /// Output base directory (default: the current directory).
+    /// Output base directory (default: the runtime working directory).
     pub fn base(mut self, base: impl Into<PathBuf>) -> Self {
         self.options.base = base.into();
         self
     }
 
-    /// Runtime working directory for cwd-relative reads (default: the current
+    /// Runtime working directory for cwd-relative reads (default: the base
     /// directory).
     pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.options.cwd = cwd.into();
@@ -227,19 +227,28 @@ impl TracerBuilder {
             // low-priority pool, cache by (dev, inode, size, mtime_ns).
             return Err(TraceError::NotImplemented("file hashes (--hashes)"));
         }
-        let cwd = std::env::current_dir().map_err(|source| TraceError::Io {
-            context: "cannot read current directory".into(),
-            source,
-        })?;
-        let absolutize = |p: &Path| {
-            if p.as_os_str().is_empty() {
-                cwd.clone()
+        if options.base.as_os_str().is_empty() {
+            options.base = if options.cwd.as_os_str().is_empty() {
+                PathBuf::from(".")
             } else {
-                normalize(&cwd.join(p))
-            }
-        };
-        options.base = absolutize(&options.base);
-        options.cwd = absolutize(&options.cwd);
+                options.cwd.clone()
+            };
+        }
+        if options.cwd.as_os_str().is_empty() {
+            options.cwd = options.base.clone();
+        }
+        // Relative paths in the request are resolved against the other request
+        // value when it is absolute.
+        if !options.base.is_absolute() && options.cwd.is_absolute() {
+            options.base = normalize(&options.cwd.join(&options.base));
+        } else {
+            options.base = normalize(&options.base);
+        }
+        if !options.cwd.is_absolute() && options.base.is_absolute() {
+            options.cwd = normalize(&options.base.join(&options.cwd));
+        } else {
+            options.cwd = normalize(&options.cwd);
+        }
 
         let fs = Arc::new(if self.record {
             DirCache::with_recording()
@@ -424,13 +433,9 @@ impl Tracer {
     }
 
     /// Resolves an entry argument to an absolute, normalized path relative to
-    /// the current directory and checks that it is a file.
+    /// the tracer's runtime working directory and checks that it is a file.
     fn entry_path(&self, entry: &Path) -> Result<PathBuf, TraceError> {
-        let cwd = std::env::current_dir().map_err(|source| TraceError::Io {
-            context: "cannot read current directory".into(),
-            source,
-        })?;
-        let path = normalize(&cwd.join(entry));
+        let path = normalize(&self.shared.options.cwd.join(entry));
         match self.shared.fs.stat(&path) {
             None => Err(TraceError::EntryNotFound(path)),
             Some(s) if s.kind != crate::fs::FileKind::File => Err(TraceError::EntryNotFile(path)),

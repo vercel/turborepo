@@ -189,9 +189,12 @@ pub struct Graph {
     inverted: OnceLock<Inverted>,
     /// The graph directory the graph was opened from.
     graph_dir: Option<std::path::PathBuf>,
-    /// `tables` in the graph directory's [`crate::cache_dir`]: [`Tables`] of
-    /// this manifest, reused across runs.
+    /// `tables` in the graph's cache directory: [`Tables`] of this manifest,
+    /// reused across runs.
     tables_cache: Option<std::path::PathBuf>,
+    /// Background writes this graph started (the tables cache); joined when
+    /// the graph is dropped.
+    writes: std::sync::Mutex<crate::CacheWrites>,
     /// Entries that are not tests of a graph framework, with the directories
     /// they run in ([`Graph::set_entry_cwds`]).
     entry_cwds: Vec<(u32, String)>,
@@ -228,14 +231,31 @@ enum Link {
 }
 
 impl Graph {
-    /// Opens the graph stored in `out` (the `.turbotrace` directory).
+    /// Opens the graph stored in `out` (the `.turbotrace` directory), with its
+    /// caches below `out/cache`.
     pub fn open(out: &Path) -> Result<Graph, Error> {
-        let manifest = Manifest::read(out).ok_or_else(|| Error::NotBuilt(out.to_path_buf()))?;
-        Graph::from_manifest(out, manifest)
+        Graph::open_with_cache(out, &out.join("cache"))
     }
 
-    /// Composes the shards of `manifest` from `<out>/store`.
+    /// [`Graph::open`] with the graph's cache directory `cache_dir`.
+    pub fn open_with_cache(out: &Path, cache_dir: &Path) -> Result<Graph, Error> {
+        let manifest = Manifest::read(out).ok_or_else(|| Error::NotBuilt(out.to_path_buf()))?;
+        Graph::from_manifest_with_cache(out, manifest, cache_dir)
+    }
+
+    /// Composes the shards of `manifest` from `<out>/store`, with its caches
+    /// below `out/cache`.
     pub fn from_manifest(out: &Path, manifest: Manifest) -> Result<Graph, Error> {
+        Graph::from_manifest_with_cache(out, manifest, &out.join("cache"))
+    }
+
+    /// [`Graph::from_manifest`] with the graph's cache directory `cache_dir`.
+    pub fn from_manifest_with_cache(
+        out: &Path,
+        manifest: Manifest,
+        cache_dir: &Path,
+    ) -> Result<Graph, Error> {
+        let cache = cache_dir;
         let t0 = Instant::now();
         let store = out.join("store");
         let pack = shard::Pack::open(&store);
@@ -256,7 +276,7 @@ impl Graph {
         // The previous snapshot's composed parts, when this one differs from it only in
         // what composition does not read. Decided here: the compaction below
         // drops the shards that were replaced.
-        let mut reused = reuse::across_edit(out, &manifest, &shards, pack.as_ref());
+        let mut reused = reuse::across_edit(out, &manifest, &shards, pack.as_ref(), cache);
         drop(pack);
         if loose > PACK_SLACK.max(manifest.shards.len() / 20)
             || log_bytes > LOG_SLACK.max(main_bytes / 4)
@@ -302,7 +322,7 @@ impl Graph {
             .unwrap_or(0) as u32;
         // An unchanged manifest: the composed parts from the previous run.
         let ckey = cache::key(&manifest);
-        let cpath = crate::cache_dir(out).join(crate::cache_file::COMPOSED);
+        let cpath = cache.join(crate::cache_file::COMPOSED);
         let use_cache = turborepo_trace_core::debug::var_os("NO_COMPOSED_CACHE").is_none();
         if use_cache {
             let shard_files: Vec<usize> = shards.iter().map(|s| s.get().files.len()).collect();
@@ -347,7 +367,8 @@ impl Graph {
                     tables: OnceLock::new(),
                     inverted: OnceLock::new(),
                     graph_dir: Some(out.to_path_buf()),
-                    tables_cache: Some(crate::cache_dir(out).join(crate::cache_file::TABLES)),
+                    tables_cache: Some(cache.join(crate::cache_file::TABLES)),
+                    writes: std::sync::Mutex::default(),
                     entry_cwds: Vec::new(),
                     cwd_root_always: cwd::root_always_by_switch(),
                     cwd_strict: false,
@@ -360,9 +381,9 @@ impl Graph {
                     // Both caches again, under this manifest's keys.
                     Some(old) => {
                         let _ = crate::write_atomic(&cpath, &cache::Composed::encode(&g, ckey));
-                        reuse::stamp(out, &g.manifest);
+                        reuse::stamp(cache, &g.manifest);
                         tables::rekey(
-                            &crate::cache_dir(out).join(crate::cache_file::TABLES),
+                            &cache.join(crate::cache_file::TABLES),
                             Graph::tables_key_of(&old, g.nodes.len()),
                             g.tables_key(),
                         );
@@ -615,7 +636,8 @@ impl Graph {
             tables: OnceLock::new(),
             inverted: OnceLock::new(),
             graph_dir: Some(out.to_path_buf()),
-            tables_cache: Some(crate::cache_dir(out).join(crate::cache_file::TABLES)),
+            tables_cache: Some(cache.join(crate::cache_file::TABLES)),
+            writes: std::sync::Mutex::default(),
             entry_cwds: Vec::new(),
             cwd_root_always: cwd::root_always_by_switch(),
             cwd_strict: false,
@@ -775,9 +797,9 @@ impl Graph {
         g.stats.link_us += g.stats.tasks_us;
         turborepo_trace_core::timing::mark("load: link tasks");
         if use_cache {
-            crate::create_cache_dir(out);
+            crate::create_cache_dir(out, cache);
             let _ = crate::write_atomic(&cpath, &cache::Composed::encode(&g, ckey));
-            reuse::stamp(out, &g.manifest);
+            reuse::stamp(cache, &g.manifest);
             turborepo_trace_core::timing::mark("load: composed cache write");
         }
         Ok(g)
@@ -1667,16 +1689,17 @@ impl Graph {
                 drop(tw);
                 if let Some(bytes) = bytes {
                     let p = p.clone();
-                    // The write is one of the graph directory's.
-                    let out = self.graph_dir.clone().unwrap_or_else(|| p.clone());
-                    crate::spawn_cache_write(
-                        &out,
+                    let write = crate::spawn_cache_write(
                         move || {
                             let _ = std::fs::create_dir_all(p.parent().unwrap_or(Path::new(".")));
                             let _ = crate::write_atomic(&p, &bytes);
                         },
                         || {},
                     );
+                    self.writes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(write);
                 }
             }
             let _ = self.inverted.set(inv);

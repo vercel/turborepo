@@ -82,11 +82,10 @@ impl SmallFiles {
         }
     }
 
-    /// The graph's dedicated manifest cache. Only this directory, never an
-    /// arbitrary caller's parent directory, may have its permissions narrowed.
-    pub(crate) fn for_graph(out: &Path) -> Self {
-        let dir = crate::cache_dir(out);
-        if crate::private_cache_dir(&dir).is_err() {
+    /// The manifest cache in `dir`. Only this directory, never an arbitrary
+    /// caller's parent directory, may have its permissions narrowed.
+    pub(crate) fn for_cache_dir(dir: &Path) -> Self {
+        if crate::private_cache_dir(dir).is_err() {
             return Self::in_memory();
         }
         Self::open(&dir.join(crate::cache_file::MANIFESTS))
@@ -330,7 +329,7 @@ mod tests {
         let dir = t.path().join("cache");
         let db = dir.join("manifests");
         for _ in 0..2 {
-            SmallFiles::for_graph(t.path()).save().unwrap();
+            SmallFiles::for_cache_dir(&dir).save().unwrap();
             assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
             assert_eq!(db.metadata().unwrap().permissions().mode() & 0o777, 0o600);
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();

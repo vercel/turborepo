@@ -1325,3 +1325,84 @@ fn a_closed_table_lends_no_names() {
     );
     assert!(affected(r, "services/svc-b/src/routes.ts").contains(&D.to_owned()));
 }
+
+/// A small repository where a helper's lookup table decides whether a test with
+/// a computed read names `lib/mods/b.ts`. `open_table` keeps the table on the
+/// helper so the string scan sees its values.
+fn closing_repo(open_table: bool) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(r, "package.json", r#"{"name":"r","version":"1.0.0"}"#);
+    write(r, "jest.config.js", "module.exports = {};\n");
+    let escape = if open_table {
+        "export const registry = [load];\n"
+    } else {
+        ""
+    };
+    write(
+        r,
+        "lib/load.ts",
+        &format!(
+            "const MODS = {{ a: './mods/a.ts', b: './mods/b.ts' }};\nexport function load(key: \
+             keyof typeof MODS) {{\n  return require(MODS[key]);\n}}\n{escape}"
+        ),
+    );
+    write(r, "lib/mods/a.ts", "export const a = 1;\n");
+    write(r, "lib/mods/b.ts", "export const b = 2;\n");
+    write(
+        r,
+        "test/load.test.ts",
+        "import fs from 'fs';\nimport { load } from '../lib/load';\nconst m = load('a');\nconst \
+         extra = fs.readFileSync((globalThis as any).somePath, 'utf8');\ntest('load', () => {{\n  \
+         expect(m).toBeDefined();\n  expect(extra).toBeDefined();\n}});\n",
+    );
+    d
+}
+
+fn direct_affected(root: &Path, changed: &str) -> Vec<String> {
+    let cmd = turborepo_trace::commands::AffectedCmd {
+        tests: vec!["jest".to_owned()],
+        changed: vec![changed.to_owned()],
+        loc: turborepo_trace::commands::GraphLoc {
+            root: Some(root.to_path_buf()),
+            graph: None,
+            members: Default::default(),
+            cwd: Some(root.to_path_buf()),
+            cache_base: None,
+        },
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    turborepo_trace::commands::affected(cmd, &mut out).unwrap();
+    String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Two selections in one process keep their own closed tables: a closed table
+/// in one graph does not suppress names in another, and vice versa.
+#[test]
+fn concurrent_selections_keep_their_own_closed_tables() {
+    const TEST: &str = "test/load.test.ts";
+    for round in 0..4 {
+        let closed = closing_repo(false);
+        let open = closing_repo(true);
+        let (a, b) = (closed.path(), open.path());
+        let (got_a, got_b) = std::thread::scope(|s| {
+            let ha = s.spawn(|| direct_affected(a, "lib/mods/b.ts"));
+            let hb = s.spawn(|| direct_affected(b, "lib/mods/b.ts"));
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+        assert!(
+            got_a.is_empty(),
+            "round {round}: the closed table lent a name: {got_a:?}"
+        );
+        assert_eq!(
+            got_b,
+            [TEST],
+            "round {round}: the open table's name was suppressed: {got_b:?}"
+        );
+    }
+}

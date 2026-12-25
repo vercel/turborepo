@@ -62,7 +62,7 @@ use turborepo_trace_core::{
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::{
-    Error, GraphOptions,
+    CacheWrites, Error, GraphOptions,
     convert::{cached_extraction, edge_attr, extraction_rec_in, unc_rec},
     hash::{HashCache, join, split},
     identity::{Identities, load_lockfiles_deferred},
@@ -98,7 +98,7 @@ impl Externals {
 }
 
 /// What a build did.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct BuildReport {
     /// Files walked.
     pub files: usize,
@@ -145,6 +145,16 @@ pub struct BuildReport {
     /// respected, sorted; [`crate::walk::Walk::links`]): entries of the
     /// tree that are no files of it.
     pub walked_links: Vec<String>,
+    /// Background cache writes the build left running. Waiting on them (or
+    /// dropping the report) waits for them.
+    pub writes: CacheWrites,
+}
+
+impl BuildReport {
+    /// Waits until the cache writes this build left running are on disk.
+    pub fn wait_for_writes(&mut self) {
+        self.writes.wait();
+    }
 }
 
 /// The build identity, part of the options digest and of packed graphs: turbo's
@@ -750,7 +760,7 @@ fn put_str(b: &mut Vec<u8>, s: &str) {
 // Invariant: a fixed-width range of the slice converts to an array of that width.
 #[allow(clippy::expect_used)]
 fn read_obs_cache(
-    out: &Path,
+    cache_dir: &Path,
     token: u128,
     walk: (Option<u128>, Option<u128>, &[String]),
 ) -> (
@@ -762,7 +772,7 @@ fn read_obs_cache(
     let (unchanged, prev, walk_changed) = walk;
     let mut m = HashMap::new();
     let mut l = Listings::default();
-    let Ok(b) = std::fs::read(crate::cache_dir(out).join(crate::cache_file::OBS)) else {
+    let Ok(b) = std::fs::read(cache_dir.join(crate::cache_file::OBS)) else {
         return (m, l, None, HashMap::new());
     };
     if b.len() < 48 || &b[..8] != OBS_MAGIC || b[8..24] != token.to_le_bytes() {
@@ -870,8 +880,13 @@ fn obs_token(ws: &Workspace) -> u128 {
 /// references, and the others the build knows), stamped with the outside
 /// directories' mtimes (a listing with a directory modified since `racy` is
 /// left out, and so the shards referencing it are not reused next time).
+struct CachePaths<'a> {
+    out: &'a Path,
+    cache: &'a Path,
+}
+
 fn write_obs_cache(
-    out: &Path,
+    paths: CachePaths<'_>,
     ws: &Workspace,
     entries: &HashMap<String, TreePart>,
     dir_digests: &[(u64, u64)],
@@ -879,8 +894,9 @@ fn write_obs_cache(
     mtime: &dyn Fn(&Path) -> Option<i128>,
     racy: i128,
 ) {
-    let path = crate::cache_dir(out).join(crate::cache_file::OBS);
-    let Some(walk) = crate::walk::cache_token(out) else {
+    let CachePaths { out, cache } = paths;
+    let path = cache.join(crate::cache_file::OBS);
+    let Some(walk) = crate::walk::cache_token_in(cache) else {
         let _ = std::fs::remove_file(&path);
         return;
     };
@@ -971,7 +987,7 @@ fn write_obs_cache(
     }
     let sum = xxhash_rust::xxh3::xxh3_64(&b);
     b.extend_from_slice(&sum.to_le_bytes());
-    crate::create_cache_dir(out);
+    crate::create_cache_dir(out, cache);
     let _ = write_atomic(&path, &b);
 }
 
@@ -2205,7 +2221,9 @@ pub(crate) fn third_party_key(cx: &Cx, p: &PackageRec, obs: u128) -> String {
     h.hex()
 }
 
-/// Runs a build (see the module docs).
+/// Runs a build (see the module docs). The returned report owns the guard for
+/// the background cache write; wait for it before building the same graph
+/// directory again.
 // Invariant: every package of a batch was inserted into `per_pkg` above; it decodes what this
 // function just encoded.
 #[allow(clippy::expect_used)]
@@ -2215,12 +2233,13 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     let repo = std::fs::canonicalize(&opts.root).map_err(|e| Error::io(&opts.root, e))?;
     let repo = turborepo_trace_core::fs::normalize(&repo);
     let out = opts.out_dir(&repo);
+    let cache = opts.cache_dir.clone().unwrap_or_else(|| out.join("cache"));
     let store = out.join("store");
     // A checkout controls `.turbo/trace`: a link at it, above it, at the store or
     // at the caches must not carry the build's writes outside the repository.
     crate::real_dir(&out, Some(&repo))?;
     crate::real_dir(&store, Some(&repo))?;
-    crate::real_dir(&crate::cache_dir(&out), Some(&repo))?;
+    crate::real_dir(&cache, Some(&repo))?;
     std::fs::create_dir_all(&store).map_err(|e| Error::io(&store, e))?;
     // The graph directory by its real path, as the walk and the tracer meet it
     // below the (canonical) root: they leave it out by path.
@@ -2229,14 +2248,11 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         .unwrap_or(out);
     let store = out.join("store");
     let graph_in_tree = (out != repo && out.starts_with(&repo)).then(|| out.clone());
-    // The cache writes (obs cache) that the previous build of this graph left
-    // running land before this build reads them.
-    crate::wait_for_cache_writes_in(&out);
 
     // 1. Walk and discover.
     let start_ns = now_ns();
     mark("build: start");
-    let walk = crate::walk::walk_cached(&repo, &out, opts.threads);
+    let walk = crate::walk::walk_cached_in(&repo, &out, &cache, opts.threads);
     mark("build: walk");
     report.walk_cached = walk.unchanged.is_some();
     report.walked_links = walk.links;
@@ -2260,7 +2276,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     let make_tracer = || tracer_for(&repo, opts, langs, graph_in_tree.as_deref());
     // The task workspace (every manifest read again) right after discovery,
     // overlapping the tracer and the hash cache.
-    let manifests = crate::smallfiles::SmallFiles::for_graph(&out);
+    let manifests = crate::smallfiles::SmallFiles::for_cache_dir(&cache);
     let (((ws, task_graph), (lock_loader, locks, lock_hashes)), (hashes, tracer)) = rayon::join(
         || {
             rayon::join(
@@ -2292,7 +2308,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                 || {
                     static HASHES: Span = Span::new("setup: hash cache open");
                     let _t = HASHES.enter();
-                    HashCache::open(&crate::cache_dir(&out).join(crate::cache_file::HASHES))
+                    HashCache::open(&cache.join(crate::cache_file::HASHES))
                 },
                 || {
                     static TRACER: Span = Span::new("setup: tracer");
@@ -2325,7 +2341,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         .filter(|p| !p.starts_with(&repo))
         .collect();
     let (obs_prev, mut listings_prev, tree_changed, old_digests) = read_obs_cache(
-        &out,
+        &cache,
         obs_token(&ws),
         (walk_state.0, walk_state.1, &walk_state.2),
     );
@@ -2356,7 +2372,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     // The store's shards: the pack and its log (a pack in the pre-log location is
     // gone).
     let pack = shard::Pack::open(&store);
-    let _ = std::fs::remove_file(crate::cache_dir(&out).join(crate::cache_file::PACK));
+    let _ = std::fs::remove_file(cache.join(crate::cache_file::PACK));
     let fw_configs = crate::fw::ConfigPaths::new(
         turborepo_trace_core::Fsx::new(Arc::clone(tracer.fs_arc())),
         &repo,
@@ -3028,26 +3044,28 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     let fw_memos = fw.into_memos();
     drop(tasks);
     mark("build: task state dropped");
-    // The obs cache is written in the background (the graph load follows); the next
-    // build and the CLI wait for it (`wait_for_cache_writes`). Then the build
-    // state (dir cache, memo tables, shards) is freed there too, off the
-    // caller's critical path.
+    // The obs cache is written in the background (the graph load follows); the
+    // returned report owns the guard the caller waits on before the next build
+    // of this graph. Then the build state (dir cache, memo tables, shards) is
+    // freed there too, off the caller's critical path.
     let cx = Arc::new(cx);
     let cx2 = Arc::clone(&cx);
     report.obs_written = !obs_unchanged;
-    let obs_out = (!obs_unchanged).then(|| out.clone());
+    let obs_out = (!obs_unchanged).then(|| (out.clone(), cache.clone()));
     let deep: Arc<std::sync::Mutex<Option<DeepListings>>> = Arc::default();
     let deep2 = Arc::clone(&deep);
-    crate::spawn_cache_write(
-        &out,
+    report.writes = crate::spawn_cache_write(
         move || {
-            let Some(out) = obs_out else {
+            let Some((out, cache)) = obs_out else {
                 return;
             };
             let cx = cx2;
             let listings = cx.deep_listings();
             write_obs_cache(
-                &out,
+                CachePaths {
+                    out: &out,
+                    cache: &cache,
+                },
                 &cx.ws,
                 &cx.obs_new.lock().unwrap_or_else(|e| e.into_inner()),
                 &dir_digests,

@@ -401,9 +401,9 @@ pub fn supported() -> Result<(), Error> {
     }
 }
 
-/// The per-machine directory of the graph caches ([`host_defaults`]): the
-/// user's cache directory's `turbo/trace`, else the temporary directory's
-/// `turbo-trace`. `TURBO_TRACE_DEBUG_MACHINE_CACHE` overrides it (tests).
+/// The per-machine base directory of the graph caches: the user's cache
+/// directory's `turbo/trace`, else the temporary directory's `turbo-trace`.
+/// `TURBO_TRACE_DEBUG_MACHINE_CACHE` overrides it (tests).
 pub(crate) fn machine_cache_dir() -> PathBuf {
     if let Some(dir) =
         turborepo_trace_core::debug::var_os("MACHINE_CACHE").filter(|d| !d.is_empty())
@@ -414,14 +414,6 @@ pub(crate) fn machine_cache_dir() -> PathBuf {
         Ok(Some(dir)) => dir.as_std_path().join("turbo").join("trace"),
         _ => std::env::temp_dir().join("turbo-trace"),
     }
-}
-
-/// What every command of `turbo trace` sets first: the graph's caches in a
-/// per-machine directory, not below `.turbo/trace` (some are keyed by this
-/// machine's file stamps, and `.turbo` travels: CI caches it with
-/// `actions/cache`).
-pub(crate) fn host_defaults() {
-    turborepo_trace_store::set_machine_cache(Some(machine_cache_dir()));
 }
 
 /// `--base` and `--head` as turbo takes refs: one that git would read as an
@@ -498,6 +490,8 @@ fn product_input<'a>(
             root: Some(repo.root.as_std_path().to_path_buf()),
             graph: None,
             members: members(repo.packages),
+            cwd: Some(repo.cwd.as_std_path().to_path_buf()),
+            cache_base: Some(machine_cache_dir()),
         },
         cache_dirs: vec![repo.cache_dir.as_std_path().to_path_buf()],
         changed,
@@ -548,7 +542,6 @@ pub fn prefetch_requests(
 pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests, Error> {
     supported()?;
     check_refs(req)?;
-    host_defaults();
     if let Some(why) = unsupported_config(repo) {
         return everything(repo, req, &why);
     }
@@ -806,7 +799,6 @@ pub fn explain(
 ) -> Result<(), Error> {
     supported()?;
     check_refs(req)?;
-    host_defaults();
     if let Some(why) = unsupported_config(repo) {
         return Err(Error::Failed(format!("{why} (every test is selected)")));
     }
@@ -869,7 +861,6 @@ pub struct WhyRequest {
 pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32, Error> {
     supported()?;
     check_refs(&req.affected)?;
-    host_defaults();
     if let Some(why) = unsupported_config(repo) {
         return Err(Error::Failed(why));
     }
@@ -954,7 +945,6 @@ pub struct LintRequest {
 #[tracing::instrument(skip_all)]
 pub fn lint(repo: &Repo<'_>, req: &LintRequest, out: &mut dyn Write) -> Result<i32, Error> {
     supported()?;
-    host_defaults();
     if let Some(why) = unsupported_config(repo) {
         return Err(Error::Failed(why));
     }
@@ -968,6 +958,8 @@ pub fn lint(repo: &Repo<'_>, req: &LintRequest, out: &mut dyn Write) -> Result<i
             root: Some(repo.root.as_std_path().to_path_buf()),
             graph: None,
             members: members(repo.packages),
+            cwd: Some(repo.cwd.as_std_path().to_path_buf()),
+            cache_base: Some(machine_cache_dir()),
         },
         // Options are flags only: no baseline or configuration file is read
         // (every finding is new).

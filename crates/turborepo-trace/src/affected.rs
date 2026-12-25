@@ -271,11 +271,6 @@ impl Default for AffectedCmd {
     }
 }
 
-fn cwd() -> Result<PathBuf> {
-    let c = std::env::current_dir().context("cannot read current directory")?;
-    Ok(std::fs::canonicalize(&c).unwrap_or(c))
-}
-
 /// `p` (relative to `base`, or absolute) as a root-relative path.
 ///
 /// `base` is the working directory. When that is not inside the repository
@@ -382,11 +377,11 @@ pub(crate) struct Entries {
 pub(crate) fn collect_entries(
     g: &Graph,
     root: &Path,
+    cwd: &Path,
     globs_or_files: &[String],
     from: &[String],
     tests: &[String],
 ) -> Result<Entries> {
-    let cwd = cwd()?;
     let mut set = NodeSet::new(g.node_count());
     let mut missing = BTreeSet::new();
     let add_path = |rel: String, set: &mut NodeSet, missing: &mut BTreeSet<String>| match g
@@ -418,13 +413,13 @@ pub(crate) fn collect_entries(
         // `{a,b}` an alternation, so as a pattern the path of
         // `app/[slug]/page.test.tsx` matches nothing.
         let named = is_glob(e)
-            .then(|| rel_to_root(root, &cwd, e))
+            .then(|| rel_to_root(root, cwd, e))
             .flatten()
             .filter(|rel| g.node_by_path(rel).is_some() || root.join(rel).is_file());
         if let Some(rel) = named {
             add_path(rel, &mut set, &mut missing);
         } else if is_glob(e) {
-            let prefix = rel_to_root(root, &cwd, ".").unwrap_or_default();
+            let prefix = rel_to_root(root, cwd, ".").unwrap_or_default();
             let pat = if prefix.is_empty() || prefix == "." {
                 e.clone()
             } else {
@@ -442,7 +437,7 @@ pub(crate) fn collect_entries(
                 }
             }
         } else {
-            let rel = rel_to_root(root, &cwd, e)
+            let rel = rel_to_root(root, cwd, e)
                 .with_context(|| format!("{e} is outside the graph root {}", root.display()))?;
             add_path(rel, &mut set, &mut missing);
         }
@@ -1015,6 +1010,8 @@ type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
 /// What the evaluate stage reads.
 struct EvaluateInput<'a, 'e, 'g> {
     root: &'a Path,
+    cwd: &'a Path,
+    closed: &'a [crate::names::ClosedSpan],
     loc: &'a GraphLoc,
     graph: &'a Graph,
     view: &'a View<'g>,
@@ -1081,6 +1078,8 @@ struct EvaluateOutput {
 fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutput> {
     let EvaluateInput {
         root,
+        cwd,
+        closed,
         loc,
         graph: g,
         view: dg,
@@ -1317,7 +1316,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     let mut entries = if let Some(entries) = cargo_entries {
         entries
     } else {
-        collect_entries(g, root, &specs, entries_from, tests)?
+        collect_entries(g, root, cwd, &specs, entries_from, tests)?
     };
     let task_entries = collect_tasks(g, tasks, all_tasks)?;
     for n in task_entries.iter() {
@@ -1448,16 +1447,18 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
             .filter(|c| !steer.is_steering(&c.path))
             .cloned()
             .collect();
-        let cache_dir = turborepo_trace_store::cache_dir(&loc.resolve()?.1);
-        // No analysis closes tables yet (the cross-file binding will pass its tables
-        // here).
+        let cache_dir = g.cache_dir().map(Path::to_path_buf).unwrap_or_else(|| {
+            loc.resolve()
+                .map(|(_, out)| turborepo_trace_store::cache_dir(&out, None))
+                .unwrap_or_else(|_| PathBuf::from("cache"))
+        });
         let layer = crate::names::build(
             g,
             engine,
             root,
             &cache_dir,
             &named_changes,
-            &crate::xfile::closed_spans(),
+            closed,
             aopts.named_in_package && aopts.named_climbs_from_cwd,
         );
         let t = Instant::now();
@@ -1711,6 +1712,7 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
 /// What the select stage reads.
 struct SelectInput<'a> {
     root: &'a Path,
+    cwd: &'a Path,
     graph: &'a Graph,
     report: &'a turborepo_trace_graph::AffectedReport,
     entries: &'a Entries,
@@ -1749,6 +1751,7 @@ struct SelectOutput<'a> {
 fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
     let SelectInput {
         root,
+        cwd,
         graph: g,
         report,
         entries,
@@ -1796,7 +1799,7 @@ fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
     } else {
         let mut plain = entry_specs.to_vec();
         plain.extend(entries_opt.iter().cloned());
-        let mut selection = collect_entries(g, root, &plain, entries_from, tests)?;
+        let mut selection = collect_entries(g, root, cwd, &plain, entries_from, tests)?;
         for n in task_entries.iter() {
             selection.set.insert(n);
         }
@@ -2249,6 +2252,7 @@ struct EngineSetup {
     opts: EngineOptions,
     aopts: AffectedOptions,
     patch: turborepo_trace_graph::Patch,
+    closed: Vec<crate::names::ClosedSpan>,
     cargo_entries: Option<Entries>,
     #[cfg(feature = "rust")]
     cargo_spared: Vec<(String, Vec<NodeId>)>,
@@ -2279,7 +2283,8 @@ fn prepare_engine(
     g.set_cwd_strict(strict);
     // Working-directory-relative references resolved per test (same node ids as
     // `g`).
-    let mut patch = crate::graph::derived_patch(g, stats)?;
+    let (mut patch, closed_tables) = crate::graph::derived_patch(g, stats)?;
+    let closed = crate::xfile::closed_spans(&closed_tables);
     let cargo_entries = cargo
         .map(|plan| {
             let inventory = turborepo_trace_graph::NodeSet::from_iter_in(
@@ -2301,6 +2306,7 @@ fn prepare_engine(
         opts,
         aopts,
         patch,
+        closed,
         cargo_entries,
         #[cfg(feature = "rust")]
         cargo_spared,
@@ -2361,7 +2367,7 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
     if !explicit && git.is_none() {
         bail!("no changes: pass --changed, --changed-from or --since");
     }
-    let cwd = cwd()?;
+    let cwd = cmd.loc.working_dir(&root);
 
     // 2. Graph (refreshed while git computes the tracked diff), then the changes
     //    stage.
@@ -2422,6 +2428,7 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
         opts,
         aopts,
         patch,
+        closed,
         cargo_entries,
         #[cfg(feature = "rust")]
         cargo_spared,
@@ -2474,6 +2481,8 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
         lock_elapsed,
     } = evaluate(EvaluateInput {
         root: &root,
+        cwd: &cwd,
+        closed: &closed,
         loc: &cmd.loc,
         graph: &g,
         view: &dg,
@@ -2611,6 +2620,7 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
 
     let selection = select(SelectInput {
         root: &root,
+        cwd: &cwd,
         graph: &g,
         report: &report,
         entries: &entries,
@@ -2754,7 +2764,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
     if !explicit && git.is_none() {
         bail!("no changes: pass --changed, --changed-from or --since");
     }
-    let cwd = cwd()?;
+    let cwd = loc.working_dir(&root);
 
     let OpenedGraph {
         graph: mut g,
@@ -2793,6 +2803,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
         opts,
         aopts,
         patch,
+        closed,
         cargo_entries,
         #[cfg(feature = "rust")]
         cargo_spared,
@@ -2833,6 +2844,8 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
         ..
     } = evaluate(EvaluateInput {
         root: &root,
+        cwd: &cwd,
+        closed: &closed,
         loc: &loc,
         graph: &g,
         view: &dg,
@@ -2879,6 +2892,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
     let missing_verdict = Some(Verdict::Affected);
     let selection = select(SelectInput {
         root: &root,
+        cwd: &cwd,
         graph: &g,
         report: &report,
         entries: &entries,

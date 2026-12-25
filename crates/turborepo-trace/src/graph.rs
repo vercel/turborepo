@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use turborepo_trace_graph::GraphView;
-use turborepo_trace_store::{Externals, Graph, GraphOptions, Manifest};
+use turborepo_trace_store::{ClosedTable, Externals, Graph, GraphOptions, Manifest};
 
 use crate::{ExitCode, langs};
 
@@ -24,6 +24,12 @@ pub struct GraphLoc {
     /// Which directories are the JavaScript workspace members (default: none;
     /// `turbo trace`: Turborepo's package graph).
     pub members: turborepo_trace_store::workspace::Members,
+    /// Working directory of the request: relative `root` and `graph` paths are
+    /// relative to it. `None`: relative paths need a root or a manifest.
+    pub cwd: Option<PathBuf>,
+    /// Per-machine cache base, if the host keeps graph caches outside the graph
+    /// directory (see [`turborepo_trace_store::cache_dir`]).
+    pub cache_base: Option<PathBuf>,
 }
 
 /// Build options.
@@ -90,34 +96,69 @@ pub struct BuildCmd {
 impl GraphLoc {
     /// `(root, graph dir)`, both absolute.
     pub(crate) fn resolve(&self) -> Result<(PathBuf, PathBuf)> {
-        let cwd = std::env::current_dir().context("cannot read current directory")?;
-        let abs = |p: &Path| turborepo_trace_core::fs::normalize(&cwd.join(p));
+        let abs = |p: &Path| -> Result<PathBuf> {
+            if p.is_absolute() {
+                Ok(turborepo_trace_core::fs::normalize(p))
+            } else {
+                let cwd = self
+                    .cwd
+                    .as_deref()
+                    .context("relative path without a working directory")?;
+                Ok(turborepo_trace_core::fs::normalize(&cwd.join(p)))
+            }
+        };
         match (&self.root, &self.graph) {
-            (Some(r), Some(g)) => Ok((abs(r), abs(g))),
-            (Some(r), None) => Ok((
-                abs(r),
-                abs(r).join(turborepo_trace_store::DEFAULT_GRAPH_PATH),
-            )),
+            (Some(r), Some(g)) => Ok((abs(r)?, abs(g)?)),
+            (Some(r), None) => {
+                let r = abs(r)?;
+                Ok((r.clone(), r.join(turborepo_trace_store::DEFAULT_GRAPH_PATH)))
+            }
             (None, Some(g)) => {
-                let g = abs(g);
-                let root = Manifest::read(&g)
-                    .map(|m| PathBuf::from(m.root))
-                    .unwrap_or_else(|| cwd.clone());
+                let g = abs(g)?;
+                let root = match Manifest::read(&g).map(|m| PathBuf::from(m.root)) {
+                    Some(root) => root,
+                    None => self
+                        .cwd
+                        .as_deref()
+                        .map(turborepo_trace_core::fs::normalize)
+                        .context("no graph root and no working directory in the request")?,
+                };
                 Ok((root, g))
             }
-            (None, None) => Ok((
-                cwd.clone(),
-                cwd.join(turborepo_trace_store::DEFAULT_GRAPH_PATH),
-            )),
+            (None, None) => {
+                let cwd = self
+                    .cwd
+                    .as_deref()
+                    .map(turborepo_trace_core::fs::normalize)
+                    .context("no working directory in the request")?;
+                Ok((
+                    cwd.clone(),
+                    cwd.join(turborepo_trace_store::DEFAULT_GRAPH_PATH),
+                ))
+            }
         }
+    }
+
+    /// The request's working directory, canonicalized when it exists; the
+    /// repository root when the request names none.
+    pub(crate) fn working_dir(&self, root: &Path) -> PathBuf {
+        let cwd = match &self.cwd {
+            Some(c) if c.is_absolute() => c.clone(),
+            Some(c) => turborepo_trace_core::fs::normalize(&root.join(c)),
+            None => return root.to_path_buf(),
+        };
+        std::fs::canonicalize(&cwd)
+            .map(|c| turborepo_trace_core::fs::normalize(&c))
+            .unwrap_or_else(|_| turborepo_trace_core::fs::normalize(&cwd))
     }
 }
 
 impl BuildOpts {
-    fn graph_options(&self, root: &Path, out: &Path) -> GraphOptions {
+    fn graph_options(&self, root: &Path, out: &Path, cache_dir: Option<&Path>) -> GraphOptions {
         GraphOptions {
             root: root.to_path_buf(),
             out: Some(out.to_path_buf()),
+            cache_dir: cache_dir.map(Path::to_path_buf),
             externals: match self.externals {
                 GraphExternals::Stop => Externals::Opaque,
                 GraphExternals::Follow => Externals::Follow,
@@ -135,12 +176,13 @@ impl BuildOpts {
 }
 
 /// The options a stored graph was built with, for refreshes.
-pub(crate) fn stored_options(root: &Path, out: &Path) -> GraphOptions {
+pub(crate) fn stored_options(root: &Path, out: &Path, cache_dir: Option<&Path>) -> GraphOptions {
     match Manifest::read(out) {
-        Some(m) => graph_options(root, out, &m.options),
+        Some(m) => graph_options(root, out, &m.options, cache_dir),
         None => GraphOptions {
             root: root.to_path_buf(),
             out: Some(out.to_path_buf()),
+            cache_dir: cache_dir.map(Path::to_path_buf),
             ..Default::default()
         },
     }
@@ -151,10 +193,12 @@ pub(crate) fn graph_options(
     root: &Path,
     out: &Path,
     m: &turborepo_trace_store::manifest::ManifestOptions,
+    cache_dir: Option<&Path>,
 ) -> GraphOptions {
     GraphOptions {
         root: root.to_path_buf(),
         out: Some(out.to_path_buf()),
+        cache_dir: cache_dir.map(Path::to_path_buf),
         externals: if m.externals == "follow" {
             Externals::Follow
         } else {
@@ -179,7 +223,8 @@ pub(crate) fn graph_options(
 /// only when there is something to reclaim.
 pub fn evict_graph(root: &Path, max_age: Option<std::time::Duration>, max_size: Option<u64>) {
     let out = root.join(turborepo_trace_store::DEFAULT_GRAPH_PATH);
-    let _ = turborepo_trace_store::evict(&out, max_age, max_size);
+    let cache = turborepo_trace_store::cache_dir(&out, Some(&crate::api::machine_cache_dir()));
+    let _ = turborepo_trace_store::evict_in(&out, &cache, max_age, max_size);
 }
 
 fn print_report(r: &turborepo_trace_store::BuildReport, out: &Path) {
@@ -255,13 +300,16 @@ pub(crate) fn open(loc: &GraphLoc, no_refresh: bool, stats: bool) -> Result<Grap
 /// to their suppliers (`crate::xfile`; `TURBO_TRACE_DEBUG_BIND=0` turns that
 /// off).
 pub(crate) fn derived(g: &Graph, stats: bool) -> Result<turborepo_trace_graph::Patched<'_, Graph>> {
-    Ok(turborepo_trace_graph::Patched::new(
-        g,
-        derived_patch(g, stats)?,
-    ))
+    let (patch, _) = derived_patch(g, stats)?;
+    Ok(turborepo_trace_graph::Patched::new(g, patch))
 }
 
-pub(crate) fn derived_patch(g: &Graph, stats: bool) -> Result<turborepo_trace_graph::Patch> {
+/// The derived patch and the closed tables binding returned for the string
+/// scan ([`crate::names::ClosedSpan`]).
+pub(crate) fn derived_patch(
+    g: &Graph,
+    stats: bool,
+) -> Result<(turborepo_trace_graph::Patch, Vec<ClosedTable>)> {
     let t = Instant::now();
     let hints_path = turborepo_trace_core::debug::var_os("HINTS")
         .filter(|p| !p.is_empty())
@@ -318,11 +366,13 @@ pub(crate) fn derived_patch(g: &Graph, stats: bool) -> Result<turborepo_trace_gr
         );
     }
     // Values that other files supply (cross-file binding): dependencies of the
-    // suppliers.
+    // suppliers, and the tables binding closed.
+    let mut tables = Vec::new();
     let patch = {
         let mut patch = patch;
         if cwd && let Some(bound) = crate::xfile::patch(g, &patch, stats) {
-            patch.merge(bound);
+            patch.merge(bound.patch);
+            tables = bound.tables;
         }
         patch
     };
@@ -337,7 +387,7 @@ pub(crate) fn derived_patch(g: &Graph, stats: bool) -> Result<turborepo_trace_gr
             t.elapsed().as_secs_f64() * 1e3
         );
     }
-    Ok(patch)
+    Ok((patch, tables))
 }
 
 /// The open-graph stage: builds or refreshes the stored graph, unless
@@ -349,12 +399,13 @@ pub(crate) fn open_graph(input: OpenGraph<'_>) -> Result<OpenedGraph> {
         stats,
     } = input;
     let (root, out) = loc.resolve()?;
+    let cache = turborepo_trace_store::cache_dir(&out, loc.cache_base.as_deref());
     let mut report = None;
     if !no_refresh {
         let t = Instant::now();
         let opts = GraphOptions {
             members: loc.members.clone(),
-            ..stored_options(&root, &out)
+            ..stored_options(&root, &out, Some(&cache))
         };
         // The language flags of the last `graph build` (their digest is part of the
         // options digest: different flags would rebuild every shard).
@@ -367,7 +418,7 @@ pub(crate) fn open_graph(input: OpenGraph<'_>) -> Result<OpenedGraph> {
         report = Some(r);
     }
     let t = Instant::now();
-    let g = Graph::open(&out)?;
+    let g = Graph::open_with_cache(&out, &cache)?;
     if stats {
         let s = g.load_stats();
         turborepo_stdio::stderrln!(
@@ -396,17 +447,18 @@ pub(crate) fn open_graph(input: OpenGraph<'_>) -> Result<OpenedGraph> {
 /// `graph build`.
 pub(crate) fn cmd_build(b: BuildCmd, out: &mut dyn Write) -> Result<ExitCode> {
     let (root, dir) = b.loc.resolve()?;
+    let cache = turborepo_trace_store::cache_dir(&dir, b.loc.cache_base.as_deref());
     let r = turborepo_trace_store::build(
         &GraphOptions {
             members: b.loc.members.clone(),
-            ..b.opts.graph_options(&root, &dir)
+            ..b.opts.graph_options(&root, &dir, Some(&cache))
         },
         &langs::all(&b.opts.lang),
     )?;
     turborepo_trace_core::timing::mark("graph: build returned (its locals dropped)");
     b.opts
         .lang
-        .save(&dir)
+        .save(&dir, &b.loc.working_dir(&root))
         .with_context(|| format!("writing {}", dir.join(langs::LangArgs::FILE).display()))?;
     if b.json {
         let v = serde_json::json!({
@@ -486,6 +538,8 @@ mod tests {
             root: Some(root),
             graph: None,
             members: Default::default(),
+            cwd: None,
+            cache_base: None,
         };
 
         let refreshed = open_graph(OpenGraph {
@@ -514,6 +568,5 @@ mod tests {
             paths(&open(&loc, true, false).unwrap()),
             paths(&stored.graph)
         );
-        turborepo_trace_store::wait_for_cache_writes();
     }
 }

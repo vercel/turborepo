@@ -88,9 +88,9 @@ impl LangArgs {
     /// directory.
     pub const FILE: &str = "lang-args.json";
 
-    /// These arguments with paths made absolute (against the current
-    /// directory).
-    pub fn absolutized(&self) -> LangArgs {
+    /// These arguments with paths made absolute against `cwd`.
+    pub fn absolutized(&self, cwd: &std::path::Path) -> LangArgs {
+        let absolute = |p: &PathBuf| turborepo_trace_core::fs::normalize(&cwd.join(p));
         LangArgs {
             python_path: self.python_path.iter().map(absolute).collect(),
             venv: self.venv.as_ref().map(absolute),
@@ -98,9 +98,11 @@ impl LangArgs {
         }
     }
 
-    /// Records the arguments (absolutized) below the graph directory `dir`.
-    pub fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        let json = serde_json::to_vec_pretty(&self.absolutized()).map_err(std::io::Error::other)?;
+    /// Records the arguments (absolutized against `cwd`) below the graph
+    /// directory `dir`.
+    pub fn save(&self, dir: &std::path::Path, cwd: &std::path::Path) -> std::io::Result<()> {
+        let json =
+            serde_json::to_vec_pretty(&self.absolutized(cwd)).map_err(std::io::Error::other)?;
         // Left alone when it already says the same: a refresh that changes nothing
         // writes nothing below the graph directory.
         turborepo_trace_store::write_if_changed(&dir.join(Self::FILE), &json).map(|_| ())
@@ -112,13 +114,6 @@ impl LangArgs {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
-    }
-}
-
-fn absolute(p: &PathBuf) -> PathBuf {
-    match std::env::current_dir() {
-        Ok(cwd) => turborepo_trace_core::fs::normalize(&cwd.join(p)),
-        Err(_) => p.clone(),
     }
 }
 
