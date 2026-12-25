@@ -205,6 +205,10 @@ impl UnitGraph {
 }
 
 pub(crate) struct TestPlan {
+    // Cargo preserves the spelling of --manifest-path in its unit paths.
+    // The trace canonicalizes the checkout, adding a verbatim prefix on Windows.
+    #[cfg(feature = "rust")]
+    cargo_root: PathBuf,
     #[cfg(feature = "rust")]
     graph: UnitGraph,
     #[cfg(feature = "rust")]
@@ -310,6 +314,8 @@ impl TestPlan {
             }
         }
         Ok(Self {
+            #[cfg(feature = "rust")]
+            cargo_root: root.to_owned(),
             #[cfg(feature = "rust")]
             graph,
             #[cfg(feature = "rust")]
