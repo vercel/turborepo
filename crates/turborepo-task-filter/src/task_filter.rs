@@ -22,9 +22,10 @@ use turborepo_repository::{
     change_mapper::LockfileContents,
     package_graph::{PackageGraph, PackageName},
 };
-use turborepo_scope::{ChangedFilesDetector, TargetSelector, target_selector::GitRange};
+use turborepo_scope::{
+    ChangedFilesDetector, PackageMatcher, TargetSelector, target_selector::GitRange,
+};
 use turborepo_task_id::TaskId;
-use wax::Program;
 
 use crate::{Engine, TaskNode, task_has_command};
 
@@ -326,7 +327,8 @@ fn resolve_base_tasks(
     repo_root: &AbsoluteSystemPath,
     context: &TaskSelectorContext<'_>,
 ) -> Result<HashSet<TaskId<'static>>, crate::Error> {
-    let tasks_from_packages = resolve_name_and_dir(engine, selector, pkg_dep_graph, context);
+    let tasks_from_packages =
+        resolve_name_and_dir(engine, selector, pkg_dep_graph, repo_root, context)?;
     let tasks_from_git_range = resolve_git_range(
         engine,
         selector,
@@ -353,16 +355,18 @@ fn resolve_name_and_dir(
     engine: &Engine,
     selector: &TargetSelector,
     pkg_dep_graph: &PackageGraph,
+    repo_root: &AbsoluteSystemPath,
     context: &TaskSelectorContext<'_>,
-) -> Option<HashSet<TaskId<'static>>> {
+) -> Result<Option<HashSet<TaskId<'static>>>, crate::Error> {
     let has_name = !selector.name_pattern.is_empty();
     let has_dir = selector.parent_dir.is_some();
 
     if !has_name && !has_dir && selector.tag.is_none() {
-        return None;
+        return Ok(None);
     }
 
-    let matching_packages = find_matching_packages(selector, pkg_dep_graph);
+    let matching_packages =
+        PackageMatcher::new(selector, pkg_dep_graph, repo_root)?.matching_packages();
     let mut tasks = engine.task_ids_for_packages(&matching_packages);
     if let Some(tag) = &selector.tag {
         tasks.retain(|task| {
@@ -372,50 +376,7 @@ fn resolve_name_and_dir(
                     .is_some_and(|def| def.tags.contains(tag))
         });
     }
-    Some(tasks)
-}
-
-/// Finds packages matching a selector's name pattern and/or directory.
-fn find_matching_packages(
-    selector: &TargetSelector,
-    pkg_dep_graph: &PackageGraph,
-) -> HashSet<PackageName> {
-    let mut packages: HashSet<PackageName> = HashSet::new();
-
-    // Directory matching
-    if let Some(parent_dir) = &selector.parent_dir {
-        let parent_dir_unix = parent_dir.to_unix();
-        if let Ok(globber) = wax::Glob::new(parent_dir_unix.as_str()) {
-            if parent_dir.as_str() == "." {
-                packages.insert(PackageName::Root);
-            } else {
-                for (name, directory) in pkg_dep_graph.package_scope_directories() {
-                    if globber.is_match(directory.as_path()) {
-                        packages.insert(name);
-                    }
-                }
-            }
-        }
-    } else {
-        // Root is also a Turbo task namespace even when there is no root
-        // JavaScript package. Keep it available for name matching without
-        // pretending that it owns the repository directory.
-        packages.insert(PackageName::Root);
-        packages.extend(
-            pkg_dep_graph
-                .package_scope_directories()
-                .map(|(name, _)| name),
-        );
-    }
-
-    // Name pattern matching
-    if !selector.name_pattern.is_empty()
-        && let Ok(matcher) = turborepo_scope::simple_glob::SimpleGlob::new(&selector.name_pattern)
-    {
-        packages.retain(matcher.package_matcher(pkg_dep_graph));
-    }
-
-    packages
+    Ok(Some(tasks))
 }
 
 /// Matches tasks by git range using task-level input matching.
@@ -479,7 +440,8 @@ fn resolve_match_dependencies(
 
     // Find all tasks in the named packages
     let mut package_tasks =
-        resolve_name_and_dir(engine, selector, pkg_dep_graph, context).unwrap_or_default();
+        resolve_name_and_dir(engine, selector, pkg_dep_graph, repo_root, context)?
+            .unwrap_or_default();
     if let Some(entrypoints) = entrypoints {
         package_tasks.retain(|task| entrypoints.contains(task));
     }
@@ -760,6 +722,7 @@ mod tests {
         let mut pkgs = HashMap::new();
         for name in packages {
             let path = repo_root.join_components(&["packages", name, "package.json"]);
+            path.ensure_dir().unwrap();
             let pkg = PackageJson {
                 name: Some(turborepo_errors::Spanned::new(name.to_string())),
                 ..Default::default()
@@ -1089,6 +1052,7 @@ version = "0.1.0""#
                 ))
                 .unwrap();
         }
+        root.join_component("js").create_dir_all().unwrap();
         let graph = PackageGraph::builder(root, PackageJson::default())
             .with_package_discovery(MockDiscovery)
             .with_package_jsons(Some(HashMap::from([(
@@ -1142,35 +1106,114 @@ version = "0.1.0""#
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let pkg_graph = make_pkg_graph(root, &["web", "api"]).await;
 
-        let packages = super::find_matching_packages(
+        let packages = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
                 parent_dir: Some(AnchoredSystemPathBuf::from_raw("packages/*").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
-        );
+            root,
+        )
+        .unwrap()
+        .matching_packages();
         assert_eq!(
             packages,
             HashSet::from([PackageName::from("web"), PackageName::from("api")])
         );
 
-        let root_directory = super::find_matching_packages(
+        let root_directory = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
                 parent_dir: Some(AnchoredSystemPathBuf::from_raw(".").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
-        );
+            root,
+        )
+        .unwrap()
+        .matching_packages();
         assert_eq!(root_directory, HashSet::from([PackageName::Root]));
 
-        let root_namespace = super::find_matching_packages(
+        let root_namespace = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
                 name_pattern: "//".to_string(),
                 ..Default::default()
             },
             &pkg_graph,
-        );
+            root,
+        )
+        .unwrap()
+        .matching_packages();
         assert_eq!(root_namespace, HashSet::from([PackageName::Root]));
+    }
+
+    #[tokio::test]
+    async fn invalid_filters_report_the_shared_scope_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["web", "api"]).await;
+        let task = TaskId::new("web", "build");
+        let run = |selector: TargetSelector| {
+            super::filter_engine_to_tasks(
+                make_engine(&[(task.clone(), TaskDefinition::default())], &[]),
+                &[selector],
+                None,
+                &pkg_graph,
+                &fixed_changed_files(&[]),
+                root,
+                &[],
+            )
+        };
+
+        let error = run(TargetSelector {
+            parent_dir: Some(AnchoredSystemPathBuf::from_raw("packages/[").unwrap()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Scope(error)
+                    if matches!(
+                        error.as_ref(),
+                        turborepo_scope::ResolutionError::InvalidDirectoryGlob { .. }
+                    )
+            ),
+            "{error}"
+        );
+
+        let error = run(TargetSelector {
+            parent_dir: Some(AnchoredSystemPathBuf::from_raw("missing/*").unwrap()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Scope(error)
+                    if matches!(
+                        error.as_ref(),
+                        turborepo_scope::ResolutionError::DirectoryDoesNotExist(_)
+                    )
+            ),
+            "{error}"
+        );
+
+        let error = run(TargetSelector {
+            name_pattern: "web(*".to_string(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Scope(error)
+                    if matches!(
+                        error.as_ref(),
+                        turborepo_scope::ResolutionError::InvalidRegex(_)
+                    )
+            ),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1186,26 +1229,32 @@ version = "0.1.0""#
 
         assert!(!pkg_graph.has_root_javascript_scope());
 
-        let root_directory = super::find_matching_packages(
+        let root_directory = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
                 parent_dir: Some(AnchoredSystemPathBuf::from_raw(".").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
-        );
+            root,
+        )
+        .unwrap()
+        .matching_packages();
         assert_eq!(
             root_directory,
             HashSet::from([PackageName::Root]),
             "{{.}} selects the root Turbo namespace without a root package"
         );
 
-        let root_namespace = super::find_matching_packages(
+        let root_namespace = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
                 name_pattern: "//".to_string(),
                 ..Default::default()
             },
             &pkg_graph,
-        );
+            root,
+        )
+        .unwrap()
+        .matching_packages();
         assert_eq!(
             root_namespace,
             HashSet::from([PackageName::Root]),
