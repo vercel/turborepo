@@ -370,7 +370,6 @@ mod tests {
     };
 
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
-    use turborepo_engine::Building;
     use turborepo_query_api::{AffectedPackagesError, BoundariesFuture};
     use turborepo_repository::{
         change_mapper::{
@@ -386,6 +385,7 @@ mod tests {
     use turborepo_run_context::Workspace;
     use turborepo_scm::SCM;
     use turborepo_style::ColorConfig;
+    use turborepo_task_graph::Building;
     use turborepo_task_id::TaskId;
     use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
     use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputs};
@@ -420,16 +420,16 @@ mod tests {
 
     fn make_engine(
         tasks: &[(TaskId<'static>, TaskDefinition)],
-    ) -> turborepo_engine::Engine<turborepo_engine::Built, TaskDefinition> {
+    ) -> turborepo_task_graph::TaskGraph<turborepo_task_graph::Built, TaskDefinition> {
         make_engine_with_edges(tasks, &[])
     }
 
     fn make_engine_with_edges(
         tasks: &[(TaskId<'static>, TaskDefinition)],
         edges: &[(TaskId<'static>, TaskId<'static>)],
-    ) -> turborepo_engine::Engine<turborepo_engine::Built, TaskDefinition> {
-        let mut engine: turborepo_engine::Engine<Building, TaskDefinition> =
-            turborepo_engine::Engine::new();
+    ) -> turborepo_task_graph::TaskGraph<turborepo_task_graph::Built, TaskDefinition> {
+        let mut engine: turborepo_task_graph::TaskGraph<Building, TaskDefinition> =
+            turborepo_task_graph::TaskGraph::new();
         for (task_id, def) in tasks {
             engine.get_index(task_id);
             engine.add_definition(task_id.clone(), def.clone());
@@ -471,19 +471,19 @@ mod tests {
     }
 
     fn query_task_nodes<'a>(
-        nodes: impl IntoIterator<Item = &'a turborepo_engine::TaskNode>,
+        nodes: impl IntoIterator<Item = &'a turborepo_task_graph::TaskNode>,
     ) -> Vec<QueryTaskId> {
         nodes
             .into_iter()
             .filter_map(|node| match node {
-                turborepo_engine::TaskNode::Root => None,
-                turborepo_engine::TaskNode::Task(task_id) => Some(query_task_id(task_id)),
+                turborepo_task_graph::TaskNode::Root => None,
+                turborepo_task_graph::TaskNode::Task(task_id) => Some(query_task_id(task_id)),
             })
             .collect()
     }
 
     struct MockQueryRun {
-        engine: turborepo_engine::Engine<turborepo_engine::Built, TaskDefinition>,
+        engine: turborepo_task_graph::TaskGraph<turborepo_task_graph::Built, TaskDefinition>,
         workspace: Workspace,
         affected_packages: HashMap<PackageName, PackageInclusionReason>,
         changed_files: HashSet<AnchoredSystemPathBuf>,
@@ -605,7 +605,7 @@ mod tests {
             &self,
             changed_files: &turborepo_types::TaskInputChanges,
         ) -> Result<HashMap<QueryTaskId, String>, AffectedPackagesError> {
-            turborepo_engine::match_tasks_against_changed_files(
+            turborepo_task_graph::match_tasks_against_changed_files(
                 &self.engine,
                 self.workspace.pkg_dep_graph(),
                 changed_files,

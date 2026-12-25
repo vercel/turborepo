@@ -66,7 +66,7 @@ impl TestPlan {
         let dir = tmp.path().canonicalize().ok()?;
         let old = UnitGraph::load(root, &dir.join("Cargo.toml"), &self.probe_env).ok()?;
         let before = old.by_root(&dir)?;
-        let after = self.graph.by_root(root)?;
+        let after = self.graph.by_root(&self.cargo_root)?;
         Some(
             after
                 .into_iter()

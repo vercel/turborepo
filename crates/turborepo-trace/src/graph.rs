@@ -214,10 +214,34 @@ fn print_report(r: &turborepo_trace_store::BuildReport, out: &Path) {
     );
 }
 
-/// Builds or refreshes the graph, unless `no_refresh` (then it must exist), and
-/// opens it.
+/// What the open-graph stage reads: where the graph lives, whether to refresh
+/// it, and whether to print timings.
+pub(crate) struct OpenGraph<'a> {
+    /// Where the graph lives.
+    pub(crate) loc: &'a GraphLoc,
+    /// Use the stored graph as is, without refreshing it.
+    pub(crate) no_refresh: bool,
+    /// Print timings to stderr.
+    pub(crate) stats: bool,
+}
+
+/// What the open-graph stage produces: the composed graph and the refresh
+/// report (`None` with `no_refresh`).
+pub(crate) struct OpenedGraph {
+    /// The composed graph.
+    pub(crate) graph: Graph,
+    /// What refreshing the graph reported (`None` with `no_refresh`).
+    pub(crate) report: Option<turborepo_trace_store::BuildReport>,
+}
+
+/// The graph alone ([`open_graph`] without the refresh report).
 pub(crate) fn open(loc: &GraphLoc, no_refresh: bool, stats: bool) -> Result<Graph> {
-    Ok(open_report(loc, no_refresh, stats)?.0)
+    let opened = open_graph(OpenGraph {
+        loc,
+        no_refresh,
+        stats,
+    })?;
+    Ok(opened.graph)
 }
 
 /// `g` with the facts derived from the composed graph applied:
@@ -316,12 +340,14 @@ pub(crate) fn derived_patch(g: &Graph, stats: bool) -> Result<turborepo_trace_gr
     Ok(patch)
 }
 
-/// [`open`], also returning the refresh report (`None` with `no_refresh`).
-pub(crate) fn open_report(
-    loc: &GraphLoc,
-    no_refresh: bool,
-    stats: bool,
-) -> Result<(Graph, Option<turborepo_trace_store::BuildReport>)> {
+/// The open-graph stage: builds or refreshes the stored graph, unless
+/// `no_refresh` (then it must exist), and composes it.
+pub(crate) fn open_graph(input: OpenGraph<'_>) -> Result<OpenedGraph> {
+    let OpenGraph {
+        loc,
+        no_refresh,
+        stats,
+    } = input;
     let (root, out) = loc.resolve()?;
     let mut report = None;
     if !no_refresh {
@@ -364,7 +390,7 @@ pub(crate) fn open_report(
             }
         );
     }
-    Ok((g, report))
+    Ok(OpenedGraph { graph: g, report })
 }
 
 /// `graph build`.
@@ -416,4 +442,78 @@ pub(crate) fn cmd_build(b: BuildCmd, out: &mut dyn Write) -> Result<ExitCode> {
         print_report(&r, &dir);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use turborepo_trace_graph::{GraphView, NodeId};
+
+    use super::*;
+
+    fn write(root: &Path, rel: &str, content: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+
+    fn paths(g: &Graph) -> Vec<&str> {
+        let mut paths: Vec<&str> = (0..g.node_count())
+            .map(NodeId)
+            .filter(|&n| !g.is_external(n))
+            .map(|n| g.path(n))
+            .collect();
+        paths.sort_unstable();
+        paths
+    }
+
+    /// The open-graph stage's policy: a refresh and a read of the stored graph
+    /// compose the same graph, and only the refresh reports what it built.
+    #[test]
+    fn open_graph_refresh_and_stored_read_agree() {
+        let d = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(d.path()).unwrap();
+        write(&root, "package.json", r#"{"name":"r","version":"1.0.0"}"#);
+        write(&root, "jest.config.js", "module.exports = {};\n");
+        write(&root, "src/lib.js", "module.exports = 1;\n");
+        write(
+            &root,
+            "src/a.test.js",
+            "require('./lib');\ntest('a', () => {});\n",
+        );
+        let loc = GraphLoc {
+            root: Some(root),
+            graph: None,
+            members: Default::default(),
+        };
+
+        let refreshed = open_graph(OpenGraph {
+            loc: &loc,
+            no_refresh: false,
+            stats: false,
+        })
+        .unwrap();
+        assert!(
+            refreshed.report.is_some(),
+            "a refresh reports what it built"
+        );
+        let stored = open_graph(OpenGraph {
+            loc: &loc,
+            no_refresh: true,
+            stats: false,
+        })
+        .unwrap();
+        assert!(
+            stored.report.is_none(),
+            "the stored graph is read without a refresh report"
+        );
+        assert_eq!(paths(&refreshed.graph), paths(&stored.graph));
+        assert!(paths(&stored.graph).contains(&"src/a.test.js"));
+        assert_eq!(
+            paths(&open(&loc, true, false).unwrap()),
+            paths(&stored.graph)
+        );
+        turborepo_trace_store::wait_for_cache_writes();
+    }
 }

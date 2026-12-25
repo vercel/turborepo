@@ -1,9 +1,9 @@
 use miette::Diagnostic;
 use thiserror::Error;
-use turborepo_engine::{BuilderError, GraphVisualizerError, ValidateError};
 use turborepo_repository::package_graph;
 use turborepo_scope::filter::ResolutionError;
 use turborepo_task_executor::VisitorError;
+use turborepo_task_graph::{BuilderError, GraphVisualizerError, ValidateError};
 use turborepo_task_hash::{Error as TaskHashError, global_hash};
 use turborepo_tui as tui;
 

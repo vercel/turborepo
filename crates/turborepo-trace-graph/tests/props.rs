@@ -8,9 +8,10 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use proptest::prelude::*;
+use turborepo_trace_core::glob::Glob;
 use turborepo_trace_graph::{
     AffectedOptions, ChangeKind, ChangeSet, EdgeSpec, Engine, GraphView, MemGraph, NodeId, NodeSet,
-    Policy, RefFlags, RefKind, UncertaintyKind, Verdict, glob::Glob,
+    Policy, RefFlags, RefKind, UncertaintyKind, Verdict,
 };
 
 const DIRS: [&str; 4] = ["", "a", "a/b", "c"];

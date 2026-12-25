@@ -35,7 +35,7 @@ use std::{
 };
 
 use turborepo_trace_core::{
-    UncertaintyKind,
+    Fsx, UncertaintyKind,
     fsx::{self, PathFsx},
 };
 use turborepo_trace_lang_js::{
@@ -161,12 +161,12 @@ impl Framework for Vitest {
         CONFIG_NAMES
     }
 
-    fn is_config_file(&self, path: &Path) -> bool {
+    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         CONFIG_NAMES.contains(&name) || WORKSPACE_NAMES.contains(&name)
     }
 
-    fn discover(&self, root: &Path) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut visit = |d: &Path| {
             if let Some(w) = fsx::first_existing(d, WORKSPACE_NAMES) {
@@ -183,7 +183,7 @@ impl Framework for Vitest {
         out
     }
 
-    fn config_for(&self, test: &Path) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
         let mut d = test.parent();
         while let Some(dir) = d {
             if let Some(c) = fsx::first_existing(dir, CONFIG_NAMES) {
@@ -194,7 +194,7 @@ impl Framework for Vitest {
         None
     }
 
-    fn load(&self, config: &Path) -> FrameworkInputs {
+    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
         load_config(config)
     }
 
@@ -204,8 +204,9 @@ impl Framework for Vitest {
         test: &Path,
         src: &[u8],
         resolver: &dyn ModuleResolver,
+        fs: &Fsx,
     ) -> TestInputs {
-        self.test_inputs_scanned(project, test, src, resolver, None)
+        self.test_inputs_scanned(project, test, src, resolver, None, fs)
     }
 
     fn test_inputs_scanned(
@@ -215,6 +216,7 @@ impl Framework for Vitest {
         src: &[u8],
         resolver: &dyn ModuleResolver,
         mocks: Option<&crate::mocks::MockScan>,
+        _fs: &Fsx,
     ) -> TestInputs {
         let dialect = Dialect::from_path(test);
         let scanned = scan::scan(src, dialect, &["vi"], "vitest-environment");

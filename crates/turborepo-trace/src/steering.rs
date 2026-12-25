@@ -35,9 +35,10 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use turborepo_trace_core::glob::Glob;
 use turborepo_trace_graph::{
     AffectedOptions, AffectedReport, Cause, Change, ChangeKind, EdgeFilter, Engine, EntryResult,
-    GraphView, NodeId, NodeSet, Policy, UncertainSite, Verdict, glob::Glob,
+    GraphView, NodeId, NodeSet, Policy, UncertainSite, Verdict,
 };
 use turborepo_trace_store::Graph;
 
@@ -115,7 +116,7 @@ pub fn named_dir(dir: &str, pattern: &str) -> String {
     let mut segs = pattern.split('/').peekable();
     while let Some(s) = segs.next() {
         // The last segment names files, not a directory.
-        if segs.peek().is_none() || turborepo_trace_graph::glob::is_glob(s) || s == ".." {
+        if segs.peek().is_none() || turborepo_trace_core::glob::is_glob(s) || s == ".." {
             break;
         }
         if s.is_empty() || s == "." {

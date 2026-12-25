@@ -15,6 +15,7 @@ use std::{
     },
 };
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     registry::{Budget, Recognition, RecognizeCx, registry},
     shell,
@@ -97,6 +98,7 @@ fn recognize(script: &str) -> (Recognition, TaskSpec, usize) {
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
+        fs: &Fsx,
     };
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);

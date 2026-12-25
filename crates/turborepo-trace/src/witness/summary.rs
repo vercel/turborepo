@@ -16,7 +16,7 @@ use anyhow::Result;
 use serde::Serialize;
 use turborepo_trace_graph::{Cause, EntryResult, GraphView, output};
 
-use super::{Code, Input, UNKNOWN_TEST, WhyOpts, reason_of, source_line};
+use super::{Code, Input, UNKNOWN_TEST, WhyOpts, source_line};
 use crate::{ExitCode, api::Reason};
 
 /// A construct and the tests it selects first.
@@ -185,7 +185,7 @@ pub(super) fn summary(i: &Input<'_>, opts: &WhyOpts, out: &mut dyn Write) -> Res
                 let (link, class, _) = i.link(e);
                 Row {
                     class,
-                    ..blank(&reason_of(i.g, e), link, &construct)
+                    ..blank(&Reason::from_cause(i.g, e), link, &construct)
                 }
             },
         );

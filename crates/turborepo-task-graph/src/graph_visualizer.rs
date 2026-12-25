@@ -26,7 +26,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_types::GraphOpts;
 use which::which;
 
-use crate::{Built, Engine, TaskDefinitionInfo, TaskNode};
+use crate::{Built, TaskDefinitionInfo, TaskGraph, TaskNode};
 
 /// Errors that can occur during graph visualization.
 #[derive(Debug, Error)]
@@ -106,7 +106,7 @@ pub type GraphvizWarningFn = Box<dyn Fn() -> Result<(), io::Error>>;
 ///   written
 pub fn write_graph<T: TaskDefinitionInfo + Clone, S: ChildSpawner>(
     graph_opts: &GraphOpts,
-    engine: &Engine<Built, T>,
+    engine: &TaskGraph<Built, T>,
     single_package: bool,
     cwd: &AbsoluteSystemPath,
     spawner: &S,
@@ -157,7 +157,7 @@ pub fn write_graph<T: TaskDefinitionInfo + Clone, S: ChildSpawner>(
 
 fn render_mermaid_graph<T: TaskDefinitionInfo + Clone>(
     filename: &AbsoluteSystemPath,
-    engine: &Engine<Built, T>,
+    engine: &TaskGraph<Built, T>,
     single_package: bool,
 ) -> Result<(), Error> {
     let mut opts = OpenOptions::new();
@@ -172,7 +172,7 @@ fn render_mermaid_graph<T: TaskDefinitionInfo + Clone>(
 
 fn render_dot_graph<W: io::Write, T: TaskDefinitionInfo + Clone>(
     writer: W,
-    engine: &Engine<Built, T>,
+    engine: &TaskGraph<Built, T>,
     single_package: bool,
 ) -> Result<(), Error> {
     engine
@@ -200,7 +200,7 @@ const HTML_SUFFIX: &str = r#"
 
 fn render_html<T: TaskDefinitionInfo + Clone>(
     filename: &AbsoluteSystemPath,
-    engine: &Engine<Built, T>,
+    engine: &TaskGraph<Built, T>,
     single_package: bool,
 ) -> Result<(), Error> {
     let mut opts = OpenOptions::new();
@@ -240,7 +240,7 @@ fn html_safe_json_string(value: &str) -> String {
 
 fn render_svg<T: TaskDefinitionInfo + Clone>(
     filename: &AbsoluteSystemPath,
-    engine: &Engine<Built, T>,
+    engine: &TaskGraph<Built, T>,
     single_package: bool,
 ) -> Result<(), Error> {
     use petgraph::visit::EdgeRef;

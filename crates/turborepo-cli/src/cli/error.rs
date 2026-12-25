@@ -4,12 +4,12 @@ use itertools::Itertools;
 use miette::Diagnostic;
 use thiserror::Error;
 use turborepo_daemon::DaemonError;
-use turborepo_engine::task_participates;
 use turborepo_json_rewrite::RewriteError;
 use turborepo_repository::package_graph::{self, PackageName, ROOT_PKG_NAME};
 use turborepo_run::{self as run, builder::RunBuilder};
 use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_style::{BOLD, GREY, color};
+use turborepo_task_graph::task_participates;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_watch as watch;
 

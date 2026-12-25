@@ -11,8 +11,8 @@ use turborepo_secret::{Credential, CredentialOrigin};
 use turborepo_types::{EnvMode, LogOrder, UIMode};
 
 use crate::{
-    ConfigurationOptions, Error, ExperimentalObservabilityOptions, ExperimentalOtelOptions,
-    LogFileConfig, ResolvedConfigurationOptions,
+    ConfigLayer, ConfigLayerSource, Error, ExperimentalObservabilityOptions,
+    ExperimentalOtelOptions, LogFileConfig, ResolvedConfig,
 };
 
 /// Reads configuration variables from a lowercased environment snapshot.
@@ -93,11 +93,8 @@ impl<'a> EnvVars<'a> {
     }
 }
 
-impl ResolvedConfigurationOptions for EnvVars<'_> {
-    fn get_configuration_options(
-        &self,
-        _existing_config: &ConfigurationOptions,
-    ) -> Result<ConfigurationOptions, Error> {
+impl ConfigLayerSource for EnvVars<'_> {
+    fn layer(&self, _existing_config: &ResolvedConfig) -> Result<ConfigLayer, Error> {
         let env = EnvReader::new(self.environment);
 
         let preflight = env.bool("TURBO_PREFLIGHT")?;
@@ -187,11 +184,9 @@ impl ResolvedConfigurationOptions for EnvVars<'_> {
         let experimental_observability =
             experimental_otel.map(|otel| ExperimentalObservabilityOptions { otel: Some(otel) });
 
-        let output = ConfigurationOptions {
+        let output = ConfigLayer {
             api_url: env.string("TURBO_API")?,
-            api_url_source: None,
             login_url: env.string("TURBO_LOGIN")?,
-            login_url_source: None,
             team_slug: env.string("TURBO_TEAM")?,
             team_id: env.string("TURBO_TEAMID")?,
             token: env.string("TURBO_TOKEN")?.map(|token| {
@@ -255,13 +250,18 @@ mod test {
     use turborepo_types::LogOrder;
 
     use super::*;
-    use crate::{DEFAULT_API_URL, DEFAULT_LOGIN_URL, DEFAULT_TUI_SCROLLBACK_LENGTH};
 
     fn env_with(pairs: &[(&str, &str)]) -> HashMap<OsString, OsString> {
         pairs
             .iter()
             .map(|(key, value)| (OsString::from(*key), OsString::from(*value)))
             .collect()
+    }
+
+    fn read_layer(pairs: &[(&str, &str)]) -> ConfigLayer {
+        EnvVars::new(&env_with(pairs))
+            .layer(&ResolvedConfig::default())
+            .unwrap()
     }
 
     #[test]
@@ -310,53 +310,45 @@ mod test {
         env.insert("turbo_tui_scrollback_length".into(), "2048".into());
         env.insert("turbo_concurrency".into(), "50%".into());
         let config = EnvVars::new(&env)
-            .get_configuration_options(&ConfigurationOptions::default())
+            .layer(&ResolvedConfig::default())
             .unwrap();
-        assert!(config.preflight());
-        assert!(config.force());
-        assert_eq!(config.log_order(), LogOrder::Grouped);
-        assert!(config.remote_only());
-        assert!(config.remote_cache_read_only());
-        assert!(config.run_summary());
-        assert!(config.allow_no_turbo_json());
-        assert_eq!(config.upload_timeout(), 200);
-        assert_eq!(turbo_api, config.api_url.unwrap());
-        assert_eq!(turbo_login, config.login_url.unwrap());
-        assert_eq!(turbo_team, config.team_slug.unwrap());
-        assert_eq!(turbo_teamid, config.team_id.unwrap());
+        assert_eq!(config.preflight, Some(true));
+        assert_eq!(config.force, Some(true));
+        assert_eq!(config.log_order, Some(LogOrder::Grouped));
+        assert_eq!(config.remote_only, Some(true));
+        assert_eq!(config.remote_cache_read_only, Some(true));
+        assert_eq!(config.run_summary, Some(true));
+        assert_eq!(config.allow_no_turbo_json, Some(true));
+        assert_eq!(config.upload_timeout, Some(200));
+        assert_eq!(Some(turbo_api.to_owned()), config.api_url);
+        assert_eq!(Some(turbo_login.to_owned()), config.login_url);
+        assert_eq!(Some(turbo_team.to_owned()), config.team_slug);
+        assert_eq!(Some(turbo_teamid.to_owned()), config.team_id);
         assert_eq!(turbo_token, config.token.as_ref().unwrap().expose());
-        assert_eq!(turbo_remote_cache_timeout, config.timeout.unwrap());
+        assert_eq!(Some(turbo_remote_cache_timeout), config.timeout);
         assert_eq!(Some(UIMode::Tui), config.ui);
         assert_eq!(Some(true), config.allow_no_package_manager);
         assert_eq!(Some(true), config.daemon);
         assert_eq!(Some(EnvMode::Strict), config.env_mode);
-        assert_eq!(cache_dir, config.cache_dir.unwrap());
+        assert_eq!(Some(cache_dir), config.cache_dir);
         assert_eq!(
             config.root_turbo_json_path,
             Some(AbsoluteSystemPathBuf::new(root_turbo_json).unwrap())
         );
-        assert_eq!(config.concurrency, Some("50%".to_owned()));
+        assert_eq!(Some("50%".to_owned()), config.concurrency);
     }
 
     #[test]
     fn test_log_order_stream_env_setting() {
-        let mut env: HashMap<OsString, OsString> = HashMap::new();
-        env.insert("turbo_log_order".into(), "StReAm".into());
+        let config = read_layer(&[("turbo_log_order", "StReAm")]);
 
-        let config = EnvVars::new(&env)
-            .get_configuration_options(&ConfigurationOptions::default())
-            .unwrap();
-
-        assert_eq!(config.log_order(), LogOrder::Stream);
+        assert_eq!(config.log_order, Some(LogOrder::Stream));
     }
 
     #[test]
     fn test_log_order_invalid_env_setting_is_rejected() {
-        let mut env: HashMap<OsString, OsString> = HashMap::new();
-        env.insert("turbo_log_order".into(), "sideways".into());
-
-        let error = EnvVars::new(&env)
-            .get_configuration_options(&ConfigurationOptions::default())
+        let error = EnvVars::new(&env_with(&[("turbo_log_order", "sideways")]))
+            .layer(&ResolvedConfig::default())
             .unwrap_err();
 
         assert_eq!(
@@ -368,7 +360,7 @@ mod test {
     #[test]
     fn test_env_mode_invalid_env_setting_is_rejected() {
         let error = EnvVars::new(&env_with(&[("turbo_env_mode", "sideways")]))
-            .get_configuration_options(&ConfigurationOptions::default())
+            .layer(&ResolvedConfig::default())
             .unwrap_err();
 
         assert_eq!(
@@ -379,14 +371,12 @@ mod test {
 
     #[test]
     fn bool_env_settings_accept_documented_values_and_reject_others() {
-        let config = EnvVars::new(&env_with(&[
+        let config = read_layer(&[
             ("turbo_force", "true"),
             ("turbo_preflight", "0"),
             ("turbo_ui", "1"),
             ("turbo_daemon", "false"),
-        ]))
-        .get_configuration_options(&ConfigurationOptions::default())
-        .unwrap();
+        ]);
         assert_eq!(config.force, Some(true));
         assert_eq!(config.preflight, Some(false));
         assert_eq!(config.ui, Some(UIMode::Tui));
@@ -399,7 +389,7 @@ mod test {
             ("turbo_daemon", "TURBO_DAEMON"),
         ] {
             let error = EnvVars::new(&env_with(&[(key, "maybe")]))
-                .get_configuration_options(&ConfigurationOptions::default())
+                .layer(&ResolvedConfig::default())
                 .unwrap_err();
             assert_eq!(
                 error.to_string(),
@@ -411,9 +401,7 @@ mod test {
     #[test]
     fn empty_bool_env_setting_is_unset() {
         for key in ["turbo_preflight", "turbo_force", "turbo_ui", "turbo_daemon"] {
-            let config = EnvVars::new(&env_with(&[(key, "")]))
-                .get_configuration_options(&ConfigurationOptions::default())
-                .unwrap();
+            let config = read_layer(&[(key, "")]);
             assert_eq!(config.preflight, None);
             assert_eq!(config.force, None);
             assert_eq!(config.ui, None);
@@ -423,14 +411,12 @@ mod test {
 
     #[test]
     fn numeric_env_settings_parse_and_report_invalid_values() {
-        let config = EnvVars::new(&env_with(&[
+        let config = read_layer(&[
             ("turbo_remote_cache_timeout", "45"),
             ("turbo_remote_cache_upload_timeout", "90"),
             ("turbo_tui_scrollback_length", "1024"),
             ("turbo_sso_login_callback_port", "9789"),
-        ]))
-        .get_configuration_options(&ConfigurationOptions::default())
-        .unwrap();
+        ]);
         assert_eq!(config.timeout, Some(45));
         assert_eq!(config.upload_timeout, Some(90));
         assert_eq!(config.tui_scrollback_length, Some(1024));
@@ -459,7 +445,7 @@ mod test {
             ),
         ] {
             let error = EnvVars::new(&env_with(&[(key, "soon")]))
-                .get_configuration_options(&ConfigurationOptions::default())
+                .layer(&ResolvedConfig::default())
                 .unwrap_err();
             assert_eq!(
                 error.to_string(),
@@ -470,21 +456,17 @@ mod test {
 
     #[test]
     fn empty_numeric_env_setting_is_unset() {
-        let config = EnvVars::new(&env_with(&[
+        let config = read_layer(&[
             ("turbo_remote_cache_timeout", ""),
             ("turbo_remote_cache_upload_timeout", ""),
-        ]))
-        .get_configuration_options(&ConfigurationOptions::default())
-        .unwrap();
+        ]);
         assert_eq!(config.timeout, None);
         assert_eq!(config.upload_timeout, None);
     }
 
     #[test]
     fn signature_env_var_is_not_read() {
-        let config = EnvVars::new(&env_with(&[("turbo_signature", "maybe")]))
-            .get_configuration_options(&ConfigurationOptions::default())
-            .unwrap();
+        let config = read_layer(&[("turbo_signature", "maybe")]);
         assert_eq!(config.signature, None);
     }
 
@@ -512,32 +494,33 @@ mod test {
         env.insert("turbo_tui_scrollback_length".into(), "".into());
         env.insert("turbo_concurrency".into(), "".into());
         env.insert("turbo_cache_dir".into(), "".into());
-        let config = EnvVars::new(&env)
-            .get_configuration_options(&ConfigurationOptions::default())
+        let layer = EnvVars::new(&env)
+            .layer(&ResolvedConfig::default())
             .unwrap();
-        assert_eq!(config.api_url(), DEFAULT_API_URL);
-        assert_eq!(config.login_url(), DEFAULT_LOGIN_URL);
+        assert_eq!(layer.tui_scrollback_length, None);
+        assert_eq!(layer.concurrency, None);
+        assert_eq!(layer.cache_dir, None);
+        assert_eq!(layer.force, None);
+        assert_eq!(layer.preflight, None);
+        assert_eq!(layer.ui, None);
+        assert_eq!(layer.daemon, None);
+        assert_eq!(layer.env_mode, None);
+        assert_eq!(layer.root_turbo_json_path, None);
+        assert_eq!(layer.log_order, None);
+        assert_eq!(layer.run_summary, None);
+        assert_eq!(layer.allow_no_turbo_json, None);
+
+        let config: ResolvedConfig = layer.into();
+        assert_eq!(config.api_url(), crate::DEFAULT_API_URL);
+        assert_eq!(config.login_url(), crate::DEFAULT_LOGIN_URL);
         assert_eq!(config.team_slug(), None);
         assert_eq!(config.team_id(), None);
         assert_eq!(config.token(), None);
-        assert_eq!(config.ui, None);
-        assert_eq!(config.daemon, None);
-        assert_eq!(config.env_mode, None);
-        assert!(!config.preflight());
         assert_eq!(config.scm_base(), None);
         assert_eq!(config.scm_head(), None);
-        assert_eq!(config.root_turbo_json_path, None);
-        assert!(!config.force());
-        assert_eq!(config.log_order(), LogOrder::Auto);
-        assert!(!config.remote_only());
-        assert!(!config.remote_cache_read_only());
-        assert!(!config.run_summary());
-        assert!(!config.allow_no_turbo_json());
         assert_eq!(
             config.tui_scrollback_length(),
-            DEFAULT_TUI_SCROLLBACK_LENGTH
+            crate::DEFAULT_TUI_SCROLLBACK_LENGTH
         );
-        assert_eq!(config.concurrency, None);
-        assert_eq!(config.cache_dir, None);
     }
 }

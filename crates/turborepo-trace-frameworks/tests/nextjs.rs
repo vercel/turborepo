@@ -11,7 +11,7 @@ use std::{
 
 use serde_json::json;
 use turborepo_trace_frameworks::{
-    Framework,
+    Framework, Fsx,
     common::SimpleResolver,
     framework,
     nextjs::{
@@ -391,7 +391,7 @@ fn playwright_config_and_visits() {
     let root = fixture("next-app");
     let pw: &dyn Framework = framework("playwright").unwrap();
     assert_eq!(
-        pw.config_for(&root.join("e2e/home.spec.ts")),
+        pw.config_for(&root.join("e2e/home.spec.ts"), &Fsx),
         Some(root.join("playwright.config.ts"))
     );
     let (inputs, base) = playwright::load_config(&root.join("playwright.config.ts"));
@@ -413,6 +413,7 @@ fn playwright_config_and_visits() {
         &root.join("e2e/home.spec.ts"),
         b"",
         &SimpleResolver::default(),
+        &Fsx,
     );
     assert_eq!(
         ti.memberships[0].dir,

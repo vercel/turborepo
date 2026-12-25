@@ -100,8 +100,6 @@ pub enum Error {
     },
     #[error("Package traversal error: {0}")]
     Ignore(#[from] ignore::Error, #[backtrace] backtrace::Backtrace),
-    #[error("Invalid glob: {0}")]
-    Glob(#[source] Box<wax::BuildError>, backtrace::Backtrace),
     #[error("Invalid globwalk pattern: {0}")]
     Globwalk(#[from] globwalk::GlobError),
     #[error(transparent)]
@@ -137,12 +135,6 @@ fn walk_error_is_resource_exhaustion(e: &globwalk::WalkError) -> bool {
     // Fall back to checking the Display string.
     let msg = e.to_string();
     msg.contains("Too many open files") || msg.contains("os error 24")
-}
-
-impl From<wax::BuildError> for Error {
-    fn from(value: wax::BuildError) -> Self {
-        Error::Glob(Box::new(value), Backtrace::capture())
-    }
 }
 
 impl Error {

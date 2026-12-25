@@ -123,7 +123,7 @@ fn aggregate_engine(
     root_config: serde_json::Value,
     aggregate_config: Option<serde_json::Value>,
     pass_through_args: Vec<String>,
-) -> Result<Engine<Built, TaskDefinition>, BuilderError> {
+) -> Result<TaskGraph<Built, TaskDefinition>, BuilderError> {
     aggregate_engine_for_task(
         repo_root,
         root_config,
@@ -139,7 +139,7 @@ fn aggregate_engine_for_task(
     aggregate_config: Option<serde_json::Value>,
     pass_through_args: Vec<String>,
     task: &str,
-) -> Result<Engine<Built, TaskDefinition>, BuilderError> {
+) -> Result<TaskGraph<Built, TaskDefinition>, BuilderError> {
     let package_graph = mock_aggregate_package_graph(repo_root);
     let flags = FutureFlags {
         experimental_task_command: true,
@@ -998,8 +998,8 @@ fn test_engine_tasks_only_task_dep() {
     assert_eq!(all_dependencies(&engine), expected);
 }
 
-// Note: test_validate_task_name has been moved to turborepo-engine crate
-// See: crates/turborepo-engine/src/validate.rs
+// Note: test_validate_task_name has been moved to turborepo-task-graph crate
+// See: crates/turborepo-task-graph/src/validate.rs
 
 #[test]
 fn test_run_package_task_exact() {

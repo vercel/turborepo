@@ -68,6 +68,7 @@ use std::{
 };
 
 use serde::Serialize;
+pub use turborepo_trace_core::Fsx;
 use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use crate::spec::{Command, EntryLang, OutputKind, TaskSpec};
@@ -174,32 +175,34 @@ pub struct RecognizeCx<'a> {
     pub depth: usize,
     /// What the recognition tree this command belongs to may still dispatch.
     pub budget: &'a Budget,
+    /// The file-access handle ([`Fsx`]).
+    pub fs: &'a Fsx,
 }
 
 impl RecognizeCx<'_> {
     /// Reads a file (through the shared cache when active).
     pub fn read(&self, p: &Path) -> io::Result<Vec<u8>> {
-        fsx::read(p)
+        self.fs.read(p)
     }
 
     /// Reads a UTF-8 file.
     pub fn read_to_string(&self, p: &Path) -> io::Result<String> {
-        fsx::read_to_string(p)
+        self.fs.read_to_string(p)
     }
 
     /// Whether `p` is a file.
     pub fn is_file(&self, p: &Path) -> bool {
-        fsx::is_file(p)
+        self.fs.is_file(p)
     }
 
     /// Whether `p` is a directory.
     pub fn is_dir(&self, p: &Path) -> bool {
-        fsx::is_dir(p)
+        self.fs.is_dir(p)
     }
 
     /// The first existing `dir/name` among `names`.
     pub fn first_existing(&self, dir: &Path, names: &[&str]) -> Option<PathBuf> {
-        fsx::first_existing(dir, names)
+        self.fs.first_existing(dir, names)
     }
 
     /// Adds the conservative fallback: every file in the package directory is
@@ -937,7 +940,7 @@ impl Registry {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{Budget, Recognition, RecognizeCx, TaskSpec, registry};
+    use super::{Budget, Fsx, Recognition, RecognizeCx, TaskSpec, registry};
     use crate::shell;
 
     /// A Prisma seed that names `prisma db seed` is interpreted to a bounded
@@ -966,6 +969,7 @@ mod tests {
                 scripts: &[],
                 depth: 0,
                 budget: &budget,
+                fs: &Fsx,
             };
             let mut out = TaskSpec::default();
             let rep = registry().recognize(&cmd, &cx, &mut out);
@@ -995,5 +999,44 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recognize_cx_reads_through_its_fs_handle() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let (repo, host) = (t.join("repo"), t.join("host"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(repo.join("a.txt"), "x").unwrap();
+        std::fs::write(host.join("h.txt"), "x").unwrap();
+        let cache = std::sync::Arc::new(turborepo_trace_core::DirCache::with_recording());
+        cache.confine(&repo, []);
+        let env = BTreeMap::new();
+        let budget = Budget::new();
+        let cx = RecognizeCx {
+            repo_root: &repo,
+            package_root: &repo,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &budget,
+            fs: &Fsx,
+        };
+        let frame = turborepo_trace_core::record::start();
+        let (content, found, hidden) = turborepo_trace_core::fsx::with_fs(&cache, || {
+            (
+                cx.read_to_string(&repo.join("a.txt")).unwrap(),
+                cx.is_file(&repo.join("a.txt")),
+                cx.is_file(&host.join("h.txt")),
+            )
+        });
+        let obs = frame.finish();
+        assert_eq!(content, "x");
+        assert!(found);
+        assert!(!hidden);
+        assert!(obs.reads.contains(&repo.join("a.txt")), "{obs:?}");
+        assert!(!obs.missing.iter().any(|p| p.starts_with(&host)), "{obs:?}");
     }
 }

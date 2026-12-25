@@ -16,7 +16,7 @@ use turborepo_types::{
     task_input_matching::{CompiledEffectiveInputs, GlobCache},
 };
 
-use crate::{Built, Engine};
+use crate::{Built, TaskGraph};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AffectednessError {
@@ -67,7 +67,7 @@ static DEFAULT_TASK_OUTPUTS: TaskOutputs = TaskOutputs {
 /// Returns an error when an engine task refers to a package absent from
 /// authoritative repository knowledge or contains an invalid input glob.
 pub fn match_tasks_against_changed_files(
-    engine: &Engine<Built, TaskDefinition>,
+    engine: &TaskGraph<Built, TaskDefinition>,
     pkg_dep_graph: &PackageGraph,
     changed_files: &TaskInputChanges,
 ) -> Result<HashMap<TaskId<'static>, String>, AffectednessError> {
@@ -166,8 +166,8 @@ mod tests {
 
     fn make_engine(
         tasks: &[(TaskId<'static>, TaskDefinition)],
-    ) -> Engine<crate::Built, TaskDefinition> {
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+    ) -> TaskGraph<crate::Built, TaskDefinition> {
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         for (task_id, def) in tasks {
             engine.get_index(task_id);
             engine.add_definition(task_id.clone(), def.clone());
@@ -255,7 +255,7 @@ mod tests {
         let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
 
         // Register task in the graph but do NOT add a definition.
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         let a_build = TaskId::new("lib-a", "build");
         engine.get_index(&a_build);
         let engine = engine.seal();

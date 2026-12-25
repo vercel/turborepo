@@ -209,6 +209,7 @@ fn ancestors_is_ignored(
 }
 
 struct RepoState {
+    package_paths: HashSet<AnchoredSystemPathBuf>,
     root_turbo_json: Option<TurboJson>,
     pkg_dep_graph: PackageGraph,
 }
@@ -300,6 +301,40 @@ enum RescanDiff {
 struct PackageHashBaseline {
     path: AnchoredSystemPathBuf,
     hashes: Arc<GitHashes>,
+}
+
+impl PackageHashBaseline {
+    fn changed_paths<'a>(
+        &'a self,
+        hashes: &'a GitHashes,
+        package_paths: &'a HashSet<AnchoredSystemPathBuf>,
+        watch_spec: &'a WatchSpec,
+    ) -> impl Iterator<Item = AnchoredSystemPathBuf> + 'a {
+        let added_or_modified = hashes
+            .iter()
+            .filter(|(file, hash)| self.hashes.get(*file) != Some(*hash));
+        let removed = self
+            .hashes
+            .iter()
+            .filter(|(file, _)| !hashes.contains_key(*file));
+        added_or_modified
+            .chain(removed)
+            .filter_map(move |(file, _)| {
+                let path = self.path.join(&file.to_anchored_system_path_buf());
+                // Nested packages maintain their own, more recent baselines.
+                let nested = path
+                    .ancestors()
+                    .take_while(|ancestor| *ancestor != self.path.as_ref())
+                    .any(|ancestor| package_paths.contains(ancestor));
+                // Direct events under build byproducts are dropped before they
+                // reach this point; recovered paths must follow the same rule.
+                let byproduct = watch_spec
+                    .ignore_prefixes
+                    .iter()
+                    .any(|prefix| path_is_under_prefix(&path, prefix));
+                (!nested && !byproduct).then_some(path)
+            })
+    }
 }
 
 fn baseline_matches(
@@ -648,10 +683,14 @@ impl Subscriber {
         )
         .await?;
 
-        let package_paths = hash_scopes(&pkg_dep_graph)
+        let package_paths: HashSet<_> = hash_scopes(&pkg_dep_graph)
             .map(|package| package.path)
             .collect();
-        if let Err(error) = self.hash_watcher.set_package_paths(package_paths).await {
+        if let Err(error) = self
+            .hash_watcher
+            .set_package_paths(package_paths.clone())
+            .await
+        {
             tracing::debug!(
                 ?error,
                 "repository graph package paths unavailable to hash watcher"
@@ -705,19 +744,22 @@ impl Subscriber {
         )));
 
         Some(RepoState {
+            package_paths,
             root_turbo_json,
             pkg_dep_graph,
         })
     }
 
-    async fn is_same_hash(
+    async fn record_package_change(
         &self,
-        pkg_dep_graph: &PackageGraph,
+        repo_state: &RepoState,
+        watch_spec: &WatchSpec,
+        changed_files: &mut HashSet<AnchoredSystemPathBuf>,
         pkg: &WorkspacePackage,
         package_file_hashes: &mut HashMap<PackageName, PackageHashBaseline>,
     ) -> bool {
-        let Some(context) = pkg_dep_graph.package_task_context(&pkg.name) else {
-            return false;
+        let Some(context) = repo_state.pkg_dep_graph.package_task_context(&pkg.name) else {
+            return true;
         };
         let package_path = context.directory().to_owned();
         let Ok(hash) = self
@@ -730,14 +772,29 @@ impl Subscriber {
             })
             .await
         else {
-            return false;
+            return true;
         };
 
-        let same = baseline_matches(
-            package_file_hashes.get(&pkg.name),
-            &package_path,
-            hash.as_ref(),
-        );
+        let previous = package_file_hashes.get(&pkg.name);
+        if baseline_matches(previous, &package_path, &hash) {
+            tracing::debug!("hashes are the same, no need to rerun");
+            return false;
+        }
+        // Hashing can finish after another edit. Report all inputs whose
+        // hashes we are about to acknowledge, or the next batch will see
+        // the same hash and suppress the edit's own notification.
+        if repo_state
+            .root_turbo_json
+            .as_ref()
+            .is_some_and(|t| t.future_flags.watch_using_task_inputs)
+            && let Some(previous) = previous.filter(|b| b.path == package_path)
+        {
+            changed_files.extend(previous.changed_paths(
+                &hash,
+                &repo_state.package_paths,
+                watch_spec,
+            ));
+        }
         package_file_hashes.insert(
             pkg.name.clone(),
             PackageHashBaseline {
@@ -745,11 +802,6 @@ impl Subscriber {
                 hashes: hash,
             },
         );
-        if !same {
-            return false;
-        }
-        tracing::debug!("hashes are the same, no need to rerun");
-
         true
     }
 
@@ -781,7 +833,7 @@ impl Subscriber {
 
     async fn changed_files_since_baseline(
         &self,
-        pkg_dep_graph: &PackageGraph,
+        repo_state: &RepoState,
         package_file_hashes: &mut HashMap<PackageName, PackageHashBaseline>,
     ) -> RescanDiff {
         // Config events bypass ignore rules, but default hashes do not include
@@ -803,18 +855,11 @@ impl Subscriber {
             return RescanDiff::Unknown;
         }
 
-        let scope_roots: HashSet<_> = hash_scopes(pkg_dep_graph)
-            .map(|package| {
-                self.repo_root
-                    .resolve(&package.path)
-                    .as_std_path()
-                    .to_path_buf()
-            })
-            .collect();
+        let watch_spec = repo_state.pkg_dep_graph.active_watch_spec();
         let mut trie = Trie::new();
         let mut fresh = Vec::new();
         let mut baseline_missing = false;
-        for package in hash_scopes(pkg_dep_graph) {
+        for package in hash_scopes(&repo_state.pkg_dep_graph) {
             let hashes = self
                 .hash_watcher
                 .get_file_hashes(HashSpec {
@@ -849,27 +894,8 @@ impl Subscriber {
                 ));
                 continue;
             };
-            let package_root = self.repo_root.resolve(&package.path);
-            let added_or_modified = hashes
-                .iter()
-                .filter(|(file, hash)| baseline.hashes.get(*file) != Some(*hash));
-            let removed = baseline
-                .hashes
-                .iter()
-                .filter(|(file, _)| !hashes.contains_key(*file));
-            for (file, _) in added_or_modified.chain(removed) {
-                let path = package_root.resolve(&file.to_anchored_system_path_buf());
-                // Nested scopes have independently updated baselines. Their
-                // files must not be recovered from an older ancestor baseline.
-                if path
-                    .as_std_path()
-                    .ancestors()
-                    .take_while(|ancestor| *ancestor != package_root.as_std_path())
-                    .any(|ancestor| scope_roots.contains(ancestor))
-                {
-                    continue;
-                }
-                trie.insert(path.to_string(), ());
+            for path in baseline.changed_paths(&hashes, &repo_state.package_paths, &watch_spec) {
+                trie.insert(self.repo_root.resolve(&path).to_string(), ());
             }
             fresh.push((
                 package.name,
@@ -886,13 +912,19 @@ impl Subscriber {
         RescanDiff::Files(Box::new(trie))
     }
 
-    /// Send a Rediscover event and reinitialize repo state. Returns the new
-    /// state tuple on success, or `None` if the caller should break.
-    async fn rediscover_and_reinit(&self) -> Option<RepoState> {
+    /// Reinitialize repo state, refresh hash baselines, then announce
+    /// rediscovery. Baselines are refreshed before the full rerun starts so
+    /// later ordinary events do not recover changes rediscovery already
+    /// acknowledged.
+    async fn rediscover_and_reinit(
+        &self,
+    ) -> Option<(RepoState, HashMap<PackageName, PackageHashBaseline>)> {
+        let repo_state = self.initialize_repo_state().await?;
+        let baselines = self.hash_baseline(&repo_state.pkg_dep_graph).await;
         let _ = self
             .package_change_events_tx
             .send(PackageChangeEvent::Rediscover);
-        self.initialize_repo_state().await
+        Some((repo_state, baselines))
     }
 
     async fn watch(self, exit_rx: oneshot::Receiver<()>) {
@@ -1035,11 +1067,12 @@ impl Subscriber {
             // pattern. The borrow checker prevents extracting this into a method
             // because `change_mapper` borrows from `repo_state`.
             macro_rules! rediscover {
-                ($self:expr, $repo_state:ident, $change_mapper:ident) => {{
-                    let Some(new_state) = $self.rediscover_and_reinit().await else {
+                ($self:expr, $repo_state:ident, $change_mapper:ident, $package_file_hashes:ident) => {{
+                    let Some((new_state, baselines)) = $self.rediscover_and_reinit().await else {
                         break;
                     };
                     $repo_state = new_state;
+                    $package_file_hashes = baselines;
                     $change_mapper = match $repo_state.get_change_mapper() {
                         Some(m) => m,
                         None => break,
@@ -1069,15 +1102,13 @@ impl Subscriber {
                         &repo_state.pkg_dep_graph,
                     )
                 {
-                    if let Some(new_state) = self.initialize_repo_state().await {
+                    if let Some((new_state, baselines)) = self.rediscover_and_reinit().await {
                         repo_state = new_state;
+                        package_file_hashes = baselines;
                         change_mapper = match repo_state.get_change_mapper() {
                             Some(mapper) => mapper,
                             None => break,
                         };
-                        self.package_change_events_tx
-                            .send(PackageChangeEvent::Rediscover)
-                            .ok();
                     } else {
                         pending_discovery = Some(discovery);
                     }
@@ -1121,10 +1152,7 @@ impl Subscriber {
                 let (trie, hashes_verified) = match changed_files {
                     ChangedFiles::Some(trie) => (*trie, false),
                     ChangedFiles::All => match self
-                        .changed_files_since_baseline(
-                            &repo_state.pkg_dep_graph,
-                            &mut package_file_hashes,
-                        )
+                        .changed_files_since_baseline(&repo_state, &mut package_file_hashes)
                         .await
                     {
                         RescanDiff::Files(trie) => (*trie, true),
@@ -1136,7 +1164,7 @@ impl Subscriber {
                             continue;
                         }
                         RescanDiff::Unknown => {
-                            rediscover!(self, repo_state, change_mapper);
+                            rediscover!(self, repo_state, change_mapper, package_file_hashes);
                             continue;
                         }
                     },
@@ -1173,28 +1201,28 @@ impl Subscriber {
                         tracing::info!(
                             "Detected change to turbo configuration file. Triggering rediscovery."
                         );
-                        rediscover!(self, repo_state, change_mapper);
+                        rediscover!(self, repo_state, change_mapper, package_file_hashes);
                         continue;
                     }
                     FileChangeAction::MapperFailed => {
                         tracing::info!("Change mapper failed. Triggering rediscovery.");
-                        rediscover!(self, repo_state, change_mapper);
+                        rediscover!(self, repo_state, change_mapper, package_file_hashes);
                         continue;
                     }
                     FileChangeAction::GlobalInputDeleted => {
                         tracing::info!("A global input was deleted. Triggering rediscovery.");
-                        rediscover!(self, repo_state, change_mapper);
+                        rediscover!(self, repo_state, change_mapper, package_file_hashes);
                         continue;
                     }
                     FileChangeAction::NoRelevantChanges => {
                         continue;
                     }
                     FileChangeAction::PackagesChanged(PackageChanges::All(_), _) => {
-                        rediscover!(self, repo_state, change_mapper);
+                        rediscover!(self, repo_state, change_mapper, package_file_hashes);
                     }
                     FileChangeAction::PackagesChanged(
                         PackageChanges::Some(filtered_pkgs),
-                        changed_files,
+                        mut changed_files,
                     ) => {
                         let mut filtered_pkgs: HashSet<WorkspacePackage> =
                             filtered_pkgs.into_keys().collect();
@@ -1213,24 +1241,30 @@ impl Subscriber {
                             }
                         }
 
-                        let changed_files = Arc::new(changed_files);
+                        let mut changed_packages = Vec::new();
                         for pkg in filtered_pkgs {
                             if hashes_verified
-                                || !self
-                                    .is_same_hash(
-                                        &repo_state.pkg_dep_graph,
+                                || self
+                                    .record_package_change(
+                                        &repo_state,
+                                        &watch_spec,
+                                        &mut changed_files,
                                         &pkg,
                                         &mut package_file_hashes,
                                     )
                                     .await
                             {
-                                let _ = self.package_change_events_tx.send(
-                                    PackageChangeEvent::Package {
-                                        name: pkg.name.clone(),
-                                        changed_files: changed_files.clone(),
-                                    },
-                                );
+                                changed_packages.push(pkg.name);
                             }
+                        }
+                        let changed_files = Arc::new(changed_files);
+                        for name in changed_packages {
+                            let _ =
+                                self.package_change_events_tx
+                                    .send(PackageChangeEvent::Package {
+                                        name,
+                                        changed_files: changed_files.clone(),
+                                    });
                         }
                     }
                 }
@@ -3191,6 +3225,159 @@ mod test {
         handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
         handle.file_events_tx.send(Ok(event)).await.unwrap();
         assert!(recv_event(rx, Duration::from_secs(1)).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn directory_event_cannot_consume_a_later_task_input_change() {
+        let (_tmp, repo_root) = setup_git_repo();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents(
+                br#"{"futureFlags":{"watchUsingTaskInputs":true},"tasks":{"build":{}}}"#,
+            )
+            .unwrap();
+        let config = repo_root.join_component("config.txt");
+        config.create_with_contents(b"v1").unwrap();
+        let mut handle = create_test_watcher(&repo_root);
+        let rx = &mut handle.watcher.package_change_events_rx;
+        assert!(matches!(
+            recv_event(rx, Duration::from_secs(5)).await,
+            Some(PackageChangeEvent::Rediscover)
+        ));
+
+        // The hash watcher has already seen the write, but the package watcher
+        // is still handling an earlier notification for the directory itself.
+        config.create_with_contents(b"v2").unwrap();
+        handle
+            .hash_events_tx
+            .send(Ok(make_notify_event_from(&[&config])))
+            .await
+            .unwrap();
+        handle
+            .file_events_tx
+            .send(Ok(make_notify_event_from(&[&repo_root])))
+            .await
+            .unwrap();
+        let event = recv_event(rx, Duration::from_secs(5)).await;
+        assert!(
+            matches!(
+                &event,
+                Some(PackageChangeEvent::Package { name: PackageName::Root, changed_files })
+                    if changed_files.contains(&anchored("config.txt"))
+            ),
+            "task filtering must see the file that changed the hash: {event:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rediscovery_baseline_does_not_resurface_in_later_batches() {
+        let (_tmp, repo_root) = setup_git_repo();
+        let turbo_json = repo_root.join_component("turbo.json");
+        turbo_json
+            .create_with_contents(
+                br#"{"futureFlags":{"watchUsingTaskInputs":true},"tasks":{"build":{}}}"#,
+            )
+            .unwrap();
+        let config = repo_root.join_component("config.txt");
+        config.create_with_contents(b"v1").unwrap();
+        let mut handle = create_test_watcher(&repo_root);
+        let rx = &mut handle.watcher.package_change_events_rx;
+        assert!(matches!(
+            recv_event(rx, Duration::from_secs(5)).await,
+            Some(PackageChangeEvent::Rediscover)
+        ));
+
+        turbo_json
+            .create_with_contents(
+                br#"{"futureFlags":{"watchUsingTaskInputs":true},"tasks":{"build":{},"lint":{}}}"#,
+            )
+            .unwrap();
+        let event = make_notify_event_from(&[&turbo_json]);
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
+        assert!(matches!(
+            recv_event(rx, Duration::from_secs(5)).await,
+            Some(PackageChangeEvent::Rediscover)
+        ));
+
+        config.create_with_contents(b"v2").unwrap();
+        let event = make_notify_event_from(&[&config]);
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
+        let event = recv_event(rx, Duration::from_secs(5)).await;
+        match event {
+            Some(PackageChangeEvent::Package {
+                name: PackageName::Root,
+                changed_files,
+            }) => {
+                assert!(changed_files.contains(&anchored("config.txt")));
+                assert!(
+                    !changed_files.contains(&anchored(CONFIG_FILE)),
+                    "rediscovery edit leaked into a later batch: {changed_files:?}"
+                );
+            }
+            other => panic!("expected the root package to change, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovered_hash_paths_respect_watch_spec_byproduct_prefixes() {
+        let (_tmp, repo_root) = setup_git_repo();
+        write_cargo_workspace(&repo_root);
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents(
+                br#"{"futureFlags":{"watchUsingTaskInputs":true,"experimentalCargoWorkspaces":true},"tasks":{"build":{}}}"#,
+            )
+            .unwrap();
+        let target = repo_root.join_components(&["target", "debug", "app"]);
+        target.ensure_dir().unwrap();
+        target.create_with_contents(b"v1").unwrap();
+        let readme = repo_root.join_component("README.md");
+        readme.create_with_contents(b"v1").unwrap();
+        let mut handle = create_test_watcher_with_graph_features(
+            &repo_root,
+            false,
+            false,
+            RepositoryLoader::new(&FutureFlags {
+                experimental_cargo_workspaces: true,
+                ..FutureFlags::default()
+            }),
+        );
+        let rx = &mut handle.watcher.package_change_events_rx;
+        assert!(matches!(
+            recv_event(rx, Duration::from_secs(10)).await,
+            Some(PackageChangeEvent::Rediscover)
+        ));
+
+        // Direct target notifications are dropped by the Cargo WatchSpec; the
+        // hash watcher still sees the build output change.
+        target.create_with_contents(b"v2").unwrap();
+        handle
+            .hash_events_tx
+            .send(Ok(make_notify_event_from(&[&target])))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        readme.create_with_contents(b"v2").unwrap();
+        let event = make_notify_event_from(&[&readme]);
+        handle.hash_events_tx.send(Ok(event.clone())).await.unwrap();
+        handle.file_events_tx.send(Ok(event)).await.unwrap();
+        let event = recv_event(rx, Duration::from_secs(5)).await;
+        match event {
+            Some(PackageChangeEvent::Package {
+                name: PackageName::Root,
+                changed_files,
+            }) => {
+                assert!(changed_files.contains(&anchored("README.md")));
+                assert!(
+                    !changed_files.contains(&anchored("target/debug/app")),
+                    "recovered byproduct path leaked into a later batch: {changed_files:?}"
+                );
+            }
+            other => panic!("expected the root package to change, got {other:?}"),
+        }
     }
 
     #[tokio::test(start_paused = true)]

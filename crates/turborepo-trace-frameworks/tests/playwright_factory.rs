@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{Fsx, UncertaintyKind};
 use turborepo_trace_frameworks::{
     FrameworkInputs, FrameworkUncertainty, InputRole, Target, TestPattern, framework,
     jsconfig::{self, LoadOptions},
@@ -303,7 +303,7 @@ fn jest_and_vitest_do_not_follow_factories() {
         ("jest", "apps/legacy/jest.config.ts"),
         ("vitest", "apps/legacy/vitest.config.ts"),
     ] {
-        let inputs = framework(fw).unwrap().load(&root.join(config));
+        let inputs = framework(fw).unwrap().load(&root.join(config), &Fsx);
         assert_eq!(
             uncertainties(&inputs),
             Vec::<&FrameworkUncertainty>::new(),

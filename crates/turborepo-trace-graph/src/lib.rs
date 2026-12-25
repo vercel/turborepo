@@ -43,7 +43,6 @@ pub mod barrel;
 pub mod change;
 mod engine;
 pub mod floor;
-pub use turborepo_trace_core::path_glob as glob;
 mod index;
 pub mod json;
 pub mod loads;

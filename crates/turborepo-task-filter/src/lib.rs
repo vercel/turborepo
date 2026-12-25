@@ -8,13 +8,13 @@ mod task_filter;
 pub use task_change_detector::*;
 pub use task_filter::*;
 #[cfg(test)]
-pub use turborepo_engine::Building;
-pub use turborepo_engine::TaskNode;
-use turborepo_engine::{Built, task_has_command};
+pub use turborepo_task_graph::Building;
+pub use turborepo_task_graph::TaskNode;
+use turborepo_task_graph::{Built, task_has_command};
 use turborepo_types::TaskDefinition;
 
-/// Engine specialized with Turborepo task definitions.
-pub type Engine<S = Built> = turborepo_engine::Engine<S, TaskDefinition>;
+/// TaskGraph specialized with Turborepo task definitions.
+pub type TaskGraph<S = Built> = turborepo_task_graph::TaskGraph<S, TaskDefinition>;
 
 /// Error returned while resolving task filters.
 #[derive(Debug)]

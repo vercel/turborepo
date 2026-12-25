@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use turborepo_trace_core::{DirCache, Platform};
+use turborepo_trace_core::{DirCache, Fsx, Platform};
 use turborepo_trace_frameworks::{
     Framework, InputRole, SimpleResolver, Target, cargotest::CargoTest, framework,
 };
@@ -34,7 +34,7 @@ fn registered_and_discovers_packages() {
     assert!(framework("cargo-test").is_some());
     let root = fixture("basic");
     let found: Vec<_> = CargoTest
-        .discover(&root)
+        .discover(&root, &Fsx)
         .iter()
         .map(|p| rel(&root, p))
         .collect();
@@ -43,12 +43,12 @@ fn registered_and_discovers_packages() {
         ["app/Cargo.toml", "excluded/Cargo.toml", "util/Cargo.toml"]
     );
     assert!(
-        !CargoTest.is_config_file(&root.join("Cargo.toml")),
+        !CargoTest.is_config_file(&root.join("Cargo.toml"), &Fsx),
         "virtual manifest"
     );
-    assert!(CargoTest.is_config_file(&root.join("app/Cargo.toml")));
+    assert!(CargoTest.is_config_file(&root.join("app/Cargo.toml"), &Fsx));
     assert_eq!(
-        CargoTest.config_for(&root.join("app/tests/integration.rs")),
+        CargoTest.config_for(&root.join("app/tests/integration.rs"), &Fsx),
         Some(root.join("app/Cargo.toml"))
     );
 }
@@ -56,7 +56,7 @@ fn registered_and_discovers_packages() {
 #[test]
 fn package_inputs_and_discovery() {
     let root = fixture("basic");
-    let fi = CargoTest.load(&root.join("app/Cargo.toml"));
+    let fi = CargoTest.load(&root.join("app/Cargo.toml"), &Fsx);
     assert_eq!(fi.projects.len(), 1);
     let p = &fi.projects[0];
     assert_eq!(p.name, "app");
@@ -98,7 +98,7 @@ fn package_inputs_and_discovery() {
         .collect();
     assert_eq!(tests, ["app/src/main.rs", "app/tests/integration.rs"]);
     let integration = root.join("app/tests/integration.rs");
-    let ti = CargoTest.test_inputs(p, &integration, b"", &SimpleResolver::default());
+    let ti = CargoTest.test_inputs(p, &integration, b"", &SimpleResolver::default(), &Fsx);
     assert!(
         ti.entries.is_empty(),
         "app has no library: {:?}",

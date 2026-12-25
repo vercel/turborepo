@@ -289,37 +289,15 @@ pub fn listing(dir: &Path, pattern: &str) {
 /// a class that matches `i` and `d` and never the directory; recorded as "every
 /// entry" instead, the record would move with every file that comes or goes
 /// next to it and still not say which name was asked for.
-/// (`turborepo_trace_graph::glob::escape` is the same function, for
-/// the side that matches a changed path against the record.)
 pub fn literal_pattern(name: &str) -> String {
-    const SPECIAL: [char; 5] = ['*', '?', '[', '{', '\\'];
-    if !name.contains(SPECIAL) {
-        return name.to_owned();
-    }
-    let mut out = String::with_capacity(name.len() + 4);
-    for c in name.chars() {
-        if SPECIAL.contains(&c) {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
+    crate::glob::escape(name)
 }
 
 /// The name that the listing pattern `pattern` asks for when it asks for
 /// exactly one (the inverse of [`literal_pattern`]); `None` for a pattern with
 /// a wildcard, a class or braces.
 pub fn pattern_name(pattern: &str) -> Option<String> {
-    let mut out = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => out.push(chars.next()?),
-            '*' | '?' | '[' | '{' => return None,
-            c => out.push(c),
-        }
-    }
-    Some(out)
+    crate::glob::literal(pattern)
 }
 
 /// Records a file whose contents were read.

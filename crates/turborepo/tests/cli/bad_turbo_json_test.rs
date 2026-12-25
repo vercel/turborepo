@@ -4,7 +4,7 @@ use crate::common::{replace_turbo_json, run_turbo, setup};
 
 // Validation rules are covered in process by turborepo-turbo-json (parser,
 // validator, structured inputs, env prefixes, single-package loading) and
-// turborepo-engine (interruptible/persistent, dependencyOutputs selection).
+// turborepo-task-graph (interruptible/persistent, dependencyOutputs selection).
 // These smokes prove diagnostics render through the CLI and that
 // --single-package reaches the single-package loader.
 

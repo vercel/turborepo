@@ -178,8 +178,8 @@ function deleteValue(text: string, edit: DeleteEdit): string {
   const commaAfter = commaAt(text, afterChild);
   const end =
     commaAfter === undefined
-      ? afterChild + lineEndingLength(text, afterChild)
-      : commaAfter + 1 + lineEndingLength(text, commaAfter + 1);
+      ? trailingLineEnd(text, afterChild)
+      : trailingLineEnd(text, commaAfter + 1);
 
   const edits: Array<Edit> = [
     { offset: start, length: end - start, content: "" }
@@ -199,7 +199,10 @@ function deleteValue(text: string, edit: DeleteEdit): string {
 function leadingSkip(between: string): number {
   const lineBreak = firstLineBreakOutsideComments(between);
   if (lineBreak !== -1) {
-    return lineBreak + 1;
+    return (
+      lineBreak +
+      (between[lineBreak] === "\r" && between[lineBreak + 1] === "\n" ? 2 : 1)
+    );
   }
   const commentEnd = between.lastIndexOf("*/");
   return commentEnd === -1 ? 0 : commentEnd + 2;
@@ -209,8 +212,14 @@ function firstLineBreakOutsideComments(text: string): number {
   let index = 0;
   while (index < text.length) {
     if (text.startsWith("//", index)) {
-      const end = text.indexOf("\n", index);
-      return end === -1 ? -1 : end;
+      while (
+        index < text.length &&
+        text[index] !== "\n" &&
+        text[index] !== "\r"
+      ) {
+        index += 1;
+      }
+      return index < text.length ? index : -1;
     }
     if (text.startsWith("/*", index)) {
       const end = text.indexOf("*/", index + 2);
@@ -220,7 +229,7 @@ function firstLineBreakOutsideComments(text: string): number {
       index = end + 2;
       continue;
     }
-    if (text[index] === "\n") {
+    if (text[index] === "\n" || text[index] === "\r") {
       return index;
     }
     index += 1;
@@ -239,12 +248,47 @@ function commaAt(text: string, offset: number): number | undefined {
     : undefined;
 }
 
-/** Length of the line ending that starts at `offset`, zero when there is none. */
-function lineEndingLength(text: string, offset: number): number {
-  if (text.startsWith("\r\n", offset)) {
-    return 2;
+/**
+ * End of the line that holds the deleted key, including a trailing comment on
+ * that line, when no other token shares the line. Returns `offset` when the
+ * line continues with another token.
+ */
+function trailingLineEnd(text: string, offset: number): number {
+  let index = offset;
+  while (text[index] === " " || text[index] === "\t") {
+    index += 1;
   }
-  return text.startsWith("\n", offset) ? 1 : 0;
+  if (text.startsWith("//", index)) {
+    let end = index + 2;
+    while (end < text.length && text[end] !== "\n" && text[end] !== "\r") {
+      end += 1;
+    }
+    if (end === text.length) {
+      return end;
+    }
+    return end + (text[end] === "\r" && text[end + 1] === "\n" ? 2 : 1);
+  }
+  if (text.startsWith("/*", index)) {
+    const commentEnd = text.indexOf("*/", index + 2);
+    if (commentEnd === -1) {
+      return offset;
+    }
+    let after = commentEnd + 2;
+    while (text[after] === " " || text[after] === "\t") {
+      after += 1;
+    }
+    if (text.startsWith("\r\n", after)) {
+      return after + 2;
+    }
+    if (text[after] === "\n" || text[after] === "\r") {
+      return after + 1;
+    }
+    return offset;
+  }
+  if (text.startsWith("\r\n", index)) {
+    return index + 2;
+  }
+  return text[index] === "\n" ? index + 1 : offset;
 }
 
 interface Located {

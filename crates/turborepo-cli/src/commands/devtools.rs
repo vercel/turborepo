@@ -41,7 +41,11 @@ pub async fn run(
     // Only snapshot an explicit path. Default turbo.json/turbo.jsonc selection
     // remains refreshable through the normal filename watches.
     let config = resolve_configuration_from_args(&repo_root, &args, env)?;
-    let watcher_paths = config.root_turbo_json_path.into_iter().collect();
+    let watcher_paths = config
+        .configured_root_turbo_json_path()
+        .cloned()
+        .into_iter()
+        .collect();
     let mut task_graph_builder = ProperTaskGraphBuilder::new(repo_root.clone(), args, env.clone());
     task_graph_builder.activate_managed()?;
 

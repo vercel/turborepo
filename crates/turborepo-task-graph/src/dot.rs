@@ -2,9 +2,9 @@ use std::io;
 
 use petgraph::{Graph, visit::EdgeRef};
 
-use crate::{Built, Engine, TaskDefinitionInfo, TaskNode};
+use crate::{Built, TaskDefinitionInfo, TaskGraph, TaskNode};
 
-impl<T: TaskDefinitionInfo + Clone> Engine<Built, T> {
+impl<T: TaskDefinitionInfo + Clone> TaskGraph<Built, T> {
     pub fn dot_graph<W: io::Write>(&self, writer: W, is_single: bool) -> Result<(), io::Error> {
         let display_node = match is_single {
             true => |node: &TaskNode| match node {

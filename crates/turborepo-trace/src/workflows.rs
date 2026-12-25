@@ -261,10 +261,10 @@ impl<'g> Runs<'g> {
         let pkg = self.names.get(root).map(String::as_str);
         root == dir
             || pkg == Some(sel)
-            || (turborepo_trace_tasks::glob::is_glob(sel)
-                && (turborepo_trace_tasks::glob::matches(sel, root)
-                    || turborepo_trace_tasks::glob::matches(&dir, root)
-                    || pkg.is_some_and(|p| turborepo_trace_tasks::glob::matches(sel, p))))
+            || (turborepo_trace_core::glob::is_glob(sel)
+                && (turborepo_trace_core::glob::matches(sel, root)
+                    || turborepo_trace_core::glob::matches(&dir, root)
+                    || pkg.is_some_and(|p| turborepo_trace_core::glob::matches(sel, p))))
     }
 
     /// The references of every task, by what they name: which tasks run a
@@ -464,7 +464,7 @@ impl<'g> Runs<'g> {
                 if o.package.is_some() || path.starts_with('/') {
                     continue;
                 }
-                let (prefix, _) = turborepo_trace_tasks::glob::split_static_prefix(
+                let (prefix, _) = turborepo_trace_core::glob::split_static_prefix(
                     o.pattern.as_ref().map_or("", |p| p.as_str()),
                 );
                 let mut parts: Vec<&str> = Vec::new();

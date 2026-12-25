@@ -19,7 +19,6 @@ pub use recursive_invocation::command_invokes_turbo;
 use tokio::{sync::mpsc, task::JoinError};
 use tracing::{Instrument, Span, debug};
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
-use turborepo_engine::{ExecuteError, ExecutionOptions, Message, TaskError};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_errors::TURBO_SITE;
 use turborepo_log::grouping::{GroupingLayer, GroupingMode};
@@ -32,6 +31,7 @@ use turborepo_run_summary::{
     self as summary, GlobalHashSummary, RunTracker, SummaryConfig, TaskTracker,
 };
 use turborepo_scm::OidHash;
+use turborepo_task_graph::{ExecuteError, ExecutionOptions, Message, TaskError};
 use turborepo_task_hash::{
     DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig, HashPlan,
     PackageInputsHashes, PrecomputedTask, TaskHasher,
@@ -44,8 +44,8 @@ use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix};
 use wax::Program;
 
 use crate::{
-    Engine, ExecConfig, InternalError as TaskInternalError, TaskAccessProvider, TaskErrorCollector,
-    TaskWarningCollector,
+    ExecConfig, InternalError as TaskInternalError, TaskAccessProvider, TaskErrorCollector,
+    TaskGraph, TaskWarningCollector,
 };
 
 // This holds the whole world
@@ -300,7 +300,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
 
     fn dependency_output_hashes(
         &self,
-        engine: &Engine,
+        engine: &TaskGraph,
         task_id: &TaskId<'static>,
     ) -> Result<DependencyOutputHashes, Error> {
         let Some(task_definition) = engine.task_definition(task_id) else {
@@ -409,7 +409,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
     #[tracing::instrument(skip_all)]
     pub async fn visit(
         &self,
-        engine: Arc<Engine>,
+        engine: Arc<TaskGraph>,
         telemetry: &GenericEventBuilder,
     ) -> Result<Vec<TaskError>, Error> {
         // Pre-compute all task hashes and execution envs in parallel using
@@ -770,7 +770,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         exit_code: i32,
         packages: &HashSet<PackageName>,
         global_hash_summary: GlobalHashSummary<'_>,
-        engine: &Engine,
+        engine: &TaskGraph,
         env_at_execution_start: &EnvironmentVariableMap,
         pkg_inference_root: Option<&AnchoredSystemPath>,
     ) -> Result<(), Error> {

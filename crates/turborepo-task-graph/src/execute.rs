@@ -7,7 +7,7 @@ use turborepo_graph_utils::Walker;
 use turborepo_task_id::TaskId;
 use turborepo_types::StopExecution;
 
-use super::{Built, Engine, TaskDefinitionInfo, TaskNode};
+use super::{Built, TaskDefinitionInfo, TaskGraph, TaskNode};
 
 pub struct Message<T, U> {
     pub info: T,
@@ -56,7 +56,7 @@ impl From<mpsc::error::SendError<Message<VisitorData, VisitorResult>>> for Execu
     }
 }
 
-impl<T: TaskDefinitionInfo + Clone + Send + Sync + 'static> Engine<Built, T> {
+impl<T: TaskDefinitionInfo + Clone + Send + Sync + 'static> TaskGraph<Built, T> {
     /// Execute a task graph by sending task ids to the visitor
     /// while respecting concurrency limits.
     /// The visitor is expected to handle any error handling on its end.
@@ -173,8 +173,8 @@ mod tests {
     use super::*;
     use crate::{Building, TaskInfo};
 
-    fn chain_engine() -> Arc<Engine<Built, TaskInfo>> {
-        let mut engine: Engine<Building, TaskInfo> = Engine::new();
+    fn chain_engine() -> Arc<TaskGraph<Built, TaskInfo>> {
+        let mut engine: TaskGraph<Building, TaskInfo> = TaskGraph::new();
         let lib = TaskId::new("lib", "build");
         let app = TaskId::new("app", "build");
 
@@ -190,8 +190,8 @@ mod tests {
         Arc::new(engine.seal())
     }
 
-    fn branch_engine() -> Arc<Engine<Built, TaskInfo>> {
-        let mut engine: Engine<Building, TaskInfo> = Engine::new();
+    fn branch_engine() -> Arc<TaskGraph<Built, TaskInfo>> {
+        let mut engine: TaskGraph<Building, TaskInfo> = TaskGraph::new();
         let lib = TaskId::new("lib", "build");
         let app = TaskId::new("app", "build");
         let other = TaskId::new("other", "build");
@@ -211,7 +211,7 @@ mod tests {
     }
 
     async fn execute_with_results(
-        engine: Arc<Engine<Built, TaskInfo>>,
+        engine: Arc<TaskGraph<Built, TaskInfo>>,
         results: HashMap<TaskId<'static>, Result<(), StopExecution>>,
     ) -> Vec<TaskId<'static>> {
         let (tx, mut rx) = mpsc::channel(16);

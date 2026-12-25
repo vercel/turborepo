@@ -1791,7 +1791,7 @@ impl TaskOutputsExt for TaskOutputs {
 //
 // These traits define interfaces that allow higher-level crates (like
 // turborepo-run-summary) to depend on abstractions rather than concrete
-// implementations from lower-level crates (like turborepo-engine,
+// implementations from lower-level crates (like turborepo-task-graph,
 // turborepo-task-hash). This enables proper dependency direction where
 // infrastructure crates don't need to depend on reporting/presentation crates.
 
@@ -1802,7 +1802,7 @@ impl TaskOutputsExt for TaskOutputs {
 /// full engine implementation.
 ///
 /// # Implementors
-/// - `Engine<Built, TaskDefinition>` from `turborepo-engine`
+/// - `TaskGraph<Built, TaskDefinition>` from `turborepo-task-graph`
 ///
 /// # Associated Types
 /// - `TaskIter`: An iterator over task IDs for dependencies/dependents.

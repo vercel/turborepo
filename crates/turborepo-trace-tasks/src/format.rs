@@ -208,6 +208,8 @@ pub fn drop_in_place_deps(spec: &mut TaskSpec) {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_trace_core::Fsx;
+
     use super::*;
     use crate::{registry::Budget, shell::Env};
 
@@ -223,6 +225,7 @@ mod tests {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         format_only(line, root, &cx)
     }
@@ -299,6 +302,7 @@ mod tests {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         assert!(script_formats_in_place(&root, "fmt", &cx));
         assert!(script_formats_in_place(&root, "wrap", &cx));

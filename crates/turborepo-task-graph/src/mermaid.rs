@@ -4,7 +4,7 @@ use itertools::Itertools;
 use petgraph::{Graph, visit::EdgeRef};
 use rand::{Rng, SeedableRng, distr::Distribution, rngs::SmallRng};
 
-use crate::{Built, Engine, TaskDefinitionInfo, TaskNode};
+use crate::{Built, TaskDefinitionInfo, TaskGraph, TaskNode};
 
 struct CapitalLetters;
 
@@ -19,7 +19,7 @@ fn generate_id<R: Rng>(rng: &mut R) -> String {
     CapitalLetters.sample_iter(rng).take(4).join("")
 }
 
-impl<T: TaskDefinitionInfo + Clone> Engine<Built, T> {
+impl<T: TaskDefinitionInfo + Clone> TaskGraph<Built, T> {
     pub fn mermaid_graph<W: io::Write>(&self, writer: W, is_single: bool) -> Result<(), io::Error> {
         render_graph(writer, &self.task_graph, is_single)
     }

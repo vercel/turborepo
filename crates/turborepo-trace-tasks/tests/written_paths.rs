@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     registry::{Budget, Recognition, RecognizeCx, registry},
     shell,
@@ -31,6 +32,7 @@ fn recognize_with(
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
+        fs: &Fsx,
     };
     let mut out = TaskSpec::default();
     let start = Instant::now();
@@ -101,6 +103,7 @@ fn exhausted_written_paths_cover_the_whole_repository() {
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
+        fs: &Fsx,
     };
     let mut out = TaskSpec::default();
     let rep = registry().recognize(&cmd, &cx, &mut out);

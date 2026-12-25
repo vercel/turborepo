@@ -1,7 +1,8 @@
 //! The read-only graph interface the query engine runs on.
 
+use turborepo_trace_core::glob::Glob;
+
 use crate::{
-    glob::Glob,
     set::NodeSet,
     vocab::{EdgeAttr, Effect, Origin, Phase, RefFlags, RefKind, UncertaintyKind},
 };
@@ -147,8 +148,8 @@ pub struct Membership<'a> {
     /// Directory relative to the graph root, without trailing slash (`""` =
     /// root).
     pub dir: &'a str,
-    /// Glob relative to `dir` (see [`crate::glob`]); `**` patterns cover
-    /// subdirectories.
+    /// Glob relative to `dir` (see [`turborepo_trace_core::glob`]); `**`
+    /// patterns cover subdirectories.
     pub pattern: &'a str,
 }
 

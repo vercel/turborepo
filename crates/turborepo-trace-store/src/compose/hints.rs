@@ -54,10 +54,8 @@
 use std::{collections::HashMap, path::Path};
 
 use serde::Deserialize;
-use turborepo_trace_graph::{
-    self as q, EdgeAttr, GraphView, NodeId, NodeSet, Patch,
-    glob::{Glob, is_glob},
-};
+use turborepo_trace_core::glob::{Glob, is_glob};
+use turborepo_trace_graph::{self as q, EdgeAttr, GraphView, NodeId, NodeSet, Patch};
 
 use super::{
     Graph,

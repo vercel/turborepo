@@ -43,11 +43,11 @@ use std::{
 };
 
 use serde::Serialize;
+use turborepo_trace_core::glob::{Glob, is_glob};
 
 use crate::{
     change::{AffectedOptions, Disposition},
     engine::Engine,
-    glob::{Glob, is_glob},
     set::NodeSet,
     view::{Adjacency, GraphView, NodeId},
     vocab::{EdgeFilter, Effect, Origin, RefFlags, UncertaintyKind},

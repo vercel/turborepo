@@ -3,7 +3,7 @@
 //! `turbo trace` reads `turbo.json` itself (`turborepo-trace-tasks`,
 //! `sources/turbo.rs`) to know which task's outputs a test may read. Its
 //! `dependsOn` and `outputs` must cover what turbo resolves for every task
-//! (`Engine::task_definition`, as `turbo run --dry=json` prints it under
+//! (`TaskGraph::task_definition`, as `turbo run --dry=json` prints it under
 //! `resolvedTaskDefinition`), on every integration fixture turbo can plan:
 //! equal where one definition of the root `turbo.json` applies, and a superset
 //! where a package `turbo.json` or a root `<package>#<task>` adds to it (the
@@ -25,7 +25,7 @@ use std::{
 
 use turborepo_trace_tasks::{
     Options, TaskRef, analyze_package,
-    sources::{SourceCx, TaskSource, Workspace, turbo::Turbo},
+    sources::{Fsx, SourceCx, TaskSource, Workspace, turbo::Turbo},
 };
 
 use crate::common::{run_turbo_with_env, setup};
@@ -233,6 +233,7 @@ fn trace_side(
         let cx = SourceCx {
             workspace: ws,
             package: pkg,
+            fs: &Fsx,
         };
         for t in analyze_package(ws, pkg, &Options::default()) {
             tasks.insert(

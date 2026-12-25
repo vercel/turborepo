@@ -112,7 +112,7 @@ pub enum Error {
     PruneKnowledge(#[from] turborepo_repository::prune_knowledge::Error),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Engine(#[from] turborepo_engine::BuilderError),
+    Engine(#[from] turborepo_task_graph::BuilderError),
 }
 
 impl From<PatchPathError> for Error {

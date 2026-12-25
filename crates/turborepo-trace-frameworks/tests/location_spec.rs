@@ -16,7 +16,7 @@ use std::{
     sync::Arc,
 };
 
-use turborepo_trace_core::{DirCache, fsx};
+use turborepo_trace_core::{DirCache, Fsx, fsx};
 use turborepo_trace_frameworks::{
     FrameworkInputs, framework,
     location::{ProjectSpec, Tree, verdict},
@@ -34,7 +34,7 @@ fn load(repo: &Path, rel: &str) -> FrameworkInputs {
     let fs = Arc::new(DirCache::new());
     fs.confine(repo, []);
     let jest = framework("jest").unwrap();
-    fsx::with_fs(&fs, || jest.load(&repo.join(rel)))
+    fsx::with_fs(&fs, || jest.load(&repo.join(rel), &Fsx))
 }
 
 fn repo(name: &str) -> (tempfile::TempDir, PathBuf) {

@@ -1453,8 +1453,27 @@ fn watch_task_inputs_do_not_rerun_non_cacheable_dependencies_or_persistent_depen
     );
 }
 
-fn setup_watch_global_input_exclusion_test() -> (tempfile::TempDir, PathBuf) {
+fn start_global_input_watch() -> (tempfile::TempDir, tempfile::TempDir, WatchGuard) {
     let (tempdir, test_dir) = setup_watch_test();
+    // Windows reports directory changes for the fixture's ignored .markers
+    // writes. If they arrive with config.txt, both packages have changed.
+    // Keep the observations outside the tree under test.
+    let markers = tempfile::tempdir().unwrap();
+    for pkg in ["a", "b"] {
+        let dir = markers.path().join("packages").join(pkg).join(".markers");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            test_dir.join(format!("packages/{pkg}/build.js")),
+            format!(
+                r#"const path = require('node:path');
+const marker = path.join({}, require('node:crypto').randomUUID());
+require('node:fs').writeFileSync(marker, '');
+"#,
+                serde_json::to_string(&dir).unwrap()
+            ),
+        )
+        .unwrap();
+    }
 
     fs::write(
         test_dir.join("turbo.json"),
@@ -1504,70 +1523,58 @@ fn setup_watch_global_input_exclusion_test() -> (tempfile::TempDir, PathBuf) {
         ],
     );
 
-    (tempdir, test_dir)
+    let guard = WatchGuard::new(spawn_turbo_watch(&test_dir));
+    for pkg in ["a", "b"] {
+        assert_eq!(
+            wait_for_markers(markers.path(), pkg, 1, Duration::from_secs(30)),
+            1,
+            "pkg-{pkg} must finish its initial build"
+        );
+    }
+    (tempdir, markers, guard)
 }
 
 #[test]
 fn watch_task_inputs_skip_global_inputs_a_task_excludes() {
-    let (_tempdir, test_dir) = setup_watch_global_input_exclusion_test();
-    let guard = WatchGuard::new(spawn_turbo_watch(&test_dir));
-
-    wait_for_markers(&test_dir, "a", 1, Duration::from_secs(30));
-    wait_for_markers(&test_dir, "b", 1, Duration::from_secs(30));
-    std::thread::sleep(Duration::from_secs(2));
-
-    let a_before = marker_count(&test_dir, "a");
-    let b_before = marker_count(&test_dir, "b");
+    let (repo, markers, guard) = start_global_input_watch();
+    let test_dir = repo.path();
 
     fs::write(test_dir.join("config.txt"), "v2\n").unwrap();
-    crate::common::git(&test_dir, &["add", "."]);
-    crate::common::git(&test_dir, &["commit", "-m", "change config", "--quiet"]);
+    crate::common::git(test_dir, &["add", "."]);
+    crate::common::git(test_dir, &["commit", "-m", "change config", "--quiet"]);
 
-    let a_after = wait_for_markers(&test_dir, "a", a_before + 1, Duration::from_secs(30));
+    let a_after = wait_for_markers(markers.path(), "a", 2, Duration::from_secs(30));
     // pkg-b has nothing left to rerun, so wait out the same window pkg-b would
     // have needed before reading its marker count.
-    wait_for_markers(&test_dir, "b", b_before + 1, Duration::from_secs(3));
-    let b_after = marker_count(&test_dir, "b");
+    let b_after = wait_for_markers(markers.path(), "b", 2, Duration::from_secs(3));
 
     drop(guard);
 
     assert!(
-        a_after > a_before,
-        "global.inputs are pkg-a#build's inputs, so changing config.txt must rerun it. before: \
-         {a_before}, after: {a_after}"
+        a_after > 1,
+        "changing config.txt must rerun pkg-a#build, got {a_after} builds"
     );
     assert_eq!(
-        b_after, b_before,
-        "pkg-b#build excludes config.txt, so changing it must not rerun pkg-b. before: \
-         {b_before}, after: {b_after}"
+        b_after, 1,
+        "pkg-b#build excludes config.txt, so changing it must not rerun pkg-b"
     );
 }
 
 #[test]
 fn watch_task_inputs_rerun_on_deleted_global_input() {
-    let (_tempdir, test_dir) = setup_watch_global_input_exclusion_test();
-    let guard = WatchGuard::new(spawn_turbo_watch(&test_dir));
-
-    wait_for_markers(&test_dir, "a", 1, Duration::from_secs(30));
-    wait_for_markers(&test_dir, "b", 1, Duration::from_secs(30));
-    std::thread::sleep(Duration::from_secs(2));
-
-    let a_before = marker_count(&test_dir, "a");
-    let b_before = marker_count(&test_dir, "b");
+    let (repo, markers, guard) = start_global_input_watch();
+    let test_dir = repo.path();
 
     fs::remove_file(test_dir.join("config.txt")).unwrap();
-    crate::common::git(&test_dir, &["add", "-A"]);
-    crate::common::git(&test_dir, &["commit", "-m", "delete config", "--quiet"]);
+    crate::common::git(test_dir, &["add", "-A"]);
+    crate::common::git(test_dir, &["commit", "-m", "delete config", "--quiet"]);
 
-    let a_after = wait_for_markers(&test_dir, "a", a_before + 1, Duration::from_secs(30));
-    wait_for_markers(&test_dir, "b", b_before + 1, Duration::from_secs(3));
-    let _ = marker_count(&test_dir, "b");
+    let a_after = wait_for_markers(markers.path(), "a", 2, Duration::from_secs(30));
 
     drop(guard);
 
     assert!(
-        a_after > a_before,
-        "deleting config.txt must rerun pkg-a, which includes it. before: {a_before}, after: \
-         {a_after}"
+        a_after > 1,
+        "deleting config.txt must rerun pkg-a, which includes it. before: 1, after: {a_after}"
     );
 }

@@ -6,7 +6,7 @@ fn dependency_outputs_engine(
     ) -> HashMap<AbsoluteSystemPathBuf, PackageJson>,
     tasks: serde_json::Value,
     workspaces: &[&str],
-) -> Result<Engine<Built, TaskDefinition>, BuilderError> {
+) -> Result<TaskGraph<Built, TaskDefinition>, BuilderError> {
     let repo_root_dir = TempDir::new().unwrap();
     let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
     let package_graph = mock_package_graph(&repo_root, package_jsons_for_repo(&repo_root));

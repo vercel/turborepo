@@ -55,7 +55,7 @@ impl<'a> From<&'a APIClientOpts> for ManualLoginOptions<'a> {
     fn from(value: &'a APIClientOpts) -> Self {
         let api_url = Some(value.api_url.as_str())
             // We ignore the default value for api_url
-            .filter(|api_url| *api_url != crate::config::ConfigurationOptions::default().api_url());
+            .filter(|api_url| *api_url != crate::config::ResolvedConfig::default().api_url());
         let team_id = value.team_id.as_deref().map(TeamIdentifier::Id);
         let team_slug = value.team_slug.as_deref().map(TeamIdentifier::Slug);
         let team_identifier = team_id.or(team_slug);

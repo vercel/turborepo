@@ -11,7 +11,6 @@ use std::{
 };
 
 use turbopath::AbsoluteSystemPath;
-use turborepo_engine::{Built, Engine, EngineBuilder, task_has_command, task_participates};
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_errors::Spanned;
 use turborepo_repository::{
@@ -26,6 +25,7 @@ use turborepo_scope::{
     ChangedFilesDetector, GitChangeDetector, GitRange, Selection, TargetSelector,
     filter::ResolutionError,
 };
+use turborepo_task_graph::{Built, EngineBuilder, TaskGraph, task_has_command, task_participates};
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{FutureFlags, TurboJson, TurboJsonLoader};
 use turborepo_types::{FilterMode, ScopeOpts, TaskDefinition};
@@ -230,7 +230,7 @@ impl SelectionStrategy {
     }
 }
 
-pub(crate) type RunEngine = Engine<Built, TaskDefinition>;
+pub(crate) type RunEngine = TaskGraph<Built, TaskDefinition>;
 
 type FilteredPackages = (
     HashMap<PackageName, PackageInclusionReason>,
@@ -1506,7 +1506,7 @@ impl<'a> TaskPlanner<'a> {
         root_turbo_json: &TurboJson,
         filtered_pkgs: impl Iterator<Item = &'pkg PackageName>,
         entrypoint_exclusions: &HashSet<TaskId<'static>>,
-        turbo_json_loader: &impl turborepo_engine::TurboJsonLoader,
+        turbo_json_loader: &impl turborepo_task_graph::TurboJsonLoader,
         environment: &EnvironmentVariableMap,
     ) -> Result<(RunEngine, HashSet<ToolchainId>), Error> {
         let tasks = requested_tasks(pkg_dep_graph, &self.opts.run_opts.tasks)

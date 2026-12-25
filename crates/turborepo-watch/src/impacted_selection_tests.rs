@@ -2,7 +2,6 @@ use std::{collections::HashSet, fs, sync::Arc};
 
 use serde_json::json;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_engine::Building;
 use turborepo_repository::{
     discovery::{DiscoveryResponse, WorkspaceData},
     package_graph::{PackageGraph, PackageName},
@@ -15,7 +14,8 @@ use turborepo_repository::{
     },
 };
 use turborepo_repository_watcher::PackageChangeEvent;
-use turborepo_task_filter::Engine;
+use turborepo_task_filter::TaskGraph;
+use turborepo_task_graph::Building;
 use turborepo_task_id::TaskId;
 use turborepo_types::{TaskDefinition, TaskInputs};
 
@@ -151,7 +151,7 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         inputs: TaskInputs::new(vec![pattern.into()]),
         ..Default::default()
     };
-    let mut engine: Engine<Building> = Engine::new();
+    let mut engine: TaskGraph<Building> = TaskGraph::new();
     for (id, definition) in [
         (web.clone(), input("src/main.ts")),
         (

@@ -94,7 +94,20 @@ pub(crate) fn has_live_member_in_process_group(pgid: libc::pid_t) -> bool {
 
     #[cfg(not(target_os = "linux"))]
     {
-        true
+        // Zombies still exist in the process group until reaped; they are not
+        // live members and must not keep shutdown draining.
+        let mut system = System::new();
+        system.refresh_processes();
+        for (pid, process) in system.processes() {
+            if matches!(process.status(), sysinfo::ProcessStatus::Zombie) {
+                continue;
+            }
+            let pid = pid.as_u32() as libc::pid_t;
+            if unsafe { libc::getpgid(pid) } == pgid {
+                return true;
+            }
+        }
+        false
     }
 }
 

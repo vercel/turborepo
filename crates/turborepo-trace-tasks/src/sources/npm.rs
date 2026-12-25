@@ -762,6 +762,8 @@ impl Recognizer for Lerna {
 mod tests {
     use std::collections::BTreeMap;
 
+    use turborepo_trace_core::Fsx;
+
     use crate::{
         registry::{Budget, RecognizeCx, registry},
         shell,
@@ -787,6 +789,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         let mut out = TaskSpec::default();
         for c in &parsed.commands {
@@ -820,6 +823,8 @@ mod tests {
 mod recognition_tests {
     use std::path::Path;
 
+    use turborepo_trace_core::Fsx;
+
     use super::*;
     use crate::{registry::Budget, shell, spec::Word};
 
@@ -837,6 +842,7 @@ mod recognition_tests {
             scripts,
             depth: 0,
             budget,
+            fs: &Fsx,
         }
     }
 

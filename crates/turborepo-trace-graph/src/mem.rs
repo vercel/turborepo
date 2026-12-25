@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
+use turborepo_trace_core::glob::Glob;
+
 use crate::{
-    glob::Glob,
     set::NodeSet,
     view::{
         Adjacency, Edge, GraphView, Membership, NodeId, PackageId, PackageInfo, PackageVersion,
