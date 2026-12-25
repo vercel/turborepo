@@ -1227,7 +1227,10 @@ mod test {
     #[test]
     fn package_resolver_uses_a_tsconfig_that_loads() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        // Canonicalize to match the resolver's symlink-resolved paths
+        // (e.g. /var → /private/var on macOS).
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let root = AbsoluteSystemPath::from_std_path(&root).unwrap();
         write_alias_fixture(
             root,
             r#"{ "compilerOptions": { "paths": { "@/*": ["./*"] } } }"#,
