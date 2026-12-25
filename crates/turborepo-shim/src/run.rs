@@ -1381,7 +1381,7 @@ mod tests {
             mode: RepoMode::SinglePackage,
             javascript: Some(JavaScriptRoot {
                 package_json: Default::default(),
-                package_manager: Ok(PackageManager::Bun),
+                package_manager: Ok(JsPackageManager::bun()),
             }),
         };
         for (cwd, expected) in [
@@ -1392,7 +1392,8 @@ mod tests {
             ),
         ] {
             let mut args = boundary_args(&root, Some(&cwd), None);
-            let (executable, runner_args) = turbo_download_command(&PackageManager::Bun, "2.0.3");
+            let (executable, runner_args) =
+                turbo_download_command(&JsPackageManager::bun(), "2.0.3");
             let mut command = process::Command::new(executable);
             command.args(runner_args);
             configure_downloaded_turbo(&mut command, &repo, "2.0.3", &mut args)?;
