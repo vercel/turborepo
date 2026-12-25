@@ -42,6 +42,7 @@ use std::{
 };
 
 use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded};
+use turborepo_lockfiles::diff::{LockDiff as JsLockDiff, LockfileView as JsLockfileView};
 use turborepo_trace_graph::{Change, ChangeKind, GraphView, PackageId, PackageVersion};
 use turborepo_trace_lockfile::{LockDiff, Lockfile};
 use turborepo_trace_store::Graph;
@@ -805,21 +806,53 @@ fn eco_of(name: &str) -> (&str, &str) {
     }
 }
 
+/// One parsed side of a changed lockfile.
+enum LockSide {
+    /// A Go or Cargo lockfile in the engine's neutral model.
+    Engine(Box<Lockfile>),
+    /// A JavaScript lockfile in Turborepo's normalized package view.
+    Js(JsLockfileView),
+}
+
+impl LockSide {
+    fn package_name_version(&self, id: &str) -> Option<(String, String)> {
+        match self {
+            LockSide::Engine(lockfile) => lockfile
+                .package(id)
+                .map(|p| (p.name.clone(), p.version.clone())),
+            LockSide::Js(view) => view
+                .package(id)
+                .map(|p| (p.name.clone(), p.version.clone())),
+        }
+    }
+}
+
 /// Parses one side of a lockfile change. For Go, `mod` and `sum` are the
 /// module's `go.mod` and `go.sum`.
-fn parse(name: &str, text: Option<&str>, go_sum: Option<&str>) -> Option<Lockfile> {
+fn parse(name: &str, text: Option<&str>, go_sum: Option<&str>) -> Option<LockSide> {
     let text = text?;
     if name == "go.mod" {
-        return turborepo_trace_lockfile::gosum::parse(text, go_sum).ok();
+        return turborepo_trace_lockfile::gosum::parse(text, go_sum)
+            .ok()
+            .map(|lock| LockSide::Engine(Box::new(lock)));
     }
-    turborepo_trace_lockfile::parse_named(name, text).ok()
+    if name == "Cargo.lock" {
+        return turborepo_trace_lockfile::parse_named(name, text)
+            .ok()
+            .map(|lock| LockSide::Engine(Box::new(lock)));
+    }
+    let core = turborepo_lockfiles::parse_js_named(name, text)
+        .ok()
+        .flatten()?;
+    let view = turborepo_lockfiles::view(&*core).ok()?;
+    Some(LockSide::Js(view))
 }
 
 /// Computes the package effects of `changes` (see the module docs).
 /// Old and new sides of changed non-Go lockfiles, parsed ahead of [`effects`]
 /// (they don't need the graph, so this overlaps with the graph refresh).
 #[derive(Default)]
-pub struct PreParsed(HashMap<String, (Option<Lockfile>, Option<Lockfile>)>);
+pub struct PreParsed(HashMap<String, (Option<LockSide>, Option<LockSide>)>);
 
 /// Parses the old (`git show`) and new sides of every changed non-Go lockfile
 /// in `changes`.
@@ -992,31 +1025,48 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
             || (c.kind == ChangeKind::Added && new.is_some() && git.is_some());
         if precise {
             let new = new.as_ref().expect("precise");
-            let ids: Vec<String> = match &old {
-                Some(o) => {
-                    let d: LockDiff = turborepo_trace_lockfile::diff(o, new);
+            let mut record_importer = |path: &str, changed: &[String], affected: &[String]| {
+                let importer = match (dir, path) {
+                    (d, "." | "") => d.to_owned(),
+                    ("", p) => p.to_owned(),
+                    (d, p) => format!("{d}/{p}"),
+                };
+                // `changed`: another package, added or removed. `affected`: the same
+                // package with another closure, also when no package changed at all
+                // (the importer moved to another peer variant of its test runner).
+                let names: BTreeSet<&str> = changed
+                    .iter()
+                    .map(String::as_str)
+                    .chain(affected.iter().map(String::as_str))
+                    .collect();
+                for name in names {
+                    fx.importer_deps.push(ImporterDep {
+                        importer: importer.clone(),
+                        name: name.to_owned(),
+                        source: c.path.clone(),
+                    });
+                }
+            };
+            let ids: Vec<String> = match (&old, new) {
+                (Some(LockSide::Engine(o)), LockSide::Engine(n)) => {
+                    let d: LockDiff = turborepo_trace_lockfile::diff(o, n);
                     for imp in &d.importers {
-                        let importer = match (dir, imp.path.as_str()) {
-                            (d, "." | "") => d.to_owned(),
-                            ("", p) => p.to_owned(),
-                            (d, p) => format!("{d}/{p}"),
-                        };
-                        // `changed`: another package, added or removed. `affected`: the same
-                        // package with another closure, also when no package changed at all
-                        // (the importer moved to another peer variant of its test runner).
-                        let names: BTreeSet<&str> = imp
-                            .changed
-                            .iter()
-                            .map(|ch| ch.name.as_str())
-                            .chain(imp.affected.iter().map(String::as_str))
-                            .collect();
-                        for name in names {
-                            fx.importer_deps.push(ImporterDep {
-                                importer: importer.clone(),
-                                name: name.to_owned(),
-                                source: c.path.clone(),
-                            });
-                        }
+                        let changed: Vec<String> =
+                            imp.changed.iter().map(|ch| ch.name.clone()).collect();
+                        record_importer(&imp.path, &changed, &imp.affected);
+                    }
+                    d.affected_packages()
+                        .closure_changed
+                        .iter()
+                        .cloned()
+                        .collect()
+                }
+                (Some(LockSide::Js(o)), LockSide::Js(n)) => {
+                    let d: JsLockDiff = turborepo_lockfiles::diff_views(o, n);
+                    for imp in &d.importers {
+                        let changed: Vec<String> =
+                            imp.changed.iter().map(|ch| ch.name.clone()).collect();
+                        record_importer(&imp.path, &changed, &imp.affected);
                     }
                     d.affected_packages()
                         .closure_changed
@@ -1025,17 +1075,20 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
                         .collect()
                 }
                 // A new lockfile: everything it locks is new.
-                None => new.packages().iter().map(|p| p.id.clone()).collect(),
+                (None, LockSide::Engine(n)) => n.packages().iter().map(|p| p.id.clone()).collect(),
+                (None, LockSide::Js(n)) => n.packages().iter().map(|p| p.id.clone()).collect(),
+                _ => Vec::new(),
             };
             let mut n = 0usize;
             for id in &ids {
-                let Some(lp) = new.package(id) else { continue };
-                let Some(list) = ext.get(&(eco.to_owned(), canon(eco, &lp.name))) else {
+                let Some((name, version)) = new.package_name_version(id) else {
+                    continue;
+                };
+                let Some(list) = ext.get(&(eco.to_owned(), canon(eco, &name))) else {
                     continue;
                 };
                 for (v, p) in list {
-                    if *v == lp.version
-                        || v.trim_start_matches('v') == lp.version.trim_start_matches('v')
+                    if *v == version || v.trim_start_matches('v') == version.trim_start_matches('v')
                     {
                         n += 1;
                         fx.packages.push(PackageChange {

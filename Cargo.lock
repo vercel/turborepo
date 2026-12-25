@@ -8435,7 +8435,9 @@ version = "0.1.0"
 dependencies = [
  "biome_json_parser",
  "biome_json_syntax",
+ "bitflags 2.13.0",
  "dashmap 6.2.1",
+ "fixedbitset 0.5.7",
  "itertools 0.14.0",
  "memchr",
  "node-semver",
@@ -9411,6 +9413,7 @@ dependencies = [
  "turborepo-cache",
  "turborepo-ci",
  "turborepo-dirs",
+ "turborepo-lockfiles",
  "turborepo-microfrontends-config",
  "turborepo-rayon-compat",
  "turborepo-repository",
@@ -9560,6 +9563,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "turborepo-lockfiles",
  "turborepo-trace-testkit",
 ]
 

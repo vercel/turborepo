@@ -807,6 +807,7 @@ pub fn normalize_importer_path(path: &str) -> String {
 }
 
 /// Joins a relative path onto an importer path and normalizes it.
+#[cfg(test)]
 pub(crate) fn join_importer_path(base: &str, rel: &str) -> String {
     if base == "." || base.is_empty() {
         normalize_importer_path(rel)

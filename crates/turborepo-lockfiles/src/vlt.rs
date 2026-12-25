@@ -369,6 +369,94 @@ impl Serialize for Edges<'_> {
     }
 }
 
+impl VltLockfile {
+    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+        use crate::diff::{
+            LockfileView, ViewDepKind, ViewEdge, ViewFlags, ViewImporter, ViewMeta, ViewPackage,
+            ViewTarget, normalize_importer_path,
+        };
+
+        let edge_kind = |kind: &str| match kind {
+            "dev" => ViewDepKind::Dev,
+            "optional" => ViewDepKind::Optional,
+            "peer" | "peerOptional" => ViewDepKind::Peer,
+            _ => ViewDepKind::Prod,
+        };
+        let target = |to: &str| -> ViewTarget {
+            if self.nodes.contains_key(to) {
+                ViewTarget::Package(to.to_string())
+            } else if to == ROOT_IMPORTER {
+                ViewTarget::Importer(".".to_string())
+            } else if let Some(path) = workspace_path(to) {
+                ViewTarget::Importer(normalize_importer_path(&path))
+            } else {
+                ViewTarget::Unresolved(to.to_string())
+            }
+        };
+        let edges = |from: &str| -> Vec<ViewEdge> {
+            self.edges_of(from)
+                .map(|edge| ViewEdge {
+                    name: edge.name().to_string(),
+                    kind: edge_kind(edge.kind()),
+                    target: target(edge.to()),
+                    specifier: None,
+                })
+                .collect()
+        };
+
+        let mut packages = Vec::new();
+        for (id, node) in &self.nodes {
+            let flags = node.get(NODE_FLAGS).and_then(Value::as_u64).unwrap_or(0);
+            let name = node
+                .get(NODE_NAME)
+                .and_then(Value::as_str)
+                .unwrap_or(id.as_str());
+            let version = if id.starts_with("remote~") {
+                node_version(id, node)
+            } else {
+                id_version(id)
+            };
+            let mut pkg = ViewPackage::new(id.clone(), name, version);
+            pkg.integrity = node
+                .get(NODE_INTEGRITY)
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            pkg.resolution = node
+                .get(NODE_RESOLVED)
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            pkg.dependencies = edges(id);
+            pkg.flags = ViewFlags {
+                dev: flags & FLAG_DEV != 0,
+                optional: flags & FLAG_OPTIONAL != 0,
+                peer: false,
+                bundled: false,
+            };
+            packages.push(pkg);
+        }
+
+        let mut importer_ids: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::from([ROOT_IMPORTER.to_string()]);
+        for edge in &self.edges {
+            if edge.from() == ROOT_IMPORTER || edge.from().starts_with(WORKSPACE_PREFIX) {
+                importer_ids.insert(edge.from().to_string());
+            }
+        }
+        let mut importers = Vec::new();
+        for id in importer_ids {
+            let path = if id == ROOT_IMPORTER {
+                ".".to_string()
+            } else {
+                workspace_path(&id).unwrap_or_else(|| ".".to_string())
+            };
+            let mut imp = ViewImporter::new(&path);
+            imp.dependencies = edges(&id);
+            importers.push(imp);
+        }
+        LockfileView::from_parts(packages, importers, Default::default(), ViewMeta::default())
+    }
+}
+
 impl Lockfile for VltLockfile {
     #[tracing::instrument(skip_all)]
     fn resolve_package(

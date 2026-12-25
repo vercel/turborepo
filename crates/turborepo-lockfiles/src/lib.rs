@@ -16,7 +16,9 @@ mod berry;
 mod bun;
 mod cargo;
 mod closure_dp;
+pub mod diff;
 mod error;
+pub mod js;
 mod npm;
 mod pnpm;
 mod uv;
@@ -37,7 +39,12 @@ pub use cargo::{
     cargo_external_closure_indices, cargo_external_closures, cargo_prune_lock,
 };
 use dashmap::DashMap;
+pub use diff::{
+    AffectedPackages, ChangedFields, DirectDep, DirectDepChange, ImporterDiff, ImporterStatus,
+    LockDiff, LockfileView, PackageChange, VersionChange, diff, diff_views, view,
+};
 pub use error::Error;
+pub use js::{JsLockfileKind, detect_js, parse_js, parse_js_named};
 pub use npm::*;
 pub use pnpm::{PnpmLockfile, pnpm_global_change, pnpm_subgraph};
 use rayon::prelude::*;

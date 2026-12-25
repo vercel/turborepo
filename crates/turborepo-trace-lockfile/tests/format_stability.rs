@@ -126,7 +126,11 @@ fn requote_line(line: &str, keys: bool, values: bool, rng: &mut Rng) -> String {
     };
     let value = rest.trim_start();
     let plain_value = !value.is_empty()
-        && !value.starts_with(['{', '[', '\'', '"', '|', '>', '&', '*', '!', '#']);
+        && !value.starts_with(['{', '[', '\'', '"', '|', '>', '&', '*', '!', '#'])
+        // Quoting a YAML scalar that resolves as a boolean, null or number
+        // changes its type rather than only its formatting.
+        && !matches!(value, "true" | "false" | "null" | "~")
+        && value.parse::<f64>().is_err();
     let value = if values && plain_value && rng.coin() {
         quote(value, rng)
     } else {
@@ -442,12 +446,22 @@ fn flip_yarn_value(line: &str) -> String {
     let Some((key, value)) = content.split_once(' ') else {
         return line.to_string();
     };
-    let value = if let Some(v) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-        if v.contains(' ') || v.is_empty() {
-            value.to_string()
-        } else {
-            v.to_string()
-        }
+    // Yarn's SYML scalars stop at `:`, `,` and `#` unless quoted, and only
+    // some first characters are valid unquoted, so flip only scalars that are
+    // valid in both forms.
+    let unquoted = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+    let inner = unquoted.unwrap_or(value);
+    if inner.contains([' ', ':', ',', '#'])
+        || inner.is_empty()
+        || !inner
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '/')
+    {
+        return line.to_string();
+    }
+    let value = if unquoted.is_some() {
+        inner.to_string()
     } else {
         format!("\"{value}\"")
     };
