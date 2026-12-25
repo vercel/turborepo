@@ -257,8 +257,8 @@ impl WorkspaceMembers for DeclaredMembers {
         for p in &patterns {
             let p = p.trim().trim_start_matches("./").trim_end_matches('/');
             match p.strip_prefix('!') {
-                Some(n) => exclude.push(Glob::new(n.trim_start_matches("./"))),
-                None if !p.is_empty() => include.push(Glob::new(p)),
+                Some(n) => exclude.push(Glob::new_lenient(n)),
+                None if !p.is_empty() => include.push(Glob::new_lenient(p)),
                 None => {}
             }
         }
@@ -266,17 +266,9 @@ impl WorkspaceMembers for DeclaredMembers {
             .iter()
             .filter_map(|f| {
                 let dir = f.strip_suffix("/package.json")?;
-                let d = dir.as_bytes();
-                // A member pattern names directories: match it on its own, without a
-                // basename shortcut (`Glob` matches slash-free patterns against the last
-                // component).
-                let matches = |g: &Glob| {
-                    if g.as_str().contains('/') {
-                        g.matches(d)
-                    } else {
-                        !dir.contains('/') && g.matches(d)
-                    }
-                };
+                // Member patterns match the whole directory path: a slash-free pattern
+                // names a root directory, not any directory of that name.
+                let matches = |g: &Glob| g.matches(dir);
                 (include.iter().any(matches) && !exclude.iter().any(matches))
                     .then(|| dir.to_owned())
             })
@@ -574,5 +566,32 @@ mod tests {
         assert_eq!(w.owner("packages/x/test/fixture/package.json"), 2);
         assert_eq!(w.owner("services/sandbox/a.ts"), 0);
         assert_eq!(w.owner("x.ts"), 0);
+    }
+
+    #[test]
+    fn declared_members_use_the_shared_glob_syntax() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let files = [
+            "package.json",
+            "web/package.json",
+            "apps/web/package.json",
+            "apps/admin/package.json",
+            "packages/web/package.json",
+        ];
+        for f in files {
+            std::fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
+            std::fs::write(r.join(f), "{}").unwrap();
+        }
+        std::fs::write(
+            r.join("package.json"),
+            r#"{"name":"root","workspaces":["web","apps/{web,admin}","!apps/admin"]}"#,
+        )
+        .unwrap();
+        let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
+        let w = Workspace::discover(r, &files);
+        let roots: Vec<_> = w.packages.iter().map(|p| p.root.as_str()).collect();
+        assert_eq!(roots, ["", "apps/web", "web"]);
+        assert_eq!(w.owner("packages/web/a.ts"), 0);
     }
 }
