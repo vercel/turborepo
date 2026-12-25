@@ -50,7 +50,6 @@ pub struct RunBuilderInput {
 }
 
 use turborepo_ci::Vendor;
-use turborepo_engine::{Built, Engine};
 pub use turborepo_env::EnvironmentVariableMap;
 use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
 use turborepo_process::ProcessManager;
@@ -71,6 +70,7 @@ use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
 use turborepo_task_access::TaskAccess;
 use turborepo_task_executor::{ExecConfig, Visitor};
+use turborepo_task_graph::{Built, TaskGraph};
 use turborepo_task_hash::{
     GlobalConfig, GlobalHashes, GlobalInputs, HashPlan, PackageInputsHashes, PrecomputedTask,
     TaskHasher, collect_global_file_hash_inputs, compute_external_deps_hashes,
@@ -160,7 +160,7 @@ pub(crate) struct ExecutionContext {
     pub(crate) managed_environment: Option<Arc<ManagedRun>>,
     pub(crate) filtered_pkgs: HashSet<PackageName>,
     pub(crate) remote_cache_status: RemoteCacheStatus,
-    pub(crate) engine: Arc<Engine<Built, TaskDefinition>>,
+    pub(crate) engine: Arc<TaskGraph<Built, TaskDefinition>>,
     pub(crate) task_access: TaskAccess,
     pub(crate) micro_frontend_configs: Option<MicrofrontendsConfigs>,
 }
@@ -617,7 +617,7 @@ impl Run {
         self.workspace.pkg_dep_graph.clone()
     }
 
-    pub fn engine(&self) -> &Engine<Built, TaskDefinition> {
+    pub fn engine(&self) -> &TaskGraph<Built, TaskDefinition> {
         &self.execution.engine
     }
 
@@ -1048,9 +1048,9 @@ impl Run {
 
         if let Some(graph_opts) = &self.execution.opts.run_opts.graph {
             let spawner = SharedChildSpawner;
-            let graphviz_warning: turborepo_engine::GraphvizWarningFn =
+            let graphviz_warning: turborepo_task_graph::GraphvizWarningFn =
                 Box::new(emit_graphviz_warning);
-            turborepo_engine::write_graph(
+            turborepo_task_graph::write_graph(
                 graph_opts,
                 &self.execution.engine,
                 self.execution.opts.run_opts.single_package,
@@ -1111,7 +1111,7 @@ fn spawn_pty_resize_listener(
 /// Implementation of `ChildSpawner` for graph visualizer using `SharedChild`.
 struct SharedChildSpawner;
 
-impl turborepo_engine::ChildSpawner for SharedChildSpawner {
+impl turborepo_task_graph::ChildSpawner for SharedChildSpawner {
     type Child = SharedChildWrapper;
 
     fn spawn(&self, command: Command) -> Result<Self::Child, io::Error> {
@@ -1122,7 +1122,7 @@ impl turborepo_engine::ChildSpawner for SharedChildSpawner {
 /// Wrapper around `Arc<SharedChild>` to implement `ChildProcess` trait.
 struct SharedChildWrapper(Arc<SharedChild>);
 
-impl turborepo_engine::ChildProcess for SharedChildWrapper {
+impl turborepo_task_graph::ChildProcess for SharedChildWrapper {
     fn take_stdin(&self) -> Option<Box<dyn Write + Send>> {
         self.0
             .take_stdin()
@@ -1145,13 +1145,13 @@ fn engine_task_id(
 }
 
 fn query_task_nodes<'a>(
-    nodes: impl IntoIterator<Item = &'a turborepo_engine::TaskNode>,
+    nodes: impl IntoIterator<Item = &'a turborepo_task_graph::TaskNode>,
 ) -> Vec<turborepo_query_api::QueryTaskId> {
     nodes
         .into_iter()
         .filter_map(|node| match node {
-            turborepo_engine::TaskNode::Root => None,
-            turborepo_engine::TaskNode::Task(task_id) => Some(query_task_id(task_id)),
+            turborepo_task_graph::TaskNode::Root => None,
+            turborepo_task_graph::TaskNode::Task(task_id) => Some(query_task_id(task_id)),
         })
         .collect()
 }
@@ -1464,7 +1464,7 @@ impl turborepo_query_api::QueryRun for Run {
         std::collections::HashMap<turborepo_query_api::QueryTaskId, String>,
         turborepo_query_api::AffectedPackagesError,
     > {
-        turborepo_engine::match_tasks_against_changed_files(
+        turborepo_task_graph::match_tasks_against_changed_files(
             &self.execution.engine,
             self.pkg_dep_graph(),
             changed_files,

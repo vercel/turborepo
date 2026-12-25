@@ -11,7 +11,6 @@ use turborepo_devtools::{
     GraphData, GraphEdge, RepositoryGraphBuilder, TaskGraphData, TaskGraphError, TaskNode,
     package_graph_to_data,
 };
-use turborepo_engine::{EngineBuilder, TaskNode as EngineTaskNode};
 use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_repository::{
     package_graph::{PackageGraph, PackageName},
@@ -20,6 +19,7 @@ use turborepo_repository::{
 };
 use turborepo_run::{engine_loader::EngineTurboJsonLoader, opts::Opts};
 use turborepo_style::ColorConfig;
+use turborepo_task_graph::{EngineBuilder, TaskNode as EngineTaskNode};
 use turborepo_task_id::TaskName;
 use turborepo_turbo_json::{RootConfig, TurboJsonReader};
 

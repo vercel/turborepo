@@ -15,7 +15,6 @@ use turborepo_analytics::{AnalyticsHandle, start_analytics};
 use turborepo_api_client::{APIAuth, APIClient, CacheClient, SharedHttpClient};
 use turborepo_build_info::TurboState;
 use turborepo_cache::AsyncCache;
-use turborepo_engine::{Built, Engine, EngineBuilder, task_has_command, task_participates};
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_errors::Spanned;
 use turborepo_process::ProcessManager;
@@ -38,6 +37,7 @@ use turborepo_scope::{
 use turborepo_secret::Credential;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
+use turborepo_task_graph::{Built, EngineBuilder, TaskGraph, task_has_command, task_participates};
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors,
@@ -51,7 +51,7 @@ use url::Url;
 
 use crate::opts::{Opts, RemoteCacheDisabledReason};
 
-pub(crate) type RunEngine = Engine<Built, TaskDefinition>;
+pub(crate) type RunEngine = TaskGraph<Built, TaskDefinition>;
 
 /// Root lockfiles whose base-revision content change detection may read.
 /// Prefetching one that the package manager does not use only costs an
@@ -2754,7 +2754,7 @@ impl RunBuilder {
         root_turbo_json: &TurboJson,
         filtered_pkgs: impl Iterator<Item = &'a PackageName>,
         entrypoint_exclusions: &HashSet<TaskId<'static>>,
-        turbo_json_loader: &impl turborepo_engine::TurboJsonLoader,
+        turbo_json_loader: &impl turborepo_task_graph::TurboJsonLoader,
         environment: &EnvironmentVariableMap,
     ) -> Result<(RunEngine, HashSet<ToolchainId>), Error> {
         let tasks = requested_tasks(pkg_dep_graph, &self.opts.run_opts.tasks)
@@ -3211,11 +3211,11 @@ mod origins_match_tests {
     use std::sync::{Arc, Mutex};
 
     use turbopath::AnchoredSystemPathBuf;
-    use turborepo_engine::Building;
     use turborepo_repository::{
         discovery::PackageDiscovery, package_graph::PackageGraph, package_json::PackageJson,
         package_manager::PackageManager,
     };
+    use turborepo_task_graph::Building;
 
     use super::*;
     use crate::opts::{Ambient, RunInvocation};
@@ -3692,7 +3692,7 @@ mod origins_match_tests {
         definitions: &[(TaskId<'static>, TaskDefinition)],
         edges: &[(TaskId<'static>, TaskId<'static>)],
     ) -> RunEngine {
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         for (task_id, definition) in definitions {
             engine.get_index(task_id);
             engine.add_definition(task_id.clone(), definition.clone());
@@ -3958,7 +3958,7 @@ mod origins_match_tests {
 
         let app_build = TaskId::new("app", "build").into_owned();
         let lib_build = TaskId::new("lib", "build").into_owned();
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         let app_index = engine.get_index(&app_build);
         let lib_index = engine.get_index(&lib_build);
         engine.add_definition(

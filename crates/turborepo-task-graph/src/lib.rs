@@ -1,4 +1,4 @@
-//! turborepo-engine: Task execution engine for Turborepo
+//! turborepo-task-graph: Task execution engine for Turborepo
 //!
 //! This crate provides the core engine for executing tasks in a Turborepo
 //! monorepo. It handles task graph construction, dependency resolution, and
@@ -171,7 +171,7 @@ pub struct Building;
 pub struct Built;
 
 #[derive(Debug)]
-pub struct Engine<S = Built, T: TaskDefinitionInfo = TaskInfo> {
+pub struct TaskGraph<S = Built, T: TaskDefinitionInfo = TaskInfo> {
     marker: std::marker::PhantomData<S>,
     task_graph: Graph<TaskNode, ()>,
     root_index: petgraph::graph::NodeIndex,
@@ -204,7 +204,7 @@ impl TaskDefinitionInfo for TaskInfo {
     }
 }
 
-impl<T: TaskDefinitionInfo + Default + Clone> Engine<Building, T> {
+impl<T: TaskDefinitionInfo + Default + Clone> TaskGraph<Building, T> {
     pub fn new() -> Self {
         let mut task_graph = Graph::default();
         let root_index = task_graph.add_node(TaskNode::Root);
@@ -270,8 +270,8 @@ impl<T: TaskDefinitionInfo + Default + Clone> Engine<Building, T> {
     }
 
     // Seals the task graph from being mutated
-    pub fn seal(self) -> Engine<Built, T> {
-        let Engine {
+    pub fn seal(self) -> TaskGraph<Built, T> {
+        let TaskGraph {
             task_graph,
             task_lookup,
             root_index,
@@ -281,7 +281,7 @@ impl<T: TaskDefinitionInfo + Default + Clone> Engine<Building, T> {
             has_non_interruptible_tasks,
             ..
         } = self;
-        Engine {
+        TaskGraph {
             marker: std::marker::PhantomData,
             task_graph,
             task_lookup,
@@ -300,13 +300,13 @@ impl<T: TaskDefinitionInfo + Default + Clone> Engine<Building, T> {
     }
 }
 
-impl<T: TaskDefinitionInfo + Default + Clone> Default for Engine<Building, T> {
+impl<T: TaskDefinitionInfo + Default + Clone> Default for TaskGraph<Building, T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: TaskDefinitionInfo + Clone> Engine<Built, T> {
+impl<T: TaskDefinitionInfo + Clone> TaskGraph<Built, T> {
     /// Returns dependency task nodes selected by `dependencyOutputs` for
     /// `task_id`.
     ///
@@ -906,21 +906,21 @@ fn dependency_output_selector_matches(
     }
 }
 
-// Implement EngineInfo for Engine<Built, TaskDefinition> to allow use with
+// Implement EngineInfo for TaskGraph<Built, TaskDefinition> to allow use with
 // turborepo-run-summary. This implementation provides access to task
 // definitions and dependency information needed for run summaries.
-impl EngineInfo for Engine<Built, TaskDefinition> {
+impl EngineInfo for TaskGraph<Built, TaskDefinition> {
     type TaskIter<'a> = std::iter::FilterMap<
         std::vec::IntoIter<&'a TaskNode>,
         fn(&'a TaskNode) -> Option<&'a TaskId<'static>>,
     >;
 
     fn task_definition(&self, task_id: &TaskId<'static>) -> Option<&TaskDefinition> {
-        Engine::task_definition(self, task_id)
+        TaskGraph::task_definition(self, task_id)
     }
 
     fn dependencies(&self, task_id: &TaskId<'static>) -> Option<Self::TaskIter<'_>> {
-        Engine::dependencies(self, task_id).map(|deps| {
+        TaskGraph::dependencies(self, task_id).map(|deps| {
             deps.into_iter().filter_map(
                 (|node| match node {
                     TaskNode::Task(id) => Some(id),
@@ -931,7 +931,7 @@ impl EngineInfo for Engine<Built, TaskDefinition> {
     }
 
     fn dependents(&self, task_id: &TaskId<'static>) -> Option<Self::TaskIter<'_>> {
-        Engine::dependents(self, task_id).map(|deps| {
+        TaskGraph::dependents(self, task_id).map(|deps| {
             deps.into_iter().filter_map(
                 (|node| match node {
                     TaskNode::Task(id) => Some(id),
@@ -1064,8 +1064,8 @@ mod affected_tasks_tests {
 
     /// Builds a linear chain: a#build ← b#build ← c#build
     /// (b depends on a, c depends on b)
-    fn build_linear_engine() -> Engine {
-        let mut engine: Engine<Building> = Engine::new();
+    fn build_linear_engine() -> TaskGraph {
+        let mut engine: TaskGraph<Building> = TaskGraph::new();
 
         let a = TaskId::new("a", "build");
         let b = TaskId::new("b", "build");
@@ -1089,7 +1089,7 @@ mod affected_tasks_tests {
     }
 
     fn task_ids_set<T: TaskDefinitionInfo + Clone>(
-        engine: &Engine<Built, T>,
+        engine: &TaskGraph<Built, T>,
     ) -> HashSet<TaskId<'static>> {
         engine.task_ids().cloned().collect()
     }
@@ -1127,8 +1127,8 @@ mod affected_tasks_tests {
 
     /// Builds the issue #13347 shape: app#dev depends on pkg#dev, where the
     /// package task is non-cacheable and the app task is persistent.
-    fn build_watch_dev_engine() -> Engine<Built, TaskDefinition> {
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+    fn build_watch_dev_engine() -> TaskGraph<Built, TaskDefinition> {
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         let pkg = TaskId::new("pkg", "dev");
         let app = TaskId::new("app", "dev");
         let pkg_idx = engine.get_index(&pkg);
@@ -1249,7 +1249,7 @@ mod affected_tasks_tests {
 
     #[test]
     fn metadata_pruned_to_surviving_tasks() {
-        let mut engine: Engine<Building> = Engine::new();
+        let mut engine: TaskGraph<Building> = TaskGraph::new();
 
         let a = TaskId::new("a", "build");
         let b = TaskId::new("b", "build");
@@ -1282,7 +1282,7 @@ mod affected_tasks_tests {
 
     #[test]
     fn unrelated_task_excluded() {
-        let mut engine: Engine<Building> = Engine::new();
+        let mut engine: TaskGraph<Building> = TaskGraph::new();
 
         let a = TaskId::new("a", "build");
         let b = TaskId::new("b", "build");
@@ -1325,7 +1325,7 @@ mod affected_tasks_tests {
 
     #[test]
     fn has_non_interruptible_tracks_pruned_state() {
-        let mut engine: Engine<Building> = Engine::new();
+        let mut engine: TaskGraph<Building> = TaskGraph::new();
 
         let a = TaskId::new("a", "build");
         let b = TaskId::new("b", "dev");
@@ -1361,7 +1361,7 @@ mod affected_tasks_tests {
     /// Tests that multi-path reachability is handled correctly.
     #[test]
     fn diamond_graph_affected_at_root() {
-        let mut engine: Engine<Building> = Engine::new();
+        let mut engine: TaskGraph<Building> = TaskGraph::new();
 
         let a = TaskId::new("a", "build");
         let b = TaskId::new("b", "build");
@@ -1399,7 +1399,7 @@ mod affected_tasks_tests {
 
     #[test]
     fn diamond_graph_affected_at_branch() {
-        let mut engine: Engine<Building> = Engine::new();
+        let mut engine: TaskGraph<Building> = TaskGraph::new();
 
         let a = TaskId::new("a", "build");
         let b = TaskId::new("b", "build");
@@ -1459,7 +1459,7 @@ mod affected_tasks_tests {
     /// lib's cached output before the app tries to consume it.
     #[test]
     fn affected_app_retains_lib_dependency() {
-        let mut engine: Engine<Building> = Engine::new();
+        let mut engine: TaskGraph<Building> = TaskGraph::new();
 
         let lib_build = TaskId::new("common", "build");
         let app_build = TaskId::new("web", "build");
@@ -1493,7 +1493,7 @@ mod affected_tasks_tests {
 
     #[test]
     fn package_subgraph_keeps_dependents_and_cacheable_dependencies() {
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
 
         let lib_build = TaskId::new("lib", "build");
         let tools_dev = TaskId::new("tools", "dev");
@@ -1548,7 +1548,7 @@ mod affected_tasks_tests {
         // Graph structure:
         //   a:build  <--  b:build  <--  c:build
         //   a:test       b:test        c:test
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
 
         let a_build = TaskId::new("a", "build");
         let a_test = TaskId::new("a", "test");

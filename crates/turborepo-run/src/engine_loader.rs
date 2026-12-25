@@ -1,6 +1,6 @@
-use turborepo_engine::BuilderError;
 use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_repository::package_graph::PackageName;
+use turborepo_task_graph::BuilderError;
 use turborepo_turbo_json::TurboJson;
 
 /// Adapts the shared turbo.json loader to the engine's error boundary.
@@ -21,7 +21,7 @@ impl<'a> EngineTurboJsonLoader<'a> {
     }
 }
 
-impl turborepo_engine::TurboJsonLoader for EngineTurboJsonLoader<'_> {
+impl turborepo_task_graph::TurboJsonLoader for EngineTurboJsonLoader<'_> {
     fn load(&self, package: &PackageName) -> Result<&TurboJson, BuilderError> {
         EngineTurboJsonLoader::load(self, package)
     }

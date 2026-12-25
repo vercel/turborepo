@@ -6,10 +6,10 @@ use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_task_id::TaskId;
 use turborepo_types::{TaskCommandOverride, TaskDefinition, UIMode};
 
-use crate::{Built, Engine, TaskNode};
+use crate::{Built, TaskGraph, TaskNode};
 
 /// Maximum number of individual validation errors retained by
-/// [`Engine::validate`].
+/// [`TaskGraph::validate`].
 const MAX_VALIDATION_ERRORS: usize = 50;
 
 /// Maximum aggregate byte size of owned string fields retained across
@@ -140,7 +140,7 @@ impl ValidationErrors {
 
 /// Returns whether a task resolves to a runnable command.
 pub fn task_has_command(
-    engine: &Engine<Built, TaskDefinition>,
+    engine: &TaskGraph<Built, TaskDefinition>,
     package_graph: &PackageGraph,
     task: &TaskId<'static>,
 ) -> bool {
@@ -165,7 +165,7 @@ pub fn task_has_command(
 
 /// Returns whether a task participates in its package's native task catalog.
 pub fn task_participates(
-    engine: &Engine<Built, TaskDefinition>,
+    engine: &TaskGraph<Built, TaskDefinition>,
     package_graph: &PackageGraph,
     task: &TaskId<'static>,
 ) -> bool {
@@ -184,7 +184,7 @@ pub fn task_participates(
     }
 }
 
-impl Engine<Built, TaskDefinition> {
+impl TaskGraph<Built, TaskDefinition> {
     /// Returns all tasks that have a command to run.
     pub fn tasks_with_command(&self, package_graph: &PackageGraph) -> Vec<String> {
         self.tasks()
@@ -342,7 +342,7 @@ impl Engine<Built, TaskDefinition> {
 
 // Validates that UI is setup if any interactive tasks will be executed
 fn validate_interactive(
-    engine: &Engine<Built, TaskDefinition>,
+    engine: &TaskGraph<Built, TaskDefinition>,
     ui_mode: UIMode,
     validation_errors: &mut ValidationErrors,
 ) {
@@ -412,7 +412,7 @@ mod test {
     use super::*;
     use crate::Building;
 
-    type TaskDefinitionEngine<S = Built> = Engine<S, TaskDefinition>;
+    type TaskDefinitionEngine<S = Built> = TaskGraph<S, TaskDefinition>;
 
     struct DummyDiscovery(turbopath::AbsoluteSystemPathBuf);
 
@@ -505,7 +505,7 @@ mod test {
             )
             .unwrap();
 
-        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+        let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
         for (package, task) in [
             // JS package with a build script (DummyDiscovery gives "a" one).
             ("a", "build"),
@@ -542,7 +542,7 @@ mod test {
     async fn command_overrides_are_authoritative() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
-        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+        let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
         let argv = TaskId::new("c", "custom");
         let opt_out = TaskId::new("a", "build");
@@ -591,7 +591,7 @@ mod test {
 
         let tmp = tempfile::TempDir::with_prefix("issue_4291").unwrap();
 
-        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+        let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
         // add two packages with a persistent build task
         for package in ["a", "b"] {
@@ -644,7 +644,7 @@ mod test {
     async fn test_interactive_validation() {
         let tmp = tempfile::TempDir::new().unwrap();
 
-        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+        let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
         // add two packages with a persistent build task
         for package in ["a", "b"] {
@@ -680,7 +680,7 @@ mod test {
     async fn test_dry_run_skips_concurrency_validation() {
         let tmp = tempfile::TempDir::new().unwrap();
 
-        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+        let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
         // add two packages with a persistent build task
         for package in ["a", "b"] {
@@ -714,7 +714,7 @@ mod test {
     #[tokio::test]
     async fn validation_rejects_dependency_on_persistent_task() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+        let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
         let build = TaskId::new("a", "build");
         let dev = TaskId::new("a", "dev");
@@ -757,7 +757,7 @@ mod test {
     #[tokio::test]
     async fn validation_allows_dependency_on_persistent_task_without_script() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+        let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
         let build = TaskId::new("a", "build");
         let dev = TaskId::new("c", "dev");
@@ -792,7 +792,7 @@ mod test {
     #[tokio::test]
     async fn validation_shares_source_and_caps_persistent_dependency_errors() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+        let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
         let source: Arc<str> = Arc::from(format!(
             r#"{{"tasks":{{"dev":{{"persistent":true}},"pad":"{}"}}}}"#,
@@ -872,7 +872,7 @@ mod test {
     #[tokio::test]
     async fn validation_does_not_truncate_at_exact_limit() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+        let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
         let dev = TaskId::new("a", "dev");
         let dev_idx = engine.get_index(&dev);
@@ -918,7 +918,7 @@ mod test {
     #[tokio::test]
     async fn validation_caps_aggregate_error_bytes() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+        let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
         let source: Arc<str> = Arc::from(r#"{"tasks":{"dev":{"persistent":true}}}"#);
         let dev = TaskId::new("a", "dev");
@@ -978,7 +978,7 @@ mod test {
     #[tokio::test]
     async fn validation_caps_interactive_errors() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let mut engine: TaskDefinitionEngine<Building> = Engine::new();
+        let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
 
         for i in 0..(MAX_VALIDATION_ERRORS + 10) {
             let task = TaskId::from_static("a".to_string(), format!("interactive_{i:03}"));
