@@ -51,7 +51,7 @@ pub use regular_file::{
 mod relative_unix_path;
 mod relative_unix_path_buf;
 
-use std::io;
+use std::{fmt, io};
 
 pub use absolute_system_path::{AbsoluteSystemPath, PathRelation};
 pub use absolute_system_path_buf::AbsoluteSystemPathBuf;
@@ -125,6 +125,47 @@ impl From<std::string::FromUtf8Error> for PathError {
 impl PathError {
     pub fn is_io_error(&self, kind: io::ErrorKind) -> bool {
         matches!(self, PathError::IO { source: err, .. } if err.kind() == kind)
+    }
+}
+
+/// An I/O failure labelled by the operation that failed.
+///
+/// Error enums that forward an I/O error transparently wrap this type so the
+/// operation stays available without adding a second visible message to the
+/// error chain.
+#[derive(Debug)]
+pub struct IoError {
+    operation: &'static str,
+    source: io::Error,
+}
+
+impl IoError {
+    pub fn new(operation: &'static str, source: io::Error) -> Self {
+        Self { operation, source }
+    }
+
+    pub fn operation(&self) -> &'static str {
+        self.operation
+    }
+
+    pub fn io_error(&self) -> &io::Error {
+        &self.source
+    }
+
+    pub fn into_io_error(self) -> io::Error {
+        self.source
+    }
+}
+
+impl fmt::Display for IoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.source, f)
+    }
+}
+
+impl std::error::Error for IoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source.source()
     }
 }
 

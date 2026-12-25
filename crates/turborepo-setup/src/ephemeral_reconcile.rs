@@ -31,12 +31,8 @@ pub enum Error {
     Node(#[from] crate::node_provision::Error),
     #[error(transparent)]
     Pnpm(#[from] crate::pnpm_provision::Error),
-    #[error("{source}")]
-    Check {
-        operation: &'static str,
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Check(turbopath::IoError),
 }
 
 pub struct Staged {
@@ -59,9 +55,8 @@ pub fn stage(
     resolve: impl FnOnce(Resolution<'_>) -> Result<Lock, reconcile::Error>,
     mut check: impl FnMut() -> io::Result<()>,
 ) -> Result<Staged, Error> {
-    check().map_err(|source| crate::ephemeral_reconcile::Error::Check {
-        operation: "stage",
-        source,
+    check().map_err(|source| {
+        crate::ephemeral_reconcile::Error::Check(turbopath::IoError::new("stage", source))
     })?;
     NativeRecord::preflight(snapshot)?;
     if snapshot.previous_lock().is_some()

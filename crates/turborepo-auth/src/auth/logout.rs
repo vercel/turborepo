@@ -71,19 +71,13 @@ impl<T: TokenClient> LogoutOptions<T> {
                     )
                 {
                     path.create_with_contents_secret("{}").map_err(|source| {
-                        crate::error::Error::Io {
-                            operation: "try_remove_token",
-                            source,
-                        }
+                        crate::error::Error::Io(turbopath::IoError::new("try_remove_token", source))
                     })?;
                 }
             }
             Err(Error::JsonRewrite(_)) => {
                 path.create_with_contents_secret("{}").map_err(|source| {
-                    crate::error::Error::Io {
-                        operation: "try_remove_token",
-                        source,
-                    }
+                    crate::error::Error::Io(turbopath::IoError::new("try_remove_token", source))
                 })?
             }
             Err(err) => return Err(err),

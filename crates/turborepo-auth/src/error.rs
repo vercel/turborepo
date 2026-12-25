@@ -5,12 +5,8 @@ use turbopath::{AbsoluteSystemPathBuf, PathError};
 
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("{source}")]
-    Io {
-        operation: &'static str,
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Io(turbopath::IoError),
     #[error(transparent)]
     SerdeError(#[from] serde_json::Error),
     #[error(transparent)]

@@ -171,12 +171,8 @@ pub enum Error {
     Install(#[from] turborepo_tool_install::Error),
     #[error(transparent)]
     Dependencies(#[from] dependencies::Error),
-    #[error("{source}")]
-    Io {
-        operation: &'static str,
-        #[source]
-        source: std::io::Error,
-    },
+    #[error(transparent)]
+    Io(turbopath::IoError),
     #[error(transparent)]
     #[diagnostic(transparent)]
     Root(#[from] root::Error),
@@ -260,9 +256,11 @@ pub fn run_with_telemetry(
         |completed| {
             console
                 .final_line(&completed, started.elapsed())
-                .map_err(|source| crate::commands::setup::Error::Io {
-                    operation: "run_with_telemetry",
-                    source,
+                .map_err(|source| {
+                    crate::commands::setup::Error::Io(turbopath::IoError::new(
+                        "run_with_telemetry",
+                        source,
+                    ))
                 })
         },
     );
@@ -607,12 +605,12 @@ fn run_reporting_with_host(
     report.downloaded_bytes = tools.downloaded_bytes;
     report.tools_installed = tools.installed();
     report.tools_reused = tools.reused();
-    console
-        .tools(&tools)
-        .map_err(|source| crate::commands::setup::Error::Io {
-            operation: "run_reporting_with_host",
+    console.tools(&tools).map_err(|source| {
+        crate::commands::setup::Error::Io(turbopath::IoError::new(
+            "run_reporting_with_host",
             source,
-        })?;
+        ))
+    })?;
     // Until turbo.lock is committed, every run repeats what the run that wrote
     // it said. --no-lock ignores turbo.lock, so it never asks for a commit.
     let lock = tools.lock_written.or_else(|| {
@@ -628,20 +626,20 @@ fn run_reporting_with_host(
         Ok(deps) => deps,
         Err(error) => {
             console.lock_reminder(lock.as_ref()).map_err(|source| {
-                crate::commands::setup::Error::Io {
-                    operation: "run_reporting_with_host",
+                crate::commands::setup::Error::Io(turbopath::IoError::new(
+                    "run_reporting_with_host",
                     source,
-                }
+                ))
             })?;
             return Err(error.into());
         }
     };
-    console
-        .skips(&deps)
-        .map_err(|source| crate::commands::setup::Error::Io {
-            operation: "run_reporting_with_host",
+    console.skips(&deps).map_err(|source| {
+        crate::commands::setup::Error::Io(turbopath::IoError::new(
+            "run_reporting_with_host",
             source,
-        })?;
+        ))
+    })?;
     Ok(output::Completed::Provisioned { deps, lock })
 }
 

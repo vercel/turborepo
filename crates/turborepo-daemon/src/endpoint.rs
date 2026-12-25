@@ -145,11 +145,24 @@ pub async fn listen_socket(
     {
         use tokio_util::compat::FuturesAsyncReadCompatExt;
 
-        let listener = Arc::new(uds_windows::UnixListener::bind(sock_path)?);
+        let listener = Arc::new(
+            uds_windows::UnixListener::bind(sock_path).map_err(|source| SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            })?,
+        );
         if sock_path.exists() {
-            secure_socket_file(sock_path)?;
+            secure_socket_file(sock_path).map_err(|source| SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            })?;
         }
-        listener.set_nonblocking(true)?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|source| SocketOpenError::Io {
+                operation: "listen_socket",
+                source,
+            })?;
 
         let stream = futures::stream::unfold(listener, move |listener| {
             let task_running = running.clone();

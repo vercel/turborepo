@@ -274,10 +274,10 @@ impl ConfigLayerSource for AuthFile {
                 Ok(turborepo_auth::AuthFileState::Tokens(tokens)) => (tokens.token, false),
                 Ok(turborepo_auth::AuthFileState::LoggedOut) => (None, true),
                 Ok(turborepo_auth::AuthFileState::AbsentOrInvalid) => (None, false),
-                Err(turborepo_auth::Error::Io { source: error, .. }) => {
+                Err(turborepo_auth::Error::Io(io)) => {
                     return Err(Error::FailedToReadConfig {
                         config_path: path.to_owned(),
-                        error,
+                        error: io.into_io_error(),
                     });
                 }
                 Err(e) => return Err(e.into()),

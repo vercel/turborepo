@@ -92,9 +92,8 @@ pub(super) fn resolve(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|source| crate::commands::setup::Error::Io {
-            operation: "resolve",
-            source,
+        .map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("resolve", source))
         })?;
     let mut tools = BTreeMap::new();
     let mut resolved = Vec::new();

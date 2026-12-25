@@ -244,10 +244,9 @@ pub(super) fn storage(root: &Path) -> Result<(), Error> {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(crate::commands::setup::Error::Io {
-                    operation: "storage",
-                    source: e,
-                });
+                return Err(crate::commands::setup::Error::Io(turbopath::IoError::new(
+                    "storage", e,
+                )));
             }
         }
     }
@@ -757,17 +756,11 @@ pub(super) fn run(
         storage(root)?;
         let store = super::trust::user_store(tool_store.as_deref(), root)?;
         let trust = super::trust::TrustStore::new(&store, root).map_err(|source| {
-            crate::commands::setup::Error::Io {
-                operation: "run",
-                source,
-            }
+            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
         })?;
-        trust
-            .preflight()
-            .map_err(|source| crate::commands::setup::Error::Io {
-                operation: "run",
-                source,
-            })?;
+        trust.preflight().map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+        })?;
         Ok(trust)
     };
     let mut trust = None;
@@ -777,12 +770,9 @@ pub(super) fn run(
         use turborepo_setup::lock::{WriteOutcome, reconcile};
         let trust = trust.insert(open_trust()?);
         let check = || {
-            trust
-                .preflight()
-                .map_err(|source| crate::commands::setup::Error::Io {
-                    operation: "run",
-                    source,
-                })?;
+            trust.preflight().map_err(|source| {
+                crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+            })?;
             preflight()?;
             revalidate(discovery)?;
             storage(root)?;
@@ -802,9 +792,8 @@ pub(super) fn run(
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|source| crate::commands::setup::Error::Io {
-                operation: "run",
-                source,
+            .map_err(|source| {
+                crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
             })?;
         if let Some(action) = lock_action {
             let tools = snapshot.declarations().keys().map(String::as_str);
@@ -958,9 +947,8 @@ pub(super) fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|source| crate::commands::setup::Error::Io {
-            operation: "run",
-            source,
+        .map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
         })?;
     // The store decides reuse: a sealed tree is reused, re-hashed first under
     // --force or --offline, and anything else is prepared from verified
@@ -1080,12 +1068,9 @@ pub(super) fn run(
     preflight()?;
     revalidate(discovery)?;
     snapshot.check_guard(&guard)?;
-    trust
-        .preflight()
-        .map_err(|source| crate::commands::setup::Error::Io {
-            operation: "run",
-            source,
-        })?;
+    trust.preflight().map_err(|source| {
+        crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+    })?;
     let prepared_rust = match (&rust, &rustup) {
         (Some(plan), Some(rustup)) => {
             let scratch = session.scratch("rustup-")?;

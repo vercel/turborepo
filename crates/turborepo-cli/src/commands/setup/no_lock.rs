@@ -56,17 +56,13 @@ pub(super) fn run(
         .as_ref()
         .and_then(provision::Transports::tool_store);
     let trust = TrustStore::new(&super::trust::user_store(fixture.as_deref(), root)?, root)
-        .map_err(|source| crate::commands::setup::Error::Io {
-            operation: "run",
-            source,
+        .map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
         })?;
     let check = || {
-        trust
-            .preflight()
-            .map_err(|source| crate::commands::setup::Error::Io {
-                operation: "run",
-                source,
-            })?;
+        trust.preflight().map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+        })?;
         preflight()?;
         provision::revalidate(discovery)?;
         provision::storage(root)?;
@@ -81,9 +77,8 @@ pub(super) fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|source| crate::commands::setup::Error::Io {
-            operation: "run",
-            source,
+        .map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
         })?;
     // Fixed order, retained through discovery/policy checks and atomic selection.
     let guard = snapshot.guard()?;
@@ -94,26 +89,20 @@ pub(super) fn run(
         check().map_err(io::Error::other)?;
         snapshot.check_guard(&guard).map_err(io::Error::other)
     };
-    checked().map_err(|source| crate::commands::setup::Error::Io {
-        operation: "run",
-        source,
+    checked().map_err(|source| {
+        crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
     })?; // Both acquisitions may have waited; no traffic before this.
-    let previous =
-        trust
-            .clone_local_selection()
-            .map_err(|source| crate::commands::setup::Error::Io {
-                operation: "run",
-                source,
-            })?;
+    let previous = trust.clone_local_selection().map_err(|source| {
+        crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+    })?;
     // An installation from a since-deleted turbo.lock has no clone-local
     // pins to keep; re-resolving would silently move its tools.
     if existing.is_none()
         && previous.is_none()
         && trust
             .recorded_env()
-            .map_err(|source| crate::commands::setup::Error::Io {
-                operation: "run",
-                source,
+            .map_err(|source| {
+                crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
             })?
             .is_some()
     {
@@ -186,9 +175,8 @@ pub(super) fn run(
             }
             None => None,
         };
-        checked().map_err(|source| crate::commands::setup::Error::Io {
-            operation: "run",
-            source,
+        checked().map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
         })?;
         if let Some(staged) = &staged {
             staged.check(&snapshot)?;
@@ -207,9 +195,8 @@ pub(super) fn run(
         };
         Ok::<_, Error>((node, manager))
     })?;
-    checked().map_err(|source| crate::commands::setup::Error::Io {
-        operation: "run",
-        source,
+    checked().map_err(|source| {
+        crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
     })?;
     let stage_tool = |tool: &turborepo_tool_install::Tool, tree: &Path| {
         let prepared = if node.as_ref().is_some_and(|n| tool == n.inventory_tool()) {

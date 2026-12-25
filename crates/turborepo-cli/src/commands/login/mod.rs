@@ -23,12 +23,8 @@ pub enum Error {
     JsonEdit(#[from] turborepo_json_rewrite::RewriteError),
     #[error("The provided credentials do not have cache access. Please double check them.")]
     NoCacheAccess,
-    #[error("{source}")]
-    Io {
-        operation: &'static str,
-        #[source]
-        source: std::io::Error,
-    },
+    #[error(transparent)]
+    Io(turbopath::IoError),
     #[error(transparent)]
     SerdeJson(#[from] serde_json::Error),
     #[error(transparent)]

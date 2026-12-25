@@ -296,10 +296,12 @@ mod tests {
                 SetupFailure::Unsupported,
             ),
             (
-                Error::Ephemeral(turborepo_setup::ephemeral_reconcile::Error::Check {
-                    operation: "test",
-                    source: std::io::Error::other("private repository path and credentials"),
-                }),
+                Error::Ephemeral(turborepo_setup::ephemeral_reconcile::Error::Check(
+                    turbopath::IoError::new(
+                        "test",
+                        std::io::Error::other("private repository path and credentials"),
+                    ),
+                )),
                 SetupFailure::Io,
             ),
         ] {

@@ -375,20 +375,20 @@ fn wait_for_browser_confirmation() -> Result<bool, Error> {
     }
 
     turborepo_stdio::stdout!("  Press Enter to open the browser...");
-    turborepo_stdio::stdout()
-        .flush()
-        .map_err(|source| crate::error::Error::Io {
-            operation: "wait_for_browser_confirmation",
+    turborepo_stdio::stdout().flush().map_err(|source| {
+        crate::error::Error::Io(turbopath::IoError::new(
+            "wait_for_browser_confirmation",
             source,
-        })?;
+        ))
+    })?;
 
     let mut input = String::new();
-    io::stdin()
-        .read_line(&mut input)
-        .map_err(|source| crate::error::Error::Io {
-            operation: "wait_for_browser_confirmation",
+    io::stdin().read_line(&mut input).map_err(|source| {
+        crate::error::Error::Io(turbopath::IoError::new(
+            "wait_for_browser_confirmation",
             source,
-        })?;
+        ))
+    })?;
 
     Ok(true)
 }

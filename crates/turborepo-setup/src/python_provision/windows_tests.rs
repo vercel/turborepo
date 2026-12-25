@@ -153,7 +153,7 @@ async fn failed_bytecode_compilation_publishes_nothing() {
     let store = TestStore::open(repo.path());
     assert!(matches!(
         install(&store, &plan(&bytes), &upstream).await,
-        Err(Error::Install(turborepo_tool_install::Error::Io(_)))
+        Err(Error::Install(turborepo_tool_install::Error::Io { .. }))
     ));
     assert!(store.current().unwrap().is_none());
 }
