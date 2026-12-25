@@ -4,12 +4,12 @@
 //! the git root for [`RepoGitIndex`] and the turbo root for
 //! [`DirectoryWalkView`].
 
-use std::io::ErrorKind;
+use std::{collections::HashSet, io::ErrorKind};
 
 use tracing::info;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, RelativeUnixPathBuf};
 
-use crate::{Error, GitCli, IgnoreSnapshot, OidHash, RepoGitIndex, manual};
+use crate::{Error, GitCli, GitHashes, GitRepo, IgnoreSnapshot, OidHash, RepoGitIndex, manual};
 
 /// The questions input selection and hashing ask of a file source.
 pub trait SourceView {
@@ -17,6 +17,8 @@ pub trait SourceView {
     fn root(&self) -> &AbsoluteSystemPath;
 
     /// The package's default files, as view-root-relative paths.
+    ///
+    /// `package_path` is relative to [`SourceView::root`].
     fn default_files(
         &self,
         package_path: &AnchoredSystemPath,
@@ -67,6 +69,85 @@ impl SourceView for RepoGitIndex {
 
     fn is_tracked(&self, path: &RelativeUnixPathBuf) -> bool {
         RepoGitIndex::is_tracked(self, path)
+    }
+}
+
+/// A [`SourceView`] that answers one package from per-package Git commands.
+///
+/// Selected files and the paths passed to the hashing questions are relative
+/// to the Git root. The view loads its package once, for one select-and-hash
+/// pass; a caller that needs another package builds another view.
+pub(crate) struct GitPackageView<'a> {
+    root: &'a AbsoluteSystemPath,
+    package: RelativeUnixPathBuf,
+    /// Clean tracked files, keyed by Git-root-relative paths.
+    tracked: GitHashes,
+    /// Dirty and untracked paths that must not reuse a recorded hash.
+    stale: HashSet<RelativeUnixPathBuf>,
+    files: Vec<RelativeUnixPathBuf>,
+}
+
+impl<'a> GitPackageView<'a> {
+    pub(crate) fn load(
+        git: &'a GitRepo,
+        turbo_root: &AbsoluteSystemPath,
+        package_path: &AnchoredSystemPath,
+    ) -> Result<Self, Error> {
+        let full_package_path = turbo_root.resolve(package_path);
+        let package = git.root().anchor(&full_package_path)?.to_unix();
+        let mut package_hashes = git.git_ls_tree(&full_package_path)?;
+        let stale_paths =
+            git.append_git_status(&full_package_path, &package, &mut package_hashes)?;
+
+        let mut tracked = GitHashes::with_capacity(package_hashes.len());
+        for (package_relative, hash) in package_hashes {
+            let absolute = full_package_path.join_unix_path(&package_relative);
+            tracked.insert(git.root().anchor(&absolute)?.to_unix(), hash);
+        }
+        let stale: HashSet<RelativeUnixPathBuf> = stale_paths.into_iter().collect();
+        let mut files: Vec<RelativeUnixPathBuf> = tracked.keys().cloned().collect();
+        files.extend(stale.iter().cloned());
+        files.sort();
+        files.dedup();
+
+        Ok(Self {
+            root: git.root(),
+            package,
+            tracked,
+            stale,
+            files,
+        })
+    }
+}
+
+impl SourceView for GitPackageView<'_> {
+    fn root(&self) -> &AbsoluteSystemPath {
+        self.root
+    }
+
+    fn default_files(
+        &self,
+        package_path: &AnchoredSystemPath,
+    ) -> Result<Vec<RelativeUnixPathBuf>, Error> {
+        let requested = package_path.to_unix();
+        if requested != self.package {
+            return Err(Error::git_error(format!(
+                "package view for {} cannot select {requested}",
+                self.package
+            )));
+        }
+        Ok(self.files.clone())
+    }
+
+    fn known_hash(&self, path: &RelativeUnixPathBuf) -> Option<OidHash> {
+        if self.stale.contains(path) {
+            return None;
+        }
+        self.tracked.get(path).copied()
+    }
+
+    fn is_tracked(&self, path: &RelativeUnixPathBuf) -> bool {
+        self.tracked.contains_key(path)
     }
 }
 
@@ -312,6 +393,38 @@ mod tests {
                 !index.is_tracked(&RelativeUnixPathBuf::new(untracked).unwrap()),
                 "{untracked} is not tracked"
             );
+        }
+    }
+
+    #[test]
+    fn package_git_view_answers_like_the_index_view() {
+        let fixture = fixture();
+        let package = AnchoredSystemPath::new(PACKAGE).unwrap();
+        let scm = SCM::new(&fixture.root);
+        let index = scm.build_repo_index(16).unwrap();
+        let SCM::Git(git) = &scm else {
+            panic!("expected git SCM");
+        };
+        let view = GitPackageView::load(git, &fixture.root, package).unwrap();
+
+        assert_eq!(
+            view.default_files(package).unwrap(),
+            index.default_files(package).unwrap()
+        );
+        for probe in [
+            "packages/a/package.json",
+            "packages/a/src/tracked.ts",
+            "packages/a/src/dirty.ts",
+            "packages/a/src/deleted.ts",
+            "packages/a/src/untracked.ts",
+            "packages/a/tracked-ignored.txt",
+            "packages/a/ignored.log",
+            "packages/a/ignored-dir/secret.ts",
+            "packages/a/missing.ts",
+        ] {
+            let path = RelativeUnixPathBuf::new(probe).unwrap();
+            assert_eq!(view.known_hash(&path), index.known_hash(&path), "{probe}");
+            assert_eq!(view.is_tracked(&path), index.is_tracked(&path), "{probe}");
         }
     }
 

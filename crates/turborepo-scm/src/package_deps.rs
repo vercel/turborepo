@@ -362,11 +362,10 @@ impl GitRepo {
         repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
         if inputs.is_empty() {
-            return self.get_package_file_hashes_from_index(
+            return self.get_package_file_hashes_from_defaults(
                 turbo_root,
                 package_path,
                 repo_index,
-                &[],
             );
         }
 
@@ -386,6 +385,34 @@ impl GitRepo {
             inputs,
             repo_index,
         )
+    }
+
+    #[tracing::instrument(skip(self, turbo_root, repo_index))]
+    fn get_package_file_hashes_from_defaults(
+        &self,
+        turbo_root: &AbsoluteSystemPath,
+        package_path: &AnchoredSystemPath,
+        repo_index: Option<&RepoGitIndex>,
+    ) -> Result<GitHashes, Error> {
+        let spec = crate::input_selection::InputSpec::default_files(turbo_root, package_path);
+        let policy = crate::input_selection::HashPolicy::with_attrs(
+            turbo_root,
+            self.root(),
+            self.git_attrs(),
+            self.slowest_files.as_ref(),
+        );
+        match repo_index {
+            Some(index) => {
+                let files = crate::input_selection::select(&spec, index)?;
+                crate::input_selection::hash(&files, index, &policy)
+            }
+            None => {
+                let view =
+                    crate::source_view::GitPackageView::load(self, turbo_root, package_path)?;
+                let files = crate::input_selection::select(&spec, &view)?;
+                crate::input_selection::hash(&files, &view, &policy)
+            }
+        }
     }
 
     #[tracing::instrument(skip(self, turbo_root, repo_index))]
