@@ -24,14 +24,14 @@ use crate::commands::setup::{
     effective, trust,
 };
 
-pub(crate) fn validate(base: &crate::commands::CommandBase) -> Result<bool, turborepo_run::Error> {
+pub(crate) fn validate(base: &crate::commands::ConfigCtx) -> Result<bool, turborepo_run::Error> {
     Ok(requirement(base)?.is_some())
 }
 
 /// [`validate`], reporting what a repository-local CLI must support to run
 /// the validated selection.
 pub(crate) fn requirement(
-    base: &crate::commands::CommandBase,
+    base: &crate::commands::ConfigCtx,
 ) -> Result<Option<Requirement>, turborepo_run::Error> {
     Ok(select(base)?.map(|run| peer_requirement(run.snapshot())))
 }
@@ -64,9 +64,9 @@ pub(crate) fn discovery_probes_tools(flags: &FutureFlags) -> bool {
 /// discovery runs, matching `turbo run`. Missing, stale or damaged setup fails
 /// with `turbo setup` guidance instead of probing tools from the host PATH.
 pub(crate) fn select_for_discovery(
-    base: &crate::commands::CommandBase,
+    base: &crate::commands::ConfigCtx,
 ) -> Result<Option<Arc<ManagedRun>>, turborepo_run::Error> {
-    if discovery_probes_tools(&base.opts.future_flags) {
+    if discovery_probes_tools(&base.future_flags()) {
         select(base)
     } else {
         Ok(None)
@@ -74,7 +74,7 @@ pub(crate) fn select_for_discovery(
 }
 
 pub(crate) fn select(
-    base: &crate::commands::CommandBase,
+    base: &crate::commands::ConfigCtx,
 ) -> Result<Option<Arc<ManagedRun>>, turborepo_run::Error> {
     select_tools(base)?
         .map(ManagedTools::into_run)
@@ -84,15 +84,15 @@ pub(crate) fn select(
 
 /// [`select`], keeping the authorized tools for `turbo exec --print-env`.
 pub(crate) fn select_tools(
-    base: &crate::commands::CommandBase,
+    base: &crate::commands::ConfigCtx,
 ) -> Result<Option<Arc<ManagedTools>>, turborepo_run::Error> {
-    if !base.opts.future_flags.experimental_setup {
+    if !base.future_flags().experimental_setup {
         return Ok(None);
     }
     // A `--no-lock` clone selects Node/npm/pnpm only, like `--no-lock` setup,
     // so it must not probe unprovisioned native tools. turbo.lock mode
     // activates the ecosystems setup captured instead.
-    let flags = &base.opts.future_flags;
+    let flags = base.future_flags();
     let clone_local = || {
         std::fs::symlink_metadata(base.repo_root.join_component("turbo.lock")).is_err()
             && trust::records_clone_local(base.repo_root.as_std_path(), None).unwrap_or(true)
@@ -113,7 +113,7 @@ pub(crate) fn select_tools(
     }
     ManagedTools::inspect_tools(
         base.repo_root.as_std_path(),
-        base.opts.repo_opts.root_turbo_json_path.as_std_path(),
+        base.repo_opts().root_turbo_json_path.as_std_path(),
         base.root_config(),
         true,
         None,

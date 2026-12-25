@@ -13,7 +13,6 @@ use crate::{
         ContributorPlan, Registry, RepositoryBootstrap, RootObservation, RootObservationError,
         javascript::ResolvedJavaScript,
     },
-    discovery::{CachingPackageDiscovery, LocalPackageDiscovery, LocalPackageDiscoveryBuilder},
     package_graph::{self, LazyPackageGraph, PackageGraph, PackageGraphBuilder},
     package_json::PackageJson,
     package_manager::PackageManager,
@@ -31,6 +30,7 @@ pub struct LoadOptions {
     prefetch_contributors: bool,
     package_manager: Option<PackageManager>,
     lockfile: Option<Box<dyn Lockfile>>,
+    package_jsons: Option<HashMap<AbsoluteSystemPathBuf, PackageJson>>,
 }
 
 impl LoadOptions {
@@ -70,6 +70,16 @@ impl LoadOptions {
 
     pub fn with_lockfile(mut self, lockfile: Box<dyn Lockfile>) -> Self {
         self.lockfile = Some(lockfile);
+        self
+    }
+
+    /// Supply parsed workspace manifests instead of reading them during graph
+    /// construction. The map's key paths define the JavaScript workspaces.
+    pub fn with_package_jsons(
+        mut self,
+        package_jsons: HashMap<AbsoluteSystemPathBuf, PackageJson>,
+    ) -> Self {
+        self.package_jsons = Some(package_jsons);
         self
     }
 }
@@ -175,20 +185,17 @@ impl RepositoryLoader {
             })
     }
 
-    pub fn configure_with_plan<'a, T>(
+    pub fn configure_with_plan<'a>(
         &self,
-        builder: PackageGraphBuilder<'a, T>,
+        builder: PackageGraphBuilder<'a>,
         plan: &ContributorPlan,
-    ) -> PackageGraphBuilder<'a, T> {
+    ) -> PackageGraphBuilder<'a> {
         builder
             .with_probe_env(self.probe_env.clone())
             .with_bootstrap_plan(plan)
     }
 
-    pub fn configure<'a, T>(
-        &self,
-        builder: PackageGraphBuilder<'a, T>,
-    ) -> PackageGraphBuilder<'a, T> {
+    pub fn configure<'a>(&self, builder: PackageGraphBuilder<'a>) -> PackageGraphBuilder<'a> {
         let builder = builder.with_probe_env(self.probe_env.clone());
         let plans = self
             .loaded_plans
@@ -229,10 +236,7 @@ impl RepositoryLoader {
         &self,
         observation: RootObservation,
         options: LoadOptions,
-    ) -> Result<
-        LazyPackageGraph<CachingPackageDiscovery<LocalPackageDiscovery>>,
-        package_graph::Error,
-    > {
+    ) -> Result<LazyPackageGraph, package_graph::Error> {
         let (root_package_json, resolved_javascript, plan) =
             observation.into_graph_parts_with_javascript()?;
         self.builder_from_plan(&plan, root_package_json, resolved_javascript, options)
@@ -246,7 +250,7 @@ impl RepositoryLoader {
         root_package_json: Option<PackageJson>,
         resolved_javascript: Option<ResolvedJavaScript>,
         options: LoadOptions,
-    ) -> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
+    ) -> PackageGraphBuilder<'a> {
         let LoadOptions {
             repo_files,
             single_package,
@@ -255,12 +259,14 @@ impl RepositoryLoader {
             prefetch_contributors,
             package_manager,
             lockfile,
+            package_jsons,
         } = options;
         let mut builder = PackageGraphBuilder::new_optional(plan.root(), root_package_json)
             .with_repo_files(repo_files)
             .with_resolved_javascript(resolved_javascript)
             .with_allow_no_package_manager(allow_no_package_manager)
-            .with_single_package_mode(single_package);
+            .with_single_package_mode(single_package)
+            .with_package_jsons(package_jsons);
         if let Some(package_manager) = package_manager {
             builder = builder.with_package_manager(package_manager);
         }
@@ -507,6 +513,91 @@ mod tests {
             assert_eq!(
                 members,
                 BTreeSet::from(["//".to_string(), "shared".to_string(), "web".to_string(),])
+            );
+            let dependencies: BTreeSet<String> = graph
+                .immediate_dependencies(&PackageNode::Workspace(PackageName::from("web")))
+                .unwrap()
+                .into_iter()
+                .filter_map(|node| match node {
+                    PackageNode::Workspace(package) => Some(package.as_str().to_string()),
+                    PackageNode::Root => None,
+                })
+                .collect();
+            assert_eq!(dependencies, BTreeSet::from(["shared".to_string()]));
+        }
+    }
+
+    /// Injected manifests replace filesystem discovery identically in both
+    /// graph-construction paths, so a shared policy cannot drift between them.
+    #[tokio::test]
+    async fn injected_manifests_replace_discovery_for_load_and_load_lazy() {
+        use std::collections::BTreeSet;
+
+        use crate::package_graph::{PackageName, PackageNode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        root.join_component("package.json")
+            .create_with_contents(
+                r#"{"name":"root","private":true,"packageManager":"npm@10.5.0","workspaces":["packages/*"]}"#,
+            )
+            .unwrap();
+        let on_disk = root.join_components(&["packages", "on-disk", "package.json"]);
+        on_disk.ensure_dir().unwrap();
+        on_disk
+            .create_with_contents(r#"{"name":"on-disk","version":"0.0.0"}"#)
+            .unwrap();
+
+        let shared = root.join_components(&["packages", "shared", "package.json"]);
+        let web = root.join_components(&["packages", "web", "package.json"]);
+        let manifests = HashMap::from([
+            (
+                shared,
+                PackageJson::from_value(serde_json::json!({
+                    "name": "shared",
+                    "version": "0.0.0"
+                }))
+                .unwrap(),
+            ),
+            (
+                web,
+                PackageJson::from_value(serde_json::json!({
+                    "name": "web",
+                    "version": "0.0.0",
+                    "dependencies": { "shared": "workspace:*" }
+                }))
+                .unwrap(),
+            ),
+        ]);
+
+        let loader = RepositoryLoader::new(&FutureFlags::default());
+        let full = loader
+            .load(
+                loader.observe_root(root).unwrap(),
+                LoadOptions::new()
+                    .without_external_dependencies()
+                    .with_package_jsons(manifests.clone()),
+            )
+            .await
+            .unwrap();
+        let lazy = loader
+            .load_lazy(
+                loader.observe_root(root).unwrap(),
+                LoadOptions::new()
+                    .without_external_dependencies()
+                    .with_package_jsons(manifests),
+            )
+            .await
+            .unwrap();
+
+        for graph in [&full, lazy.graph()] {
+            let members: BTreeSet<String> = graph
+                .package_task_contexts()
+                .map(|context| context.package().as_str().to_string())
+                .collect();
+            assert_eq!(
+                members,
+                BTreeSet::from(["//".to_string(), "shared".to_string(), "web".to_string()])
             );
             let dependencies: BTreeSet<String> = graph
                 .immediate_dependencies(&PackageNode::Workspace(PackageName::from("web")))

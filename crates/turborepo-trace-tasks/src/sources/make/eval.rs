@@ -16,8 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 /// Start of an unknown marker.
 pub const UNK_OPEN: char = '\u{1}';

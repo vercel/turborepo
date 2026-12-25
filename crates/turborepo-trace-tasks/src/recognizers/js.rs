@@ -9,8 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::{fsx, nextjs::NextApp};
+use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_frameworks::nextjs::NextApp;
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use crate::{

@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[features]
+# Cross-crate test fixtures. Consumers enable this via dev-dependencies.
+test-support = []
+
 [package.metadata]
 concept = "The repository model: packages, their relationships, pinned versions, and change facts."
 
@@ -57,4 +61,5 @@ insta = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+turborepo-repository = { path = ".", features = ["test-support"] }
 turborepo-turbo-json = { workspace = true }

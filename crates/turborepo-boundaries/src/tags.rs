@@ -462,18 +462,18 @@ where
 
 #[cfg(test)]
 mod tests {
-    use turborepo_repository::package_graph::{PackageGraphNodeKind, PackageName, PackageNode};
+    use turborepo_repository::{
+        package_graph::{PackageGraphNodeKind, PackageName, PackageNode},
+        task_contracts::ScopeTaskContract,
+    };
 
     use super::*;
     use crate::{BoundariesConfig, BoundariesContext, PackageGraphProvider, TurboJsonProvider};
 
     // Minimal mock graph that tracks packages, dependencies, and ancestors.
     struct MockGraph {
-        packages: Vec<(
-            PackageName,
-            turbopath::AnchoredSystemPathBuf,
-            turbopath::AnchoredSystemPathBuf,
-        )>,
+        packages: Vec<(PackageName, turbopath::AnchoredSystemPathBuf)>,
+        contract: ScopeTaskContract,
         deps: HashMap<PackageNode, Vec<PackageNode>>,
         ancestors: HashMap<PackageNode, Vec<PackageNode>>,
     }
@@ -482,6 +482,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 packages: Vec::new(),
+                contract: ScopeTaskContract::javascript(),
                 deps: HashMap::new(),
                 ancestors: HashMap::new(),
             }
@@ -492,8 +493,6 @@ mod tests {
             self.packages.push((
                 pkg_name,
                 turbopath::AnchoredSystemPathBuf::from_raw(format!("packages/{name}")).unwrap(),
-                turbopath::AnchoredSystemPathBuf::from_raw(format!("packages/{name}/package.json"))
-                    .unwrap(),
             ));
         }
 
@@ -519,12 +518,12 @@ mod tests {
             Box::new(
                 self.packages
                     .iter()
-                    .map(|(name, directory, definition_path)| crate::PackageScope {
+                    .map(|(name, directory)| crate::PackageScope {
                         name: name.clone(),
                         name_source: None,
                         directory,
-                        definition_path,
                         kind: PackageGraphNodeKind::Package,
+                        task_contract: &self.contract,
                     }),
             )
         }

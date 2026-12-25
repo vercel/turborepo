@@ -13,7 +13,7 @@ use turborepo_style::ColorConfig;
 
 use crate::{
     cli::{self, Args, PrintEnv},
-    commands::{CommandBase, managed},
+    commands::{ConfigCtx, managed},
     env::Env,
     get_version,
 };
@@ -68,11 +68,11 @@ pub fn run(
     color_config: ColorConfig,
     env: &Env,
 ) -> Result<i32, cli::Error> {
-    let base = CommandBase::new(args, repo_root.to_owned(), get_version(), color_config, env)?;
-    if !base.opts.future_flags.experimental_setup {
+    let ctx = ConfigCtx::new(args, repo_root.to_owned(), get_version(), color_config, env)?;
+    if !ctx.future_flags().experimental_setup {
         return Err(Error::Disabled.into());
     }
-    let Some(tools) = managed::select(&base)? else {
+    let Some(tools) = managed::select(&ctx)? else {
         return Err(Error::ManagedSetupRequired.into());
     };
     let cwd = invocation_cwd(args, |name| env::var_os(name))?;
@@ -96,11 +96,11 @@ pub fn print_env(
     color_config: ColorConfig,
     env: &Env,
 ) -> Result<i32, cli::Error> {
-    let base = CommandBase::new(args, repo_root.to_owned(), get_version(), color_config, env)?;
-    if !base.opts.future_flags.experimental_setup {
+    let ctx = ConfigCtx::new(args, repo_root.to_owned(), get_version(), color_config, env)?;
+    if !ctx.future_flags().experimental_setup {
         return Err(Error::Disabled.into());
     }
-    let Some(tools) = managed::select_tools(&base)? else {
+    let Some(tools) = managed::select_tools(&ctx)? else {
         return Err(Error::ManagedSetupRequired.into());
     };
     let (overrides, bin) = tools.activation().map_err(Error::Stale)?;

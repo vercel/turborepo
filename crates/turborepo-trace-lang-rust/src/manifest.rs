@@ -152,6 +152,43 @@ pub struct WorkspaceDecl {
     pub dependencies: BTreeMap<String, Value>,
 }
 
+/// Keys added to or removed from `[workspace.dependencies]` when the rest
+/// of the workspace is unchanged. Only plain local paths qualify. An edit to
+/// an existing entry can change the features Cargo unifies across consumers.
+pub fn local_dependency_changes(
+    before: &str,
+    after: &str,
+) -> Option<std::collections::BTreeSet<String>> {
+    fn split(text: &str) -> Option<(Table, Table)> {
+        let mut manifest: Table = toml::from_str(text).ok()?;
+        let workspace = manifest.get_mut("workspace")?.as_table_mut()?;
+        let deps = match workspace.remove("dependencies") {
+            Some(Value::Table(deps)) => deps,
+            Some(_) => return None,
+            None => Table::new(),
+        };
+        Some((manifest, deps))
+    }
+    let (old, a) = split(before)?;
+    let (new, b) = split(after)?;
+    if old != new {
+        return None;
+    }
+    let mut changed = std::collections::BTreeSet::new();
+    for key in a.keys().chain(b.keys()) {
+        let value = match (a.get(key), b.get(key)) {
+            (Some(x), Some(y)) if x == y => continue,
+            (Some(v), None) | (None, Some(v)) => v.as_table()?,
+            _ => return None,
+        };
+        if value.len() != 1 || value.get("path")?.as_str()?.is_empty() {
+            return None;
+        }
+        changed.insert(key.clone());
+    }
+    Some(changed)
+}
+
 /// A parsed `Cargo.toml`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
@@ -716,6 +753,28 @@ fn seg_matches(pat: &[u8], text: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_diff_only_accepts_plain_path_entries() {
+        let base = "[workspace.dependencies]\na = { path = 'a' }\n";
+        let moved = "[workspace.dependencies]\nb = { path = 'b' }\n";
+        assert_eq!(
+            local_dependency_changes(base, moved),
+            Some(["a".to_owned(), "b".to_owned()].into())
+        );
+        for changed in [
+            "[workspace.dependencies]\na = { path = 'other' }",
+            "[workspace.dependencies]\nb = { path = 'b', features = ['extra'] }",
+            "[workspace.dependencies]\nb = '1'",
+            "[workspace]\nresolver = '3'",
+            "[workspace]\nmembers = ['b']",
+            "[workspace.package]\nedition = '2024'",
+            "[workspace.dependencies",
+        ] {
+            assert_eq!(local_dependency_changes(base, changed), None, "{changed}");
+            assert_eq!(local_dependency_changes(changed, base), None, "{changed}");
+        }
+    }
 
     #[test]
     fn a_member_can_enable_defaults_disabled_by_the_workspace() {

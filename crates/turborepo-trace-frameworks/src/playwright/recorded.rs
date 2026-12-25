@@ -47,9 +47,9 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use turborepo_trace_core::fsx;
 
 use crate::{
-    fsx,
     nextjs::{
         build::fingerprint::Fingerprint,
         p2r::{PathPattern, compile_destination},

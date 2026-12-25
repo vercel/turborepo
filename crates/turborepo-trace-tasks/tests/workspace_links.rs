@@ -4,8 +4,7 @@
 
 use std::sync::Arc;
 
-use turborepo_trace_core::DirCache;
-use turborepo_trace_frameworks::fsx::with_fs;
+use turborepo_trace_core::{DirCache, fsx::with_fs};
 use turborepo_trace_tasks::sources::Workspace;
 
 fn discover(root: &std::path::Path) -> Workspace {

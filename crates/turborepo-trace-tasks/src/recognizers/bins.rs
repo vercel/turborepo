@@ -43,8 +43,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
-use turborepo_trace_core::{DirCache, UncertaintyKind};
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{DirCache, UncertaintyKind, fsx};
 
 use self::npm::Found;
 use crate::{

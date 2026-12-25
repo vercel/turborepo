@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use turbopath::AbsoluteSystemPath;
-use turborepo_repository::package_graph::{PackageGraph, PackageName};
+use turborepo_repository::package_graph::{PackageGraph, PackageGraphNodeKind, PackageName};
 use turborepo_scm::{
     GitRepo, SCM,
     git::{ChangedFile, ChangedFileStatus, ChangedFilesRequest},
@@ -30,9 +30,14 @@ pub(crate) fn js_member_dirs(graph: &PackageGraph) -> Vec<String> {
         .package_scope_directories()
         .filter(|(name, _)| *name != PackageName::Root)
         .filter(|(name, _)| {
-            graph
-                .package_view(name)
-                .is_some_and(|v| v.is_package_json_scope())
+            graph.package_view(name).is_some_and(|view| {
+                matches!(
+                    view.kind(),
+                    PackageGraphNodeKind::Package | PackageGraphNodeKind::RootJavaScript
+                ) && view
+                    .task_contract()
+                    .is_some_and(|contract| contract.is_package_json_scope())
+            })
         })
         .map(|(_, dir)| dir.to_unix().to_string())
         .filter(|d| !d.is_empty())

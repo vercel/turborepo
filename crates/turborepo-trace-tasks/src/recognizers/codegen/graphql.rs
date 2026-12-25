@@ -21,8 +21,7 @@
 
 use std::path::Path;
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use super::{
@@ -462,7 +461,7 @@ fn require(cmd: &Command, m: &str, out: &mut TaskSpec) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use turborepo_trace_frameworks::fsx;
+    use turborepo_trace_core::fsx;
 
     use super::*;
     use crate::{

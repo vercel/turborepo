@@ -5,7 +5,7 @@ import {
   transformer,
   migrateRootConfig,
   migrateTaskConfigs
-} from "../src/transforms/stabilize-env-mode";
+} from "../src/transforms/v1/stabilize-env-mode";
 
 describe("stabilize-env-mode", () => {
   const { useFixture } = setupTestFixtures({

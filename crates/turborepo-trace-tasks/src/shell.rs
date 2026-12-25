@@ -32,8 +32,7 @@ use std::{
     rc::Rc,
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use crate::spec::{Command, Connector, Redirect, TaskUncertainty, Word};
 

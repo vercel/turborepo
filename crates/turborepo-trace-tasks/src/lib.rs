@@ -113,7 +113,7 @@ pub struct Task {
     /// Filesystem observations made while recognizing this task's commands
     /// (config discovery probes, config reads), recorded through the shared
     /// `DirCache` when the caller runs inside
-    /// [`turborepo_trace_frameworks::fsx::with_fs`] with a recording cache.
+    /// [`turborepo_trace_core::fsx::with_fs`] with a recording cache.
     /// Observations of task *discovery* (reading `package.json`, `turbo.json`)
     /// go to the caller's recording frame instead, since they are shared by
     /// every task of the package.
@@ -190,7 +190,7 @@ impl TaskSet {
                     .iter()
                     .any(|o| o.links_producer() && o.covers(file))
                     || {
-                        let pkg = turborepo_trace_frameworks::fsx::join(&self.root, &t.package);
+                        let pkg = turborepo_trace_core::fsx::join(&self.root, &t.package);
                         t.spec
                             .output_packages
                             .iter()
@@ -514,8 +514,8 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
     }
     let shared = {
         let (a, b) = (
-            turborepo_trace_frameworks::fsx::cache(),
-            turborepo_trace_frameworks::fsx::cache(),
+            turborepo_trace_core::fsx::cache(),
+            turborepo_trace_core::fsx::cache(),
         );
         std::sync::Arc::ptr_eq(&a, &b).then_some(a)
     };
@@ -547,7 +547,7 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                     *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
                 };
                 match &shared {
-                    Some(fs) => turborepo_trace_frameworks::fsx::with_fs(fs, run),
+                    Some(fs) => turborepo_trace_core::fsx::with_fs(fs, run),
                     None => run(),
                 }
             });

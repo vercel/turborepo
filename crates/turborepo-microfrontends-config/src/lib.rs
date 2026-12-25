@@ -11,7 +11,7 @@ use turborepo_microfrontends::{
     Config, Error, MICROFRONTENDS_PACKAGE, TurborepoMfeConfig as MfeConfig,
 };
 use turborepo_repository::{
-    package_graph::{PackageGraph, PackageName},
+    package_graph::{PackageGraph, PackageGraphNodeKind, PackageName},
     toolchain::ToolchainId,
 };
 use turborepo_task_id::{TaskId, TaskName};
@@ -385,7 +385,13 @@ fn microfrontend_packages(
     // scan of every real package name per node (quadratic in package count).
     let real_package_names: HashSet<&str> = package_graph.real_package_names().collect();
     package_graph.node_views().filter_map(move |(node, view)| {
-        if !view.is_package_json_scope() {
+        if !matches!(
+            view.kind(),
+            PackageGraphNodeKind::Package | PackageGraphNodeKind::RootJavaScript
+        ) || !view
+            .task_contract()
+            .is_some_and(|contract| contract.is_package_json_scope())
+        {
             return None;
         }
         let name = match node {

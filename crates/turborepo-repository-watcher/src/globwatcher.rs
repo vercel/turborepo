@@ -1147,6 +1147,26 @@ mod test {
         RelativeUnixPath::new(path).unwrap()
     }
 
+    async fn changed_globs_until(
+        glob_watcher: &GlobWatcher,
+        hash: &str,
+        candidates: &HashSet<String>,
+        timeout: Duration,
+        expected: &HashSet<String>,
+    ) -> HashSet<String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let changed = glob_watcher
+                .get_changed_globs(hash.to_string(), candidates.clone(), timeout)
+                .await
+                .unwrap();
+            if &changed == expected || Instant::now() >= deadline {
+                return changed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     fn include_matcher(pattern: &str) -> Matcher {
         PatternSet::new(&[pattern], &[] as &[&str])
             .matcher()
@@ -1995,11 +2015,9 @@ mod test {
             .join_components(&["my-pkg", "dist", "foo"])
             .create_with_contents("some bytes")
             .unwrap();
-        let results = glob_watcher
-            .get_changed_globs(hash.clone(), candidates.clone(), timeout)
-            .await
-            .unwrap();
         let expected = HashSet::from_iter(["my-pkg/dist/**".to_string()]);
+        let results =
+            changed_globs_until(&glob_watcher, &hash, &candidates, timeout, &expected).await;
         assert_eq!(results, expected);
 
         // Change a file matching the other glob
@@ -2007,12 +2025,10 @@ mod test {
             .join_components(&["my-pkg", ".next", "foo"])
             .create_with_contents("some bytes")
             .unwrap();
-        let results = glob_watcher
-            .get_changed_globs(hash.clone(), candidates.clone(), timeout)
-            .await
-            .unwrap();
         let expected =
             HashSet::from_iter(["my-pkg/dist/**".to_string(), "my-pkg/.next/**".to_string()]);
+        let results =
+            changed_globs_until(&glob_watcher, &hash, &candidates, timeout, &expected).await;
         assert_eq!(results, expected);
     }
 
@@ -2077,11 +2093,9 @@ mod test {
             .create_with_contents("hello")
             .unwrap();
         // expect one changed glob for the first hash
-        let results = glob_watcher
-            .get_changed_globs(hash.clone(), candidates.clone(), timeout)
-            .await
-            .unwrap();
         let expected = HashSet::from_iter(["my-pkg/.next/**".to_string()]);
+        let results =
+            changed_globs_until(&glob_watcher, &hash, &candidates, timeout, &expected).await;
         assert_eq!(results, expected);
 
         // The second hash which excludes the change should still not have any changed
@@ -2097,10 +2111,14 @@ mod test {
             .join_components(&["my-pkg", ".next", "bar"])
             .create_with_contents("hello")
             .unwrap();
-        let results = glob_watcher
-            .get_changed_globs(second_hash.clone(), second_candidates.clone(), timeout)
-            .await
-            .unwrap();
+        let results = changed_globs_until(
+            &glob_watcher,
+            &second_hash,
+            &second_candidates,
+            timeout,
+            &second_candidates,
+        )
+        .await;
         assert_eq!(results, second_candidates);
     }
 
@@ -2357,13 +2375,11 @@ mod test {
             .join_components(&["my-pkg", "dist", "output.js"])
             .create_with_contents("output")
             .unwrap();
-        let changed = glob_watcher
-            .get_changed_globs(hash.clone(), candidates.clone(), timeout)
-            .await
-            .unwrap();
+        let expected = HashSet::from(["my-pkg/dist".to_string()]);
+        let changed =
+            changed_globs_until(&glob_watcher, &hash, &candidates, timeout, &expected).await;
         assert_eq!(
-            changed,
-            HashSet::from(["my-pkg/dist".to_string()]),
+            changed, expected,
             "a file under the literal directory should invalidate its include"
         );
     }

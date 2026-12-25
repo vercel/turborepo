@@ -801,11 +801,11 @@ mod test {
     use turborepo_errors::Spanned;
     use turborepo_repository::{
         change_mapper::{AllPackageChangeReason, PackageInclusionReason},
-        discovery::PackageDiscovery,
         package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
         package_json::PackageJson,
         package_manager::PackageManager,
         relationships::{DependencyKind, Relationship, RelationshipTarget},
+        test_support::StaticPackageDiscovery,
         toolchain::{
             DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackages, RepositoryContributor,
             ToolchainId, WorkspaceRoot,
@@ -847,30 +847,6 @@ mod test {
         }
 
         (None, name)
-    }
-
-    struct MockDiscovery;
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            Ok(turborepo_repository::discovery::DiscoveryResponse {
-                package_manager: PackageManager::Pnpm6,
-                workspaces: vec![], // we don't care about this
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            self.discover_packages().await
-        }
     }
 
     struct AggregateContributor {
@@ -975,7 +951,7 @@ mod test {
                 .unwrap();
             rt.block_on(
                 PackageGraph::builder(turbo_root, Default::default())
-                    .with_package_discovery(MockDiscovery)
+                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
                     .with_package_jsons(Some(package_jsons))
                     .build(),
             )
@@ -1618,7 +1594,7 @@ mod test {
                 .unwrap();
             rt.block_on(
                 PackageGraph::builder(turbo_root, Default::default())
-                    .with_package_discovery(MockDiscovery)
+                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
                     .with_package_jsons(Some(package_jsons))
                     .build(),
             )
@@ -1657,7 +1633,7 @@ mod test {
             .unwrap()
             .block_on(
                 PackageGraph::builder_optional(turbo_root, root_package_json)
-                    .with_package_discovery(MockDiscovery)
+                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
                     .with_package_jsons(Some(HashMap::new()))
                     .with_contributor(aggregate)
                     .build(),
@@ -1924,7 +1900,7 @@ mod test {
             .into_iter()
             .collect();
         let mut builder = PackageGraph::builder(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
             .with_package_jsons(Some(package_jsons))
             .with_contributor(Arc::new(ColocatedContributor {
                 id: ToolchainId::new("test-consumer"),
@@ -1934,7 +1910,11 @@ mod test {
                             Some("consumer".to_string()),
                             root.join_components(&["packages", "consumer", "package.json"]),
                         )
-                        .with_native_relationships(consumer_relationships),
+                        .with_native_relationships(consumer_relationships)
+                        .with_task_contract(
+                            turborepo_repository::task_contracts::ScopeTaskContract::empty()
+                                .with_package_json_scope(),
+                        ),
                     ],
                     vec![WorkspaceRoot::new("test-consumer", root.clone())],
                 ),
