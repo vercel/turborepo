@@ -23,9 +23,9 @@ use turborepo_watch::WatchClient;
 use crate::{
     cli::error::print_potential_tasks,
     commands::{
-        ConfigCtx, RunCtx, bin, boundaries, config, daemon, devtools, docs, exec, generate,
-        get_mfe_port, hook, info, link, login, logout, ls, managed, prune, query, run, setup,
-        telemetry, trace, unlink,
+        ConfigCtx, RepoCtx, RunCtx, bin, boundaries, config, daemon, devtools, docs, exec,
+        generate, get_mfe_port, hook, info, link, login, logout, ls, managed, prune, query, run,
+        setup, telemetry, trace, unlink,
     },
     env::Env,
     get_version,
@@ -770,19 +770,21 @@ async fn dispatch_command(
             args,
             command,
         } => {
-            let event = CommandEventBuilder::new("generate").with_parent(root_telemetry);
-            event.track_call();
-            let tag = tag.clone().unwrap_or_else(|| get_version().to_string());
-            // build GeneratorCustomArgs struct
-            let args = GeneratorCustomArgs {
-                generator_name: generator_name.clone(),
-                config: config.clone(),
-                root: root.clone(),
-                args: args.clone(),
-            };
-            let child_event = event.child();
-            let exit_code = generate::run(&repo_root, &tag, command, &args, child_event)?;
-            Ok(exit_code)
+            dispatch(
+                generate::Generate {
+                    tag: tag.clone(),
+                    args: GeneratorCustomArgs {
+                        generator_name: generator_name.clone(),
+                        config: config.clone(),
+                        root: root.clone(),
+                        args: args.clone(),
+                    },
+                    command: command.clone(),
+                },
+                root_telemetry,
+                || Ok(RepoCtx { repo_root }),
+            )
+            .await
         }
         Command::Info => {
             let event = CommandEventBuilder::new("info").with_parent(root_telemetry);

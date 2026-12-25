@@ -16,10 +16,14 @@ use turborepo_repository::{
     repo_description::RepoDescription,
     repo_files::RepoFiles,
 };
-use turborepo_telemetry::events::command::CommandEventBuilder;
+use turborepo_telemetry::events::{EventBuilder, command::CommandEventBuilder};
 use which::which;
 
-use crate::cli::{GenerateCommand, GeneratorCustomArgs};
+use crate::{
+    cli::{CliCommand, Error as CliError, GenerateCommand, GeneratorCustomArgs},
+    commands::RepoCtx,
+    get_version,
+};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -186,7 +190,28 @@ fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(2)
 }
 
-pub fn run(
+/// Runs `turbo generate`, delegating to `@turbo/gen` through the repository's
+/// package manager.
+pub(crate) struct Generate {
+    pub tag: Option<String>,
+    pub args: GeneratorCustomArgs,
+    pub command: Option<GenerateCommand>,
+}
+
+impl CliCommand for Generate {
+    type Context = RepoCtx;
+    const NAME: &'static str = "generate";
+
+    async fn run(self, ctx: RepoCtx, event: CommandEventBuilder) -> Result<i32, CliError> {
+        let Generate { tag, args, command } = self;
+        let tag = tag.unwrap_or_else(|| get_version().to_string());
+        let child_event = event.child();
+        let exit_code = run(&ctx.repo_root, &tag, &command, &args, child_event)?;
+        Ok(exit_code)
+    }
+}
+
+fn run(
     repo_root: &AbsoluteSystemPath,
     tag: &String,
     command: &Option<GenerateCommand>,
