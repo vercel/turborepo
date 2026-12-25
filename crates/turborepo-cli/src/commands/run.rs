@@ -107,7 +107,9 @@ async fn execute_run(
     telemetry: CommandEventBuilder,
     frontend: RunFrontend,
 ) -> Result<i32, run::Error> {
-    let run_fut = run_with_ui(run_builder, handler, telemetry, frontend);
+    // Keep the run state out of the signal race and its callers. In debug
+    // builds, moving it through those futures can exhaust the macOS main stack.
+    let run_fut = Box::pin(run_with_ui(run_builder, handler, telemetry, frontend));
 
     match wait_for_run_cleanup_on_signal(handler, run_fut).await {
         RunOutcome::Completed(result) | RunOutcome::Interrupted(result) => result,
