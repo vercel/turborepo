@@ -193,7 +193,7 @@ mod tests {
 
     async fn package_hashes(stack: &WatchStack, package_path: &str) -> Arc<GitHashes> {
         let spec = HashSpec {
-            package_path: AnchoredSystemPathBuf::from_raw(package_path).unwrap(),
+            package_path: AnchoredSystemPathBuf::try_from(package_path).unwrap(),
             inputs: InputGlobs::Default,
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);

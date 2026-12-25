@@ -934,7 +934,7 @@ mod tests {
 
         let changed = mapper
             .changed_packages(
-                HashSet::from([AnchoredSystemPathBuf::from_raw(
+                HashSet::from([AnchoredSystemPathBuf::try_from(
                     ["packages", "lib", "src", "lib.gleam"].join(std::path::MAIN_SEPARATOR_STR),
                 )
                 .unwrap()]),
@@ -954,7 +954,7 @@ mod tests {
 
         let app_only = mapper
             .changed_packages(
-                HashSet::from([AnchoredSystemPathBuf::from_raw(
+                HashSet::from([AnchoredSystemPathBuf::try_from(
                     ["apps", "app", "src", "app.gleam"].join(std::path::MAIN_SEPARATOR_STR),
                 )
                 .unwrap()]),

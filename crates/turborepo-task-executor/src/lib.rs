@@ -114,19 +114,19 @@ mod tests {
         let empty = AnchoredSystemPath::empty();
         let build_log = TaskLogSpec::new("foo", empty, "build", None);
         let build_expected =
-            AnchoredSystemPathBuf::from_raw([".turbo", "turbo-build.log"].join(MAIN_SEPARATOR_STR))
+            AnchoredSystemPathBuf::try_from([".turbo", "turbo-build.log"].join(MAIN_SEPARATOR_STR))
                 .unwrap();
         assert_eq!(build_log.archive_path(), &*build_expected);
 
         let build_log = TaskLogSpec::new("foo", empty, "build:prod", None);
-        let build_expected = AnchoredSystemPathBuf::from_raw(
+        let build_expected = AnchoredSystemPathBuf::try_from(
             [".turbo", "turbo-build$colon$prod.log"].join(MAIN_SEPARATOR_STR),
         )
         .unwrap();
         assert_eq!(build_log.archive_path(), &*build_expected);
 
         let build_log = TaskLogSpec::new("foo", empty, "build:prod:extra", None);
-        let build_expected = AnchoredSystemPathBuf::from_raw(
+        let build_expected = AnchoredSystemPathBuf::try_from(
             [".turbo", "turbo-build$colon$prod$colon$extra.log"].join(MAIN_SEPARATOR_STR),
         )
         .unwrap();

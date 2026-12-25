@@ -335,7 +335,7 @@ impl Fixture {
     fn hashes(&self, backend: Backend, selection: Selection) -> GitHashes {
         let scm = self.scm(backend, selection);
         let index = self.index(&scm, backend);
-        let package = AnchoredSystemPathBuf::from_raw(PACKAGE).unwrap();
+        let package = AnchoredSystemPathBuf::try_from(PACKAGE).unwrap();
         if selection == Selection::Exact {
             return scm
                 .get_explicit_input_file_hashes(

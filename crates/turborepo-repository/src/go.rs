@@ -2204,7 +2204,7 @@ fn contributed_packages(
         .iter()
         .map(|resolution| resolution.package().to_string())
         .collect::<Vec<_>>();
-    let anchored = |path| AnchoredSystemPathBuf::from_raw(path).map_err(Error::from);
+    let anchored = |path| AnchoredSystemPathBuf::try_from(path).map_err(Error::from);
     let mut definition_sources = vec![anchored(GO_WORK)?];
     if repo_root.join_component(GO_WORK_SUM).exists() {
         definition_sources.push(anchored(GO_WORK_SUM)?);

@@ -639,7 +639,7 @@ mod test {
                 dependents: vec![TaskId::new("pkg", "lint")],
                 with: vec!["dev".to_string()],
                 resolved_task_definition: TaskSummaryTaskDefinition::default(),
-                expanded_outputs: vec![AnchoredSystemPathBuf::from_raw("dist/output.js").unwrap()],
+                expanded_outputs: vec![AnchoredSystemPathBuf::try_from("dist/output.js").unwrap()],
                 framework: "next".to_string(),
                 env_mode: EnvMode::Strict,
                 environment_variables: TaskEnvVarSummary {

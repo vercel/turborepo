@@ -225,7 +225,7 @@ fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
                 .send(PackageChangeEvent::Package {
                     name: PackageName::from("a"),
                     changed_files: Arc::new(HashSet::from([
-                        AnchoredSystemPathBuf::from_raw("packages/a/source.txt").unwrap(),
+                        AnchoredSystemPathBuf::try_from("packages/a/source.txt").unwrap(),
                     ])),
                 })
                 .unwrap();

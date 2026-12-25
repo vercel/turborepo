@@ -151,7 +151,7 @@ impl PackageChangeMapper for DefaultPackageChangeMapperWithLockfile {
             PackageMapping::Packages(vec![(
                 WorkspacePackage {
                     name: PackageName::Root,
-                    path: AnchoredSystemPathBuf::from_raw("").unwrap(),
+                    path: AnchoredSystemPathBuf::try_from("").unwrap(),
                 },
                 PackageInclusionReason::ConservativeRootLockfileChanged,
             )])
@@ -261,7 +261,7 @@ mod tests {
             )?)
             .build()
             .await?;
-        let file = AnchoredSystemPathBuf::from_raw(
+        let file = AnchoredSystemPathBuf::try_from(
             ["packages", "parent", "child", "src", "index.ts"].join(std::path::MAIN_SEPARATOR_STR),
         )?;
 
@@ -318,7 +318,7 @@ mod tests {
 
         // A change in a real package maps to that package alone.
         let result = change_mapper.changed_packages(
-            [AnchoredSystemPathBuf::from_raw(
+            [AnchoredSystemPathBuf::try_from(
                 ["packages", "lib-a", "index.js"].join(std::path::MAIN_SEPARATOR_STR),
             )?]
             .into_iter()
@@ -334,7 +334,7 @@ mod tests {
         // A root-level file falls through to the root fallback; it must not
         // be attributed to the root-directory package.
         let result = change_mapper.changed_packages(
-            [AnchoredSystemPathBuf::from_raw("README.md")?]
+            [AnchoredSystemPathBuf::try_from("README.md")?]
                 .into_iter()
                 .collect(),
             LockfileContents::Unchanged,
@@ -461,10 +461,10 @@ mod tests {
                     "deleted.txt",
                     "",
                 ] {
-                    let directory = AnchoredSystemPathBuf::from_raw(
+                    let directory = AnchoredSystemPathBuf::try_from(
                         ["packages", "shared"].join(std::path::MAIN_SEPARATOR_STR),
                     )?;
-                    let file = directory.join(&AnchoredSystemPathBuf::from_raw(
+                    let file = directory.join(&AnchoredSystemPathBuf::try_from(
                         relative.replace('/', std::path::MAIN_SEPARATOR_STR),
                     )?);
                     let result = mapper
@@ -491,7 +491,7 @@ mod tests {
                     }
                 }
                 // Co-location does not let parents claim a deeper package's files.
-                let file = AnchoredSystemPathBuf::from_raw("packages/shared/child/src/file.txt")?;
+                let file = AnchoredSystemPathBuf::try_from("packages/shared/child/src/file.txt")?;
                 let PackageChanges::Some(packages) =
                     mapper.changed_packages([file].into(), LockfileContents::Unchanged)?
                 else {
@@ -523,7 +523,7 @@ mod tests {
             dependencies: Some([("aaa-js".to_string(), "*".to_string())].into()),
             ..Default::default()
         };
-        let file = AnchoredSystemPathBuf::from_raw("packages/shared/src/file.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("packages/shared/src/file.txt")?;
         let root_dependency_changed = PackageInclusionReason::RootInternalDepChanged {
             root_internal_dep: PackageName::from("aaa-js"),
         };
@@ -594,7 +594,7 @@ mod tests {
             .build()
             .await?;
 
-        let dir_path = AnchoredSystemPathBuf::from_raw(
+        let dir_path = AnchoredSystemPathBuf::try_from(
             ["packages", "lib-a"].join(std::path::MAIN_SEPARATOR_STR),
         )?;
         let PackageMapping::Packages(packages) =
@@ -627,7 +627,7 @@ mod tests {
         let change_mapper = ChangeMapper::new(&pkg_graph, vec![], default_package_detector);
 
         let package_changes = change_mapper.changed_packages(
-            [AnchoredSystemPathBuf::from_raw("README.md")?]
+            [AnchoredSystemPathBuf::try_from("README.md")?]
                 .into_iter()
                 .collect(),
             LockfileContents::Unchanged,
@@ -638,7 +638,7 @@ mod tests {
         assert_eq!(
             package_changes,
             PackageChanges::All(AllPackageChangeReason::GlobalDepsChanged {
-                file: AnchoredSystemPathBuf::from_raw("README.md")?,
+                file: AnchoredSystemPathBuf::try_from("README.md")?,
             })
         );
 
@@ -647,7 +647,7 @@ mod tests {
         let change_mapper = ChangeMapper::new(&pkg_graph, vec![], turbo_package_detector);
 
         let package_changes = change_mapper.changed_packages(
-            [AnchoredSystemPathBuf::from_raw("README.md")?]
+            [AnchoredSystemPathBuf::try_from("README.md")?]
                 .into_iter()
                 .collect(),
             LockfileContents::Unchanged,
@@ -661,7 +661,7 @@ mod tests {
                 [(
                     WorkspacePackage::root(),
                     PackageInclusionReason::FileChanged {
-                        file: AnchoredSystemPathBuf::from_raw("README.md")?,
+                        file: AnchoredSystemPathBuf::try_from("README.md")?,
                     }
                 )]
                 .into_iter()
@@ -689,7 +689,7 @@ mod tests {
         // root package.json is not in the global hash when a lockfile exists,
         // so it should only affect the root workspace — not all packages.
         let result = change_mapper.changed_packages(
-            [AnchoredSystemPathBuf::from_raw("package.json")?]
+            [AnchoredSystemPathBuf::try_from("package.json")?]
                 .into_iter()
                 .collect(),
             LockfileContents::Unchanged,
@@ -701,7 +701,7 @@ mod tests {
                 [(
                     WorkspacePackage::root(),
                     PackageInclusionReason::FileChanged {
-                        file: AnchoredSystemPathBuf::from_raw("package.json")?,
+                        file: AnchoredSystemPathBuf::try_from("package.json")?,
                     }
                 )]
                 .into_iter()
@@ -729,7 +729,7 @@ mod tests {
         // turbo.json task definitions are part of every task hash,
         // so it must remain a global trigger.
         let result = change_mapper.changed_packages(
-            [AnchoredSystemPathBuf::from_raw("turbo.json")?]
+            [AnchoredSystemPathBuf::try_from("turbo.json")?]
                 .into_iter()
                 .collect(),
             LockfileContents::Unchanged,
@@ -738,7 +738,7 @@ mod tests {
         assert_eq!(
             result,
             PackageChanges::All(AllPackageChangeReason::DefaultGlobalFileChanged {
-                file: AnchoredSystemPathBuf::from_raw("turbo.json")?,
+                file: AnchoredSystemPathBuf::try_from("turbo.json")?,
             })
         );
 
@@ -760,7 +760,7 @@ mod tests {
         let change_mapper = ChangeMapper::new(&pkg_graph, vec![], detector);
 
         let result = change_mapper.changed_packages(
-            [AnchoredSystemPathBuf::from_raw(".gitattributes")?]
+            [AnchoredSystemPathBuf::try_from(".gitattributes")?]
                 .into_iter()
                 .collect(),
             LockfileContents::Unchanged,
@@ -769,7 +769,7 @@ mod tests {
         assert_eq!(
             result,
             PackageChanges::All(AllPackageChangeReason::DefaultGlobalFileChanged {
-                file: AnchoredSystemPathBuf::from_raw(".gitattributes")?,
+                file: AnchoredSystemPathBuf::try_from(".gitattributes")?,
             })
         );
 
@@ -797,7 +797,7 @@ mod tests {
             ("docs/notes.md", false),
         ] {
             let result = change_mapper.changed_packages(
-                [AnchoredSystemPathBuf::from_raw(file)?]
+                [AnchoredSystemPathBuf::try_from(file)?]
                     .into_iter()
                     .collect(),
                 LockfileContents::Unchanged,
@@ -825,7 +825,7 @@ mod tests {
         let change_mapper = ChangeMapper::new(&pkg_graph, vec![], detector);
 
         let result = change_mapper.changed_packages(
-            [AnchoredSystemPathBuf::from_raw("package.json")?]
+            [AnchoredSystemPathBuf::try_from("package.json")?]
                 .into_iter()
                 .collect(),
             LockfileContents::Unchanged,
@@ -834,7 +834,7 @@ mod tests {
         assert_eq!(
             result,
             PackageChanges::All(AllPackageChangeReason::GlobalDepsChanged {
-                file: AnchoredSystemPathBuf::from_raw("package.json")?,
+                file: AnchoredSystemPathBuf::try_from("package.json")?,
             })
         );
 
@@ -869,7 +869,7 @@ mod tests {
         let change_mapper = ChangeMapper::new(&pkg_graph, vec![], detector);
 
         for file in ["package-lock.json", shared.as_str()] {
-            let file = AnchoredSystemPathBuf::from_raw(file)?;
+            let file = AnchoredSystemPathBuf::try_from(file)?;
             let result = change_mapper
                 .changed_packages([file.clone()].into(), LockfileContents::Unchanged)?;
             assert_eq!(
@@ -879,7 +879,7 @@ mod tests {
         }
 
         // A non-global file in the same package stays scoped to it.
-        let other = AnchoredSystemPathBuf::from_raw(
+        let other = AnchoredSystemPathBuf::try_from(
             ["packages", "a", "index.js"].join(std::path::MAIN_SEPARATOR_STR),
         )?;
         let PackageChanges::Some(packages) =
@@ -962,7 +962,7 @@ mod tests {
         // root lockfile mapping instead of falling through to a global change or
         // plain root FileChanged.
         for file in ["package-lock.json", "Cargo.lock"] {
-            let path = AnchoredSystemPathBuf::from_raw(file)?;
+            let path = AnchoredSystemPathBuf::try_from(file)?;
             let expected = vec![(
                 WorkspacePackage::root(),
                 PackageInclusionReason::ConservativeRootLockfileChanged,
@@ -979,7 +979,7 @@ mod tests {
 
         // An inactive JavaScript lockfile name is not a resolution file of this
         // npm repository, so it is treated as an ordinary root-level file.
-        let inactive = AnchoredSystemPathBuf::from_raw("yarn.lock")?;
+        let inactive = AnchoredSystemPathBuf::try_from("yarn.lock")?;
         assert!(matches!(
             lockfile_mapper.detect_package(&inactive),
             PackageMapping::All(AllPackageChangeReason::GlobalDepsChanged { ref file })
@@ -999,7 +999,7 @@ mod tests {
 
         // Explicit globalDependencies still take precedence over native lockfiles.
         let global_cargo = GlobalDepsPackageChangeMapper::new(&graph, ["Cargo.lock"].into_iter())?;
-        let cargo_lock = AnchoredSystemPathBuf::from_raw("Cargo.lock")?;
+        let cargo_lock = AnchoredSystemPathBuf::try_from("Cargo.lock")?;
         assert!(matches!(
             global_cargo.detect_package(&cargo_lock),
             PackageMapping::All(AllPackageChangeReason::GlobalDepsChanged { ref file })
@@ -1075,7 +1075,7 @@ mod tests {
                         ToolchainId::GO,
                         AnchoredSystemPathBuf::default(),
                         members.map(String::from),
-                        [AnchoredSystemPathBuf::from_raw("go.work.sum")
+                        [AnchoredSystemPathBuf::try_from("go.work.sum")
                             .map_err(|error| crate::toolchain::Error::Failed(Box::new(error)))?],
                         ExternalResolutionData::Resolved {
                             completeness: ResolutionCompleteness::Complete,
@@ -1193,7 +1193,7 @@ mod tests {
             ]
         );
 
-        let go_sum = AnchoredSystemPathBuf::from_raw(
+        let go_sum = AnchoredSystemPathBuf::try_from(
             ["packages", "api", "go.sum"].join(std::path::MAIN_SEPARATOR_STR),
         )?;
         let detector = GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>())?;
@@ -1236,7 +1236,7 @@ mod tests {
             "unchanged inputs select nothing: {unchanged:?}"
         );
 
-        let go_work_sum = AnchoredSystemPathBuf::from_raw("go.work.sum")?;
+        let go_work_sum = AnchoredSystemPathBuf::try_from("go.work.sum")?;
         let root_result = mapper.changed_packages(
             [go_work_sum.clone()].into(),
             LockfileContents::Changed(vec![ChangedResolutionFile {

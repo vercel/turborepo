@@ -681,7 +681,7 @@ mod tests {
                 (
                     PackageName::from(package),
                     PackageInclusionReason::FileChanged {
-                        file: AnchoredSystemPathBuf::from_raw(file).unwrap(),
+                        file: AnchoredSystemPathBuf::try_from(*file).unwrap(),
                     },
                 )
             })
@@ -696,7 +696,7 @@ mod tests {
             affected_packages,
             changed_files: files
                 .iter()
-                .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+                .map(|file| AnchoredSystemPathBuf::try_from(*file).unwrap())
                 .collect(),
         })
     }
@@ -777,7 +777,7 @@ mod tests {
                         ToolchainId::GO,
                         AnchoredSystemPathBuf::default(),
                         members.into_iter().map(str::to_string),
-                        [AnchoredSystemPathBuf::from_raw("go.work").unwrap()],
+                        [AnchoredSystemPathBuf::try_from("go.work").unwrap()],
                         ExternalResolutionData::Resolved {
                             completeness: ResolutionCompleteness::Complete,
                             packages: members
@@ -1468,7 +1468,7 @@ mod tests {
             affected_packages: HashMap::from([(
                 PackageName::from("app"),
                 PackageInclusionReason::FileChanged {
-                    file: AnchoredSystemPathBuf::from_raw("packages/app/changed.ts").unwrap(),
+                    file: AnchoredSystemPathBuf::try_from("packages/app/changed.ts").unwrap(),
                 },
             )]),
             changed_files: HashSet::new(),
@@ -1741,10 +1741,10 @@ mod tests {
             affected_packages: HashMap::from([(
                 PackageName::from("app"),
                 PackageInclusionReason::FileChanged {
-                    file: AnchoredSystemPathBuf::from_raw("packages/app/src/index.ts").unwrap(),
+                    file: AnchoredSystemPathBuf::try_from("packages/app/src/index.ts").unwrap(),
                 },
             )]),
-            changed_files: HashSet::from([AnchoredSystemPathBuf::from_raw(
+            changed_files: HashSet::from([AnchoredSystemPathBuf::try_from(
                 "packages/app/src/index.ts",
             )
             .unwrap()]),
@@ -1784,7 +1784,7 @@ mod tests {
         Arc::get_mut(&mut run).unwrap().affected_packages = HashMap::from([(
             PackageName::from("lib-a"),
             PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
-                file: AnchoredSystemPathBuf::from_raw("foo.txt").unwrap(),
+                file: AnchoredSystemPathBuf::try_from("foo.txt").unwrap(),
             }),
         )]);
 
@@ -1815,15 +1815,15 @@ mod tests {
         mock.affected_packages = HashMap::from([(
             PackageName::from("lib-a"),
             PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
-                file: AnchoredSystemPathBuf::from_raw("config.txt").unwrap(),
+                file: AnchoredSystemPathBuf::try_from("config.txt").unwrap(),
             }),
         )]);
         // The mapper reports the global-input reason before it compares the
         // lockfile, so a range that changes both cannot name the packages whose
         // resolved dependencies moved.
         mock.changed_files = HashSet::from([
-            AnchoredSystemPathBuf::from_raw("config.txt").unwrap(),
-            AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+            AnchoredSystemPathBuf::try_from("config.txt").unwrap(),
+            AnchoredSystemPathBuf::try_from("package-lock.json").unwrap(),
         ]);
 
         let data = query_data(run, "{ affectedTasks { items { fullName } } }").await;
@@ -1895,10 +1895,10 @@ mod tests {
             affected_packages: HashMap::from([(
                 PackageName::from("tools"),
                 PackageInclusionReason::All(AllPackageChangeReason::GlobalDepsChanged {
-                    file: AnchoredSystemPathBuf::from_raw("packages/tools/index.js").unwrap(),
+                    file: AnchoredSystemPathBuf::try_from("packages/tools/index.js").unwrap(),
                 }),
             )]),
-            changed_files: HashSet::from([AnchoredSystemPathBuf::from_raw(
+            changed_files: HashSet::from([AnchoredSystemPathBuf::try_from(
                 "packages/tools/index.js",
             )
             .unwrap()]),
@@ -1934,7 +1934,7 @@ mod tests {
             turborepo_types::TaskInputChanges::from_tracked(
                 files
                     .iter()
-                    .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+                    .map(|file| AnchoredSystemPathBuf::try_from(*file).unwrap())
                     .collect(),
             )
         };
@@ -2650,7 +2650,7 @@ mod tests {
         affected_packages.insert(
             PackageName::from("lib-a"),
             PackageInclusionReason::FileChanged {
-                file: AnchoredSystemPathBuf::from_raw("packages/lib-a/src/index.ts").unwrap(),
+                file: AnchoredSystemPathBuf::try_from("packages/lib-a/src/index.ts").unwrap(),
             },
         );
 
@@ -2658,7 +2658,7 @@ mod tests {
         let changed_files: HashSet<AnchoredSystemPathBuf> =
             ["config.txt", "packages/lib-a/src/index.ts"]
                 .iter()
-                .map(|f| AnchoredSystemPathBuf::from_raw(f).unwrap())
+                .map(|f| AnchoredSystemPathBuf::try_from(*f).unwrap())
                 .collect();
 
         let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
@@ -2708,7 +2708,7 @@ mod tests {
         );
 
         let changed_files =
-            HashSet::from([AnchoredSystemPathBuf::from_raw("pnpm-lock.yaml").unwrap()]);
+            HashSet::from([AnchoredSystemPathBuf::try_from("pnpm-lock.yaml").unwrap()]);
 
         let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             recorded_calls: Default::default(),
@@ -2777,7 +2777,7 @@ mod tests {
         let changed_files: HashSet<AnchoredSystemPathBuf> =
             ["packages/lib-b/README.md", "pnpm-lock.yaml"]
                 .iter()
-                .map(|file| AnchoredSystemPathBuf::from_raw(*file).unwrap())
+                .map(|file| AnchoredSystemPathBuf::try_from(*file).unwrap())
                 .collect();
 
         let package_changes = ChangeMapper::new(
@@ -2790,7 +2790,7 @@ mod tests {
             LockfileContents::Resolved(vec![ExternalDependencyChange {
                 package: WorkspacePackage {
                     name: PackageName::from("lib-b"),
-                    path: AnchoredSystemPathBuf::from_raw("packages/lib-b").unwrap(),
+                    path: AnchoredSystemPathBuf::try_from("packages/lib-b").unwrap(),
                 },
                 added: Vec::new(),
                 removed: Vec::new(),
@@ -3163,11 +3163,11 @@ mod tests {
         affected_packages.insert(
             PackageName::from("lib-a"),
             PackageInclusionReason::FileChanged {
-                file: AnchoredSystemPathBuf::from_raw("packages/lib-a/index.ts").unwrap(),
+                file: AnchoredSystemPathBuf::try_from("packages/lib-a/index.ts").unwrap(),
             },
         );
         let changed_files =
-            HashSet::from([AnchoredSystemPathBuf::from_raw("packages/lib-a/index.ts").unwrap()]);
+            HashSet::from([AnchoredSystemPathBuf::try_from("packages/lib-a/index.ts").unwrap()]);
 
         let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
             recorded_calls: Default::default(),

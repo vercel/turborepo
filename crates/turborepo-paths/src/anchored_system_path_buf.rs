@@ -28,12 +28,17 @@ impl From<AnchoredSystemPathBuf> for String {
     }
 }
 
+fn has_root_or_prefix(path: &Utf8Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Utf8Component::Prefix(_) | Utf8Component::RootDir))
+}
+
 impl TryFrom<&str> for AnchoredSystemPathBuf {
     type Error = PathError;
 
     fn try_from(path: &str) -> Result<Self, Self::Error> {
         let path = Utf8Path::new(path);
-        if path.is_absolute() {
+        if has_root_or_prefix(path) {
             return Err(PathError::NotRelative(path.to_string()));
         }
 
@@ -146,11 +151,6 @@ impl AnchoredSystemPathBuf {
         Self(path)
     }
 
-    pub fn from_raw(raw: impl AsRef<str>) -> Result<Self, PathError> {
-        let system_path = raw.as_ref();
-        Ok(Self(system_path.into()))
-    }
-
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
@@ -182,10 +182,7 @@ impl AnchoredSystemPathBuf {
         // Reject prefixes as well as roots: Windows drive-relative paths like
         // `C:foo` replace the anchor during joins despite not being absolute.
         // Check before stripping the trailing slash so `C:/` stays rooted.
-        if Utf8Path::new(path)
-            .components()
-            .any(|component| matches!(component, Utf8Component::Prefix(_) | Utf8Component::RootDir))
-        {
+        if has_root_or_prefix(Utf8Path::new(path)) {
             return Err(PathError::NotRelative(path.to_string()));
         }
 
@@ -273,7 +270,7 @@ mod tests {
         parts.extend_from_slice(input);
         let target = AbsoluteSystemPathBuf::new(parts.join(std::path::MAIN_SEPARATOR_STR)).unwrap();
         let expected =
-            AnchoredSystemPathBuf::from_raw(expected.join(std::path::MAIN_SEPARATOR_STR)).unwrap();
+            AnchoredSystemPathBuf::try_from(expected.join(std::path::MAIN_SEPARATOR_STR)).unwrap();
 
         let result = AnchoredSystemPathBuf::relative_path_between(&root, &target);
 
@@ -289,6 +286,31 @@ mod tests {
     fn test_from_system_path_rejects_windows_prefixed_path(path: &str) {
         assert!(matches!(
             AnchoredSystemPathBuf::from_system_path(Path::new(path)),
+            Err(crate::PathError::NotRelative(_))
+        ));
+    }
+
+    #[test]
+    fn test_try_from_rejects_absolute_path() {
+        #[cfg(unix)]
+        let path = "/absolute/path";
+        #[cfg(windows)]
+        let path = "C:\\absolute\\path";
+
+        assert!(matches!(
+            AnchoredSystemPathBuf::try_from(path),
+            Err(crate::PathError::NotRelative(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test_case("C:/Windows/Temp/evil.txt" ; "drive-qualified file")]
+    #[test_case("C:/" ; "drive root")]
+    #[test_case("C:evil.txt" ; "drive-relative file")]
+    #[test_case("\\\\server\\share\\path" ; "unc path")]
+    fn test_try_from_rejects_windows_prefixed_path(path: &str) {
+        assert!(matches!(
+            AnchoredSystemPathBuf::try_from(path),
             Err(crate::PathError::NotRelative(_))
         ));
     }

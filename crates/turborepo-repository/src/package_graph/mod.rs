@@ -2468,7 +2468,7 @@ mod test {
                         .changed_packages(
                             HashSet::new(),
                             LockfileContents::Changed(vec![ChangedResolutionFile {
-                                path: AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+                                path: AnchoredSystemPathBuf::try_from("package-lock.json").unwrap(),
                                 previous_contents: b"invalid lockfile".to_vec(),
                             }]),
                         )
@@ -2497,7 +2497,7 @@ mod test {
                     .changed_packages(
                         HashSet::new(),
                         LockfileContents::Changed(vec![ChangedResolutionFile {
-                            path: AnchoredSystemPathBuf::from_raw(lockfile).unwrap(),
+                            path: AnchoredSystemPathBuf::try_from(lockfile).unwrap(),
                             previous_contents,
                         }]),
                     )
@@ -2648,7 +2648,7 @@ snapshots:
             "the JavaScript lockfile is compared by JavaScript's own comparator"
         );
 
-        let path = AnchoredSystemPathBuf::from_raw("pnpm-lock.yaml").unwrap();
+        let path = AnchoredSystemPathBuf::try_from("pnpm-lock.yaml").unwrap();
         let unchanged = graph
             .changed_packages_from_lockfile_contents(
                 &path,
@@ -4827,7 +4827,7 @@ version = "0.1.0"
         assert!(!scope_directories.contains_key(&PackageName::Root));
         assert_eq!(
             scope_directories.get(&PackageName::from("acme")),
-            Some(&AnchoredSystemPathBuf::from_raw("").unwrap())
+            Some(&AnchoredSystemPathBuf::try_from("").unwrap())
         );
         assert!(
             pkg_graph
@@ -5046,7 +5046,7 @@ checksum = "reg-b-1.0.0"
             )
         };
         let initial_lock = lockfile("1.0.0");
-        let lock_path = AnchoredSystemPathBuf::from_raw("Cargo.lock").unwrap();
+        let lock_path = AnchoredSystemPathBuf::try_from("Cargo.lock").unwrap();
 
         let classify = |current: String| {
             let root = root.clone();

@@ -475,10 +475,10 @@ mod test {
             PackageMapping::Packages(vec![(
                 WorkspacePackage {
                     name: PackageName::from("missing"),
-                    path: AnchoredSystemPathBuf::from_raw("missing").unwrap(),
+                    path: AnchoredSystemPathBuf::try_from("missing").unwrap(),
                 },
                 PackageInclusionReason::FileChanged {
-                    file: AnchoredSystemPathBuf::from_raw("missing/file.txt").unwrap(),
+                    file: AnchoredSystemPathBuf::try_from("missing/file.txt").unwrap(),
                 },
             )])
         }
@@ -498,7 +498,7 @@ mod test {
 
         let changes = mapper
             .changed_packages(
-                HashSet::from([AnchoredSystemPathBuf::from_raw("missing/file.txt").unwrap()]),
+                HashSet::from([AnchoredSystemPathBuf::try_from("missing/file.txt").unwrap()]),
                 LockfileContents::Unchanged,
             )
             .unwrap();
@@ -518,7 +518,7 @@ mod test {
             .build()
             .await
             .unwrap();
-        let file = AnchoredSystemPathBuf::from_raw("turbo.lock").unwrap();
+        let file = AnchoredSystemPathBuf::try_from("turbo.lock").unwrap();
         for managed_setup in [false, true] {
             let detector =
                 GlobalDepsPackageChangeMapper::new(&graph, ["!turbo.lock"].into_iter()).unwrap();
@@ -559,7 +559,7 @@ mod test {
 
         let ignored = mapper
             .changed_packages(
-                HashSet::from([AnchoredSystemPathBuf::from_raw("ignored/nested.txt").unwrap()]),
+                HashSet::from([AnchoredSystemPathBuf::try_from("ignored/nested.txt").unwrap()]),
                 LockfileContents::Unchanged,
             )
             .unwrap();
@@ -567,7 +567,7 @@ mod test {
 
         let kept = mapper
             .changed_packages(
-                HashSet::from([AnchoredSystemPathBuf::from_raw("kept.txt").unwrap()]),
+                HashSet::from([AnchoredSystemPathBuf::try_from("kept.txt").unwrap()]),
                 LockfileContents::Unchanged,
             )
             .unwrap();
@@ -585,7 +585,7 @@ mod test {
         let outside_root = AbsoluteSystemPath::from_std_path(outside.path()).unwrap();
         let lockfile_path = outside_root.join_component("package.lock");
         let changed_files =
-            HashSet::from([AnchoredSystemPathBuf::from_raw("package.lock").unwrap()]);
+            HashSet::from([AnchoredSystemPathBuf::try_from("package.lock").unwrap()]);
 
         assert!(
             !ChangeMapper::<DefaultPackageChangeMapper>::lockfile_changed(
@@ -609,7 +609,7 @@ mod test {
         let lockfile_path = turbopath::AbsoluteSystemPathBuf::new(lockfile_path).unwrap();
         let changed_files = changed_files
             .iter()
-            .map(|s| turbopath::AnchoredSystemPathBuf::from_raw(s).unwrap())
+            .map(|s| turbopath::AnchoredSystemPathBuf::try_from(*s).unwrap())
             .collect();
         let changes = ChangeMapper::<DefaultPackageChangeMapper>::lockfile_changed(
             &turbo_root,
@@ -633,7 +633,7 @@ mod test {
         let lockfile_path = turbopath::AbsoluteSystemPathBuf::new(lockfile_path).unwrap();
         let changed_files = changed_files
             .iter()
-            .map(|s| turbopath::AnchoredSystemPathBuf::from_raw(s).unwrap())
+            .map(|s| turbopath::AnchoredSystemPathBuf::try_from(*s).unwrap())
             .collect();
         let changes = ChangeMapper::<DefaultPackageChangeMapper>::lockfile_changed(
             &turbo_root,
@@ -656,7 +656,7 @@ mod test {
         root.join_component("yarn.lock")
             .create_with_contents("__metadata:\n  version: 8\n")
             .unwrap();
-        let yarnrc = AnchoredSystemPathBuf::from_raw(".yarnrc.yml").unwrap();
+        let yarnrc = AnchoredSystemPathBuf::try_from(".yarnrc.yml").unwrap();
 
         for pm in [
             JsPackageManager::berry(),

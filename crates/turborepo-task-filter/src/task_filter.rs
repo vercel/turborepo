@@ -796,7 +796,7 @@ mod tests {
         FixedChangedFiles {
             files: files
                 .iter()
-                .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+                .map(|file| AnchoredSystemPathBuf::try_from(*file).unwrap())
                 .collect(),
             calls: Mutex::new(Vec::new()),
         }
@@ -986,7 +986,7 @@ mod tests {
         let engine = make_engine(&[(build.clone(), def_with_inputs(&["src/**"], true))], &[]);
         let detector = FixedChangedFiles {
             files: HashSet::from([
-                AnchoredSystemPathBuf::from_raw("packages/lib-a/src/index.ts").unwrap(),
+                AnchoredSystemPathBuf::try_from("packages/lib-a/src/index.ts").unwrap(),
             ]),
             calls: Mutex::new(Vec::new()),
         };
@@ -1089,7 +1089,7 @@ version = "0.1.0""#
 
         let packages = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
-                parent_dir: Some(AnchoredSystemPathBuf::from_raw("packages/*").unwrap()),
+                parent_dir: Some(AnchoredSystemPathBuf::try_from("packages/*").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
@@ -1104,7 +1104,7 @@ version = "0.1.0""#
 
         let root_directory = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
-                parent_dir: Some(AnchoredSystemPathBuf::from_raw(".").unwrap()),
+                parent_dir: Some(AnchoredSystemPathBuf::try_from(".").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
@@ -1146,7 +1146,7 @@ version = "0.1.0""#
         };
 
         let error = run(TargetSelector {
-            parent_dir: Some(AnchoredSystemPathBuf::from_raw("packages/[").unwrap()),
+            parent_dir: Some(AnchoredSystemPathBuf::try_from("packages/[").unwrap()),
             ..Default::default()
         })
         .unwrap_err();
@@ -1163,7 +1163,7 @@ version = "0.1.0""#
         );
 
         let error = run(TargetSelector {
-            parent_dir: Some(AnchoredSystemPathBuf::from_raw("missing/*").unwrap()),
+            parent_dir: Some(AnchoredSystemPathBuf::try_from("missing/*").unwrap()),
             ..Default::default()
         })
         .unwrap_err();
@@ -1212,7 +1212,7 @@ version = "0.1.0""#
 
         let root_directory = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
-                parent_dir: Some(AnchoredSystemPathBuf::from_raw(".").unwrap()),
+                parent_dir: Some(AnchoredSystemPathBuf::try_from(".").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
@@ -1477,7 +1477,7 @@ version = "0.1.0""#
 
         let changed: HashSet<AnchoredSystemPathBuf> = ["config.txt"]
             .iter()
-            .map(|f| AnchoredSystemPathBuf::from_raw(f).unwrap())
+            .map(|f| AnchoredSystemPathBuf::try_from(*f).unwrap())
             .collect();
 
         let affected = turborepo_task_graph::match_tasks_against_changed_files(

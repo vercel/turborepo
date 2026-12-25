@@ -453,7 +453,7 @@ mod tests {
 
         let files = files
             .iter()
-            .map(|s| AnchoredSystemPathBuf::from_raw(s).unwrap());
+            .map(|s| AnchoredSystemPathBuf::try_from(*s).unwrap());
         match hash_files(&turbo_root, files, allow_missing, None, None) {
             Err(e) => assert!(want_err, "unexpected error {e}"),
             Ok(hashes) => assert_eq!(hashes, expected),
@@ -514,7 +514,7 @@ mod tests {
         // Symlink to file.
         let out = hash_files(
             &turbo_root,
-            [AnchoredSystemPathBuf::from_raw("symlink-from-to-file").unwrap()].iter(),
+            [AnchoredSystemPathBuf::try_from("symlink-from-to-file").unwrap()].iter(),
             true,
             None,
             None,
@@ -533,7 +533,7 @@ mod tests {
         {
             let out = hash_files(
                 &turbo_root,
-                [AnchoredSystemPathBuf::from_raw("symlink-from-to-dir").unwrap()].iter(),
+                [AnchoredSystemPathBuf::try_from("symlink-from-to-dir").unwrap()].iter(),
                 true,
                 None,
                 None,
@@ -550,7 +550,7 @@ mod tests {
         // Symlink to dir, allow_missing = false.
         let out = hash_files(
             &turbo_root,
-            [AnchoredSystemPathBuf::from_raw("symlink-from-to-dir").unwrap()].iter(),
+            [AnchoredSystemPathBuf::try_from("symlink-from-to-dir").unwrap()].iter(),
             false,
             None,
             None,
@@ -568,7 +568,7 @@ mod tests {
         // Broken symlink with allow_missing = true.
         let out = hash_files(
             &turbo_root,
-            [AnchoredSystemPathBuf::from_raw("symlink-broken").unwrap()].iter(),
+            [AnchoredSystemPathBuf::try_from("symlink-broken").unwrap()].iter(),
             true,
             None,
             None,
@@ -580,7 +580,7 @@ mod tests {
         // Broken symlink with allow_missing = false.
         let out = hash_files(
             &turbo_root,
-            [AnchoredSystemPathBuf::from_raw("symlink-broken").unwrap()].iter(),
+            [AnchoredSystemPathBuf::try_from("symlink-broken").unwrap()].iter(),
             false,
             None,
             None,
@@ -598,7 +598,7 @@ mod tests {
     #[test]
     fn test_external_recursive_input_skips_directory_symlink() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/app").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("packages/app").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
         pkg_dir
@@ -637,7 +637,7 @@ mod tests {
     #[test]
     fn test_dangling_symlink_is_skipped_without_git() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/app").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("packages/app").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
         pkg_dir
@@ -688,7 +688,7 @@ mod tests {
             .create_with_contents("lock")
             .unwrap();
         let turbo_root = repo_root.join_component("workspace");
-        let pkg_path = AnchoredSystemPathBuf::from_raw("app").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("app").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
         pkg_dir
@@ -716,7 +716,7 @@ mod tests {
 
         let (_tmp, turbo_root) = tmp_dir();
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("child-dir/libA").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("child-dir/libA").unwrap();
         let unix_pkg_path = pkg_path.to_unix();
         let mut file_hash: Vec<(&str, &str, Option<&str>)> = vec![
             ("turbo.json", "turbo.json-file-contents", None),
@@ -842,7 +842,7 @@ mod tests {
     #[test]
     fn test_ignore_file_does_not_hide_manual_inputs() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/app").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("packages/app").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
         pkg_dir
@@ -895,7 +895,7 @@ mod tests {
         // directory, so per-run files under the "ignored" path leaked into the
         // package's hashes and the affected tasks missed the cache on every run.
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("child-dir/libA").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("child-dir/libA").unwrap();
 
         turbo_root
             .join_component(".gitignore")
@@ -942,7 +942,7 @@ mod tests {
         // walks should not be hashed twice — verify that the result is correct
         // and contains each file exactly once.
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
 
@@ -1010,7 +1010,7 @@ mod tests {
         // Verify that exclusions work correctly when include_default_files=true:
         // excluded files should not appear even if the default walk finds them.
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("lib").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("lib").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
 
@@ -1050,7 +1050,7 @@ mod tests {
     #[test]
     fn test_exclusion_only_inputs_respect_gitignore() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("apps/web").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("apps/web").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
 
@@ -1108,7 +1108,7 @@ mod tests {
     #[test]
     fn test_directory_input_matches_all_files_inside() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
 
@@ -1161,7 +1161,7 @@ mod tests {
     #[test]
     fn test_directory_input_with_default_files() {
         let (_tmp, turbo_root) = tmp_dir();
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
         let pkg_dir = turbo_root.resolve(&pkg_path);
         pkg_dir.create_dir_all().unwrap();
 
@@ -1281,7 +1281,7 @@ mod tests {
             .create_with_contents("root file contents")
             .unwrap();
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/my-app").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("packages/my-app").unwrap();
         let full_pkg_path = turbo_root.resolve(&pkg_path);
         full_pkg_path.create_dir_all().unwrap();
 
@@ -1349,7 +1349,7 @@ mod tests {
             .unwrap();
 
         let last =
-            AnchoredSystemPathBuf::from_raw(format!("packages/p{}", package_count - 1)).unwrap();
+            AnchoredSystemPathBuf::try_from(format!("packages/p{}", package_count - 1)).unwrap();
         let hashes = get_package_file_hashes_without_git(
             &turbo_root,
             &last,
@@ -1404,7 +1404,7 @@ mod tests {
 
         let hashes = get_package_file_hashes_without_git(
             &turbo_root,
-            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &AnchoredSystemPathBuf::try_from("packages/a").unwrap(),
             &["!**/*.md"],
             true,
             None,
@@ -1458,7 +1458,7 @@ mod tests {
 
         let hashes = get_package_file_hashes_without_git::<&str>(
             &turbo_root,
-            &AnchoredSystemPathBuf::from_raw("widgets/widget-a").unwrap(),
+            &AnchoredSystemPathBuf::try_from("widgets/widget-a").unwrap(),
             &[],
             true,
             None,
@@ -1498,7 +1498,7 @@ mod tests {
 
         let hashes = get_package_file_hashes_without_git(
             &turbo_root,
-            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &AnchoredSystemPathBuf::try_from("packages/a").unwrap(),
             &["!**/*.md"],
             true,
             None,
@@ -1551,7 +1551,7 @@ mod tests {
 
         let hashes = get_package_file_hashes_without_git::<&str>(
             &turbo_root,
-            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &AnchoredSystemPathBuf::try_from("packages/a").unwrap(),
             &[],
             true,
             None,
@@ -1586,7 +1586,7 @@ mod tests {
 
         let hashes = get_package_file_hashes_without_git(
             &turbo_root,
-            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &AnchoredSystemPathBuf::try_from("packages/a").unwrap(),
             &["!**/*.md"],
             true,
             None,
@@ -1616,7 +1616,7 @@ mod tests {
             .create_with_contents("root file contents")
             .unwrap();
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/my-app").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("packages/my-app").unwrap();
         let full_pkg_path = turbo_root.resolve(&pkg_path);
         full_pkg_path.create_dir_all().unwrap();
 

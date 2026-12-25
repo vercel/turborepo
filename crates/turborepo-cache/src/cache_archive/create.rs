@@ -1119,7 +1119,7 @@ mod tests {
     #[test_case(
       vec![
          CreateFileDefinition {
-           path: AnchoredSystemPathBuf::from_raw("hello world.txt").unwrap(),
+           path: AnchoredSystemPathBuf::try_from("hello world.txt").unwrap(),
            mode: 0o644,
            file_type: FileType::File,
          }
@@ -1130,22 +1130,22 @@ mod tests {
     #[test_case(
         vec![
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("one").unwrap(),
                 mode: 0o777,
                 file_type: FileType::Symlink { linkname: "two".to_string() },
             },
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("two").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("two").unwrap(),
                 mode: 0o777,
                 file_type: FileType::Symlink { linkname: "three".to_string() },
             },
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("three").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("three").unwrap(),
                 mode: 0o777,
                 file_type: FileType::Symlink { linkname: "real".to_string() },
             },
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("real").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("real").unwrap(),
                 mode: 0o777,
                 file_type: FileType::File,
             }
@@ -1156,12 +1156,12 @@ mod tests {
     #[test_case(
         vec![
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("parent").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("parent").unwrap(),
                 mode: 0o777,
                 file_type: FileType::Dir,
             },
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("parent/child").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("parent/child").unwrap(),
                 mode: 0o644,
                 file_type: FileType::File,
             },
@@ -1172,7 +1172,7 @@ mod tests {
     #[test_case(
         vec![
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("one").unwrap(),
                 mode: 0o644,
                 file_type: FileType::Symlink { linkname: "two".to_string() },
             },
@@ -1183,7 +1183,7 @@ mod tests {
     #[test_case(
         vec![
             CreateFileDefinition {
-                path: AnchoredSystemPathBuf::from_raw("one").unwrap(),
+                path: AnchoredSystemPathBuf::try_from("one").unwrap(),
                 mode: 0o644,
                 file_type: FileType::Fifo,
             }
@@ -1246,7 +1246,7 @@ mod tests {
         link.symlink_to_dir(outside_dir_path.as_str())?;
 
         let mut cache_archive = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("linked/secret.txt")?;
+        let file_path = AnchoredSystemPathBuf::try_from("linked/secret.txt")?;
         assert!(cache_archive.add_file(&input_dir_path, &file_path).is_err());
 
         Ok(())
@@ -1270,7 +1270,7 @@ mod tests {
         link.symlink_to_dir("actual-dist")?;
 
         let mut cache_archive = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("dist/file.txt")?;
+        let file_path = AnchoredSystemPathBuf::try_from("dist/file.txt")?;
         cache_archive.add_file(&input_dir_path, &file_path)?;
         cache_archive.finish()?;
 
@@ -1314,7 +1314,7 @@ mod tests {
         link.symlink_to_dir("actual-dist")?;
 
         let mut cache_archive = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("packages/app/dist/file.txt")?;
+        let file_path = AnchoredSystemPathBuf::try_from("packages/app/dist/file.txt")?;
         cache_archive.add_file(&repo_dir_path, &file_path)?;
         cache_archive.finish()?;
 
@@ -1340,7 +1340,7 @@ mod tests {
             .symlink_to_dir("actual-dist")?;
 
         let mut cache_archive = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("packages/app/dist/")?;
+        let file_path = AnchoredSystemPathBuf::try_from("packages/app/dist/")?;
         cache_archive.add_file(&repo_dir_path, &file_path)?;
         cache_archive.finish()?;
 
@@ -1369,7 +1369,7 @@ mod tests {
         link.symlink_to_dir("../outside")?;
 
         let mut cache_archive = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("linked/secret.txt")?;
+        let file_path = AnchoredSystemPathBuf::try_from("linked/secret.txt")?;
         assert!(cache_archive.add_file(&input_dir_path, &file_path).is_err());
 
         Ok(())
@@ -1459,14 +1459,14 @@ mod tests {
         let anchor = AbsoluteSystemPathBuf::try_from(input_dir.path())?;
         let dist = anchor.join_component("dist");
         dist.create_dir_all()?;
-        let mut files = vec![AnchoredSystemPathBuf::from_raw("dist")?];
+        let mut files = vec![AnchoredSystemPathBuf::try_from("dist")?];
         for i in 0..6 {
             let contents: String = (0..60_000)
                 .map(|line| format!("export const value_{i}_{line} = {};\n", line * 31 % 977))
                 .collect();
             dist.join_component(&format!("chunk-{i}.js"))
                 .create_with_contents(contents)?;
-            files.push(AnchoredSystemPathBuf::from_raw(format!(
+            files.push(AnchoredSystemPathBuf::try_from(format!(
                 "dist/chunk-{i}.js"
             ))?);
         }
@@ -1594,7 +1594,7 @@ mod tests {
             let mut writer = CacheWriter::create(&archive_path)?;
 
             // Try to add a file that doesn't exist - this will error
-            let nonexistent_file = AnchoredSystemPathBuf::from_raw("nonexistent.txt")?;
+            let nonexistent_file = AnchoredSystemPathBuf::try_from("nonexistent.txt")?;
             let result = writer.add_file(&input_dir_path, &nonexistent_file);
             assert!(result.is_err());
 
@@ -1649,7 +1649,7 @@ mod tests {
         test_file.create_with_contents("test content")?;
 
         let mut writer = CacheWriter::create(&archive_path)?;
-        let file_path = AnchoredSystemPathBuf::from_raw("test.txt")?;
+        let file_path = AnchoredSystemPathBuf::try_from("test.txt")?;
         writer.add_file(&input_dir_path, &file_path)?;
         writer.finish()?;
 
@@ -1675,7 +1675,7 @@ mod tests {
     fn cache_writer_refreshes_windows_anchor_before_checking_junction() -> Result<()> {
         let root_dir = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(root_dir.path())?;
-        let first_file = AnchoredSystemPathBuf::from_raw("first.txt")?;
+        let first_file = AnchoredSystemPathBuf::try_from("first.txt")?;
         root.resolve(&first_file).create_with_contents("first")?;
 
         let input = root.join_component("input");
@@ -1694,7 +1694,7 @@ mod tests {
 
         let mut writer = CacheWriter::from_writer(std::io::sink(), false)?;
         writer.add_file(&root, &first_file)?;
-        let escaping_file = AnchoredSystemPathBuf::from_raw("linked/secret.txt")?;
+        let escaping_file = AnchoredSystemPathBuf::try_from("linked/secret.txt")?;
         assert!(writer.add_file(&input, &escaping_file).is_err());
 
         std::fs::remove_dir(junction.as_std_path())?;
@@ -1708,7 +1708,7 @@ mod tests {
         let first_dir_path = AbsoluteSystemPathBuf::try_from(first_dir.path())?;
         let second_dir = tempdir()?;
         let second_dir_path = AbsoluteSystemPathBuf::try_from(second_dir.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
 
         first_dir_path
             .resolve(&file)

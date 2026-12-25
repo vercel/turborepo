@@ -71,7 +71,7 @@ pub fn external_packages(
             .is_some_and(|directory| !directory.as_str().is_empty())
     });
     manifests.push((
-        AnchoredSystemPathBuf::from_raw("package.json")?,
+        AnchoredSystemPathBuf::try_from("package.json")?,
         root_package_json.clone(),
     ));
     let relative_paths: Vec<&AnchoredSystemPath> = manifests

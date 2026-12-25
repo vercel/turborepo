@@ -1289,8 +1289,8 @@ mod tests {
     #[test]
     fn dynamic_watch_scope_inserts_hash_specs_incrementally() {
         let (_tmp, repo_root) = setup_fixture();
-        let foo_path = AnchoredSystemPathBuf::from_raw("packages/foo").unwrap();
-        let bar_path = AnchoredSystemPathBuf::from_raw("packages/bar").unwrap();
+        let foo_path = AnchoredSystemPathBuf::try_from("packages/foo").unwrap();
+        let bar_path = AnchoredSystemPathBuf::try_from("packages/bar").unwrap();
         let mut hashes = FileHashes::new();
         for package_path in [foo_path.clone(), bar_path.clone()] {
             hashes.insert(
@@ -1753,7 +1753,7 @@ mod tests {
 
         drop(package_discovery_tx);
         let unknown_spec = HashSpec {
-            package_path: AnchoredSystemPathBuf::from_raw("packages/unknown").unwrap(),
+            package_path: AnchoredSystemPathBuf::try_from("packages/unknown").unwrap(),
             inputs: InputGlobs::Default,
         };
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
@@ -1853,7 +1853,7 @@ mod tests {
             Arc::new(RwLock::new(Vec::new())),
         );
         let package_paths = ["packages/foo", "packages/bar"]
-            .map(|path| AnchoredSystemPathBuf::from_raw(path).unwrap())
+            .map(|path| AnchoredSystemPathBuf::try_from(path).unwrap())
             .into_iter()
             .collect::<HashSet<_>>();
 

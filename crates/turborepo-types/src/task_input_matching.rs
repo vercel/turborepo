@@ -481,7 +481,7 @@ mod tests {
 
     fn assert_match(file: &str, pkg: &str, inputs: &TaskInputs, expected: bool) {
         let compiled = compile_globs(inputs, pkg).unwrap();
-        let f = AnchoredSystemPathBuf::from_raw(file).unwrap();
+        let f = AnchoredSystemPathBuf::try_from(file).unwrap();
         let p = RelativeUnixPathBuf::new(pkg.to_string()).unwrap();
         assert_eq!(
             file_matches_compiled_inputs_path(&f, &p, &compiled),

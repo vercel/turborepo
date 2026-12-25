@@ -571,7 +571,7 @@ mod tests {
             .await;
         let root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
         std::fs::write(root.resolve(&file), "local content")?;
         let cache = CacheMultiplexer::new(
             &both_write_opts(),
@@ -657,7 +657,7 @@ mod tests {
 
         let root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
         std::fs::write(root.resolve(&file), "content")?;
         let cache = mock_server_multiplexer(&both_write_opts(), &root, &server)?;
         cache.disable_remote_writes();
@@ -691,7 +691,7 @@ mod tests {
     async fn test_disabled_remote_cache_preserves_local_reads_and_writes() -> Result<()> {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(repo_root_path.resolve(&file).parent().unwrap())?;
         std::fs::write(repo_root_path.resolve(&file), "local fallback")?;
 
@@ -744,7 +744,7 @@ mod tests {
     async fn test_outage_preserves_local_but_remote_only_write_reports_failure() -> Result<()> {
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(root.resolve(&file).parent().unwrap())?;
         std::fs::write(root.resolve(&file), "local fallback")?;
 
@@ -815,7 +815,7 @@ mod tests {
 
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(root.resolve(&file).parent().unwrap())?;
         std::fs::write(root.resolve(&file), "local fallback")?;
         let cache = mock_server_multiplexer(&both_write_opts(), &root, &server)?;
@@ -860,7 +860,7 @@ mod tests {
 
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(repo_root_path.resolve(&file).parent().unwrap())?;
         std::fs::write(repo_root_path.resolve(&file), "shared archive contents")?;
 
@@ -902,7 +902,7 @@ mod tests {
 
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(repo_root_path.resolve(&file).parent().unwrap())?;
         std::fs::write(repo_root_path.resolve(&file), "fetch install contents")?;
 
@@ -965,7 +965,7 @@ mod tests {
         let repo_root = tempdir()?;
         let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
         let anchor = repo_root_path.join_components(&["nested", "dir"]);
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
         std::fs::create_dir_all(anchor.as_std_path())?;
 
         let mut remote_only = both_write_opts();
@@ -1219,7 +1219,7 @@ mod tests {
     -> Result<()> {
         let root = tempdir()?;
         let root_path = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("dist/out.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("dist/out.txt")?;
         std::fs::create_dir_all(root_path.resolve(&file).parent().unwrap())?;
         std::fs::write(root_path.resolve(&file), "tiered payload")?;
 
@@ -1321,7 +1321,7 @@ mod tests {
     async fn write_triage_applies_one_shared_policy_across_stores() -> Result<()> {
         let root = tempdir()?;
         let root_path = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out.txt")?;
         std::fs::write(root_path.resolve(&file), "data")?;
 
         let ok_store = MemoryStore::new("ok", CacheSource::Local);
@@ -1410,7 +1410,7 @@ mod tests {
 
         let root = tempdir()?;
         let root_path = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
         std::fs::write(root_path.resolve(&file), "local content")?;
 
         let cache = mock_server_multiplexer(&both_write_opts(), &root_path, &server)?;
@@ -1521,7 +1521,7 @@ mod tests {
 
         let root = tempdir()?;
         let root_path = AbsoluteSystemPathBuf::try_from(root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("output.txt")?;
         std::fs::write(root_path.resolve(&file), "content")?;
 
         let both = mock_server_multiplexer(&both_write_opts(), &root_path, &server)?;
@@ -1593,7 +1593,7 @@ mod tests {
 
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out/output.txt")?;
         std::fs::create_dir_all(root.resolve(&file).parent().unwrap())?;
         std::fs::write(root.resolve(&file), "good contents")?;
 
@@ -1632,7 +1632,7 @@ mod tests {
         let (port, handle) = start_mock().await;
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out.txt")?;
+        let file = AnchoredSystemPathBuf::try_from("out.txt")?;
         std::fs::write(root.resolve(&file), "analytics payload")?;
 
         let api_client = APIClient::new(
@@ -1760,7 +1760,7 @@ mod tests {
 
         let repo_root = tempdir()?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
-        let file = AnchoredSystemPathBuf::from_raw("out/config.json")?;
+        let file = AnchoredSystemPathBuf::try_from("out/config.json")?;
         std::fs::create_dir_all(root.resolve(&file).parent().unwrap())?;
         std::fs::write(root.resolve(&file), r#"{"tasks":{}}"#)?;
 

@@ -1519,11 +1519,11 @@ mod tests {
                 "ignored.txt",
             ]
             .into_iter()
-            .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+            .map(|file| AnchoredSystemPathBuf::try_from(file).unwrap())
             .collect();
             let expected: HashSet<_> = ["tracked.txt", "removed.txt", "deleted.txt", "staged.txt"]
                 .into_iter()
-                .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+                .map(|file| AnchoredSystemPathBuf::try_from(file).unwrap())
                 .collect();
             assert_eq!(scm.tracked_changed_files(root, &changed)?, expected);
             assert!(
@@ -1534,8 +1534,8 @@ mod tests {
             run_git(&dir, &["add", "-u"]);
             run_git(&path, &["commit", "-m", "Remove tracked files"]);
             let selected = scm.tracked_changed_files(root, &changed)?;
-            assert!(!selected.contains(&AnchoredSystemPathBuf::from_raw("deleted.txt")?));
-            assert!(!selected.contains(&AnchoredSystemPathBuf::from_raw("removed.txt")?));
+            assert!(!selected.contains(&AnchoredSystemPathBuf::try_from("deleted.txt")?));
+            assert!(!selected.contains(&AnchoredSystemPathBuf::try_from("removed.txt")?));
         }
         Ok(())
     }

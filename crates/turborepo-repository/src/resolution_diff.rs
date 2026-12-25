@@ -148,7 +148,7 @@ mod test {
                     ToolchainId::new("gleam"),
                     AnchoredSystemPathBuf::default(),
                     ["gleam-app", "gleam-lib", "gleam-workspace"].map(String::from),
-                    [AnchoredSystemPathBuf::from_raw(GLEAM_LOCK).unwrap()],
+                    [AnchoredSystemPathBuf::try_from(GLEAM_LOCK).unwrap()],
                     ExternalResolutionData::Resolved {
                         completeness: ResolutionCompleteness::Complete,
                         packages: vec![
@@ -276,7 +276,7 @@ mod test {
                 .contains(&PackageNode::Workspace(PackageName::from("gleam-lib")))
         );
 
-        let path = AnchoredSystemPathBuf::from_raw(GLEAM_LOCK).unwrap();
+        let path = AnchoredSystemPathBuf::try_from(GLEAM_LOCK).unwrap();
         let changed = graph
             .changed_packages_from_lockfile_contents(&path, b"alpha 0.9.0\n")
             .unwrap();
@@ -307,7 +307,7 @@ mod test {
 
         assert!(matches!(
             graph.changed_packages_from_lockfile_contents(
-                &AnchoredSystemPathBuf::from_raw("pnpm-lock.yaml").unwrap(),
+                &AnchoredSystemPathBuf::try_from("pnpm-lock.yaml").unwrap(),
                 b""
             ),
             Err(ChangedPackagesError::NoLockfile)
@@ -326,7 +326,7 @@ mod test {
             .unwrap();
         let graph = gleam_graph_with_diffs(&root, Vec::new()).await;
 
-        let path = AnchoredSystemPathBuf::from_raw(GLEAM_LOCK).unwrap();
+        let path = AnchoredSystemPathBuf::try_from(GLEAM_LOCK).unwrap();
         for previous in [b"alpha 0.9.0\n".as_slice(), b"alpha 1.0.0\n".as_slice()] {
             let selected = graph
                 .changed_packages_from_lockfile_contents(&path, previous)
@@ -401,7 +401,7 @@ mod test {
         )
         .await;
 
-        let path = AnchoredSystemPathBuf::from_raw(GLEAM_LOCK).unwrap();
+        let path = AnchoredSystemPathBuf::try_from(GLEAM_LOCK).unwrap();
         let selected = graph
             .changed_packages_from_lockfile_contents(&path, b"alpha 0.9.0\n")
             .unwrap();

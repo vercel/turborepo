@@ -2157,7 +2157,7 @@ mod test {
             .await
             .unwrap();
 
-        let expected = AnchoredSystemPathBuf::from_raw(format!(
+        let expected = AnchoredSystemPathBuf::try_from(format!(
             "dist{}output.txt",
             std::path::MAIN_SEPARATOR_STR
         ))
@@ -2183,7 +2183,7 @@ mod test {
             .await
             .unwrap();
 
-        let expected = AnchoredSystemPathBuf::from_raw(format!(
+        let expected = AnchoredSystemPathBuf::try_from(format!(
             "packages{}shared{}output.txt",
             std::path::MAIN_SEPARATOR_STR,
             std::path::MAIN_SEPARATOR_STR
@@ -2280,7 +2280,7 @@ mod test {
 
         assert!(
             cached_files.contains(
-                &AnchoredSystemPathBuf::from_raw(format!(
+                &AnchoredSystemPathBuf::try_from(format!(
                     "pkg{}dist{}output.txt",
                     std::path::MAIN_SEPARATOR,
                     std::path::MAIN_SEPARATOR
@@ -2331,7 +2331,7 @@ mod test {
 
         assert!(
             cached_files.contains(
-                &AnchoredSystemPathBuf::from_raw(format!(
+                &AnchoredSystemPathBuf::try_from(format!(
                     "packages{0}nested{0}deep-pkg{0}dist{0}output.txt",
                     std::path::MAIN_SEPARATOR,
                 ))
@@ -2383,7 +2383,7 @@ mod test {
             .await
             .unwrap();
 
-        let expected = AnchoredSystemPathBuf::from_raw(format!(
+        let expected = AnchoredSystemPathBuf::try_from(format!(
             "apps{}app{}node_modules{}.cache{}tsbuildinfo.json",
             std::path::MAIN_SEPARATOR_STR,
             std::path::MAIN_SEPARATOR_STR,
@@ -2465,7 +2465,7 @@ mod test {
                 root.clone(),
                 "legacy-tarball-hash".to_string(),
                 vec![
-                    AnchoredSystemPathBuf::from_raw("packages/app/.turbo/turbo-build.log").unwrap(),
+                    AnchoredSystemPathBuf::try_from("packages/app/.turbo/turbo-build.log").unwrap(),
                 ],
                 10,
                 None,

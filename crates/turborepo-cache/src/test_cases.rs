@@ -117,7 +117,7 @@ pub(crate) fn get_test_cases() -> Vec<TestCase> {
     vec![
         TestCase {
             files: vec![TestFile::file(
-                AnchoredSystemPathBuf::from_raw("package.json").unwrap(),
+                AnchoredSystemPathBuf::try_from("package.json").unwrap(),
                 "hello world",
             )],
             duration: 58,
@@ -126,11 +126,11 @@ pub(crate) fn get_test_cases() -> Vec<TestCase> {
         TestCase {
             files: vec![
                 TestFile::file(
-                    AnchoredSystemPathBuf::from_raw("package.json").unwrap(),
+                    AnchoredSystemPathBuf::try_from("package.json").unwrap(),
                     "Days of Heaven",
                 ),
                 TestFile::file(
-                    AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+                    AnchoredSystemPathBuf::try_from("package-lock.json").unwrap(),
                     "Badlands",
                 ),
             ],
@@ -140,16 +140,16 @@ pub(crate) fn get_test_cases() -> Vec<TestCase> {
         TestCase {
             files: vec![
                 TestFile::file(
-                    AnchoredSystemPathBuf::from_raw("package.json").unwrap(),
+                    AnchoredSystemPathBuf::try_from("package.json").unwrap(),
                     "Days of Heaven",
                 ),
                 TestFile::file(
-                    AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+                    AnchoredSystemPathBuf::try_from("package-lock.json").unwrap(),
                     "Badlands",
                 ),
-                TestFile::directory(AnchoredSystemPathBuf::from_raw("src").unwrap()),
+                TestFile::directory(AnchoredSystemPathBuf::try_from("src").unwrap()),
                 TestFile::file(
-                    AnchoredSystemPathBuf::from_raw("src/main.js").unwrap(),
+                    AnchoredSystemPathBuf::try_from("src/main.js").unwrap(),
                     "Tree of Life",
                 ),
             ],

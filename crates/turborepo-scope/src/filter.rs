@@ -2016,7 +2016,7 @@ mod test {
 
         let inference = PackageInference::calculate(
             &root,
-            &AnchoredSystemPathBuf::from_raw("apps/shared/child").unwrap(),
+            &AnchoredSystemPathBuf::try_from("apps/shared/child").unwrap(),
             &graph,
         );
         let inferred = FilterResolver::new_with_change_detector(
@@ -2052,7 +2052,7 @@ mod test {
             for cwd in ["apps/shared", "apps/shared/src"] {
                 let inference = PackageInference::calculate(
                     &root,
-                    &AnchoredSystemPathBuf::from_raw(cwd).unwrap(),
+                    &AnchoredSystemPathBuf::try_from(cwd).unwrap(),
                     &graph,
                 );
                 let resolver = FilterResolver::new_with_change_detector(
@@ -2082,7 +2082,7 @@ mod test {
             // A nested package still takes precedence over every co-located parent.
             let inference = PackageInference::calculate(
                 &root,
-                &AnchoredSystemPathBuf::from_raw("apps/shared/child/src").unwrap(),
+                &AnchoredSystemPathBuf::try_from("apps/shared/child/src").unwrap(),
                 &graph,
             );
             let resolver = FilterResolver::new_with_change_detector(
@@ -2108,7 +2108,7 @@ mod test {
         .await;
         let inference = PackageInference::calculate(
             &root,
-            &AnchoredSystemPathBuf::from_raw("apps/shared/src").unwrap(),
+            &AnchoredSystemPathBuf::try_from("apps/shared/src").unwrap(),
             &graph,
         );
         let resolver = FilterResolver::new_with_change_detector(
@@ -2193,7 +2193,7 @@ mod test {
         .await;
         let inference = PackageInference::calculate(
             &root,
-            &AnchoredSystemPathBuf::from_raw("apps/shared").unwrap(),
+            &AnchoredSystemPathBuf::try_from("apps/shared").unwrap(),
             &graph,
         );
         let resolver = FilterResolver::new_with_change_detector(
@@ -2853,7 +2853,7 @@ mod test {
         );
         let inference = PackageInference::calculate(
             base_resolver.turbo_root,
-            &AnchoredSystemPathBuf::from_raw(inference_path).unwrap(),
+            &AnchoredSystemPathBuf::try_from(inference_path).unwrap(),
             base_resolver.pkg_graph,
         );
         let resolver = FilterResolver::new_with_change_detector(
