@@ -694,13 +694,10 @@ async fn dispatch_command(
         Command::Exec { .. } => unreachable!("exec is dispatched before runtime startup"),
         Command::Bin => dispatch(bin::Bin, root_telemetry, || Ok(())).await,
         Command::GetMfePort => {
-            let event = CommandEventBuilder::new("get-mfe-port").with_parent(root_telemetry);
-            event.track_call();
-
-            let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            get_mfe_port::run(&base).await?;
-
-            Ok(0)
+            dispatch(get_mfe_port::GetMfePort, root_telemetry, || {
+                run_ctx(cli_args, repo_root, version, color_config, env, resolved)
+            })
+            .await
         }
         Command::Boundaries { ignore, reason, .. } => {
             let event = CommandEventBuilder::new("boundaries").with_parent(root_telemetry);

@@ -8,8 +8,12 @@ use turborepo_repository::{
     package_graph::PackageGraph,
     repository_loader::{LoadOptions, RepositoryLoader},
 };
+use turborepo_telemetry::events::command::CommandEventBuilder;
 
-use crate::commands::RunCtx;
+use crate::{
+    cli::{CliCommand, Error as CliError},
+    commands::RunCtx,
+};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -27,13 +31,21 @@ pub enum Error {
     PortResolution(#[from] PortResolutionError),
 }
 
-pub async fn run(base: &RunCtx) -> Result<(), Error> {
-    let port = get_port_for_current_package(base).await?;
+/// Prints the development port for the current package.
+pub(crate) struct GetMfePort;
 
-    // Output just the port number
-    turborepo_stdio::stdoutln!("{}", port);
+impl CliCommand for GetMfePort {
+    type Context = RunCtx;
+    const NAME: &'static str = "get-mfe-port";
 
-    Ok(())
+    async fn run(self, base: RunCtx, _event: CommandEventBuilder) -> Result<i32, CliError> {
+        let port = get_port_for_current_package(&base).await?;
+
+        // Output just the port number
+        turborepo_stdio::stdoutln!("{}", port);
+
+        Ok(0)
+    }
 }
 
 async fn get_port_for_current_package(base: &RunCtx) -> Result<u16, Error> {
