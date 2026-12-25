@@ -40,8 +40,8 @@ pub use boundaries::{BoundariesConfig, Permissions, Rule, RulesMap};
 pub use error::{Error, InvalidEnvPrefixError, ParseError, UnnecessaryPackageTaskSyntaxError};
 pub use future_flags::FutureFlags;
 pub use loader::{
-    CONFIG_FILE, CONFIG_FILE_JSONC, LoaderError, NoOpUpdater, TASK_ACCESS_CONFIG_PATH,
-    TurboJsonLoader, TurboJsonPath, TurboJsonReader, TurboJsonUpdater, load_from_path,
+    CONFIG_FILE, CONFIG_FILE_JSONC, LoaderError, TASK_ACCESS_CONFIG_PATH, TurboJsonLoader,
+    TurboJsonPath, TurboJsonReader, TurboJsonUpdater, load_from_path,
 };
 pub use parser::{BiomeParseError, parse_turbo_json};
 pub use processed::{
