@@ -842,9 +842,9 @@ mod test {
 
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
         let files = vec![
-            AnchoredSystemPathBuf::from_raw("packages/app/.turbo/turbo-build.log")?,
-            AnchoredSystemPathBuf::from_raw("packages/app/dist")?,
-            AnchoredSystemPathBuf::from_raw("packages/app/dist/file.txt")?,
+            AnchoredSystemPathBuf::try_from("packages/app/.turbo/turbo-build.log")?,
+            AnchoredSystemPathBuf::try_from("packages/app/dist")?,
+            AnchoredSystemPathBuf::try_from("packages/app/dist/file.txt")?,
         ];
 
         cache.put(repo_root_path, "symlinked-parent", &files, 50, None, None)?;
@@ -867,7 +867,7 @@ mod test {
         let test_file = repo_root_path.join_component("test.txt");
         test_file.create_with_contents("test content")?;
 
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         let hash = "concurrent_write_test";
         let duration = 100;
 
@@ -921,7 +921,7 @@ mod test {
         let test_file = repo_root_path.join_component("test.txt");
         test_file.create_with_contents("original content")?;
 
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         let hash = "read_during_write_test";
         let duration = 100;
 
@@ -973,7 +973,7 @@ mod test {
         let test_file = repo_root_path.join_component("test.txt");
         test_file.create_with_contents("test content")?;
 
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         let hash = "concurrent_read_test";
         let duration = 100;
 
@@ -1010,7 +1010,7 @@ mod test {
         let test_file = repo_root_path.join_component("test.txt");
         test_file.create_with_contents("test content")?;
 
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         let hash = "temp_cleanup_test";
         let duration = 100;
 
@@ -1079,7 +1079,7 @@ mod test {
         test_file.create_with_contents("content")?;
 
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         cache.put(
             repo_root_path,
             "scm-test-hash",
@@ -1110,7 +1110,7 @@ mod test {
         test_file.create_with_contents("content")?;
 
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
-        let files = vec![AnchoredSystemPathBuf::from_raw("test.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("test.txt")?];
         cache.put(repo_root_path, "no-scm-hash", &files, 10, None, None)?;
 
         let meta_path = repo_root_path
@@ -1368,7 +1368,7 @@ mod test {
             let anchor = AbsoluteSystemPath::from_std_path(repo_root.path())?;
             let output = anchor.join_component("output.txt");
             output.create_with_contents("archived")?;
-            let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
+            let files = vec![AnchoredSystemPathBuf::try_from("output.txt")?];
             let artifact = crate::artifact_body::Artifact::from_files(anchor, &files)?;
             match change {
                 "modify" => output.create_with_contents("changed after archiving")?,
@@ -1417,7 +1417,7 @@ mod test {
             source_anchor
                 .join_component("output.txt")
                 .create_with_contents("archived")?;
-            let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
+            let files = vec![AnchoredSystemPathBuf::try_from("output.txt")?];
             let built = crate::artifact_body::Artifact::from_files(source_anchor, &files)?;
 
             let workspace = tempdir()?;
@@ -1494,7 +1494,7 @@ mod test {
             "dist/link",
         ]
         .into_iter()
-        .map(|path| Ok(AnchoredSystemPathBuf::from_raw(path)?))
+        .map(|path| Ok(AnchoredSystemPathBuf::try_from(path)?))
         .collect()
     }
 
@@ -1542,7 +1542,7 @@ mod test {
                 "missing",
                 "{installer}, {change}: dangling symlink should be restored"
             );
-            assert!(restored.contains(&AnchoredSystemPathBuf::from_raw("dist/link")?));
+            assert!(restored.contains(&AnchoredSystemPathBuf::try_from("dist/link")?));
         }
         Ok(())
     }
@@ -1677,8 +1677,8 @@ mod test {
         changing_file.create_with_contents("original")?;
 
         let files = vec![
-            AnchoredSystemPathBuf::from_raw("stable.txt")?,
-            AnchoredSystemPathBuf::from_raw("changing.txt")?,
+            AnchoredSystemPathBuf::try_from("stable.txt")?,
+            AnchoredSystemPathBuf::try_from("changing.txt")?,
         ];
         let hash = "partial_change_test";
 
@@ -1719,7 +1719,7 @@ mod test {
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
         let output = repo_root_path.join_component("output.txt");
         output.create_with_contents("cached")?;
-        let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("output.txt")?];
         let hash = "lookup_outcomes";
 
         let no_remap = ArchivePathRemap::none();
@@ -1769,12 +1769,12 @@ mod test {
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
         let dist = repo_root_path.join_component("dist");
         dist.create_dir_all()?;
-        let mut files = vec![AnchoredSystemPathBuf::from_raw("dist")?];
+        let mut files = vec![AnchoredSystemPathBuf::try_from("dist")?];
         for i in 0..2000 {
             let name = format!("f{i}.js");
             dist.join_component(&name)
                 .create_with_contents(format!("export const v = {i};\n"))?;
-            files.push(AnchoredSystemPathBuf::from_raw(format!("dist/{name}"))?);
+            files.push(AnchoredSystemPathBuf::try_from(format!("dist/{name}"))?);
         }
         let hash = "manifest_written_before_return";
 
@@ -1817,7 +1817,7 @@ mod test {
         let dist = repo_root_path.join_component("dist");
         dist.create_dir_all()?;
         dist.join_component("a.js").create_with_contents("a\n")?;
-        let files = vec![AnchoredSystemPathBuf::from_raw("dist")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("dist")?];
         let hash = "restored_link_sidecar";
 
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
@@ -1891,7 +1891,7 @@ mod test {
         let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
         let output = repo_root_path.join_component("output.txt");
         output.create_with_contents("hello")?;
-        let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
+        let files = vec![AnchoredSystemPathBuf::try_from("output.txt")?];
 
         let cache = FSCache::new(Utf8Path::new("cache"), repo_root_path, None)?;
 

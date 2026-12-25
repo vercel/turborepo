@@ -300,7 +300,7 @@ pub async fn save(
     turborepo_rayon_compat::block_in_place(|| artifact::pack(&out, &file, &opts))
         .map_err(|e| format!("cannot pack the graph: {e}"))?;
     let anchor = AbsoluteSystemPathBuf::try_from(out.as_path()).map_err(|e| e.to_string())?;
-    let files = vec![AnchoredSystemPathBuf::from_raw(FILE).map_err(|e| e.to_string())?];
+    let files = vec![AnchoredSystemPathBuf::try_from(FILE).map_err(|e| e.to_string())?];
     // `turbo trace` runs without capturing Git state, so the graph entry
     // records none.
     let put = cache.put(anchor, key, files, duration_ms, None, None).await;

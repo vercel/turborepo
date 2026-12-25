@@ -65,7 +65,7 @@ impl RepositoryContributor for NativeContributor {
 fn changed(paths: &[&str]) -> HashSet<AnchoredSystemPathBuf> {
     paths
         .iter()
-        .map(|path| AnchoredSystemPathBuf::from_raw(path).unwrap())
+        .map(|path| AnchoredSystemPathBuf::try_from(*path).unwrap())
         .collect()
 }
 

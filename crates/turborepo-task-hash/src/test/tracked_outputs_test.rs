@@ -80,7 +80,7 @@ async fn tracked_outputs_preserve_executable_hashes_before_union() {
 
     let (_tmp, root, graph) = repository().await;
     let file = root.join_components(&["packages", "app", "dist", "LICENSE"]);
-    let package = AnchoredSystemPathBuf::from_raw("packages/app").unwrap();
+    let package = AnchoredSystemPathBuf::try_from("packages/app").unwrap();
     let output = RelativeUnixPathBuf::new("dist/LICENSE").unwrap();
     for mode in [FileHashMode::ContentOnly, FileHashMode::ExecutableBit] {
         for backend in ["git", "index", "manual"] {
@@ -124,7 +124,7 @@ async fn tracked_outputs_preserve_executable_hashes_before_union() {
                     let expected = scm
                         .hash_files(
                             &root.resolve(&package),
-                            [AnchoredSystemPathBuf::from_raw(output.as_str()).unwrap()].into_iter(),
+                            [AnchoredSystemPathBuf::try_from(output.as_str()).unwrap()].into_iter(),
                         )
                         .unwrap();
                     assert_eq!(

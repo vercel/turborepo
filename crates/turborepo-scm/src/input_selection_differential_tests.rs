@@ -335,7 +335,7 @@ impl Fixture {
     fn hashes(&self, backend: Backend, selection: Selection) -> GitHashes {
         let scm = self.scm(backend, selection);
         let index = self.index(&scm, backend);
-        let package = AnchoredSystemPathBuf::from_raw(PACKAGE).unwrap();
+        let package = AnchoredSystemPathBuf::try_from(PACKAGE).unwrap();
         if selection == Selection::Exact {
             return scm
                 .get_explicit_input_file_hashes(
@@ -471,16 +471,15 @@ fn every_backend_selects_the_same_files() {
 /// reports only what the ignore rules hide, so the two disagree on exactly this
 /// path, and only under default files.
 ///
-/// `SourceView` is missing `is_tracked`. The Git-backed view answers it from
-/// the index. A walk-backed view cannot, so it answers "not tracked" for every
-/// path, which is the fallback this test pins. That answer is wrong here even
-/// when Git is reachable, and the mid-run fallback shows it, because a failed
-/// Git path still knows its Git root and the file's attributes and yet selects
-/// the same files as the walk with no Git at all. The migration has to supply
-/// `is_tracked` to whichever view the fallback builds, from the Git root it
-/// already carries, and give the no-Git view a documented answer for a path it
-/// cannot ask about. An `inputs` entry that names the file is selected by all
-/// four paths already, so the mismatch is confined to default files.
+/// `SourceView::is_tracked` answers this question. The Git index view reads
+/// it from the index, while `DirectoryWalkView` has no index and answers
+/// `false` for every path. Selection has not moved to `SourceView` yet, so the
+/// walk-backed paths still select the same files as the walk with no Git at
+/// all. The migration has to supply `is_tracked` to whichever view the
+/// fallback builds, from the Git root it already carries, rather than accept
+/// the no-index answer when Git is reachable. An `inputs` entry that names the
+/// file is selected by all four paths already, so the mismatch is confined to
+/// default files.
 #[test]
 fn tracked_file_that_git_ignores_is_the_one_recorded_difference() {
     let fixture = Fixture::new(3);

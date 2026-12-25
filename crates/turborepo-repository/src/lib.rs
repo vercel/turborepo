@@ -30,6 +30,7 @@ pub mod package_json;
 pub mod package_manager;
 pub mod prune_knowledge;
 pub mod relationships;
+pub mod repo_description;
 pub mod repo_files;
 pub mod repository_loader;
 pub mod resolution_diff;

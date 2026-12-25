@@ -13,4 +13,6 @@ concept = "Package manager names and the syntax of the `packageManager` declarat
 workspace = true
 
 [dependencies]
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+ts-rs = { workspace = true }

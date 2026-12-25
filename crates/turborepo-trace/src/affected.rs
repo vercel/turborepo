@@ -1872,6 +1872,409 @@ fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
     })
 }
 
+/// What the report stage reads.
+struct ReportInput<'a, 'e, 'g> {
+    root: &'a Path,
+    cwd: &'a Path,
+    graph: &'a Graph,
+    view: &'a View<'g>,
+    report: &'a turborepo_trace_graph::AffectedReport,
+    alone: &'a crate::witness::Alone,
+    entries: &'a Entries,
+    changes: &'a [Change],
+    engine: &'a Engine<'e, View<'g>>,
+    aopts: &'a AffectedOptions,
+    pruned: &'a turborepo_trace_graph::barrel::PruneReport,
+    export_notes: &'a crate::barrel::ExportNotes,
+    cfx: &'a crate::configdiff::Effects,
+    tsfx: &'a crate::tsconfigdiff::Effects,
+    steering_changes: &'a [Change],
+    steering_reach: &'a crate::steering::Reach,
+    steering_only: bool,
+    fx: &'a lockdiff::Effects,
+    cs: &'a ChangeSet,
+    git: &'a Option<Git>,
+    barrel_candidates: &'a [turborepo_trace_graph::barrel::Candidate],
+    barrel_rejected: &'a [(String, String)],
+    pruning_json: &'a serde_json::Value,
+    selection: SelectOutput<'a>,
+    missing_verdict: Option<Verdict>,
+    why: Option<&'a crate::witness::WhyOpts>,
+    explain: &'a [String],
+    format: AffectedFormat,
+    sink: Option<&'a SelectionSink>,
+    out: &'a mut dyn Write,
+}
+
+/// What the report stage produces.
+struct ReportOutput {
+    why_code: ExitCode,
+    exit_code: ExitCode,
+}
+
+/// The report stage: renders the selection as the format asks, or the
+/// explanation `--why` or `--explain` asks for, and turns its verdicts into the
+/// exit code `--exit-code` reports.
+fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput> {
+    let ReportInput {
+        root,
+        cwd,
+        graph: g,
+        view: dg,
+        report,
+        alone,
+        entries,
+        changes,
+        engine,
+        aopts,
+        pruned,
+        export_notes,
+        cfx,
+        tsfx,
+        steering_changes,
+        steering_reach,
+        steering_only,
+        fx,
+        cs,
+        git,
+        barrel_candidates,
+        barrel_rejected,
+        pruning_json,
+        selection,
+        missing_verdict,
+        why,
+        explain,
+        format,
+        sink,
+        out,
+    } = input;
+    let SelectOutput {
+        affected,
+        unknown,
+        n_aff,
+        n_unk,
+        unknown_tests,
+        selection_entries,
+        document,
+    } = selection;
+    let mut why_code = ExitCode::SUCCESS;
+    if let Some(w) = why {
+        let test = explain
+            .first()
+            .map(|x| rel_to_root(root, cwd, x).unwrap_or_else(|| x.clone()));
+        // The entries the selection lists; the explained test is one for `why`.
+        let mut listed = selection_entries;
+        if let Some(n) = test.as_deref().and_then(|t| g.node_by_path(t))
+            && !unknown_tests.contains(n)
+        {
+            listed.insert(n);
+        }
+        let missing: &[String] = match missing_verdict {
+            Some(_) => &entries.missing,
+            None => &[],
+        };
+        why_code = crate::witness::write(
+            &crate::witness::Input {
+                root,
+                g,
+                dg,
+                report,
+                alone,
+                entries: &listed,
+                missing,
+                unknown: &unknown_tests,
+                changes,
+                lint: &|| crate::lint::load_costs(root, g, dg, engine, aopts, &listed),
+            },
+            w,
+            test.as_deref(),
+            out,
+        )?;
+    } else if !explain.is_empty() {
+        let by_path: BTreeMap<&str, &turborepo_trace_graph::EntryResult> = report
+            .entries
+            .iter()
+            .map(|e| (g.path(e.entry), e))
+            .collect();
+        let mut seen_notes = std::collections::HashSet::new();
+        for x in explain {
+            let rel = rel_to_root(root, cwd, x).unwrap_or_else(|| x.clone());
+            if g.node_by_path(&rel)
+                .is_some_and(|n| unknown_tests.contains(n))
+            {
+                writeln!(
+                    out,
+                    "affected {}: an unknown test, which always runs: it looks like a test file, \
+                     and no configuration of the test frameworks asked for lists it",
+                    turborepo_trace_graph::output::show(&rel)
+                )?;
+                // Not a test here, and one in a checkout elsewhere: the place decides.
+                if let Some(note) = crate::lint::above_root_note(root, &rel) {
+                    writeln!(out, "  assumed: {note}")?;
+                }
+                continue;
+            }
+            match by_path.get(rel.as_str()) {
+                Some(e) => {
+                    let single = turborepo_trace_graph::AffectedReport {
+                        policy: report.policy,
+                        entry_count: 1,
+                        entries: vec![(*e).clone()],
+                        seed_count: report.seed_count,
+                        reached_count: report.reached_count,
+                        unmatched: Vec::new(),
+                    };
+                    turborepo_trace_graph::output::write_affected_explain(dg, &single, out)?;
+                    // Which exports changed, and which file reads one of them.
+                    if e.verdict == turborepo_trace_graph::Verdict::Affected {
+                        export_notes.write(g, pruned, &e.witness, out)?;
+                    }
+                    if pruned.unaffected.contains(&e.entry)
+                        || pruned.type_only.contains(&e.entry)
+                        || pruned.mocked.iter().any(|m| m.entry == e.entry)
+                        || pruned.unregistered.iter().any(|u| u.entry == e.entry)
+                    {
+                        pruned.write_reasons(engine, e.entry, out)?;
+                        export_notes.write_assumption(engine, pruned, e.entry, out)?;
+                    }
+                    let notes = engine.uncertainty_notes(e.entry, aopts);
+                    write_notes_once(g, &notes, &mut seen_notes, out)?;
+                    turborepo_trace_graph::output::write_names_assumption(
+                        g, e.entry, &notes, aopts, out,
+                    )?;
+                    turborepo_trace_graph::output::write_loads_assumption(
+                        g, e.entry, &notes, aopts, out,
+                    )?;
+                    turborepo_trace_graph::output::write_temp_assumption(&notes, out)?;
+                    turborepo_trace_graph::output::write_mount_assumption(&notes, out)?;
+                    write_cwd_assumed(g, e.entry, out)?;
+                    // A test only by a pattern's reading above the repository root.
+                    if let Some(note) = crate::lint::above_root_note(root, &rel) {
+                        writeln!(
+                            out,
+                            "  assumed: {}",
+                            turborepo_trace_graph::output::show(&note)
+                        )?;
+                    }
+                    write_test_frameworks(g, e.entry, out)?;
+                }
+                None if entries.missing.contains(&rel) => writeln!(
+                    out,
+                    "affected {}: not in the graph (not a traced source file)",
+                    turborepo_trace_graph::output::show(&rel)
+                )?,
+                // Only an entry has a verdict: a file the entry specs did not select is not
+                // "unaffected" (nothing was evaluated for it).
+                None if g
+                    .node_by_path(&rel)
+                    .is_some_and(|n| entries.set.contains(n)) =>
+                {
+                    writeln!(
+                        out,
+                        "unaffected {}",
+                        turborepo_trace_graph::output::show(&rel)
+                    )?;
+                    if let Some(n) = g.node_by_path(&rel) {
+                        pruned.write_reasons(engine, n, out)?;
+                        export_notes.write_assumption(engine, pruned, n, out)?;
+                        let notes = engine.uncertainty_notes(n, aopts);
+                        write_notes_once(g, &notes, &mut seen_notes, out)?;
+                        turborepo_trace_graph::output::write_names_assumption(
+                            g, n, &notes, aopts, out,
+                        )?;
+                        turborepo_trace_graph::output::write_loads_assumption(
+                            g, n, &notes, aopts, out,
+                        )?;
+                        turborepo_trace_graph::output::write_temp_assumption(&notes, out)?;
+                        turborepo_trace_graph::output::write_mount_assumption(&notes, out)?;
+                        write_cwd_assumed(g, n, out)?;
+                        if let Some(note) = crate::lint::above_root_note(root, &rel) {
+                            writeln!(
+                                out,
+                                "  assumed: {}",
+                                turborepo_trace_graph::output::show(&note)
+                            )?;
+                        }
+                        write_test_frameworks(g, n, out)?;
+                    }
+                }
+                None => {
+                    writeln!(
+                        out,
+                        "{}: not an entry in the graph",
+                        turborepo_trace_graph::output::show(&rel)
+                    )?;
+                    // No test here, and one in a checkout elsewhere: the place decides.
+                    if let Some(note) = crate::lint::above_root_note(root, &rel) {
+                        writeln!(
+                            out,
+                            "  assumed: {}",
+                            turborepo_trace_graph::output::show(&note)
+                        )?;
+                    }
+                }
+            }
+        }
+        for r in &cfx.reports {
+            writeln!(out, "  note: {}", config_note(r))?;
+        }
+        for n in cfx.notes.iter().chain(&tsfx.notes) {
+            writeln!(out, "  note: {n}")?;
+        }
+        if !steering_changes.is_empty() {
+            let shown: Vec<&str> = steering_changes
+                .iter()
+                .take(3)
+                .map(|c| c.path.as_str())
+                .collect();
+            writeln!(
+                out,
+                "  note: {} changed repo steering file(s) ({}{}) count only through explicit \
+                 references to them{}",
+                steering_changes.len(),
+                shown.join(", "),
+                if steering_changes.len() > shown.len() {
+                    ", ..."
+                } else {
+                    ""
+                },
+                if steering_only {
+                    "; nothing else changed, so uncertainty outside steering files does not count"
+                } else {
+                    ""
+                }
+            )?;
+        }
+    } else {
+        match format {
+            AffectedFormat::Selection => {
+                let doc = document.context("--format selection produced no document")?;
+                emit_selection(doc, sink, out)?;
+            }
+            AffectedFormat::List => {
+                let mut all: Vec<&str> = affected.clone();
+                if missing_verdict == Some(Verdict::Affected) {
+                    all.extend(entries.missing.iter().map(String::as_str));
+                }
+                all.sort_unstable();
+                for p in all {
+                    writeln!(out, "{p}")?;
+                }
+                if !unknown.is_empty()
+                    || (missing_verdict == Some(Verdict::Unknown) && !entries.missing.is_empty())
+                {
+                    turborepo_stdio::stderrln!(
+                        "note: {} entr(ies) unknown (uncertain dependencies); see --format json",
+                        n_unk
+                    );
+                }
+            }
+            AffectedFormat::Json => {
+                let mut results: Vec<serde_json::Value> = report
+                    .entries
+                    .iter()
+                    .map(|e| turborepo_trace_graph::output::affected_entry_value(dg, e))
+                    .collect();
+                pruned.annotate(g, &mut results);
+                if let Some(v) = missing_verdict {
+                    for m in &entries.missing {
+                        results.push(serde_json::json!({
+                            "entry": m,
+                            "verdict": v,
+                            "witness": [],
+                            "reason": "not in the graph (not a traced source file)",
+                        }));
+                    }
+                }
+                let mut hit = NodeSet::new(g.node_count());
+                for e in &report.entries {
+                    hit.insert(e.entry);
+                }
+                let unaffected: Vec<&str> = entries
+                    .set
+                    .iter()
+                    .filter(|n| !hit.contains(*n))
+                    .map(|n| g.path(n))
+                    .collect();
+                let packages: Vec<serde_json::Value> = fx
+                    .packages
+                    .iter()
+                    .map(|p| {
+                        let info = g.package_info(p.package);
+                        serde_json::json!({
+                            "name": info.name,
+                            "version": info.version.as_str(),
+                            "importers": p.importers.iter().map(|i| g.package_info(*i).root).collect::<Vec<_>>(),
+                            "source": p.source,
+                            "reason": p.reason,
+                        })
+                    })
+                    .collect();
+                let v = serde_json::json!({
+                    "policy": report.policy,
+                    "base": git.as_ref().map(|g| serde_json::json!({
+                        "given": g.given,
+                        "commit": g.rev,
+                        "merge_bases": g.bases,
+                        "exact": g.exact,
+                    })),
+                    "entries": report.entry_count + entries.missing.len(),
+                    "affected": n_aff,
+                    "unknown": n_unk,
+                    "unaffected": unaffected.len(),
+                    "changes": cs.files,
+                    "dropped_changes": fx.drop,
+                    "configs": cfx.reports,
+                    "steering": {
+                        "changes": steering_changes,
+                        "reached": steering_reach.len(),
+                        "only": steering_only,
+                    },
+                    "packages": packages,
+                    "notes": fx.notes,
+                    "seeds": report.seed_count,
+                    "reached": report.reached_count,
+                    "results": results,
+                    "unaffected_entries": unaffected,
+                    "unmatched": report.unmatched,
+                    "barrels": {
+                        "candidates": barrel_candidates.iter().map(|c| &c.path).collect::<Vec<_>>(),
+                        "not_skippable": barrel_rejected
+                            .iter()
+                            .map(|(p, why)| serde_json::json!({ "path": p, "reason": why }))
+                            .collect::<Vec<_>>(),
+                        "skipped": pruned
+                            .skipped
+                            .iter()
+                            .map(|s| serde_json::json!({
+                                "path": g.path(s.node),
+                                "barrels": s.barrels.iter().map(|&b| g.path(b)).collect::<Vec<_>>(),
+                                "relevant_importers": s.relevant,
+                                "entries_skipped": s.entries,
+                            }))
+                            .collect::<Vec<_>>(),
+                    },
+                    "pruning": pruning_json,
+                    "uncertainty": engine.uncertainty_counts(aopts),
+                });
+                serde_json::to_writer_pretty(&mut *out, &v)?;
+                writeln!(out)?;
+            }
+        }
+    }
+    let exit_code = ExitCode::from(if n_unk > 0 {
+        2
+    } else if n_aff > 0 {
+        1
+    } else {
+        0
+    });
+    Ok(ReportOutput {
+        why_code,
+        exit_code,
+    })
+}
+
 fn affected(
     mut cmd: AffectedCmd,
     out: &mut dyn Write,
@@ -2199,15 +2602,7 @@ fn affected(
         }
     }
 
-    let SelectOutput {
-        affected,
-        unknown,
-        n_aff,
-        n_unk,
-        unknown_tests,
-        selection_entries,
-        document,
-    } = select(SelectInput {
+    let selection = select(SelectInput {
         root: &root,
         graph: &g,
         report: &report,
@@ -2231,322 +2626,45 @@ fn affected(
         full_package: &cmd.full_package,
     })?;
 
-    let mut why_code = ExitCode::SUCCESS;
-    if let Some(w) = &cmd.why {
-        let test = cmd
-            .explain
-            .first()
-            .map(|x| rel_to_root(&root, &cwd, x).unwrap_or_else(|| x.clone()));
-        // The entries the selection lists; the explained test is one for `why`.
-        let mut listed = selection_entries;
-        if let Some(n) = test.as_deref().and_then(|t| g.node_by_path(t))
-            && !unknown_tests.contains(n)
-        {
-            listed.insert(n);
-        }
-        let missing: &[String] = match missing_verdict {
-            Some(_) => &entries.missing,
-            None => &[],
-        };
-        why_code = crate::witness::write(
-            &crate::witness::Input {
-                root: &root,
-                g: &g,
-                dg: &dg,
-                report: &report,
-                alone: &alone,
-                entries: &listed,
-                missing,
-                unknown: &unknown_tests,
-                changes: &changes,
-                lint: &|| crate::lint::load_costs(&root, &g, &dg, &engine, &aopts, &listed),
-            },
-            w,
-            test.as_deref(),
-            out,
-        )?;
-    } else if !cmd.explain.is_empty() {
-        let by_path: BTreeMap<&str, &turborepo_trace_graph::EntryResult> = report
-            .entries
-            .iter()
-            .map(|e| (g.path(e.entry), e))
-            .collect();
-        let mut seen_notes = std::collections::HashSet::new();
-        for x in &cmd.explain {
-            let rel = rel_to_root(&root, &cwd, x).unwrap_or_else(|| x.clone());
-            if g.node_by_path(&rel)
-                .is_some_and(|n| unknown_tests.contains(n))
-            {
-                writeln!(
-                    out,
-                    "affected {}: an unknown test, which always runs: it looks like a test file, \
-                     and no configuration of the test frameworks asked for lists it",
-                    turborepo_trace_graph::output::show(&rel)
-                )?;
-                // Not a test here, and one in a checkout elsewhere: the place decides.
-                if let Some(note) = crate::lint::above_root_note(&root, &rel) {
-                    writeln!(out, "  assumed: {note}")?;
-                }
-                continue;
-            }
-            match by_path.get(rel.as_str()) {
-                Some(e) => {
-                    let single = turborepo_trace_graph::AffectedReport {
-                        policy: report.policy,
-                        entry_count: 1,
-                        entries: vec![(*e).clone()],
-                        seed_count: report.seed_count,
-                        reached_count: report.reached_count,
-                        unmatched: Vec::new(),
-                    };
-                    turborepo_trace_graph::output::write_affected_explain(&dg, &single, out)?;
-                    // Which exports changed, and which file reads one of them.
-                    if e.verdict == turborepo_trace_graph::Verdict::Affected {
-                        export_notes.write(&g, &pruned, &e.witness, out)?;
-                    }
-                    if pruned.unaffected.contains(&e.entry)
-                        || pruned.type_only.contains(&e.entry)
-                        || pruned.mocked.iter().any(|m| m.entry == e.entry)
-                        || pruned.unregistered.iter().any(|u| u.entry == e.entry)
-                    {
-                        pruned.write_reasons(&engine, e.entry, out)?;
-                        export_notes.write_assumption(&engine, &pruned, e.entry, out)?;
-                    }
-                    let notes = engine.uncertainty_notes(e.entry, &aopts);
-                    write_notes_once(&g, &notes, &mut seen_notes, out)?;
-                    turborepo_trace_graph::output::write_names_assumption(
-                        &g, e.entry, &notes, &aopts, out,
-                    )?;
-                    turborepo_trace_graph::output::write_loads_assumption(
-                        &g, e.entry, &notes, &aopts, out,
-                    )?;
-                    turborepo_trace_graph::output::write_temp_assumption(&notes, out)?;
-                    turborepo_trace_graph::output::write_mount_assumption(&notes, out)?;
-                    write_cwd_assumed(&g, e.entry, out)?;
-                    // A test only by a pattern's reading above the repository root.
-                    if let Some(note) = crate::lint::above_root_note(&root, &rel) {
-                        writeln!(
-                            out,
-                            "  assumed: {}",
-                            turborepo_trace_graph::output::show(&note)
-                        )?;
-                    }
-                    write_test_frameworks(&g, e.entry, out)?;
-                }
-                None if entries.missing.contains(&rel) => writeln!(
-                    out,
-                    "affected {}: not in the graph (not a traced source file)",
-                    turborepo_trace_graph::output::show(&rel)
-                )?,
-                // Only an entry has a verdict: a file the entry specs did not select is not
-                // "unaffected" (nothing was evaluated for it).
-                None if g
-                    .node_by_path(&rel)
-                    .is_some_and(|n| entries.set.contains(n)) =>
-                {
-                    writeln!(
-                        out,
-                        "unaffected {}",
-                        turborepo_trace_graph::output::show(&rel)
-                    )?;
-                    if let Some(n) = g.node_by_path(&rel) {
-                        pruned.write_reasons(&engine, n, out)?;
-                        export_notes.write_assumption(&engine, &pruned, n, out)?;
-                        let notes = engine.uncertainty_notes(n, &aopts);
-                        write_notes_once(&g, &notes, &mut seen_notes, out)?;
-                        turborepo_trace_graph::output::write_names_assumption(
-                            &g, n, &notes, &aopts, out,
-                        )?;
-                        turborepo_trace_graph::output::write_loads_assumption(
-                            &g, n, &notes, &aopts, out,
-                        )?;
-                        turborepo_trace_graph::output::write_temp_assumption(&notes, out)?;
-                        turborepo_trace_graph::output::write_mount_assumption(&notes, out)?;
-                        write_cwd_assumed(&g, n, out)?;
-                        if let Some(note) = crate::lint::above_root_note(&root, &rel) {
-                            writeln!(
-                                out,
-                                "  assumed: {}",
-                                turborepo_trace_graph::output::show(&note)
-                            )?;
-                        }
-                        write_test_frameworks(&g, n, out)?;
-                    }
-                }
-                None => {
-                    writeln!(
-                        out,
-                        "{}: not an entry in the graph",
-                        turborepo_trace_graph::output::show(&rel)
-                    )?;
-                    // No test here, and one in a checkout elsewhere: the place decides.
-                    if let Some(note) = crate::lint::above_root_note(&root, &rel) {
-                        writeln!(
-                            out,
-                            "  assumed: {}",
-                            turborepo_trace_graph::output::show(&note)
-                        )?;
-                    }
-                }
-            }
-        }
-        for r in &cfx.reports {
-            writeln!(out, "  note: {}", config_note(r))?;
-        }
-        for n in cfx.notes.iter().chain(&tsfx.notes) {
-            writeln!(out, "  note: {n}")?;
-        }
-        if !steering_changes.is_empty() {
-            let shown: Vec<&str> = steering_changes
-                .iter()
-                .take(3)
-                .map(|c| c.path.as_str())
-                .collect();
-            writeln!(
-                out,
-                "  note: {} changed repo steering file(s) ({}{}) count only through explicit \
-                 references to them{}",
-                steering_changes.len(),
-                shown.join(", "),
-                if steering_changes.len() > shown.len() {
-                    ", ..."
-                } else {
-                    ""
-                },
-                if steering_only {
-                    "; nothing else changed, so uncertainty outside steering files does not count"
-                } else {
-                    ""
-                }
-            )?;
-        }
-    } else {
-        match cmd.format {
-            AffectedFormat::Selection => {
-                let doc = document.context("--format selection produced no document")?;
-                emit_selection(doc, host.and_then(|h| h.sink.as_ref()), out)?;
-            }
-            AffectedFormat::List => {
-                let mut all: Vec<&str> = affected.clone();
-                if missing_verdict == Some(Verdict::Affected) {
-                    all.extend(entries.missing.iter().map(String::as_str));
-                }
-                all.sort_unstable();
-                for p in all {
-                    writeln!(out, "{p}")?;
-                }
-                if !unknown.is_empty()
-                    || (missing_verdict == Some(Verdict::Unknown) && !entries.missing.is_empty())
-                {
-                    turborepo_stdio::stderrln!(
-                        "note: {} entr(ies) unknown (uncertain dependencies); see --format json",
-                        n_unk
-                    );
-                }
-            }
-            AffectedFormat::Json => {
-                let mut results: Vec<serde_json::Value> = report
-                    .entries
-                    .iter()
-                    .map(|e| turborepo_trace_graph::output::affected_entry_value(&dg, e))
-                    .collect();
-                pruned.annotate(&g, &mut results);
-                if let Some(v) = missing_verdict {
-                    for m in &entries.missing {
-                        results.push(serde_json::json!({
-                            "entry": m,
-                            "verdict": v,
-                            "witness": [],
-                            "reason": "not in the graph (not a traced source file)",
-                        }));
-                    }
-                }
-                let mut hit = NodeSet::new(g.node_count());
-                for e in &report.entries {
-                    hit.insert(e.entry);
-                }
-                let unaffected: Vec<&str> = entries
-                    .set
-                    .iter()
-                    .filter(|n| !hit.contains(*n))
-                    .map(|n| g.path(n))
-                    .collect();
-                let packages: Vec<serde_json::Value> = fx
-                    .packages
-                    .iter()
-                    .map(|p| {
-                        let info = g.package_info(p.package);
-                        serde_json::json!({
-                            "name": info.name,
-                            "version": info.version.as_str(),
-                            "importers": p.importers.iter().map(|i| g.package_info(*i).root).collect::<Vec<_>>(),
-                            "source": p.source,
-                            "reason": p.reason,
-                        })
-                    })
-                    .collect();
-                let v = serde_json::json!({
-                    "policy": report.policy,
-                    "base": git.as_ref().map(|g| serde_json::json!({
-                        "given": g.given,
-                        "commit": g.rev,
-                        "merge_bases": g.bases,
-                        "exact": g.exact,
-                    })),
-                    "entries": report.entry_count + entries.missing.len(),
-                    "affected": n_aff,
-                    "unknown": n_unk,
-                    "unaffected": unaffected.len(),
-                    "changes": cs.files,
-                    "dropped_changes": fx.drop,
-                    "configs": cfx.reports,
-                    "steering": {
-                        "changes": steering_changes,
-                        "reached": steering_reach.len(),
-                        "only": steering_only,
-                    },
-                    "packages": packages,
-                    "notes": fx.notes,
-                    "seeds": report.seed_count,
-                    "reached": report.reached_count,
-                    "results": results,
-                    "unaffected_entries": unaffected,
-                    "unmatched": report.unmatched,
-                    "barrels": {
-                        "candidates": barrel_candidates.iter().map(|c| &c.path).collect::<Vec<_>>(),
-                        "not_skippable": barrel_rejected
-                            .iter()
-                            .map(|(p, why)| serde_json::json!({ "path": p, "reason": why }))
-                            .collect::<Vec<_>>(),
-                        "skipped": pruned
-                            .skipped
-                            .iter()
-                            .map(|s| serde_json::json!({
-                                "path": g.path(s.node),
-                                "barrels": s.barrels.iter().map(|&b| g.path(b)).collect::<Vec<_>>(),
-                                "relevant_importers": s.relevant,
-                                "entries_skipped": s.entries,
-                            }))
-                            .collect::<Vec<_>>(),
-                    },
-                    "pruning": pruning_json,
-                    "uncertainty": engine.uncertainty_counts(&aopts),
-                });
-                serde_json::to_writer_pretty(&mut *out, &v)?;
-                writeln!(out)?;
-            }
-        }
-    }
+    let ReportOutput {
+        why_code,
+        exit_code,
+    } = self::report(ReportInput {
+        root: &root,
+        cwd: &cwd,
+        graph: &g,
+        view: &dg,
+        report: &report,
+        alone: &alone,
+        entries: &entries,
+        changes: &changes,
+        engine: &engine,
+        aopts: &aopts,
+        pruned: &pruned,
+        export_notes: &export_notes,
+        cfx: &cfx,
+        tsfx: &tsfx,
+        steering_changes: &steering_changes,
+        steering_reach: &steering_reach,
+        steering_only,
+        fx: &fx,
+        cs: &cs,
+        git: &git,
+        barrel_candidates: &barrel_candidates,
+        barrel_rejected: &barrel_rejected,
+        pruning_json: &pruning_json,
+        selection,
+        missing_verdict,
+        why: cmd.why.as_ref(),
+        explain: &cmd.explain,
+        format: cmd.format,
+        sink: host.and_then(|h| h.sink.as_ref()),
+        out,
+    })?;
     turborepo_trace_core::timing::mark("affected: output");
     if cmd.exit_code {
         out.flush()?;
-        return Ok(ExitCode::from(if n_unk > 0 {
-            2
-        } else if n_aff > 0 {
-            1
-        } else {
-            0
-        }));
+        return Ok(exit_code);
     }
     Ok(why_code)
 }

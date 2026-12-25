@@ -348,7 +348,7 @@ mod tests {
         let link = anchor.join_component("link");
         link.symlink_to_file("a.txt")?;
         let manifest =
-            RestoreManifest::from_disk(anchor, &[AnchoredSystemPathBuf::from_raw("link")?]);
+            RestoreManifest::from_disk(anchor, &[AnchoredSystemPathBuf::try_from("link")?]);
         assert!(manifest.file_matches("link", &link));
 
         // `a.txt/` names the same path but is a broken link (ENOTDIR).
