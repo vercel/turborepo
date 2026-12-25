@@ -57,9 +57,9 @@ xxhash-rust = { workspace = true, features = ["xxh64"] }
 libc = { workspace = true }
 
 [dev-dependencies]
-turborepo-repository = { path = ".", features = ["test-support"] }
 insta = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+turborepo-repository = { path = ".", features = ["test-support"] }
 turborepo-turbo-json = { workspace = true }

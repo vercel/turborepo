@@ -34,10 +34,12 @@ turborepo-types = { workspace = true }
 tokio = { workspace = true, features = ["time", "rt"] }
 
 [dev-dependencies]
-turborepo-repository = { path = "../turborepo-repository", features = ["test-support"] }
 dunce = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+turborepo-repository = { path = "../turborepo-repository", features = [
+  "test-support",
+] }
 
 [features]
 default = []

@@ -13,8 +13,8 @@ serde_json = { workspace = true }
 turborepo-repository = { workspace = true }
 
 [dev-dependencies]
-turborepo-repository = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

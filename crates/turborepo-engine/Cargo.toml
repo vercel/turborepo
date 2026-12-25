@@ -36,10 +36,12 @@ wax = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
-turborepo-repository = { path = "../turborepo-repository", features = ["test-support"] }
 insta = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 turborepo-lockfiles = { path = "../turborepo-lockfiles" }
+turborepo-repository = { path = "../turborepo-repository", features = [
+  "test-support",
+] }
 turborepo-turbo-json = { path = "../turborepo-turbo-json" }
