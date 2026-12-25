@@ -202,6 +202,39 @@ fn test_login_test_run() {
 }
 
 #[test]
+fn test_run_triggers_return_before_configuration_resolution() {
+    let tempdir = tempfile::tempdir().unwrap();
+    fs::write(tempdir.path().join("turbo.json"), "{").unwrap();
+    for (command, expected) in [
+        ("login", "Login test run successful"),
+        ("link", "Link test run successful"),
+        ("unlink", "Unlink test run successful"),
+    ] {
+        let output = run_turbo_with_env(
+            tempdir.path(),
+            &[command, "--skip-infer"],
+            &[("TURBO_TEST_RUN", "1")],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{command}: {}",
+            crate::common::combined_output(&output)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            expected,
+            "{command}"
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{command} returns before configuration errors: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
 fn test_login_test_run_from_the_environment() {
     let tempdir = tempfile::tempdir().unwrap();
     let output = run_turbo_with_env(tempdir.path(), &["login"], &[("TURBO_TEST_RUN", "1")]);
