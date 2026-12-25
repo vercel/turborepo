@@ -930,10 +930,11 @@ impl Subscriber {
         RescanDiff::Files(Box::new(trie))
     }
 
-    /// Reinitialize repo state and announce rediscovery before refreshing
-    /// baselines. Announcing first lets persistent writers stop before hashing,
-    /// while the new baselines are still installed before this subscriber
-    /// resumes processing ordinary events.
+    /// Reinitialize repo state, refresh hash baselines, then announce
+    /// rediscovery. Baselines are refreshed before the full rerun starts so
+    /// later ordinary events do not recover changes rediscovery already
+    /// acknowledged. Byproduct prefixes are excluded from the hash watcher so
+    /// persistent output writers do not delay the refresh.
     async fn rediscover_and_reinit(
         &self,
     ) -> Option<(RepoState, HashMap<PackageName, PackageHashBaseline>)> {
