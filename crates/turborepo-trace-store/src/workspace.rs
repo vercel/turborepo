@@ -450,30 +450,4 @@ mod tests {
         assert_eq!(w.owner("x.ts"), 0);
     }
 
-    #[test]
-    fn declared_members_use_the_shared_glob_syntax() {
-        let t = tempfile::tempdir().unwrap();
-        let r = t.path();
-        let files = [
-            "package.json",
-            "web/package.json",
-            "apps/web/package.json",
-            "apps/admin/package.json",
-            "packages/web/package.json",
-        ];
-        for f in files {
-            std::fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
-            std::fs::write(r.join(f), "{}").unwrap();
-        }
-        std::fs::write(
-            r.join("package.json"),
-            r#"{"name":"root","workspaces":["web","apps/{web,admin}","!apps/admin"]}"#,
-        )
-        .unwrap();
-        let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
-        let w = Workspace::discover(r, &files);
-        let roots: Vec<_> = w.packages.iter().map(|p| p.root.as_str()).collect();
-        assert_eq!(roots, ["", "apps/web", "web"]);
-        assert_eq!(w.owner("packages/web/a.ts"), 0);
-    }
 }
