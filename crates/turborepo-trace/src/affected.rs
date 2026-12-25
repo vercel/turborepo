@@ -1527,6 +1527,7 @@ fn affected(
             &mut report,
             also,
             &cmd.tests,
+            graph_facts,
             name_source,
         );
         if let Some(r) = alone.layer(&report) {
@@ -1541,6 +1542,7 @@ fn affected(
                 r,
                 None,
                 &cmd.tests,
+                graph_facts,
                 name_source,
             );
         }

@@ -2,11 +2,12 @@ use std::{sync::Arc, time::Duration};
 
 use thiserror::Error;
 use turbopath::AbsoluteSystemPathBuf;
+use turborepo_filewatch::{FileSystemWatcher, WatchError, WatchSource, cookies::CookieWriter};
 use turborepo_scm::{FileHashMode, SCM};
 
 use crate::{
-    FileSystemWatcher, WatchError, WatchSource, cookies::CookieWriter, globwatcher::GlobWatcher,
-    hash_watcher::HashWatcher, package_watcher::PackageWatcher,
+    RepositoryIgnore, globwatcher::GlobWatcher, hash_watcher::HashWatcher,
+    package_watcher::PackageWatcher,
 };
 
 #[derive(Debug, Error)]
@@ -42,7 +43,11 @@ impl WatchStack {
         file_hash_mode: FileHashMode,
         watch_outputs: bool,
     ) -> Result<Self, WatchStackError> {
-        let watcher = Arc::new(FileSystemWatcher::new_with_default_cookie_dir(&repo_root)?);
+        let repository_ignore = Arc::new(RepositoryIgnore::new(repo_root.as_std_path()));
+        let watcher = Arc::new(FileSystemWatcher::new_with_default_cookie_dir(
+            &repo_root,
+            repository_ignore,
+        )?);
         let source = watcher.source();
         let cookie_writer = CookieWriter::new(
             watcher.cookie_dir(),

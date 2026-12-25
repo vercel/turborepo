@@ -17,4 +17,38 @@ use turborepo_types::TaskDefinition;
 pub type Engine<S = Built> = turborepo_engine::Engine<S, TaskDefinition>;
 
 /// Error returned while resolving task filters.
-pub type Error = turborepo_scm::Error;
+#[derive(Debug)]
+pub enum Error {
+    Scm(turborepo_scm::Error),
+    Scope(Box<turborepo_scope::ResolutionError>),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scm(error) => error.fmt(f),
+            Self::Scope(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Scm(error) => Some(error),
+            Self::Scope(error) => Some(error.as_ref()),
+        }
+    }
+}
+
+impl From<turborepo_scm::Error> for Error {
+    fn from(error: turborepo_scm::Error) -> Self {
+        Self::Scm(error)
+    }
+}
+
+impl From<turborepo_scope::ResolutionError> for Error {
+    fn from(error: turborepo_scope::ResolutionError) -> Self {
+        Self::Scope(Box::new(error))
+    }
+}

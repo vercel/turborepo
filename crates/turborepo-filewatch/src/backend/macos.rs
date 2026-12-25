@@ -6,7 +6,7 @@ use tracing::{debug, warn};
 use turbopath::AbsoluteSystemPathBuf;
 
 use crate::{
-    RepositoryIgnore, SubscriptionRegistry, WatchError, WatcherControl,
+    SubscriptionRegistry, WatchError, WatchIgnore, WatcherControl,
     backend::{
         WatchHandle, allow_all_control_parents, prepare_cookie_dir,
         recursive::{RecursivePolicy, RecursiveStarted, start_recursive},
@@ -65,7 +65,7 @@ impl StartedWatcher {
 pub(crate) async fn start(
     watch_root: AbsoluteSystemPathBuf,
     cookie_dir: AbsoluteSystemPathBuf,
-    repository_ignore: RepositoryIgnore,
+    repository_ignore: Arc<dyn WatchIgnore>,
     registry: Arc<SubscriptionRegistry>,
     _watch_control_rx: ControlReceiver,
 ) -> Result<StartedWatcher, WatchError> {
@@ -106,7 +106,7 @@ pub(crate) async fn start_attempt(
     backend: MacOsBackend,
     watch_root: AbsoluteSystemPathBuf,
     cookie_dir: AbsoluteSystemPathBuf,
-    repository_ignore: RepositoryIgnore,
+    repository_ignore: Arc<dyn WatchIgnore>,
     registry: Arc<SubscriptionRegistry>,
 ) -> Result<StartedWatcher, WatchError> {
     start_recursive(

@@ -14,11 +14,11 @@ use turborepo_repository::{
     package_graph::{PackageGraph, PackageName},
 };
 use turborepo_types::FilterMode;
-use wax::Program;
 
 use crate::{
     Selection,
     change_detector::GitChangeDetector,
+    package_matcher::PackageMatcher,
     simple_glob::{Match, SimpleGlob},
     target_selector::{GitRange, InvalidSelectorError, TargetSelector},
 };
@@ -573,36 +573,14 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         selector: &TargetSelector,
         changed_packages: &HashMap<PackageName, PackageInclusionReason>,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
+        let matcher = PackageMatcher::new(selector, self.pkg_graph, self.turbo_root)?;
         let mut entry_packages = HashMap::new();
 
-        // Compile glob pattern ONCE outside the loop to avoid O(n) compilation overhead
-        let parent_dir_matcher = selector
-            .parent_dir
-            .as_deref()
-            .map(|parent_dir| {
-                let path = parent_dir.to_unix();
-                wax::Glob::new(path.as_str()).map(wax::Glob::into_owned)
-            })
-            .transpose()?;
-
         for name in self.all_packages() {
-            if let Some((parent_dir, matcher)) = selector
-                .parent_dir
-                .as_ref()
-                .zip(parent_dir_matcher.as_ref())
-            {
-                let matches = if name == PackageName::Root {
-                    // Root-directory selectors address the root Turbo task
-                    // namespace even when no root JavaScript scope exists.
-                    matcher.matched(&Path::new(".").into()).is_some()
-                } else {
-                    self.pkg_graph
-                        .package_view(&name)
-                        .and_then(|view| view.directory())
-                        .is_some_and(|path| matcher.is_match(path.as_path()))
-                };
-
-                if matches {
+            if let Some(parent_dir) = matcher.directory() {
+                // Root-directory selectors address the root Turbo task
+                // namespace even when no root JavaScript scope exists.
+                if matcher.matches_directory(&name) {
                     entry_packages.insert(
                         name,
                         PackageInclusionReason::InFilteredDirectory {
@@ -620,12 +598,8 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
             }
         }
 
-        // if we have a filter, use it to filter the entry packages
-        let filtered_entry_packages = if !selector.name_pattern.is_empty() {
-            self.match_package_names(&selector.name_pattern, entry_packages)?
-        } else {
-            entry_packages
-        };
+        entry_packages.retain(|package, _| matcher.matches_name(package));
+        let filtered_entry_packages = entry_packages;
 
         // A package is selected if it is itself changed (unless excluded) or
         // if it transitively depends on a changed package. Answering the
@@ -665,40 +639,9 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         selector: &TargetSelector,
         changed_packages: &HashMap<PackageName, PackageInclusionReason>,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
+        let matcher = PackageMatcher::new(selector, self.pkg_graph, self.turbo_root)?;
         let mut entry_packages = HashMap::new();
         let mut selector_valid = false;
-
-        let parent_dir_unix = selector.parent_dir.as_deref().map(|path| path.to_unix());
-        let parent_dir_globber = parent_dir_unix
-            .as_deref()
-            .map(|path| {
-                wax::Glob::new(path.as_str()).map_err(|err| ResolutionError::InvalidDirectoryGlob {
-                    glob: path.as_str().to_string(),
-                    err: Box::new(err),
-                })
-            })
-            .transpose()?;
-
-        if let Some(globber) = parent_dir_globber.clone() {
-            let (base, _) = globber.partition();
-            // wax takes a unix-like glob, but partition will return a system path.
-            // Keep leading `.` and `..` components while rejecting absolute paths.
-            let base = base.to_str().ok_or_else(|| {
-                ResolutionError::InvalidSelector(InvalidSelectorError::InvalidAnchoredPath(
-                    base.to_string_lossy().into_owned(),
-                ))
-            })?;
-            let base = AnchoredSystemPathBuf::try_from(base).map_err(|_| {
-                ResolutionError::InvalidSelector(InvalidSelectorError::InvalidAnchoredPath(
-                    base.to_string(),
-                ))
-            })?;
-            // need to join this with globbing's current dir :)
-            let path = self.turbo_root.resolve(&base);
-            if !path.exists() {
-                return Err(ResolutionError::DirectoryDoesNotExist(path));
-            }
-        }
 
         if selector.git_range.is_some() {
             selector_valid = true;
@@ -711,11 +654,11 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                 .iter()
                 .map(|(package, reason)| (package.clone(), reason.clone()))
             {
-                if let Some(parent_dir_globber) = parent_dir_globber.as_ref() {
+                if matcher.has_directory() {
                     if package == PackageName::Root {
                         // `{.}` addresses the root Turbo namespace even when
                         // there is no root JavaScript package.
-                        if parent_dir_globber.matched(&Path::new(".").into()).is_some() {
+                        if matcher.matches_root_directory() {
                             entry_packages.insert(package, reason);
                         }
                     } else {
@@ -723,7 +666,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                             .get(&package)
                             .ok_or(ResolutionError::MissingPackageInfo(package.to_string()))?;
 
-                        if parent_dir_globber.is_match(path.as_path()) {
+                        if matcher.matches_directory_path(path) {
                             entry_packages.insert(package, reason);
                         }
                     }
@@ -731,11 +674,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                     entry_packages.insert(package, reason);
                 }
             }
-        } else if let Some((parent_dir, parent_dir_globber)) = selector
-            .parent_dir
-            .as_deref()
-            .zip(parent_dir_globber.as_ref())
-        {
+        } else if let Some(parent_dir) = matcher.directory() {
             selector_valid = true;
             if parent_dir.as_str() == "." {
                 entry_packages.insert(
@@ -745,22 +684,20 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                     },
                 );
             } else {
-                for (name, _) in self
-                    .pkg_graph
-                    .package_scope_directories()
-                    .filter(|(_, path)| parent_dir_globber.is_match(path.as_path()))
-                {
-                    entry_packages.insert(
-                        name,
-                        PackageInclusionReason::InFilteredDirectory {
-                            directory: parent_dir.to_owned(),
-                        },
-                    );
+                for (name, path) in self.pkg_graph.package_scope_directories() {
+                    if matcher.matches_directory_path(path) {
+                        entry_packages.insert(
+                            name,
+                            PackageInclusionReason::InFilteredDirectory {
+                                directory: parent_dir.to_owned(),
+                            },
+                        );
+                    }
                 }
             }
         }
 
-        if !selector.name_pattern.is_empty() {
+        if matcher.has_name() {
             if !selector_valid {
                 entry_packages = self
                     .all_packages()
@@ -776,7 +713,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                     .collect();
                 selector_valid = true;
             }
-            entry_packages = self.match_package_names(&selector.name_pattern, entry_packages)?;
+            entry_packages.retain(|package, _| matcher.matches_name(package));
         }
 
         // if neither a name pattern, parent dir, or from ref is provided, then
@@ -808,28 +745,6 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
             .real_package_names()
             .chain(self.pkg_graph.aggregate_scope_names())
             .map(|name| PackageName::Other(name.to_string()))
-    }
-
-    fn match_package_names(
-        &self,
-        name_pattern: &str,
-        mut packages: HashMap<PackageName, PackageInclusionReason>,
-    ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-        let matcher = SimpleGlob::new(name_pattern)?;
-        // Validate against the whole graph, not just the directory/Git range.
-        if matcher.is_exact()
-            && self
-                .pkg_graph
-                .resolve_package_selector(name_pattern)
-                .is_empty()
-        {
-            return Err(ResolutionError::NoPackagesMatchedWithName(
-                name_pattern.to_owned(),
-            ));
-        }
-        let matches = matcher.package_matcher(self.pkg_graph);
-        packages.retain(|package, _| matches(package));
-        Ok(packages)
     }
 }
 
@@ -1471,6 +1386,35 @@ mod test {
         }]);
 
         assert!(packages.is_err(), "non existing dir should error",);
+    }
+
+    #[test]
+    fn invalid_directory_glob_uses_one_policy_for_every_selector_path() {
+        let (_tempdir, resolver) = make_project(
+            &[("packages/foo", "packages/bar")],
+            &[],
+            None,
+            TestChangeDetector::new(&[]),
+        );
+        for selector in [
+            TargetSelector {
+                parent_dir: Some(AnchoredSystemPathBuf::try_from("packages/[").unwrap()),
+                ..Default::default()
+            },
+            TargetSelector {
+                parent_dir: Some(AnchoredSystemPathBuf::try_from("packages/[").unwrap()),
+                match_dependencies: true,
+                ..Default::default()
+            },
+        ] {
+            let error = resolver
+                .get_filtered_packages(vec![selector])
+                .expect_err("invalid directory glob should error");
+            assert!(
+                matches!(error, ResolutionError::InvalidDirectoryGlob { .. }),
+                "{error}"
+            );
+        }
     }
 
     #[test_case(

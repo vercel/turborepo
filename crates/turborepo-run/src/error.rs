@@ -86,3 +86,12 @@ pub enum Error {
     #[diagnostic(help("{help}"))]
     PackageInDisabledEcosystem { name: String, help: String },
 }
+
+impl From<turborepo_task_filter::Error> for Error {
+    fn from(error: turborepo_task_filter::Error) -> Self {
+        match error {
+            turborepo_task_filter::Error::Scm(error) => Self::Scm(error),
+            turborepo_task_filter::Error::Scope(error) => Self::Scope(*error),
+        }
+    }
+}

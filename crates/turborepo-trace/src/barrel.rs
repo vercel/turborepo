@@ -46,7 +46,7 @@ use std::{
 // Where the time of export-level tracking goes (`TURBO_TRACE_DEBUG_TIMING=1`).
 use turborepo_trace_core::timing::Span;
 use turborepo_trace_graph::{
-    Change, ChangeKind, GraphView, NodeId,
+    Change, ChangeKind, GraphView, NodeId, NodeSet,
     barrel::{
         Candidate, Forwarded, ModuleSource, ReExport, ReExportKind, Reading, Shape, Taint,
         TaintedImport, Use,
@@ -1848,6 +1848,123 @@ pub(crate) fn enabled(name: &str) -> bool {
     // `TURBO_TRACE_DEBUG_EXPORTS=0` switches every part of changed exports off.
     let part = matches!(name, "EXPORT_DIFF" | "SYMBOLS" | "PURE_CALLS");
     on(name) && (!part || on("EXPORTS"))
+}
+
+fn with_relations<'a, G: GraphView + Sync>(
+    disk: DiskSource<'a>,
+    g: &'a G,
+    relations: &'a Relations<'_, G>,
+    facts: Option<GraphFacts<'a>>,
+) -> DiskSource<'a> {
+    match facts {
+        Some(facts) => disk.with_facts(ExportFacts {
+            node: Box::new(move |path| g.node_by_path(path)),
+            fact: Box::new(move |n| relations.get(n)),
+            ready: Box::new(move |n| relations.ready(n)),
+            any_this: Box::new(|| relations.any_this(&(facts.mock_files)())),
+            mocks: Box::new(move |needles| {
+                (facts.mocks)(needles)
+                    .into_iter()
+                    .map(|(n, requests)| (g.path(n).to_owned(), requests))
+                    .collect()
+            }),
+            edges: Box::new(move |n, f| {
+                use turborepo_trace_graph::RefKind;
+                for e in g.out_edges(n) {
+                    if let (Some(span), Some(spec)) = (e.span, e.specifier)
+                        && matches!(
+                            e.kind(),
+                            RefKind::Import | RefKind::Require | RefKind::ReExport
+                        )
+                    {
+                        f(span.start, spec);
+                    }
+                }
+            }),
+        }),
+        None => disk,
+    }
+}
+
+/// Follow each computed read from its enclosing statement to the exports
+/// that can run it. Ask the export walk about all such readers together.
+/// Any other reachable reader keeps the original selection.
+pub(crate) fn unused_readers<G: GraphView + Sync>(
+    engine: &turborepo_trace_graph::Engine<'_, G>,
+    root: &Path,
+    changed: &[Change],
+    mut entries: NodeSet,
+    opts: &turborepo_trace_graph::AffectedOptions,
+    graph_facts: GraphFacts<'_>,
+) -> NodeSet {
+    use turborepo_trace_graph::{ChangeSet, Policy, barrel::Barrels};
+    if opts.strict || entries.is_empty() || !enabled("BARRELS") || !enabled("SYMBOLS") {
+        return engine.empty();
+    }
+    let g = engine.graph();
+    let relations = Relations::new(g, root);
+    let reachable = engine.deps(&entries, None);
+    let mut changes = ChangeSet::new();
+    let mut candidates = Vec::new();
+    let mut other = engine.empty();
+    let changed: HashSet<_> = changed.iter().map(|c| c.path.as_str()).collect();
+    for n in engine.named_sites(opts) {
+        if !reachable.contains(n) {
+            continue;
+        }
+        let path = g.path(n);
+        let candidate = || {
+            if entries.contains(n) || changed.contains(path) {
+                return None;
+            }
+            let offsets = g
+                .uncertainties(n)
+                .filter(|u| {
+                    engine.disposition_of(n, u, opts) == turborepo_trace_graph::Disposition::Named
+                })
+                .map(|u| u.span.map(|s| s.start))
+                .collect::<Option<Vec<_>>>()?;
+            let text = std::fs::read_to_string(relations.file(n)?).ok()?;
+            let exports = symbols::Module::reader_exports(path, &text, &offsets)?;
+            if exports.is_empty() {
+                return None;
+            }
+            Some(Candidate {
+                path: path.to_owned(),
+                exports,
+                narrowed: true,
+                ..Default::default()
+            })
+        };
+        if let Some(candidate) = candidate() {
+            changes.push(ChangeKind::Modified, path);
+            candidates.push(candidate);
+        } else {
+            other.insert(n);
+        }
+    }
+    entries.difference_with(&engine.rdeps(&other, None));
+    if candidates.is_empty() || entries.is_empty() {
+        return engine.empty();
+    }
+    let mut disk = DiskSource::new(root).strict(true);
+    disk.pure_calls = false;
+    let disk = with_relations(disk, g, &relations, Some(graph_facts));
+    let mut input = Barrels::new(candidates, &disk);
+    input.isolated = Some(&entries);
+    // These are synthetic changes to the readers, not actual edits. Only
+    // remove a name match if every reader was evaluated by the export walk.
+    // The real change's uncertainty verdict stays in the original report.
+    let (_, pruned) = engine.affected_with(
+        &changes,
+        &entries,
+        &opts.clone().policy(Policy::Ignore),
+        Some(&input),
+    );
+    if pruned.deferred != input.candidates.len() {
+        return engine.empty();
+    }
+    NodeSet::from_iter_in(g.node_count(), pruned.unaffected)
 }
 
 /// Evaluates `affected` with the pruning rules of

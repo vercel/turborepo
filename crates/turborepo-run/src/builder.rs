@@ -863,17 +863,7 @@ impl RunBuilder {
             pkg_dep_graph,
             change_detector,
         )
-        .map_err(|err| match err {
-            // A filter that names a package an unenabled ecosystem would
-            // provide is a likely mistake when the repository defines that
-            // ecosystem's root; point at the opt-in.
-            ResolutionError::NoPackagesMatchedWithName(name) => {
-                disabled_ecosystem_error(repo_root, &opts.future_flags, &name).unwrap_or(
-                    Error::Scope(ResolutionError::NoPackagesMatchedWithName(name)),
-                )
-            }
-            err => Error::Scope(err),
-        })?;
+        .map_err(|err| map_scope_error(repo_root, &opts.future_flags, err))?;
 
         let should_include_root_tasks = match filter_mode {
             FilterMode::AllPackages => true,
@@ -2037,7 +2027,10 @@ impl RunBuilder {
                     package_has_tag: &package_has_tag,
                     package_selections: &package_selections,
                 },
-            )?;
+            )
+            .map_err(|error| {
+                map_task_filter_error(&self.repo_root, &self.opts.future_flags, error)
+            })?;
             if has_tag_filter {
                 let selected_packages: HashSet<_> = engine
                     .task_ids()
@@ -2892,6 +2885,37 @@ fn glob_escapes_package(glob: &str) -> bool {
 /// repository defines but this run has not enabled. Which ecosystems exist,
 /// where their root lives, and how their opt-in reads all travel with each
 /// ecosystem's declaration.
+/// A filter that names a package an unenabled ecosystem would provide is a
+/// likely mistake when the repository defines that ecosystem's root; point at
+/// the opt-in.
+fn map_scope_error(
+    repo_root: &AbsoluteSystemPath,
+    future_flags: &turborepo_turbo_json::FutureFlags,
+    error: ResolutionError,
+) -> Error {
+    match error {
+        ResolutionError::NoPackagesMatchedWithName(name) => {
+            disabled_ecosystem_error(repo_root, future_flags, &name).unwrap_or(Error::Scope(
+                ResolutionError::NoPackagesMatchedWithName(name),
+            ))
+        }
+        error => Error::Scope(error),
+    }
+}
+
+fn map_task_filter_error(
+    repo_root: &AbsoluteSystemPath,
+    future_flags: &turborepo_turbo_json::FutureFlags,
+    error: turborepo_task_filter::Error,
+) -> Error {
+    match error {
+        turborepo_task_filter::Error::Scm(error) => Error::Scm(error),
+        turborepo_task_filter::Error::Scope(error) => {
+            map_scope_error(repo_root, future_flags, *error)
+        }
+    }
+}
+
 fn disabled_ecosystem_error(
     repo_root: &AbsoluteSystemPath,
     future_flags: &turborepo_turbo_json::FutureFlags,
