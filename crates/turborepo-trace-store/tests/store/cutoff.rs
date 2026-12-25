@@ -57,7 +57,7 @@ fn langs() -> Vec<Arc<dyn Language>> {
 fn write(root: &Path, rel: &str, contents: &str) {
     let p = root.join(rel);
     for dir in p.ancestors().skip(1).take_while(|d| *d != root) {
-        if dir.is_file() {
+        if std::fs::symlink_metadata(dir).is_ok_and(|metadata| !metadata.is_dir()) {
             std::fs::remove_file(dir).unwrap();
         }
     }

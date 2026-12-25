@@ -16,8 +16,8 @@ use wax::Program;
 
 use super::EngineBuilder;
 use crate::{
-    BuilderError, MissingPackageTaskError, MissingRootTaskInTurboJsonError,
-    TaskDefinitionFromProcessed, TurboJsonLoader, loader::ChainLoaderAdapter,
+    BuilderError, MissingPackageTaskError, MissingRootTaskInTurboJsonError, TaskDefinitionResult,
+    TurboJsonLoader, loader::ChainLoaderAdapter,
 };
 
 /// Memo key for resolved task definitions: the turbo.json chain (by
@@ -314,8 +314,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         }
         let had_explicit_inputs = processed_task_definition.inputs.is_some();
         let had_explicit_outputs = processed_task_definition.outputs.is_some();
-        let mut task_def =
-            TaskDefinition::from_processed(processed_task_definition, &path_to_root)?;
+        let mut task_def = processed_task_definition.resolve(&path_to_root)?;
         task_def.command = if excluded {
             Some(TaskCommandOverride::OptOut)
         } else {

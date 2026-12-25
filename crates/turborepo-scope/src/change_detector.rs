@@ -155,7 +155,7 @@ pub trait GitChangeDetector {
 /// Detects changed packages based on SCM state.
 pub struct ScopeChangeDetector<'a> {
     turbo_root: &'a AbsoluteSystemPath,
-    change_mapper: ChangeMapper<'a, GlobalDepsPackageChangeMapper<'a>>,
+    change_mapper: ChangeMapper<'a, GlobalDepsPackageChangeMapper>,
     scm: &'a SCM,
     pkg_graph: &'a PackageGraph,
     repo_files: RepoFiles,
