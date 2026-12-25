@@ -1,6 +1,7 @@
 #[cfg(unix)]
 use std::ffi::OsString;
 use std::{
+    any::Any,
     collections::HashSet,
     fs,
     path::{Component, Path, PathBuf},
@@ -12,6 +13,7 @@ use tokio::sync::Mutex;
 use tracing::warn;
 #[cfg(windows)]
 use turbopath::AbsoluteSystemPathBuf;
+use turborepo_filewatch::{WatchIgnore, WatchIgnoreRefresh, WatchIgnoreRefreshFuture};
 use turborepo_scm::{GitCli, IgnoreSnapshot};
 
 /// A repository-wide, immutable-at-read-time view of Git's ignore rules.
@@ -36,14 +38,6 @@ struct RepositoryState {
     tracked_ancestors: HashSet<PathBuf>,
     control_paths: HashSet<PathBuf>,
     derived_controls: HashSet<PathBuf>,
-}
-
-/// The repository-ignore outcome of one event's paths.
-pub(crate) struct RepositoryRefresh {
-    /// Whether consumers cannot infer the change from the event alone.
-    pub(crate) invalidates_consumers: bool,
-    /// The control paths before a refresh ran, when the event required one.
-    pub(crate) previous_controls: Option<Vec<PathBuf>>,
 }
 
 /// Where git reports the files that decide which ignore rules apply. Writing to
@@ -130,10 +124,10 @@ impl RepositoryIgnore {
     pub(crate) async fn refresh_for_event(
         &self,
         paths: &[PathBuf],
-    ) -> Result<RepositoryRefresh, tokio::task::JoinError> {
+    ) -> Result<WatchIgnoreRefresh, tokio::task::JoinError> {
         let invalidates_consumers = paths.iter().any(|path| self.invalidates_consumers(path));
         if !paths.iter().any(|path| self.should_refresh(path)) {
-            return Ok(RepositoryRefresh {
+            return Ok(WatchIgnoreRefresh {
                 invalidates_consumers,
                 previous_controls: None,
             });
@@ -142,7 +136,7 @@ impl RepositoryIgnore {
         let (previous_controls, changed) = self
             .refresh_with_async(move || repository_ignore.load_snapshot())
             .await?;
-        Ok(RepositoryRefresh {
+        Ok(WatchIgnoreRefresh {
             invalidates_consumers: invalidates_consumers || changed,
             previous_controls: Some(previous_controls),
         })
@@ -222,6 +216,28 @@ impl RepositoryIgnore {
             return true;
         }
         !state.ignore.is_ignored_path(&path, is_dir)
+    }
+}
+
+impl WatchIgnore for RepositoryIgnore {
+    fn refresh_for_event<'a>(&'a self, paths: &'a [PathBuf]) -> WatchIgnoreRefreshFuture<'a> {
+        Box::pin(async move { RepositoryIgnore::refresh_for_event(self, paths).await })
+    }
+
+    fn control_paths(&self) -> Vec<PathBuf> {
+        RepositoryIgnore::control_paths(self)
+    }
+
+    fn is_relevant(&self, path: &Path, is_dir: bool) -> bool {
+        RepositoryIgnore::is_relevant(self, path, is_dir)
+    }
+
+    fn should_refresh(&self, path: &Path) -> bool {
+        RepositoryIgnore::should_refresh(self, path)
+    }
+
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
     }
 }
 

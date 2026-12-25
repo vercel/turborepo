@@ -3200,3 +3200,52 @@ fn a_forwarded_switch_keeps_its_value() {
         assert_eq!(execution_args.pass_through_args, forwarded, "{words:?}");
     }
 }
+
+#[test]
+fn command_base_reuses_the_first_resolved_configuration() {
+    use tempfile::TempDir;
+    use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_style::ColorConfig;
+
+    use super::command_base;
+    use crate::Env;
+
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("turbo.json"), r#"{"tasks":{"build":{}}}"#).unwrap();
+    std::fs::create_dir_all(tmp.path().join(".turbo")).unwrap();
+    let local_config = tmp.path().join(".turbo").join("config.json");
+    std::fs::write(&local_config, r#"{"concurrency":"1"}"#).unwrap();
+
+    let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+    let args = parse_args(["turbo", "run", "build"]).unwrap();
+    let env = Env::default();
+    let mut resolved = None;
+    let expected_root = repo_root.join_component("turbo.json");
+
+    let first = command_base(
+        &args,
+        repo_root.clone(),
+        "test",
+        ColorConfig::new(false),
+        &env,
+        &mut resolved,
+    )
+    .unwrap();
+    assert_eq!(first.opts.run_opts.concurrency, 1);
+    assert_eq!(first.root_config().unwrap().path, expected_root);
+
+    std::fs::write(&local_config, r#"{"concurrency":"2"}"#).unwrap();
+    std::fs::write(tmp.path().join("turbo.json"), "{").unwrap();
+
+    let second = command_base(
+        &args,
+        repo_root,
+        "test",
+        ColorConfig::new(false),
+        &env,
+        &mut resolved,
+    )
+    .unwrap();
+    assert_eq!(second.opts.run_opts.concurrency, 1);
+    assert_eq!(second.root_config().unwrap().path, expected_root);
+}

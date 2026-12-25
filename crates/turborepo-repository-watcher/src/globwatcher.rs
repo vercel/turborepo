@@ -15,8 +15,7 @@ use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPathBuf, PathRelation, RelativeUnixPath};
-
-use crate::{
+use turborepo_filewatch::{
     NotifyError, OptionalWatch, WatchInterest, WatchScope, WatchSource, WatchSubscription,
     cookies::{CookieError, CookieWatcher, CookieWriter, CookiedRequest},
 };
@@ -1133,10 +1132,10 @@ mod test {
     use globwalk::{Matcher, PatternSet, WalkError};
     use notify::{Event, EventKind, event::CreateKind};
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPath};
+    use turborepo_filewatch::{FileSystemWatcher, WatchSource, cookies::CookieWriter};
 
     use crate::{
-        FileSystemWatcher, WatchSource,
-        cookies::CookieWriter,
+        RepositoryIgnore,
         globwatcher::{
             ActiveRegistration, GlobRoutingIndex, GlobSet, GlobState, GlobWatcher, Registration,
             add_physical_prefixes, commit_registration_state, invalidate_path_candidates,
@@ -1179,6 +1178,14 @@ mod test {
         raw_excludes: Vec<String>,
     ) -> Result<GlobSet, WalkError> {
         GlobSet::new(PatternSet::new(&raw_includes, &raw_excludes))
+    }
+
+    fn fs_watcher(root: &AbsoluteSystemPath) -> FileSystemWatcher {
+        FileSystemWatcher::new_with_default_cookie_dir(
+            root,
+            Arc::new(RepositoryIgnore::new(root.as_std_path())),
+        )
+        .unwrap()
     }
 
     fn strings(raw: &[&str]) -> Vec<String> {
@@ -1912,7 +1919,7 @@ mod test {
         let (repo_root, _tmp_dir) = temp_dir();
         setup(&repo_root);
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let cookie_dir = watcher.cookie_dir().to_owned();
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(&cookie_dir, Duration::from_secs(2), recv.clone());
@@ -1957,7 +1964,7 @@ mod test {
         let (repo_root, _tmp_dir) = temp_dir();
         setup(&repo_root);
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let cookie_dir = watcher.cookie_dir().to_owned();
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(&cookie_dir, Duration::from_secs(2), recv.clone());
@@ -2031,7 +2038,7 @@ mod test {
         let (repo_root, _tmp_dir) = temp_dir();
         setup(&repo_root);
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let cookie_dir = watcher.cookie_dir().to_owned();
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(&cookie_dir, Duration::from_secs(2), recv.clone());
@@ -2121,7 +2128,7 @@ mod test {
         let (repo_root, _tmp_dir) = temp_dir();
         setup(&repo_root);
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let cookie_dir = watcher.cookie_dir().to_owned();
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(&cookie_dir, Duration::from_secs(2), recv.clone());
@@ -2187,7 +2194,7 @@ mod test {
         let (repo_root, _tmp_dir) = temp_dir();
         setup(&repo_root);
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let cookie_dir = watcher.cookie_dir().to_owned();
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(&cookie_dir, timeout, recv.clone());
@@ -2227,7 +2234,7 @@ mod test {
         let (repo_root, _tmp_dir) = temp_dir();
         setup(&repo_root);
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let cookie_dir = watcher.cookie_dir().to_owned();
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(&cookie_dir, timeout, recv.clone());
@@ -2269,7 +2276,7 @@ mod test {
         let (repo_root, _tmp_dir) = temp_dir();
         setup(&repo_root);
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let cookie_dir = watcher.cookie_dir().to_owned();
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(&cookie_dir, timeout, recv.clone());
@@ -2318,7 +2325,7 @@ mod test {
             .create_dir_all()
             .unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let cookie_dir = watcher.cookie_dir().to_owned();
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(&cookie_dir, timeout, recv.clone());

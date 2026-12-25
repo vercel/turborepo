@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turbopath::AbsoluteSystemPathBuf;
 use turborepo_api_client::APIClient;
 use turborepo_run::opts::Opts;
 use turborepo_style::ColorConfig;
@@ -8,7 +8,7 @@ use turborepo_turbo_json::RootConfig;
 
 use crate::{
     Args,
-    cli::{self, resolve_configuration_from_args, resolve_configuration_from_args_and_root},
+    cli::{self, resolve_configuration_from_args_and_root},
     config::{ConfigurationOptions, Error as ConfigError, resolve_turbo_config_path},
     env::Env,
 };
@@ -53,16 +53,37 @@ pub struct CommandBase {
 impl CommandBase {
     #[tracing::instrument(skip_all)]
     pub fn new(
-        args: Args,
+        args: &Args,
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
         color_config: ColorConfig,
         env: &Env,
     ) -> Result<Self, cli::Error> {
         let (config, root_config) =
-            resolve_configuration_from_args_and_root(&repo_root, &args, env)?;
+            resolve_configuration_from_args_and_root(&repo_root, args, env)?;
+        Self::from_config(
+            args,
+            repo_root,
+            version,
+            color_config,
+            env,
+            &config,
+            root_config.as_ref(),
+        )
+    }
+
+    /// Builds the command state from configuration the caller already resolved.
+    pub fn from_config(
+        args: &Args,
+        repo_root: AbsoluteSystemPathBuf,
+        version: &'static str,
+        color_config: ColorConfig,
+        env: &Env,
+        config: &ConfigurationOptions,
+        root_config: Option<&RootConfig>,
+    ) -> Result<Self, cli::Error> {
         let invocation = args.run_invocation();
-        let opts = Opts::new(&repo_root, &invocation, config, env.ambient())?;
+        let opts = Opts::new(&repo_root, &invocation, config.clone(), env.ambient())?;
 
         Ok(Self {
             repo_root,
@@ -70,7 +91,7 @@ impl CommandBase {
             opts,
             env: env.clone(),
             version,
-            root_config,
+            root_config: root_config.cloned(),
         })
     }
 
@@ -91,15 +112,6 @@ impl CommandBase {
             env,
             root_config: None,
         }
-    }
-
-    #[tracing::instrument(skip_all)]
-    pub fn load_config(
-        repo_root: &AbsoluteSystemPath,
-        args: &Args,
-        env: &Env,
-    ) -> Result<ConfigurationOptions, ConfigError> {
-        resolve_configuration_from_args(repo_root, args, env)
     }
 
     pub fn opts(&self) -> &Opts {
@@ -215,7 +227,7 @@ mod tests {
             .unwrap();
 
         let with_ambient = CommandBase::new(
-            run_args(),
+            &run_args(),
             repo_root.clone(),
             "test",
             ColorConfig::new(false),
@@ -237,7 +249,7 @@ mod tests {
         ));
 
         let clean = CommandBase::new(
-            run_args(),
+            &run_args(),
             repo_root,
             "test",
             ColorConfig::new(false),

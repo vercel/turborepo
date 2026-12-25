@@ -1281,6 +1281,33 @@ fn affected(
     let t_entries = t_entries0.elapsed();
     turborepo_trace_core::timing::mark("affected: entries");
     let t_eval0 = Instant::now();
+    // What was traced with each file: the mock calls.
+    let graph_facts = crate::barrel::GraphFacts {
+        mock_files: &|| {
+            g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, _| {
+                Some(n)
+            })
+        },
+        mocks: &|needles| {
+            g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, f| {
+                // A call with a computed module name has `null` after its method;
+                // any other call matters only when its text has one of the names.
+                if !f.contains("\",null,") && !needles.iter().any(|n| f.contains(n.as_str())) {
+                    return None;
+                }
+                let scan = turborepo_trace_lang_js::mocks::MockScan::decode(f)?;
+                // Also the uses that are not a call the scan can read: a mock call
+                // on another receiver names a module just the same.
+                let requests = scan
+                    .calls
+                    .iter()
+                    .map(|c| c.request.clone())
+                    .chain(scan.loose.iter().map(|l| l.request.clone()))
+                    .collect();
+                Some((n, requests))
+            })
+        },
+    };
     // With a base revision, modified files that only reach entries through barrels
     // whose names they don't provide are skipped (crate::barrel).
     let outcome = crate::barrel::evaluate(
@@ -1291,33 +1318,7 @@ fn affected(
         &eval_opts,
         git.as_ref(),
         None,
-        // What was traced with each file: the mock calls.
-        Some(crate::barrel::GraphFacts {
-            mock_files: &|| {
-                g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, _| {
-                    Some(n)
-                })
-            },
-            mocks: &|needles| {
-                g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, f| {
-                    // A call with a computed module name has `null` after its method;
-                    // any other call matters only when its text has one of the names.
-                    if !f.contains("\",null,") && !needles.iter().any(|n| f.contains(n.as_str())) {
-                        return None;
-                    }
-                    let scan = turborepo_trace_lang_js::mocks::MockScan::decode(f)?;
-                    // Also the uses that are not a call the scan can read: a mock call
-                    // on another receiver names a module just the same.
-                    let requests = scan
-                        .calls
-                        .iter()
-                        .map(|c| c.request.clone())
-                        .chain(scan.loose.iter().map(|l| l.request.clone()))
-                        .collect();
-                    Some((n, requests))
-                })
-            },
-        }),
+        Some(graph_facts),
     );
     // Erased-equal files and per-entry edge modes (crate::erase,
     // query::barrel::modes).
@@ -1517,6 +1518,7 @@ fn affected(
             &mut report,
             also,
             &cmd.tests,
+            graph_facts,
         );
         if let Some(r) = alone.layer(&report) {
             crate::names::apply(
@@ -1530,6 +1532,7 @@ fn affected(
                 r,
                 None,
                 &cmd.tests,
+                graph_facts,
             );
         }
         format!(

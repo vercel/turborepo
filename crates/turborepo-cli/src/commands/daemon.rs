@@ -7,7 +7,7 @@ use turborepo_daemon::{
     CloseReason, DaemonError, DaemonLifecycleCommand, DaemonLifecycleOutput, Paths, clean_daemon,
     follow_daemon_logs, serve,
 };
-use turborepo_package_watcher::package_changes_watcher::PackageChangesWatcher;
+use turborepo_repository_watcher::package_changes_watcher::PackageChangesWatcher;
 use turborepo_style::{BOLD_GREEN, BOLD_RED, GREY, color};
 use turborepo_tracing::TurboSubscriber;
 

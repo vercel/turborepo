@@ -18,13 +18,13 @@ use tracing::{debug, instrument, trace};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 use turborepo_config::resolve_turbo_config_path;
 use turborepo_engine::TaskNode;
-use turborepo_filewatch::{
+use turborepo_repository::package_graph::{PackageGraph, PackageName};
+use turborepo_repository_watcher::{
     PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait, WatchStack,
     WatchStackError,
     globwatcher::{GlobSet, GlobWatcher},
+    package_changes_watcher::{PackageChangesWatcher, startup_timeout_secs},
 };
-use turborepo_package_watcher::package_changes_watcher::PackageChangesWatcher;
-use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_run as run;
 use turborepo_run::{
     LogSinks, Run, RunBuilderInput, builder::RunBuilder, opts::Error as OptsError,
@@ -624,9 +624,7 @@ impl WatchClient {
         const STARTUP_ATTEMPT: Duration = Duration::from_secs(10);
         // Shared with the package-changes subscriber's inner wait so the inner
         // timeout is never shorter than this outer cap.
-        let startup_cap = Duration::from_secs(
-            turborepo_package_watcher::package_changes_watcher::startup_timeout_secs(),
-        );
+        let startup_cap = Duration::from_secs(startup_timeout_secs());
         let started = std::time::Instant::now();
         let mut warned = false;
         let initial_event = loop {
@@ -1101,8 +1099,8 @@ mod test {
 
     use tokio::sync::{Notify, broadcast, oneshot};
     use turbopath::AnchoredSystemPathBuf;
-    use turborepo_filewatch::PackageChangeEvent;
     use turborepo_repository::{package_graph::PackageName, toolchain::WatchSpec};
+    use turborepo_repository_watcher::PackageChangeEvent;
 
     use super::{
         ChangedPackages, Error, RunHandle, WatchClient, WatchRunLifecycle,

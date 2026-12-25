@@ -5,10 +5,7 @@ use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_turbo_json::RootConfig;
 use turborepo_types::{EnvMode, UIMode};
 
-use crate::{
-    Args,
-    cli::{self, resolve_configuration_from_args_and_root},
-};
+use crate::{cli, config::ConfigurationOptions};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,12 +34,10 @@ struct ConfigOutput<'a> {
 
 pub async fn run(
     repo_root: AbsoluteSystemPathBuf,
-    args: Args,
-    env: &crate::Env,
+    config: &ConfigurationOptions,
+    root_config: Option<&RootConfig>,
 ) -> Result<(), cli::Error> {
-    let (config, root_config) = resolve_configuration_from_args_and_root(&repo_root, &args, env)?;
     let future_flags = root_config
-        .as_ref()
         .map(RootConfig::future_flags)
         .unwrap_or_default();
     let features = RepositoryLoader::new(&future_flags);

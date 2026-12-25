@@ -1,24 +1,26 @@
 [package]
-name = "turborepo-package-watcher"
+name = "turborepo-repository-watcher"
 version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
-description = "Package-level change detection for Turborepo repositories"
+description = "Repository state derived from file events for Turborepo"
 
 [package.metadata]
-concept = "Turns file events into \"this package changed\"."
+concept = "Repository state derived from file events: changed packages, file hashes, and changed outputs."
 
 [lints]
 workspace = true
 
 [dependencies]
+futures = { workspace = true }
+globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 notify = { workspace = true }
 radix_trie = { workspace = true }
-serde_json = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
 tracing = { workspace = true }
 turbopath = { workspace = true }
-turborepo-config = { path = "../turborepo-config" }
+turborepo-config = { workspace = true }
 turborepo-filewatch = { path = "../turborepo-filewatch" }
 turborepo-microfrontends-config = { workspace = true }
 turborepo-repository = { workspace = true }
@@ -29,3 +31,4 @@ turborepo-turbo-json = { workspace = true }
 ignore = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+tracing-test = { workspace = true }

@@ -17,6 +17,7 @@
 // Module declarations
 mod change_detector;
 pub mod filter;
+mod package_matcher;
 mod selection;
 pub mod simple_glob;
 pub mod target_selector;
@@ -25,6 +26,7 @@ use std::collections::HashMap;
 
 pub use change_detector::{ChangedFilesDetector, GitChangeDetector, ScopeChangeDetector};
 pub use filter::{FilterResolver, PackageInference, ResolutionError};
+pub use package_matcher::PackageMatcher;
 pub use selection::Selection;
 pub use target_selector::{GitRange, InvalidSelectorError, TargetSelector, parse_target_selectors};
 use turbopath::AbsoluteSystemPath;

@@ -25,8 +25,9 @@ use tonic::{server::NamedService, transport::Server};
 use tower::ServiceBuilder;
 use tracing::{info, trace, warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-use turborepo_filewatch::{FileSystemWatcher, WatchError, WatchScope, WatchStack};
+use turborepo_filewatch::{FileSystemWatcher, WatchError, WatchScope};
 use turborepo_repository::package_manager;
+use turborepo_repository_watcher::WatchStack;
 use turborepo_scm::FileHashMode;
 
 use super::{bump_timeout::BumpTimeout, endpoint::SocketOpenError, proto};
