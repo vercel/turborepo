@@ -575,6 +575,40 @@ impl<'g> Eval<'g> {
         Ok(out)
     }
 
+    /// Keep successful paths even if another branch calls an unknown function.
+    /// Only whole paths are independent: an unknown part of a nested expression
+    /// must still fail that expression rather than produce a partial path.
+    fn read_alts(&mut self, alts: &[EnvAlt], cx: Cx<'_>) -> (Vec<Conc>, Result<(), String>) {
+        let mut out = Vec::new();
+        let mut status = Ok(());
+        for alt in alts {
+            match self.alts(std::slice::from_ref(alt), cx, 0) {
+                Ok(values) => {
+                    for value in values {
+                        if out.contains(&value) {
+                            continue;
+                        }
+                        if out.len() >= MAX_VALUES {
+                            self.open_env = true;
+                            return (out, Err("too many alternatives".to_owned()));
+                        }
+                        out.push(value);
+                    }
+                }
+                Err(e) => {
+                    if self.steps > MAX_STEPS {
+                        self.open_env = true;
+                        return (out, Err(e));
+                    }
+                    if status.is_ok() {
+                        status = Err(e);
+                    }
+                }
+            }
+        }
+        (out, status)
+    }
+
     fn term(
         &mut self,
         base: CBase,
@@ -2161,7 +2195,11 @@ impl Graph {
                 if walked_buf.is_none() {
                     return Err("the snapshot has no file list".to_owned());
                 }
-                let concs = ev.alts(&u.value.alts, cx, 0)?;
+                let (concs, status) = if module {
+                    (ev.alts(&u.value.alts, cx, 0)?, Ok(()))
+                } else {
+                    ev.read_alts(&u.value.alts, cx)
+                };
                 if module
                     && !ev.declared
                     && !concs.is_empty()
@@ -2195,6 +2233,7 @@ impl Graph {
                         self.env_resolve(&walked, &names, node, kind, u.from, target, &mut res)?;
                     }
                 }
+                status?;
                 if let Some(name) = unbound {
                     return Err(format!(
                         "the repository never assigns {name}: the path could name any file"
