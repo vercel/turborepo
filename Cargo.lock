@@ -8495,6 +8495,7 @@ name = "turborepo-lsp"
 version = "0.1.0"
 dependencies = [
  "crop",
+ "globwalk",
  "go-parse-duration",
  "humantime",
  "itertools 0.14.0",
@@ -8513,7 +8514,6 @@ dependencies = [
  "turborepo-repository",
  "turborepo-stdio",
  "usage-rs",
- "wax",
 ]
 
 [[package]]
@@ -9002,6 +9002,7 @@ dependencies = [
 name = "turborepo-scope"
 version = "0.1.0"
 dependencies = [
+ "globwalk",
  "miette",
  "path-clean",
  "pretty_assertions",
@@ -9017,7 +9018,6 @@ dependencies = [
  "turborepo-repository",
  "turborepo-scm",
  "turborepo-types",
- "wax",
 ]
 
 [[package]]
@@ -9174,6 +9174,7 @@ dependencies = [
  "chrono",
  "convert_case 0.6.0",
  "futures",
+ "globwalk",
  "insta",
  "itertools 0.14.0",
  "miette",
@@ -9207,7 +9208,6 @@ dependencies = [
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-types",
- "wax",
  "which",
 ]
 
@@ -9235,6 +9235,7 @@ version = "0.1.0"
 dependencies = [
  "convert_case 0.6.0",
  "futures",
+ "globwalk",
  "insta",
  "itertools 0.14.0",
  "layout-rs",
@@ -9259,7 +9260,6 @@ dependencies = [
  "turborepo-task-id",
  "turborepo-turbo-json",
  "turborepo-types",
- "wax",
  "which",
 ]
 
@@ -9695,7 +9695,6 @@ dependencies = [
  "turborepo-errors",
  "turborepo-secret",
  "turborepo-task-id",
- "wax",
 ]
 
 [[package]]
