@@ -422,7 +422,7 @@ mod tests {
             root: root.clone(),
             hash: sentinel,
         };
-        let package = AnchoredSystemPathBuf::from_system_path(std::path::Path::new("")).unwrap();
+        let package = AnchoredSystemPath::empty().to_owned();
         let spec = InputSpec::exact(&root, &package, &inputs).unwrap();
         let selected = select(&spec, &view).unwrap();
         let hashes = hash(&selected, &view, &HashPolicy::new(&root)).unwrap();
