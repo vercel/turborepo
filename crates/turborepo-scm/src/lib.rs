@@ -22,6 +22,7 @@ use turbopath::{
     RelativeUnixPathBuf,
 };
 
+mod anchored_path;
 pub(crate) mod crlf;
 mod env_local;
 mod file_hash_mode;
@@ -52,6 +53,7 @@ mod symlink_inputs_tests;
 #[cfg(test)]
 mod test_utils;
 
+pub use anchored_path::{GitPath, PackagePath, RepoPath};
 pub use file_hash_mode::FileHashMode;
 pub use git_cli::GitCli;
 pub use git_state::{GitState, LazyGitState};
