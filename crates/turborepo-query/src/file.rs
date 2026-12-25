@@ -3,10 +3,12 @@ use std::sync::Arc;
 use async_graphql::{Enum, Object, SimpleObject};
 use camino::Utf8PathBuf;
 use miette::SourceSpan;
-use turbo_trace::Tracer;
 use turbopath::AbsoluteSystemPathBuf;
 
-use crate::{Array, Diagnostic, Error, QueryRun, confine_file_path};
+use crate::{
+    Array, Diagnostic, Error, QueryRun, confine_file_path,
+    file_trace::{ImportTraceType, TraceError, Tracer},
+};
 
 pub struct File {
     run: Arc<dyn QueryRun>,
@@ -32,14 +34,7 @@ impl File {
 
     fn parse_file(&self) -> Result<serde_json::Value, Error> {
         let contents = self.path.read_to_string()?;
-        let (_, ast_json) = turbo_trace::parse_file(
-            &self.path,
-            &contents,
-            turbo_trace::ImportTraceType::All,
-            true,
-        )
-        .map_err(Error::Parse)?;
-        ast_json.ok_or_else(|| Error::Parse("AST serialization failed".to_string()))
+        crate::file_trace::parse_ast(&self.path, &contents).map_err(Error::Parse)
     }
 }
 
@@ -55,42 +50,42 @@ fn span_snippet(text: &str, span: &SourceSpan) -> Option<String> {
         .map(str::to_string)
 }
 
-impl From<turbo_trace::TraceError> for Diagnostic {
-    fn from(error: turbo_trace::TraceError) -> Self {
+impl From<TraceError> for Diagnostic {
+    fn from(error: TraceError) -> Self {
         let message = error.to_string();
         match error {
-            turbo_trace::TraceError::FileNotFound(file) => Diagnostic {
+            TraceError::FileNotFound(file) => Diagnostic {
                 message,
                 path: Some(file.to_string()),
                 ..Default::default()
             },
-            turbo_trace::TraceError::PathError(_) => Diagnostic {
+            TraceError::PathError(_) => Diagnostic {
                 message,
                 ..Default::default()
             },
-            turbo_trace::TraceError::RootFile(path) => Diagnostic {
+            TraceError::RootFile(path) => Diagnostic {
                 message,
                 path: Some(path.to_string()),
                 ..Default::default()
             },
-            turbo_trace::TraceError::ParseError(path, msg) => Diagnostic {
+            TraceError::ParseError(path, msg) => Diagnostic {
                 message: format!("failed to parse file: {msg}"),
                 path: Some(path.to_string()),
                 ..Default::default()
             },
-            turbo_trace::TraceError::GlobError(err) => Diagnostic {
+            TraceError::GlobError(err) => Diagnostic {
                 message: format!("failed to glob files: {err}"),
                 ..Default::default()
             },
-            turbo_trace::TraceError::InvalidTraceGlob(_) => Diagnostic {
+            TraceError::InvalidTraceGlob(_) => Diagnostic {
                 message,
                 ..Default::default()
             },
-            turbo_trace::TraceError::TaskJoinError(_) => Diagnostic {
+            TraceError::TaskJoinError(_) => Diagnostic {
                 message,
                 ..Default::default()
             },
-            turbo_trace::TraceError::Resolve {
+            TraceError::Resolve {
                 span,
                 text,
                 file_path,
@@ -120,7 +115,7 @@ struct TraceResult {
 
 impl TraceResult {
     fn new(
-        result: turbo_trace::TraceResult,
+        result: crate::file_trace::TraceResult,
         run: Arc<dyn QueryRun>,
         include_errors: bool,
     ) -> Result<Self, Error> {
@@ -153,12 +148,12 @@ pub enum ImportType {
     Values,
 }
 
-impl From<ImportType> for turbo_trace::ImportTraceType {
+impl From<ImportType> for ImportTraceType {
     fn from(import_type: ImportType) -> Self {
         match import_type {
-            ImportType::All => turbo_trace::ImportTraceType::All,
-            ImportType::Types => turbo_trace::ImportTraceType::Types,
-            ImportType::Values => turbo_trace::ImportTraceType::Values,
+            ImportType::All => ImportTraceType::All,
+            ImportType::Types => ImportTraceType::Types,
+            ImportType::Values => ImportTraceType::Values,
         }
     }
 }
@@ -270,10 +265,10 @@ impl File {
 
 #[cfg(test)]
 mod tests {
-    use turbo_trace::Tracer;
     use turbopath::AbsoluteSystemPath;
 
     use super::Diagnostic;
+    use crate::file_trace::Tracer;
 
     /// One line holding `imports` unresolved side-effect imports, and no other
     /// source.
