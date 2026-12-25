@@ -98,6 +98,34 @@ impl From<TaskNameValidateError> for Error {
     }
 }
 
+impl From<turborepo_turbo_json::AmbiguousExtends> for Error {
+    fn from(err: turborepo_turbo_json::AmbiguousExtends) -> Self {
+        Error::AmbiguousExtends {
+            workspace: err.workspace,
+            selector: err.selector,
+            choices: err.choices,
+        }
+    }
+}
+
+impl From<turborepo_turbo_json::ChainError<Error>> for Error {
+    fn from(err: turborepo_turbo_json::ChainError<Error>) -> Self {
+        use turborepo_turbo_json::ChainError;
+        match err {
+            ChainError::Load(err) => err,
+            ChainError::CyclicExtends(err) => Error::CyclicExtends(err),
+            ChainError::MissingTurboJsonExtends(err) => Error::MissingTurboJsonExtends(err),
+            ChainError::AmbiguousExtends(err) => (*err).into(),
+            ChainError::Validation { errors } => Error::Validation {
+                errors: errors
+                    .into_iter()
+                    .map(turborepo_config::Error::from)
+                    .collect(),
+            },
+        }
+    }
+}
+
 impl Error {
     /// Checks if the error is a missing turbo.json configuration error
     pub fn is_missing_turbo_json(&self) -> bool {

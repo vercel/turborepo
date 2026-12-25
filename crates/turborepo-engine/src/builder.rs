@@ -23,13 +23,13 @@ use turborepo_repository::{
     toolchain::{TaskIOEnvironment, ToolchainId},
 };
 use turborepo_task_id::{TaskId, TaskName};
-use turborepo_turbo_json::{FutureFlags, TurboJson, Validator};
+use turborepo_turbo_json::{ConfigResolver, FutureFlags, Validator};
 use turborepo_types::TaskDefinition;
 
 use crate::{
     BuilderError, Building, Built, Engine, MissingPackageFromTaskError,
     MissingRootTaskInTurboJsonError, MissingTaskError, TaskNode, TurboJsonLoader,
-    validate_task_name,
+    loader::ChainLoaderAdapter, validate_task_name,
 };
 
 mod definitions;
@@ -489,7 +489,11 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // Entry points are a floor for the final task count; doubling covers
         // dependency tasks in the common case so the maps allocate once.
         engine.reserve(traversal_queue.len() * 2);
-        let mut turbo_json_chain_cache: HashMap<PackageName, Vec<&TurboJson>> = HashMap::new();
+        let config_chains = ConfigResolver::new(
+            ChainLoaderAdapter(turbo_json_loader),
+            self.validator.clone(),
+        )
+        .with_package_graph(package_graph);
         let mut task_def_memo: HashMap<definitions::TaskDefMemoKey, TaskDefinition> =
             HashMap::new();
 
@@ -579,10 +583,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             }
 
             let mut task_definition = self.task_definition_cached(
-                turbo_json_loader,
+                &config_chains,
                 &task_id,
                 &task_id.as_non_workspace_task_name(),
-                &mut turbo_json_chain_cache,
                 &mut task_def_memo,
             )?;
 
