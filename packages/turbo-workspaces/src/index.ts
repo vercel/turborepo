@@ -9,7 +9,7 @@ import {
   getProjectFromDescription,
   projectFromRepoDescription
 } from "./project-from-description";
-import { MANAGERS } from "./managers";
+import { MANAGERS, MANAGER_SPECS } from "./managers";
 import type { Options, InstallArgs, Workspace, Project } from "./types";
 import type { ConvertErrorType } from "./errors";
 
@@ -44,6 +44,7 @@ export {
   getWorkspaceDetails,
   install,
   MANAGERS,
+  MANAGER_SPECS,
   getPackageManagerMeta,
   ConvertError,
   projectFromRepoDescription,
