@@ -99,11 +99,15 @@ future_flags! {
     /// marks a regular file as executable. On Windows, files are
     /// non-executable. Symlink permissions and other permission bits do not
     /// affect hashes.
+    ///
+    /// @defaultValue `false`
     hash_file_permissions => "hashFilePermissions",
 
     /// When using `outputLogs: "errors-only"`, show task hashes when tasks
     /// complete successfully. This provides visibility into which tasks are
     /// running without showing full output logs.
+    ///
+    /// @defaultValue `false`
     errors_only_show_hash => "errorsOnlyShowHash",
 
     /// Enable experimental OpenTelemetry exporter support.
@@ -111,12 +115,16 @@ future_flags! {
     /// When enabled, Turborepo will honor the `experimentalObservability`
     /// configuration block (if present) to send run summaries to an
     /// observability backend.
+    ///
+    /// @defaultValue `false`
     experimental_observability => "experimentalObservability",
 
     /// Enforce a minimum length of 32 bytes for
     /// `TURBO_REMOTE_CACHE_SIGNATURE_KEY` when `remoteCache.signature` is
     /// enabled. Short keys weaken the HMAC-SHA256 signature, making
     /// brute-force tag collision feasible.
+    ///
+    /// @defaultValue `false`
     longer_signature_key => "longerSignatureKey",
 
     /// Use task-level `inputs` globs to determine which tasks are affected by
@@ -127,28 +135,38 @@ future_flags! {
     /// dependents connected only by explicit task dependencies. `turbo prune`
     /// retains task dependency owners and their package dependencies, including
     /// across enabled toolchains, in addition to its package-based closure.
+    ///
+    /// @defaultValue `false`
     affected_using_task_inputs => "affectedUsingTaskInputs",
 
     /// When GitHub Actions reports a base branch that is not available as a
     /// local ref, fall back to `origin/<branch>`. This supports detached
     /// checkouts where only remote-tracking refs are present.
+    ///
+    /// @defaultValue `false`
     github_actions_remote_base_ref_fallback => "githubActionsRemoteBaseRefFallback",
 
     /// Use task-level `inputs` globs to determine which tasks to re-run when
     /// files change in `turbo watch`. When enabled, only tasks whose declared
     /// inputs match the changed files are re-executed, rather than re-running
     /// all tasks in changed packages.
+    ///
+    /// @defaultValue `false`
     watch_using_task_inputs => "watchUsingTaskInputs",
 
     /// Include files matching `globalDependencies` globs in the `turbo prune`
     /// output. Without this flag, `globalDependencies` entries are preserved in
     /// the pruned `turbo.json` but the actual files are not copied.
+    ///
+    /// @defaultValue `false`
     prune_includes_global_files => "pruneIncludesGlobalFiles",
 
     /// Resolve `--filter` at the task level instead of the package level.
     /// Git-range filters (e.g. `--filter=[main]`) will match against task
     /// `inputs` globs, and the `...` dependency/dependent syntax will
     /// traverse the task graph in addition to the package graph.
+    ///
+    /// @defaultValue `false`
     filter_using_tasks => "filterUsingTasks",
 
     /// Select requested task entrypoints according to whether the task resolves
@@ -156,14 +174,18 @@ future_flags! {
     /// packages without a command are not used as entrypoints. Tasks with no
     /// command anywhere remain available for graph-only orchestration, and
     /// missing tasks reached as dependencies remain in the Task Graph.
+    ///
+    /// @defaultValue `false`
     strict_task_entrypoint_selection => "strictTaskEntrypointSelection",
 
-    /// Move global configuration keys (like `globalDependencies`, `ui`,
-    /// `envMode`, etc.) under a top-level `global` key for clarity.
+    /// Move global configuration keys under a top-level `global` key.
     ///
-    /// When enabled, keys are renamed: `globalDependencies` becomes
-    /// `global.inputs`, `globalEnv` becomes `global.env`, and
-    /// `globalPassThroughEnv` becomes `global.passThroughEnv`.
+    /// When enabled, keys like `globalDependencies`, `globalEnv`, `ui`,
+    /// etc. must be placed inside the `global` block with new names:
+    /// `globalDependencies` becomes `inputs`, `globalEnv` becomes `env`,
+    /// and `globalPassThroughEnv` becomes `passThroughEnv`.
+    ///
+    /// @defaultValue `false`
     global_configuration => "globalConfiguration",
 
     /// Treat the crates of a Cargo workspace as Turborepo packages.
@@ -189,15 +211,25 @@ future_flags! {
     /// Task caching uses Cargo-derived inputs and caches entrypoint build
     /// deliverables. Library builds and formatting default to uncached. This
     /// feature is experimental.
+    ///
+    /// @defaultValue `false`
     experimental_cargo_workspaces => "experimentalCargoWorkspaces",
 
     /// Treat the members of a uv workspace as Turborepo packages.
     ///
     /// When enabled, Python packages are discovered from the root
-    /// `pyproject.toml`'s `[tool.uv.workspace]` members and participate in
-    /// the package graph, resolve in `--filter` expressions, and appear in
-    /// `turbo query`. uv is the only supported Python package manager. This
+    /// `pyproject.toml`'s `[tool.uv.workspace]` members and participate in the
+    /// package graph: they resolve in `--filter` expressions, propagate
+    /// `--affected`, and appear in `turbo query`. Buildable packages register
+    /// `build` (`uv build --package`), and all packages register `format` and
+    /// `check`. Direct pytest declarations register ownership-scoped `test`
+    /// tasks; the user-named workspace package registers workspace-wide
+    /// quality tasks. External dependencies hash from `uv.lock` per package,
+    /// and `turbo prune` produces a reachability-pruned `uv.lock` and root
+    /// `pyproject.toml`. uv is the only supported Python package manager. This
     /// feature is experimental.
+    ///
+    /// @defaultValue `false`
     experimental_python_workspaces => "experimentalPythonWorkspaces",
 
     /// Treat the modules listed in a `go.work` file as Turborepo packages.
@@ -206,6 +238,8 @@ future_flags! {
     /// `go.work` via the Go toolchain and participate in the package graph:
     /// they resolve in `--filter` expressions, propagate `--affected`, and
     /// appear in `turbo query`. This feature is experimental.
+    ///
+    /// @defaultValue `false`
     experimental_go_workspaces => "experimentalGoWorkspaces",
 
     /// Allow task definitions to declare the command they run via the
@@ -218,11 +252,13 @@ future_flags! {
 
     /// Opt into experimental setup features that are still in progress.
     ///
-    /// Setup invocation requires this flag; help is available without it.
-    /// The `turbo.lock` format is unstable. Only parsing and help are
-    /// implemented; provisioning, planning, and checking return a
-    /// diagnostic. Setup does not interpret `turbo.lock` or change run or
-    /// hash behavior.
+    /// All future setup surfaces must require this flag. Setup invocation
+    /// requires it; help is available without it. The `turbo.lock` format is
+    /// unstable. Only parsing and help are implemented; provisioning,
+    /// planning, and checking return a diagnostic. Setup does not interpret
+    /// `turbo.lock` or change run or hash behavior.
+    ///
+    /// @defaultValue `false`
     experimental_setup => "experimentalSetup",
 }
 
