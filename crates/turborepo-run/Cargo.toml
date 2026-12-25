@@ -74,6 +74,7 @@ turborepo-vercel-api = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
+turborepo-repository = { workspace = true, features = ["test-support"] }
 anyhow = { workspace = true, features = ["backtrace"] }
 biome_json_parser = { workspace = true }
 insta = { workspace = true }

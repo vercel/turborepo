@@ -15,7 +15,6 @@ use turbopath::{
 use turborepo_lockfiles::Lockfile;
 
 use crate::{
-    discovery::LocalPackageDiscoveryBuilder,
     external_resolution::{
         ExternalDeclarations, ExternalPackageIdentity, ExternalResolutionData,
         ExternalResolutionDomainId, ExternalResolutionGeneration, PackageExternalDeclarations,
@@ -625,7 +624,7 @@ impl PackageGraph {
     pub fn builder(
         repo_root: &AbsoluteSystemPath,
         root_package_json: PackageJson,
-    ) -> PackageGraphBuilder<'_, LocalPackageDiscoveryBuilder> {
+    ) -> PackageGraphBuilder<'_> {
         PackageGraphBuilder::new(repo_root, root_package_json)
     }
 
@@ -634,7 +633,7 @@ impl PackageGraph {
     pub fn builder_optional(
         repo_root: &AbsoluteSystemPath,
         root_package_json: Option<PackageJson>,
-    ) -> PackageGraphBuilder<'_, LocalPackageDiscoveryBuilder> {
+    ) -> PackageGraphBuilder<'_> {
         PackageGraphBuilder::new_optional(repo_root, root_package_json)
     }
 
@@ -2282,8 +2281,8 @@ mod test {
             AllPackageChangeReason, ChangeMapper, ChangedResolutionFile,
             GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
         },
-        discovery::PackageDiscovery,
         repo_files::RepoFiles,
+        test_support::StaticPackageDiscovery,
     };
 
     #[test]
@@ -2308,24 +2307,6 @@ mod test {
             toolchain: Some(&crate::toolchain::ToolchainId::JAVASCRIPT),
         };
         assert!(!javascript_view.is_package_json_scope());
-    }
-
-    struct MockDiscovery;
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<crate::discovery::DiscoveryResponse, crate::discovery::Error> {
-            Ok(crate::discovery::DiscoveryResponse {
-                package_manager: PackageManager::Npm,
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<crate::discovery::DiscoveryResponse, crate::discovery::Error> {
-            self.discover_packages().await
-        }
     }
 
     fn repo_root() -> std::path::PathBuf {
@@ -2394,7 +2375,7 @@ mod test {
         let root_package_json = PackageJson::load(&root.join_component("package.json")).unwrap();
         let builder = PackageGraph::builder(root, root_package_json)
             .with_package_manager(package_manager)
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(HashMap::from([
                 (
                     root.join_components(&["apps", "a", "package.json"]),
@@ -2649,7 +2630,7 @@ snapshots:
             PackageJson::load(&root.join_component("package.json")).unwrap(),
         )
         .with_package_manager(PackageManager::Pnpm9)
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["packages", "app", "package.json"]),
@@ -3253,7 +3234,7 @@ snapshots:
                 ..Default::default()
             },
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_single_package_mode(true)
         .build()
         .await
@@ -3277,7 +3258,7 @@ snapshots:
             )
             .unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
             map.insert(
@@ -3418,7 +3399,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
             map.insert(
@@ -3505,7 +3486,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["packages", "app", "package.json"]),
@@ -3573,7 +3554,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(package_jsons))
         .with_lockfile(Some(Box::new(MockLockfile {})))
         .build()
@@ -3625,7 +3606,7 @@ snapshots:
         let root_package = || PackageJson::from_value(json!({ "name": "root" })).unwrap();
 
         let resolved = PackageGraph::builder(&root, root_package())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_lockfile(Some(Box::new(MockLockfile {})))
             .build()
             .await
@@ -3660,7 +3641,7 @@ snapshots:
         );
 
         let unavailable = PackageGraph::builder(&root, root_package())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .build()
             .await
             .unwrap();
@@ -3817,7 +3798,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_contributor(Arc::new(FallbackDomainContributor {
             root: root.clone(),
             full: FullDomainData::Resolved,
@@ -3873,7 +3854,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_contributor(Arc::new(FallbackDomainContributor {
             root: root.clone(),
             full: FullDomainData::Unavailable("native-lockfile-invalid"),
@@ -3943,7 +3924,7 @@ snapshots:
                 &root,
                 PackageJson::from_value(json!({ "name": "root" })).unwrap(),
             )
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_contributor(Arc::new(FallbackDomainContributor {
                 root: root.clone(),
                 full: FullDomainData::Partial,
@@ -4019,7 +4000,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
             map.insert(
@@ -4099,7 +4080,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
             map.insert(
@@ -4154,7 +4135,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
             map.insert(
@@ -4209,7 +4190,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
             // Cycle 1: a -> b -> a
@@ -4278,7 +4259,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
             map.insert(
@@ -4311,7 +4292,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
             map.insert(
@@ -4349,7 +4330,7 @@ snapshots:
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
             map.insert(
@@ -4505,7 +4486,7 @@ version = "0.1.0"
                 PackageJson::from_value(json!({ "name": "root", "dependencies": { "a": "1" } }))
                     .unwrap(),
             )
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some({
                 let mut map = HashMap::new();
                 map.insert(
@@ -5157,7 +5138,7 @@ checksum = "reg-b-1.0.0"
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
             map.insert(
@@ -5215,7 +5196,7 @@ checksum = "reg-b-1.0.0"
         let root =
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
         let pkg_graph = PackageGraph::builder(&root, PackageJson::from_value(json!({})).unwrap())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .build()
             .await
             .unwrap();

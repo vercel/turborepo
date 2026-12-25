@@ -23,6 +23,7 @@ turborepo-types = { workspace = true }
 wax = { workspace = true }
 
 [dev-dependencies]
+turborepo-repository = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
 turborepo-errors = { workspace = true }
