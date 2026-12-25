@@ -124,8 +124,8 @@ fn test_task_tags_inheritance() {
                 turbo_json(json!({"extends": ["//", "shared-config"], "tasks": {"build": local}})),
             ),
         ]));
-        let tasks = TaskInheritanceResolver::new(&loader)
-            .resolve(&PackageName::from("app"))
+        let tasks = ConfigResolver::new(ChainLoaderAdapter(&loader), Validator::new())
+            .task_names(&PackageName::from("app"), &HashSet::new())
             .unwrap();
         assert!(tasks.contains(&TaskName::from("build")));
         let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
@@ -1779,9 +1779,9 @@ fn test_engine_multiple_workspaces_with_exclusions() {
     assert!(task_ids.contains("app2#build"), "Should have app2#build");
 }
 
-// Test cyclic extends with task exclusion doesn't cause issues
+// Test cyclic extends with task exclusion reports the cycle
 #[test]
-fn test_cyclic_extends_with_task_exclusion() {
+fn test_cyclic_extends_with_task_exclusion_errors() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
     let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
     let _package_graph = mock_package_graph(
@@ -1828,29 +1828,19 @@ fn test_cyclic_extends_with_task_exclusion() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // Should handle cycle gracefully even with task exclusion
     let mut tasks = HashSet::new();
     let mut visited = HashSet::new();
-    collect_tasks_from_extends_chain(
+    let err = collect_tasks_from_extends_chain(
         &loader,
         &PackageName::from("pkg-a"),
         &mut tasks,
         &mut visited,
     )
-    .unwrap();
-
-    // Should have build and custom-b, but NOT lint
+    .unwrap_err();
+    assert!(matches!(err, BuilderError::CyclicExtends(_)), "got {err:?}");
     assert!(
-        tasks.contains(&TaskName::from("build")),
-        "Should have build"
-    );
-    assert!(
-        tasks.contains(&TaskName::from("custom-b")),
-        "Should have custom-b from pkg-b"
-    );
-    assert!(
-        !tasks.contains(&TaskName::from("lint")),
-        "Should NOT have lint - excluded"
+        err.to_string().contains("pkg-a -> pkg-b -> pkg-a"),
+        "cycle diagnostic should show the cycle: {err}"
     );
 }
 

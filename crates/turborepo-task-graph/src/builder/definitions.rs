@@ -9,15 +9,15 @@ use turborepo_repository::{
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{
     ConfigResolver, HasConfigBeyondExtends, ProcessedCommand, RawTaskDefinition, TaskConfig,
-    TurboJson,
+    TaskLookup, TurboJson, Validator,
 };
 use turborepo_types::{TaskArgs, TaskCommandOverride, TaskDefinition};
 use wax::Program;
 
-use super::{EngineBuilder, inheritance::resolve_extends};
+use super::EngineBuilder;
 use crate::{
-    BuilderError, MissingPackageTaskError, MissingRootTaskInTurboJsonError, TaskDefinitionResult,
-    TurboJsonLoader, loader::ChainLoaderAdapter,
+    BuilderError, MissingPackageTaskError, MissingRootTaskInTurboJsonError, TurboJsonLoader,
+    loader::ChainLoaderAdapter,
 };
 
 /// Memo key for resolved task definitions: the turbo.json chain (by
@@ -144,15 +144,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         task_name: &TaskName<'static>,
         task_id: &TaskId,
     ) -> Result<bool, BuilderError> {
-        let result = Self::has_task_definition_in_run_inner(
-            loader,
-            workspace,
-            None,
-            !task_name.is_package_task() || workspace.as_str() == task_id.package(),
-            &TaskKeys::new(task_id, None),
-            &mut HashSet::new(),
-        )?;
-        Ok(result.has_definition())
+        let resolver = ConfigResolver::new(ChainLoaderAdapter(loader), Validator::new());
+        let lookup = resolver.lookup(workspace, task_name, task_id)?;
+        Ok(lookup.is_defined())
     }
 
     pub(super) fn has_task_definition_or_registered(
@@ -163,109 +157,16 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         task_id: &TaskId,
     ) -> Result<bool, BuilderError> {
         let package = PackageName::from(task_id.package());
-        let selectors = package_graph.package_selectors(&package);
-        let result = Self::has_task_definition_in_run_inner(
-            loader,
-            workspace,
-            Some(package_graph),
-            !task_name.is_package_task() || workspace == &package,
-            &TaskKeys::new(task_id, selectors.as_ref()),
-            &mut HashSet::new(),
-        )?;
-        if result.has_definition() || result.is_excluded() {
-            return Ok(result.has_definition());
+        let resolver = ConfigResolver::new(ChainLoaderAdapter(loader), Validator::new())
+            .with_package_graph(package_graph);
+        let lookup = resolver.lookup(workspace, task_name, task_id)?;
+        if lookup != TaskLookup::NotFound {
+            return Ok(lookup.is_defined());
         }
 
         Ok(package_graph
             .package_task_context(&package)
             .is_some_and(|context| context.native_tasks().registers(task_id.task())))
-    }
-
-    fn has_task_definition_in_run_inner(
-        loader: &L,
-        workspace: &PackageName,
-        graph: Option<&PackageGraph>,
-        check_base_task: bool,
-        keys: &TaskKeys,
-        visited: &mut HashSet<PackageName>,
-    ) -> Result<TaskDefinitionResult, BuilderError> {
-        // Avoid infinite loops from cyclic extends
-        if visited.contains(workspace) {
-            return Ok(TaskDefinitionResult::not_found());
-        }
-        visited.insert(workspace.clone());
-
-        let turbo_json = loader.load(workspace).map_or_else(
-            |err| {
-                if err.is_no_turbo_json() && !matches!(workspace, PackageName::Root) {
-                    Ok(None)
-                } else {
-                    Err(err)
-                }
-            },
-            |turbo_json| Ok(Some(turbo_json)),
-        )?;
-
-        let Some(turbo_json) = turbo_json else {
-            // If there was no turbo.json in the workspace, fallback to the root turbo.json
-            return Self::has_task_definition_in_run_inner(
-                loader,
-                &PackageName::Root,
-                graph,
-                check_base_task,
-                keys,
-                visited,
-            );
-        };
-
-        // A package-qualified request can inherit an unscoped task from
-        // every config in its own chain, but not from unrelated repo probes.
-        let check_base_task = check_base_task || matches!(workspace, PackageName::Root);
-        if let Some((definition, _)) = keys.matches(turbo_json, check_base_task).next_back() {
-            return Ok(if is_exclusion(definition) {
-                TaskDefinitionResult::excluded()
-            } else {
-                TaskDefinitionResult::found()
-            });
-        }
-
-        // Check the extends chain for the task definition
-        // Track if any package in the chain excluded this task
-        for extend in turbo_json.extends.as_inner().iter() {
-            let extend_package = resolve_extends(graph, workspace, extend)?;
-            let result = Self::has_task_definition_in_run_inner(
-                loader,
-                &extend_package,
-                graph,
-                check_base_task,
-                keys,
-                visited,
-            )?;
-            // If any package in the chain excluded this task, propagate that exclusion
-            if result.is_excluded() {
-                return Ok(TaskDefinitionResult::excluded());
-            }
-            if result.has_definition() {
-                return Ok(TaskDefinitionResult::found());
-            }
-        }
-
-        // This fallback only applies when there's no explicit `extends` field.
-        // If `extends` is present (even if it only contains non-root packages),
-        // we don't implicitly fall back to root since the validator ensures
-        // the extends chain will eventually reach root.
-        if turbo_json.extends.is_empty() && !matches!(workspace, PackageName::Root) {
-            return Self::has_task_definition_in_run_inner(
-                loader,
-                &PackageName::Root,
-                graph,
-                check_base_task,
-                keys,
-                visited,
-            );
-        }
-
-        Ok(TaskDefinitionResult::not_found())
     }
 
     /// Resolves the merged `TaskDefinition` for a task, caching the turbo.json

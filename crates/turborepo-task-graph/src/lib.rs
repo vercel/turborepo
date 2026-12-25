@@ -28,7 +28,7 @@ use std::{
 };
 
 pub use affected::{AffectednessError, match_tasks_against_changed_files};
-pub use builder::{EngineBuilder, TaskInheritanceResolver, ValidationMode};
+pub use builder::EngineBuilder;
 pub use builder_error::Error as BuilderError;
 pub use builder_errors::{
     CyclicExtends, InvalidTaskNameError, MissingPackageFromTaskError, MissingPackageTaskError,
@@ -50,7 +50,7 @@ use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::PackageName;
 use turborepo_task_id::TaskId;
 use turborepo_types::{EngineInfo, TaskDefinition};
-pub use validate::{TaskDefinitionResult, validate_task_name};
+pub use validate::validate_task_name;
 pub use validate_engine::{ValidateError, task_has_command, task_participates};
 
 /// Trait for types that provide task definition information needed by the
