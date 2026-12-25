@@ -166,7 +166,7 @@ fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
             tasks: vec!["build".into()],
             ..Default::default()
         },
-        turborepo_config::ConfigurationOptions::default(),
+        turborepo_config::ResolvedConfig::default(),
         Ambient::default(),
     )
     .unwrap();
