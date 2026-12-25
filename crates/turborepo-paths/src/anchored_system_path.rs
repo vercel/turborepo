@@ -14,6 +14,7 @@ fn clean_utf8_path(path: Utf8PathBuf) -> Utf8PathBuf {
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Hash)]
+#[repr(transparent)]
 #[serde(transparent)]
 pub struct AnchoredSystemPath(Utf8Path);
 

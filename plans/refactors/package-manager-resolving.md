@@ -12,11 +12,11 @@ passes the result to later phases.
 `crates/turborepo-repository/src/package_manager/javascript.rs`. It is a
 copyable value with three fields:
 
-| Field | Type | Question |
-| --- | --- | --- |
-| `family` | `Family` | Which binary to run |
-| `lockfile_format` | `LockfileFormat` | Which lockfile to read, parse, and prune |
-| `workspace_source` | `WorkspaceSource` | Where the workspaces are listed |
+| Field              | Type              | Question                                 |
+| ------------------ | ----------------- | ---------------------------------------- |
+| `family`           | `Family`          | Which binary to run                      |
+| `lockfile_format`  | `LockfileFormat`  | Which lockfile to read, parse, and prune |
+| `workspace_source` | `WorkspaceSource` | Where the workspaces are listed          |
 
 `JsPackageManager::new(family, lockfile_format)` derives the workspace source
 from the other two fields. Convenience constructors cover the native managers:
@@ -65,15 +65,15 @@ to that read.
 The first candidate that exists supplies the workspace globs. The source is
 derived from `Family` and `LockfileFormat` by `WorkspaceSource::for_manager`.
 
-| Manager | Candidate files in order |
-| --- | --- |
-| `Npm`, `Yarn`, `Bun` | `package.json` |
-| `Pnpm` | `pnpm-workspace.yaml` |
-| `Vlt` | `vlt.json`, `package.json`, then `pnpm-workspace.yaml`, in vlt's shapes |
-| `Nub` with a pnpm lockfile | `pnpm-workspace.yaml`, then `package.json` |
-| `Nub` with another lockfile | `package.json` |
-| `Aube` with a pnpm lockfile | `aube-workspace.yaml`, `pnpm-workspace.yaml`, then `package.json` |
-| `Aube` with another lockfile | `aube-workspace.yaml`, then `package.json` |
+| Manager                      | Candidate files in order                                                |
+| ---------------------------- | ----------------------------------------------------------------------- |
+| `Npm`, `Yarn`, `Bun`         | `package.json`                                                          |
+| `Pnpm`                       | `pnpm-workspace.yaml`                                                   |
+| `Vlt`                        | `vlt.json`, `package.json`, then `pnpm-workspace.yaml`, in vlt's shapes |
+| `Nub` with a pnpm lockfile   | `pnpm-workspace.yaml`, then `package.json`                              |
+| `Nub` with another lockfile  | `package.json`                                                          |
+| `Aube` with a pnpm lockfile  | `aube-workspace.yaml`, `pnpm-workspace.yaml`, then `package.json`       |
+| `Aube` with another lockfile | `aube-workspace.yaml`, then `package.json`                              |
 
 The methods derive every workspace query from that one list:
 
@@ -145,24 +145,24 @@ files.
 
 `PackageManagerFallback` is the single policy owner for declaration handling:
 
-| Policy | Behavior |
-| --- | --- |
-| `DeclarationOnly` | Use the declaration only. Any declaration error returns. |
-| `InvalidDeclaration` | A malformed legacy `packageManager` declaration or invalid version falls back to lockfile detection. A missing declaration or invalid `devEngines.packageManager` declaration stays an error. |
-| `Detect` | Any declaration error falls back to lockfile detection. A detection error surfaces. |
+| Policy                     | Behavior                                                                                                                                                                                                    |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DeclarationOnly`          | Use the declaration only. Any declaration error returns.                                                                                                                                                    |
+| `InvalidDeclaration`       | A malformed legacy `packageManager` declaration or invalid version falls back to lockfile detection. A missing declaration or invalid `devEngines.packageManager` declaration stays an error.               |
+| `Detect`                   | Any declaration error falls back to lockfile detection. A detection error surfaces.                                                                                                                         |
 | `DetectKeepingDeclaration` | Any declaration error falls back to lockfile detection. When detection also fails, keep the declaration error, except for a declaration whose own fallback already failed and surfaced its detection error. |
-| `DetectOrNpm` | Any declaration error falls back to lockfile detection, then to npm. |
+| `DetectOrNpm`              | Any declaration error falls back to lockfile detection, then to npm.                                                                                                                                        |
 
 The callers choose the policy explicitly:
 
-| Caller | Policy |
-| --- | --- |
-| Root observation (`JavaScriptBootstrap::observe`) | `InvalidDeclaration` |
-| Local package discovery | `Detect` when a missing manager is allowed, otherwise `DeclarationOnly` |
-| Package graph construction | `DeclarationOnly` |
-| `turbo info` | `InvalidDeclaration` |
-| `turbo generate` | `DetectOrNpm` |
-| Shim download | `DetectOrNpm` |
+| Caller                                            | Policy                                                                  |
+| ------------------------------------------------- | ----------------------------------------------------------------------- |
+| Root observation (`JavaScriptBootstrap::observe`) | `InvalidDeclaration`                                                    |
+| Local package discovery                           | `Detect` when a missing manager is allowed, otherwise `DeclarationOnly` |
+| Package graph construction                        | `DeclarationOnly`                                                       |
+| `turbo info`                                      | `InvalidDeclaration`                                                    |
+| `turbo generate`                                  | `DetectOrNpm`                                                           |
+| Shim download                                     | `DetectOrNpm`                                                           |
 
 The legacy helpers (`get_package_manager`, `read_or_detect_package_manager`, and
 `detect_package_manager`) use the same declaration parser and detection code.
