@@ -313,7 +313,7 @@ impl<'a> PackageGraphBuilder<'a> {
     }
 
     pub fn with_package_manager(mut self, package_manager: JsPackageManager) -> Self {
-        self.package_manager = Some(package_manager.clone());
+        self.package_manager = Some(package_manager);
         if let PackageDiscoveryStrategy::Local(builder) = &mut self.package_discovery {
             builder.with_package_manager(Some(package_manager));
         }
@@ -4596,7 +4596,7 @@ mod test {
             (JsPackageManager::berry(), JsPackageManager::yarn(), "yarn"),
         ] {
             let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-                .with_package_manager(authoritative.clone())
+                .with_package_manager(authoritative)
                 .with_package_discovery(StaticPackageDiscovery::empty(discovered))
                 .build()
                 .await
