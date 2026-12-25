@@ -32,7 +32,8 @@ fn setup_microfrontends_repo(dir: &Path) {
 }
 
 fn run_get_mfe_port(app_dir: &Path, env: &[(&str, &str)]) -> std::process::Output {
-    let mut command = turbo_command(app_dir);
+    let app_dir = app_dir.canonicalize().expect("canonical app directory");
+    let mut command = turbo_command(&app_dir);
     command.args(["--skip-infer", "--cwd", "../..", "get-mfe-port"]);
     for (key, value) in env {
         command.env(key, value);

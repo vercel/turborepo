@@ -54,17 +54,8 @@ fn package_for_directory(
     repo_root: &AbsoluteSystemPath,
     cwd: &AbsoluteSystemPath,
 ) -> Result<String, PortResolutionError> {
-    // Windows temporary directories and `--cwd` can use different spellings of
-    // the same checkout (short names, verbatim prefixes). Compare canonical
-    // roots so the current directory anchors into the package graph.
-    let repo_root = repo_root
-        .to_realpath()
-        .map_err(|_| PortResolutionError::NoPackageJson)?;
-    let cwd = cwd
-        .to_realpath()
-        .map_err(|_| PortResolutionError::NoPackageJson)?;
     let cwd = repo_root
-        .anchor(&cwd)
+        .anchor(cwd)
         .map_err(|_| PortResolutionError::NoPackageJson)?;
     let owner = package_graph
         .node_views()
