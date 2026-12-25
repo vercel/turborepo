@@ -1280,6 +1280,100 @@ mod tests {
         assert_eq!(depends_on.value.len(), 2);
     }
 
+    #[test_case("env" ; "env")]
+    #[test_case("passThroughEnv" ; "passThroughEnv")]
+    fn test_task_env_lists_reject_pipeline_delimiter(field: &str) {
+        let json = format!(r#"{{"tasks":{{"build":{{"{field}":["API_KEY","$SECRET"]}}}}}}"#);
+        let raw = crate::RawRootTurboJson::parse(&json, "turbo.json").unwrap();
+        let task = raw
+            .tasks
+            .unwrap()
+            .0
+            .into_iter()
+            .next()
+            .unwrap()
+            .1
+            .into_inner();
+        let err = TaskConfig::from_raw(task, &FutureFlags::default()).unwrap_err();
+        let Error::InvalidEnvPrefix(err) = err else {
+            panic!("expected InvalidEnvPrefix, got: {err:?}");
+        };
+        assert_eq!(err.key, field);
+        assert_eq!(err.value, "$SECRET");
+        let span = err.span.expect("span");
+        assert_eq!(
+            &err.text.inner()[span.offset()..span.offset() + span.len()],
+            "\"$SECRET\""
+        );
+        assert_eq!(err.text.name(), "turbo.json");
+    }
+
+    #[test]
+    fn test_task_config_parses_valid_with_and_rejects_topological_prefix() {
+        let json = r#"{
+            "tasks": {
+                "dev": {
+                    "with": ["api#serve", "$TURBO_EXTENDS$", "web#dev"]
+                }
+            }
+        }"#;
+        let raw = crate::RawRootTurboJson::parse(json, "turbo.json").unwrap();
+        let task = raw
+            .tasks
+            .unwrap()
+            .0
+            .into_iter()
+            .next()
+            .unwrap()
+            .1
+            .into_inner();
+        let config = TaskConfig::from_raw(task, &FutureFlags::default()).unwrap();
+        let with = config.with.unwrap();
+        assert!(with.extends);
+        assert_eq!(
+            with.value
+                .iter()
+                .map(|task| task.as_inner().to_string())
+                .collect::<Vec<_>>(),
+            vec!["api#serve".to_string(), "web#dev".to_string()]
+        );
+
+        let invalid = r#"{"tasks":{"dev":{"with":["^build"]}}}"#;
+        let raw = crate::RawRootTurboJson::parse(invalid, "turbo.json").unwrap();
+        let task = raw
+            .tasks
+            .unwrap()
+            .0
+            .into_iter()
+            .next()
+            .unwrap()
+            .1
+            .into_inner();
+        let err = TaskConfig::from_raw(task, &FutureFlags::default()).unwrap_err();
+        let Error::InvalidTaskWith {
+            span: Some(span),
+            text,
+        } = err
+        else {
+            panic!("expected InvalidTaskWith with a span, got: {err:?}");
+        };
+        let labeled = &text.inner()[span.offset()..span.offset() + span.len()];
+        assert_eq!(labeled, "\"^build\"");
+        assert_eq!(text.name(), "turbo.json");
+
+        let report = miette::Report::new(Error::InvalidTaskWith {
+            span: Some(span),
+            text,
+        });
+        let mut rendered = String::new();
+        miette::NarratableReportHandler::new()
+            .render_report(&mut rendered, report.as_ref())
+            .unwrap();
+        assert!(rendered.contains("`with` cannot use dependency relationships."));
+        assert!(rendered.contains("\"^build\""));
+        assert!(rendered.contains("snippet line 1"));
+    }
+
     #[test]
     fn test_task_config_parses_valid_values_and_rejects_invalid_env() {
         let json = r#"{

@@ -370,17 +370,6 @@ pub enum Error {
     // Root-only field errors
     // ============================================================
     #[error(
-        "The \"futureFlags\" key can only be used in the root turbo.json. Please remove it from \
-         Package Configurations."
-    )]
-    FutureFlagsInPackage {
-        #[label("futureFlags key found here")]
-        span: Option<SourceSpan>,
-        #[source_code]
-        text: NamedSource<String>,
-    },
-
-    #[error(
         "The \"setup\" key can only be used in the root turbo.json. Please remove it from Package \
          Configurations."
     )]

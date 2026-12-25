@@ -744,6 +744,19 @@ mod tests {
     }
 
     #[test]
+    fn test_future_flags_is_root_only() {
+        let json = r#"{"extends":["//"],"futureFlags":{"experimentalSetup":true}}"#;
+        let err = RawPackageTurboJson::parse(json, "packages/web/turbo.json").unwrap_err();
+        let report = miette::Report::new(err);
+        let mut msg = String::new();
+        miette::NarratableReportHandler::new()
+            .render_report(&mut msg, report.as_ref())
+            .unwrap();
+        assert!(msg.contains("Found an unknown key `futureFlags`"), "{msg}");
+        assert!(msg.contains("packages/web/turbo.json"), "{msg}");
+    }
+
+    #[test]
     fn test_experimental_setup_enables_setup_configuration() {
         let json = r#"{"futureFlags":{"experimentalSetup":true},"setup":{}}"#;
         let raw = RawRootTurboJson::parse(json, "turbo.json").unwrap();

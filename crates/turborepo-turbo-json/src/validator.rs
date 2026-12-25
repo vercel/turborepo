@@ -23,12 +23,10 @@ pub const TOPOLOGICAL_PIPELINE_DELIMITER: &str = "^";
 pub type TurboJSONValidation = fn(&Validator, &TurboJson) -> Vec<Error>;
 
 const ROOT_VALIDATIONS: &[TurboJSONValidation] = &[
-    validate_with_has_no_topo,
     validate_no_task_extends_in_root,
     validate_root_command_positions,
 ];
 const PACKAGE_VALIDATIONS: &[TurboJSONValidation] = &[
-    validate_with_has_no_topo,
     validate_no_package_task_syntax,
     validate_extends,
     validate_package_command_positions,
@@ -177,28 +175,6 @@ pub fn validate_extends(_validator: &Validator, turbo_json: &TurboJson) -> Vec<E
         }];
     }
     vec![]
-}
-
-/// Validates that the `with` field does not contain topological dependencies
-///
-/// The `with` field is used to specify sibling tasks that should run alongside
-/// the current task. It cannot use the "^" prefix which denotes topological
-/// (dependency) relationships.
-pub fn validate_with_has_no_topo(_validator: &Validator, turbo_json: &TurboJson) -> Vec<Error> {
-    turbo_json
-        .tasks
-        .values()
-        .flat_map(|definition| {
-            definition.with.iter().flatten().filter_map(|with_task| {
-                if with_task.starts_with(TOPOLOGICAL_PIPELINE_DELIMITER) {
-                    let (span, text) = with_task.span_and_text("turbo.json");
-                    Some(Error::InvalidTaskWith { span, text })
-                } else {
-                    None
-                }
-            })
-        })
-        .collect()
 }
 
 /// Validates that task-level `extends` is not used in root turbo.json
