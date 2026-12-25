@@ -29,9 +29,7 @@ use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use crate::{
     recognizers::util::add_glob,
     registry::{Recognition, RecognizeCx, Recognizer},
-    sources::{
-        DiscoveredTask, SourceCx, TaskSource, read_json, taskfile::repo_rel, turbo::parse_jsonc,
-    },
+    sources::{DiscoveredTask, SourceCx, TaskSource, read_json, taskfile::repo_rel},
     spec::{Command, EntryLang, Output, OutputKind, TaskId, TaskRef, TaskSpec},
 };
 
@@ -87,7 +85,7 @@ fn strs(v: Option<&Value>) -> Vec<String> {
 /// Reads `nx.json` at `root`.
 pub fn read_nx_json(fs: &Fsx, root: &Path) -> Option<Value> {
     let s = fs.read_to_string(root.join("nx.json")).ok()?;
-    parse_jsonc(&s)
+    turborepo_trace_core::jsonc::parse(&s)
 }
 
 /// Loads the project rooted at `dir` (`project.json`, else `package.json` with
@@ -111,7 +109,7 @@ pub fn load_project(fs: &Fsx, dir: &Path) -> Option<Project> {
         .unwrap_or_else(|| ".".into());
     let project_json = dir.join("project.json");
     if let Ok(s) = fs.read_to_string(&project_json) {
-        let j = parse_jsonc(&s).unwrap_or(Value::Null);
+        let j = turborepo_trace_core::jsonc::parse(&s).unwrap_or(Value::Null);
         // A package.json `nx` key adds to project.json.
         let mut targets = obj(pj
             .as_ref()

@@ -379,6 +379,7 @@ mod tests {
                 crate::workspace::ListedMembers {
                     js: turborepo_trace_testkit::declared_workspace_dirs(&r),
                     cargo: None,
+                    model: turborepo_trace_testkit::repo_model(&r),
                 },
             )),
             ..Default::default()

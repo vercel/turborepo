@@ -29,6 +29,8 @@ use std::{
     path::Path,
 };
 
+use turborepo_trace_core::repo::Model;
+
 /// One first-party package.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageDef {
@@ -182,6 +184,11 @@ impl Workspace {
 /// (Turborepo's package graph) supplies the JavaScript members through this
 /// trait.
 pub trait WorkspaceMembers: Send + Sync + std::fmt::Debug {
+    /// The host's repository configuration model, if it supplies one.
+    fn model(&self) -> Model {
+        Model::default()
+    }
+
     /// Cargo task owners from the host's package graph, if available. Other
     /// manifests still define package boundaries for source analysis.
     fn cargo_members(&self) -> Option<&BTreeSet<String>> {
@@ -206,9 +213,15 @@ pub struct ListedMembers {
     pub js: Vec<String>,
     /// Native Cargo task owners (repository-relative, `.` for the root).
     pub cargo: Option<BTreeSet<String>>,
+    /// The host's repository configuration model.
+    pub model: Model,
 }
 
 impl WorkspaceMembers for ListedMembers {
+    fn model(&self) -> Model {
+        self.model.clone()
+    }
+
     fn cargo_members(&self) -> Option<&BTreeSet<String>> {
         self.cargo.as_ref()
     }
@@ -320,6 +333,7 @@ mod tests {
         ListedMembers {
             js: js.iter().map(|s| (*s).to_owned()).collect(),
             cargo: None,
+            model: Model::default(),
         }
     }
 

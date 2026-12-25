@@ -398,6 +398,10 @@ pub mod graph {
         struct FixtureMembers;
 
         impl WorkspaceMembers for FixtureMembers {
+            fn model(&self) -> turborepo_trace_core::repo::Model {
+                turborepo_trace_core::repo::Model::new(turborepo_trace::DiskModel::default())
+            }
+
             fn js_members(
                 &self,
                 root: &std::path::Path,

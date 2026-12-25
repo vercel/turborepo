@@ -77,6 +77,7 @@ impl TaskGraph {
         repo: &Path,
         ws: &Workspace,
         manifests: &crate::smallfiles::SmallFiles,
+        model: turborepo_trace_core::repo::Model,
     ) -> Self {
         // Unrecorded: each package's own manifest is part of its key, and what other
         // manifests contribute to task resolution is keyed explicitly (dependency
@@ -85,8 +86,9 @@ impl TaskGraph {
         let read = |p: &Path| -> Option<serde_json::Value> {
             serde_json::from_slice(&manifests.read(p)?).ok()
         };
-        let ws =
+        let mut ws =
             TaskWorkspace::from_roots_with(repo, ws.packages.iter().map(|p| p.root.clone()), &read);
+        ws.model = model;
         let mut by_name = HashMap::new();
         for (i, p) in ws.packages.iter().enumerate() {
             if let Some(n) = &p.name {
