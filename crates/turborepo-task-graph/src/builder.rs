@@ -753,7 +753,11 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // once the graph is complete; the run builder rebuilds after satisfying
         // these demands.
         if owners.is_empty() {
-            resolve_dependency_outputs_inputs(&mut engine, package_graph)?;
+            resolve_dependency_outputs_inputs(
+                &mut engine,
+                package_graph,
+                self.ignore_package_dependencies,
+            )?;
         }
         Ok(BuiltWithDemands {
             engine,
@@ -816,6 +820,7 @@ fn resolve_task_references(graph: &PackageGraph, tasks: &mut Vec<Spanned<TaskNam
 fn resolve_dependency_outputs_inputs(
     engine: &mut TaskGraph<Built, TaskDefinition>,
     graph: &PackageGraph,
+    ignore_package_dependencies: bool,
 ) -> Result<(), BuilderError> {
     let mut updates = Vec::new();
     for task_id in engine.task_ids() {
@@ -850,7 +855,13 @@ fn resolve_dependency_outputs_inputs(
                     selected.extend(matches);
                 }
                 if !matched
-                    && !selector_allows_empty_match(engine, task_id, task_definition, selector)
+                    && !selector_allows_empty_match(
+                        engine,
+                        task_id,
+                        task_definition,
+                        selector,
+                        ignore_package_dependencies,
+                    )
                 {
                     return Err(structured_input_error(format!(
                         "does not match any eligible dependency task node for this task: \
@@ -914,12 +925,13 @@ fn selector_allows_empty_match(
     task_id: &TaskId,
     task_definition: &TaskDefinition,
     selector: &str,
+    ignore_package_dependencies: bool,
 ) -> bool {
     let has_dependency_tasks = engine
         .dependencies(task_id)
         .is_some_and(|deps| deps.iter().any(|node| matches!(node, TaskNode::Task(_))));
 
-    if has_dependency_tasks {
+    if has_dependency_tasks && !ignore_package_dependencies {
         return false;
     }
 
