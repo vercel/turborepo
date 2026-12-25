@@ -23,9 +23,9 @@ use turborepo_watch::WatchClient;
 use crate::{
     cli::error::print_potential_tasks,
     commands::{
-        ConfigCtx, RunCtx, bin, boundaries, config, daemon, docs, exec, generate, get_mfe_port,
-        hook, info, link, login, logout, ls, managed, prune, query, run, setup, telemetry, trace,
-        unlink,
+        ConfigCtx, RunCtx, bin, boundaries, config, daemon, devtools, docs, exec, generate,
+        get_mfe_port, hook, info, link, login, logout, ls, managed, prune, query, run, setup,
+        telemetry, trace, unlink,
     },
     env::Env,
     get_version,
@@ -52,9 +52,7 @@ pub use args::{
     TraceAffectedArgs, TraceCommand, TraceWhyArgs, Verbosity,
 };
 pub(crate) use command::{CliCommand, dispatch};
-pub(crate) use configuration::{
-    resolve_configuration_from_args, resolve_configuration_from_args_and_root,
-};
+pub(crate) use configuration::resolve_configuration_from_args_and_root;
 
 fn exit_with_heap_profile(code: i32) -> ! {
     #[cfg(feature = "heap-dhat")]
@@ -739,12 +737,16 @@ async fn dispatch_command(
             .await
         }
         Command::Devtools { port, no_open } => {
-            let event = CommandEventBuilder::new("devtools").with_parent(root_telemetry);
-            event.track_call();
-
-            crate::commands::devtools::run(repo_root, cli_args.clone(), *port, *no_open, env)
-                .await?;
-            Ok(0)
+            dispatch(
+                devtools::Devtools {
+                    port: *port,
+                    no_open: *no_open,
+                    args: cli_args.clone(),
+                },
+                root_telemetry,
+                || config_ctx(cli_args, repo_root, version, color_config, env, resolved),
+            )
+            .await
         }
         Command::Docs {
             query,
@@ -1081,10 +1083,6 @@ async fn dispatch_command(
                 }
             }
             client.shutdown().await;
-            if let Some(path) = logger.stderr_redirect_path() {
-                logger.restore_stderr();
-                turborepo_stdio::stdoutln!("Verbose logs written to {path}");
-            }
             Ok(0)
         }
         Command::Prune {
