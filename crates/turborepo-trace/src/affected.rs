@@ -1736,6 +1736,173 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     })
 }
 
+/// What the select stage reads.
+struct SelectInput<'a, 'e, 'g> {
+    root: &'a Path,
+    graph: &'a Graph,
+    engine: &'a Engine<'e, View<'g>>,
+    report: &'a turborepo_trace_graph::AffectedReport,
+    entries: &'a Entries,
+    task_entries: &'a NodeSet,
+    changes: &'a [Change],
+    eval_opts: &'a AffectedOptions,
+    alone: crate::witness::Alone,
+    policy: Policy,
+    why: bool,
+    format: AffectedFormat,
+    mode: Option<crate::selection::Mode>,
+    since_given: Option<&'a str>,
+    since: Option<&'a str>,
+    merge_bases: &'a [String],
+    entry_specs: &'a [String],
+    entries_opt: &'a [String],
+    entries_from: &'a [String],
+    tests: &'a [String],
+    explain: &'a [String],
+    not_tests: &'a [String],
+    run_all_if_changed: &'a [String],
+    full_package: &'a [String],
+}
+
+/// What the select stage produces.
+struct SelectOutput<'a> {
+    alone: crate::witness::Alone,
+    missing_verdict: Option<Verdict>,
+    affected: Vec<&'a str>,
+    unknown: Vec<&'a str>,
+    n_aff: usize,
+    n_unk: usize,
+    unknown_tests: NodeSet,
+    selection_entries: NodeSet,
+    document: Option<crate::selection::Document>,
+}
+
+/// The select stage: the verdicts, counts, entry lists, and selection document
+/// built from the evaluated report.
+fn select<'a, 'e, 'g>(input: SelectInput<'a, 'e, 'g>) -> Result<SelectOutput<'a>> {
+    let SelectInput {
+        root,
+        graph: g,
+        engine,
+        report,
+        entries,
+        task_entries,
+        changes,
+        eval_opts,
+        mut alone,
+        policy,
+        why,
+        format,
+        mode,
+        since_given,
+        since,
+        merge_bases,
+        entry_specs,
+        entries_opt,
+        entries_from,
+        tests,
+        explain,
+        not_tests,
+        run_all_if_changed,
+        full_package,
+    } = input;
+    // For `why`: the selection without a change, which holds whatever changes.
+    alone.no_change(|| {
+        let none = ChangeSet::new();
+        crate::barrel::evaluate(
+            engine,
+            root,
+            &none,
+            &entries.set,
+            eval_opts,
+            None,
+            None,
+            None,
+        )
+        .report
+    });
+    // Entries that exist but are not in the graph cannot be cleared.
+    let missing_verdict = match policy {
+        Policy::Affected => Some(Verdict::Affected),
+        Policy::Unknown => Some(Verdict::Unknown),
+        Policy::Ignore => None,
+    };
+    let affected: Vec<&str> = report
+        .with_verdict(Verdict::Affected)
+        .map(|e| g.path(e.entry))
+        .collect();
+    let unknown: Vec<&str> = report
+        .with_verdict(Verdict::Unknown)
+        .map(|e| g.path(e.entry))
+        .collect();
+    let (mut n_aff, mut n_unk) = (affected.len(), unknown.len());
+    match missing_verdict {
+        Some(Verdict::Affected) => n_aff += entries.missing.len(),
+        Some(Verdict::Unknown) => n_unk += entries.missing.len(),
+        _ => {}
+    }
+    // `--explain` and `why` make the files they name entries. The selection, which
+    // runs without them, lists a file that looks like a test and is no entry as
+    // an unknown test: it always runs, whatever its trace would say.
+    let not_tests = not_tests
+        .iter()
+        .map(|p| Glob::new(p).map_err(|e| anyhow::anyhow!("{p}: {e}")))
+        .collect::<Result<Vec<_>>>()?;
+    let (unknown_tests, selection_entries): (NodeSet, NodeSet) = if explain.is_empty() && !why {
+        (NodeSet::new(0), NodeSet::new(0))
+    } else {
+        let mut plain = entry_specs.to_vec();
+        plain.extend(entries_opt.iter().cloned());
+        let mut selection = collect_entries(g, root, &plain, entries_from, tests)?;
+        for n in task_entries.iter() {
+            selection.set.insert(n);
+        }
+        let mut unknown = NodeSet::new(g.node_count());
+        for n in crate::selection::unknown_tests(g, &selection.set, tests, &not_tests) {
+            unknown.insert(n);
+        }
+        (unknown, selection.set)
+    };
+    let document = if format == AffectedFormat::Selection && !why && explain.is_empty() {
+        let (mode, mode_source, _) = crate::selection::resolve_mode(mode);
+        let globs = |list: &[String]| -> Result<Vec<Glob>> {
+            list.iter()
+                .map(|p| Glob::new(p).map_err(|e| anyhow::anyhow!("{p}: {e}")))
+                .collect()
+        };
+        Some(crate::selection::build(&crate::selection::Input {
+            g,
+            report,
+            entries: &entries.set,
+            missing: &entries.missing,
+            missing_verdict,
+            changes,
+            frameworks: tests,
+            base: since_given,
+            base_commit: since,
+            merge_bases,
+            mode,
+            mode_source,
+            run_all: &globs(run_all_if_changed)?,
+            not_tests: &not_tests,
+            full_packages: &globs(full_package)?,
+        }))
+    } else {
+        None
+    };
+    Ok(SelectOutput {
+        alone,
+        missing_verdict,
+        affected,
+        unknown,
+        n_aff,
+        n_unk,
+        unknown_tests,
+        selection_entries,
+        document,
+    })
+}
+
 fn affected(
     mut cmd: AffectedCmd,
     out: &mut dyn Write,
@@ -1907,7 +2074,7 @@ fn affected(
         task_entries,
         report,
         pruned,
-        mut alone,
+        alone,
         export_notes,
         pruning_stats,
         pruning_json,
@@ -1958,27 +2125,42 @@ fn affected(
     })?;
     let t_lock = before_evaluate + lock_elapsed;
     turborepo_trace_core::timing::mark("affected: steering + workflow runs");
-    // For `why`: the selection without a change, which holds whatever changes.
-    alone.no_change(|| {
-        let none = ChangeSet::new();
-        crate::barrel::evaluate(
-            &engine,
-            &root,
-            &none,
-            &entries.set,
-            &eval_opts,
-            None,
-            None,
-            None,
-        )
-        .report
-    });
-    // Entries that exist but are not in the graph cannot be cleared.
-    let missing_verdict = match policy {
-        Policy::Affected => Some(Verdict::Affected),
-        Policy::Unknown => Some(Verdict::Unknown),
-        Policy::Ignore => None,
-    };
+    let SelectOutput {
+        alone,
+        missing_verdict,
+        affected,
+        unknown,
+        n_aff,
+        n_unk,
+        unknown_tests,
+        selection_entries,
+        document,
+    } = select(SelectInput {
+        root: &root,
+        graph: &g,
+        engine: &engine,
+        report: &report,
+        entries: &entries,
+        task_entries: &task_entries,
+        changes: &changes,
+        eval_opts: &eval_opts,
+        alone,
+        policy,
+        why: cmd.why.is_some(),
+        format: cmd.format,
+        mode: cmd.mode,
+        since_given,
+        since,
+        merge_bases: git.as_ref().map_or(&[][..], |g| g.bases.as_slice()),
+        entry_specs: &cmd.entries,
+        entries_opt: &cmd.entries_opt,
+        entries_from: &cmd.entries_from,
+        tests: &cmd.tests,
+        explain: &cmd.explain,
+        not_tests: &cmd.not_tests,
+        run_all_if_changed: &cmd.run_all_if_changed,
+        full_package: &cmd.full_package,
+    })?;
 
     if cmd.stats {
         turborepo_stdio::stderrln!(
@@ -2063,46 +2245,7 @@ fn affected(
         }
     }
 
-    let affected: Vec<&str> = report
-        .with_verdict(Verdict::Affected)
-        .map(|e| g.path(e.entry))
-        .collect();
-    let unknown: Vec<&str> = report
-        .with_verdict(Verdict::Unknown)
-        .map(|e| g.path(e.entry))
-        .collect();
-    let (mut n_aff, mut n_unk) = (affected.len(), unknown.len());
-    match missing_verdict {
-        Some(Verdict::Affected) => n_aff += entries.missing.len(),
-        Some(Verdict::Unknown) => n_unk += entries.missing.len(),
-        _ => {}
-    }
-
     let mut why_code = ExitCode::SUCCESS;
-    // `--explain` and `why` make the files they name entries. The selection, which
-    // runs without them, lists a file that looks like a test and is no entry as
-    // an unknown test: it always runs, whatever its trace would say.
-    let (unknown_tests, selection_entries): (NodeSet, NodeSet) =
-        if cmd.explain.is_empty() && cmd.why.is_none() {
-            (NodeSet::new(0), NodeSet::new(0))
-        } else {
-            let mut plain = cmd.entries.clone();
-            plain.extend(cmd.entries_opt.iter().cloned());
-            let mut selection = collect_entries(&g, &root, &plain, &cmd.entries_from, &cmd.tests)?;
-            for n in task_entries.iter() {
-                selection.set.insert(n);
-            }
-            let not_tests = cmd
-                .not_tests
-                .iter()
-                .map(|p| Glob::new(p).map_err(|e| anyhow::anyhow!("{p}: {e}")))
-                .collect::<Result<Vec<_>>>()?;
-            let mut unknown = NodeSet::new(g.node_count());
-            for n in crate::selection::unknown_tests(&g, &selection.set, &cmd.tests, &not_tests) {
-                unknown.insert(n);
-            }
-            (unknown, selection.set)
-        };
     if let Some(w) = &cmd.why {
         let test = cmd
             .explain
@@ -2294,30 +2437,7 @@ fn affected(
     } else {
         match cmd.format {
             AffectedFormat::Selection => {
-                let (mode, mode_source, _) = crate::selection::resolve_mode(cmd.mode);
-                let globs = |list: &[String]| -> Result<Vec<Glob>> {
-                    list.iter()
-                        .map(|p| Glob::new(p).map_err(|e| anyhow::anyhow!("{p}: {e}")))
-                        .collect()
-                };
-                let run_all = cmd.run_all_if_changed.clone();
-                let doc = crate::selection::build(&crate::selection::Input {
-                    g: &g,
-                    report: &report,
-                    entries: &entries.set,
-                    missing: &entries.missing,
-                    missing_verdict,
-                    changes: &changes,
-                    frameworks: &cmd.tests,
-                    base: since_given,
-                    base_commit: since,
-                    merge_bases: git.as_ref().map_or(&[][..], |g| g.bases.as_slice()),
-                    mode,
-                    mode_source,
-                    run_all: &globs(&run_all)?,
-                    not_tests: &globs(&cmd.not_tests)?,
-                    full_packages: &globs(&cmd.full_package)?,
-                });
+                let doc = document.context("--format selection produced no document")?;
                 emit_selection(doc, host.and_then(|h| h.sink.as_ref()), out)?;
             }
             AffectedFormat::List => {
