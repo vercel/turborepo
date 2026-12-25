@@ -138,6 +138,9 @@ pub struct ChangeSet {
     /// node, probes, scopes, memberships, its other readers) is seeded as
     /// without this.
     pub spared: Vec<(String, Vec<NodeId>)>,
+    /// Modified Rust files whose edits are restricted to their own test
+    /// build. Other causes reaching the same nodes still propagate normally.
+    pub test_only: std::collections::BTreeSet<NodeId>,
 }
 
 /// A package changed for some importers only (see [`ChangeSet::scoped`]).

@@ -153,12 +153,6 @@ impl From<PackageManager> for MissingWorkspaceError {
     }
 }
 
-impl From<wax::BuildError> for Error {
-    fn from(value: wax::BuildError) -> Self {
-        Self::Wax(Box::new(value))
-    }
-}
-
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
     #[error("I/O error: {0}")]
@@ -169,8 +163,6 @@ pub enum Error {
     ParsingYaml(#[from] serde_yaml_ng::Error),
     #[error("JSON parsing error: {0}")]
     ParsingJson(#[from] serde_json::Error),
-    #[error("Globbing error: {0}")]
-    Wax(Box<wax::BuildError>),
     #[error(transparent)]
     #[diagnostic(transparent)]
     PackageJson(#[from] package_json::Error),

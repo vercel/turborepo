@@ -168,7 +168,47 @@ struct MetadataPackage {
     manifest_path: String,
 }
 
+#[cfg(feature = "rust")]
+mod base;
+
+impl UnitGraph {
+    fn load(root: &Path, manifest: &Path, probe_env: &ProbeEnv) -> anyhow::Result<Self> {
+        let output = probe_env
+            .command("cargo", root)
+            .current_dir(root)
+            .args([
+                "test",
+                "--workspace",
+                "--locked",
+                "--offline",
+                "-Z",
+                "unstable-options",
+                "--unit-graph",
+            ])
+            .arg("--manifest-path")
+            .arg(manifest)
+            .output()
+            .context("could not ask Cargo for the test plan")?;
+        ensure!(
+            output.status.success(),
+            "Cargo test plan unavailable (requires nightly Cargo with --unit-graph): {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let graph: UnitGraph =
+            serde_json::from_slice(&output.stdout).context("invalid Cargo unit graph")?;
+        ensure!(
+            graph.version == 1 && !graph.roots.is_empty(),
+            "unsupported or empty Cargo unit graph"
+        );
+        Ok(graph)
+    }
+}
+
 pub(crate) struct TestPlan {
+    #[cfg(feature = "rust")]
+    graph: UnitGraph,
+    #[cfg(feature = "rust")]
+    probe_env: ProbeEnv,
     // Cargo can compile one source as several targets, even in different packages.
     roots: HashMap<String, Vec<TestRoot>>,
     features: BTreeMap<String, BTreeSet<String>>,
@@ -183,31 +223,7 @@ impl TestPlan {
         members: &HashMap<String, String>,
         probe_env: &ProbeEnv,
     ) -> anyhow::Result<Self> {
-        let output = probe_env
-            .command("cargo", root)
-            .current_dir(root)
-            .args([
-                "test",
-                "--workspace",
-                "--locked",
-                "--offline",
-                "-Z",
-                "unstable-options",
-                "--unit-graph",
-            ])
-            .output()
-            .context("could not ask Cargo for the test plan")?;
-        ensure!(
-            output.status.success(),
-            "Cargo test plan unavailable (requires nightly Cargo with --unit-graph): {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        let graph: UnitGraph =
-            serde_json::from_slice(&output.stdout).context("invalid Cargo unit graph")?;
-        ensure!(
-            graph.version == 1 && !graph.roots.is_empty(),
-            "unsupported or empty Cargo unit graph"
-        );
+        let graph = UnitGraph::load(root, &root.join("Cargo.toml"), probe_env)?;
         let metadata_output = probe_env
             .command("cargo", root)
             .current_dir(root)
@@ -256,7 +272,7 @@ impl TestPlan {
                 .is_some_and(|dir| src.starts_with(dir))
         };
         let mut features = BTreeMap::new();
-        for i in graph.roots {
+        for &i in &graph.roots {
             let unit = graph.units.get(i).context("invalid Cargo root")?;
             let name = members
                 .get(&unit.pkg_id)
@@ -294,6 +310,10 @@ impl TestPlan {
             }
         }
         Ok(Self {
+            #[cfg(feature = "rust")]
+            graph,
+            #[cfg(feature = "rust")]
+            probe_env: probe_env.clone(),
             roots,
             deps,
             features,

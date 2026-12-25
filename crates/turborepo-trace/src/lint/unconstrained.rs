@@ -714,7 +714,7 @@ mod tests {
             f.lines().map(str::to_owned).collect::<Vec<_>>()
         };
         for origin in Origin::ALL {
-            assert_eq!(lines(*origin).len(), 2, "{origin}");
+            assert_eq!(lines(origin).len(), 2, "{origin}");
         }
         assert!(lines(Origin::Param)[0].starts_with("give the specifier a literal prefix"));
         assert!(lines(Origin::Param)[1].starts_with("or check it before the load"));
