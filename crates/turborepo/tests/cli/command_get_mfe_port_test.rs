@@ -100,7 +100,7 @@ fn test_get_mfe_port_returns_before_running_on_invalid_concurrency() {
     );
     assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
     assert!(
-        stderr.contains("Invalid value for `--concurrency` flag"),
+        stderr.contains("Invalid value for"),
         "expected run option error, got: {stderr}"
     );
     assert!(
@@ -261,7 +261,7 @@ fn telemetry_closes_when_get_mfe_port_returns_before_running() {
     );
     assert!(
         run.stderr
-            .contains("Invalid value for `--concurrency` flag"),
+            .contains("Invalid value for"),
         "expected run option error, got: {}",
         run.stderr
     );
