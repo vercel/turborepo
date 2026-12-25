@@ -2692,18 +2692,22 @@ fn test_inferred_workspace_test_tracks_relative_directory_symlinks() {
     fs::create_dir_all(data.parent().unwrap()).unwrap();
     fs::write(&data, "before").unwrap();
     fs::create_dir(app.join("fixtures")).unwrap();
+    let alias = app.join("fixtures/alias");
+    let target = Path::new("..").join("..").join("..").join("shared");
     #[cfg(unix)]
-    std::os::unix::fs::symlink("../../../shared", app.join("fixtures/alias")).unwrap();
+    std::os::unix::fs::symlink(target, &alias).unwrap();
     #[cfg(windows)]
-    if let Err(err) =
-        std::os::windows::fs::symlink_dir("../../../shared", app.join("fixtures/alias"))
-    {
+    if let Err(err) = std::os::windows::fs::symlink_dir(target, &alias) {
         // ERROR_PRIVILEGE_NOT_HELD on hosts without Developer Mode.
         if err.raw_os_error() == Some(1314) {
             return;
         }
         panic!("could not create fixture symlink: {err}");
     }
+    assert_eq!(
+        fs::read_to_string(alias.join("data.txt")).unwrap(),
+        "before"
+    );
     fs::write(
         app.join("src/main.rs"),
         r#"fn main() {}
