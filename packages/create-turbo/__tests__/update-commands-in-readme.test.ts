@@ -66,15 +66,112 @@ describe("replacePackageManagerReferences", () => {
       );
     });
 
-    it("replaces 'pnpm exec' with '<selected> exec'", () => {
-      const input = "`pnpm exec turbo build`";
+    it("replaces 'pnpm exec' with a command that forwards flags", () => {
+      const input = "`pnpm exec turbo build --filter=docs`";
       expect(replacePackageManagerReferences("npm", input)).toBe(
-        "`npm exec turbo build`"
+        "`npx turbo build --filter=docs`"
+      );
+      expect(replacePackageManagerReferences("bun", input)).toBe(
+        "`bunx turbo build --filter=docs`"
+      );
+      expect(replacePackageManagerReferences("yarn", input)).toBe(
+        "`yarn exec turbo build --filter=docs`"
       );
     });
 
-    it("does not corrupt subcommands like dlx, exec, add, init", () => {
-      const subcommands = ["dlx", "exec", "add", "init", "install", "create"];
+    it("replaces 'dlx' for npm and bun", () => {
+      const input = "`pnpm dlx create-turbo`";
+      expect(replacePackageManagerReferences("npm", input)).toBe(
+        "`npx create-turbo`"
+      );
+      expect(replacePackageManagerReferences("bun", input)).toBe(
+        "`bunx create-turbo`"
+      );
+      expect(replacePackageManagerReferences("yarn", input)).toBe(
+        "`yarn dlx create-turbo`"
+      );
+    });
+
+    it("adds 'run' to script shorthands for npm and bun", () => {
+      const input = "```\npnpm build\npnpm check-types\npnpm install\n```";
+      const scripts = ["build", "check-types"];
+      expect(replacePackageManagerReferences("npm", input, scripts)).toBe(
+        "```\nnpm run build\nnpm run check-types\nnpm install\n```"
+      );
+      expect(replacePackageManagerReferences("bun", input, scripts)).toBe(
+        "```\nbun run build\nbun run check-types\nbun install\n```"
+      );
+      expect(replacePackageManagerReferences("yarn", input, scripts)).toBe(
+        "```\nyarn build\nyarn check-types\nyarn install\n```"
+      );
+    });
+
+    it("puts '--' before script flags for npm", () => {
+      const scripts = ["build"];
+      for (const command of [
+        "pnpm build",
+        "pnpm run build",
+        "yarn build",
+        "bun run build"
+      ]) {
+        expect(
+          replacePackageManagerReferences(
+            "npm",
+            `\`${command} --filter=docs\``,
+            scripts
+          )
+        ).toBe("`npm run build -- --filter=docs`");
+      }
+      expect(
+        replacePackageManagerReferences(
+          "bun",
+          "`pnpm build --filter=docs`",
+          scripts
+        )
+      ).toBe("`bun run build --filter=docs`");
+      expect(
+        replacePackageManagerReferences(
+          "npm",
+          "`pnpm build --filter=docs -- --force`",
+          scripts
+        )
+      ).toBe("`npm run build -- --filter=docs -- --force`");
+    });
+
+    it("does not add an unneeded '--' for npm", () => {
+      const scripts = ["build"];
+      const cases = [
+        ["pnpm build -- --force", "npm run build -- --force"],
+        [
+          "pnpm build && git log --oneline",
+          "npm run build && git log --oneline"
+        ],
+        ["pnpm build # or pass --force", "npm run build # or pass --force"],
+        ["pnpm add -D turbo", "npm add -D turbo"],
+        ["npm run build --workspace=web", "npm run build --workspace=web"]
+      ];
+      for (const [input, expected] of cases) {
+        expect(
+          replacePackageManagerReferences("npm", `\`${input}\``, scripts)
+        ).toBe(`\`${expected}\``);
+      }
+    });
+
+    it("runs a bare 'turbo' through npx/bunx for npm and bun", () => {
+      const input = "`pnpm turbo build --filter=docs`";
+      expect(replacePackageManagerReferences("npm", input)).toBe(
+        "`npx turbo build --filter=docs`"
+      );
+      expect(replacePackageManagerReferences("bun", input)).toBe(
+        "`bunx turbo build --filter=docs`"
+      );
+      expect(replacePackageManagerReferences("yarn", input)).toBe(
+        "`yarn turbo build --filter=docs`"
+      );
+    });
+
+    it("does not corrupt subcommands like add, init, install", () => {
+      const subcommands = ["add", "init", "install", "create"];
       for (const sub of subcommands) {
         const input = `\`pnpm ${sub} foo\``;
         const result = replacePackageManagerReferences("npm", input);
@@ -111,14 +208,14 @@ describe("replacePackageManagerReferences", () => {
     it("handles mixed commands in a fenced block", () => {
       const input = "```\nyarn install\nyarn run build\nyarn dlx turbo\n```";
       expect(replacePackageManagerReferences("npm", input)).toBe(
-        "```\nnpm install\nnpm run build\nnpm dlx turbo\n```"
+        "```\nnpm install\nnpm run build\nnpx turbo\n```"
       );
     });
 
     it("handles fenced blocks with language identifiers", () => {
       const input = "```sh\npnpm exec turbo build\n```";
       expect(replacePackageManagerReferences("npm", input)).toBe(
-        "```sh\nnpm exec turbo build\n```"
+        "```sh\nnpx turbo build\n```"
       );
     });
   });
@@ -181,6 +278,19 @@ describe("transform", () => {
   const { useFixture } = setupTestFixtures({
     directory: path.join(__dirname, "../"),
     options: { emptyFixture: true }
+  });
+
+  it("reads script names from the root package.json", async () => {
+    const { root } = useFixture({ fixture: "create-turbo" });
+    const readme = path.join(root, "README.md");
+    await fs.writeJson(path.join(root, "package.json"), {
+      scripts: { build: "turbo run build" }
+    });
+    await fs.writeFile(readme, "`pnpm build`");
+
+    await transform(makeTransformInput({ root }));
+
+    await expect(fs.readFile(readme, "utf8")).resolves.toBe("`npm run build`");
   });
 
   it("returns not-applicable when packageManager is undefined", async () => {
