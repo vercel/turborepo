@@ -936,10 +936,10 @@ impl Subscriber {
         &self,
     ) -> Option<(RepoState, HashMap<PackageName, PackageHashBaseline>)> {
         let repo_state = self.initialize_repo_state().await?;
+        let baselines = self.hash_baseline(&repo_state.pkg_dep_graph).await;
         let _ = self
             .package_change_events_tx
             .send(PackageChangeEvent::Rediscover);
-        let baselines = self.hash_baseline(&repo_state.pkg_dep_graph).await;
         Some((repo_state, baselines))
     }
 
