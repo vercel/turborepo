@@ -3,11 +3,10 @@
 use std::sync::Arc;
 
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_repository::package_graph::PackageGraph;
 use turborepo_scm::SCM;
 use turborepo_style::ColorConfig;
-use turborepo_turbo_json::TurboJson;
+use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
 
 /// A discovered repository: its graph, configuration, and source control
 /// handle.
@@ -18,7 +17,7 @@ pub struct Workspace {
     pub version: &'static str,
     pub scm: SCM,
     pub pkg_dep_graph: Arc<PackageGraph>,
-    pub turbo_json_loader: UnifiedTurboJsonLoader,
+    pub turbo_json_loader: TurboJsonLoader,
     pub root_turbo_json: TurboJson,
 }
 

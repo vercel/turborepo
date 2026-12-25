@@ -1754,6 +1754,55 @@ pub fn candidates<G: GraphView>(
 /// See [`GraphFacts::mocks`].
 pub type MockCalls<'a> = dyn Fn(&[String]) -> Vec<(NodeId, Vec<Option<String>>)> + Sync + 'a;
 
+/// Share the module relations between changed exports and named file reads.
+pub(crate) fn query_source<'a, G: GraphView + Sync>(
+    g: &'a G,
+    root: &Path,
+    changes: &turborepo_trace_graph::ChangeSet,
+    strict: bool,
+    facts: Option<(&'a Relations<'a, G>, GraphFacts<'a>)>,
+) -> DiskSource<'a> {
+    let disk = DiskSource::new(root).strict(strict).with_resolver(
+        Box::new(move |from, spec| {
+            let n = g.node_by_path(from)?;
+            let to = g
+                .out_edges(n)
+                .find(|e| e.specifier == Some(spec) && e.to.is_some())?
+                .to?;
+            (!g.is_external(to)).then(|| g.path(to).to_owned())
+        }),
+        changes.files.iter().map(|c| c.path.clone()),
+    );
+    let Some((relations, facts)) = facts else {
+        return disk;
+    };
+    disk.with_facts(ExportFacts {
+        node: Box::new(move |path| g.node_by_path(path)),
+        fact: Box::new(|n| relations.get(n)),
+        ready: Box::new(|n| relations.ready(n)),
+        any_this: Box::new(|| relations.any_this(&(facts.mock_files)())),
+        mocks: Box::new(move |needles| {
+            (facts.mocks)(needles)
+                .into_iter()
+                .map(|(n, requests)| (g.path(n).to_owned(), requests))
+                .collect()
+        }),
+        edges: Box::new(move |n, f| {
+            use turborepo_trace_graph::RefKind;
+            for e in g.out_edges(n) {
+                if let (Some(span), Some(spec)) = (e.span, e.specifier)
+                    && matches!(
+                        e.kind(),
+                        RefKind::Import | RefKind::Require | RefKind::ReExport
+                    )
+                {
+                    f(span.start, spec);
+                }
+            }
+        }),
+    })
+}
+
 /// What [`evaluate`] reads from the store's graph: the per-file facts that were
 /// traced with each file. With it, changed exports is on: the relations of the
 /// files come from the working tree ([`Relations`]).
@@ -1794,7 +1843,7 @@ pub struct Outcome {
 
 /// Whether the rule switched by the debug variable `TURBO_TRACE_DEBUG_<name>`
 /// is on (`0` turns it off: A/B measurements, escape hatch).
-fn enabled(name: &str) -> bool {
+pub(crate) fn enabled(name: &str) -> bool {
     let on = |name: &str| turborepo_trace_core::debug::var_os(name).is_none_or(|v| v != "0");
     // `TURBO_TRACE_DEBUG_EXPORTS=0` switches every part of changed exports off.
     let part = matches!(name, "EXPORT_DIFF" | "SYMBOLS" | "PURE_CALLS");
@@ -1940,27 +1989,21 @@ pub fn evaluate<'a, G: GraphView + Sync>(
     opts: &turborepo_trace_graph::AffectedOptions,
     git: Option<&Git>,
     isolated: Option<&turborepo_trace_graph::NodeSet>,
-    facts: Option<GraphFacts<'a>>,
+    source: Option<&DiskSource<'a>>,
 ) -> Outcome {
     let t0 = std::time::Instant::now();
     let barrels_on = enabled("BARRELS");
     let erase_on = enabled("ERASE");
     let runtime_entries = enabled("TYPE_EDGES");
     let mocks = enabled("MOCKS");
-    let g = engine.graph();
-    let relations = Relations::new(g, root);
-    let disk = DiskSource::new(root).strict(opts.strict).with_resolver(
-        Box::new(move |from, spec| {
-            let n = g.node_by_path(from)?;
-            let to = g
-                .out_edges(n)
-                .find(|e| e.specifier == Some(spec) && e.to.is_some())?
-                .to?;
-            (!g.is_external(to)).then(|| g.path(to).to_owned())
-        }),
-        changes.files.iter().map(|c| c.path.clone()),
-    );
-    let disk = with_relations(disk, g, &relations, facts);
+    let fallback;
+    let disk = match source {
+        Some(disk) => disk,
+        None => {
+            fallback = query_source(engine.graph(), root, changes, opts.strict, None);
+            &fallback
+        }
+    };
     let check = git
         .filter(|_| barrels_on || erase_on)
         .map(|git| {
@@ -1971,7 +2014,7 @@ pub fn evaluate<'a, G: GraphView + Sync>(
                 git,
                 erase_on,
                 barrels_on,
-                Some(&disk),
+                Some(disk),
             )
         })
         .unwrap_or_default();
@@ -1983,7 +2026,7 @@ pub fn evaluate<'a, G: GraphView + Sync>(
         erased: check.erased.clone(),
         runtime_entries,
         mocks,
-        source: &disk,
+        source: disk,
         isolated,
     };
     let used = runtime_entries || mocks || !check.candidates.is_empty() || !check.erased.is_empty();

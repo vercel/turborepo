@@ -1,0 +1,11 @@
+{
+  /* Workspace ui comment */
+  "extends": ["//"],
+  "pipeline": {
+    // Task test comment
+    "test": {
+      "experimentalPassThroughEnv": ["UI_LEGACY", "UI_DUPLICATE"],
+      "passThroughEnv": ["UI_EXISTING", "UI_DUPLICATE"]
+    }
+  }
+}

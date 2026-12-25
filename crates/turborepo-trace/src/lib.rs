@@ -26,6 +26,8 @@ mod affected;
 mod aliasdiff;
 mod api;
 mod barrel;
+#[cfg(feature = "rust")]
+mod cargodiff;
 mod configdiff;
 mod confignames;
 mod cycles;
