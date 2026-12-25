@@ -80,9 +80,14 @@ impl<'a> Narrow<'a> {
         }
         let wild = |s: &str| s.contains(['*', '?']);
         let mut segments: Vec<&str> = pattern.split('/').collect();
-        // `*` and `?` never match `/`, and `**` is a segment of its own (or, written
-        // inside a segment, a `*`): what the last segment matches is the base
-        // name.
+        // A `**` that is not a whole segment can cross `/` or match empty before a
+        // following literal, so a literal segment is not necessarily a path
+        // component and the last segment is not necessarily the base name.
+        if segments.iter().any(|s| s.contains("**") && *s != "**") {
+            return out;
+        }
+        // `*` and `?` never match `/`, and a whole `**` segment only adds
+        // directories: what the last segment matches is the base name.
         match segments.pop() {
             Some(last) if !wild(last) => out.name = Some(last).filter(|l| !l.is_empty()),
             Some(last) => {
@@ -553,6 +558,11 @@ mod tests {
         assert_eq!(Narrow::of("**/*.snap"), Narrow::default());
         assert_eq!(Narrow::of("**/a/*.{snap,ts}"), Narrow::default());
         assert_eq!(Narrow::of("**/[ab]/x"), Narrow::default());
+        // A `**` inside a segment can eat the `/` or cross directories, so the
+        // last segment is not the base name and literals are not whole components.
+        assert_eq!(Narrow::of("a**/b"), Narrow::default());
+        assert_eq!(Narrow::of("**/a**/x"), Narrow::default());
+        assert_eq!(Narrow::of("**/a**b"), Narrow::default());
     }
 
     #[test]
@@ -642,6 +652,8 @@ mod tests {
             "zone/a/b/lone.py",
             "zone/lone.pyc",
             "zone/src/lone/a.py",
+            "ab",
+            "a/x/b",
         ] {
             let f = r.join(f);
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -700,6 +712,7 @@ mod tests {
             "**/lone.py*",
             "**/lone/a.py*",
             "**/a/b/lone.py",
+            "a**/b",
             "**",
         ];
         let missing = "missing".to_owned();
@@ -746,6 +759,7 @@ mod tests {
         assert!(!root("**/a.py*").is_empty());
         assert!(!root("**/a/__init__.py*").is_empty());
         assert!(root("**/zzz.py*").is_empty());
+        assert!(root("a**/b").contains(&"ab".to_owned()));
         let (lo, hi) = (0, ix.paths.len());
         // (Pattern, the entries a narrowed listing looks at, or none: a scan.)
         let looked_at = |pattern: &str| {
