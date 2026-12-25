@@ -205,6 +205,10 @@ fn has_command_call(run: &TelemetryRun, command: &str) -> bool {
     })
 }
 
+fn command_stdout(stdout: &str) -> &str {
+    stdout.split("[telemetry event]").next().unwrap_or_default()
+}
+
 #[test]
 fn telemetry_closes_after_get_mfe_port_succeeds() {
     let tempdir = tempfile::tempdir().unwrap();
@@ -216,7 +220,12 @@ fn telemetry_closes_after_get_mfe_port_succeeds() {
     );
 
     assert_eq!(run.status, Some(0), "{}", run.stderr);
-    assert_eq!(run.stdout.lines().next(), Some("3001"), "{}", run.stdout);
+    assert_eq!(
+        command_stdout(&run.stdout).trim_end(),
+        "3001",
+        "{}",
+        run.stdout
+    );
     assert!(run.stderr.is_empty(), "{}", run.stderr);
     assert_eq!(
         root_event_count(&run, "execution", "started"),
@@ -244,10 +253,10 @@ fn telemetry_closes_when_get_mfe_port_returns_before_running() {
     );
 
     assert_eq!(run.status, Some(1), "{}", run.stdout);
+    let output = command_stdout(&run.stdout);
     assert!(
-        !run.stdout.contains("3001"),
-        "port printed after context failed: {}",
-        run.stdout
+        output.trim().is_empty(),
+        "port printed after context failed: {output}"
     );
     assert!(
         run.stderr
