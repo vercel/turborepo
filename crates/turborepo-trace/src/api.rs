@@ -61,12 +61,12 @@ fn unsupported_config(repo: &Repo<'_>) -> Option<String> {
 /// Where the changes come from.
 #[derive(Clone, Debug)]
 pub enum Changes {
-    /// `SCM::changed_files` from `base` (resolved by turbo: default the GitHub
-    /// Actions base, else `main` or `master`; the merge base with HEAD, as
-    /// `turbo run --affected`) to `head` (default: the working tree,
-    /// uncommitted and untracked files included). A ref that starts with `-`
-    /// is refused ([`Error::InvalidRequest`]); any other SCM error selects
-    /// every test ([`Reason::AllTestsChanged`]).
+    /// `SCM::changed_files_with_status` from `base` (resolved by turbo: default
+    /// the GitHub Actions base, else `main` or `master`; the merge base
+    /// with HEAD, as `turbo run --affected`) to `head` (default: the
+    /// working tree, uncommitted and untracked files included). A ref that
+    /// starts with `-` is refused ([`Error::InvalidRequest`]); any other
+    /// SCM error selects every test ([`Reason::AllTestsChanged`]).
     Scm {
         /// `--base`.
         base: Option<String>,
@@ -353,9 +353,9 @@ fn selection(mut cmd: AffectedCmd, cargo: Option<&cargo::TestPlan>) -> Result<Do
 }
 
 /// Points `cmd` at the changes from `base` (resolved by turbo's SCM layer)
-/// to `head`, or to the working tree: turbo's `SCM::changed_files` lists
-/// them (from the merge base to `head`, and from `head` to the working tree),
-/// with the status layer of [`ScmChanges`]. An error here, or later in the
+/// to `head`, or to the working tree: turbo's `SCM::changed_files_with_status`
+/// lists them (from the merge base to `head`, and from `head` to the working
+/// tree) with their status ([`ScmChanges`]). An error here, or later in the
 /// diff, selects every test. Returns the number of changed files.
 fn scm_changes(
     repo: &Repo<'_>,
@@ -369,9 +369,9 @@ fn scm_changes(
     Ok(changed)
 }
 
-/// The `SCM::changed_files` queries [`affected`] and [`explain`] make for
-/// `changes`, for `RunBuilder::prefetch_changed_files`: started while turbo
-/// builds its package graph, the git scans overlap the build, and the
+/// The `SCM::changed_files_with_status` queries [`affected`] and [`explain`]
+/// make for `changes`, for `RunBuilder::prefetch_changed_files`: started while
+/// turbo builds its package graph, the git scans overlap the build, and the
 /// command's own queries take their results. Empty for
 /// [`Changes::Files`].
 pub fn prefetch_requests(

@@ -23,6 +23,62 @@ pub struct InvalidRange {
     pub to_ref: Option<String>,
 }
 
+/// How a path changed in a [`SCM::changed_files_with_status`] query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ChangedFileStatus {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// One changed path of a [`SCM::changed_files_with_status`] query, relative to
+/// the queried directory.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChangedFile {
+    /// The changed path.
+    pub path: AnchoredSystemPathBuf,
+    /// How the path changed.
+    pub status: ChangedFileStatus,
+    /// Whether the path was a symbolic link in the base revision.
+    pub is_symlink_at_base: bool,
+}
+
+fn unable_to_detect_range<T>(
+    error: impl std::error::Error,
+    from_commit: Option<&str>,
+    to_commit: Option<&str>,
+) -> Result<Result<T, InvalidRange>, Error> {
+    warn!(
+        "unable to detect git range, assuming all files have changed: {}",
+        error
+    );
+    Ok(Err(InvalidRange {
+        from_ref: from_commit.map(str::to_owned),
+        to_ref: to_commit.map(str::to_owned),
+    }))
+}
+
+fn finish_changed_result<T>(
+    result: Result<T, Error>,
+    from_commit: Option<&str>,
+    to_commit: Option<&str>,
+    allow_unknown_objects: bool,
+) -> Result<Result<T, InvalidRange>, Error> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(ref error @ Error::Git(ref message, _))
+            if allow_unknown_objects
+                && (message.contains("no merge base") || message.contains("bad object")) =>
+        {
+            unable_to_detect_range(error, from_commit, to_commit)
+        }
+        Err(Error::UnableToResolveRef) => {
+            unable_to_detect_range(Error::UnableToResolveRef, from_commit, to_commit)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 impl SCM {
     pub fn get_current_sha(&self, path: &AbsoluteSystemPath) -> Result<String, Error> {
         match self {
@@ -130,17 +186,6 @@ impl SCM {
         allow_unknown_objects: bool,
         merge_base: bool,
     ) -> Result<Result<HashSet<AnchoredSystemPathBuf>, InvalidRange>, Error> {
-        fn unable_to_detect_range(
-            error: impl std::error::Error,
-            from_ref: Option<String>,
-            to_ref: Option<String>,
-        ) -> Result<Result<HashSet<AnchoredSystemPathBuf>, InvalidRange>, Error> {
-            warn!(
-                "unable to detect git range, assuming all files have changed: {}",
-                error
-            );
-            Ok(Err(InvalidRange { from_ref, to_ref }))
-        }
         match self {
             Self::Git(git) => {
                 let key = ChangedFilesKey {
@@ -149,6 +194,7 @@ impl SCM {
                     to_commit: to_commit.map(str::to_owned),
                     include_uncommitted,
                     merge_base,
+                    with_status: false,
                 };
                 let result = match git.change_prefetch.take_changed_files(&key) {
                     Some(result) => result,
@@ -161,26 +207,49 @@ impl SCM {
                         |_| {},
                     ),
                 };
-                match result {
-                    Ok(files) => Ok(Ok(files)),
-                    Err(ref error @ Error::Git(ref message, _))
-                        if allow_unknown_objects
-                            && (message.contains("no merge base")
-                                || message.contains("bad object")) =>
-                    {
-                        unable_to_detect_range(
-                            error,
-                            from_commit.map(|c| c.to_string()),
-                            to_commit.map(|c| c.to_string()),
-                        )
-                    }
-                    Err(Error::UnableToResolveRef) => unable_to_detect_range(
-                        Error::UnableToResolveRef,
-                        from_commit.map(|c| c.to_string()),
-                        to_commit.map(|c| c.to_string()),
+                finish_changed_result(result, from_commit, to_commit, allow_unknown_objects)
+            }
+            Self::Manual(_) => Err(Error::GitRequired(turbo_root.to_owned())),
+        }
+    }
+
+    /// The changed files of a range query, with the same arguments as
+    /// [`Self::changed_files`], each with its status and whether it was a
+    /// symbolic link in the base revision.
+    ///
+    /// A rename is a deletion and an addition. A path that changed and was
+    /// changed back to the base's content is not a change. With several merge
+    /// bases, the changes against each count.
+    pub fn changed_files_with_status(
+        &self,
+        turbo_root: &AbsoluteSystemPath,
+        from_commit: Option<&str>,
+        to_commit: Option<&str>,
+        include_uncommitted: bool,
+        allow_unknown_objects: bool,
+        merge_base: bool,
+    ) -> Result<Result<Vec<ChangedFile>, InvalidRange>, Error> {
+        match self {
+            Self::Git(git) => {
+                let key = ChangedFilesKey {
+                    turbo_root: turbo_root.to_owned(),
+                    from_commit: from_commit.map(str::to_owned),
+                    to_commit: to_commit.map(str::to_owned),
+                    include_uncommitted,
+                    merge_base,
+                    with_status: true,
+                };
+                let result = match git.change_prefetch.take_changed_files_with_status(&key) {
+                    Some(result) => result,
+                    None => git.changed_files_with_status(
+                        turbo_root,
+                        from_commit,
+                        to_commit,
+                        include_uncommitted,
+                        merge_base,
                     ),
-                    Err(e) => Err(e),
-                }
+                };
+                finish_changed_result(result, from_commit, to_commit, allow_unknown_objects)
             }
             Self::Manual(_) => Err(Error::GitRequired(turbo_root.to_owned())),
         }
@@ -274,6 +343,7 @@ impl SCM {
                 to_commit,
                 include_uncommitted,
                 merge_base,
+                with_status,
             } = request;
             let key = ChangedFilesKey {
                 turbo_root,
@@ -281,6 +351,7 @@ impl SCM {
                 to_commit,
                 include_uncommitted,
                 merge_base,
+                with_status,
             };
             if git.change_prefetch.contains(&key) {
                 continue;
@@ -315,16 +386,39 @@ impl SCM {
                         };
                     // Committed changes are known first; their base content is
                     // fetched while the uncommitted-change scans still run.
-                    let files = worker.changed_files(
-                        &key.turbo_root,
-                        from_commit,
-                        key.to_commit.as_deref(),
-                        key.include_uncommitted,
-                        key.merge_base,
-                        |committed| fetch_previous(committed, &mut previous),
-                    );
+                    let files = if key.with_status {
+                        worker
+                            .changed_files_with_status(
+                                &key.turbo_root,
+                                from_commit,
+                                key.to_commit.as_deref(),
+                                key.include_uncommitted,
+                                key.merge_base,
+                            )
+                            .map(PrefetchedFiles::WithStatus)
+                    } else {
+                        worker
+                            .changed_files(
+                                &key.turbo_root,
+                                from_commit,
+                                key.to_commit.as_deref(),
+                                key.include_uncommitted,
+                                key.merge_base,
+                                |committed| fetch_previous(committed, &mut previous),
+                            )
+                            .map(PrefetchedFiles::Paths)
+                    };
                     if let Ok(files) = &files {
-                        fetch_previous(files, &mut previous);
+                        match files {
+                            PrefetchedFiles::Paths(paths) => {
+                                fetch_previous(paths, &mut previous);
+                            }
+                            PrefetchedFiles::WithStatus(files) => {
+                                let paths: HashSet<AnchoredSystemPathBuf> =
+                                    files.iter().map(|file| file.path.clone()).collect();
+                                fetch_previous(&paths, &mut previous);
+                            }
+                        }
                     }
                     PrefetchedChanges { files, previous }
                 });
@@ -343,6 +437,9 @@ pub struct ChangedFilesRequest {
     pub to_commit: Option<String>,
     pub include_uncommitted: bool,
     pub merge_base: bool,
+    /// Prefetch the result for [`SCM::changed_files_with_status`] instead of
+    /// [`SCM::changed_files`].
+    pub with_status: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,6 +449,7 @@ struct ChangedFilesKey {
     to_commit: Option<String>,
     include_uncommitted: bool,
     merge_base: bool,
+    with_status: bool,
 }
 
 impl ChangedFilesKey {
@@ -387,8 +485,13 @@ impl RangeBase {
 /// A prefetched base-revision file: its path and `git show` result.
 type PrefetchedContent = (AbsoluteSystemPathBuf, Result<Vec<u8>, Error>);
 
+enum PrefetchedFiles {
+    Paths(HashSet<AnchoredSystemPathBuf>),
+    WithStatus(Vec<ChangedFile>),
+}
+
 struct PrefetchedChanges {
-    files: Result<HashSet<AnchoredSystemPathBuf>, Error>,
+    files: Result<PrefetchedFiles, Error>,
     previous: Vec<PrefetchedContent>,
 }
 
@@ -417,10 +520,7 @@ impl ChangePrefetch {
             .push((key, handle));
     }
 
-    fn take_changed_files(
-        &self,
-        key: &ChangedFilesKey,
-    ) -> Option<Result<HashSet<AnchoredSystemPathBuf>, Error>> {
+    fn take_prefetched(&self, key: &ChangedFilesKey) -> Option<Result<PrefetchedFiles, Error>> {
         let handle = {
             let mut pending = self
                 .pending
@@ -442,6 +542,31 @@ impl ChangePrefetch {
                     .map(|(path, content)| (key.range_base(), path, content)),
             );
         Some(files)
+    }
+
+    fn take_changed_files(
+        &self,
+        key: &ChangedFilesKey,
+    ) -> Option<Result<HashSet<AnchoredSystemPathBuf>, Error>> {
+        self.take_prefetched(key).map(|result| {
+            result.map(|files| match files {
+                PrefetchedFiles::Paths(paths) => paths,
+                PrefetchedFiles::WithStatus(files) => {
+                    files.into_iter().map(|file| file.path).collect()
+                }
+            })
+        })
+    }
+
+    fn take_changed_files_with_status(
+        &self,
+        key: &ChangedFilesKey,
+    ) -> Option<Result<Vec<ChangedFile>, Error>> {
+        match self.take_prefetched(key)? {
+            Ok(PrefetchedFiles::WithStatus(files)) => Some(Ok(files)),
+            Ok(PrefetchedFiles::Paths(_)) => None,
+            Err(e) => Some(Err(e)),
+        }
     }
 
     fn take_previous_content(
@@ -990,6 +1115,135 @@ impl GitRepo {
         })
     }
 
+    fn changed_files_with_status(
+        &self,
+        turbo_root: &AbsoluteSystemPath,
+        from_commit: Option<&str>,
+        to_commit: Option<&str>,
+        include_uncommitted: bool,
+        merge_base: bool,
+    ) -> Result<Vec<ChangedFile>, Error> {
+        let valid_from = self.resolve_base(from_commit, CIEnv::new())?;
+        let to_commit = to_commit.unwrap_or("HEAD");
+        Self::validate_git_ref(to_commit)?;
+        let bases = self.resolve_range_bases(&valid_from, to_commit, merge_base)?;
+        let turbo_root_relative_to_git_root = self.root().anchor(turbo_root)?;
+        let pathspec = turbo_root_relative_to_git_root.as_str();
+
+        let mut files = Vec::new();
+        for base in &bases {
+            let mut args = vec![
+                "diff",
+                "--raw",
+                "--no-renames",
+                "-z",
+                "--end-of-options",
+                base.as_str(),
+            ];
+            if !include_uncommitted {
+                args.push(to_commit);
+            }
+            let output = self.execute_git_command(&args, pathspec)?;
+            self.add_changed_files_from_raw_diff(&mut files, turbo_root, output)?;
+        }
+        if include_uncommitted {
+            let output = self.execute_git_command(
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+                pathspec,
+            )?;
+            self.add_untracked_files(&mut files, turbo_root, output)?;
+        }
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
+    fn resolve_range_bases(
+        &self,
+        valid_from: &str,
+        to_commit: &str,
+        merge_base: bool,
+    ) -> Result<Vec<String>, Error> {
+        if !merge_base {
+            return Ok(vec![valid_from.to_owned()]);
+        }
+        let output = match self.execute_git_command(
+            &[
+                "merge-base",
+                "--all",
+                "--end-of-options",
+                valid_from,
+                to_commit,
+            ],
+            "",
+        ) {
+            Ok(output) => output,
+            Err(Error::Git(message, _))
+                if message.contains("no merge base") || message.trim().is_empty() =>
+            {
+                return Err(Error::UnableToResolveRef);
+            }
+            Err(e) => return Err(e),
+        };
+        let bases: Vec<String> = String::from_utf8_lossy(&output)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if bases.is_empty() {
+            return Err(Error::UnableToResolveRef);
+        }
+        Ok(bases)
+    }
+
+    fn add_changed_files_from_raw_diff(
+        &self,
+        files: &mut Vec<ChangedFile>,
+        turbo_root: &AbsoluteSystemPath,
+        stdout: Vec<u8>,
+    ) -> Result<(), Error> {
+        let stdout = String::from_utf8_lossy(&stdout);
+        let mut entries = stdout.split('\0').filter(|entry| !entry.is_empty());
+        while let Some(meta) = entries.next() {
+            let Some(path) = entries.next() else {
+                break;
+            };
+            let status = match meta.rsplit(' ').next().and_then(|s| s.chars().next()) {
+                Some('A') => ChangedFileStatus::Added,
+                Some('D') => ChangedFileStatus::Deleted,
+                _ => ChangedFileStatus::Modified,
+            };
+            let path = RelativeUnixPath::new(path)?;
+            let path = self.reanchor_path_from_git_root_to_turbo_root(turbo_root, path)?;
+            files.push(ChangedFile {
+                path,
+                status,
+                is_symlink_at_base: meta.starts_with(":120000 "),
+            });
+        }
+        Ok(())
+    }
+
+    fn add_untracked_files(
+        &self,
+        files: &mut Vec<ChangedFile>,
+        turbo_root: &AbsoluteSystemPath,
+        stdout: Vec<u8>,
+    ) -> Result<(), Error> {
+        let stdout = String::from_utf8_lossy(&stdout);
+        for path in stdout.split('\0').filter(|entry| !entry.is_empty()) {
+            let path = RelativeUnixPath::new(path)?;
+            let path = self.reanchor_path_from_git_root_to_turbo_root(turbo_root, path)?;
+            files.push(ChangedFile {
+                path,
+                status: ChangedFileStatus::Added,
+                is_symlink_at_base: false,
+            });
+        }
+        Ok(())
+    }
+
     pub fn execute_git_command(&self, args: &[&str], pathspec: &str) -> Result<Vec<u8>, Error> {
         let mut command = self.cli.command();
         command.args(args);
@@ -1113,7 +1367,7 @@ pub fn previous_content(
 mod tests {
     use std::{
         assert_matches,
-        collections::HashSet,
+        collections::{BTreeMap, HashSet},
         env::VarError,
         fs,
         path::{Path, PathBuf},
@@ -1125,7 +1379,7 @@ mod tests {
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, PathError};
     use which::which;
 
-    use super::{CIEnv, InvalidRange, default_base_ref, previous_content};
+    use super::{CIEnv, ChangedFileStatus, InvalidRange, default_base_ref, previous_content};
     use crate::{
         Error, GitRepo, RepoGitIndex, SCM,
         git::{GitHubCommit, GitHubEvent},
@@ -1691,6 +1945,7 @@ mod tests {
                 to_commit: None,
                 include_uncommitted: true,
                 merge_base: true,
+                with_status: false,
             }],
             vec![lockfile.clone(), root.join_component("pnpm-lock.yaml")],
         );
@@ -1760,6 +2015,7 @@ mod tests {
                 to_commit: None,
                 include_uncommitted: false,
                 merge_base: true,
+                with_status: false,
             }],
             Vec::new(),
         );
@@ -1785,12 +2041,48 @@ mod tests {
                 to_commit: None,
                 include_uncommitted: true,
                 merge_base: true,
+                with_status: false,
             }],
             Vec::new(),
         );
         assert!(
             scm.changed_files(&root, Some("does-not-exist"), None, true, false, true)
                 .is_err()
+        );
+
+        // Status prefetches are served to the status query, not to changed_files.
+        let direct_status = direct_scm
+            .changed_files_with_status(&root, Some(&base), None, true, true, true)?
+            .unwrap();
+        let status_scm = SCM::new(&root);
+        status_scm.prefetch_changes(
+            vec![super::ChangedFilesRequest {
+                turbo_root: root.clone(),
+                from_commit: Some(base.clone()),
+                to_commit: None,
+                include_uncommitted: true,
+                merge_base: true,
+                with_status: true,
+            }],
+            Vec::new(),
+        );
+        let status_clone = status_scm.clone();
+        let SCM::Git(status_git) = &status_clone else {
+            panic!("expected git scm");
+        };
+        assert_eq!(
+            status_clone
+                .changed_files_with_status(&root, Some(&base), None, true, true, true)?
+                .unwrap(),
+            direct_status
+        );
+        assert!(
+            status_git
+                .change_prefetch
+                .pending
+                .lock()
+                .unwrap()
+                .is_empty()
         );
         Ok(())
     }
@@ -3268,6 +3560,171 @@ mod tests {
             hash_a, hash_b,
             "different staged content in a fresh repo should produce different hashes"
         );
+    }
+
+    #[test]
+    fn changed_files_with_status_reports_each_change() -> Result<(), Error> {
+        let (repo_root, repo_path) = setup_repository(Some("main"))?;
+        for name in ["modified.txt", "deleted.txt", "renamed.txt", "keep.txt"] {
+            fs::write(repo_path.join(name), "old")?;
+        }
+        run_git(&repo_path, &["add", "."]);
+        run_git(&repo_path, &["commit", "-m", "base"]);
+        run_git(&repo_path, &["checkout", "-b", "work"]);
+        fs::write(repo_path.join("modified.txt"), "new")?;
+        run_git(&repo_path, &["rm", "deleted.txt"]);
+        run_git(&repo_path, &["mv", "renamed.txt", "moved.txt"]);
+        run_git(&repo_path, &["add", "-A"]);
+        run_git(&repo_path, &["commit", "-m", "work"]);
+        fs::write(repo_path.join("staged.txt"), "new")?;
+        run_git(&repo_path, &["add", "staged.txt"]);
+        fs::write(repo_path.join("untracked.txt"), "new")?;
+
+        let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
+        let scm = SCM::new(&root);
+        let files = scm
+            .changed_files_with_status(&root, Some("main"), None, true, false, true)?
+            .unwrap();
+        let statuses: BTreeMap<String, ChangedFileStatus> = files
+            .iter()
+            .map(|f| (f.path.to_string(), f.status))
+            .collect();
+        assert_eq!(
+            statuses,
+            BTreeMap::from([
+                ("modified.txt".to_string(), ChangedFileStatus::Modified),
+                ("deleted.txt".to_string(), ChangedFileStatus::Deleted),
+                ("renamed.txt".to_string(), ChangedFileStatus::Deleted),
+                ("moved.txt".to_string(), ChangedFileStatus::Added),
+                ("staged.txt".to_string(), ChangedFileStatus::Added),
+                ("untracked.txt".to_string(), ChangedFileStatus::Added),
+            ])
+        );
+        assert!(files.iter().all(|f| !f.is_symlink_at_base));
+
+        let committed = scm
+            .changed_files_with_status(&root, Some("main"), None, false, false, true)?
+            .unwrap();
+        let committed: BTreeMap<String, ChangedFileStatus> = committed
+            .iter()
+            .map(|f| (f.path.to_string(), f.status))
+            .collect();
+        assert_eq!(
+            committed,
+            BTreeMap::from([
+                ("modified.txt".to_string(), ChangedFileStatus::Modified),
+                ("deleted.txt".to_string(), ChangedFileStatus::Deleted),
+                ("renamed.txt".to_string(), ChangedFileStatus::Deleted),
+                ("moved.txt".to_string(), ChangedFileStatus::Added),
+            ])
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn changed_files_with_status_marks_links_at_base() -> Result<(), Error> {
+        let (repo_root, repo_path) = setup_repository(Some("main"))?;
+        fs::write(repo_path.join("target.txt"), "target")?;
+        std::os::unix::fs::symlink("target.txt", repo_path.join("link.txt"))?;
+        std::os::unix::fs::symlink("target.txt", repo_path.join("gone.txt"))?;
+        std::os::unix::fs::symlink("target.txt", repo_path.join("same.txt"))?;
+        run_git(&repo_path, &["add", "-A"]);
+        run_git(&repo_path, &["commit", "-m", "base"]);
+        run_git(&repo_path, &["checkout", "-b", "work"]);
+        fs::remove_file(repo_path.join("link.txt"))?;
+        std::os::unix::fs::symlink("other.txt", repo_path.join("link.txt"))?;
+        fs::remove_file(repo_path.join("gone.txt"))?;
+        fs::write(repo_path.join("new.txt"), "new")?;
+        run_git(&repo_path, &["add", "-A"]);
+        run_git(&repo_path, &["commit", "-m", "work"]);
+
+        let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
+        let scm = SCM::new(&root);
+        let files = scm
+            .changed_files_with_status(&root, Some("main"), None, true, false, true)?
+            .unwrap();
+        let by_path: BTreeMap<String, (ChangedFileStatus, bool)> = files
+            .iter()
+            .map(|f| (f.path.to_string(), (f.status, f.is_symlink_at_base)))
+            .collect();
+        assert_eq!(
+            by_path,
+            BTreeMap::from([
+                ("link.txt".to_string(), (ChangedFileStatus::Modified, true)),
+                ("gone.txt".to_string(), (ChangedFileStatus::Deleted, true)),
+                ("new.txt".to_string(), (ChangedFileStatus::Added, false)),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn changed_files_with_status_drops_changes_reverted_to_the_base() -> Result<(), Error> {
+        let (repo_root, repo_path) = setup_repository(Some("main"))?;
+        fs::write(repo_path.join("x.txt"), "one")?;
+        run_git(&repo_path, &["add", "x.txt"]);
+        run_git(&repo_path, &["commit", "-m", "base"]);
+        run_git(&repo_path, &["checkout", "-b", "work"]);
+        fs::write(repo_path.join("x.txt"), "two")?;
+        run_git(&repo_path, &["commit", "-am", "change"]);
+        fs::write(repo_path.join("x.txt"), "one")?;
+
+        let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
+        let scm = SCM::new(&root);
+        let files = scm
+            .changed_files_with_status(&root, Some("main"), None, true, false, true)?
+            .unwrap();
+        assert!(files.is_empty(), "{files:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn changed_files_with_status_compares_every_merge_base() -> Result<(), Error> {
+        let (repo_root, repo_path) = setup_repository(Some("main"))?;
+        fs::write(repo_path.join("a.txt"), "base")?;
+        fs::write(repo_path.join("m.txt"), "base")?;
+        run_git(&repo_path, &["add", "-A"]);
+        run_git(&repo_path, &["commit", "-m", "base"]);
+        run_git(&repo_path, &["checkout", "-b", "feature"]);
+        fs::write(repo_path.join("a.txt"), "feature")?;
+        run_git(&repo_path, &["commit", "-am", "feature: a"]);
+        let f1 = run_git(&repo_path, &["rev-parse", "HEAD"]);
+        run_git(&repo_path, &["checkout", "main"]);
+        fs::write(repo_path.join("m.txt"), "main")?;
+        run_git(&repo_path, &["commit", "-am", "main: m"]);
+        let m1 = run_git(&repo_path, &["rev-parse", "HEAD"]);
+        run_git(
+            &repo_path,
+            &["merge", "--no-ff", "-m", "main merges feature", &f1],
+        );
+        run_git(&repo_path, &["checkout", "feature"]);
+        run_git(
+            &repo_path,
+            &["merge", "--no-ff", "-m", "feature merges main", &m1],
+        );
+        fs::write(repo_path.join("c.txt"), "feature")?;
+        run_git(&repo_path, &["add", "c.txt"]);
+        run_git(&repo_path, &["commit", "-m", "feature: c"]);
+
+        let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
+        let scm = SCM::new(&root);
+        let files = scm
+            .changed_files_with_status(&root, Some("main"), None, true, false, true)?
+            .unwrap();
+        let statuses: BTreeMap<String, ChangedFileStatus> = files
+            .iter()
+            .map(|f| (f.path.to_string(), f.status))
+            .collect();
+        assert_eq!(
+            statuses,
+            BTreeMap::from([
+                ("a.txt".to_string(), ChangedFileStatus::Modified),
+                ("m.txt".to_string(), ChangedFileStatus::Modified),
+                ("c.txt".to_string(), ChangedFileStatus::Added),
+            ])
+        );
+        Ok(())
     }
 
     fn make_git_repo(root: &AbsoluteSystemPath) -> GitRepo {
