@@ -1070,6 +1070,12 @@ fn affected(
             plan.apply(&g, &inventory, &mut patch)
         })
         .transpose()?;
+    #[cfg(feature = "rust")]
+    let cargo_spared = if cmd.no_refresh || cmd.strict || !crate::configdiff::enabled() {
+        Vec::new()
+    } else {
+        crate::cargodiff::spare(&root, &g, &changes, git.as_ref(), &mut patch)
+    };
     let dg = turborepo_trace_graph::Patched::new(&g, patch);
     turborepo_trace_core::timing::mark("affected: derived layer");
     let engine = Engine::with_options(&dg, opts);
@@ -1231,6 +1237,12 @@ fn affected(
     cs.seeds.extend(cfx.seeds.iter().cloned());
     // Readers of a changed manifest that got the same of it at both revisions.
     cs.spared.extend(cfx.spared.iter().cloned());
+    #[cfg(feature = "rust")]
+    for (path, mut readers) in cargo_spared {
+        // A derived input (e.g. a cwd-relative read) still observes the file.
+        readers.retain(|&n| dg.inputs(n).filter(|p| *p == path).count() == 1);
+        cs.spared.push((path, readers));
+    }
     cs.seeds.extend(next_seeds);
     cs.seeds.extend(alias_seeds);
     cs.seeds.extend(tsfx.seeds.iter().cloned());
