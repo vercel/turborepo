@@ -801,7 +801,7 @@ mod test {
         change_mapper::{AllPackageChangeReason, PackageInclusionReason},
         package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         relationships::{DependencyKind, Relationship, RelationshipTarget},
         test_support::StaticPackageDiscovery,
         toolchain::{
@@ -949,7 +949,9 @@ mod test {
                 .unwrap();
             rt.block_on(
                 PackageGraph::builder(turbo_root, Default::default())
-                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
+                    .with_package_discovery(
+                        StaticPackageDiscovery::empty(JsPackageManager::pnpm6()),
+                    )
                     .with_package_jsons(Some(package_jsons))
                     .build(),
             )
@@ -1613,7 +1615,9 @@ mod test {
                 .unwrap();
             rt.block_on(
                 PackageGraph::builder(turbo_root, Default::default())
-                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
+                    .with_package_discovery(
+                        StaticPackageDiscovery::empty(JsPackageManager::pnpm6()),
+                    )
                     .with_package_jsons(Some(package_jsons))
                     .build(),
             )
@@ -1652,7 +1656,9 @@ mod test {
             .unwrap()
             .block_on(
                 PackageGraph::builder_optional(turbo_root, root_package_json)
-                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
+                    .with_package_discovery(
+                        StaticPackageDiscovery::empty(JsPackageManager::pnpm6()),
+                    )
                     .with_package_jsons(Some(HashMap::new()))
                     .with_contributor(aggregate)
                     .build(),
@@ -1919,7 +1925,7 @@ mod test {
             .into_iter()
             .collect();
         let mut builder = PackageGraph::builder(&root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::pnpm6()))
             .with_package_jsons(Some(package_jsons))
             .with_contributor(Arc::new(ColocatedContributor {
                 id: ToolchainId::new("test-consumer"),

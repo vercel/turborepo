@@ -280,7 +280,7 @@ fn inventory_graph(
             PackageGraph::builder(repo_root, PackageJson::default())
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
-                        turborepo_repository::package_manager::PackageManager::Npm,
+                        turborepo_repository::package_manager::JsPackageManager::npm(),
                     ),
                 )
                 .with_lockfile(Some(Box::new(MockLockfile)))
@@ -434,7 +434,7 @@ fn topological_dependency_through_declared_native_dep_loads_real_metadata() {
             PackageGraph::builder(&repo_root, PackageJson::default())
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
-                        turborepo_repository::package_manager::PackageManager::Npm,
+                        turborepo_repository::package_manager::JsPackageManager::npm(),
                     ),
                 )
                 .with_lockfile(Some(Box::new(MockLockfile)))
@@ -535,7 +535,7 @@ async fn javascript_scoped_selections_do_not_load_native_contributors() {
     let (graph, mut plan) = PackageGraph::builder(&repo_root, PackageJson::default())
         .with_package_discovery(
             turborepo_repository::test_support::StaticPackageDiscovery::empty(
-                turborepo_repository::package_manager::PackageManager::Npm,
+                turborepo_repository::package_manager::JsPackageManager::npm(),
             ),
         )
         .with_lockfile(Some(Box::new(MockLockfile)))
@@ -662,7 +662,7 @@ fn unqualified_missing_task_loads_catalogue_then_errors_exactly() {
             PackageGraph::builder(&repo_root, PackageJson::default())
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
-                        turborepo_repository::package_manager::PackageManager::Npm,
+                        turborepo_repository::package_manager::JsPackageManager::npm(),
                     ),
                 )
                 .with_lockfile(Some(Box::new(MockLockfile)))
@@ -719,7 +719,7 @@ fn unqualified_task_defined_only_by_native_catalogue_settles_to_zero_tasks() {
             PackageGraph::builder(&repo_root, PackageJson::default())
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
-                        turborepo_repository::package_manager::PackageManager::Npm,
+                        turborepo_repository::package_manager::JsPackageManager::npm(),
                     ),
                 )
                 .with_lockfile(Some(Box::new(MockLockfile)))
@@ -802,7 +802,7 @@ fn strict_entrypoint_catalogue_query_answers_only_from_loaded_owners() {
             PackageGraph::builder(&repo_root, PackageJson::default())
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
-                        turborepo_repository::package_manager::PackageManager::Npm,
+                        turborepo_repository::package_manager::JsPackageManager::npm(),
                     ),
                 )
                 .with_lockfile(Some(Box::new(MockLockfile)))
@@ -859,7 +859,7 @@ fn root_internal_native_dependency_joins_the_closure_before_hashing() {
             PackageGraph::builder(&repo_root, root)
                 .with_package_discovery(
                     turborepo_repository::test_support::StaticPackageDiscovery::empty(
-                        turborepo_repository::package_manager::PackageManager::Npm,
+                        turborepo_repository::package_manager::JsPackageManager::npm(),
                     ),
                 )
                 .with_lockfile(Some(Box::new(MockLockfile)))
