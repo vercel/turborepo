@@ -151,6 +151,21 @@ pub struct Opts {
 }
 
 impl Opts {
+    /// The repository policy for constructing the run's SCM handle.
+    pub fn scm_options(&self) -> turborepo_scm::ScmOptions {
+        turborepo_scm::ScmOptions {
+            git_root: self.git_root.clone(),
+            file_hash_mode: if self.future_flags.hash_file_permissions {
+                turborepo_scm::FileHashMode::ExecutableBit
+            } else {
+                turborepo_scm::FileHashMode::ContentOnly
+            },
+            github_actions_remote_base_ref_fallback: self
+                .future_flags
+                .github_actions_remote_base_ref_fallback,
+        }
+    }
+
     /// The base ref from configuration (`TURBO_SCM_BASE` or a config file).
     pub fn scm_base(&self) -> Option<&str> {
         self.scm_base.as_deref()
@@ -733,6 +748,39 @@ mod test {
         continue_on_error: ContinueMode,
         dry_run: Option<DryRunMode>,
         affected: Option<(String, String)>,
+    }
+
+    #[test]
+    fn scm_options_carry_future_flags_and_git_root() {
+        let tempdir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let mut opts = Opts::new(
+            &repo_root,
+            &RunInvocation::default(),
+            ResolvedConfig::default(),
+            Ambient::default(),
+        )
+        .unwrap();
+
+        let default_options = opts.scm_options();
+        assert_eq!(
+            default_options.file_hash_mode,
+            turborepo_scm::FileHashMode::ContentOnly
+        );
+        assert!(default_options.git_root.is_none());
+        assert!(!default_options.github_actions_remote_base_ref_fallback);
+
+        opts.future_flags.hash_file_permissions = true;
+        opts.future_flags.github_actions_remote_base_ref_fallback = true;
+        opts.git_root = Some(repo_root.clone());
+
+        let options = opts.scm_options();
+        assert_eq!(options.git_root, Some(repo_root));
+        assert_eq!(
+            options.file_hash_mode,
+            turborepo_scm::FileHashMode::ExecutableBit
+        );
+        assert!(options.github_actions_remote_base_ref_fallback);
     }
 
     #[test]
