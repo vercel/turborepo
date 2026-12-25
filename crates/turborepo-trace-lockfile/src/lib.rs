@@ -29,18 +29,12 @@
 // Every public item is documented.
 #![warn(missing_docs)]
 
-mod bun;
+mod adapt;
 pub mod cargo;
 mod diff;
 pub mod gosum;
-mod json;
 mod model;
-mod npm;
-mod pnpm;
 mod util;
-mod yaml;
-mod yarn_berry;
-mod yarn_classic;
 
 use std::path::Path;
 
@@ -141,15 +135,12 @@ pub fn pep503_name(name: &str) -> String {
     out
 }
 
-/// Detects the lockfile kind from its file name and, for `yarn.lock` (and
-/// unknown names), its contents. Returns an error for `bun.lockb`,
-/// `vlt-lock.json` and unrecognized files.
+/// Detects the lockfile kind from its file name and, for `yarn.lock`, its
+/// contents. Returns an error for `bun.lockb`, `vlt-lock.json` and
+/// unrecognized files.
 pub fn detect(file_name: &str, contents: &str) -> Result<LockfileKind> {
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     match base {
-        "pnpm-lock.yaml" => return Ok(LockfileKind::Pnpm),
-        "package-lock.json" | "npm-shrinkwrap.json" => return Ok(LockfileKind::Npm),
-        "bun.lock" => return Ok(LockfileKind::Bun),
         "go.mod" => return Ok(LockfileKind::GoMod),
         "go.sum" => return Ok(LockfileKind::GoSum),
         "Cargo.lock" => return Ok(LockfileKind::Cargo),
@@ -158,7 +149,6 @@ pub fn detect(file_name: &str, contents: &str) -> Result<LockfileKind> {
                 "bun.lockb is binary; run `bun install --save-text-lockfile`".into(),
             ));
         }
-        // JSON with a `lockfileVersion`, which would otherwise pass for npm's
         "vlt-lock.json" => {
             return Err(Error::Unsupported(
                 "vlt-lock.json is not a supported lockfile format".into(),
@@ -166,45 +156,56 @@ pub fn detect(file_name: &str, contents: &str) -> Result<LockfileKind> {
         }
         _ => {}
     }
-    // The 4096-byte prefix may split a UTF-8 character. Search the bytes so a
-    // multibyte comment at the cut cannot panic, and so an ASCII marker that
-    // sits in the valid prefix is still seen.
-    let head = &contents.as_bytes()[..contents.len().min(4096)];
-    let has = |needle: &[u8]| head.windows(needle.len()).any(|w| w == needle);
-    if has(b"__metadata:") {
-        Ok(LockfileKind::YarnBerry)
-    } else if has(b"# yarn lockfile v1") || base == "yarn.lock" {
-        Ok(LockfileKind::YarnClassic)
-    } else if has(b"lockfileVersion:") {
-        Ok(LockfileKind::Pnpm)
-    } else if head
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|b| *b == b'{')
-        && has(b"\"workspaces\"")
-        && !has(b"\"requires\"")
-    {
-        Ok(LockfileKind::Bun)
-    } else if has(b"\"lockfileVersion\"") {
-        Ok(LockfileKind::Npm)
-    } else {
-        Err(Error::Unsupported(format!(
+    match turborepo_lockfiles::detect_js(file_name, contents) {
+        Some(kind) => Ok(match kind {
+            turborepo_lockfiles::JsLockfileKind::Pnpm => LockfileKind::Pnpm,
+            turborepo_lockfiles::JsLockfileKind::Npm => LockfileKind::Npm,
+            turborepo_lockfiles::JsLockfileKind::YarnClassic => LockfileKind::YarnClassic,
+            turborepo_lockfiles::JsLockfileKind::YarnBerry => LockfileKind::YarnBerry,
+            turborepo_lockfiles::JsLockfileKind::Bun => LockfileKind::Bun,
+        }),
+        None => Err(Error::Unsupported(format!(
             "cannot detect lockfile format of {file_name}"
-        )))
+        ))),
     }
 }
 
 /// Parses a lockfile of a known kind.
 pub fn parse(kind: LockfileKind, contents: &str) -> Result<Lockfile> {
+    let core_kind = match kind {
+        LockfileKind::Pnpm => Some((
+            turborepo_lockfiles::JsLockfileKind::Pnpm,
+            LockfileFormat::Pnpm,
+        )),
+        LockfileKind::Npm => Some((
+            turborepo_lockfiles::JsLockfileKind::Npm,
+            LockfileFormat::Npm,
+        )),
+        LockfileKind::YarnClassic => Some((
+            turborepo_lockfiles::JsLockfileKind::YarnClassic,
+            LockfileFormat::YarnClassic,
+        )),
+        LockfileKind::YarnBerry => Some((
+            turborepo_lockfiles::JsLockfileKind::YarnBerry,
+            LockfileFormat::YarnBerry,
+        )),
+        LockfileKind::Bun => Some((
+            turborepo_lockfiles::JsLockfileKind::Bun,
+            LockfileFormat::Bun,
+        )),
+        _ => None,
+    };
+    if let Some((core_kind, format)) = core_kind {
+        return match turborepo_lockfiles::parse_js(core_kind, contents) {
+            Ok(core) => adapt::from_core(format, &*core),
+            Err(error) => Err(adapt::map_error(format, error)),
+        };
+    }
     match kind {
-        LockfileKind::Pnpm => pnpm::parse(contents),
-        LockfileKind::Npm => npm::parse(contents),
-        LockfileKind::YarnClassic => yarn_classic::parse(contents),
-        LockfileKind::YarnBerry => yarn_berry::parse(contents),
-        LockfileKind::Bun => bun::parse(contents),
         LockfileKind::GoMod => gosum::parse(contents, None),
         LockfileKind::GoSum => gosum::parse_go_sum(contents).map(|s| gosum::go_sum_lockfile(&s)),
         LockfileKind::Cargo => cargo::parse(contents),
+        _ => unreachable!(),
     }
 }
 

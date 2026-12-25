@@ -797,6 +797,140 @@ impl NpmPackage {
     }
 }
 
+impl NpmLockfile {
+    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+        use crate::diff::{
+            LockfileView, ViewDepKind, ViewEdge, ViewFlags, ViewImporter, ViewMeta, ViewPackage,
+            ViewPlatform, ViewTarget, normalize_importer_path,
+        };
+
+        fn is_importer_key(key: &str) -> bool {
+            !(key.starts_with("node_modules/") || key.contains("/node_modules/"))
+        }
+        fn parent_dir(key: &str) -> &str {
+            match key.rfind('/') {
+                Some(i) => &key[..i],
+                None => "",
+            }
+        }
+        let target_of = |key: &str| -> ViewTarget {
+            let Some(entry) = self.packages.get(key) else {
+                return ViewTarget::Package(key.to_string());
+            };
+            if entry.link {
+                let path = entry.resolved.as_deref().unwrap_or("");
+                ViewTarget::Importer(normalize_importer_path(path))
+            } else if is_importer_key(key) {
+                ViewTarget::Importer(normalize_importer_path(key))
+            } else {
+                ViewTarget::Package(key.to_string())
+            }
+        };
+        let resolve = |from: &str, name: &str| -> Option<String> {
+            let mut base = from;
+            loop {
+                let candidate = if base.is_empty() {
+                    format!("node_modules/{name}")
+                } else {
+                    format!("{base}/node_modules/{name}")
+                };
+                if self.packages.contains_key(&candidate) {
+                    return Some(candidate);
+                }
+                if base.is_empty() {
+                    return None;
+                }
+                base = parent_dir(base);
+            }
+        };
+        let edges_of = |key: &str, entry: &NpmPackage, include_dev: bool| -> Vec<ViewEdge> {
+            let sections = [
+                (ViewDepKind::Prod, &entry.dependencies),
+                (ViewDepKind::Optional, &entry.optional_dependencies),
+                (ViewDepKind::Peer, &entry.peer_dependencies),
+                (ViewDepKind::Dev, &entry.dev_dependencies),
+            ];
+            let mut edges = Vec::new();
+            for (kind, deps) in sections {
+                if kind == ViewDepKind::Dev && !include_dev {
+                    continue;
+                }
+                for (name, range) in deps {
+                    let target = match resolve(key, name) {
+                        Some(found) => target_of(&found),
+                        None => ViewTarget::Unresolved(range.clone()),
+                    };
+                    edges.push(ViewEdge {
+                        name: name.clone(),
+                        kind,
+                        target,
+                        specifier: Some(range.clone()),
+                    });
+                }
+            }
+            edges
+        };
+
+        let mut packages = Vec::new();
+        let mut importers = Vec::new();
+        for (key, entry) in &self.packages {
+            if entry.link {
+                continue;
+            }
+            let importer = is_importer_key(key);
+            let dependencies = edges_of(key, entry, importer);
+            if importer {
+                let mut imp = ViewImporter::new(key);
+                imp.name = entry.name.clone();
+                imp.dependencies = dependencies;
+                importers.push(imp);
+                continue;
+            }
+            let folder_name = key.rsplit_once("node_modules/").map_or(&**key, |(_, n)| n);
+            let name = entry
+                .name
+                .clone()
+                .unwrap_or_else(|| folder_name.to_string());
+            let mut pkg =
+                ViewPackage::new(key.clone(), name, entry.version.clone().unwrap_or_default());
+            pkg.integrity = entry.integrity.clone();
+            pkg.resolution = entry.resolved.clone();
+            pkg.dependencies = dependencies;
+            let flag = |key: &str| {
+                entry
+                    .other
+                    .get(key)
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            };
+            let dev_optional = flag("devOptional");
+            pkg.flags = ViewFlags {
+                dev: entry.dev || dev_optional,
+                optional: entry.optional || dev_optional,
+                peer: entry.peer,
+                bundled: flag("inBundle"),
+            };
+            let strings = |v: Option<&Value>| -> Vec<String> {
+                match v {
+                    Some(Value::String(s)) => vec![s.clone()],
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            };
+            pkg.platform = ViewPlatform {
+                os: strings(entry.os.as_ref()),
+                cpu: strings(entry.cpu.as_ref()),
+                libc: strings(entry.other.get("libc")),
+            };
+            packages.push(pkg);
+        }
+        LockfileView::from_parts(packages, importers, Default::default(), ViewMeta::default())
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

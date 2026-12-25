@@ -267,9 +267,10 @@ fn pnpm_env_document_is_skipped() {
 }
 
 #[test]
-fn pnpm_unsupported_version() {
-    let err = parse(LockfileKind::Pnpm, "lockfileVersion: 5.4\n").unwrap_err();
-    assert!(matches!(err, Error::UnsupportedVersion { .. }), "{err}");
+fn pnpm_v5_lockfile_is_read_by_the_shared_parser() {
+    let lock = parse(LockfileKind::Pnpm, "lockfileVersion: 5.4\n").unwrap();
+    assert_eq!(lock.format(), LockfileFormat::Pnpm);
+    assert_eq!(lock.lockfile_version(), "5.4");
 }
 
 #[test]

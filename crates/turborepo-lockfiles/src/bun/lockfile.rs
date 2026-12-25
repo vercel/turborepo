@@ -402,6 +402,252 @@ impl crate::TransitiveEdgeResolver for BunEdgeResolver<'_> {
     }
 }
 
+fn bun_segment_end(rest: &str) -> usize {
+    if rest.starts_with('@') {
+        match rest.find('/') {
+            Some(s) => rest[s + 1..].find('/').map_or(rest.len(), |e| s + 1 + e),
+            None => rest.len(),
+        }
+    } else {
+        rest.find('/').unwrap_or(rest.len())
+    }
+}
+
+fn bun_parent_key(key: &str) -> &str {
+    let mut start = 0;
+    let mut i = 0;
+    while i < key.len() {
+        start = i;
+        let end = bun_segment_end(&key[i..]);
+        if i + end >= key.len() {
+            break;
+        }
+        i += end + 1;
+    }
+    if start == 0 { "" } else { &key[..start - 1] }
+}
+
+impl BunLockfile {
+    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+        use std::collections::{BTreeSet, HashMap};
+
+        use serde_json::Value;
+
+        use crate::{
+            bun::data::Negatable,
+            diff::{
+                LockfileView, ViewCatalogEntry, ViewDepKind, ViewEdge, ViewImporter, ViewMeta,
+                ViewPackage, ViewPlatform, ViewTarget, normalize_importer_path, split_name_at,
+            },
+        };
+
+        let mut child: HashMap<(&str, &str), &str> = HashMap::new();
+        for key in self.data.packages.keys() {
+            let parent = bun_parent_key(key);
+            let name = key[parent.len()..].trim_start_matches('/');
+            child.insert((parent, name), key.as_str());
+        }
+        let target_of = |key: &str| -> ViewTarget {
+            let Some(entry) = self.data.packages.get(key) else {
+                return ViewTarget::Package(key.to_string());
+            };
+            let Some((_, rest)) = split_name_at(&entry.ident) else {
+                return ViewTarget::Package(key.to_string());
+            };
+            if let Some(path) = rest.strip_prefix("workspace:") {
+                ViewTarget::Importer(normalize_importer_path(path))
+            } else {
+                ViewTarget::Package(key.to_string())
+            }
+        };
+        let resolve = |from: &str, name: &str| -> Option<String> {
+            let mut parent = from;
+            loop {
+                if let Some(k) = child.get(&(parent, name)) {
+                    return Some((*k).to_string());
+                }
+                if parent.is_empty() {
+                    return None;
+                }
+                parent = bun_parent_key(parent);
+            }
+        };
+        let platform_strings = |neg: &Negatable| -> Vec<String> {
+            match neg {
+                Negatable::None => Vec::new(),
+                Negatable::Single(s) if s == "none" => Vec::new(),
+                Negatable::Single(s) => vec![s.clone()],
+                Negatable::Multiple(v) => v.clone(),
+                Negatable::Negated(v) => v.iter().map(|s| format!("!{s}")).collect(),
+            }
+        };
+        let value_strings = |v: Option<&Value>| -> Vec<String> {
+            match v {
+                Some(Value::String(s)) if !s.is_empty() && s != "none" => vec![s.clone()],
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let make_edges = |from: &str,
+                          sections: &[(
+            ViewDepKind,
+            Option<&std::collections::BTreeMap<String, String>>,
+        )],
+                          optional_peers: &BTreeSet<String>,
+                          include_dev: bool|
+         -> Vec<ViewEdge> {
+            let mut edges = Vec::new();
+            for (kind, deps) in sections {
+                if *kind == ViewDepKind::Dev && !include_dev {
+                    continue;
+                }
+                let Some(deps) = deps else { continue };
+                for (name, range) in deps.iter() {
+                    let target = match resolve(from, name) {
+                        Some(key) => target_of(&key),
+                        None => ViewTarget::Unresolved(range.clone()),
+                    };
+                    if *kind == ViewDepKind::Peer
+                        && !matches!(target, ViewTarget::Package(_))
+                        && optional_peers.contains(name)
+                    {
+                        continue;
+                    }
+                    edges.push(ViewEdge {
+                        name: name.clone(),
+                        kind: *kind,
+                        target,
+                        specifier: Some(range.clone()),
+                    });
+                }
+            }
+            edges
+        };
+
+        let mut importers = Vec::new();
+        for (path, workspace) in &self.data.workspaces {
+            let prefix = if path.is_empty() {
+                ""
+            } else {
+                workspace.name.as_str()
+            };
+            let sections = [
+                (ViewDepKind::Prod, workspace.dependencies.as_ref()),
+                (
+                    ViewDepKind::Optional,
+                    workspace.optional_dependencies.as_ref(),
+                ),
+                (ViewDepKind::Peer, workspace.peer_dependencies.as_ref()),
+                (ViewDepKind::Dev, workspace.dev_dependencies.as_ref()),
+            ];
+            let optional_peers = workspace
+                .optional_peers
+                .as_deref()
+                .map(|v| v.iter().cloned().collect())
+                .unwrap_or_default();
+            let mut imp = ViewImporter::new(path);
+            imp.name = (!workspace.name.is_empty()).then(|| workspace.name.clone());
+            imp.dependencies = make_edges(prefix, &sections, &optional_peers, true);
+            importers.push(imp);
+        }
+
+        let mut packages = Vec::new();
+        for (key, entry) in &self.data.packages {
+            let Some((name, rest)) = split_name_at(&entry.ident) else {
+                continue;
+            };
+            if rest.starts_with("workspace:") {
+                continue;
+            }
+            let is_registry_version = !rest.contains(':') && !rest.contains('/');
+            let info = entry.info.as_ref();
+            let mut pkg = ViewPackage::new(
+                key.clone(),
+                name,
+                if is_registry_version { rest } else { "" },
+            );
+            if !is_registry_version {
+                pkg.resolution = Some(rest.to_string());
+                if let Some(version) = info
+                    .and_then(|i| i.other.get("version"))
+                    .and_then(Value::as_str)
+                {
+                    pkg.version = version.to_string();
+                }
+            } else if let Some(registry) = entry.registry.as_deref().filter(|s| !s.is_empty()) {
+                pkg.resolution = Some(registry.to_string());
+            }
+            pkg.integrity = entry
+                .checksum
+                .as_deref()
+                .filter(|s| s.starts_with("sha"))
+                .or_else(|| entry.integrity.as_deref().filter(|s| s.starts_with("sha")))
+                .map(str::to_string);
+            if let Some(info) = info {
+                let optional_peers = info.optional_peers.clone();
+                let sections = [
+                    (ViewDepKind::Prod, Some(&info.dependencies)),
+                    (ViewDepKind::Optional, Some(&info.optional_dependencies)),
+                    (ViewDepKind::Peer, Some(&info.peer_dependencies)),
+                    (ViewDepKind::Dev, Some(&info.dev_dependencies)),
+                ];
+                pkg.dependencies = make_edges(key, &sections, &optional_peers, false);
+                pkg.platform = ViewPlatform {
+                    os: platform_strings(&info.os),
+                    cpu: platform_strings(&info.cpu),
+                    libc: value_strings(info.other.get("libc")),
+                };
+            }
+            packages.push(pkg);
+        }
+
+        let mut meta = ViewMeta::default();
+        for (k, v) in &self.data.overrides {
+            if let Some(version) = v.version() {
+                meta.overrides.insert(k.clone(), version.to_string());
+            }
+        }
+        for (cat, entries) in &self.data.catalogs {
+            let m = entries
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        ViewCatalogEntry {
+                            specifier: v.clone(),
+                            version: v.clone(),
+                        },
+                    )
+                })
+                .collect();
+            meta.catalogs.insert(cat.clone(), m);
+        }
+        if !self.data.catalog.is_empty() {
+            let m = self
+                .data
+                .catalog
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        ViewCatalogEntry {
+                            specifier: v.clone(),
+                            version: v.clone(),
+                        },
+                    )
+                })
+                .collect();
+            meta.catalogs.insert("default".to_string(), m);
+        }
+        meta.patched_dependencies = self.data.patched_dependencies.clone();
+
+        LockfileView::from_parts(packages, importers, Default::default(), meta)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
