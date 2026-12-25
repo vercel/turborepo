@@ -15,7 +15,7 @@ use serde_json::json;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::{
     external_resolution::ExternalPackageIdentity, package_graph::PackageGraph,
-    package_json::PackageJson, package_manager::PackageManager,
+    package_json::PackageJson, package_manager::JsPackageManager,
     test_support::StaticPackageDiscovery,
 };
 
@@ -152,7 +152,7 @@ async fn wide_repository() -> PackageGraph {
         PackageJson::from_value(json!({ "name": "root", "dependencies": root_dependencies }))
             .unwrap(),
     )
-    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+    .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
     .with_package_jsons(Some(package_jsons))
     .with_lockfile(Some(Box::new(WideLockfile)))
     .build()
