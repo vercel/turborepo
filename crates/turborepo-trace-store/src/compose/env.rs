@@ -68,8 +68,7 @@
 //! that is not an environment helper is not this layer's: it stays a computed
 //! read, and so does a record that stands for such a call next to a helper's
 //! (`read(c ? getEnv('X', F) : pick())`: one record of origin `call` for both),
-//! since a file read from the environment is ignored by default and the other
-//! function's value is not the environment's ([`env_fed`]).
+//! since the other function's value is not the environment's ([`env_fed`]).
 //!
 //! # Values set outside the repository
 //!
@@ -84,9 +83,8 @@
 //!   declare. For a template with literal text the registry still covers it:
 //!   whatever directory the variable names, the file read ends with the literal
 //!   text, and all such repository files are dependencies. For a use that is
-//!   the bare variable nothing bounds it, and this module assumes the value is
-//!   outside the repository. Declare the exception in `turbotrace.toml`, which
-//!   makes the declared paths assigned values of the variable:
+//!   the bare variable nothing bounds it. Without an assignment or declaration,
+//!   keep that reader open. A declaration supplies the paths instead:
 //!
 //!   ```toml
 //!   [[env]]
@@ -124,10 +122,9 @@
 //!    none of the 174 such assignments of a variable that is read as a path
 //!    names a repository path (they are mounted secrets, absolute paths and
 //!    plain words). Declare what they set to repository paths with `[[env]]`.
-//! 3. *Outside values are outside paths* for a bare variable, as described
-//!    above, and for a path below a directory that only something outside the
-//!    repository names when the rest of the path is too unspecific to bound
-//!    anything (`${DIR}/${id}.json`).
+//! 3. Where a variable has assignments, those cover its repository paths. A
+//!    broad suffix under an externally supplied directory (`${DIR}/${id}.json`)
+//!    is still assumed external.
 //! 4. The join is global and flow-insensitive: a reader depends on every value
 //!    any file assigns to the variable, whichever process runs it. That
 //!    over-approximates and never drops a value.
@@ -245,6 +242,7 @@ pub struct EnvStats {
 /// One assignment of a variable.
 struct SetSite {
     node: u32,
+    candidate: bool,
     line: u32,
     value: EnvValue,
     /// Byte span of the assigned expression, when the extractor could not
@@ -273,9 +271,14 @@ impl SetIndex<'_> {
             .iter()
             .filter_map(|(node, f)| match EnvFact::decode(f)? {
                 EnvFact::Set {
-                    line, value, at, ..
+                    line,
+                    value,
+                    at,
+                    candidate,
+                    ..
                 } => Some(SetSite {
                     node: *node,
+                    candidate,
                     line,
                     value,
                     at,
@@ -363,8 +366,8 @@ enum CBase {
 struct Conc {
     base: CBase,
     text: String,
-    /// The text is a variable set outside the repository and nothing else.
-    outside: bool,
+    /// The path consists solely of this externally supplied variable.
+    bare: Option<Box<str>>,
     /// The text starts with a variable that only something outside the
     /// repository sets (not one whose assignment in the repository could
     /// not be evaluated).
@@ -517,6 +520,9 @@ struct Eval<'g> {
     vars: Vec<String>,
     /// One of them is declared in the hints file.
     declared: bool,
+    /// An environment value had no bounded value: a bare variable nothing
+    /// assigns or declares, or an assignment that could not be evaluated.
+    open_env: bool,
     /// The value of a variable already evaluated, by depth: files that share an
     /// acyclic chain of assignments would otherwise expand it once per path
     /// through the chain.
@@ -569,6 +575,40 @@ impl<'g> Eval<'g> {
         Ok(out)
     }
 
+    /// Keep successful paths even if another branch calls an unknown function.
+    /// Only whole paths are independent: an unknown part of a nested expression
+    /// must still fail that expression rather than produce a partial path.
+    fn read_alts(&mut self, alts: &[EnvAlt], cx: Cx<'_>) -> (Vec<Conc>, Result<(), String>) {
+        let mut out = Vec::new();
+        let mut status = Ok(());
+        for alt in alts {
+            match self.alts(std::slice::from_ref(alt), cx, 0) {
+                Ok(values) => {
+                    for value in values {
+                        if out.contains(&value) {
+                            continue;
+                        }
+                        if out.len() >= MAX_VALUES {
+                            self.open_env = true;
+                            return (out, Err("too many alternatives".to_owned()));
+                        }
+                        out.push(value);
+                    }
+                }
+                Err(e) => {
+                    if self.steps > MAX_STEPS {
+                        self.open_env = true;
+                        return (out, Err(e));
+                    }
+                    if status.is_ok() {
+                        status = Err(e);
+                    }
+                }
+            }
+        }
+        (out, status)
+    }
+
     fn term(
         &mut self,
         base: CBase,
@@ -582,7 +622,7 @@ impl<'g> Eval<'g> {
         let mut acc = vec![Conc {
             base,
             text: String::new(),
-            outside: false,
+            bare: None,
             ext_head: false,
         }];
         for (i, p) in parts.iter().enumerate() {
@@ -591,14 +631,14 @@ impl<'g> Eval<'g> {
                 EnvPart::Lit(s) => {
                     for c in &mut acc {
                         c.text.push_str(s);
-                        c.outside = false;
+                        c.bare = None;
                     }
                     continue;
                 }
                 EnvPart::Wild => {
                     for c in &mut acc {
                         c.text.push(WILD);
-                        c.outside = false;
+                        c.bare = None;
                     }
                     continue;
                 }
@@ -632,10 +672,13 @@ impl<'g> Eval<'g> {
                             Err(_) if bounded => vals.push(Conc {
                                 base: CBase::Str,
                                 text: WILD.to_string(),
-                                outside: false,
+                                bare: None,
                                 ext_head: false,
                             }),
-                            Err(e) => return Err(e),
+                            Err(e) => {
+                                self.open_env = true;
+                                return Err(e);
+                            }
                         }
                     }
                     vals
@@ -757,7 +800,7 @@ impl<'g> Eval<'g> {
             Some(Known::Root) => out.push(Conc {
                 base: CBase::Dir(String::new()),
                 text: String::new(),
-                outside: false,
+                bare: None,
                 ext_head: false,
             }),
             // Set outside the repository to a path outside it: no alternative.
@@ -765,7 +808,7 @@ impl<'g> Eval<'g> {
             None => out.push(Conc {
                 base: CBase::Str,
                 text: WILD.to_string(),
-                outside: true,
+                bare: Some(name.into()),
                 ext_head: true,
             }),
         }
@@ -775,7 +818,7 @@ impl<'g> Eval<'g> {
                 out.push(Conc {
                     base: CBase::Dir(String::new()),
                     text: glob_text(v),
-                    outside: false,
+                    bare: None,
                     ext_head: false,
                 });
             }
@@ -1292,7 +1335,7 @@ impl<'g> Eval<'g> {
             let c = Conc {
                 base,
                 text: v.to_owned(),
-                outside: false,
+                bare: None,
                 ext_head: false,
             };
             if !out.contains(&c) {
@@ -1427,13 +1470,9 @@ fn glob_text(glob: &str) -> String {
 /// and none has a part that another function returns. Calls of other functions
 /// are not this module's.
 ///
-/// One record stands for every alternative of its origin, and a record this
-/// layer keeps as an environment read is ignored by default when it is a file
-/// read (an input from outside the repository). So one alternative that is not
-/// the environment's keeps the record what it was: `readFileSync(c ?
-/// getEnv('X', F) : pick())` is as open as `readFileSync(pick())`. (The
-/// extractor's rule for the origin of a record is the same: `env` only when
-/// every unknown part is one the policy may ignore.)
+/// One record stands for every alternative of its origin. An alternative that
+/// supplied by the environment keeps its original record: `readFileSync(c ?
+/// getEnv('X', F) : pick())` must still account for `pick()`.
 fn env_fed(
     alts: &[EnvAlt],
     cx: Cx<'_>,
@@ -1479,7 +1518,7 @@ fn splice(prefix: &Conc, v: &Conc, head: bool) -> Result<Conc, String> {
                 // the working directory.
                 base: if absolute { CBase::Str } else { CBase::Cwd },
                 text: v.text.clone(),
-                outside: v.outside,
+                bare: v.bare.clone(),
                 ext_head: v.ext_head,
             }),
             // `path.join(__dirname, v)`: a relative value, or one set outside the
@@ -1487,7 +1526,7 @@ fn splice(prefix: &Conc, v: &Conc, head: bool) -> Result<Conc, String> {
             (CBase::Dir(d), CBase::Str) if !v.text.starts_with('/') => Ok(Conc {
                 base: CBase::Dir(d.clone()),
                 text: v.text.clone(),
-                outside: false,
+                bare: None,
                 ext_head: false,
             }),
             (CBase::Dir(_), _) => Err("an absolute value joined to a file's directory".to_owned()),
@@ -1499,7 +1538,7 @@ fn splice(prefix: &Conc, v: &Conc, head: bool) -> Result<Conc, String> {
     Ok(Conc {
         base: prefix.base.clone(),
         text: format!("{}{}", prefix.text, v.text),
-        outside: false,
+        bare: None,
         ext_head: prefix.ext_head,
     })
 }
@@ -1651,7 +1690,7 @@ impl Graph {
     ) -> Result<Vec<Target>, String> {
         let text = c.text.strip_prefix("file://").unwrap_or(&c.text);
         let absolute =
-            !c.outside && matches!(c.base, CBase::Str | CBase::Cwd) && text.starts_with('/');
+            c.bare.is_none() && matches!(c.base, CBase::Str | CBase::Cwd) && text.starts_with('/');
         if !absolute {
             return Ok(vec![self.env_target(c, module)?]);
         }
@@ -1661,8 +1700,8 @@ impl Graph {
     /// What the evaluated value `c` names for a reference of `kind` (a value
     /// that is no absolute path: [`Graph::env_targets`]).
     fn env_target(&self, c: &Conc, module: bool) -> Result<Target, String> {
-        if c.outside {
-            // The bare variable, set outside the repository: a path outside it.
+        if c.bare.is_some() {
+            // The caller has checked for a bare variable with no known values.
             return Ok(Target::Nothing);
         }
         let literal = c.text.replace(WILD, "");
@@ -2138,6 +2177,7 @@ impl Graph {
                 sites: Vec::new(),
                 vars: Vec::new(),
                 declared: false,
+                open_env: false,
                 memo: HashMap::new(),
                 steps: 0,
                 cuts: 0,
@@ -2155,15 +2195,36 @@ impl Graph {
                 if walked_buf.is_none() {
                     return Err("the snapshot has no file list".to_owned());
                 }
-                let concs = ev.alts(&u.value.alts, cx, 0)?;
-                if module && !ev.declared && !concs.is_empty() && concs.iter().all(|c| c.outside) {
-                    // Code named only from outside the repository: nothing bounds it.
+                let (concs, status) = if module {
+                    (ev.alts(&u.value.alts, cx, 0)?, Ok(()))
+                } else {
+                    ev.read_alts(&u.value.alts, cx)
+                };
+                if module
+                    && !ev.declared
+                    && !concs.is_empty()
+                    && concs.iter().all(|c| c.bare.is_some())
+                {
                     return Err(format!(
                         "the repository never assigns {}: the module is named outside it",
                         ev.vars.join(", ")
                     ));
                 }
+                // Check each alternative independently. A fallback or a known value
+                // for X cannot bound Y in `read(process.env.X ?? process.env.Y)`,
+                // and the known alternatives still name dependencies.
+                let mut unbound: Option<String> = None;
                 for c in &concs {
+                    if !module
+                        && let Some(name) = c.bare.as_deref()
+                        && !declared.contains_key(name)
+                        && !task_sets.contains_key(name)
+                        && sets.get(name).is_none_or(|v| v.iter().all(|s| s.candidate))
+                    {
+                        ev.open_env = true;
+                        unbound.get_or_insert_with(|| name.to_owned());
+                        continue;
+                    }
                     for target in self.env_targets(c, module, &walked, &mut truncated)? {
                         if report.is_some() {
                             values.push(format!("{target:?}"));
@@ -2171,6 +2232,12 @@ impl Graph {
                         let (node, kind) = (u.node, u.kind);
                         self.env_resolve(&walked, &names, node, kind, u.from, target, &mut res)?;
                     }
+                }
+                status?;
+                if let Some(name) = unbound {
+                    return Err(format!(
+                        "the repository never assigns {name}: the path could name any file"
+                    ));
                 }
                 Ok(())
             })();
@@ -2279,10 +2346,23 @@ impl Graph {
                         })
                 });
             match &outcome {
-                // A record that other alternatives of the reference share (they have the
-                // same kind, line and span, which is all a patch can name) stays as it
-                // is: what was found above is a dependency, and the reference is open by
-                // the other alternative either way.
+                // Names can bound the other alternative, not the environment
+                // value. Keep its record and add the unresolved read separately.
+                Err(reason)
+                    if !module
+                        && ev.open_env
+                        && (shared || !env_fed(&u.value.alts, cx, &helpers, self)) =>
+                {
+                    patch.add_uncertainty_from(
+                        from,
+                        q::UncertaintyKind::EnvDependent,
+                        u.line,
+                        reason,
+                        q::Effect::Read,
+                        q::Origin::Env,
+                    );
+                    stats.kept += 1;
+                }
                 _ if shared => {}
                 Ok(()) => {
                     for (kind, line, span, _, _) in records {
@@ -2375,7 +2455,7 @@ mod tests {
         Conc {
             base,
             text: text.replace('\u{1}', "\u{0}"),
-            outside: false,
+            bare: None,
             ext_head: false,
         }
     }

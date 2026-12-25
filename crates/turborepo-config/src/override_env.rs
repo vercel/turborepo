@@ -6,7 +6,10 @@ use std::{
 use turborepo_secret::{Credential, CredentialOrigin};
 use turborepo_types::UIMode;
 
-use crate::{ConfigurationOptions, Error, ResolvedConfigurationOptions, env::truth_env_var};
+use crate::{
+    ConfigurationOptions, Error, ResolvedConfigurationOptions,
+    env::{EnvReader, truth_env_var},
+};
 
 /*
 Hi! If you're new here:
@@ -42,21 +45,13 @@ impl<'a> TryFrom<&'a HashMap<OsString, OsString>> for Input {
     type Error = Error;
 
     fn try_from(environment: &'a HashMap<OsString, OsString>) -> Result<Self, Self::Error> {
-        let get_value = |key: &str| -> Result<Option<String>, Error> {
-            let Some(value) = environment.get(OsStr::new(key)) else {
-                return Ok(None);
-            };
-            let value = value
-                .to_str()
-                .ok_or_else(|| Error::Encoding(key.to_ascii_uppercase()))?;
-            Ok(Some(value.to_string()))
-        };
+        let env = EnvReader::new(environment);
         Ok(Self {
-            TURBO_TEAM: get_value("turbo_team")?,
-            TURBO_TEAMID: get_value("turbo_teamid")?,
-            TURBO_TOKEN: get_value("turbo_token")?,
-            VERCEL_ARTIFACTS_OWNER: get_value("vercel_artifacts_owner")?,
-            VERCEL_ARTIFACTS_TOKEN: get_value("vercel_artifacts_token")?,
+            TURBO_TEAM: env.string("TURBO_TEAM")?,
+            TURBO_TEAMID: env.string("TURBO_TEAMID")?,
+            TURBO_TOKEN: env.string("TURBO_TOKEN")?,
+            VERCEL_ARTIFACTS_OWNER: env.string("VERCEL_ARTIFACTS_OWNER")?,
+            VERCEL_ARTIFACTS_TOKEN: env.string("VERCEL_ARTIFACTS_TOKEN")?,
         })
     }
 }

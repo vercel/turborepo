@@ -29,7 +29,7 @@ use turbopath::{MAX_TRACE_ARTIFACT_BYTES, read_regular_file_bounded_bytes};
 /// Version of the shard layout. Bump on any change to the types in this module.
 /// (46: `EdgeRec::request` carries the original module request separately from
 /// a human-readable framework edge label.)
-pub const FORMAT_VERSION: u32 = 46;
+pub const FORMAT_VERSION: u32 = 47;
 
 const MAGIC: &[u8; 8] = b"DTSHARD\0";
 const HEADER: usize = 32;

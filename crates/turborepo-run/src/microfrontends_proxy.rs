@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use itertools::Itertools;
 use tracing::{debug, error, info, warn};
 use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_microfrontends_proxy::ProxyServer;
@@ -55,29 +54,10 @@ impl Run {
         &self,
         mfe_configs: &MicrofrontendsConfigs,
     ) -> Result<turborepo_microfrontends::Config, Error> {
-        let config_path = mfe_configs
-            .configs()
-            .sorted_by(|(a, _), (b, _)| a.cmp(b))
-            .find_map(|(pkg, _tasks)| mfe_configs.config_filename(pkg));
-
-        let Some(config_path) = config_path else {
-            return Err(Error::Proxy(
-                "No microfrontends config file found".to_string(),
-            ));
-        };
-
-        let full_path = self.repo_root().join_unix_path(config_path);
-        let contents = std::fs::read_to_string(&full_path).map_err(|e| {
-            Error::Proxy(format!("Failed to read microfrontends config file: {}", e))
-        })?;
-
-        let config = turborepo_microfrontends::TurborepoMfeConfig::from_str(
-            &contents,
-            full_path.as_str(),
-        )
-        .map_err(|e| Error::Proxy(format!("Failed to parse microfrontends config: {}", e)))?;
-
-        Ok(config.into_config())
+        mfe_configs
+            .proxy_config()
+            .cloned()
+            .ok_or_else(|| Error::Proxy("No microfrontends config file found".to_string()))
     }
 
     async fn start_proxy_server(

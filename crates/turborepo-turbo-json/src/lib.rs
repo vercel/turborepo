@@ -31,6 +31,7 @@ pub mod loader;
 pub mod parser;
 pub mod processed;
 pub mod raw;
+pub mod resolver;
 pub mod setup;
 pub mod task_fields;
 pub mod validator;
@@ -52,6 +53,10 @@ pub use raw::{
     HasConfigBeyondExtends, Pipeline, RawExperimentalObservability, RawObservabilityOtel,
     RawObservabilityOtelMetrics, RawPackageTurboJson, RawRemoteCacheOptions, RawRootTurboJson,
     RawTaskDefinition, RawTurboJson, RootConfig,
+};
+pub use resolver::{
+    AmbiguousExtends, ChainError, ChainLoader, ConfigResolver, CyclicExtends,
+    MissingTurboJsonExtends, resolve_extends,
 };
 pub use setup::{
     AdditionalTool, AdditionalToolSource, ArtifactFormat, ArtifactPlatform, BUILTIN_REGISTRY,
