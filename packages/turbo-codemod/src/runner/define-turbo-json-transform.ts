@@ -1,11 +1,11 @@
 import path from "node:path";
 import type { Schema } from "@turbo/types";
 import {
-  editTurboJson,
   readTurboJson,
   type TurboJson,
   type TurboJsonEdit
 } from "@turbo/utils/turbo-json";
+import { editTurboJson } from "@turbo/utils/turbo-json-edit";
 import {
   getTurboConfigs,
   getWorkspaceConfigs,

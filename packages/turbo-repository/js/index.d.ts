@@ -152,6 +152,18 @@ export declare class Workspace {
   findPackageByPath(path: string): Promise<Package>;
 }
 
+/** Apply edits to a JSON/JSONC document, preserving comments and formatting. */
+export declare function editTurboJson(
+  text: string,
+  edits: Array<TurboJsonEdit>
+): string;
+
+export declare const enum JsonEditKind {
+  Set = "set",
+  Delete = "delete",
+  Rename = "rename"
+}
+
 /** A single, typed reason lockfile package extraction was incomplete. */
 export interface LockfileError {
   /** The typed failure category, for grouping in metrics. */
@@ -267,6 +279,17 @@ export interface StaticWorkspaceRoot {
   toolchain: string;
   kind: string;
   relativePath: string;
+}
+
+/**
+ * One edit to a JSON/JSONC document. `valueJson` is the serialized JSON
+ * value for a `set` edit.
+ */
+export interface TurboJsonEdit {
+  kind: JsonEditKind;
+  path: Array<string | number>;
+  valueJson?: string;
+  to?: string;
 }
 
 /** Options for [`Workspace::find`]. */

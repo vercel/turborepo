@@ -5,10 +5,11 @@ edition = { workspace = true }
 license = "MIT"
 
 [package.metadata]
-concept = "Setting or removing one value in a JSON file without touching comments or formatting."
+concept = "Setting, removing, or renaming one value in a JSON file without touching comments or formatting."
 
 [dependencies]
 jsonc-parser = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
