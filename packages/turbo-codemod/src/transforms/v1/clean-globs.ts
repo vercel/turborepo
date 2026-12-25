@@ -1,13 +1,5 @@
-import type { SchemaV1 } from "@turbo/types";
-import {
-  getTurboConfigs,
-  resolveTurboConfigPath
-} from "@turbo/utils/get-turbo-configs";
-import type { TransformerArgs, Transformer } from "../../types";
-import type { TransformerResults } from "../../runner";
-import { getTransformerHelpers } from "../../utils/get-transformer-helpers";
-import { loadTurboJson } from "../../utils/load-turbo-json";
-import { isPipelineKeyMissing } from "../../utils/is-pipeline-key-missing";
+import type { TurboJsonEdit } from "@turbo/utils/turbo-json";
+import { defineTurboJsonTransform } from "../../runner";
 
 // transformer details
 const TRANSFORMER = "clean-globs";
@@ -15,61 +7,58 @@ const DESCRIPTION =
   "Automatically clean up invalid globs from your 'turbo.json' file";
 const INTRODUCED_IN = "1.11.0";
 
-export function transformer({
-  root,
-  options
-}: TransformerArgs): TransformerResults {
-  const { runner } = getTransformerHelpers({
-    transformer: TRANSFORMER,
-    rootPath: root,
-    options
-  });
+interface GlobTaskConfig {
+  inputs?: unknown;
+  outputs?: unknown;
+}
 
-  const { configPath: turboConfigPath, error: resolveError } =
-    resolveTurboConfigPath(root);
-  if (resolveError) {
-    return runner.abortTransform({ reason: resolveError });
-  }
-  if (!turboConfigPath) {
-    return runner.abortTransform({
-      reason: `No turbo.json or turbo.jsonc found at ${root}. Is the path correct?`
-    });
+interface GlobConfig {
+  pipeline?: Record<string, GlobTaskConfig>;
+}
+
+function cleanGlobArray(
+  edits: Array<TurboJsonEdit>,
+  path: ReadonlyArray<string>,
+  value: unknown
+): void {
+  if (!Array.isArray(value)) {
+    return;
   }
 
-  const turboJson: SchemaV1 = loadTurboJson(turboConfigPath);
-  runner.modifyFile({
-    filePath: turboConfigPath,
-    after: migrateConfig(turboJson)
-  });
+  for (const [index, pattern] of value.entries()) {
+    if (typeof pattern !== "string") {
+      throw new TypeError(`${path.join(".")}[${index}] must be a string`);
+    }
 
-  // find and migrate any workspace configs
-  const workspaceConfigs = getTurboConfigs(root);
-  for (const workspaceConfig of workspaceConfigs) {
-    const { config, turboConfigPath: filePath } = workspaceConfig;
-    if ("pipeline" in config) {
-      runner.modifyFile({
-        filePath,
-        after: migrateConfig(config)
-      });
+    const cleaned = fixGlobPattern(pattern);
+    if (cleaned !== pattern) {
+      edits.push({ kind: "set", path: [...path, index], value: cleaned });
     }
   }
-
-  return runner.finish();
 }
 
-function migrateConfig(config: SchemaV1) {
-  if (isPipelineKeyMissing(config)) {
-    return config;
-  }
+const transformerMeta = defineTurboJsonTransform<GlobConfig>({
+  name: TRANSFORMER,
+  description: DESCRIPTION,
+  introducedIn: INTRODUCED_IN,
+  edits: ({ file }) => {
+    const config = file.value;
+    if (
+      typeof config.pipeline !== "object" ||
+      config.pipeline === null ||
+      Array.isArray(config.pipeline)
+    ) {
+      return [];
+    }
 
-  const mapGlob = (glob: string) => fixGlobPattern(glob);
-  for (const [_, taskDef] of Object.entries(config.pipeline)) {
-    taskDef.inputs = taskDef.inputs?.map(mapGlob);
-    taskDef.outputs = taskDef.outputs?.map(mapGlob);
+    const edits: Array<TurboJsonEdit> = [];
+    for (const [taskName, taskDef] of Object.entries(config.pipeline)) {
+      cleanGlobArray(edits, ["pipeline", taskName, "inputs"], taskDef.inputs);
+      cleanGlobArray(edits, ["pipeline", taskName, "outputs"], taskDef.outputs);
+    }
+    return edits;
   }
-
-  return config;
-}
+});
 
 export function fixGlobPattern(pattern: string): string {
   // A leading '!' negates the glob, it doesn't name a folder, so clean the
@@ -106,12 +95,7 @@ export function fixGlobPattern(pattern: string): string {
   return oldPattern;
 }
 
-const transformerMeta: Transformer = {
-  name: TRANSFORMER,
-  description: DESCRIPTION,
-  introducedIn: INTRODUCED_IN,
-  transformer
-};
+export const transformer = transformerMeta.transformer;
 
 // eslint-disable-next-line import/no-default-export -- transforms require default export
 export default transformerMeta;
