@@ -305,6 +305,42 @@ fn a_test_only_edit_is_still_a_change_to_embedded_source_bytes() {
 }
 
 #[test]
+fn test_only_source_readers_do_not_reach_their_consumers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers=['crates/*']\nresolver='2'\n",
+    );
+    write(
+        &root,
+        "crates/other/Cargo.toml",
+        "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let file = "crates/other/src/lib.rs";
+    let original = "#[cfg(test)] mod checks { fn old() {} }\n";
+    write(&root, file, original);
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"pub fn greeting() {}
+        #[cfg(test)] mod tests {
+            const SOURCE: &str = include_str!("../../other/src/lib.rs");
+        }"#,
+    );
+    commit(&root, "base");
+    write(&root, file, &original.replace("old", "new"));
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["lib-a", "other"]
+    );
+}
+
+#[test]
 fn a_library_without_a_test_harness_still_narrows_its_doctests() {
     let (_tmp, root) = temp_repo();
     workspace(

@@ -58,6 +58,11 @@ pub(crate) fn scope_test_edits<V: GraphView>(
         changes.spared.push((path.to_owned(), vec![n]));
         let (readers, attrs) = engine.reverse().neighbors(n);
         for (&reader, attr) in readers.iter().zip(attrs) {
+            // The test-only walk already follows embeds. Seeding a guarded
+            // embed here would turn its reader into a production change.
+            if attr.kind() == RefKind::Embed && attr.is_test() {
+                continue;
+            }
             if !matches!(attr.kind(), RefKind::Mod | RefKind::Package) {
                 changes.seeds.push((
                     NodeId(reader),
