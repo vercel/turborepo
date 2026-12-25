@@ -65,6 +65,8 @@ pub(crate) struct Layer {
     /// (`turborepo_trace_core::names::TEST_TAG`), by the directory of the
     /// crate: they count for the entries of that crate.
     scoped: Vec<(String, Vec<FileNames>)>,
+    /// Rust modules declared exclusively behind test-only edges.
+    test_modules: NodeSet,
     /// Source files with a names fact.
     pub files: usize,
     /// Names looked at.
@@ -1015,6 +1017,7 @@ pub(crate) fn build<V: GraphView>(
         return Layer {
             index: NameIndex::new(),
             scoped: Vec::new(),
+            test_modules: engine.empty(),
             files: 0,
             names: 0,
             data_files: 0,
@@ -1122,6 +1125,7 @@ pub(crate) fn build<V: GraphView>(
     Layer {
         index,
         scoped: scoped.into_iter().collect(),
+        test_modules,
         files,
         names,
         data_files,
@@ -1203,8 +1207,41 @@ pub(crate) fn apply<V: GraphView + Sync>(
     // The directories the commands of a build task run in, when that is known
     // (`turborepo_trace_store::Graph::task_dirs`).
     let tasks = |n: NodeId| g.task_dirs(n);
+    let test_readers = std::cell::LazyCell::new(|| {
+        crate::rustnames::test_readers(engine, opts, &layer.test_modules)
+    });
     let pass_with = |index: &NameIndex, entries: &NodeSet, runtime: &NodeSet| {
-        engine.named_affected(index, changes, entries, Some(runtime), opts, &cwds, &tasks)
+        let run = |index: &NameIndex, targets: &NodeSet| {
+            engine.named_affected(index, changes, targets, Some(runtime), opts, &cwds, &tasks)
+        };
+        let mut hits = run(index, entries);
+        // A linked library's unit tests may have supplied the first witness.
+        // Retry those entries together, leaving out only reads that *none*
+        // of them compile. A production read may still select the same test.
+        let mut retry = engine.empty();
+        let mut compiled = engine.empty();
+        hits.retain(|hit| {
+            if g.path(hit.entry).ends_with(".rs")
+                && let turborepo_trace_graph::Cause::Named { site, .. } = &hit.cause
+                && let Some(reader) = g.node_by_path(site)
+                && test_readers.contains(reader)
+            {
+                let modules = crate::rustnames::target_modules(engine, hit.entry);
+                if !modules.contains(reader) {
+                    retry.insert(hit.entry);
+                    compiled.union_with(&modules);
+                    return false;
+                }
+            }
+            true
+        });
+        if !retry.is_empty() {
+            let mut index = index.clone();
+            index.exclude_sites(test_readers.iter().filter(|&n| !compiled.contains(n)));
+            hits.extend(run(&index, &retry));
+            hits.sort_unstable_by_key(|r| r.entry.0);
+        }
+        hits
     };
     let pass = |entries: &NodeSet, runtime: &NodeSet| {
         let mut hits = pass_with(&layer.index, entries, runtime);

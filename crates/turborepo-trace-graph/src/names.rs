@@ -349,6 +349,8 @@ struct Pattern {
 /// The names of the indexed files.
 #[derive(Clone, Debug, Default)]
 pub struct NameIndex {
+    /// Files whose computed reads are absent from this build.
+    excluded_sites: HashSet<NodeId>,
     shapes: HashMap<Box<str>, Vec<NameRef>>,
     /// Shapes whose last segment code can continue ([`NameIndex::add_prefix`]).
     prefixes: HashMap<Box<str>, Vec<NameRef>>,
@@ -379,6 +381,18 @@ pub struct NameIndex {
 }
 
 impl NameIndex {
+    /// Skip reads that the targets of this pass do not compile. Their names
+    /// may still be used by other readers in the same process.
+    pub fn exclude_sites(&mut self, sites: impl IntoIterator<Item = NodeId>) {
+        self.excluded_sites.extend(sites);
+    }
+
+    fn sites<G: GraphView>(&self, engine: &Engine<'_, G>, opts: &AffectedOptions) -> Vec<NodeId> {
+        let mut sites = engine.named_sites(opts);
+        sites.retain(|n| !self.excluded_sites.contains(n));
+        sites
+    }
+
     /// A name in a side-effect-free module can reach a test only through its
     /// exports. Ask the barrel walk about all the first witnesses together:
     /// only a test that observes **none** of those modules can use the reduced
@@ -1143,7 +1157,7 @@ impl<G: GraphView> Engine<'_, G> {
         opts: &AffectedOptions,
     ) -> Vec<NameReport> {
         let g = self.graph();
-        let sites = self.named_sites(opts);
+        let sites = index.sites(self, opts);
         if sites.is_empty() {
             return Vec::new();
         }
@@ -1240,7 +1254,7 @@ impl<G: GraphView> Engine<'_, G> {
         opts: &AffectedOptions,
     ) -> Vec<NameReport> {
         let g = self.graph();
-        let sites = self.named_sites(opts);
+        let sites = index.sites(self, opts);
         let mut hits: Vec<NodeId> = Vec::new();
         for c in changes {
             index.named(&c.path, &mut |r, _| hits.push(r.node));
@@ -1337,7 +1351,8 @@ impl<G: GraphView> Engine<'_, G> {
                 );
             }
         };
-        let Some(p) = self.pairing(changes, entries, runtime_entries, opts, task_dirs) else {
+        let Some(p) = self.pairing(index, changes, entries, runtime_entries, opts, task_dirs)
+        else {
             return Vec::new();
         };
         // The directories and the package that `runner` (an entry, or the task that
@@ -2144,6 +2159,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
     /// evaluate.
     fn pairing<'a>(
         &'a self,
+        index: &NameIndex,
         changes: &'a [Change],
         entries: &'a NodeSet,
         runtime: Option<&'a NodeSet>,
@@ -2154,7 +2170,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
         if changes.is_empty() {
             return None;
         }
-        let sites = self.named_sites(opts);
+        let sites = index.sites(self, opts);
         if sites.is_empty() {
             return None;
         }

@@ -541,6 +541,46 @@ fn unit_test_names_do_not_reach_an_integration_test_linking_the_library() {
 }
 
 #[test]
+fn a_computed_read_must_be_compiled_into_the_test_target() {
+    let r = repo();
+    let fixture = "crates/report/templates/report.txt";
+    r.write(LOADER, "pub fn noop() {}");
+    r.write(RENDER, r#"#[test] fn renders() { report::render(); }"#);
+    let lib = r#"pub fn render() {}
+        #[test] fn unit() { read(std::path::Path::new("templates/report.txt")); }"#;
+    let read = r#"fn read(path: &std::path::Path) { std::fs::read(path).unwrap(); }"#;
+    r.write(REPORT, &format!("{lib}\n#[cfg(test)] {read}"));
+    assert_eq!(r.affected(fixture), [REPORT]);
+
+    r.write("crates/report/src/check.rs", &format!("pub(super) {read}"));
+    r.write(
+        REPORT,
+        &format!("{lib}\n#[cfg(test)] mod check; #[cfg(test)] use check::read;"),
+    );
+    assert_eq!(r.affected(fixture), [REPORT]);
+
+    // The library's test-only helper can be the first witness even when a
+    // production module also reads the fixture. Retry with that module.
+    r.write("crates/report/src/production.rs", &format!("pub {read}"));
+    r.write(
+        REPORT,
+        &format!("{lib}\n#[cfg(test)] {read}\npub mod production;"),
+    );
+    r.write(
+        RENDER,
+        r#"#[test] fn renders() { report::production::read(std::path::Path::new("templates/report.txt")); }"#,
+    );
+    assert_eq!(r.affected(fixture), [REPORT, RENDER]);
+
+    // Two reads in the same file, even on the same line, have distinct spans.
+    r.write(
+        REPORT,
+        &format!("{lib}\n#[cfg(test)] {read} pub mod production {{ pub {read} }}"),
+    );
+    assert_eq!(r.affected(fixture), [REPORT, RENDER]);
+}
+
+#[test]
 fn the_tests_of_a_crate_run_in_its_directory() {
     let r = repo();
     // The unit test passes `templates`, the integration test a directory below

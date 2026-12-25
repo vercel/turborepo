@@ -54,7 +54,8 @@ impl<G: GraphView> Engine<'_, G> {
     ) -> Vec<NamedGroup> {
         let g = self.graph();
         let mut out = Vec::new();
-        let Some(p) = self.pairing(changes, entries, runtime_entries, opts, task_dirs) else {
+        let Some(p) = self.pairing(index, changes, entries, runtime_entries, opts, task_dirs)
+        else {
             return out;
         };
         // The directories the runner of a process gives it (an entry, or the task that
@@ -281,6 +282,7 @@ impl<G: GraphView> Engine<'_, G> {
         // it.
         if !index.cwd_dirs.is_empty() {
             let only = NameIndex {
+                excluded_sites: index.excluded_sites.clone(),
                 cwd_dirs: index.cwd_dirs.clone(),
                 ups: index.ups.clone(),
                 data: index.data.clone(),
