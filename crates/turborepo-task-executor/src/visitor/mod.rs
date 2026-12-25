@@ -1134,10 +1134,13 @@ mod visitor_tests {
 
     #[cfg(windows)]
     fn fake_command(marker: &AbsoluteSystemPathBuf, label: &str) -> TaskCommandOverride {
+        let script = marker.parent().unwrap().join_component("record-marker.bat");
         TaskCommandOverride::Argv(vec![
             "cmd.exe".to_string(),
             "/C".to_string(),
-            format!("echo {label}>>\"{}\"", marker.as_str()),
+            script.as_str().to_owned(),
+            marker.as_str().to_owned(),
+            label.to_owned(),
         ])
     }
 
@@ -1207,6 +1210,11 @@ mod visitor_tests {
             .to_realpath()
             .unwrap();
         let marker = repo_root.join_component("marker.log");
+        #[cfg(windows)]
+        repo_root
+            .join_component("record-marker.bat")
+            .create_with_contents("@echo %~2>>\"%~1\"\r\n")
+            .unwrap();
         let package_graph = fake_workspace(&repo_root).await;
         let engine = Arc::new(fake_task_graph(&marker));
 

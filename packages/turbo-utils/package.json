@@ -33,11 +33,13 @@
     "./regular-file": "./src/regular-file.ts",
     "./search-up": "./src/search-up.ts",
     "./turbo-json": "./src/turbo-json.ts",
+    "./turbo-json-edit": "./src/turbo-json-edit.ts",
     "./types": "./src/types.ts",
     "./validate-directory": "./src/validate-directory.ts",
     "./vlt": "./src/vlt.ts"
   },
   "dependencies": {
+    "@turbo/repository": "workspace:*",
     "jsonc-parser": "catalog:",
     "undici": "^6.29.1"
   },
