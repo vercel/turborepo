@@ -69,8 +69,12 @@ pub enum Error {
     TaskNotFoundIndex { index: usize, len: usize },
     #[error("Unable to write to stdin for '{name}': {e}")]
     Stdin { name: String, e: std::io::Error },
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
+    #[error("{source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Unable to persist preferences.")]
     Preferences(#[from] preferences::Error),
     #[error(transparent)]

@@ -61,7 +61,11 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("Bun staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Official archive target. x64 uses the `-baseline` build so one portable
@@ -368,14 +372,29 @@ impl PreparedBun {
         destination: &Path,
     ) -> Result<(), turborepo_tool_install::Error> {
         if tool != &self.tool
-            || std::fs::symlink_metadata(destination)?
+            || std::fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
                 .file_type()
                 .is_symlink()
-            || std::fs::read_dir(destination)?.next().is_some()
+            || std::fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        move_tree(&self.tree.root_path(), destination)?;
+        move_tree(&self.tree.root_path(), destination).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })?;
         Ok(())
     }
 }

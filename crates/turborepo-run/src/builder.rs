@@ -969,11 +969,14 @@ impl RunBuilder {
                     // note: there _is_ a false positive from a race condition that can occur
                     //       from toctou if the package.json is deleted, but we'd like to know
                     Err(turborepo_repository::package_graph::Error::PackageJson(
-                        package_json::Error::Io(io),
+                        package_json::Error::Io { source: io, .. },
                     )) if io.kind() == ErrorKind::NotFound => {
                         run_telemetry.track_error(TrackedErrors::InvalidPackageDiscovery);
                         return Err(turborepo_repository::package_graph::Error::PackageJson(
-                            package_json::Error::Io(io),
+                            package_json::Error::Io {
+                                operation: "load_package_json",
+                                source: io,
+                            },
                         )
                         .into());
                     }

@@ -326,7 +326,6 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
-    use turborepo_spanned::Spanned;
     use turborepo_repository::{
         change_mapper::ChangedResolutionFile,
         discovery::{DiscoveryResponse, WorkspaceData},
@@ -334,6 +333,7 @@ mod tests {
         package_json::PackageJson,
         package_manager::PackageManager,
     };
+    use turborepo_spanned::Spanned;
     use turborepo_task_id::TaskId;
     use turborepo_types::{TaskDefinition, TaskInputs};
 
@@ -406,11 +406,13 @@ mod tests {
             })
             .with_package_json_loader(move |path: &AbsoluteSystemPath| {
                 manifests.get(path).cloned().ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("missing test manifest at {path}"),
-                    )
-                    .into()
+                    turborepo_repository::package_json::Error::Io {
+                        operation: "manifest_loader",
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("missing test manifest at {path}"),
+                        ),
+                    }
                 })
             });
         let builder = match lockfile {

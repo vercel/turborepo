@@ -100,9 +100,24 @@ fn repo(
         None,
         |tool, tree| {
             let export = tree.join("bin").join(&tool.id);
-            fs::create_dir_all(tree.join("bin"))?;
-            fs::write(&export, format!("#!/bin/sh\necho managed-{}\n", tool.id))?;
-            fs::set_permissions(&export, fs::Permissions::from_mode(0o755))?;
+            fs::create_dir_all(tree.join("bin")).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "repo",
+                    source,
+                }
+            })?;
+            fs::write(&export, format!("#!/bin/sh\necho managed-{}\n", tool.id)).map_err(
+                |source| turborepo_tool_install::Error::Io {
+                    operation: "repo",
+                    source,
+                },
+            )?;
+            fs::set_permissions(&export, fs::Permissions::from_mode(0o755)).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "repo",
+                    source,
+                }
+            })?;
             Ok(())
         },
     )

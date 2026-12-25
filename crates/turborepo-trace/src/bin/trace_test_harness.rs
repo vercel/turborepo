@@ -697,7 +697,10 @@ fn deps(
 ) -> Result<turborepo_trace::ExitCode, turborepo_trace::Error> {
     use turborepo_trace_graph::{AffectedOptions, Engine, EngineOptions, output};
     let loc: turborepo_trace::commands::GraphLoc = c.loc.into();
-    let cwd = std::env::current_dir().map_err(turborepo_trace::Error::Io)?;
+    let cwd = std::env::current_dir().map_err(|source| turborepo_trace::Error::Io {
+        operation: "deps",
+        source,
+    })?;
     turborepo_trace::commands::with_graph(&loc, false, |g, root| {
         let root = std::path::Path::new(root);
         let mut lits = Vec::new();
@@ -813,7 +816,10 @@ fn floor(
         "floor_entries": entries,
         "records": json["uncertainty"],
     });
-    let w = |e: std::io::Error| turborepo_trace::Error::Io(e);
+    let w = |source: std::io::Error| turborepo_trace::Error::Io {
+        operation: "render",
+        source,
+    };
     if c.json {
         serde_json::to_writer_pretty(&mut *out, &v).map_err(failed)?;
         writeln!(out).map_err(w)?;

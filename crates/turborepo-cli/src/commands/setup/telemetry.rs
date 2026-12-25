@@ -92,7 +92,7 @@ fn dependencies_failure(error: &super::dependencies::Error) -> SetupFailure {
         | Dependencies::Uv(_)
         | Dependencies::Cargo(_)
         | Dependencies::Go(_)
-        | Dependencies::Io(_) => SetupFailure::Dependencies,
+        | Dependencies::Io { .. } => SetupFailure::Dependencies,
     }
 }
 
@@ -170,12 +170,12 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
                 Ephemeral::Reconcile(_) => SetupFailure::Resolution,
                 Ephemeral::Storage(_) => SetupFailure::LockInvalid,
                 Ephemeral::Node(_) | Ephemeral::Pnpm(_) => SetupFailure::Download,
-                Ephemeral::Check(_) => SetupFailure::Io,
+                Ephemeral::Check { .. } => SetupFailure::Io,
             }
         }
         Error::Install(_) => SetupFailure::Install,
         Error::Root(_) | Error::Path(_) => SetupFailure::Discovery,
-        Error::Io(_) => SetupFailure::Io,
+        Error::Io { .. } => SetupFailure::Io,
         // The Windows Ctrl+C relay failed to register.
         #[cfg(windows)]
         Error::Signal(_) => SetupFailure::Io,
@@ -296,9 +296,10 @@ mod tests {
                 SetupFailure::Unsupported,
             ),
             (
-                Error::Ephemeral(turborepo_setup::ephemeral_reconcile::Error::Check(
-                    std::io::Error::other("private repository path and credentials"),
-                )),
+                Error::Ephemeral(turborepo_setup::ephemeral_reconcile::Error::Check {
+                    operation: "test",
+                    source: std::io::Error::other("private repository path and credentials"),
+                }),
                 SetupFailure::Io,
             ),
         ] {
@@ -329,7 +330,10 @@ mod tests {
                 SetupFailure::Dependencies,
             ),
             (
-                Dependencies::Io(std::io::Error::other("private path")),
+                Dependencies::Io {
+                    operation: "test",
+                    source: std::io::Error::other("private path"),
+                },
                 SetupFailure::Dependencies,
             ),
             (

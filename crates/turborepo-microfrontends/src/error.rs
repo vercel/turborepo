@@ -4,8 +4,12 @@ use crate::SUPPORTED_VERSIONS;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Unable to read configuration file: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("Unable to read configuration file: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Unable to parse JSON: {0}")]
     JsonParse(String),
     #[error(

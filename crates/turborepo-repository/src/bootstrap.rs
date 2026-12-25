@@ -226,10 +226,16 @@ impl RepositoryBootstrap {
         let observed = javascript::JavaScriptBootstrap::observe(root, &self.repo_files);
         let (javascript, missing_javascript) = match observed {
             Ok(workspace) => (Some(workspace), None),
-            Err(crate::package_json::Error::Io(io))
+            Err(crate::package_json::Error::Io { source: io, .. })
                 if io.kind() == std::io::ErrorKind::NotFound =>
             {
-                (None, Some(crate::package_json::Error::Io(io)))
+                (
+                    None,
+                    Some(crate::package_json::Error::Io {
+                        operation: "observe",
+                        source: io,
+                    }),
+                )
             }
             Err(error) => return Err(error.into()),
         };

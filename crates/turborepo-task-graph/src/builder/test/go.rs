@@ -6,7 +6,6 @@ use std::{collections::HashMap, sync::Arc};
 use serde_json::json;
 use tempfile::TempDir;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_spanned::Spanned;
 use turborepo_repository::{
     native_tasks::{
         NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
@@ -22,6 +21,7 @@ use turborepo_repository::{
         WorkspaceRoot,
     },
 };
+use turborepo_spanned::Spanned;
 use turborepo_task_id::{TaskId, TaskName};
 
 use super::{EngineBuilder, TestTurboJsonLoader, all_dependencies, turbo_json};

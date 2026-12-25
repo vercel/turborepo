@@ -37,8 +37,12 @@ pub enum SignatureError {
     Base64EncodingError(#[from] base64::DecodeError),
     #[error(transparent)]
     Hmac(#[from] hmac::digest::InvalidLength),
-    #[error("I/O error while reading artifact body for signing: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("I/O error while reading artifact body for signing: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug)]
@@ -218,7 +222,12 @@ impl StreamingTag {
     pub fn update_from_reader(mut self, mut reader: impl Read) -> Result<Self, SignatureError> {
         let mut buffer = [0u8; 64 * 1024];
         loop {
-            let n = reader.read(&mut buffer)?;
+            let n = reader.read(&mut buffer).map_err(|source| {
+                crate::signature_authentication::SignatureError::Io {
+                    operation: "update_from_reader",
+                    source,
+                }
+            })?;
             if n == 0 {
                 break;
             }

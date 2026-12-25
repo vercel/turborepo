@@ -74,7 +74,11 @@ pub enum Error {
     #[error("invalid or corrupt archive")]
     InvalidArchive,
     #[error("archive or staging I/O operation failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -259,9 +263,17 @@ fn extract_inner(
     builder.prefix("turborepo-archive-");
     #[cfg(unix)]
     builder.permissions(fs::Permissions::from_mode(0o700));
-    let staging = builder.tempdir()?;
+    let staging = builder.tempdir().map_err(|source| crate::Error::Io {
+        operation: "extract_inner",
+        source,
+    })?;
     #[cfg(unix)]
-    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700)).map_err(|source| {
+        crate::Error::Io {
+            operation: "extract_inner",
+            source,
+        }
+    })?;
     let artifact = artifact.as_bytes();
     let mut tree = Tree {
         staging,
@@ -493,9 +505,18 @@ impl Tree {
                     #[cfg(unix)]
                     dir.mode(0o700);
                     let destination = self.staging.path().join(&prefix);
-                    dir.create(&destination)?;
+                    dir.create(&destination)
+                        .map_err(|source| crate::Error::Io {
+                            operation: "entry",
+                            source,
+                        })?;
                     #[cfg(unix)]
-                    fs::set_permissions(destination, fs::Permissions::from_mode(0o700))?;
+                    fs::set_permissions(destination, fs::Permissions::from_mode(0o700)).map_err(
+                        |source| crate::Error::Io {
+                            operation: "entry",
+                            source,
+                        },
+                    )?;
                 }
                 let node = Node {
                     path: prefix.clone(),
@@ -511,7 +532,12 @@ impl Tree {
             options.write(true).create_new(true);
             #[cfg(unix)]
             options.mode(0o600);
-            let mut output = options.open(self.staging.path().join(&path))?;
+            let mut output = options
+                .open(self.staging.path().join(&path))
+                .map_err(|source| crate::Error::Io {
+                    operation: "entry",
+                    source,
+                })?;
             let remaining = self.limits.bytes - self.bytes;
             let actual = copy_payload(reader.take(remaining as u64 + 1), &mut output)?;
             if actual > remaining as u64 {
@@ -522,7 +548,12 @@ impl Tree {
             }
             self.bytes += actual as usize;
             #[cfg(unix)]
-            output.set_permissions(fs::Permissions::from_mode(0o600 | (mode & 0o777)))?;
+            output
+                .set_permissions(fs::Permissions::from_mode(0o600 | (mode & 0o777)))
+                .map_err(|source| crate::Error::Io {
+                    operation: "entry",
+                    source,
+                })?;
             #[cfg(not(unix))]
             let _ = mode;
         }
@@ -579,7 +610,12 @@ impl Tree {
         for node in self.nodes.values() {
             if let Some(target) = &node.link {
                 let destination = self.staging.path().join(&node.path);
-                std::os::unix::fs::symlink(target, &destination)?;
+                std::os::unix::fs::symlink(target, &destination).map_err(|source| {
+                    crate::Error::Io {
+                        operation: "finish_links",
+                        source,
+                    }
+                })?;
                 // macOS applies umask to symlinks and checks their permissions
                 // for read_link. Never chmod through a link into its target.
                 #[cfg(target_os = "macos")]
@@ -790,7 +826,10 @@ fn extract_tar(bytes: &[u8], tree: &mut Tree) -> Result<(), Error> {
 }
 
 fn copy_payload(mut reader: impl Read, mut writer: impl io::Write) -> Result<u64, Error> {
-    Ok(io::copy(&mut reader, &mut writer)?)
+    io::copy(&mut reader, &mut writer).map_err(|source| crate::Error::Io {
+        operation: "copy_payload",
+        source,
+    })
 }
 
 fn checked_tar_size(raw: &[u8; 12]) -> Result<u64, Error> {

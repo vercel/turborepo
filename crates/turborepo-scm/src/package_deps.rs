@@ -1218,10 +1218,20 @@ mod tests {
         let (_tmp, repo_root) = tmp_dir();
         repo_root
             .join_component("package.json")
-            .create_with_contents("{}")?;
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_repo_wide_inputs_include_configured_git_metadata",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         repo_root
             .join_component("source.js")
-            .create_with_contents("export {}")?;
+            .create_with_contents("export {}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_repo_wide_inputs_include_configured_git_metadata",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         setup_repository(&repo_root);
         commit_all(&repo_root);
 
@@ -1294,10 +1304,20 @@ mod tests {
         let (_tmp_worktree, worktree_parent) = tmp_dir();
         main_root
             .join_component("package.json")
-            .create_with_contents("{}")?;
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_repo_wide_inputs_include_configured_worktree_metadata",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         main_root
             .join_component("source.js")
-            .create_with_contents("export {}")?;
+            .create_with_contents("export {}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_repo_wide_inputs_include_configured_worktree_metadata",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         setup_repository(&main_root);
         commit_all(&main_root);
 
@@ -1456,40 +1476,100 @@ mod tests {
 
         // create a root package.json
         let root_pkg_json_path = repo_root.join_component("package.json");
-        root_pkg_json_path.create_with_contents("{}")?;
+        root_pkg_json_path
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create a root turbo.json
         let root_turbo_json_path = repo_root.join_component("turbo.json");
-        root_turbo_json_path.create_with_contents("{}")?;
+        root_turbo_json_path
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create the package directory
         let my_pkg_dir = repo_root.join_component("my-pkg");
-        my_pkg_dir.create_dir_all()?;
+        my_pkg_dir
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create a gitignore file
         let gitignore_path = repo_root.join_component(".gitignore");
-        gitignore_path.create_with_contents("my-pkg/dir/ignored-file\nmy-pkg/$TURBO_DEFAULT$")?;
+        gitignore_path
+            .create_with_contents("my-pkg/dir/ignored-file\nmy-pkg/$TURBO_DEFAULT$")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create file 1
         let committed_file_path = my_pkg_dir.join_component("committed-file");
-        committed_file_path.create_with_contents("committed bytes")?;
+        committed_file_path
+            .create_with_contents("committed bytes")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create file 2
         let deleted_file_path = my_pkg_dir.join_component("deleted-file");
-        deleted_file_path.create_with_contents("delete-me")?;
+        deleted_file_path
+            .create_with_contents("delete-me")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create file 3
         let nested_file_path = my_pkg_dir.join_components(&["dir", "nested-file"]);
-        nested_file_path.ensure_dir()?;
-        nested_file_path.create_with_contents("nested")?;
+        nested_file_path
+            .ensure_dir()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+        nested_file_path
+            .create_with_contents("nested")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create a package package.json
         let pkg_json_path = my_pkg_dir.join_component("package.json");
-        pkg_json_path.create_with_contents("{}")?;
+        pkg_json_path
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create a package turbo.json
         let turbo_json_path = my_pkg_dir.join_component("turbo.json");
-        turbo_json_path.create_with_contents("{}")?;
+        turbo_json_path
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         setup_repository(&repo_root);
         commit_all(&repo_root);
@@ -1499,25 +1579,67 @@ mod tests {
         };
 
         // remove a file
-        deleted_file_path.remove()?;
+        deleted_file_path
+            .remove()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create another untracked file in git
         let uncommitted_file_path = my_pkg_dir.join_component("uncommitted-file");
-        uncommitted_file_path.create_with_contents("uncommitted bytes")?;
+        uncommitted_file_path
+            .create_with_contents("uncommitted bytes")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create an untracked file in git up a level
         let root_file_path = repo_root.join_component("new-root-file");
-        root_file_path.create_with_contents("new-root bytes")?;
+        root_file_path
+            .create_with_contents("new-root bytes")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create a file that will be ignored
         let ignored_file_path = my_pkg_dir.join_components(&["dir", "ignored-file"]);
-        ignored_file_path.ensure_dir()?;
-        ignored_file_path.create_with_contents("ignored")?;
+        ignored_file_path
+            .ensure_dir()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+        ignored_file_path
+            .create_with_contents("ignored")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // create a file that matches the $TURBO_DEFAULT$ token to test the edge case
         let token_file_path = my_pkg_dir.join_components(&["$TURBO_DEFAULT$"]);
-        token_file_path.ensure_dir()?;
-        token_file_path.create_with_contents("maybe-rename?")?;
+        token_file_path
+            .ensure_dir()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+        token_file_path
+            .create_with_contents("maybe-rename?")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_get_package_deps",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let package_path = AnchoredSystemPathBuf::from_raw("my-pkg")?;
 
@@ -1693,16 +1815,37 @@ mod tests {
 
         // Set up the main repo with a package
         let pkg_dir = main_root.join_component("my-pkg");
-        pkg_dir.create_dir_all()?;
+        pkg_dir
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_package_hashes_in_external_worktree",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         main_root
             .join_component("package.json")
-            .create_with_contents("{}")?;
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_package_hashes_in_external_worktree",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         pkg_dir
             .join_component("package.json")
-            .create_with_contents("{}")?;
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_package_hashes_in_external_worktree",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         pkg_dir
             .join_component("index.js")
-            .create_with_contents("console.log('hello')")?;
+            .create_with_contents("console.log('hello')")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_package_hashes_in_external_worktree",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         setup_repository(&main_root);
         commit_all(&main_root);
@@ -1755,16 +1898,40 @@ mod tests {
         let (_tmp, repo_root) = tmp_dir();
         let turbo_root = repo_root.join_component("workspace");
         let pkg_dir = turbo_root.join_component("my-pkg");
-        pkg_dir.create_dir_all()?;
+        pkg_dir
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_uncommitted_change_hashes_with_empty_nested_git_directory",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         pkg_dir
             .join_component("package.json")
-            .create_with_contents("{}")?;
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_uncommitted_change_hashes_with_empty_nested_git_directory",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let input = pkg_dir.join_component("input.txt");
-        input.create_with_contents("committed bytes")?;
+        input
+            .create_with_contents("committed bytes")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_uncommitted_change_hashes_with_empty_nested_git_directory",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         setup_repository(&repo_root);
         commit_all(&repo_root);
 
-        turbo_root.join_component(".git").create_dir_all()?;
+        turbo_root
+            .join_component(".git")
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_uncommitted_change_hashes_with_empty_nested_git_directory",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let git_root = crate::WorktreeInfo::detect(&turbo_root)?.git_root;
 
         let scm = SCM::new_with_git_root(&turbo_root, git_root);
@@ -1774,7 +1941,13 @@ mod tests {
         };
 
         let before = hashes(&scm)?;
-        input.create_with_contents("uncommitted bytes")?;
+        input
+            .create_with_contents("uncommitted bytes")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_uncommitted_change_hashes_with_empty_nested_git_directory",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let after = hashes(&scm)?;
 
         assert_ne!(
@@ -1789,21 +1962,42 @@ mod tests {
         let (_repo_root_tmp, repo_root) = tmp_dir();
         let turbo_root = repo_root.join_component("subdir");
         let my_pkg_dir = turbo_root.join_component("my-pkg");
-        my_pkg_dir.create_dir_all()?;
+        my_pkg_dir
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_inputs_in_nested_turbo_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         my_pkg_dir
             .join_component("committed-file")
-            .create_with_contents("committed bytes")?;
+            .create_with_contents("committed bytes")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_inputs_in_nested_turbo_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         my_pkg_dir
             .join_component("package.json")
-            .create_with_contents("{}")?;
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_inputs_in_nested_turbo_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         setup_repository(&repo_root);
         commit_all(&repo_root);
 
         my_pkg_dir
             .join_component("uncommitted-file")
-            .create_with_contents("uncommitted bytes")?;
+            .create_with_contents("uncommitted bytes")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_inputs_in_nested_turbo_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let scm = crate::SCM::new_with_git_root(&turbo_root, repo_root.clone());
         let crate::SCM::Git(git) = scm else {
@@ -1837,7 +2031,12 @@ mod tests {
         let (_tmp, parent) = tmp_dir();
         parent
             .join_component("outside.txt")
-            .create_with_contents("outside bytes")?;
+            .create_with_contents("outside bytes")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_inputs_outside_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         // parent/
         //   outside.txt
@@ -1849,22 +2048,56 @@ mod tests {
         //       dist/out.js (ignored)
         let repo_root = parent.join_component("repo");
         let pkg_dir = repo_root.join_components(&["packages", "app"]);
-        pkg_dir.join_component("src").create_dir_all()?;
+        pkg_dir
+            .join_component("src")
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_inputs_outside_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         repo_root
             .join_component(".gitignore")
-            .create_with_contents("dist/\n")?;
+            .create_with_contents("dist/\n")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_inputs_outside_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         pkg_dir
             .join_component("package.json")
-            .create_with_contents("{}")?;
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_inputs_outside_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         pkg_dir
             .join_components(&["src", "a.js"])
-            .create_with_contents("a")?;
+            .create_with_contents("a")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_inputs_outside_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         setup_repository(&repo_root);
         commit_all(&repo_root);
-        pkg_dir.join_component("dist").create_dir_all()?;
+        pkg_dir
+            .join_component("dist")
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_inputs_outside_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         pkg_dir
             .join_components(&["dist", "out.js"])
-            .create_with_contents("built")?;
+            .create_with_contents("built")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_inputs_outside_git_root",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let scm = crate::SCM::new_with_git_root(&repo_root, repo_root.clone());
         let crate::SCM::Git(git) = &scm else {
@@ -1960,26 +2193,68 @@ mod tests {
         let (_repo_root_tmp, repo_root) = tmp_dir();
         let app_dir = repo_root.join_components(&["crates", "app"]);
         let lib_dir = repo_root.join_components(&["crates", "lib"]);
-        app_dir.create_dir_all()?;
-        lib_dir.create_dir_all()?;
+        app_dir
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_cross_package_input_glob_exclusions",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+        lib_dir
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_cross_package_input_glob_exclusions",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         repo_root
             .join_component(".gitignore")
-            .create_with_contents(".turbo\n")?;
+            .create_with_contents(".turbo\n")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_cross_package_input_glob_exclusions",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         app_dir
             .join_component("committed-file")
-            .create_with_contents("committed bytes")?;
+            .create_with_contents("committed bytes")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_cross_package_input_glob_exclusions",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let lib_src = lib_dir.join_components(&["src", "lib.rs"]);
-        lib_src.ensure_dir()?;
-        lib_src.create_with_contents("committed bytes")?;
+        lib_src.ensure_dir().map_err(|source| crate::Error::Io {
+            operation: "test_cross_package_input_glob_exclusions",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+        lib_src
+            .create_with_contents("committed bytes")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_cross_package_input_glob_exclusions",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         setup_repository(&repo_root);
         commit_all(&repo_root);
 
         // Simulate a prior run's task log in the dependency crate.
         let lib_log = lib_dir.join_components(&[".turbo", "turbo-build.log"]);
-        lib_log.ensure_dir()?;
-        lib_log.create_with_contents("cache miss, executing abc123")?;
+        lib_log.ensure_dir().map_err(|source| crate::Error::Io {
+            operation: "test_cross_package_input_glob_exclusions",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+        lib_log
+            .create_with_contents("cache miss, executing abc123")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_cross_package_input_glob_exclusions",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let SCM::Git(git) = SCM::new(&repo_root) else {
             panic!("expected git SCM");
@@ -2020,15 +2295,31 @@ mod tests {
     fn test_default_input_exclusions_are_normalized() -> Result<(), Error> {
         let (_repo_root_tmp, repo_root) = tmp_dir();
         let app_dir = repo_root.join_components(&["packages", "app"]);
-        app_dir.create_dir_all()?;
+        app_dir
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "test_default_input_exclusions_are_normalized",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         for file in ["kept.ts", "dot-slash.ts", "dot-dot.ts", "sibling.ts"] {
             app_dir
                 .join_component(file)
-                .create_with_contents("committed bytes")?;
+                .create_with_contents("committed bytes")
+                .map_err(|source| crate::Error::Io {
+                    operation: "test_default_input_exclusions_are_normalized",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?;
         }
         app_dir
             .join_component("package.json")
-            .create_with_contents("{}")?;
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "test_default_input_exclusions_are_normalized",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         setup_repository(&repo_root);
         commit_all(&repo_root);
@@ -2073,7 +2364,13 @@ mod tests {
     fn exclusion_matching_follows_shared_policy() -> Result<(), Error> {
         let (_tmp, repo_root) = tmp_dir();
         let pkg_dir = repo_root.join_components(&["packages", "app"]);
-        pkg_dir.create_dir_all()?;
+        pkg_dir
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "exclusion_matching_follows_shared_policy",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let write = |parts: &[&str], contents: &str| {
             let path = pkg_dir.join_components(parts);
             path.ensure_dir().unwrap();
@@ -2089,7 +2386,12 @@ mod tests {
         write(&["ignored", "secret.txt"], "secret\n");
         repo_root
             .join_component(".gitignore")
-            .create_with_contents("ignored/\n")?;
+            .create_with_contents("ignored/\n")
+            .map_err(|source| crate::Error::Io {
+                operation: "exclusion_matching_follows_shared_policy",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         setup_repository(&repo_root);
         commit_all(&repo_root);
 
@@ -2194,13 +2496,29 @@ mod tests {
         let (_tmp, parent) = tmp_dir();
         parent
             .join_component("outside.txt")
-            .create_with_contents("outside bytes")?;
+            .create_with_contents("outside bytes")
+            .map_err(|source| crate::Error::Io {
+                operation: "exact_selection_excludes_external_file",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let repo_root = parent.join_component("repo");
         let pkg_dir = repo_root.join_components(&["packages", "app"]);
-        pkg_dir.create_dir_all()?;
+        pkg_dir
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "exact_selection_excludes_external_file",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         pkg_dir
             .join_component("package.json")
-            .create_with_contents("{}")?;
+            .create_with_contents("{}")
+            .map_err(|source| crate::Error::Io {
+                operation: "exact_selection_excludes_external_file",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         setup_repository(&repo_root);
         commit_all(&repo_root);
 

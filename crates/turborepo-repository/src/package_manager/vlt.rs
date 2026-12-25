@@ -139,10 +139,20 @@ fn read_with_limit(
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
             return Err(invalid(file, "must be a regular file, not a symlink"));
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(crate::package_manager::Error::Io {
+                operation: "read_with_limit",
+                source: error,
+            });
+        }
     };
 
-    let metadata = opened.metadata()?;
+    let metadata = opened
+        .metadata()
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "read_with_limit",
+            source,
+        })?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -155,7 +165,13 @@ fn read_with_limit(
     }
 
     let mut bytes = Vec::new();
-    opened.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    opened
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "read_with_limit",
+            source,
+        })?;
     if bytes.len() > limit {
         return Err(invalid(
             file,
@@ -163,8 +179,12 @@ fn read_with_limit(
         ));
     }
 
-    let contents =
-        String::from_utf8(bytes).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    let contents = String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "read_with_limit",
+            source,
+        })?;
     Ok(Some(contents))
 }
 

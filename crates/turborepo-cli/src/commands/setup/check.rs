@@ -48,7 +48,16 @@ pub(super) fn run(
     };
     let existing = super::trust::existing_user_store(tool_store, root)?;
     let recorded = match &existing {
-        Some(store) => super::trust::TrustStore::new(store, root)?.current_host_tools()?,
+        Some(store) => super::trust::TrustStore::new(store, root)
+            .map_err(|source| crate::commands::setup::Error::Io {
+                operation: "run",
+                source,
+            })?
+            .current_host_tools()
+            .map_err(|source| crate::commands::setup::Error::Io {
+                operation: "run",
+                source,
+            })?,
         None => None,
     };
     let host_tools = if let Some(recorded) = recorded {

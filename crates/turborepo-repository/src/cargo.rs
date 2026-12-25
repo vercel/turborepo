@@ -1887,7 +1887,10 @@ impl ResolutionDiff for CargoResolutionDiff {
             .root()
             .join_component(CARGO_LOCK)
             .read_to_string()
-            .map_err(crate::package_manager::Error::Io)?;
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation: "changed_packages",
+                source,
+            })?;
         let domain = context
             .domain()
             .ok_or(ChangedPackagesError::ResolutionUnavailable)?;

@@ -98,7 +98,11 @@ pub enum Error {
     #[error(transparent)]
     Install(#[from] turborepo_tool_install::Error),
     #[error("uv staging I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 pub struct UvPlan {
@@ -366,12 +370,29 @@ impl PreparedUv {
             return Err(turborepo_tool_install::Error::UnsupportedPlatform);
         }
         if tool != &self.tool
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
-            || fs::read_dir(destination)?.next().is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        Ok(move_tree(&self.tree.root_path(), destination)?)
+        move_tree(&self.tree.root_path(), destination).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })
     }
 }
 

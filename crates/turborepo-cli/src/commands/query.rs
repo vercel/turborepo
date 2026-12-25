@@ -127,11 +127,21 @@ async fn execute_query_and_write(
         .execute_query(run, query, variables_json)
         .await?;
 
-    writeln!(stdout, "{}", with_version_key(&result.result_json, version))?;
+    writeln!(stdout, "{}", with_version_key(&result.result_json, version)).map_err(|source| {
+        crate::cli::Error::QueryOutput {
+            operation: "execute_query_and_write",
+            source,
+        }
+    })?;
     if !result.errors.is_empty() {
         for error in result.errors {
             let error = QueryError::from_query_error(error, query.to_string());
-            writeln!(stderr, "{:?}", Report::new(error))?;
+            writeln!(stderr, "{:?}", Report::new(error)).map_err(|source| {
+                crate::cli::Error::QueryOutput {
+                    operation: "execute_query_and_write",
+                    source,
+                }
+            })?;
         }
         return Ok((2, result.result_json));
     }
@@ -239,7 +249,10 @@ pub async fn run(
                 run.workspace().repo_root(),
                 query,
             ))
-            .map_err(turborepo_query_api::Error::Server)?
+            .map_err(|source| turborepo_query_api::Error::Server {
+                operation: "read_query",
+                source,
+            })?
         };
 
         let variables_json = variables_path
@@ -248,7 +261,10 @@ pub async fn run(
             .map_err(turborepo_query_api::Error::Path)?
             .map(|path| path.read_to_string())
             .transpose()
-            .map_err(turborepo_query_api::Error::Server)?;
+            .map_err(|source| turborepo_query_api::Error::Server {
+                operation: "read_variables",
+                source,
+            })?;
 
         let (exit_code, _) =
             execute_query_and_print(run, query_server, query, variables_json.as_deref(), version)

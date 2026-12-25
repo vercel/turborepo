@@ -44,7 +44,10 @@ mod unix {
         .union(OFlags::CLOEXEC);
 
     fn io_error(e: Errno) -> Error {
-        Error::Io(io::Error::from(e))
+        Error::Io {
+            operation: "repo_turbo",
+            source: io::Error::from(e),
+        }
     }
 
     impl RepoTurbo {
@@ -112,7 +115,10 @@ mod unix {
                     Err(e) => return Err(io_error(e)),
                 }
             }
-            Err(Error::Io(io::Error::from(io::ErrorKind::AlreadyExists)))
+            Err(Error::Io {
+                operation: "create_dir",
+                source: io::Error::from(io::ErrorKind::AlreadyExists),
+            })
         }
 
         /// Removes the pre-store `.turbo/tools`. Best effort, like any other

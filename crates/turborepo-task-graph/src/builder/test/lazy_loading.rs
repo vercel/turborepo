@@ -13,7 +13,6 @@ use std::{
 use serde_json::json;
 use tempfile::TempDir;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_spanned::Spanned;
 use turborepo_repository::{
     native_tasks::{
         NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
@@ -27,6 +26,7 @@ use turborepo_repository::{
         ToolchainId, WorkspaceRoot,
     },
 };
+use turborepo_spanned::Spanned;
 use turborepo_task_id::{TaskId, TaskName};
 
 use super::{MockLockfile, TestTurboJsonLoader, turbo_json};

@@ -137,7 +137,12 @@ impl Token {
             token: Option<String>,
         }
 
-        match path.read_existing_to_string()? {
+        match path
+            .read_existing_to_string()
+            .map_err(|source| crate::error::Error::Io {
+                operation: "from_file",
+                source,
+            })? {
             Some(content) => {
                 let wrapper = serde_json::from_str::<TokenWrapper>(&content).map_err(|err| {
                     Error::InvalidTokenFileFormat {
@@ -157,7 +162,12 @@ impl Token {
 
     /// Reads token, refresh token, and expiration metadata from a JSON file.
     pub fn from_auth_file(path: &AbsoluteSystemPath) -> Result<AuthTokens, Error> {
-        match path.read_existing_to_string()? {
+        match path
+            .read_existing_to_string()
+            .map_err(|source| crate::error::Error::Io {
+                operation: "from_auth_file",
+                source,
+            })? {
             Some(content) => Self::parse_auth_file_contents(path, &content),
             None => Ok(AuthTokens {
                 token: None,
@@ -435,7 +445,11 @@ impl AuthTokens {
     /// unrelated config fields already stored there.
     pub fn write_to_config_file(&self, path: &AbsoluteSystemPath) -> Result<(), Error> {
         let before = path
-            .read_existing_to_string()?
+            .read_existing_to_string()
+            .map_err(|source| crate::error::Error::Io {
+                operation: "write_to_config_file",
+                source,
+            })?
             .unwrap_or_else(|| String::from("{}"));
 
         let token = self
@@ -462,13 +476,27 @@ impl AuthTokens {
             None => unset_path(&after, &["expiresAt"], false)?.unwrap_or(after),
         };
 
-        path.ensure_dir()?;
-        path.create_with_contents_secret(after)?;
+        path.ensure_dir()
+            .map_err(|source| crate::error::Error::Io {
+                operation: "write_to_config_file",
+                source,
+            })?;
+        path.create_with_contents_secret(after)
+            .map_err(|source| crate::error::Error::Io {
+                operation: "write_to_config_file",
+                source,
+            })?;
         Ok(())
     }
 
     pub fn clear_from_config_file(path: &AbsoluteSystemPath) -> Result<(), Error> {
-        let Some(before) = path.read_existing_to_string()? else {
+        let Some(before) =
+            path.read_existing_to_string()
+                .map_err(|source| crate::error::Error::Io {
+                    operation: "clear_from_config_file",
+                    source,
+                })?
+        else {
             return Ok(());
         };
 
@@ -476,8 +504,16 @@ impl AuthTokens {
         let after = unset_path(&after, &["refreshToken"], false)?.unwrap_or(after);
         let after = unset_path(&after, &["expiresAt"], false)?.unwrap_or(after);
 
-        path.ensure_dir()?;
-        path.create_with_contents_secret(after)?;
+        path.ensure_dir()
+            .map_err(|source| crate::error::Error::Io {
+                operation: "clear_from_config_file",
+                source,
+            })?;
+        path.create_with_contents_secret(after)
+            .map_err(|source| crate::error::Error::Io {
+                operation: "clear_from_config_file",
+                source,
+            })?;
         Ok(())
     }
 
@@ -604,8 +640,16 @@ impl AuthTokens {
         });
 
         let json_string = serde_json::to_string_pretty(&content)?;
-        path.ensure_dir()?;
-        path.create_with_contents_secret(json_string)?;
+        path.ensure_dir()
+            .map_err(|source| crate::error::Error::Io {
+                operation: "write_to_auth_file",
+                source,
+            })?;
+        path.create_with_contents_secret(json_string)
+            .map_err(|source| crate::error::Error::Io {
+                operation: "write_to_auth_file",
+                source,
+            })?;
         Ok(())
     }
 }

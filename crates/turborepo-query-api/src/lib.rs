@@ -209,7 +209,11 @@ pub enum Error {
     #[error(transparent)]
     Boundaries(Box<turborepo_boundaries::Error>),
     #[error("Failed to start GraphQL server.")]
-    Server(#[from] io::Error),
+    Server {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error(transparent)]
     Path(#[from] turbopath::PathError),
     #[error("Failed to calculate affected packages: {0}")]

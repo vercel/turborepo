@@ -140,12 +140,24 @@ fn plans(value: &Value, pin: Option<&CorepackIntegrity>) -> (NodePlan, NpmPlan) 
 // not real Node/npm runtime compatibility. No ambient Node prerequisite.
 fn node_stage(_: &Tool, path: &Path) -> Result<(), turborepo_tool_install::Error> {
     use std::os::unix::fs::PermissionsExt;
-    fs::create_dir(path.join("bin"))?;
+    fs::create_dir(path.join("bin")).map_err(|source| turborepo_tool_install::Error::Io {
+        operation: "node_stage",
+        source,
+    })?;
     fs::write(
         path.join("bin/node"),
         "#!/bin/sh\nprintf 'managed-node\\n<%s>\\n' \"$@\"\nexit 19\n",
+    )
+    .map_err(|source| turborepo_tool_install::Error::Io {
+        operation: "node_stage",
+        source,
+    })?;
+    fs::set_permissions(path.join("bin/node"), fs::Permissions::from_mode(0o755)).map_err(
+        |source| turborepo_tool_install::Error::Io {
+            operation: "node_stage",
+            source,
+        },
     )?;
-    fs::set_permissions(path.join("bin/node"), fs::Permissions::from_mode(0o755))?;
     Ok(())
 }
 async fn install(

@@ -385,7 +385,7 @@ fn final_post_flush_check_aborts_source_and_lock_races_and_failures() {
             }
         });
         if change == "failure" {
-            assert!(matches!(result, Err(StorageError::Io(_))));
+            assert!(matches!(result, Err(StorageError::Io { .. })));
         } else {
             assert_conflict(result);
         }

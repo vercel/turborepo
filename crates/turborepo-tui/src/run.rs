@@ -59,7 +59,10 @@ pub async fn run_app(
     mut screen: ScreenGuard,
 ) -> Result<(), Error> {
     // Get terminal size before potentially entering alternate screen
-    let size = crossterm::terminal::size()?;
+    let size = crossterm::terminal::size().map_err(|source| crate::Error::Io {
+        operation: "run_app",
+        source,
+    })?;
     let preferences = PreferenceLoader::new(repo_root);
 
     let mut app: App<Box<dyn io::Write + Send>> =
@@ -109,7 +112,10 @@ pub async fn run_app(
     // a flag-gated no-op when cleanup fully succeeded.
     super::panic_handler::restore_terminal_best_effort();
 
-    cleanup_result?;
+    cleanup_result.map_err(|source| crate::Error::Io {
+        operation: "run_app",
+        source,
+    })?;
     result
 }
 
@@ -133,7 +139,11 @@ pub fn spawn_run_app(
     let (done_tx, done_rx) = oneshot::channel();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
+        .build()
+        .map_err(|source| crate::Error::Io {
+            operation: "spawn_run_app",
+            source,
+        })?;
 
     std::thread::Builder::new()
         .name("turbo-tui".into())
@@ -220,14 +230,25 @@ async fn run_app_inner(
             // first activation always enters the TUI (the default mode).
             if *display == DisplayState::Inactive && should_start_terminal(&event) {
                 if !*raw_mode_enabled {
-                    enable_input(color_config, screen)?;
+                    enable_input(color_config, screen).map_err(|source| crate::Error::Io {
+                        operation: "run_app_inner",
+                        source,
+                    })?;
                     *raw_mode_enabled = true;
                 }
-                enter_alt_screen(terminal)?;
+                enter_alt_screen(terminal).map_err(|source| crate::Error::Io {
+                    operation: "run_app_inner",
+                    source,
+                })?;
                 *display = DisplayState::Tui;
                 // Render initial state to paint the screen
                 if let Some(terminal) = terminal.as_mut() {
-                    terminal.draw(|f| view(app, f))?;
+                    terminal
+                        .draw(|f| view(app, f))
+                        .map_err(|source| crate::Error::Io {
+                            operation: "run_app_inner",
+                            source,
+                        })?;
                 }
                 last_render = Instant::now();
             }
@@ -252,7 +273,10 @@ async fn run_app_inner(
                 // If we got a resize event, make sure to update ratatui backend even
                 // while streaming, so the view is correct when we return to the TUI.
                 if let Some(term) = terminal.as_mut() {
-                    term.autoresize()?;
+                    term.autoresize().map_err(|source| crate::Error::Io {
+                        operation: "run_app_inner",
+                        source,
+                    })?;
                 }
                 update(app, resize, interrupt)?;
                 receiver.publish_pane_size(app.pane_size());
@@ -273,7 +297,10 @@ async fn run_app_inner(
 
         if let Some(resize) = resize_debouncer.query() {
             if let Some(term) = terminal.as_mut() {
-                term.autoresize()?;
+                term.autoresize().map_err(|source| crate::Error::Io {
+                    operation: "run_app_inner",
+                    source,
+                })?;
             }
             update(app, resize, interrupt)?;
             receiver.publish_pane_size(app.pane_size());
@@ -287,7 +314,11 @@ async fn run_app_inner(
             && FRAMERATE <= last_render.elapsed()
             && needs_rerender
         {
-            term.draw(|f| view(app, f))?;
+            term.draw(|f| view(app, f))
+                .map_err(|source| crate::Error::Io {
+                    operation: "run_app_inner",
+                    source,
+                })?;
             last_render = Instant::now();
             needs_rerender = false;
         }
@@ -317,7 +348,10 @@ fn handle_toggle_stream(
                 StreamScope::All => None,
                 StreamScope::SelectedTask => app.active_task().ok().map(|task| task.to_owned()),
             };
-            leave_alt_screen(term)?;
+            leave_alt_screen(term).map_err(|source| crate::Error::Io {
+                operation: "handle_toggle_stream",
+                source,
+            })?;
             screen.stream(filter.clone());
             print_stream_banner(color_config, filter.as_deref());
             // Backfill the history printed while the TUI owned the screen so
@@ -329,9 +363,16 @@ fn handle_toggle_stream(
             // Stop streaming before re-entering the alternate screen so the two
             // writers never contend for stdout.
             screen.take_screen();
-            enter_alt_screen(terminal)?;
+            enter_alt_screen(terminal).map_err(|source| crate::Error::Io {
+                operation: "handle_toggle_stream",
+                source,
+            })?;
             if let Some(term) = terminal.as_mut() {
-                term.draw(|f| view(app, f))?;
+                term.draw(|f| view(app, f))
+                    .map_err(|source| crate::Error::Io {
+                        operation: "handle_toggle_stream",
+                        source,
+                    })?;
             }
             *display = DisplayState::Tui;
         }
@@ -376,7 +417,11 @@ async fn drain_after_stop(
             && FRAMERATE <= last_render.elapsed()
             && needs_rerender
         {
-            term.draw(|f| view(app, f))?;
+            term.draw(|f| view(app, f))
+                .map_err(|source| crate::Error::Io {
+                    operation: "drain_after_stop",
+                    source,
+                })?;
             *last_render = Instant::now();
             needs_rerender = false;
         }
@@ -386,7 +431,11 @@ async fn drain_after_stop(
         && let Some(term) = terminal.as_mut()
         && needs_rerender
     {
-        term.draw(|f| view(app, f))?;
+        term.draw(|f| view(app, f))
+            .map_err(|source| crate::Error::Io {
+                operation: "drain_after_stop",
+                source,
+            })?;
         *last_render = Instant::now();
     }
 
@@ -449,7 +498,10 @@ const MIN_HEIGHT: u16 = 10;
 const MIN_WIDTH: u16 = 20;
 
 pub fn terminal_big_enough() -> Result<bool, Error> {
-    let (width, height) = crossterm::terminal::size()?;
+    let (width, height) = crossterm::terminal::size().map_err(|source| crate::Error::Io {
+        operation: "terminal_big_enough",
+        source,
+    })?;
     Ok(width >= MIN_WIDTH && height >= MIN_HEIGHT)
 }
 
@@ -765,7 +817,10 @@ mod test {
     fn stream_toggle_cancels_selection_drag_and_autoscroll() -> Result<(), Error> {
         use crossterm::event::{MouseButton, MouseEventKind};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| crate::Error::Io {
+            operation: "stream_toggle_cancels_selection_drag_and_autoscroll",
+            source,
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
         let mut app: App<Box<dyn io::Write + Send>> = App::new_for_test(
@@ -816,7 +871,10 @@ mod test {
 
     #[tokio::test]
     async fn stop_drains_queued_task_output_before_cleanup() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| crate::Error::Io {
+            operation: "stop_drains_queued_task_output_before_cleanup",
+            source,
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -896,7 +954,10 @@ mod test {
     /// 3. The app is NOT marked done (watch mode keeps running)
     #[test]
     fn test_watch_mode_all_cache_hits_does_not_hang() -> Result<(), Error> {
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| crate::Error::Io {
+            operation: "test_watch_mode_all_cache_hits_does_not_hang",
+            source,
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
@@ -953,7 +1014,10 @@ mod test {
 
         use crate::{SizeInfo, event::PaneSize};
 
-        let repo_root_tmp = tempdir()?;
+        let repo_root_tmp = tempdir().map_err(|source| crate::Error::Io {
+            operation: "pane_size_publishes_initial_debounced_resize_and_sidebar_toggle",
+            source,
+        })?;
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 

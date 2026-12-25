@@ -26,7 +26,13 @@ pub struct CacheReader<'a> {
 impl<'a> CacheReader<'a> {
     pub fn from_reader(reader: impl Read + 'a, is_compressed: bool) -> Result<Self, Error> {
         let reader: Box<dyn Read> = if is_compressed {
-            Box::new(zstd::Decoder::new(reader)?)
+            Box::new(zstd::Decoder::new(reader).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "from_reader",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?)
         } else {
             Box::new(reader)
         };
@@ -36,11 +42,23 @@ impl<'a> CacheReader<'a> {
 
     pub fn open(path: &AbsoluteSystemPathBuf) -> Result<Self, Error> {
         let _span = tracing::info_span!("cache_reader_open").entered();
-        let file = path.open()?;
+        let file = path
+            .open()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "open",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let is_compressed = path.extension() == Some("zst");
 
         let reader: Box<dyn Read> = if is_compressed {
-            Box::new(zstd::Decoder::new(file)?)
+            Box::new(zstd::Decoder::new(file).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "open",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?)
         } else {
             Box::new(file)
         };
@@ -66,7 +84,13 @@ impl<'a> CacheReader<'a> {
         let _span = tracing::info_span!("cache_reader_restore").entered();
         let mut restored = Vec::new();
         let mut new_manifest = RestoreManifest::new();
-        anchor.create_dir_all()?;
+        anchor
+            .create_dir_all()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "restore_with_remap",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let dir_cache = CachedDirTree::new(anchor.to_owned())?;
         let mut tr = tar::Archive::new(&mut self.reader);
@@ -95,9 +119,27 @@ impl<'a> CacheReader<'a> {
         let mut symlinks = Vec::new();
         let mut remapped_dest_seen = false;
 
-        for entry in tr.entries()? {
-            let mut entry = entry?;
-            let archive_path = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
+        for entry in tr
+            .entries()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "restore_entries",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?
+        {
+            let mut entry = entry.map_err(|source| crate::cache_archive::Error::IO {
+                operation: "restore_entries",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+            let archive_path =
+                AnchoredSystemPathBuf::from_system_path(&entry.path().map_err(|source| {
+                    crate::cache_archive::Error::IO {
+                        operation: "restore_entries",
+                        source,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    }
+                })?)?;
             validate_restore_path(&archive_path)?;
 
             let (dest_path, was_remapped) = if entry.header().entry_type()
@@ -192,12 +234,24 @@ impl<'a> CacheReader<'a> {
         let mut nodes = HashMap::new();
 
         for entry in symlinks {
-            let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
+            let processed_name =
+                AnchoredSystemPathBuf::from_system_path(&entry.path().map_err(|source| {
+                    crate::cache_archive::Error::IO {
+                        operation: "topologically_restore_symlinks",
+                        source,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    }
+                })?)?;
             let processed_sourcename =
                 canonicalize_linkname(anchor, &processed_name, processed_name.as_path())?;
             // symlink must have a linkname
             let linkname = entry
-                .link_name()?
+                .link_name()
+                .map_err(|source| crate::cache_archive::Error::IO {
+                    operation: "topologically_restore_symlinks",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?
                 .ok_or_else(|| Error::LinkTargetNotOnHeader(Backtrace::capture()))?;
 
             let processed_linkname = canonicalize_linkname(anchor, &processed_name, &linkname)?;
@@ -259,7 +313,12 @@ fn record_symlink<T: Read>(
     entry: &Entry<T>,
 ) -> Result<(), Error> {
     let target = entry
-        .link_name()?
+        .link_name()
+        .map_err(|source| crate::cache_archive::Error::IO {
+            operation: "record_symlink",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
         .ok_or_else(|| Error::LinkTargetNotOnHeader(Backtrace::capture()))?;
     let target = target.to_str().ok_or_else(|| {
         Error::Path(

@@ -247,9 +247,12 @@ impl LockfileFormat {
                             ws_lockfile_path,
                             e
                         );
-                        Error::Io(std::io::Error::other(format!(
-                            "Failed to read {ws_lockfile_path}"
-                        )))
+                        Error::Io {
+                            operation: "read_workspace_lockfile",
+                            source: std::io::Error::other(format!(
+                                "Failed to read {ws_lockfile_path}"
+                            )),
+                        }
                     })?;
                 workspace_lockfile_data.push((unix_path.to_string(), bytes));
             }
@@ -540,7 +543,13 @@ impl WorkspaceSource {
 
 /// The workspaces a root `package.json`'s `workspaces` field lists.
 fn package_json_globs(root_path: &AbsoluteSystemPath) -> Result<Option<Vec<String>>, Error> {
-    let package_json_text = fs::read_to_string(root_path.join_component("package.json"))?;
+    let package_json_text =
+        fs::read_to_string(root_path.join_component("package.json")).map_err(|source| {
+            crate::package_manager::Error::Io {
+                operation: "package_json_globs",
+                source,
+            }
+        })?;
     let package_json: PackageJsonWorkspaces = match serde_json::from_str(&package_json_text) {
         Ok(package_json) => package_json,
         Err(_) => return Ok(None),
@@ -639,7 +648,12 @@ impl JsPackageManager {
         globs: Option<&WorkspaceGlobs>,
     ) -> Result<Box<dyn Lockfile>, Error> {
         if let Some(native_lockfile) = self.native_lockfile_path(root_path) {
-            let contents = native_lockfile.read_bounded(MAX_METADATA_FILE_BYTES)?;
+            let contents = native_lockfile
+                .read_bounded(MAX_METADATA_FILE_BYTES)
+                .map_err(|source| crate::package_manager::Error::Io {
+                    operation: "read_lockfile_with_globs",
+                    source,
+                })?;
             return self
                 .lockfile_format
                 .parse_lockfile(root_package_json, &contents, None);

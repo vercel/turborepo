@@ -204,7 +204,10 @@ impl TurborepoMfeConfig {
                 let contents = path
                     .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
                     .transpose()?
-                    .map_err(Error::from);
+                    .map_err(|source| Error::Io {
+                        operation: "load_config",
+                        source,
+                    });
                 Some((contents, path))
             };
 

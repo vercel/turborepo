@@ -61,7 +61,12 @@ impl<'a> PnpmDetector<'a> {
 /// Detect the pnpm variant from a `pnpm-lock.yaml` on disk.
 pub fn detect_from_lockfile(repo_root: &AbsoluteSystemPath) -> Result<PackageManager, Error> {
     let lockfile_path = repo_root.join_component(LOCKFILE);
-    let contents = lockfile_path.read()?;
+    let contents = lockfile_path
+        .read()
+        .map_err(|source| crate::package_manager::Error::Io {
+            operation: "detect_from_lockfile",
+            source,
+        })?;
     Ok(detect_from_lockfile_contents(&contents))
 }
 
@@ -358,7 +363,12 @@ pub(crate) struct PnpmWorkspaceFile {
 impl PnpmWorkspaceFile {
     pub(crate) fn read(repo_root: &AbsoluteSystemPath, path: &'static str) -> Result<Self, Error> {
         let workspace_yaml_path = repo_root.join_component(path);
-        let workspace_yaml = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
+        let workspace_yaml = workspace_yaml_path
+            .read_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation: "read",
+                source,
+            })?;
         let workspace = serde_yaml_ng::from_str(&workspace_yaml)?;
         Ok(Self {
             path,
@@ -505,10 +515,16 @@ mod test {
 
     #[test]
     fn test_detect_pnpm() -> Result<(), Error> {
-        let repo_root = tempdir()?;
+        let repo_root = tempdir().map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_detect_pnpm",
+            source,
+        })?;
         let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
         let lockfile_path = repo_root.path().join(LOCKFILE);
-        File::create(lockfile_path)?;
+        File::create(lockfile_path).map_err(|source| crate::package_manager::Error::Io {
+            operation: "test_detect_pnpm",
+            source,
+        })?;
         let package_manager = PackageManager::detect_package_manager(&repo_root_path)?;
         assert_eq!(package_manager, PackageManager::Pnpm);
 

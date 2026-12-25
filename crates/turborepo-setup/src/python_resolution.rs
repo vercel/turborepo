@@ -139,7 +139,11 @@ pub enum Error {
     #[error(transparent)]
     Download(#[from] turborepo_download::Error),
     #[error("uv Python listing I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Default-variant CPython final releases by version and lock platform, each
@@ -303,7 +307,10 @@ pub fn resolve(
 /// configuration disabled and private scratch state.
 #[allow(clippy::disallowed_methods)]
 pub fn list(uv: &Path) -> Result<Listing, Error> {
-    let scratch = tempfile::tempdir()?;
+    let scratch = tempfile::tempdir().map_err(|source| crate::python_resolution::Error::Io {
+        operation: "list",
+        source,
+    })?;
     let mut command = Command::new(uv);
     command
         .args([
@@ -341,7 +348,12 @@ pub fn list(uv: &Path) -> Result<Listing, Error> {
                 attempts += 1;
                 std::thread::sleep(Duration::from_millis(10 * u64::from(attempts)));
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                return Err(crate::python_resolution::Error::Io {
+                    operation: "list",
+                    source: err,
+                });
+            }
         }
     };
     if !output.status.success() {

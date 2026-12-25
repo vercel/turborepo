@@ -1098,16 +1098,40 @@ mod tests {
         let trust = TrustStore::new(&store, &root).unwrap();
         let session = store.begin_setup(&root, Reuse::Sealed).unwrap();
         let stage = |_: &Tool, tree: &Path| {
-            fs::create_dir_all(tree.join("bin"))?;
+            fs::create_dir_all(tree.join("bin")).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                    source,
+                }
+            })?;
             {
                 let node = tree.join("bin/node");
                 let stub = tempfile::Builder::new()
                     .prefix("node")
-                    .tempfile_in(tree.join("bin"))?
+                    .tempfile_in(tree.join("bin"))
+                    .map_err(|source| turborepo_tool_install::Error::Io {
+                        operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                        source,
+                    })?
                     .into_temp_path();
-                fs::write(&stub, b"#!/bin/sh\n")?;
-                fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
-                stub.persist(&node).map_err(|error| error.error)?;
+                fs::write(&stub, b"#!/bin/sh\n").map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                        source,
+                    }
+                })?;
+                fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).map_err(
+                    |source| turborepo_tool_install::Error::Io {
+                        operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                        source,
+                    },
+                )?;
+                stub.persist(&node)
+                    .map_err(|error| error.error)
+                    .map_err(|source| turborepo_tool_install::Error::Io {
+                        operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                        source,
+                    })?;
             }
             Ok(())
         };
@@ -1121,7 +1145,12 @@ mod tests {
         let selected = br#"{"schemaVersion":0,"tools":{}}"#;
         session
             .ensure(&selection, stage, |env| {
-                Ok(trust.publish(env, Some(selected))?)
+                trust.publish(env, Some(selected)).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "lockless_clones_activate_only_a_recorded_no_lock_installation",
+                        source,
+                    }
+                })
             })
             .unwrap();
         drop(session);

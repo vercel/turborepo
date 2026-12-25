@@ -139,7 +139,10 @@ pub(crate) fn load_root_config(
     match RootConfig::read(repo_root, &turbo_json_path) {
         Ok(root) => Ok(root),
         // Preserve config's IO error variant for read failures.
-        Err(turborepo_turbo_json::Error::Io(error)) => Err(Error::Io(error)),
+        Err(turborepo_turbo_json::Error::Io { source: error, .. }) => Err(Error::Io {
+            operation: "load_root_config",
+            source: error,
+        }),
         Err(error) => Err(error.into()),
     }
 }
@@ -335,7 +338,7 @@ mod test {
         std::fs::write(path.as_std_path(), [0xFF, 0xFE, 0x80]).unwrap();
 
         let err = load_root_config(repo_root, &ResolvedConfig::default()).unwrap_err();
-        assert!(matches!(err, Error::Io(_)), "unexpected error: {err:?}");
+        assert!(matches!(err, Error::Io { .. }), "unexpected error: {err:?}");
     }
 
     #[test]
@@ -347,7 +350,7 @@ mod test {
         std::fs::write(path.as_std_path(), format!("{{{padding}}}")).unwrap();
 
         let err = load_root_config(repo_root, &ResolvedConfig::default()).unwrap_err();
-        assert!(matches!(err, Error::Io(_)), "unexpected error: {err:?}");
+        assert!(matches!(err, Error::Io { .. }), "unexpected error: {err:?}");
     }
 
     #[test]

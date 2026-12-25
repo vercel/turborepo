@@ -15,13 +15,13 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use itertools::Itertools;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf};
-use turborepo_spanned::Spanned;
 use turborepo_graph_utils as graph;
 use turborepo_repository::{
     package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
     task_contracts::TaskEnvironmentDomain,
     toolchain::{TaskIOEnvironment, ToolchainId},
 };
+use turborepo_spanned::Spanned;
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{ConfigResolver, FutureFlags, Validator};
 use turborepo_types::TaskDefinition;

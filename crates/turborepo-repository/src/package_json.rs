@@ -4,8 +4,8 @@ use anyhow::Result;
 use miette::Diagnostic;
 use serde::Serialize;
 use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES, RelativeUnixPathBuf};
-use turborepo_spanned::{ParseDiagnostic, Spanned};
 use turborepo_lockfiles::BerryResolutionMap;
+use turborepo_spanned::{ParseDiagnostic, Spanned};
 
 pub use crate::relationships::DependencyKind;
 
@@ -53,8 +53,12 @@ pub struct PnpmConfig {
 
 #[derive(Debug, thiserror::Error, Diagnostic)]
 pub enum Error {
-    #[error("Unable to read package.json: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("Unable to read package.json: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Unable to parse package.json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("Unable to parse package.json.")]
@@ -106,7 +110,12 @@ impl PackageJsonLoader for FileSystemPackageJsonLoader {
         path: &AbsoluteSystemPath,
     ) -> Result<(PackageJson, String), Error> {
         tracing::trace!("loading package.json from {}", path);
-        let contents = path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
+        let contents = path
+            .read_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| crate::package_json::Error::Io {
+                operation: "load_with_contents",
+                source,
+            })?;
         let package_json = PackageJson::load_from_str(&contents, path.as_str())?;
         Ok((package_json, contents))
     }
@@ -115,7 +124,12 @@ impl PackageJsonLoader for FileSystemPackageJsonLoader {
 impl PackageJson {
     pub fn load(path: &AbsoluteSystemPath) -> Result<PackageJson, Error> {
         tracing::trace!("loading package.json from {}", path);
-        let contents = path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
+        let contents = path
+            .read_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| crate::package_json::Error::Io {
+                operation: "load",
+                source,
+            })?;
         Self::load_from_str(&contents, path.as_str())
     }
 

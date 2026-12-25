@@ -52,8 +52,8 @@ use std::{
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };
-use turborepo_spanned::Spanned;
 use turborepo_lockfiles::Lockfile;
+use turborepo_spanned::Spanned;
 
 use crate::{
     bootstrap::javascript::ResolvedJavaScript,

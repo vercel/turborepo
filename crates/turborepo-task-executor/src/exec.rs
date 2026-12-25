@@ -165,8 +165,12 @@ pub enum SuccessOutcome {
 pub enum InternalError {
     #[error("managed setup validation failed: {0}")]
     ManagedTools(String),
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
+    #[error("{source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("unable to determine why task exited")]
     UnknownChildExit,
     #[error("unable to find package manager binary: {0}")]
@@ -559,7 +563,10 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                 Ok(Some(exit_status)) => exit_status,
                 Err(e) => {
                     telemetry.track_error(TrackedErrors::FailedToPipeOutputs);
-                    return Err(e.into());
+                    return Err(InternalError::Io {
+                        operation: "run",
+                        source: e,
+                    });
                 }
                 Ok(None) => {
                     telemetry.track_error(TrackedErrors::UnknownChildExit);

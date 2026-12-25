@@ -8,8 +8,12 @@ pub const YARNRC_FILENAME: &str = ".yarnrc.yml";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Encountered error opening yarnrc.yml: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("Encountered error opening yarnrc.yml: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Encountered error parsing yarnrc.yml: {0}")]
     SerdeYaml(#[from] serde_yaml_ng::Error),
 }
@@ -68,7 +72,11 @@ impl YarnRc {
     pub fn from_file(repo_root: &AbsoluteSystemPath) -> Result<Self, Error> {
         let yarnrc_path = repo_root.join_component(YARNRC_FILENAME);
         let yarnrc = yarnrc_path
-            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)?
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| crate::package_manager::yarnrc::Error::Io {
+                operation: "from_file",
+                source,
+            })?
             .map(|contents| Self::from_reader(contents.as_bytes()))
             .transpose()?
             .unwrap_or_default();

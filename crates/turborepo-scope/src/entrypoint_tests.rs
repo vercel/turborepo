@@ -4,7 +4,6 @@ use std::{
 };
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_spanned::Spanned;
 use turborepo_repository::{
     change_mapper::PackageInclusionReason,
     discovery::{DiscoveryResponse, WorkspaceData},
@@ -18,6 +17,7 @@ use turborepo_repository::{
         WorkspaceRoot,
     },
 };
+use turborepo_spanned::Spanned;
 use turborepo_types::{FilterMode, ScopeOpts};
 
 use crate::{
@@ -106,8 +106,13 @@ async fn injected_graph_with_names(
         })
         .with_package_json_loader(move |path: &AbsoluteSystemPath| {
             manifests.get(path).cloned().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "missing in-memory manifest")
-                    .into()
+                turborepo_repository::package_json::Error::Io {
+                    operation: "manifest_loader",
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "missing in-memory manifest",
+                    ),
+                }
             })
         })
         .without_external_dependencies()

@@ -506,12 +506,30 @@ async fn selected_node_only_mapping_composes_with_separate_npm_inventory() {
             if tool.id == "node" {
                 prepared.stage(tool, path)
             } else {
-                fs::create_dir(path.join("bin"))?;
+                fs::create_dir(path.join("bin")).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation:
+                            "selected_node_only_mapping_composes_with_separate_npm_inventory",
+                        source,
+                    }
+                })?;
                 for name in ["npm", "npx"] {
                     let executable = path.join("bin").join(name);
-                    fs::write(&executable, "#!/bin/sh\nexit 0\n")?;
+                    fs::write(&executable, "#!/bin/sh\nexit 0\n").map_err(|source| {
+                        turborepo_tool_install::Error::Io {
+                            operation:
+                                "selected_node_only_mapping_composes_with_separate_npm_inventory",
+                            source,
+                        }
+                    })?;
                     use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(executable, fs::Permissions::from_mode(0o755))?;
+                    fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).map_err(
+                        |source| turborepo_tool_install::Error::Io {
+                            operation:
+                                "selected_node_only_mapping_composes_with_separate_npm_inventory",
+                            source,
+                        },
+                    )?;
                 }
                 Ok(())
             }

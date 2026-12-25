@@ -357,7 +357,9 @@ fn materialization_is_deferred_and_io_failure_cleans_partial_links() {
     // same-user concurrent mutation is outside the private-staging contract.
     fs::write(path.join("pkg/bin/b"), b"occupied").unwrap();
     fs::set_permissions(path.join("pkg/bin/b"), fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(matches!(tree.finish_links(), Err(Io(e)) if e.kind() == io::ErrorKind::AlreadyExists));
+    assert!(
+        matches!(tree.finish_links(), Err(Io { source: e, .. }) if e.kind() == io::ErrorKind::AlreadyExists)
+    );
     assert!(
         fs::symlink_metadata(path.join("pkg/bin/a"))
             .unwrap()

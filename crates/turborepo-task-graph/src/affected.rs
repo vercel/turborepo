@@ -135,11 +135,11 @@ mod tests {
     use std::collections::HashMap;
 
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
-    use turborepo_spanned::Spanned;
     use turborepo_repository::{
         package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
         test_support::StaticPackageDiscovery,
     };
+    use turborepo_spanned::Spanned;
     use turborepo_task_id::TaskId;
     use turborepo_types::{TaskDefinition, TaskInputs};
 

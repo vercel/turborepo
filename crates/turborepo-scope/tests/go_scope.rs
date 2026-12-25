@@ -136,11 +136,13 @@ fn colocated_graph(root: &AbsoluteSystemPath) -> PackageGraph {
                 })
                 .with_package_json_loader(move |path: &AbsoluteSystemPath| {
                     manifests.get(path).cloned().ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "missing fixture manifest",
-                        )
-                        .into()
+                        turborepo_repository::package_json::Error::Io {
+                            operation: "manifest_loader",
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "missing fixture manifest",
+                            ),
+                        }
                     })
                 })
                 .without_external_dependencies()

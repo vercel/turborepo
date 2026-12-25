@@ -346,8 +346,12 @@ pub enum Error {
     PackageJson(#[from] turborepo_repository::package_json::Error),
     #[error(transparent)]
     SerdeJson(#[from] serde_json::Error),
-    #[error(transparent)]
-    Io(#[from] io::Error),
+    #[error("{source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error(transparent)]
     Camino(#[from] camino::FromPathBufError),
     #[error("Encountered an I/O error while attempting to read {config_path}: {error}")]

@@ -2034,11 +2034,13 @@ mod tests {
                 move |path: &AbsoluteSystemPath| {
                     calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     manifests.get(path).cloned().ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "missing injected manifest",
-                        )
-                        .into()
+                        turborepo_repository::package_json::Error::Io {
+                            operation: "manifest_loader",
+                            source: std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                "missing injected manifest",
+                            ),
+                        }
                     })
                 }
             })

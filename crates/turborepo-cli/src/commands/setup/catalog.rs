@@ -91,7 +91,11 @@ pub(super) fn resolve(
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
+        .build()
+        .map_err(|source| crate::commands::setup::Error::Io {
+            operation: "resolve",
+            source,
+        })?;
     let mut tools = BTreeMap::new();
     let mut resolved = Vec::new();
     for (request, plan) in requests.iter().zip(&plans) {

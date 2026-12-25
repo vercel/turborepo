@@ -6,8 +6,12 @@ const TUI_PREFERENCES_PATH_COMPONENTS: &[&str] = &[".turbo", "preferences", "tui
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
+    #[error("{source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error(transparent)]
     Serde(#[from] serde_json::Error),
 }
@@ -54,9 +58,18 @@ impl PreferenceLoader {
     }
 
     pub fn flush_to_disk(&self) -> Result<(), Error> {
-        self.file_path.ensure_dir()?;
         self.file_path
-            .create_with_contents(serde_json::to_string_pretty(&self.config)?)?;
+            .ensure_dir()
+            .map_err(|source| crate::preferences::Error::Io {
+                operation: "flush_to_disk",
+                source,
+            })?;
+        self.file_path
+            .create_with_contents(serde_json::to_string_pretty(&self.config)?)
+            .map_err(|source| crate::preferences::Error::Io {
+                operation: "flush_to_disk",
+                source,
+            })?;
 
         Ok(())
     }

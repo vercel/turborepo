@@ -36,8 +36,19 @@ fn archive_encoder_with_workers<W: Write>(
     writer: W,
     workers: usize,
 ) -> Result<zstd::Encoder<'static, W>, Error> {
-    let mut encoder = zstd::Encoder::new(writer, 0)?;
-    encoder.multithread(u32::try_from(workers).unwrap_or(1))?;
+    let mut encoder =
+        zstd::Encoder::new(writer, 0).map_err(|source| crate::cache_archive::Error::IO {
+            operation: "archive_encoder_with_workers",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
+    encoder
+        .multithread(u32::try_from(workers).unwrap_or(1))
+        .map_err(|source| crate::cache_archive::Error::IO {
+            operation: "archive_encoder_with_workers",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
     Ok(encoder)
 }
 
@@ -51,7 +62,13 @@ struct ArchiveAnchor {
 impl ArchiveAnchor {
     fn open(anchor: &AbsoluteSystemPath) -> Result<Self, Error> {
         Ok(Self {
-            directory: fs::File::open(anchor.as_std_path())?,
+            directory: fs::File::open(anchor.as_std_path()).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "open",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?,
             real_path: anchor.to_realpath()?,
         })
     }
@@ -190,7 +207,13 @@ impl<'a> CacheWriter<'a> {
         path: impl AsRef<Path>,
         body: impl Read,
     ) -> Result<(), Error> {
-        Ok(self.builder.append_data(header, path, body)?)
+        self.builder
+            .append_data(header, path, body)
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "append_data",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })
     }
 
     fn append_link(
@@ -199,7 +222,13 @@ impl<'a> CacheWriter<'a> {
         path: impl AsRef<Path>,
         target: impl AsRef<Path>,
     ) -> Result<(), Error> {
-        Ok(self.builder.append_link(header, path, target)?)
+        self.builder
+            .append_link(header, path, target)
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "append_link",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })
     }
 
     /// Finish writing the archive.
@@ -213,14 +242,38 @@ impl<'a> CacheWriter<'a> {
     /// to clean up the temp file since it has been successfully renamed.
     pub fn finish(mut self) -> Result<(), Error> {
         // Finish the tar archive - this writes the tar footer.
-        self.builder.finish()?;
+        self.builder
+            .finish()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "finish",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         // Compressed local archives are completed and flushed before the
         // rename, so the final path never names a partially written file.
         // Other writers' zstd encoders (if used) have `auto_finish()`, which
         // finalizes compression when the encoder is dropped.
         match self.builder.get_mut() {
-            ArchiveSink::ZstdFile(sink) => drop(sink.finish()?),
-            ArchiveSink::ZstdSpool(sink) => drop(sink.finish()?),
+            ArchiveSink::ZstdFile(sink) => {
+                drop(
+                    sink.finish()
+                        .map_err(|source| crate::cache_archive::Error::IO {
+                            operation: "finish",
+                            source,
+                            backtrace: std::backtrace::Backtrace::capture(),
+                        })?,
+                )
+            }
+            ArchiveSink::ZstdSpool(sink) => {
+                drop(
+                    sink.finish()
+                        .map_err(|source| crate::cache_archive::Error::IO {
+                            operation: "finish",
+                            source,
+                            backtrace: std::backtrace::Backtrace::capture(),
+                        })?,
+                )
+            }
             ArchiveSink::Writer(_) => {}
         }
 
@@ -231,7 +284,13 @@ impl<'a> CacheWriter<'a> {
             // Atomically rename temp file to final destination.
             // The builder (and its file handle) will be dropped when `self` goes
             // out of scope at the end of this function.
-            temp_path.rename(&final_path)?;
+            temp_path
+                .rename(&final_path)
+                .map_err(|source| crate::cache_archive::Error::IO {
+                    operation: "finish",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?;
         }
 
         // Drop runs here - temp_path is None so no cleanup attempted
@@ -261,17 +320,36 @@ impl<'a> CacheWriter<'a> {
     /// Finishes an archive made by [`CacheWriter::spooled`] and returns the
     /// complete compressed archive, positioned at its end.
     pub(crate) fn finish_spooled(mut self) -> Result<tempfile::SpooledTempFile, Error> {
-        self.builder.finish()?;
+        self.builder
+            .finish()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "finish_spooled",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let ArchiveSink::ZstdSpool(sink) = self.builder.get_mut() else {
-            return Err(std::io::Error::other(
-                "finish_spooled called on an archive not made by CacheWriter::spooled",
-            )
-            .into());
+            return Err(Error::IO {
+                operation: "finish_spooled",
+                source: std::io::Error::other(
+                    "finish_spooled called on an archive not made by CacheWriter::spooled",
+                ),
+                backtrace: std::backtrace::Backtrace::capture(),
+            });
         };
         let spool = sink
-            .finish()?
+            .finish()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "finish_spooled",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?
             .into_inner()
-            .map_err(|err| err.into_error())?;
+            .map_err(|err| err.into_error())
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "finish_spooled",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         Ok(spool)
     }
 
@@ -318,7 +396,13 @@ impl<'a> CacheWriter<'a> {
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(true);
 
-        let file = temp_path.open_with_options(options)?;
+        let file = temp_path.open_with_options(options).map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "create",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
 
         // Flush to disk in 1mb chunks.
         let file_buffer = BufWriter::with_capacity(2usize.pow(20), file);
@@ -628,7 +712,13 @@ fn archive_source(
 
     if file_type == libc::S_IFREG {
         let file = open_file_at(parent.as_raw_fd(), file_name)?;
-        let file_info = file.metadata()?;
+        let file_info = file
+            .metadata()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "archive_source",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         if !file_info.is_file() {
             return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
         }
@@ -716,7 +806,7 @@ fn open_dir_at_allowing_internal_symlink(
             let path = parent_path.join_component(component);
             Ok((file, path))
         }
-        Err(Error::IO(err, _)) if err.kind() == std::io::ErrorKind::NotADirectory => {
+        Err(Error::IO { source: err, .. }) if err.kind() == std::io::ErrorKind::NotADirectory => {
             let link_target = read_link_at(parent_fd, component)?;
             let target_path = if link_target.is_absolute() {
                 AbsoluteSystemPathBuf::new(link_target.as_str())?
@@ -724,8 +814,22 @@ fn open_dir_at_allowing_internal_symlink(
                 parent_path.resolve(AnchoredSystemPath::new(link_target.as_str())?)
             };
 
-            let file = fs::File::open(target_path.as_std_path())?;
-            if !file.metadata()?.is_dir() {
+            let file = fs::File::open(target_path.as_std_path()).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "open_dir_at_allowing_internal_symlink",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?;
+            if !file
+                .metadata()
+                .map_err(|source| crate::cache_archive::Error::IO {
+                    operation: "open_dir_at_allowing_internal_symlink",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?
+                .is_dir()
+            {
                 return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
             }
 
@@ -745,9 +849,13 @@ fn open_dir_at_allowing_internal_symlink(
 
 #[cfg(unix)]
 fn file_realpath(file: &fs::File) -> Result<AbsoluteSystemPathBuf, Error> {
-    Ok(AbsoluteSystemPathBuf::try_from(turbopath::file_realpath(
-        file,
-    )?)?)
+    Ok(AbsoluteSystemPathBuf::try_from(
+        turbopath::file_realpath(file).map_err(|source| crate::cache_archive::Error::IO {
+            operation: "file_realpath",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?,
+    )?)
 }
 
 #[cfg(unix)]
@@ -758,7 +866,11 @@ fn open_dir_at(parent_fd: i32, component: &str) -> Result<fs::File, Error> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let fd = unsafe { libc::openat(parent_fd, component.as_ptr(), flags) };
     if fd == -1 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(Error::IO {
+            operation: "open_dir_at",
+            source: std::io::Error::last_os_error(),
+            backtrace: std::backtrace::Backtrace::capture(),
+        });
     }
 
     // SAFETY: openat returned a new owned file descriptor.
@@ -773,7 +885,11 @@ fn open_file_at(parent_fd: i32, component: &str) -> Result<fs::File, Error> {
     let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let fd = unsafe { libc::openat(parent_fd, component.as_ptr(), flags) };
     if fd == -1 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(Error::IO {
+            operation: "open_file_at",
+            source: std::io::Error::last_os_error(),
+            backtrace: std::backtrace::Backtrace::capture(),
+        });
     }
 
     // SAFETY: openat returned a new owned file descriptor.
@@ -795,7 +911,11 @@ fn fstatat_no_follow(parent_fd: i32, component: &str) -> Result<libc::stat, Erro
         )
     };
     if result == -1 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(Error::IO {
+            operation: "fstatat_no_follow",
+            source: std::io::Error::last_os_error(),
+            backtrace: std::backtrace::Backtrace::capture(),
+        });
     }
 
     // SAFETY: fstatat initialized stat when it returned success.
@@ -818,7 +938,11 @@ fn read_link_at(parent_fd: i32, component: &str) -> Result<camino::Utf8PathBuf, 
             )
         };
         if len == -1 {
-            return Err(std::io::Error::last_os_error().into());
+            return Err(Error::IO {
+                operation: "read_link_at",
+                source: std::io::Error::last_os_error(),
+                backtrace: std::backtrace::Backtrace::capture(),
+            });
         }
 
         let len = len as usize;
@@ -834,12 +958,13 @@ fn read_link_at(parent_fd: i32, component: &str) -> Result<camino::Utf8PathBuf, 
 
 #[cfg(unix)]
 fn path_component_cstring(component: &str) -> Result<std::ffi::CString, Error> {
-    std::ffi::CString::new(component).map_err(|_| {
-        std::io::Error::new(
+    std::ffi::CString::new(component).map_err(|_| Error::IO {
+        operation: "path_component_cstring",
+        source: std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("path component contains NUL byte: {component:?}"),
-        )
-        .into()
+        ),
+        backtrace: std::backtrace::Backtrace::capture(),
     })
 }
 

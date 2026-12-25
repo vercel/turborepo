@@ -34,9 +34,21 @@ impl Artifact {
         let mut cache_archive = CacheWriter::spooled(ARTIFACT_MEMORY_THRESHOLD)?;
         let manifest = cache_archive.add_files_with_remap(anchor, files, remap)?;
         let mut spool = cache_archive.finish_spooled()?;
-        spool.seek(SeekFrom::Start(0))?;
+        spool
+            .seek(SeekFrom::Start(0))
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "from_files_with_remap",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         Ok(Self {
-            body: Arc::new(ArtifactBody::from_spool(spool)?),
+            body: Arc::new(ArtifactBody::from_spool(spool).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "from_files_with_remap",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?),
             manifest,
         })
     }
@@ -96,7 +108,15 @@ impl ArtifactBody {
         previous_manifest: Option<&RestoreManifest>,
         remap: &ArchivePathRemap,
     ) -> Result<(Vec<AnchoredSystemPathBuf>, Artifact), cache_archive::Error> {
-        let mut cache_reader = CacheReader::from_reader(self.reader()?, true)?;
+        let mut cache_reader = CacheReader::from_reader(
+            self.reader()
+                .map_err(|source| crate::cache_archive::Error::IO {
+                    operation: "restore_with_manifest",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?,
+            true,
+        )?;
         let (files, manifest) =
             cache_reader.restore_with_remap(anchor, previous_manifest, remap)?;
         Ok((
@@ -139,9 +159,16 @@ impl ArtifactBody {
     ) -> Result<String, SignatureError> {
         match self {
             ArtifactBody::InMemory(bytes) => signer.generate_tag(hash.as_bytes(), bytes),
-            ArtifactBody::OnDisk(_) => {
-                signer.generate_tag_reader(hash.as_bytes(), self.reader()?, self.len() as u64)
-            }
+            ArtifactBody::OnDisk(_) => signer.generate_tag_reader(
+                hash.as_bytes(),
+                self.reader().map_err(|source| {
+                    crate::signature_authentication::SignatureError::Io {
+                        operation: "generate_tag",
+                        source,
+                    }
+                })?,
+                self.len() as u64,
+            ),
         }
     }
 
@@ -180,7 +207,12 @@ impl ArtifactBody {
                 // Positional reads keep every upload attempt independent of
                 // other readers, like the local cache install that runs at
                 // the same time.
-                let reader = PositionalReader::new(file)?;
+                let reader = PositionalReader::new(file).map_err(|source| {
+                    turborepo_api_client::Error::ReadError {
+                        operation: "stream",
+                        source,
+                    }
+                })?;
                 let chunks = futures::stream::try_unfold(reader, |mut reader| async move {
                     let (reader, chunk) = tokio::task::spawn_blocking(move || {
                         let mut chunk = vec![0; ARTIFACT_CHUNK_BYTES];
@@ -195,7 +227,10 @@ impl ArtifactBody {
                     )
                 });
                 Ok(Box::pin(futures::StreamExt::map(chunks, |chunk| {
-                    chunk.map_err(turborepo_api_client::Error::from)
+                    chunk.map_err(|source| turborepo_api_client::Error::ReadError {
+                        operation: "stream",
+                        source,
+                    })
                 })))
             }
         }

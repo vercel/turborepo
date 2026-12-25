@@ -3336,7 +3336,10 @@ impl ResolutionDiff for UvResolutionDiff {
             .root()
             .join_component(UV_LOCK)
             .read_to_string()
-            .map_err(crate::package_manager::Error::Io)?;
+            .map_err(|source| crate::package_manager::Error::Io {
+                operation: "changed_packages",
+                source,
+            })?;
         let changed_names = turborepo_lockfiles::uv_changed_packages(previous, &current)?;
         if changed_names.is_empty() {
             return Ok(Vec::new());

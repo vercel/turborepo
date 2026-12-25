@@ -17,8 +17,8 @@
 use std::{collections::HashSet, sync::Arc};
 
 use turbopath::{AbsoluteSystemPath, RelativeUnixPath};
-use turborepo_spanned::Spanned;
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
+use turborepo_spanned::Spanned;
 use turborepo_task_id::TaskName;
 use turborepo_types::EnvMode;
 use turborepo_unescape::UnescapedString;

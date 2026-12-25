@@ -52,9 +52,27 @@ pub fn restore_directory(
     anchor: &AbsoluteSystemPath,
     entry: &Entry<impl io::Read>,
 ) -> Result<AnchoredSystemPathBuf, Error> {
-    let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
+    let processed_name =
+        AnchoredSystemPathBuf::from_system_path(&entry.path().map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "restore_directory",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?)?;
 
-    dir_cache.safe_mkdir_all(anchor, &processed_name, entry.header().mode()?)?;
+    dir_cache.safe_mkdir_all(
+        anchor,
+        &processed_name,
+        entry
+            .header()
+            .mode()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "restore_directory",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?,
+    )?;
 
     Ok(processed_name)
 }
@@ -103,7 +121,13 @@ impl CachedDirTree {
     pub fn new(initial_anchor: AbsoluteSystemPathBuf) -> Result<Self, Error> {
         #[cfg(unix)]
         {
-            let root = open_restore_root(&initial_anchor)?;
+            let root = open_restore_root(&initial_anchor).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "new",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?;
             Ok(Self {
                 root: Rc::new(root),
                 open_chain: RefCell::new(Vec::new()),
@@ -239,7 +263,13 @@ impl CachedDirTree {
             let directory = self.open_or_create_directory(&expanded_parent, 0o755)?;
             Ok(RestoreDestination {
                 directory,
-                file_name: path_component_cstring(file_name)?,
+                file_name: path_component_cstring(file_name).map_err(|source| {
+                    crate::cache_archive::Error::IO {
+                        operation: "destination",
+                        source,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    }
+                })?,
             })
         }
 
@@ -381,11 +411,14 @@ impl CachedDirTree {
                 continue;
             }
             chain.truncate(depth);
-            directory = Rc::new(open_or_create_directory_at(
-                directory.as_raw_fd(),
-                component,
-                mode & 0o777,
-            )?);
+            directory = Rc::new(
+                open_or_create_directory_at(directory.as_raw_fd(), component, mode & 0o777)
+                    .map_err(|source| crate::cache_archive::Error::IO {
+                        operation: "open_or_create_directory",
+                        source,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    })?,
+            );
             chain.push((component.to_owned(), directory.clone()));
         }
         Ok(directory)
@@ -626,23 +659,38 @@ impl RestoreDestination {
         // modify an out-of-tree hardlink or follow a symlink. Staging under a
         // temporary name is avoided because a killed restore would leave that
         // name behind for the next cache save to archive.
-        let mut file = create_new_file_at(self.directory.as_raw_fd(), &self.file_name, mode)?;
+        let mut file = create_new_file_at(self.directory.as_raw_fd(), &self.file_name, mode)
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "write_regular",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         if let Err(error) = io::copy(reader, &mut file) {
             drop(file);
             unlink_at(self.directory.as_raw_fd(), &self.file_name, 0).ok();
-            return Err(error.into());
+            return Err(crate::cache_archive::Error::IO {
+                operation: "write_regular",
+                source: error,
+                backtrace: std::backtrace::Backtrace::capture(),
+            });
         }
 
         Ok(file.metadata().ok())
     }
 
     pub fn write_symlink(&self, target: &str, _target_is_dir: bool) -> Result<(), Error> {
-        let target = CString::new(target).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "symlink target contains NUL byte",
-            )
-        })?;
+        let target = CString::new(target)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "symlink target contains NUL byte",
+                )
+            })
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "write_symlink",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let parent_fd = self.directory.as_raw_fd();
         for _ in 0..16 {
             let result =
@@ -652,17 +700,30 @@ impl RestoreDestination {
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::AlreadyExists {
-                return Err(error.into());
+                return Err(crate::cache_archive::Error::IO {
+                    operation: "write_symlink",
+                    source: error,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                });
             }
             // An empty directory may be replaced by a symlink, as before.
-            remove_entry_at(parent_fd, &self.file_name, true)?;
+            remove_entry_at(parent_fd, &self.file_name, true).map_err(|source| {
+                crate::cache_archive::Error::IO {
+                    operation: "write_symlink",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                }
+            })?;
         }
 
-        Err(io::Error::other(format!(
-            "cache restore destination changed repeatedly: {:?}",
-            self.file_name
-        ))
-        .into())
+        Err(Error::IO {
+            operation: "write_symlink",
+            source: io::Error::other(format!(
+                "cache restore destination changed repeatedly: {:?}",
+                self.file_name
+            )),
+            backtrace: std::backtrace::Backtrace::capture(),
+        })
     }
 }
 

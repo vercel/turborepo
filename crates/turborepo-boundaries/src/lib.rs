@@ -24,7 +24,6 @@ pub use tags::{ProcessedPermissions, ProcessedRule, ProcessedRulesMap};
 use thiserror::Error;
 use tracing::{debug_span, info_span};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-use turborepo_spanned::Spanned;
 use turborepo_log::Subsystem;
 use turborepo_repository::{
     external_resolution::PackageExternalDeclarations,
@@ -32,6 +31,7 @@ use turborepo_repository::{
     task_contracts::ScopeTaskContract,
 };
 use turborepo_scm::{GitCli, IgnoreSnapshot};
+use turborepo_spanned::Spanned;
 use turborepo_style::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
 use turborepo_trace_core::{Language, RefKind, Span};
 use turborepo_trace_lang_js::{Comment, Imports, JsLanguage};

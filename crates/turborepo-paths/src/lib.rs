@@ -106,8 +106,12 @@ pub enum PathError {
     NotRelative(String),
     #[error("Path {0} is not parent of {1}")]
     NotParent(String, String),
-    #[error("IO Error {0}")]
-    IO(#[from] io::Error),
+    #[error("IO Error {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
     #[error("{0} is not a prefix for {1}")]
     PrefixError(String, String),
 }
@@ -120,7 +124,7 @@ impl From<std::string::FromUtf8Error> for PathError {
 
 impl PathError {
     pub fn is_io_error(&self, kind: io::ErrorKind) -> bool {
-        matches!(self, PathError::IO(err) if err.kind() == kind)
+        matches!(self, PathError::IO { source: err, .. } if err.kind() == kind)
     }
 }
 

@@ -28,7 +28,11 @@ pub enum Error {
     )]
     Failed(i32),
     #[error("uv sync I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 pub struct UvSync<'a> {
@@ -62,14 +66,25 @@ impl UvSync<'_> {
         &self,
         status: impl FnOnce(&mut Command) -> io::Result<ExitStatus>,
     ) -> Result<(), Error> {
-        let root = self.root.canonicalize()?;
+        let root = self
+            .root
+            .canonicalize()
+            .map_err(|source| crate::uv_sync::Error::Io {
+                operation: "run_with",
+                source,
+            })?;
         let lock = root.join("uv.lock");
         let before = match fs::read(&lock) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(Error::MissingLock);
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(crate::uv_sync::Error::Io {
+                    operation: "run_with",
+                    source: error,
+                });
+            }
         };
         // Inherit the caller's environment so native index credentials and
         // settings keep applying; the launcher owns interpreter selection.
@@ -82,9 +97,15 @@ impl UvSync<'_> {
         );
         let changed = fs::read(&lock).ok().as_deref() != Some(&before[..]);
         if changed {
-            fs::write(&lock, &before)?;
+            fs::write(&lock, &before).map_err(|source| crate::uv_sync::Error::Io {
+                operation: "run_with",
+                source,
+            })?;
         }
-        let status = status?;
+        let status = status.map_err(|source| crate::uv_sync::Error::Io {
+            operation: "run_with",
+            source,
+        })?;
         if changed {
             return Err(Error::LockChanged);
         }

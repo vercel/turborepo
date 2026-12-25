@@ -428,7 +428,7 @@ mod tests {
             let enabled = all_native_features();
             assert!(matches!(
                 enabled.load_root_package_json(root),
-                Err(package_graph::Error::PackageJson(crate::package_json::Error::Io(io)))
+                Err(package_graph::Error::PackageJson(crate::package_json::Error::Io { source: io, .. }))
                     if io.kind() == ErrorKind::NotFound
             ));
             root.join_component(manifest)

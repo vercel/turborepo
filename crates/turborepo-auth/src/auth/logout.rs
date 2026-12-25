@@ -70,10 +70,22 @@ impl<T: TokenClient> LogoutOptions<T> {
                         crate::AuthFileState::LoggedOut
                     )
                 {
-                    path.create_with_contents_secret("{}")?;
+                    path.create_with_contents_secret("{}").map_err(|source| {
+                        crate::error::Error::Io {
+                            operation: "try_remove_token",
+                            source,
+                        }
+                    })?;
                 }
             }
-            Err(Error::JsonRewrite(_)) => path.create_with_contents_secret("{}")?,
+            Err(Error::JsonRewrite(_)) => {
+                path.create_with_contents_secret("{}").map_err(|source| {
+                    crate::error::Error::Io {
+                        operation: "try_remove_token",
+                        source,
+                    }
+                })?
+            }
             Err(err) => return Err(err),
         }
 

@@ -107,11 +107,30 @@ impl Snapshot {
     /// No storage initialization, resolver, network, or binary execution.
     /// Rust files remain covered when disabled; Python files are not read.
     pub fn capture_with(root: &Path, ecosystems: Ecosystems) -> Result<Self, StorageError> {
-        let root = root.canonicalize()?;
-        let root_identity = Arc::new(same_file::Handle::from_path(&root)?);
-        let bytes = read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES)?;
+        let root = root
+            .canonicalize()
+            .map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            })?;
+        let root_identity = Arc::new(same_file::Handle::from_path(&root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            }
+        })?);
+        let bytes = read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            }
+        })?;
         let previous = bytes.as_deref().map(Lock::parse).transpose()?;
-        let captured = inputs(&root, ecosystems)?;
+        let captured =
+            inputs(&root, ecosystems).map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            })?;
         let mut native = probe_native_with(ecosystems, |file, _| {
             captured
                 .get(file)
@@ -134,9 +153,22 @@ impl Snapshot {
         } = project_additional(&root, &captured, previous.as_ref())?;
         // Fail closed on a change observed during unlocked read-only capture.
         // Publication validates again under the stable writer guard.
-        if same_file::Handle::from_path(&root)? != *root_identity
-            || read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES)? != bytes
-            || inputs(&root, ecosystems)? != captured
+        if same_file::Handle::from_path(&root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            }
+        })? != *root_identity
+            || read_optional(&root, LOCK_NAME, MAX_LOCK_BYTES).map_err(|source| {
+                crate::lock::io::StorageError::Io {
+                    operation: "capture_with",
+                    source,
+                }
+            })? != bytes
+            || inputs(&root, ecosystems).map_err(|source| crate::lock::io::StorageError::Io {
+                operation: "capture_with",
+                source,
+            })? != captured
         {
             return Err(StorageError::Conflict);
         }
@@ -364,16 +396,41 @@ impl Snapshot {
     fn matches(&self, guard: &WriterStorage) -> Result<bool, StorageError> {
         // Compare the pinned guard before reading its lock: equal bytes alone
         // cannot authorize a different repository, even when both locks are absent.
-        Ok(guard.matches_root(&self.root_identity)?
-            && same_file::Handle::from_path(&self.root)? == *self.root_identity
-            && guard.read_lock()? == self.bytes
-            && inputs(&self.root, self.ecosystems)? == self.inputs)
+        Ok(guard.matches_root(&self.root_identity).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "matches",
+                source,
+            }
+        })? && same_file::Handle::from_path(&self.root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "matches",
+                source,
+            }
+        })? == *self.root_identity
+            && guard
+                .read_lock()
+                .map_err(|source| crate::lock::io::StorageError::Io {
+                    operation: "matches",
+                    source,
+                })?
+                == self.bytes
+            && inputs(&self.root, self.ecosystems).map_err(|source| {
+                crate::lock::io::StorageError::Io {
+                    operation: "matches",
+                    source,
+                }
+            })? == self.inputs)
     }
 
     /// Hold this writer guard through frozen preparation and inventory
     /// selection.
     pub fn guard(&self) -> Result<WriterStorage, StorageError> {
-        let guard = WriterStorage::acquire(&self.root)?;
+        let guard = WriterStorage::acquire(&self.root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "guard",
+                source,
+            }
+        })?;
         self.check_guard(&guard)?;
         Ok(guard)
     }
@@ -387,9 +444,24 @@ impl Snapshot {
 
     /// Read-only revalidation for frozen/no-lock transactions, without storage.
     pub fn ensure_current(&self) -> Result<(), StorageError> {
-        if same_file::Handle::from_path(&self.root)? != *self.root_identity
-            || read_optional(&self.root, LOCK_NAME, MAX_LOCK_BYTES)? != self.bytes
-            || inputs(&self.root, self.ecosystems)? != self.inputs
+        if same_file::Handle::from_path(&self.root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "ensure_current",
+                source,
+            }
+        })? != *self.root_identity
+            || read_optional(&self.root, LOCK_NAME, MAX_LOCK_BYTES).map_err(|source| {
+                crate::lock::io::StorageError::Io {
+                    operation: "ensure_current",
+                    source,
+                }
+            })? != self.bytes
+            || inputs(&self.root, self.ecosystems).map_err(|source| {
+                crate::lock::io::StorageError::Io {
+                    operation: "ensure_current",
+                    source,
+                }
+            })? != self.inputs
         {
             return Err(StorageError::Conflict);
         }
@@ -466,9 +538,20 @@ impl Snapshot {
         }
         let bytes = candidate.canonical_bytes()?;
         self.ensure_current()?;
-        before_check()?;
-        let mut guard = WriterStorage::acquire(&self.root)?;
-        before_check()?;
+        before_check().map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "commit_checked",
+            source,
+        })?;
+        let mut guard = WriterStorage::acquire(&self.root).map_err(|source| {
+            crate::lock::io::StorageError::Io {
+                operation: "commit_checked",
+                source,
+            }
+        })?;
+        before_check().map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "commit_checked",
+            source,
+        })?;
         if !self.matches(&guard)? {
             return Err(StorageError::Conflict);
         }
@@ -490,7 +573,10 @@ impl Snapshot {
         if conflict {
             return Err(StorageError::Conflict);
         }
-        result?;
+        result.map_err(|source| crate::lock::io::StorageError::Io {
+            operation: "commit_checked",
+            source,
+        })?;
         Ok(WriteOutcome::Written)
     }
 }

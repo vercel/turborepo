@@ -51,8 +51,12 @@ pub enum Error {
     #[error(transparent)]
     #[diagnostic(transparent)]
     ManagedSetup(#[from] managed_setup::Error),
-    #[error("I/O error while pruning: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("I/O error while pruning: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("File system error while pruning. The error from the operating system is: {0}")]
     Fs(#[from] copy::Error),
     #[error("JSON error while pruning: {0}")]
@@ -446,10 +450,12 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// write outside the intended output root.
 fn verify_output_dir(dir: &AbsoluteSystemPath) -> Result<(), Error> {
     match dir.symlink_metadata() {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::other(format!(
-            "refusing to write into symlinked prune output directory: {dir}"
-        ))
-        .into()),
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(Error::Io {
+            operation: "verify_output_dir",
+            source: io::Error::other(format!(
+                "refusing to write into symlinked prune output directory: {dir}"
+            )),
+        }),
         Ok(_) => Ok(()),
         Err(error) if error.is_io_error(ErrorKind::NotFound) => Ok(()),
         Err(error) => Err(error.into()),
@@ -464,10 +470,12 @@ fn verify_output_destination(
     dest: &AbsoluteSystemPath,
 ) -> Result<(), Error> {
     if !root.contains(dest) {
-        return Err(io::Error::other(format!(
-            "prune output path escapes output directory: {dest}"
-        ))
-        .into());
+        return Err(Error::Io {
+            operation: "check_output_dir",
+            source: io::Error::other(format!(
+                "prune output path escapes output directory: {dest}"
+            )),
+        });
     }
     verify_output_dir(root)?;
 
@@ -478,10 +486,13 @@ fn verify_output_destination(
         cursor = cursor.join_component(&piece);
         match cursor.symlink_metadata() {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(io::Error::other(format!(
-                    "refusing to overwrite or traverse symlink in prune output directory: {cursor}"
-                ))
-                .into());
+                return Err(Error::Io {
+                    operation: "create_dir_all",
+                    source: io::Error::other(format!(
+                        "refusing to overwrite or traverse symlink in prune output directory: \
+                         {cursor}"
+                    )),
+                });
             }
             Ok(_) => {}
             Err(error) if error.is_io_error(ErrorKind::NotFound) => break,
@@ -510,14 +521,21 @@ fn create_staging_file(
         match options.open(candidate.as_std_path()) {
             Ok(file) => return Ok((candidate, file)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                return Err(crate::Error::Io {
+                    operation: "create_staging_file",
+                    source: error,
+                });
+            }
         }
     }
-    Err(io::Error::new(
-        ErrorKind::AlreadyExists,
-        "unable to allocate staging file in prune output directory",
-    )
-    .into())
+    Err(Error::Io {
+        operation: "create_staging_file",
+        source: io::Error::new(
+            ErrorKind::AlreadyExists,
+            "unable to allocate staging file in prune output directory",
+        ),
+    })
 }
 
 /// Read permissions from the regular target file at `path` (following symlinks
@@ -573,16 +591,25 @@ fn write_output_file(
     source_permissions: Option<&std::fs::Permissions>,
 ) -> Result<(), Error> {
     verify_output_destination(root, dest)?;
-    dest.ensure_dir()?;
+    dest.ensure_dir().map_err(|source| crate::Error::Io {
+        operation: "write_output_file",
+        source,
+    })?;
     verify_output_destination(root, dest)?;
 
     let existing_dest_permissions = dest.symlink_metadata().ok().map(|meta| meta.permissions());
     let final_permissions =
         resolve_output_permissions(source_permissions, existing_dest_permissions.as_ref());
 
-    let parent = dest.parent().ok_or_else(|| {
-        io::Error::other(format!("prune output path has no parent directory: {dest}"))
-    })?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| {
+            io::Error::other(format!("prune output path has no parent directory: {dest}"))
+        })
+        .map_err(|source| crate::Error::Io {
+            operation: "write_output_file",
+            source,
+        })?;
     let file_name = dest.file_name().unwrap_or("prune");
     let (staging_path, mut file) = create_staging_file(parent, file_name)?;
     let result = (|| -> io::Result<()> {
@@ -595,7 +622,10 @@ fn write_output_file(
     })();
     if let Err(error) = result {
         let _ = std::fs::remove_file(staging_path.as_std_path());
-        return Err(error.into());
+        return Err(crate::Error::Io {
+            operation: "write_output_file",
+            source: error,
+        });
     }
     Ok(())
 }
@@ -609,7 +639,10 @@ fn copy_output_file(
     dest: &AbsoluteSystemPath,
 ) -> Result<(), Error> {
     verify_output_destination(root, dest)?;
-    dest.ensure_dir()?;
+    dest.ensure_dir().map_err(|source| crate::Error::Io {
+        operation: "copy_output_file",
+        source,
+    })?;
     verify_output_destination(root, dest)?;
 
     let metadata = from.symlink_metadata()?;
@@ -619,9 +652,15 @@ fn copy_output_file(
     }
 
     let existing_dest_permissions = dest.symlink_metadata().ok().map(|meta| meta.permissions());
-    let parent = dest.parent().ok_or_else(|| {
-        io::Error::other(format!("prune output path has no parent directory: {dest}"))
-    })?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| {
+            io::Error::other(format!("prune output path has no parent directory: {dest}"))
+        })
+        .map_err(|source| crate::Error::Io {
+            operation: "copy_output_file",
+            source,
+        })?;
     let file_name = dest.file_name().unwrap_or("prune");
     let (staging_path, mut out_file) = create_staging_file(parent, file_name)?;
     let result = (|| -> io::Result<()> {
@@ -638,7 +677,10 @@ fn copy_output_file(
     })();
     if let Err(error) = result {
         let _ = std::fs::remove_file(staging_path.as_std_path());
-        return Err(error.into());
+        return Err(crate::Error::Io {
+            operation: "copy_output_file",
+            source: error,
+        });
     }
     Ok(())
 }
@@ -830,11 +872,21 @@ impl Prune {
 
         verify_output_dir(&out_directory)?;
         verify_output_dir(&full_directory)?;
-        full_directory.create_dir_all()?;
+        full_directory
+            .create_dir_all()
+            .map_err(|source| crate::Error::Io {
+                operation: "new",
+                source,
+            })?;
         if input.docker {
             let docker_dir = out_directory.join_component("json");
             verify_output_dir(&docker_dir)?;
-            docker_dir.create_dir_all()?;
+            docker_dir
+                .create_dir_all()
+                .map_err(|source| crate::Error::Io {
+                    operation: "new",
+                    source,
+                })?;
         }
 
         Ok(Self {
@@ -1098,13 +1150,23 @@ impl Prune {
         }
         let metadata = original_dir.symlink_metadata()?;
         let target_dir = self.full_directory.resolve(package_directory);
-        target_dir.create_dir_all_with_permissions(metadata.permissions())?;
+        target_dir
+            .create_dir_all_with_permissions(metadata.permissions())
+            .map_err(|source| crate::Error::Io {
+                operation: "copy_package_dir",
+                source,
+            })?;
 
         self.copy_plan().copy(&original_dir, &target_dir)?;
 
         if self.docker {
             let docker_package_dir = self.docker_directory().resolve(package_directory);
-            docker_package_dir.ensure_dir()?;
+            docker_package_dir
+                .ensure_dir()
+                .map_err(|source| crate::Error::Io {
+                    operation: "copy_package_dir",
+                    source,
+                })?;
             if let Some(manifest_name) = abs_manifest_path.file_name() {
                 copy::copy_file(
                     &abs_manifest_path,
@@ -1133,7 +1195,7 @@ impl Prune {
         // Load from the authoritative definition path, not retained graph data.
         let workspace_package_json =
             PackageJson::load(&package_json_path).map_err(|error| match error {
-                turborepo_repository::package_json::Error::Io(io)
+                turborepo_repository::package_json::Error::Io { source: io, .. }
                     if io.kind() == ErrorKind::NotFound =>
                 {
                     Error::MissingPackageDefinition(workspace.clone())
@@ -1142,13 +1204,23 @@ impl Prune {
             })?;
         let metadata = original_dir.symlink_metadata()?;
         let target_dir = self.full_directory.resolve(workspace_directory);
-        target_dir.create_dir_all_with_permissions(metadata.permissions())?;
+        target_dir
+            .create_dir_all_with_permissions(metadata.permissions())
+            .map_err(|source| crate::Error::Io {
+                operation: "copy_workspace",
+                source,
+            })?;
 
         self.copy_plan().copy(&original_dir, &target_dir)?;
 
         if self.docker {
             let docker_workspace_dir = self.docker_directory().resolve(workspace_directory);
-            docker_workspace_dir.ensure_dir()?;
+            docker_workspace_dir
+                .ensure_dir()
+                .map_err(|source| crate::Error::Io {
+                    operation: "copy_workspace",
+                    source,
+                })?;
             let docker_package_json = docker_workspace_dir.join_component(definition_name);
             copy::copy_file(&package_json_path, docker_package_json)?;
             self.create_docker_bin_stubs(
@@ -1181,8 +1253,18 @@ impl Prune {
 
             let docker_bin_path = docker_workspace_dir.join_unix_path(relative_bin_path);
             if !docker_bin_path.try_exists()? {
-                docker_bin_path.ensure_dir()?;
-                docker_bin_path.create_with_contents("")?;
+                docker_bin_path
+                    .ensure_dir()
+                    .map_err(|source| crate::Error::Io {
+                        operation: "create_docker_bin_stubs",
+                        source,
+                    })?;
+                docker_bin_path
+                    .create_with_contents("")
+                    .map_err(|source| crate::Error::Io {
+                        operation: "create_docker_bin_stubs",
+                        source,
+                    })?;
             }
         }
 
@@ -1344,7 +1426,12 @@ impl Prune {
             .collect::<Vec<_>>();
         let pruned_turbo_json = root_config.prune_tasks(&selectors);
         let new_turbo_path = self.full_directory.resolve(turbo_json_name);
-        new_turbo_path.create_with_contents(serde_json::to_string_pretty(&pruned_turbo_json)?)?;
+        new_turbo_path
+            .create_with_contents(serde_json::to_string_pretty(&pruned_turbo_json)?)
+            .map_err(|source| crate::Error::Io {
+                operation: "copy_turbo_json",
+                source,
+            })?;
         if self.docker && managed_setup {
             copy::copy_file(
                 new_turbo_path,
@@ -1394,7 +1481,6 @@ mod tests {
 
     use serde_json::json;
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_spanned::Spanned;
     use turborepo_repository::{
         cargo, go,
         native_tasks::{
@@ -1414,6 +1500,7 @@ mod tests {
         },
         uv,
     };
+    use turborepo_spanned::Spanned;
 
     use super::{
         ADDITIONAL_FILES, ColorConfig, CommandEventBuilder, Error, FutureFlags, Prune, PruneInput,

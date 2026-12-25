@@ -55,9 +55,18 @@ pub(super) fn run(
     let fixture = transports
         .as_ref()
         .and_then(provision::Transports::tool_store);
-    let trust = TrustStore::new(&super::trust::user_store(fixture.as_deref(), root)?, root)?;
+    let trust = TrustStore::new(&super::trust::user_store(fixture.as_deref(), root)?, root)
+        .map_err(|source| crate::commands::setup::Error::Io {
+            operation: "run",
+            source,
+        })?;
     let check = || {
-        trust.preflight()?;
+        trust
+            .preflight()
+            .map_err(|source| crate::commands::setup::Error::Io {
+                operation: "run",
+                source,
+            })?;
         preflight()?;
         provision::revalidate(discovery)?;
         provision::storage(root)?;
@@ -71,7 +80,11 @@ pub(super) fn run(
     })?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
+        .build()
+        .map_err(|source| crate::commands::setup::Error::Io {
+            operation: "run",
+            source,
+        })?;
     // Fixed order, retained through discovery/policy checks and atomic selection.
     let guard = snapshot.guard()?;
     check()?;
@@ -81,11 +94,29 @@ pub(super) fn run(
         check().map_err(io::Error::other)?;
         snapshot.check_guard(&guard).map_err(io::Error::other)
     };
-    checked()?; // Both acquisitions may have waited; no traffic before this.
-    let previous = trust.clone_local_selection()?;
+    checked().map_err(|source| crate::commands::setup::Error::Io {
+        operation: "run",
+        source,
+    })?; // Both acquisitions may have waited; no traffic before this.
+    let previous =
+        trust
+            .clone_local_selection()
+            .map_err(|source| crate::commands::setup::Error::Io {
+                operation: "run",
+                source,
+            })?;
     // An installation from a since-deleted turbo.lock has no clone-local
     // pins to keep; re-resolving would silently move its tools.
-    if existing.is_none() && previous.is_none() && trust.recorded_env()?.is_some() {
+    if existing.is_none()
+        && previous.is_none()
+        && trust
+            .recorded_env()
+            .map_err(|source| crate::commands::setup::Error::Io {
+                operation: "run",
+                source,
+            })?
+            .is_some()
+    {
         return Err(ephemeral_reconcile::Error::Unsupported.into());
     }
     let staged = if existing.is_none() {
@@ -155,7 +186,10 @@ pub(super) fn run(
             }
             None => None,
         };
-        checked()?;
+        checked().map_err(|source| crate::commands::setup::Error::Io {
+            operation: "run",
+            source,
+        })?;
         if let Some(staged) = &staged {
             staged.check(&snapshot)?;
         }
@@ -173,7 +207,10 @@ pub(super) fn run(
         };
         Ok::<_, Error>((node, manager))
     })?;
-    checked()?;
+    checked().map_err(|source| crate::commands::setup::Error::Io {
+        operation: "run",
+        source,
+    })?;
     let stage_tool = |tool: &turborepo_tool_install::Tool, tree: &Path| {
         let prepared = if node.as_ref().is_some_and(|n| tool == n.inventory_tool()) {
             prepared_node.as_ref().map(|node| node.stage(tool, tree))
@@ -184,7 +221,12 @@ pub(super) fn run(
         };
         prepared.ok_or(turborepo_tool_install::Error::InvalidInventory)??;
         if let Some(staged) = &staged {
-            staged.verify(tool, tree)?;
+            staged
+                .verify(tool, tree)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "run",
+                    source,
+                })?;
         }
         Ok(())
     };
@@ -201,8 +243,16 @@ pub(super) fn run(
     // Still under the writer guard: the record names the environment, and
     // without turbo.lock, holds the clone-local selection.
     let ensured = session.ensure(&Selection::new(desired.clone())?, stage_tool, |env| {
-        checked()?;
-        Ok(trust.publish_with_host(env, Some(recorded), &host_tools)?)
+        checked().map_err(|source| turborepo_tool_install::Error::Io {
+            operation: "run",
+            source,
+        })?;
+        trust
+            .publish_with_host(env, Some(recorded), &host_tools)
+            .map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "run",
+                source,
+            })
     })?;
     cleanup::after_growth(
         trust.store(),

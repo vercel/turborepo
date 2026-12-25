@@ -221,7 +221,11 @@ impl ManagedSetup {
         for destination in destinations {
             destination
                 .join_component("turbo.lock")
-                .create_with_contents(bytes)?;
+                .create_with_contents(bytes)
+                .map_err(|source| crate::Error::Io {
+                    operation: "copy",
+                    source,
+                })?;
             for (file, source) in &self.sources {
                 let target = destination.as_std_path().join(file);
                 super::copy::copy_file(

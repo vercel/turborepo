@@ -421,8 +421,13 @@ mod tests {
             })
             .with_package_json_loader(move |path: &turbopath::AbsoluteSystemPath| {
                 manifests.get(path).cloned().ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing injected manifest")
-                        .into()
+                    turborepo_repository::package_json::Error::Io {
+                        operation: "manifest_loader",
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "missing injected manifest",
+                        ),
+                    }
                 })
             })
             .without_external_dependencies()
@@ -1352,9 +1357,12 @@ mod tests {
                         }))
                         .unwrap()
                     })
-                    .ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::NotFound, "unknown JS manifest")
-                            .into()
+                    .ok_or_else(|| turborepo_repository::package_json::Error::Io {
+                        operation: "manifest_loader",
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "unknown JS manifest",
+                        ),
                     })
             })
             .with_contributor(Arc::new(PythonContributor(python)))

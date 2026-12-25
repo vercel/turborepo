@@ -12,7 +12,6 @@ use std::{
 
 use turbopath::AbsoluteSystemPath;
 use turborepo_env::EnvironmentVariableMap;
-use turborepo_spanned::Spanned;
 use turborepo_repository::{
     bootstrap::{EcosystemDescriptor, Registry, ecosystem_descriptors},
     change_mapper::PackageInclusionReason,
@@ -25,6 +24,7 @@ use turborepo_scope::{
     ChangedFilesDetector, GitChangeDetector, GitRange, Selection, TargetSelector,
     filter::ResolutionError,
 };
+use turborepo_spanned::Spanned;
 use turborepo_task_graph::{Built, EngineBuilder, TaskGraph, task_has_command, task_participates};
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{FutureFlags, TurboJson, TurboJsonLoader};

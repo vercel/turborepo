@@ -1075,7 +1075,10 @@ pub async fn graphiql() -> impl IntoResponse {
 pub async fn run_query_server(run: Arc<dyn QueryRun>, signal: SignalHandler) -> Result<(), Error> {
     let subscriber = signal.subscribe().ok_or(Error::NoSignalHandler)?;
     turborepo_stdio::stdoutln!("GraphiQL IDE: http://localhost:8000");
-    webbrowser::open("http://localhost:8000")?;
+    webbrowser::open("http://localhost:8000").map_err(|source| Error::Server {
+        operation: "open_browser",
+        source,
+    })?;
     select! {
         biased;
         _ = subscriber.listen() => {
@@ -1083,7 +1086,10 @@ pub async fn run_query_server(run: Arc<dyn QueryRun>, signal: SignalHandler) -> 
             return Ok(());
         }
         result = server::run_server(run) => {
-            result?;
+            result.map_err(|source| Error::Server {
+                operation: "run_server",
+                source,
+            })?;
         }
     }
 
