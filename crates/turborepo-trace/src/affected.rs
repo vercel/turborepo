@@ -1737,17 +1737,14 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
 }
 
 /// What the select stage reads.
-struct SelectInput<'a, 'e, 'g> {
+struct SelectInput<'a> {
     root: &'a Path,
     graph: &'a Graph,
-    engine: &'a Engine<'e, View<'g>>,
     report: &'a turborepo_trace_graph::AffectedReport,
     entries: &'a Entries,
     task_entries: &'a NodeSet,
     changes: &'a [Change],
-    eval_opts: &'a AffectedOptions,
-    alone: crate::witness::Alone,
-    policy: Policy,
+    missing_verdict: Option<Verdict>,
     why: bool,
     format: AffectedFormat,
     mode: Option<crate::selection::Mode>,
@@ -1766,8 +1763,6 @@ struct SelectInput<'a, 'e, 'g> {
 
 /// What the select stage produces.
 struct SelectOutput<'a> {
-    alone: crate::witness::Alone,
-    missing_verdict: Option<Verdict>,
     affected: Vec<&'a str>,
     unknown: Vec<&'a str>,
     n_aff: usize,
@@ -1779,18 +1774,15 @@ struct SelectOutput<'a> {
 
 /// The select stage: the verdicts, counts, entry lists, and selection document
 /// built from the evaluated report.
-fn select<'a, 'e, 'g>(input: SelectInput<'a, 'e, 'g>) -> Result<SelectOutput<'a>> {
+fn select<'a>(input: SelectInput<'a>) -> Result<SelectOutput<'a>> {
     let SelectInput {
         root,
         graph: g,
-        engine,
         report,
         entries,
         task_entries,
         changes,
-        eval_opts,
-        mut alone,
-        policy,
+        missing_verdict,
         why,
         format,
         mode,
@@ -1806,27 +1798,6 @@ fn select<'a, 'e, 'g>(input: SelectInput<'a, 'e, 'g>) -> Result<SelectOutput<'a>
         run_all_if_changed,
         full_package,
     } = input;
-    // For `why`: the selection without a change, which holds whatever changes.
-    alone.no_change(|| {
-        let none = ChangeSet::new();
-        crate::barrel::evaluate(
-            engine,
-            root,
-            &none,
-            &entries.set,
-            eval_opts,
-            None,
-            None,
-            None,
-        )
-        .report
-    });
-    // Entries that exist but are not in the graph cannot be cleared.
-    let missing_verdict = match policy {
-        Policy::Affected => Some(Verdict::Affected),
-        Policy::Unknown => Some(Verdict::Unknown),
-        Policy::Ignore => None,
-    };
     let affected: Vec<&str> = report
         .with_verdict(Verdict::Affected)
         .map(|e| g.path(e.entry))
@@ -1891,8 +1862,6 @@ fn select<'a, 'e, 'g>(input: SelectInput<'a, 'e, 'g>) -> Result<SelectOutput<'a>
         None
     };
     Ok(SelectOutput {
-        alone,
-        missing_verdict,
         affected,
         unknown,
         n_aff,
@@ -2074,7 +2043,7 @@ fn affected(
         task_entries,
         report,
         pruned,
-        alone,
+        mut alone,
         export_notes,
         pruning_stats,
         pruning_json,
@@ -2125,42 +2094,27 @@ fn affected(
     })?;
     let t_lock = before_evaluate + lock_elapsed;
     turborepo_trace_core::timing::mark("affected: steering + workflow runs");
-    let SelectOutput {
-        alone,
-        missing_verdict,
-        affected,
-        unknown,
-        n_aff,
-        n_unk,
-        unknown_tests,
-        selection_entries,
-        document,
-    } = select(SelectInput {
-        root: &root,
-        graph: &g,
-        engine: &engine,
-        report: &report,
-        entries: &entries,
-        task_entries: &task_entries,
-        changes: &changes,
-        eval_opts: &eval_opts,
-        alone,
-        policy,
-        why: cmd.why.is_some(),
-        format: cmd.format,
-        mode: cmd.mode,
-        since_given,
-        since,
-        merge_bases: git.as_ref().map_or(&[][..], |g| g.bases.as_slice()),
-        entry_specs: &cmd.entries,
-        entries_opt: &cmd.entries_opt,
-        entries_from: &cmd.entries_from,
-        tests: &cmd.tests,
-        explain: &cmd.explain,
-        not_tests: &cmd.not_tests,
-        run_all_if_changed: &cmd.run_all_if_changed,
-        full_package: &cmd.full_package,
-    })?;
+    // For `why`: the selection without a change, which holds whatever changes.
+    alone.no_change(|| {
+        let none = ChangeSet::new();
+        crate::barrel::evaluate(
+            &engine,
+            &root,
+            &none,
+            &entries.set,
+            &eval_opts,
+            None,
+            None,
+            None,
+        )
+        .report
+    });
+    // Entries that exist but are not in the graph cannot be cleared.
+    let missing_verdict = match policy {
+        Policy::Affected => Some(Verdict::Affected),
+        Policy::Unknown => Some(Verdict::Unknown),
+        Policy::Ignore => None,
+    };
 
     if cmd.stats {
         turborepo_stdio::stderrln!(
@@ -2244,6 +2198,38 @@ fn affected(
             turborepo_stdio::stderrln!("{}", l.stats_line());
         }
     }
+
+    let SelectOutput {
+        affected,
+        unknown,
+        n_aff,
+        n_unk,
+        unknown_tests,
+        selection_entries,
+        document,
+    } = select(SelectInput {
+        root: &root,
+        graph: &g,
+        report: &report,
+        entries: &entries,
+        task_entries: &task_entries,
+        changes: &changes,
+        missing_verdict,
+        why: cmd.why.is_some(),
+        format: cmd.format,
+        mode: cmd.mode,
+        since_given,
+        since,
+        merge_bases: git.as_ref().map_or(&[][..], |g| g.bases.as_slice()),
+        entry_specs: &cmd.entries,
+        entries_opt: &cmd.entries_opt,
+        entries_from: &cmd.entries_from,
+        tests: &cmd.tests,
+        explain: &cmd.explain,
+        not_tests: &cmd.not_tests,
+        run_all_if_changed: &cmd.run_all_if_changed,
+        full_package: &cmd.full_package,
+    })?;
 
     let mut why_code = ExitCode::SUCCESS;
     if let Some(w) = &cmd.why {
