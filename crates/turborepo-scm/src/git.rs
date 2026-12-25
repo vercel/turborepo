@@ -1259,7 +1259,7 @@ mod tests {
         let root = AbsoluteSystemPathBuf::try_from(path.as_path())?;
         let scm = SCM::new(&root);
         let repo_index = scm
-            .build_repo_index_eager()
+            .build_repo_index(16)
             .expect("failed to build repo index");
         let index_path = root.join_components(&[".git", "index"]);
         let index_before = fs::read(index_path.as_std_path())?;
