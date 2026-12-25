@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use turborepo_trace_frameworks::{
-    Framework, InputRole, SimpleResolver, Target, framework,
+    Framework, Fsx, InputRole, SimpleResolver, Target, framework,
     pytest::{self, ImportMode, Pytest},
 };
 
@@ -48,7 +48,7 @@ fn registered() {
 fn pyproject_config_and_discovery() {
     let root = fixture("pytest-basic");
     let test_a = root.join("tests/test_a.py");
-    let config = Pytest.config_for(&test_a).unwrap();
+    let config = Pytest.config_for(&test_a, &Fsx).unwrap();
     assert_eq!(config, root.join("pyproject.toml"));
     let cfg = pytest::load_config(&config);
     assert_eq!(cfg.rootdir, root);
@@ -58,7 +58,7 @@ fn pyproject_config_and_discovery() {
     assert_eq!(cfg.pythonpath, [root.join("src")]);
     assert_eq!(cfg.testpaths, ["tests"]);
 
-    let inputs = Pytest.load(&config);
+    let inputs = Pytest.load(&config, &Fsx);
     let p = &inputs.projects[0];
     assert_eq!(p.global.config_files, [root.join("pyproject.toml")]);
     assert_eq!(
@@ -83,7 +83,7 @@ fn pyproject_config_and_discovery() {
     );
 
     let resolver = SimpleResolver::default();
-    let ti = Pytest.test_inputs(p, &test_a, b"from demo import thing\n", &resolver);
+    let ti = Pytest.test_inputs(p, &test_a, b"from demo import thing\n", &resolver, &Fsx);
     assert_eq!(
         entry_names(&root, &ti),
         [
@@ -107,7 +107,7 @@ fn pyproject_config_and_discovery() {
 
     let test_b = root.join("tests/unit/test_b.py");
     let src = std::fs::read(&test_b).unwrap();
-    let ti = Pytest.test_inputs(p, &test_b, &src, &resolver);
+    let ti = Pytest.test_inputs(p, &test_b, &src, &resolver, &Fsx);
     assert_eq!(
         entry_names(&root, &ti),
         [
@@ -140,7 +140,7 @@ fn rootdir_rules_and_confcutdir() {
     let (rootdir, config) = pytest::rootdir_for(&test);
     assert_eq!(rootdir, root);
     assert_eq!(config, Some(root.join("pytest.ini")));
-    let inputs = Pytest.load(&root.join("pytest.ini"));
+    let inputs = Pytest.load(&root.join("pytest.ini"), &Fsx);
     let p = &inputs.projects[0];
     assert!(p.global.probes.is_empty());
     let tests: Vec<String> = p
@@ -150,7 +150,7 @@ fn rootdir_rules_and_confcutdir() {
         .map(|t| rel(&root, t))
         .collect();
     assert_eq!(tests, ["pkg/sub/thing_spec.py"]);
-    let ti = Pytest.test_inputs(p, &test, b"", &SimpleResolver::default());
+    let ti = Pytest.test_inputs(p, &test, b"", &SimpleResolver::default(), &Fsx);
     // confcutdir = pkg: the root conftest.py is not loaded.
     assert_eq!(entry_names(&root, &ti), ["pkg/conftest.py"]);
     assert_eq!(
@@ -166,9 +166,9 @@ fn rootdir_rules_and_confcutdir() {
 fn setup_py_rootdir_prepend_mode() {
     let root = fixture("pytest-setuppy");
     let test = root.join("lib/tests/test_x.py");
-    let config = Pytest.config_for(&test).unwrap();
+    let config = Pytest.config_for(&test, &Fsx).unwrap();
     assert_eq!(config, root.join("setup.py"));
-    let inputs = Pytest.load(&config);
+    let inputs = Pytest.load(&config, &Fsx);
     let p = &inputs.projects[0];
     assert_eq!(p.root_dir, root);
     assert!(p.global.config_files.is_empty());
@@ -177,7 +177,7 @@ fn setup_py_rootdir_prepend_mode() {
     let (front, back) = pytest::test_import_roots(&cfg, &test);
     assert_eq!(front, [root.join("lib/tests")]);
     assert!(back.is_empty());
-    let ti = Pytest.test_inputs(p, &test, b"", &SimpleResolver::default());
+    let ti = Pytest.test_inputs(p, &test, b"", &SimpleResolver::default(), &Fsx);
     assert_eq!(
         ti.probes,
         [
@@ -192,7 +192,7 @@ fn setup_py_rootdir_prepend_mode() {
 #[test]
 fn snapshot_of_inputs() {
     let root = fixture("pytest-basic");
-    let inputs = Pytest.load(&root.join("pyproject.toml"));
+    let inputs = Pytest.load(&root.join("pyproject.toml"), &Fsx);
     let p = &inputs.projects[0];
     let tests: Vec<_> = p
         .discovery
@@ -200,7 +200,7 @@ fn snapshot_of_inputs() {
         .iter()
         .map(|t| {
             let src = std::fs::read(t).unwrap();
-            Pytest.test_inputs(p, t, &src, &SimpleResolver::default())
+            Pytest.test_inputs(p, t, &src, &SimpleResolver::default(), &Fsx)
         })
         .collect();
     let v = json!({ "inputs": inputs, "tests": tests });

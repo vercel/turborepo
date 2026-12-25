@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     Options, Task, TaskSet, discover,
     sources::Workspace,
@@ -129,6 +130,7 @@ fn tsc_emit_options_decide_what_is_only_read() {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         let mut spec = TaskSpec::default();
         for c in &parsed.commands {

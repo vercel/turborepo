@@ -1157,6 +1157,8 @@ pub fn shebang_interpreter(src: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_trace_core::Fsx;
+
     use super::*;
     use crate::registry::Budget;
 
@@ -1227,6 +1229,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         let parsed = crate::shell::parse("local x=1; read -r y < in.txt; shift", root, &env);
         let mut out = TaskSpec::default();
@@ -1271,6 +1274,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         let run = |script: &str| {
             let parsed = shell::parse(script, root, &env);
@@ -1686,6 +1690,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         let mut out = TaskSpec::default();
         registry().recognize(&cmd, &cx, &mut out);

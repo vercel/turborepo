@@ -745,6 +745,7 @@ impl RunBuilder {
                         to_commit,
                         include_uncommitted,
                         merge_base,
+                        with_status: false,
                     }
                 },
             )

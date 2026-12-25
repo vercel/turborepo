@@ -827,6 +827,8 @@ pub fn env_refs(s: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_trace_core::Fsx;
+
     use super::*;
     use crate::registry::Budget;
 
@@ -889,6 +891,7 @@ check = [{ use = "write", read_outputs = "gen outputs" }]
                 scripts: &[],
                 depth: 0,
                 budget: &Budget::default(),
+                fs: &Fsx,
             };
             let mut out = TaskSpec::default();
             let r = spec.recognize(&cmd, &cx, &mut out);
