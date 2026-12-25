@@ -117,6 +117,109 @@ fn a_bare_environment_path_can_name_a_repository_file() {
     assert_eq!(affected(r, &["data/input.txt"]), ["src/read.test.js"]);
 }
 
+const PICK: &str = "export function pick(): string {\n  return (globalThis as any).plugin;\n}\n";
+
+#[test]
+fn unbound_helper_keeps_a_known_fallback_as_a_dependency() {
+    let d = repo();
+    let r = d.path();
+    write(r, "lib/env.ts", HELPERS);
+    write(
+        r,
+        "src/read.ts",
+        "import { readFileSync } from 'node:fs';\nimport path from 'node:path';\nimport { envOr } \
+         from '../lib/env';\nexport const read = () => readFileSync(envOr('INPUT_FILE', \
+         path.join(__dirname, 'fixture.txt')), 'utf8');\n",
+    );
+    write(
+        r,
+        "src/read.test.ts",
+        "import { read } from './read';\ntest('r', () => { read(); });\n",
+    );
+    write(r, "src/fixture.txt", "x\n");
+    assert_eq!(affected(r, &["unrelated.txt"]), ["src/read.test.ts"]);
+    assert_eq!(affected(r, &["src/fixture.txt"]), ["src/read.test.ts"]);
+    assert_eq!(
+        affected_with(r, &["src/fixture.txt"], &["--on-uncertain", "ignore"]),
+        ["src/read.test.ts"]
+    );
+    write(
+        r,
+        "hints.toml",
+        "[[env]]\nname = \"INPUT_FILE\"\nvalues = []\n",
+    );
+    assert_eq!(strict(r, &["unrelated.txt"]), none());
+    assert_eq!(affected(r, &["src/fixture.txt"]), ["src/read.test.ts"]);
+}
+
+#[test]
+fn mixed_call_does_not_blame_bounded_environment_path_for_call_failure() {
+    let d = repo();
+    let r = d.path();
+    write(r, "lib/env.ts", &format!("{HELPERS}{PICK}"));
+    write(
+        r,
+        "src/read.ts",
+        "import { readFileSync } from 'node:fs';\nimport { envOr, pick } from \
+         '../lib/env';\nexport const read = (c: boolean) => readFileSync(c ? envOr('DATA_FILE', \
+         '/tmp/fallback.txt') : pick(), 'utf8');\n",
+    );
+    write(
+        r,
+        "src/read.test.ts",
+        "import { read } from './read';\ntest('r', () => { read(true); });\n",
+    );
+    write(
+        r,
+        "setup.js",
+        "process.env.DATA_FILE = 'src/fixture.txt';\n",
+    );
+    write(r, "src/fixture.txt", "x\n");
+    assert_eq!(affected(r, &["unrelated.txt"]), none());
+    assert_eq!(affected(r, &["src/fixture.txt"]), ["src/read.test.ts"]);
+    assert_eq!(
+        affected_with(r, &["src/fixture.txt"], &["--on-uncertain", "ignore"]),
+        ["src/read.test.ts"]
+    );
+}
+
+#[test]
+fn mixed_call_keeps_an_unbound_environment_path_open_in_either_order() {
+    for expr in [
+        "c ? envOr('DATA_FILE', '/tmp/fallback.txt') : pick()",
+        "c ? pick() : envOr('DATA_FILE', '/tmp/fallback.txt')",
+    ] {
+        let d = repo();
+        let r = d.path();
+        write(r, "lib/env.ts", &format!("{HELPERS}{PICK}"));
+        write(
+            r,
+            "src/read.ts",
+            &format!(
+                "import {{ readFileSync }} from 'node:fs';\nimport {{ envOr, pick }} from \
+                 '../lib/env';\nexport const read = (c: boolean) => readFileSync({expr}, \
+                 'utf8');\n"
+            ),
+        );
+        write(
+            r,
+            "src/read.test.ts",
+            "import { read } from './read';\ntest('r', () => { read(true); });\n",
+        );
+        assert_eq!(
+            affected(r, &["unrelated.txt"]),
+            ["src/read.test.ts"],
+            "{expr}"
+        );
+        write(
+            r,
+            "hints.toml",
+            "[[env]]\nname = \"DATA_FILE\"\nvalues = []\n",
+        );
+        assert_eq!(affected(r, &["unrelated.txt"]), none(), "{expr}");
+    }
+}
+
 #[test]
 fn one_assignment_does_not_cover_a_different_variable() {
     let d = repo();
