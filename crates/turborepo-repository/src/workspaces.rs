@@ -107,6 +107,7 @@ impl WorkspaceGlobs {
     }
 
     fn compile(raw_inclusions: Vec<String>, raw_exclusions: Vec<String>) -> Result<Self, Error> {
+        let directory_matcher = compile_directory_matcher(&raw_inclusions, &raw_exclusions)?;
         let package_json_inclusions = raw_inclusions
             .iter()
             .map(|s| {
@@ -119,7 +120,6 @@ impl WorkspaceGlobs {
                 ValidatedGlob::from_str(&s)
             })
             .collect::<Result<Vec<ValidatedGlob>, _>>()?;
-        let directory_matcher = compile_directory_matcher(&raw_inclusions, &raw_exclusions)?;
         let validated_exclusions = raw_exclusions
             .iter()
             .map(|e| ValidatedGlob::from_str(e))
