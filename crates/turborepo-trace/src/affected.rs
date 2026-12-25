@@ -1303,7 +1303,9 @@ fn affected(
     let t_entries = t_entries0.elapsed();
     turborepo_trace_core::timing::mark("affected: entries");
     let t_eval0 = Instant::now();
-    // What was traced with each file: the mock calls.
+    // With a base revision, modified files that only reach entries through barrels
+    // whose names they don't provide are skipped (crate::barrel).
+    let relations = crate::barrel::Relations::new(engine.graph(), &root);
     let graph_facts = crate::barrel::GraphFacts {
         mock_files: &|| {
             g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, _| {
@@ -1330,8 +1332,13 @@ fn affected(
             })
         },
     };
-    // With a base revision, modified files that only reach entries through barrels
-    // whose names they don't provide are skipped (crate::barrel).
+    let source = crate::barrel::query_source(
+        engine.graph(),
+        &root,
+        &cs,
+        eval_opts.strict,
+        Some((&relations, graph_facts)),
+    );
     let outcome = crate::barrel::evaluate(
         &engine,
         &root,
@@ -1340,7 +1347,7 @@ fn affected(
         &eval_opts,
         git.as_ref(),
         None,
-        Some(graph_facts),
+        Some(&source),
     );
     // Erased-equal files and per-entry edge modes (crate::erase,
     // query::barrel::modes).
@@ -1529,6 +1536,8 @@ fn affected(
         {
             also = Some((&p.set, &mut p.named));
         }
+        let name_source = (!cmd.no_refresh && !aopts.strict && crate::barrel::enabled("BARRELS"))
+            .then_some(&source as &dyn turborepo_trace_graph::barrel::ModuleSource);
         let added = crate::names::apply(
             &g,
             &engine,
@@ -1541,6 +1550,7 @@ fn affected(
             also,
             &cmd.tests,
             graph_facts,
+            name_source,
         );
         if let Some(r) = alone.layer(&report) {
             crate::names::apply(
@@ -1555,6 +1565,7 @@ fn affected(
                 None,
                 &cmd.tests,
                 graph_facts,
+                name_source,
             );
         }
         format!(
