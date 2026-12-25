@@ -40,9 +40,9 @@
 // Every public item is documented.
 #![warn(missing_docs)]
 
+use turborepo_trace_core::glob;
 pub mod fallback;
 pub mod format;
-pub mod glob;
 pub mod graph;
 pub mod recognizers;
 pub mod registry;

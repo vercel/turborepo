@@ -2120,7 +2120,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2386,7 +2386,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2475,7 +2475,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2539,7 +2539,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2582,7 +2582,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2686,7 +2686,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();

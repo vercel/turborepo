@@ -118,14 +118,14 @@ pub(crate) fn collect(g: &Graph, globs: &[String], all: bool) -> NodeSet {
         let id = g.path(n);
         let short = id.split_once(':').map_or(id, |(_, r)| r);
         let matches = |p: &String| {
-            turborepo_trace_tasks::glob::matches(p, short)
-                || (p.contains(':') && turborepo_trace_tasks::glob::matches(p, id))
+            turborepo_trace_core::glob::matches(p, short)
+                || (p.contains(':') && turborepo_trace_core::glob::matches(p, id))
         };
         // A pattern whose task name is literal (`apps/web#dev`, `**#dev`) asks for it.
         let exact = globs.iter().any(|p| {
             let name = p.rsplit_once('#').map_or(p.as_str(), |x| x.1);
-            (!turborepo_trace_tasks::glob::is_glob(p)
-                || (p.contains('#') && !turborepo_trace_tasks::glob::is_glob(name)))
+            (!turborepo_trace_core::glob::is_glob(p)
+                || (p.contains('#') && !turborepo_trace_core::glob::is_glob(name)))
                 && matches(p)
         });
         if !exact && !globs.iter().any(matches) {

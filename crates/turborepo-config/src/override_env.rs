@@ -7,19 +7,19 @@ use turborepo_secret::{Credential, CredentialOrigin};
 use turborepo_types::UIMode;
 
 use crate::{
-    ConfigurationOptions, Error, ResolvedConfigurationOptions,
+    ConfigLayer, ConfigLayerSource, Error, ResolvedConfig,
     env::{EnvReader, truth_env_var},
 };
 
 /*
 Hi! If you're new here:
 1. The general pattern is that:
-  - ConfigurationOptions.token corresponds to TURBO_TOKEN or VERCEL_ARTIFACTS_TOKEN
-  - ConfigurationOptions.team_id corresponds to TURBO_TEAMID or VERCEL_ARTIFACTS_OWNER
-  - ConfigurationOptions.team_slug corresponds to TURBO_TEAM
+  - ConfigLayer.token corresponds to TURBO_TOKEN or VERCEL_ARTIFACTS_TOKEN
+  - ConfigLayer.team_id corresponds to TURBO_TEAMID or VERCEL_ARTIFACTS_OWNER
+  - ConfigLayer.team_slug corresponds to TURBO_TEAM
 1. We're ultimately poking around the env vars looking for _pairs_ that make sense.
    Since we presume that users are the only ones sending TURBO_* and Vercel is the only one sending VERCEL_*, we can make some assumptions.  Namely, we assume that if we have one of VERCEL_ARTIFACTS_OWNER or VERCEL_ARTIFACTS_TOKEN we will always have both.
-1. Watch out for mixing up `TURBO_TEAM` and `TURBO_TEAMID`.  Same for ConfigurationOptions.team_id and ConfigurationOptions.team_slug.
+1. Watch out for mixing up `TURBO_TEAM` and `TURBO_TEAMID`.  Same for ConfigLayer.team_id and ConfigLayer.team_slug.
 */
 
 /// these correspond directly to the environment variables that this module
@@ -56,14 +56,14 @@ impl<'a> TryFrom<&'a HashMap<OsString, OsString>> for Input {
     }
 }
 
-// this is an internal structure (that's a partial of ConfigurationOptions) that
+// this is an internal structure (that's a partial of ConfigLayer) that
 // we use to store
 struct Output {
-    /// maps to ConfigurationOptions.team_id
+    /// maps to ConfigLayer.team_id
     team_id: Option<String>,
-    // maps to ConfigurationOptions.team_slug
+    // maps to ConfigLayer.team_slug
     team_slug: Option<String>,
-    // maps to ConfigurationOptions.token
+    // maps to ConfigLayer.token
     token: Option<String>,
     token_origin: Option<CredentialOrigin>,
 }
@@ -147,12 +147,9 @@ impl<'a> OverrideEnvVars<'a> {
     }
 }
 
-impl<'a> ResolvedConfigurationOptions for OverrideEnvVars<'a> {
-    fn get_configuration_options(
-        &self,
-        _existing_config: &ConfigurationOptions,
-    ) -> Result<ConfigurationOptions, Error> {
-        let output = ConfigurationOptions {
+impl<'a> ConfigLayerSource for OverrideEnvVars<'a> {
+    fn layer(&self, _existing_config: &ResolvedConfig) -> Result<ConfigLayer, Error> {
+        let output = ConfigLayer {
             team_id: self.output.team_id.clone(),
             token: self.output.token.clone().map(|token| {
                 Credential::from(token).with_origin(

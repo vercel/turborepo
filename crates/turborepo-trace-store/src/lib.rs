@@ -44,7 +44,6 @@ mod external;
 mod filereuse;
 mod follow;
 pub mod fw;
-mod glob;
 pub mod hash;
 pub mod identity;
 mod keydump;
