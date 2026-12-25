@@ -55,7 +55,7 @@ use turborepo_trace_core::{
 };
 
 use super::{
-    Recognizer, Site,
+    Recognizer, RefSpans, Site,
     api::BaseRule,
     args,
     evaluator::{self, Anchor, JsVal, Outcome},
@@ -419,7 +419,19 @@ impl<'s> Recognizer<'s, '_> {
         }
         if self.ex.refs.len() > before {
             // Keep source order (stable: same-start references keep their order).
-            self.ex.refs.sort_by_key(|r| r.span.start);
+            if self.collect.enabled {
+                let refs = std::mem::take(&mut self.ex.refs);
+                let spans = std::mem::take(&mut self.collect.spans);
+                debug_assert_eq!(refs.len(), spans.len());
+                let mut pairs: Vec<_> = refs.into_iter().zip(spans).collect();
+                pairs.sort_by_key(|(r, _)| r.span.start);
+                for (r, s) in pairs {
+                    self.ex.refs.push(r);
+                    self.collect.spans.push(s);
+                }
+            } else {
+                self.ex.refs.sort_by_key(|r| r.span.start);
+            }
         }
     }
 
@@ -918,21 +930,24 @@ impl<'s> Recognizer<'s, '_> {
                 && !top.bundled.iter().any(|b| b == spec.as_ref())
             {
                 let lname = String::from_utf8_lossy(toks[top.loader_at].text(src));
-                let r = RawRef::new(
-                    RefKind::Require,
-                    Specifier::Literal(spec),
-                    Span::new(toks[k].start, toks[k + 3].end),
-                )
-                .with_flags(self.base_flags())
-                .with_uncertainty(Uncertainty::new(
-                    UncertaintyKind::AliasedLoader,
-                    toks[k + 2].span(),
-                    format!(
-                        "browserify bundle: `{lname}` is the module's `require` and the \
-                         dependency is not bundled"
-                    ),
-                ));
-                self.ex.refs.push(r);
+                let statement = Span::new(toks[k].start, toks[k + 3].end);
+                let r = RawRef::new(RefKind::Require, Specifier::Literal(spec), statement)
+                    .with_flags(self.base_flags())
+                    .with_uncertainty(Uncertainty::new(
+                        UncertaintyKind::AliasedLoader,
+                        toks[k + 2].span(),
+                        format!(
+                            "browserify bundle: `{lname}` is the module's `require` and the \
+                             dependency is not bundled"
+                        ),
+                    ));
+                self.push_ref(
+                    r,
+                    RefSpans {
+                        statement,
+                        specifier: toks[k + 2].span(),
+                    },
+                );
                 top.calls += 1;
             }
             k += 1;
@@ -1036,7 +1051,7 @@ impl<'s> Recognizer<'s, '_> {
         let src = self.src;
         let covered: Vec<Span> = self.ex.refs.iter().map(|r| r.span).collect();
         let mut seen: HashSet<&'s [u8]> = HashSet::new();
-        let mut out = Vec::new();
+        let mut out: Vec<(RawRef<'s>, RefSpans)> = Vec::new();
         for k in 1..toks.len() {
             let t = &toks[k];
             if !matches!(t.kind, TokKind::Str | TokKind::Template) {
@@ -1078,7 +1093,7 @@ impl<'s> Recognizer<'s, '_> {
             let Ok(spec) = std::str::from_utf8(content) else {
                 continue;
             };
-            out.push(
+            out.push((
                 RawRef::new(
                     RefKind::DynamicImport,
                     Specifier::Literal(std::borrow::Cow::Borrowed(spec)),
@@ -1086,12 +1101,18 @@ impl<'s> Recognizer<'s, '_> {
                 )
                 .with_base(turborepo_trace_core::Base::Language(MODULE_STRING_BASE))
                 .with_flags(RefFlags::LAZY | RefFlags::OPTIONAL | self.base_flags()),
-            );
+                RefSpans {
+                    statement: t.span(),
+                    specifier: t.span(),
+                },
+            ));
             if out.len() >= MAX_MODULE_STRINGS {
                 break;
             }
         }
-        self.ex.refs.extend(out);
+        for (r, spans) in out {
+            self.push_ref(r, spans);
+        }
     }
 
     /// pino transport targets (see the module docs).
@@ -1115,18 +1136,21 @@ impl<'s> Recognizer<'s, '_> {
             if spec.is_empty() {
                 continue;
             }
-            let r = RawRef::new(
-                RefKind::Require,
-                Specifier::Literal(spec),
-                Span::new(t.start, toks[j + 2].end),
-            )
-            .with_flags(RefFlags::OPTIONAL | self.base_flags())
-            .with_uncertainty(Uncertainty::new(
-                UncertaintyKind::AliasedLoader,
-                toks[j + 2].span(),
-                "pino transport `target`: loaded by pino in a worker thread",
-            ));
-            self.ex.refs.push(r);
+            let statement = Span::new(t.start, toks[j + 2].end);
+            let r = RawRef::new(RefKind::Require, Specifier::Literal(spec), statement)
+                .with_flags(RefFlags::OPTIONAL | self.base_flags())
+                .with_uncertainty(Uncertainty::new(
+                    UncertaintyKind::AliasedLoader,
+                    toks[j + 2].span(),
+                    "pino transport `target`: loaded by pino in a worker thread",
+                ));
+            self.push_ref(
+                r,
+                RefSpans {
+                    statement,
+                    specifier: toks[j + 2].span(),
+                },
+            );
             n += 1;
             if n >= MAX_CALLS {
                 break;
