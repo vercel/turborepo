@@ -463,22 +463,22 @@ fn every_backend_selects_the_same_files() {
 }
 
 /// The one question the walk cannot answer, with the fixture that shows it and
-/// what the migration has to provide.
+/// what the Git and walk views each answer.
 ///
 /// `tracked-ignored.txt` is committed with `git add -f`, so Git tracks it while
 /// `.gitignore` matches it. A default file set has to contain it, because its
-/// contents reach the task's cache key. The Git view reports it and the walk
-/// reports only what the ignore rules hide, so the two disagree on exactly this
-/// path, and only under default files.
+/// contents reach the task's cache key. The Git views answer from Git and
+/// select it, while `DirectoryWalkView` answers from the walk, which sees only
+/// what the ignore rules leave visible, so the two disagree on exactly this
+/// path and only under default files.
 ///
-/// `SourceView::is_tracked` answers this question. The Git index view reads
-/// it from the index, while `DirectoryWalkView` has no index and answers
-/// `false` for every path. Selection has not moved to `SourceView` yet, so the
-/// walk-backed paths still select the same files as the walk with no Git at
-/// all. The migration has to supply `is_tracked` to whichever view the
-/// fallback builds, from the Git root it already carries, rather than accept
-/// the no-index answer when Git is reachable. An `inputs` entry that names the
-/// file is selected by all four paths already, so the mismatch is confined to
+/// `SourceView::is_tracked` answers this question for a view that has Git
+/// information. The Git index and per-package Git views answer it from the
+/// index, so default selection includes the file. `DirectoryWalkView` has no
+/// index, and the fallback builds it after a Git path has already failed for
+/// the package, so its answer is the one a repository with no Git gives:
+/// selection stays on the walk and leaves this file out. Naming the file in
+/// `inputs` selects it on every path already, so the mismatch is confined to
 /// default files.
 #[test]
 fn tracked_file_that_git_ignores_is_the_one_recorded_difference() {

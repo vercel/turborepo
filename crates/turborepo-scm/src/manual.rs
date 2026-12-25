@@ -230,15 +230,25 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
     cached_attrs: Option<&crate::crlf::GitAttrs>,
 ) -> Result<GitHashes, Error> {
     let include_configs = matches!(selection, InputSelection::Package { .. });
-    // An empty input list selects the package's default files, the same way an
-    // explicit `$TURBO_DEFAULT$` does. The git hasher treats the two alike.
     let include_default_files = match selection {
         InputSelection::Package {
             include_default_files,
-        } => include_default_files || inputs.is_empty(),
+        } => include_default_files,
         InputSelection::Exact => false,
     };
     let effective_attrs_root = git_root.unwrap_or(turbo_root);
+    if include_configs && inputs.is_empty() {
+        let spec = crate::input_selection::InputSpec::default_files(turbo_root, package_path);
+        let view = crate::source_view::DirectoryWalkView::new(turbo_root, git_root);
+        let policy = crate::input_selection::HashPolicy::with_attrs(
+            turbo_root,
+            effective_attrs_root,
+            cached_attrs,
+            None,
+        );
+        let files = crate::input_selection::select(&spec, &view)?;
+        return crate::input_selection::hash(&files, &view, &policy);
+    }
     if !include_default_files {
         let spec = if include_configs {
             crate::input_selection::InputSpec::inputs_only(turbo_root, package_path, inputs)?
@@ -286,10 +296,9 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                 .into_glob(),
         );
     }
-    // Config files join an explicit input walk. They are the whole input set
-    // when the list is exclusion-only and no default files are selected.
-    let has_explicit_inclusions = !external_inclusions.is_empty();
-    if include_configs && (has_explicit_inclusions || !include_default_files) {
+    // Config files join an explicit input walk. Default files already include
+    // them on the ignore-aware walk below.
+    if !external_inclusions.is_empty() {
         for name in globwalk::PACKAGE_CONFIG_INPUTS {
             external_inclusions
                 .push(PackageInput::resolve(package_unix_path.as_str(), name)?.into_glob());
@@ -317,10 +326,6 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                 hashes.insert(relative_path, hash);
             }
         }
-    }
-
-    if !include_default_files {
-        return Ok(hashes);
     }
 
     let exclude_matcher = if local_exclusions.is_empty() {

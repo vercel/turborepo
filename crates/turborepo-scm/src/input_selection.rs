@@ -16,17 +16,39 @@ use turbopath::{
 
 use crate::{Error, GitHashes, OidHash, SlowestFiles, source_view::SourceView};
 
-/// A task's parsed explicit inputs for one package.
+/// A task's parsed inputs for one package.
 #[derive(Clone)]
 pub struct InputSpec {
     turbo_root: AbsoluteSystemPathBuf,
     package_path: AnchoredSystemPathBuf,
-    inclusions: Vec<ValidatedGlob>,
-    exclusions: Vec<ValidatedGlob>,
-    exact_exclusions: Option<Matcher>,
+    kind: InputSpecKind,
+}
+
+#[derive(Clone)]
+enum InputSpecKind {
+    /// Explicitly listed inputs and the exclusions they carry.
+    Listed {
+        inclusions: Vec<ValidatedGlob>,
+        exclusions: Vec<ValidatedGlob>,
+        exact_exclusions: Option<Matcher>,
+    },
+    /// The package's default files, as reported by the source view.
+    DefaultFiles,
 }
 
 impl InputSpec {
+    /// Select the package's default files from the view.
+    pub fn default_files(
+        turbo_root: &AbsoluteSystemPath,
+        package_path: &AnchoredSystemPath,
+    ) -> Self {
+        Self {
+            turbo_root: turbo_root.to_owned(),
+            package_path: package_path.to_owned(),
+            kind: InputSpecKind::DefaultFiles,
+        }
+    }
+
     /// Parse the inputs listed without the package's default files.
     ///
     /// Package configuration files are part of the selection, and exclusions
@@ -87,9 +109,11 @@ impl InputSpec {
         Ok(Self {
             turbo_root: turbo_root.to_owned(),
             package_path: package_path.to_owned(),
-            inclusions,
-            exclusions,
-            exact_exclusions,
+            kind: InputSpecKind::Listed {
+                inclusions,
+                exclusions,
+                exact_exclusions,
+            },
         })
     }
 }
@@ -153,40 +177,103 @@ impl SelectedFiles {
 
 /// Decide which files an [`InputSpec`] selects.
 pub fn select(spec: &InputSpec, view: &dyn SourceView) -> Result<SelectedFiles, Error> {
-    let files = globwalk::globwalk_with_settings(
-        &spec.turbo_root,
-        &spec.inclusions,
-        &spec.exclusions,
-        globwalk::WalkType::Files,
-        globwalk::Settings::default().follow_links_within_base(),
-    )?;
-
     let full_package_path = spec.turbo_root.resolve(&spec.package_path);
     let view_root = view.root();
-    let mut selected = Vec::with_capacity(files.len());
-    for entry in files {
-        if let Some(exact_exclusions) = spec.exact_exclusions.as_ref() {
-            let root_relative =
-                AnchoredSystemPathBuf::relative_path_between(&spec.turbo_root, &entry);
-            if exact_exclusions.is_excluded(&root_relative) {
-                continue;
+    let mut selected = match &spec.kind {
+        InputSpecKind::Listed {
+            inclusions,
+            exclusions,
+            exact_exclusions,
+        } => {
+            let files = globwalk::globwalk_with_settings(
+                &spec.turbo_root,
+                inclusions,
+                exclusions,
+                globwalk::WalkType::Files,
+                globwalk::Settings::default().follow_links_within_base(),
+            )?;
+            let mut selected = Vec::with_capacity(files.len());
+            for entry in files {
+                if let Some(exact_exclusions) = exact_exclusions.as_ref() {
+                    let root_relative =
+                        AnchoredSystemPathBuf::relative_path_between(&spec.turbo_root, &entry);
+                    if exact_exclusions.is_excluded(&root_relative) {
+                        continue;
+                    }
+                }
+                selected.push(selected_file(view_root, &full_package_path, entry));
             }
+            selected
         }
-        let package_relative =
-            AnchoredSystemPathBuf::relative_path_between(&full_package_path, &entry).to_unix();
-        let view_relative = view_root.anchor(&entry).ok().map(|path| path.to_unix());
-        selected.push(SelectedFile {
-            package_relative,
-            absolute: entry,
-            view_relative,
-        });
-    }
+        InputSpecKind::DefaultFiles => {
+            select_default_files(spec, view, view_root, &full_package_path)?
+        }
+    };
     selected.sort_by(|left, right| left.package_relative.cmp(&right.package_relative));
+    selected.dedup_by(|left, right| left.package_relative == right.package_relative);
 
     Ok(SelectedFiles {
         package_path: spec.package_path.clone(),
         files: selected,
     })
+}
+
+fn selected_file(
+    view_root: &AbsoluteSystemPath,
+    full_package_path: &AbsoluteSystemPath,
+    absolute: AbsoluteSystemPathBuf,
+) -> SelectedFile {
+    let package_relative =
+        AnchoredSystemPathBuf::relative_path_between(full_package_path, &absolute).to_unix();
+    let view_relative = view_root.anchor(&absolute).ok().map(|path| path.to_unix());
+    SelectedFile {
+        package_relative,
+        absolute,
+        view_relative,
+    }
+}
+
+fn select_default_files(
+    spec: &InputSpec,
+    view: &dyn SourceView,
+    view_root: &AbsoluteSystemPath,
+    full_package_path: &AbsoluteSystemPath,
+) -> Result<Vec<SelectedFile>, Error> {
+    let view_package_path = view_root.anchor(full_package_path)?;
+    let default_files = view.default_files(&view_package_path)?;
+    let mut selected = Vec::with_capacity(default_files.len());
+    let mut linked_directories = Vec::new();
+    for view_relative in default_files {
+        let absolute = view_root.join_unix_path(&view_relative);
+        // A view can report a symlinked directory as one entry. Keep the link,
+        // and select the files it names within the repository.
+        let is_linked_directory = absolute
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            && std::fs::metadata(&absolute).is_ok_and(|metadata| metadata.is_dir());
+        if is_linked_directory {
+            let relative = spec.turbo_root.anchor(&absolute)?.to_unix();
+            linked_directories.push(
+                relative
+                    .as_str()
+                    .parse::<ValidatedGlob>()
+                    .map_err(Error::from)?,
+            );
+        }
+        selected.push(selected_file(view_root, full_package_path, absolute));
+    }
+    if !linked_directories.is_empty() {
+        for entry in globwalk::globwalk_with_settings(
+            &spec.turbo_root,
+            &linked_directories,
+            &[] as &[ValidatedGlob],
+            globwalk::WalkType::Files,
+            globwalk::Settings::default().follow_links_within_base(),
+        )? {
+            selected.push(selected_file(view_root, full_package_path, entry));
+        }
+    }
+    Ok(selected)
 }
 
 /// How a [`SourceView`]'s files are hashed when a recorded hash cannot be
@@ -355,6 +442,90 @@ mod tests {
 
         let missing = InputSpec::exact(&root, &package, &["missing/**"]).unwrap();
         assert!(select(&missing, &view).unwrap().is_empty());
+    }
+
+    #[test]
+    fn select_default_files_skips_ignored_paths_and_a_missing_package_is_empty() {
+        let (_tmp, root) = test_utils::tmp_dir();
+        write(&root, ".gitignore", "packages/a/ignored.log\n");
+        write(&root, "packages/a/package.json", "{}");
+        write(&root, "packages/a/src/keep.ts", "keep");
+        write(&root, "packages/a/ignored.log", "ignored");
+
+        let package = package();
+        let view = DirectoryWalkView::new(&root, None);
+        let spec = InputSpec::default_files(&root, &package);
+        assert_eq!(
+            select(&spec, &view).unwrap().package_relative_paths(),
+            vec!["package.json", "src/keep.ts"]
+        );
+
+        let missing = AnchoredSystemPathBuf::try_from("packages/missing").unwrap();
+        let missing_spec = InputSpec::default_files(&root, &missing);
+        assert!(select(&missing_spec, &view).unwrap().is_empty());
+    }
+
+    #[test]
+    fn default_files_follow_the_package_into_each_views_root() {
+        let (_tmp, repo_root) = test_utils::tmp_dir();
+        test_utils::init_repo(&repo_root);
+        write(&repo_root, "subdir/my-pkg/package.json", "{}");
+        write(&repo_root, "subdir/my-pkg/src/index.ts", "index");
+        test_utils::commit_all(&repo_root);
+
+        let turbo_root = repo_root.join_component("subdir");
+        let package = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
+        let scm = SCM::new_with_git_root(&turbo_root, repo_root.clone());
+        let index = scm.build_repo_index(16).unwrap();
+        let walk = DirectoryWalkView::new(&turbo_root, Some(&repo_root));
+        let spec = InputSpec::default_files(&turbo_root, &package);
+
+        let expected = vec!["package.json", "src/index.ts"];
+        assert_eq!(
+            select(&spec, &index).unwrap().package_relative_paths(),
+            expected
+        );
+        assert_eq!(
+            select(&spec, &walk).unwrap().package_relative_paths(),
+            expected
+        );
+
+        let SCM::Git(git) = &scm else {
+            panic!("expected git SCM");
+        };
+        let git_package =
+            crate::source_view::GitPackageView::load(git, &turbo_root, &package).unwrap();
+        assert_eq!(
+            select(&spec, &git_package)
+                .unwrap()
+                .package_relative_paths(),
+            expected
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn select_default_files_expands_linked_directories_reported_by_the_view() {
+        let (_tmp, root) = test_utils::tmp_dir();
+        test_utils::init_repo(&root);
+        write(&root, "packages/a/package.json", "{}");
+        write(&root, "shared/y.txt", "y");
+        std::os::unix::fs::symlink(
+            "../../shared",
+            root.join_unix_path(RelativeUnixPathBuf::new("packages/a/linked").unwrap())
+                .as_std_path(),
+        )
+        .unwrap();
+        test_utils::commit_all(&root);
+
+        let package = package();
+        let scm = SCM::new(&root);
+        let index = scm.build_repo_index(16).unwrap();
+        let spec = InputSpec::default_files(&root, &package);
+        assert_eq!(
+            select(&spec, &index).unwrap().package_relative_paths(),
+            vec!["linked", "linked/y.txt", "package.json"]
+        );
     }
 
     #[test]
