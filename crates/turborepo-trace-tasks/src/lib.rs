@@ -22,7 +22,7 @@
 //! ```no_run
 //! use turborepo_trace_tasks::{discover, Options, sources::Workspace};
 //!
-//! let ws = Workspace::discover(std::path::Path::new("/repo"));
+//! let ws = Workspace::from_roots(std::path::Path::new("/repo"), ["packages/app"]);
 //! let set = discover(&ws, &Options::default());
 //! for t in &set.tasks {
 //!     println!("{} inputs={} outputs={}", t.id, t.spec.inputs.len(), t.spec.outputs.len());
@@ -340,6 +340,7 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                     spec.uncertainties.extend(parsed.uncertainties);
                     for cmd in &parsed.commands {
                         let rcx = RecognizeCx {
+                            workspace: ws,
                             repo_root: &ws.root,
                             package_root: &pkg.dir,
                             env: &env,

@@ -8,6 +8,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::{
     collections::BTreeMap,
     fmt::Write,
@@ -102,7 +104,7 @@ fn deps(set: &TaskSet, id: &str) -> Vec<String> {
 #[test]
 fn node_multistage() {
     let root = fixture("node-multistage");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     let s = render(&set, &root) + &runs(&ws, &root, "apps/web/Dockerfile");
     insta::assert_snapshot!("node_multistage", s);
@@ -151,7 +153,7 @@ fn node_multistage() {
 #[test]
 fn compose() {
     let root = fixture("compose");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     let s = render(&set, &root);
     insta::assert_snapshot!("compose", s);
@@ -192,7 +194,7 @@ fn run_coverage() {
         return;
     };
     let root = PathBuf::from(root).canonicalize().expect("repo");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let mut files = Vec::new();
     for p in &ws.packages {
         let cx = turborepo_trace_tasks::sources::SourceCx {

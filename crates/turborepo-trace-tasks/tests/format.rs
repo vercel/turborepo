@@ -8,11 +8,12 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use turborepo_trace_tasks::{
     Options, Task, TaskSet, discover,
-    sources::Workspace,
     spec::{TaskId, TaskRef},
 };
 
@@ -21,7 +22,7 @@ fn set() -> (PathBuf, TaskSet) {
         .join("../turborepo-trace-testkit/fixtures/tasks/format-deps")
         .canonicalize()
         .expect("fixture dir");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     (root, set)
 }

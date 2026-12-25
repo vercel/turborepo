@@ -21,8 +21,8 @@ pub struct GraphLoc {
     pub root: Option<PathBuf>,
     /// Graph directory [default: <root>/.turbo/trace].
     pub graph: Option<PathBuf>,
-    /// Which directories are the JavaScript workspace members (default: what
-    /// the repository declares; `turbo trace`: Turborepo's package graph).
+    /// Which directories are the JavaScript workspace members (default: none;
+    /// `turbo trace`: Turborepo's package graph).
     pub members: turborepo_trace_store::workspace::Members,
 }
 

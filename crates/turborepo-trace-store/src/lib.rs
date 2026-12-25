@@ -183,8 +183,8 @@ pub struct GraphOptions {
     /// Include type-only references (default true: typecheck and build steps
     /// read them).
     pub include_types: bool,
-    /// Which directories are the JavaScript workspace members (default: what
-    /// the repository declares, [`workspace::DeclaredMembers`]).
+    /// Which directories are the JavaScript workspace members (default: none;
+    /// a host supplies them).
     pub members: workspace::Members,
 }
 

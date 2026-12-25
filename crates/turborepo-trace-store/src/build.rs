@@ -2306,12 +2306,12 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     // use.
     if walk_state.0.is_none() {
         let fs = Arc::clone(tracer.fs_arc());
-        let root = repo.clone();
+        let task_ws = task_graph.ws.clone();
         let _ = std::thread::Builder::new()
             .name("turbo-trace-binindex".into())
             .spawn(move || {
                 turborepo_trace_core::fsx::with_fs(&fs, || {
-                    turborepo_trace_tasks::recognizers::bins::npm::prewarm_index(&root)
+                    turborepo_trace_tasks::recognizers::bins::npm::prewarm_index(&task_ws)
                 })
             });
     }

@@ -387,12 +387,11 @@ struct BinIndex {
 }
 
 impl BinIndex {
-    fn build(root: &Path) -> BinIndex {
+    fn build(ws: &Workspace) -> BinIndex {
         // Built once per shared cache and repo; what it reads is not attributed to the
         // task that happens to build it (the matching manifest is re-read per
         // lookup instead).
         let frame = turborepo_trace_core::record::start();
-        let ws = Workspace::discover(root);
         let mut idx = BinIndex::default();
         for p in &ws.packages {
             let Some(m) = read_json(&p.dir.join("package.json")) else {
@@ -413,26 +412,25 @@ impl BinIndex {
 
 /// The workspace bin index of `root`, memoized per dir cache
 /// ([`super::link_cache`]).
-fn index(root: &Path) -> Arc<BinIndex> {
+fn index(ws: &Workspace) -> Arc<BinIndex> {
     static M: OnceLock<Memo<Arc<BinIndex>>> = OnceLock::new();
     M.get_or_init(Memo::new)
-        .get_or(root, || Arc::new(BinIndex::build(root)))
+        .get_or(ws.root.as_path(), || Arc::new(BinIndex::build(ws)))
         .0
 }
 
-/// Builds the workspace bin index of `root` for the active shared dir cache
-/// ahead of the first lookup (perf: the index discovers the whole workspace,
-/// and every task resolving a binary waits for it). A no-op when it is already
-/// built; observations are unaffected (the index is built outside any task's
-/// recording, see [`BinIndex::build`]).
-pub fn prewarm_index(root: &Path) {
-    let _ = index(root);
+/// Builds the workspace bin index of `ws` for the active shared dir cache
+/// ahead of the first lookup (perf: every task resolving a binary waits for
+/// it). A no-op when it is already built; observations are unaffected (the
+/// index is built outside any task's recording, see [`BinIndex::build`]).
+pub fn prewarm_index(ws: &Workspace) {
+    let _ = index(ws);
 }
 
 /// Step 2: a workspace package's `bin`. With several candidates, the one the
 /// task package depends on wins.
 fn workspace_bin(name: &str, cx: &RecognizeCx<'_>) -> Option<Found> {
-    let idx = index(cx.repo_root);
+    let idx = index(cx.workspace);
     let cands = idx.by_name.get(name)?;
     let deps = manifest_deps(cx);
     let pick = cands

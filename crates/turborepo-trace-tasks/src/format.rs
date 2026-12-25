@@ -217,7 +217,9 @@ mod tests {
         let env = Env::new();
         let scripts: Vec<String> = Vec::new();
         let root = Path::new("/r");
+        let __ws_217 = crate::sources::Workspace::from_roots(root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_217,
             repo_root: root,
             package_root: root,
             env: &env,
@@ -294,7 +296,9 @@ mod tests {
         .unwrap();
         let env = Env::new();
         let scripts = Vec::new();
+        let __ws_293 = crate::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_293,
             repo_root: &root,
             package_root: &root,
             env: &env,
@@ -339,7 +343,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let ws = crate::sources::Workspace::discover(&root);
+        let ws = crate::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let set = crate::discover(&ws, &crate::Options::default());
         let generate_id = "task:.#generate".parse().unwrap();
         let generate = set.get(&generate_id).unwrap();

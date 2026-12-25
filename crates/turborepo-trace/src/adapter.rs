@@ -389,10 +389,15 @@ mod tests {
 
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{package_graph::PackageGraph, package_json::PackageJson};
-    use turborepo_trace_store::{
-        smallfiles::SmallFiles,
-        workspace::{DeclaredMembers, WorkspaceMembers},
-    };
+    use turborepo_trace_store::workspace::{ListedMembers, Members};
+
+    /// The fixture's declared JavaScript members, as a host supplies them.
+    fn members(root: &Path) -> Members {
+        Members(std::sync::Arc::new(ListedMembers {
+            js: turborepo_trace_testkit::declared_workspace_dirs(root),
+            cargo: None,
+        }))
+    }
 
     /// The repositories of the fixture corpora: directories whose
     /// `package.json` declares workspaces, or that have a
@@ -468,8 +473,7 @@ mod tests {
         for root in workspace_roots() {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             let files = manifests(&root);
-            let ours: BTreeSet<String> = DeclaredMembers
-                .js_members(&root, &files, &SmallFiles::in_memory())
+            let ours: BTreeSet<String> = turborepo_trace_testkit::declared_workspace_dirs(&root)
                 .into_iter()
                 .collect();
             let Ok(abs) = AbsoluteSystemPathBuf::try_from(root.as_path()) else {
@@ -691,7 +695,7 @@ mod tests {
         let loc = crate::graph::GraphLoc {
             root: Some(root.to_path_buf()),
             graph: None,
-            members: Default::default(),
+            members: members(root),
         };
         let (_, report) = crate::graph::open_report(&loc, false, false).unwrap();
         let report = report.unwrap();

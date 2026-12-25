@@ -70,6 +70,7 @@ snapshots:
     let out = r.join(".turbotrace");
     let opts = GraphOptions {
         root: r.clone(),
+        members: crate::support::members(&r),
         out: Some(out.clone()),
         threads: 2,
         ..Default::default()

@@ -1431,15 +1431,6 @@ pub fn pseudo_node_path(rel: &str) -> &str {
     rel.strip_prefix('#').unwrap_or(rel)
 }
 
-/// The workspace of `root` as the graph build sees it (every first-party
-/// package, any language), for task discovery without a graph. `out_dir` is
-/// the graph directory, which the walk skips.
-pub fn discover_workspace(root: &Path, out_dir: &Path) -> TaskWorkspace {
-    let files = crate::walk::walk(root, out_dir, 0);
-    let ws = Workspace::discover(root, &files);
-    TaskWorkspace::from_roots(root, ws.packages.iter().map(|p| p.root.clone()))
-}
-
 #[cfg(test)]
 mod obs_budget_tests {
     use super::{Observations, can_copy_discovery};

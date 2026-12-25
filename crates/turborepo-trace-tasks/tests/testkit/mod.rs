@@ -1097,7 +1097,10 @@ fn timed<T>(f: impl FnOnce() -> T) -> (Result<T, String>, Duration) {
 /// twice each, and returns every invariant violation.
 pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<Failure> {
     let env = BTreeMap::new();
+    let __ws_1099 =
+        turborepo_trace_tasks::sources::Workspace::from_roots(&repo.root, Vec::<String>::new());
     let cx = RecognizeCx {
+        workspace: &__ws_1099,
         repo_root: &repo.root,
         package_root: &case.package_root,
         env: &env,
@@ -1357,7 +1360,10 @@ pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
         let parsed = shell::parse(line, &root, &env);
         let mut spec = TaskSpec::default();
         spec.uncertainties.extend(parsed.uncertainties.clone());
+        let __ws_1358 =
+            turborepo_trace_tasks::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1358,
             repo_root: &root,
             package_root: &root,
             env: &env,
