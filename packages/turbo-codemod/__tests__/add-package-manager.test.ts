@@ -353,8 +353,8 @@ describe("add-package-manager-2", () => {
           })
         );
 
-      const mockWriteJsonSync = jest
-        .spyOn(fs, "writeJsonSync")
+      const mockWriteFileSync = jest
+        .spyOn(fs, "writeFileSync")
         .mockImplementation(() => {
           throw new Error("could not write file");
         });
@@ -379,13 +379,13 @@ describe("add-package-manager-2", () => {
           "package.json": {
             "action": "error",
             "additions": 1,
-            "deletions": 0,
+            "deletions": 1,
             "error": [Error: could not write file],
           },
         }
       `);
 
-      mockWriteJsonSync.mockRestore();
+      mockWriteFileSync.mockRestore();
       mockGetAvailablePackageManagers.mockRestore();
       mockGetWorkspaceDetails.mockRestore();
     });

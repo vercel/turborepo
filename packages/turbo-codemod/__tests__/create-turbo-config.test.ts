@@ -2,7 +2,9 @@ import path from "node:path";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect, jest } from "@jest/globals";
 import fs from "fs-extra";
-import { transformer } from "../src/transforms/v1/create-turbo-config";
+import createTurboConfig, {
+  transformer
+} from "../src/transforms/v1/create-turbo-config";
 import { useScratchRoots } from "./test-utils";
 
 describe("create-turbo-config", () => {
@@ -11,6 +13,15 @@ describe("create-turbo-config", () => {
     test: "create-turbo-config"
   });
   const { scratchRoot } = useScratchRoots();
+
+  it("exports the transform metadata and function", () => {
+    expect(createTurboConfig.name).toBe("create-turbo-config");
+    expect(createTurboConfig.description).toBe(
+      'Create the `turbo.json` file from an existing "turbo" key in `package.json`'
+    );
+    expect(createTurboConfig.introducedIn).toBe("1.1.0");
+    expect(createTurboConfig.transformer).toBe(transformer);
+  });
 
   function useRepo(packageJson: object) {
     const scratch = scratchRoot();
@@ -50,7 +61,7 @@ describe("create-turbo-config", () => {
       {
         "package.json": {
           "action": "modified",
-          "additions": 0,
+          "additions": 1,
           "deletions": 1,
         },
         "turbo.json": {
@@ -89,7 +100,7 @@ describe("create-turbo-config", () => {
       {
         "package.json": {
           "action": "modified",
-          "additions": 0,
+          "additions": 1,
           "deletions": 1,
         },
         "turbo.json": {
@@ -150,7 +161,7 @@ describe("create-turbo-config", () => {
       {
         "package.json": {
           "action": "skipped",
-          "additions": 0,
+          "additions": 1,
           "deletions": 1,
         },
         "turbo.json": {
@@ -189,7 +200,7 @@ describe("create-turbo-config", () => {
       {
         "package.json": {
           "action": "modified",
-          "additions": 0,
+          "additions": 1,
           "deletions": 1,
         },
         "turbo.json": {
@@ -228,7 +239,7 @@ describe("create-turbo-config", () => {
       {
         "package.json": {
           "action": "skipped",
-          "additions": 0,
+          "additions": 1,
           "deletions": 1,
         },
         "turbo.json": {
@@ -507,8 +518,8 @@ describe("create-turbo-config", () => {
     const turboConfig = JSON.parse(read("package.json")).turbo;
     expect(turboConfig).toBeDefined();
 
-    const mockWriteJsonSync = jest
-      .spyOn(fs, "writeJsonSync")
+    const mockWriteFileSync = jest
+      .spyOn(fs, "writeFileSync")
       .mockImplementation(() => {
         throw new Error("could not write file");
       });
@@ -531,7 +542,7 @@ describe("create-turbo-config", () => {
       {
         "package.json": {
           "action": "error",
-          "additions": 0,
+          "additions": 1,
           "deletions": 1,
           "error": [Error: could not write file],
         },
@@ -544,6 +555,67 @@ describe("create-turbo-config", () => {
       }
     `);
 
-    mockWriteJsonSync.mockRestore();
+    mockWriteFileSync.mockRestore();
+  });
+
+  it("preserves comments in an existing turbo.jsonc when package.json also has a turbo key", () => {
+    const { root } = useRepo({
+      name: "victim",
+      turbo: { pipeline: { build: { outputs: ["dist/**"] } } }
+    });
+    const turboJsoncPath = path.join(root, "turbo.jsonc");
+    const turboJsonc = [
+      "{",
+      "  // Keep this comment",
+      '  "pipeline": {',
+      '    "build": {}',
+      "  }",
+      "}",
+      ""
+    ].join("\n");
+    fs.writeFileSync(turboJsoncPath, turboJsonc);
+    const packageJsonPath = path.join(root, "package.json");
+    const packageJson = fs.readFileSync(packageJsonPath, "utf8");
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(fs.readFileSync(turboJsoncPath, "utf8")).toBe(turboJsonc);
+    expect(fs.readFileSync(packageJsonPath, "utf8")).toBe(packageJson);
+    expect(result.changes["turbo.jsonc"]).toEqual({
+      action: "unchanged",
+      additions: 0,
+      deletions: 0
+    });
+    expect(result.changes["package.json"]).toEqual({
+      action: "unchanged",
+      additions: 0,
+      deletions: 0
+    });
+  });
+
+  it("does not reformat package.json when no migration is needed", () => {
+    const { root } = useRepo({
+      name: "victim",
+      turbo: { pipeline: { build: {} } }
+    });
+    const packageJsonPath = path.join(root, "package.json");
+    const compactPackageJson = '{"name":"victim","turbo":{"pipeline":{}}}\n';
+    fs.writeFileSync(packageJsonPath, compactPackageJson);
+    const turboJsonPath = path.join(root, "turbo.json");
+    const turboJson = '{\n  "pipeline": {}\n}\n';
+    fs.writeFileSync(turboJsonPath, turboJson);
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(fs.readFileSync(packageJsonPath, "utf8")).toBe(compactPackageJson);
+    expect(fs.readFileSync(turboJsonPath, "utf8")).toBe(turboJson);
   });
 });
