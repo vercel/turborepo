@@ -5,7 +5,10 @@ use std::{collections::BTreeMap, fmt, io::Write, path::PathBuf, str::FromStr, sy
 use serde::{Deserialize, Serialize};
 use turbopath::AbsoluteSystemPath;
 use turborepo_scm::SCM;
-use turborepo_trace_graph::{ChangeList, ChangeSource, GivenChanges};
+use turborepo_trace_graph::{
+    Cause, ChangeList, ChangeSource, EntryResult, GivenChanges, GraphView, Verdict,
+};
+use turborepo_trace_store::Graph;
 
 use crate::{
     Error,
@@ -279,7 +282,7 @@ pub struct AffectedTest {
 }
 
 /// Why a test is selected (modelled on turbo's `TaskChangeReason`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "__typename")]
 pub enum Reason {
     /// The test file itself changed.
@@ -327,6 +330,66 @@ pub enum Reason {
         /// Why.
         description: String,
     },
+}
+
+impl Reason {
+    /// The reason `e` is selected, built from the [`Cause`] that seeded it.
+    pub(crate) fn from_cause(g: &Graph, e: &EntryResult) -> Self {
+        let entry = g.path(e.entry);
+        let site = || {
+            e.uncertain
+                .as_ref()
+                .map(|u| g.path(u.node).to_owned())
+                .filter(|p| p != entry)
+        };
+        if e.verdict == Verdict::Unknown {
+            return Self::Uncertain {
+                file_path: site().unwrap_or_default(),
+            };
+        }
+        let first_is_task = e
+            .witness
+            .first()
+            .is_some_and(|&n| turborepo_trace_store::tasks::is_pseudo_lang(g.lang(n)));
+        let from = |path: &str| {
+            if path == entry {
+                Self::TestChanged
+            } else if first_is_task {
+                Self::TaskChanged {
+                    file_path: path.to_owned(),
+                }
+            } else {
+                Self::FileChanged {
+                    file_path: path.to_owned(),
+                }
+            }
+        };
+        match (&e.cause, &e.uncertain) {
+            (Some(Cause::Package { package }), _) => {
+                let info = g.package_info(*package);
+                Self::PackageDependencyChanged {
+                    package_name: format!("{}@{}", info.name, info.version.as_str()),
+                }
+            }
+            (Some(Cause::Named { path, .. }), _) => Self::NameReferenced {
+                file_path: path.clone(),
+            },
+            (Some(Cause::Modified { path } | Cause::Deleted { path }), _) => from(path),
+            (Some(Cause::Probe { added, .. }), _) => from(added),
+            (Some(Cause::Membership { path, .. } | Cause::Scope { path, .. }), _) => from(path),
+            (None, Some(_)) => Self::Uncertain {
+                file_path: site().unwrap_or_default(),
+            },
+            (None, None) => Self::FileChanged {
+                file_path: e
+                    .witness
+                    .first()
+                    .map(|&n| g.path(n).to_owned())
+                    .filter(|p| p != entry)
+                    .unwrap_or_default(),
+            },
+        }
+    }
 }
 
 /// `Err(Error::Unsupported)` off Unix.
@@ -635,7 +698,7 @@ fn report(
             }
             None => {
                 for s in &pkg.selected {
-                    push(&s.path, &s.frameworks, reason(&s.reason, s.via.as_deref()));
+                    push(&s.path, &s.frameworks, s.reason.clone());
                 }
                 // Files that look like tests and that the selection does not know: they
                 // always run (the selection document's `unknown`).
@@ -710,21 +773,6 @@ fn containing_package(packages: &Packages, path: &str) -> (String, String) {
         dir = parent;
     }
     (".".to_owned(), "//".to_owned())
-}
-
-/// The selection document's class of a chain as a [`Reason`].
-pub(crate) fn reason(class: &str, via: Option<&str>) -> Reason {
-    let via = via.unwrap_or_default().to_owned();
-    match class {
-        "test-changed" => Reason::TestChanged,
-        "change" => Reason::FileChanged { file_path: via },
-        "dependency" => Reason::PackageDependencyChanged { package_name: via },
-        "name" => Reason::NameReferenced { file_path: via },
-        "task" => Reason::TaskChanged { file_path: via },
-        "not-in-graph" => Reason::NotInGraph,
-        // `uncertain`, `unknown`, and any class added later: the conservative reading.
-        _ => Reason::Uncertain { file_path: via },
-    }
 }
 
 /// `turbo trace affected --explain <test>...`: the readable reason for each
