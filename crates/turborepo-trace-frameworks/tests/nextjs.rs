@@ -39,6 +39,24 @@ fn fixture(name: &str) -> PathBuf {
         .expect("fixture exists")
 }
 
+fn load_app(root: &Path) -> NextApp {
+    let package_name = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned));
+    let model = turborepo_trace_testkit::repo_model(root);
+    let microfrontends = model
+        .get()
+        .microfrontends(root, root, package_name.as_deref());
+    NextApp::load_with(
+        root,
+        &turborepo_trace_frameworks::nextjs::LoadOptions {
+            microfrontends: Some(microfrontends),
+            ..Default::default()
+        },
+    )
+}
+
 fn redact(s: String, root: &Path) -> String {
     s.replace(&*root.to_string_lossy(), "<fixture>")
 }
@@ -96,7 +114,7 @@ fn graph(root: &Path) -> MemGraph {
 #[test]
 fn route_table() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let routes: Vec<_> = app
         .table
         .routes
@@ -132,7 +150,7 @@ fn route_table() {
 #[test]
 fn segment_closures() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let mut out = serde_json::Map::new();
     for id in [
         "page:app/[team]/settings/page.tsx",
@@ -172,7 +190,7 @@ fn segment_closures() {
 #[test]
 fn next_config() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let mut c = serde_json::to_value(&app.config).unwrap();
     c.as_object_mut().unwrap().remove("files");
     c.as_object_mut().unwrap().remove("code_files");
@@ -188,7 +206,7 @@ fn next_config() {
             .any(|f| f.ends_with("redirects.mjs"))
     );
 
-    let pages = NextApp::load(&fixture("next-pages"));
+    let pages = load_app(&fixture("next-pages"));
     assert_eq!(pages.config.base_path.as_deref(), Some("/shop"));
     assert_eq!(pages.config.i18n.as_ref().unwrap().locales, ["en", "de"]);
     // An env-dependent redirect list: kept, marked conditional.
@@ -213,7 +231,7 @@ fn match_table(app: &NextApp, urls: &[&str]) -> serde_json::Value {
 #[test]
 fn matcher() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let v = match_table(
         &app,
         &[
@@ -271,7 +289,7 @@ fn matcher() {
     )));
 
     let proot = fixture("next-pages");
-    let pages = NextApp::load(&proot);
+    let pages = load_app(&proot);
     let v = match_table(
         &pages,
         &[
@@ -290,7 +308,7 @@ fn matcher() {
 #[test]
 fn framework_inputs() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let mut v = serde_json::to_value(app.framework_inputs()).unwrap();
     // Probes depend on what is absent; keep the snapshot readable.
     let probes = v["projects"][0]["global"]["probes"]
@@ -328,7 +346,7 @@ fn framework_inputs() {
 #[test]
 fn fetch_sites() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let files: Vec<PathBuf> = [
         "components/members.tsx",
         "components/nav.tsx",
@@ -473,7 +491,7 @@ struct Setup {
 
 fn setup() -> Setup {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let g = graph(&root);
     let specs = specs(&root);
     let mut files = Vec::new();

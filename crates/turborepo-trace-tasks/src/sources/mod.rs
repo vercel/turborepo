@@ -191,6 +191,9 @@ pub struct Workspace {
     /// Cargo task owners when the host has resolved workspace membership.
     #[serde(skip)]
     pub cargo_members: Option<std::collections::BTreeSet<String>>,
+    /// The host's repository configuration model.
+    #[serde(skip)]
+    pub model: turborepo_trace_core::repo::Model,
     /// Lookup tables over [`Workspace::packages`], built on first use.
     #[serde(skip)]
     index: OnceLock<PackageIndex>,
@@ -319,6 +322,7 @@ impl Workspace {
             root: root.to_path_buf(),
             packages,
             cargo_members: None,
+            model: turborepo_trace_core::repo::Model::default(),
             index: OnceLock::new(),
             membership: OnceLock::new(),
         }

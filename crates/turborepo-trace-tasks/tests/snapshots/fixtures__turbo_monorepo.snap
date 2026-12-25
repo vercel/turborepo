@@ -290,10 +290,7 @@ expression: out
     "npm",
     "turbo"
   ],
-  "deps": [
-    "task:packages/db#build",
-    "task:packages/ui#build"
-  ],
+  "deps": [],
   "commands": [
     "next build [next] Full"
   ],
@@ -344,19 +341,6 @@ expression: out
       {
         "path": "apps/web/.next",
         "kind": "artifact"
-      },
-      {
-        "path": "apps/web/.next",
-        "pattern": "**",
-        "exclude": [
-          "cache/**"
-        ],
-        "kind": "declared"
-      },
-      {
-        "path": "apps/web/dist",
-        "pattern": "**",
-        "kind": "declared"
       }
     ],
     "configs": [
@@ -414,22 +398,6 @@ expression: out
         "dir": "apps/web/public",
         "pattern": "**",
         "reason": "public/ assets are served by URL"
-      }
-    ],
-    "task_deps": [
-      {
-        "target": {
-          "kind": "local",
-          "name": "codegen"
-        },
-        "reason": "turbo dependsOn"
-      },
-      {
-        "target": {
-          "kind": "upstream",
-          "name": "build"
-        },
-        "reason": "turbo dependsOn ^"
       }
     ],
     "toolchain": [

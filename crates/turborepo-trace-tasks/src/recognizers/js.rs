@@ -814,7 +814,22 @@ impl Recognizer for Next {
             Some(d) => cmd.path(d),
             None => cmd.cwd.clone(),
         };
-        let app = NextApp::load(&root);
+        let package_name = fsx::read_to_string(root.join("package.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(String::from));
+        let microfrontends = cx.workspace.model.get().microfrontends(
+            &cx.workspace.root,
+            &root,
+            package_name.as_deref(),
+        );
+        let app = NextApp::load_with(
+            &root,
+            &turborepo_trace_frameworks::nextjs::LoadOptions {
+                microfrontends: Some(microfrontends),
+                ..Default::default()
+            },
+        );
         if let Some(f) = &app.config.file {
             add_code_config(f, out);
         }

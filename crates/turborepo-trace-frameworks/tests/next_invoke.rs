@@ -30,6 +30,24 @@ fn fixture(name: &str) -> PathBuf {
         .expect("fixture exists")
 }
 
+fn load_app(root: &Path) -> NextApp {
+    let package_name = std::fs::read_to_string(root.join("package.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned));
+    let model = turborepo_trace_testkit::repo_model(root);
+    let microfrontends = model
+        .get()
+        .microfrontends(root, root, package_name.as_deref());
+    NextApp::load_with(
+        root,
+        &turborepo_trace_frameworks::nextjs::LoadOptions {
+            microfrontends: Some(microfrontends),
+            ..Default::default()
+        },
+    )
+}
+
 fn code_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     turborepo_trace_core::fsx::walk_files(root, &mut |p| {
@@ -91,7 +109,7 @@ fn setup_of(name: &str) -> Setup {
 
 fn setup_at(root: PathBuf) -> Setup {
     let files = code_files(&root);
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let scan = invoke::scan(&files, &default_url_apis(), &SimpleResolver::default());
     let g = graph(&root, &files);
     let opts = RelationOptions {
@@ -511,7 +529,7 @@ fn trpc_procedures() {
 fn unknown_bound() {
     let root = fixture("next-invoke");
     let files = code_files(&root);
-    let app = NextApp::load(&root);
+    let app = load_app(&root);
     let scan = invoke::scan(&files, &default_url_apis(), &SimpleResolver::default());
     let g = graph(&root, &files);
     let opts = RelationOptions {

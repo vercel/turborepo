@@ -56,6 +56,7 @@ pub struct Packages {
     members: Vec<String>,
     cargo: BTreeSet<String>,
     names: BTreeMap<String, String>,
+    model: turborepo_trace_core::repo::Model,
 }
 
 impl Packages {
@@ -78,6 +79,7 @@ impl Packages {
             members: js_member_dirs(graph),
             cargo,
             names,
+            model: crate::DiskModel::from_graph(graph).model(),
         }
     }
 }
@@ -87,6 +89,7 @@ pub(crate) fn members(packages: &Packages) -> Members {
     Members(std::sync::Arc::new(ListedMembers {
         js: packages.members.clone(),
         cargo: (!packages.cargo.is_empty()).then(|| packages.cargo.clone()),
+        model: packages.model.clone(),
     }))
 }
 
@@ -390,6 +393,7 @@ mod tests {
 
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{package_graph::PackageGraph, package_json::PackageJson};
+    use turborepo_trace_core::repo::RepoModel;
     use turborepo_trace_store::workspace::{ListedMembers, Members};
 
     /// The fixture's declared JavaScript members, as a host supplies them.
@@ -397,6 +401,7 @@ mod tests {
         Members(std::sync::Arc::new(ListedMembers {
             js: turborepo_trace_testkit::declared_workspace_dirs(root),
             cargo: None,
+            model: turborepo_trace_testkit::repo_model(root),
         }))
     }
 
@@ -542,6 +547,107 @@ mod tests {
             differ.is_empty(),
             "package roots differ:\n{}",
             differ.join("\n")
+        );
+    }
+
+    /// The trace engine's test host and the production host resolve the same
+    /// task definitions over the `turbo.json` fixtures.
+    #[test]
+    fn task_definitions_match_turbo_loader() {
+        fn package_dirs(root: &Path) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in rd.flatten() {
+                    let p = e.path();
+                    let Ok(ft) = e.file_type() else { continue };
+                    if ft.is_dir() {
+                        if !matches!(
+                            e.file_name().to_str(),
+                            Some(".git" | "node_modules" | "target" | ".turbo" | ".turbotrace")
+                        ) {
+                            stack.push(p);
+                        }
+                    } else if e.file_name() == "package.json" {
+                        let rel = dir
+                            .strip_prefix(root)
+                            .ok()
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_default();
+                        let rel = if rel.is_empty() { ".".to_owned() } else { rel };
+                        if !out.contains(&rel) {
+                            out.push(rel);
+                        }
+                    }
+                }
+            }
+            out.sort();
+            out
+        }
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut roots = Vec::new();
+        let tasks = crates.join("turborepo-trace-testkit/fixtures/tasks");
+        if let Ok(rd) = std::fs::read_dir(&tasks) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    roots.push(e.path());
+                }
+            }
+        }
+        roots.push(crates.join("turborepo-trace-testkit/fixtures/impact/tasks/repo"));
+        roots.sort();
+        let mut compared = 0;
+        let mut errors = Vec::new();
+        for root in roots {
+            if !root.is_dir() {
+                continue;
+            }
+            let product = crate::DiskModel::default();
+            let test = turborepo_trace_testkit::repo_model(&root);
+            for rel in package_dirs(&root) {
+                let dir = if rel == "." {
+                    root.clone()
+                } else {
+                    root.join(&rel)
+                };
+                let name = std::fs::read_to_string(dir.join("package.json"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_owned));
+                let query = turborepo_trace_core::repo::PackageQuery {
+                    dir: &dir,
+                    rel: &rel,
+                    name: name.as_deref(),
+                    native_name: None,
+                };
+                let ours = product.turbo_package(&root, &query);
+                let theirs = test.get().turbo_package(&root, &query);
+                compared += 1;
+                if ours.error.is_some() != theirs.error.is_some() {
+                    errors.push(format!(
+                        "{} {rel}: product error {:?}, test error {:?}",
+                        root.display(),
+                        ours.error,
+                        theirs.error
+                    ));
+                } else if ours.error.is_none() && ours.tasks != theirs.tasks {
+                    errors.push(format!(
+                        "{} {rel}: product {:?}, test {:?}",
+                        root.display(),
+                        ours.tasks,
+                        theirs.tasks
+                    ));
+                }
+            }
+        }
+        assert!(compared >= 10, "too few packages compared: {compared}");
+        assert!(
+            errors.is_empty(),
+            "definitions differ:\n{}",
+            errors.join("\n")
         );
     }
 

@@ -1058,7 +1058,12 @@ fn inline_script(
     }
     if !parsed.uncertainties.is_empty() {
         // Command substitutions and `eval` may start tests ([`crate::runs`]).
-        crate::runs::scan_unsupported_shell(&rw.text, cx.repo_root, &mut added);
+        crate::runs::scan_unsupported_shell(
+            &rw.text,
+            cx.repo_root,
+            &cx.workspace.model,
+            &mut added,
+        );
     }
     let mut r = Recognition::Full;
     for u in &parsed.uncertainties {

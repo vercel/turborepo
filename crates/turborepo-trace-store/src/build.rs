@@ -2271,7 +2271,12 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                     let ws = Workspace::discover_with(&repo, &files, &manifests, &*opts.members.0);
                     drop(t);
                     let _t = TG.enter();
-                    let mut tg = crate::tasks::TaskGraph::new(&repo, &ws, &manifests);
+                    let mut tg = crate::tasks::TaskGraph::new(
+                        &repo,
+                        &ws,
+                        &manifests,
+                        opts.members.0.model(),
+                    );
                     tg.ws.cargo_members = opts.members.0.cargo_members().cloned();
                     (ws, tg)
                 },

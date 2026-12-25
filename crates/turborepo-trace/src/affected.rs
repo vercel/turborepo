@@ -2281,7 +2281,7 @@ fn turbo_section_changes(
         let new = (c.kind != ChangeKind::Deleted)
             .then(|| read_regular_file_bounded(root.join(&c.path), MAX_CONFIG_FILE_BYTES).ok())
             .flatten();
-        for s in turbo::changed_sections(old.as_deref(), new.as_deref()) {
+        for s in crate::turboconfig::changed_sections(old.as_deref(), new.as_deref()) {
             out.push(Change::new(ChangeKind::Modified, format!("{}{s}", c.path)));
         }
     }

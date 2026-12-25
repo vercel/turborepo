@@ -6,7 +6,8 @@
 //! It contributes:
 //!
 //! - [`NextApp::load`]: route table ([`routes`]), `next.config` ([`config`]),
-//!   microfrontends and middleware ([`mfe`]), Tailwind ([`tailwind`]);
+//!   microfrontends (from the host) and middleware ([`mfe`]), Tailwind
+//!   ([`tailwind`]);
 //! - [`NextApp::matcher`]: URL / URL pattern → routes with Next's precedence
 //!   ([`matcher`]);
 //! - [`NextApp::framework_inputs`]: the global inputs as a [`FrameworkInputs`]
@@ -113,6 +114,8 @@ pub struct LoadOptions {
     pub routes_manifest: Option<PathBuf>,
     /// Extra page extensions (united with the config's).
     pub page_extensions: Vec<String>,
+    /// The microfrontends configuration, loaded by the host.
+    pub microfrontends: Option<turborepo_trace_core::repo::MicrofrontendsConfig>,
 }
 
 /// A loaded Next.js app.
@@ -214,7 +217,10 @@ impl NextApp {
             }
         }
         let table = RouteTable::scan(&root, &exts);
-        let mfe = Microfrontends::load(&root, package_name.as_deref());
+        let mfe = match &opts.microfrontends {
+            Some(config) => Microfrontends::from_config(config, package_name.as_deref()),
+            None => Microfrontends::default(),
+        };
         let middleware = Middleware::load(&root);
         let mut css = Vec::new();
         for d in [

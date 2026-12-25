@@ -73,7 +73,7 @@ use std::{
 
 use turborepo_trace_core::fsx;
 
-use crate::sources::{DiscoveredTask, SourceCx, TaskSource, taskfile::repo_rel, turbo::read_turbo};
+use crate::sources::{DiscoveredTask, SourceCx, TaskSource, taskfile::repo_rel};
 
 /// Task sources of this module.
 pub fn sources() -> Vec<&'static dyn TaskSource> {
@@ -91,16 +91,12 @@ struct Flags {
     go: bool,
 }
 
-fn flags(root: &Path) -> Flags {
-    let Some((_, Some(v))) = read_turbo(root) else {
-        return Flags::default();
-    };
-    let on =
-        |k: &str| v.get("futureFlags").and_then(|f| f.get(k)) == Some(&serde_json::json!(true));
+fn flags(model: &turborepo_trace_core::repo::Model, root: &Path) -> Flags {
+    let flags = model.get().turbo_root(root).future_flags;
     Flags {
-        cargo: on("experimentalCargoWorkspaces"),
-        python: on("experimentalPythonWorkspaces"),
-        go: on("experimentalGoWorkspaces"),
+        cargo: flags.cargo,
+        python: flags.python,
+        go: flags.go,
     }
 }
 
@@ -350,11 +346,15 @@ fn go_tasks(cx: &SourceCx<'_>, dir: &Path, module: &str) -> Vec<DiscoveredTask> 
 /// turbo's name of the native package in `dir` (the crate's or the project's
 /// name), when the root `turbo.json` turns its kind on and `dir` has no
 /// `package.json`.
-pub fn package_name(root: &Path, dir: &Path) -> Option<String> {
+pub fn package_name(
+    model: &turborepo_trace_core::repo::Model,
+    root: &Path,
+    dir: &Path,
+) -> Option<String> {
     if fsx::is_file(&dir.join("package.json")) {
         return None;
     }
-    let f = flags(root);
+    let f = flags(model, root);
     f.cargo
         .then(|| crate_at(root, dir))
         .flatten()
@@ -564,12 +564,10 @@ impl TaskSource for Native {
         "native"
     }
 
-    /// None: discovery lists no directory. What it reads (the root
-    /// `turbo.json`, the package's manifest) and the paths it finds missing
-    /// (`src/main.rs`, `src/bin`) are its observations, so a change to them
-    /// discovers the package's tasks again; without the future flags it
-    /// observes nothing beyond the root `turbo.json`, which the
-    /// `turbo.json` source reads too.
+    /// None: discovery lists no directory. What it reads (the package's
+    /// manifest) and the paths it finds missing (`src/main.rs`, `src/bin`) are
+    /// its observations, so a change to them discovers the package's tasks
+    /// again. The root `turbo.json` is observed by the `turbo.json` source.
     fn config_file_names(&self) -> &'static [&'static str] {
         &[]
     }
@@ -579,7 +577,7 @@ impl TaskSource for Native {
         if fsx::is_file(&dir.join("package.json")) && dir != root {
             return Vec::new();
         }
-        let f = flags(root);
+        let f = flags(&cx.workspace.model, root);
         if !(f.cargo || f.python || f.go) {
             return Vec::new();
         }
