@@ -23,7 +23,7 @@ use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_METADATA_FILE_BYTES, PathError,
     read_regular_file_bounded,
 };
-use turborepo_trace_core::{Language, Span};
+use turborepo_trace_core::{Base, Language, Span};
 use turborepo_trace_lang_js::{Import, Imports, JsLanguage, imports};
 
 #[derive(Debug, Default)]
@@ -178,6 +178,7 @@ pub fn parse_ast(
 struct TracedImport {
     specifier: String,
     span: Span,
+    base: Base,
 }
 
 fn import_matches(import_type: ImportTraceType, import: &Import<'_>) -> bool {
@@ -201,6 +202,7 @@ fn import_specifiers(
             import.specifier.as_literal().map(|specifier| TracedImport {
                 specifier: specifier.to_owned(),
                 span: import.specifier_span,
+                base: import.base,
             })
         })
         .collect()
@@ -425,6 +427,7 @@ impl Tracer {
         file_path: &AbsoluteSystemPath,
         import_type: ImportTraceType,
         include_ast: bool,
+        cwd: &AbsoluteSystemPath,
     ) -> Option<(Vec<AbsoluteSystemPathBuf>, SeenFile)> {
         // Every candidate the reverse trace enumerates is read here, so the read
         // runs off the async runtime and refuses anything the open did not land
@@ -458,15 +461,31 @@ impl Tracer {
         for TracedImport {
             specifier: import,
             span,
+            base,
         } in &imports
         {
             debug!("processing {} in {}", import, file_path);
-            let Some(file_dir) = file_path.parent() else {
-                errors.push(TraceError::RootFile(file_path.to_owned()));
-                continue;
+            let resolve_dir = match base {
+                Base::FileDir => {
+                    let Some(file_dir) = file_path.parent() else {
+                        errors.push(TraceError::RootFile(file_path.to_owned()));
+                        continue;
+                    };
+                    file_dir
+                }
+                Base::Cwd | Base::ProjectRoot => cwd,
+                _ => {
+                    debug!(
+                        "skipping {} in {} with anchor {:?}",
+                        import, file_path, base
+                    );
+                    continue;
+                }
             };
-            match resolve_traced_import(&|specifier| resolver.resolve(file_dir, specifier), import)
-            {
+            match resolve_traced_import(
+                &|specifier| resolver.resolve(resolve_dir, specifier),
+                import,
+            ) {
                 TracedImportOutcome::File(path) => files.push(path),
                 TracedImportOutcome::Builtin => {}
                 TracedImportOutcome::InvalidPath(err) => errors.push(TraceError::PathError(err)),
@@ -521,6 +540,7 @@ impl Tracer {
             &file_path,
             self.import_type,
             self.include_ast,
+            &self.cwd,
         )
         .await
         else {
@@ -721,6 +741,7 @@ impl Tracer {
                     &file,
                     shared_self.import_type,
                     shared_self.include_ast,
+                    &shared_self.cwd,
                 )
                 .await
                 else {
@@ -882,6 +903,28 @@ mod tests {
             !found.iter().any(|p| p.contains("node_modules")),
             "{found:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn anchored_literals_are_not_resolved_as_plain_specifiers() {
+        let (_tmp, root, dir) = temp_root();
+        write(
+            &dir,
+            "node_modules/dep/package.json",
+            "{\"name\":\"dep\",\"main\":\"index.js\"}\n",
+        );
+        write(&dir, "node_modules/dep/index.js", "module.exports = 1;\n");
+        let entry = write(&dir, "index.js", "require.resolve('dep', {});\n");
+        let target = write(&dir, "target.ts", "export const value = 1;\n");
+
+        let tracer = Tracer::new(root.clone(), vec![entry], None);
+        let traced = tracer.trace(None).await;
+        assert!(traced.errors.is_empty(), "{:?}", traced.errors);
+        assert_eq!(paths(&traced).len(), 1, "{:?}", paths(&traced));
+
+        let tracer = Tracer::new(root, vec![target], None);
+        let dependents = tracer.reverse_trace().await;
+        assert!(dependents.errors.is_empty(), "{:?}", dependents.errors);
     }
 
     #[tokio::test]
