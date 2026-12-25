@@ -114,24 +114,25 @@ fn apply_task(def: &TurboTask, pkg_dir: &Path, nested: &[PathBuf], spec: &mut Ta
         || def.default_jit_inputs
     {
         let mut declared = TaskSpec::default();
-        if def.default_inputs || def.default_jit_inputs {
-            declared.membership(pkg_dir.to_path_buf(), "**", "turbo inputs $TURBO_DEFAULT$");
-        }
-        let mut positives = Vec::new();
-        let mut negatives = Vec::new();
-        for i in def.inputs.iter().chain(&def.jit_inputs) {
-            if i.starts_with('!') {
-                negatives.push(i);
-            } else {
-                positives.push(i);
+        let apply_inputs = |patterns: &[String], default: bool, out: &mut TaskSpec| {
+            if default {
+                out.membership(pkg_dir.to_path_buf(), "**", "turbo inputs $TURBO_DEFAULT$");
             }
-        }
-        for i in positives {
-            add_resolved_glob(pkg_dir, i, "turbo inputs", &mut declared);
-        }
-        for i in negatives {
-            add_resolved_glob(pkg_dir, i, "turbo inputs", &mut declared);
-        }
+            let (negatives, positives): (Vec<&String>, Vec<&String>) =
+                patterns.iter().partition(|p| p.starts_with('!'));
+            for i in positives {
+                add_resolved_glob(pkg_dir, i, "turbo inputs", out);
+            }
+            for i in negatives {
+                add_resolved_glob(pkg_dir, i, "turbo inputs", out);
+            }
+        };
+        apply_inputs(&def.inputs, def.default_inputs, &mut declared);
+        // Turbo hashes startup inputs and JIT inputs independently and unions
+        // the files they select, so a JIT exclusion cannot narrow startup inputs.
+        let mut jit = TaskSpec::default();
+        apply_inputs(&def.jit_inputs, def.default_jit_inputs, &mut jit);
+        declared.merge(jit);
         for m in &mut declared.memberships {
             m.reason = "turbo inputs".into();
             m.data = true;
@@ -312,6 +313,8 @@ impl TaskSource for Turbo {
         for file in &config.files {
             if fsx::is_file(file) {
                 turborepo_trace_core::record::read(file);
+            } else {
+                turborepo_trace_core::record::missing(file);
             }
         }
         for dir in [&ws.root, &pkg.dir] {

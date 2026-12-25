@@ -34,7 +34,7 @@ struct Scope {
 #[derive(Debug, Default)]
 pub struct DiskModel {
     scopes: BTreeMap<String, Vec<Scope>>,
-    loaders: Mutex<HashMap<PathBuf, Result<Arc<LoaderState>, String>>>,
+    loaders: Mutex<HashMap<(PathBuf, Option<String>), Result<Arc<LoaderState>, String>>>,
     packages: Mutex<HashMap<PackageKey, TurboConfig>>,
     roots: Mutex<HashMap<PathBuf, TurboRoot>>,
     microfrontends: Mutex<HashMap<(PathBuf, PathBuf), MicrofrontendsConfig>>,
@@ -59,10 +59,11 @@ impl std::fmt::Debug for LoaderState {
     }
 }
 
-fn is_javascript_scope(s: &Scope) -> bool {
+fn scope_toolchain(s: &Scope) -> Option<&str> {
     s.qualified
         .as_deref()
-        .is_some_and(|q| q.starts_with("javascript:"))
+        .and_then(|q| q.split_once(':'))
+        .map(|(toolchain, _)| toolchain)
 }
 
 impl DiskModel {
@@ -164,15 +165,17 @@ impl DiskModel {
     }
 
     fn loader_for(&self, root: &Path, extra: Option<&Scope>) -> Result<Arc<LoaderState>, String> {
+        let preferred = extra.and_then(scope_toolchain).map(str::to_owned);
+        let key = (root.to_path_buf(), preferred);
         let mut loaders = self.loaders.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(Ok(state)) = loaders.get(root)
+        if let Some(Ok(state)) = loaders.get(&key)
             && extra.is_none_or(|s| state.covered.contains(&s.rel))
         {
             return Ok(Arc::clone(state));
         }
         let state = self.build_loader(root, extra).map(Arc::new);
         if state.is_ok() {
-            loaders.insert(root.to_path_buf(), state.clone());
+            loaders.insert(key, state.clone());
         }
         state
     }
@@ -184,6 +187,7 @@ impl DiskModel {
         let abs_root_turbo = AbsoluteSystemPathBuf::try_from(root_turbo.as_path())
             .map_err(|e| format!("root turbo.json {}: {e}", root_turbo.display()))?;
 
+        let preferred = extra.and_then(scope_toolchain).unwrap_or("javascript");
         let mut dirs: BTreeMap<PackageName, AnchoredSystemPathBuf> = BTreeMap::new();
         let mut covered = BTreeSet::new();
         let add_scope = |s: &Scope, dirs: &mut BTreeMap<PackageName, AnchoredSystemPathBuf>| {
@@ -195,15 +199,12 @@ impl DiskModel {
                 .or_insert_with(|| anchored.clone());
             if s.bare != "//" {
                 let bare = PackageName::from(s.bare.as_str());
-                if bare != s.identity {
-                    // Bare selectors in JavaScript configs resolve in the declaring
-                    // JavaScript toolchain; a same-named native package must not
-                    // shadow it in the shared loader.
-                    if is_javascript_scope(s) {
-                        dirs.insert(bare, anchored.clone());
-                    } else {
-                        dirs.entry(bare).or_insert_with(|| anchored.clone());
-                    }
+                if bare != s.identity
+                    && (scope_toolchain(s) == Some(preferred) || !dirs.contains_key(&bare))
+                {
+                    // Bare extends selectors resolve in the declaring toolchain;
+                    // another toolchain's same-named package must not shadow it.
+                    dirs.insert(bare, anchored.clone());
                 }
             }
             if let Some(q) = &s.qualified {
@@ -643,13 +644,24 @@ impl DiskModel {
             Ok(chain) => chain,
             Err(e) => {
                 let mut files = root_files;
-                // Chain resolution may have read extended configs in other
-                // packages before failing; keep all covered package configs as
-                // observations so a repair invalidates the cached error.
+                // Chain resolution may have read or probed extended configs in
+                // other packages before failing; keep every covered package's
+                // config probes as observations so creating or repairing one
+                // invalidates the cached error.
+                let mut probe = |rel: &str| {
+                    let dir = if rel == "." || rel.is_empty() {
+                        root.to_path_buf()
+                    } else {
+                        root.join(rel)
+                    };
+                    for name in ["turbo.json", "turbo.jsonc"] {
+                        files.push(dir.join(name));
+                    }
+                };
                 for rel in &state.covered {
-                    files.extend(package_config_candidates(root, rel));
+                    probe(rel);
                 }
-                files.extend(package_config_candidates(root, query.rel));
+                probe(query.rel);
                 files.sort();
                 files.dedup();
                 return TurboConfig {
