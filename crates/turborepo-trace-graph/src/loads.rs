@@ -571,7 +571,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     }
                 }
             }
-            let (seeds, _) = self.seeds(changes, opts.after_change, filter);
+            let (seeds, _) = self.seeds(changes, opts.after_change, filter, None);
             let seed_nodes: Vec<NodeId> = seeds.iter().map(|s| s.0).collect();
             let (_, changed) = self.load_reach_up(&seed_nodes, filter);
             for &n in &changed {

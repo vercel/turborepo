@@ -356,7 +356,7 @@ mod replay;
 use std::sync::Arc;
 
 use super::{
-    bind::{Importer, Select, World, bind},
+    bind::{Importer, Reads, Select, World, bind},
     facts::FileFacts,
 };
 
@@ -500,11 +500,11 @@ impl World for Repo {
 
 const LOADS: Select = Select {
     loads: true,
-    reads: false,
+    reads: Reads::Off,
 };
 const ALL: Select = Select {
     loads: true,
-    reads: true,
+    reads: Reads::All,
 };
 
 fn routes_repo(extra: &[(&'static str, &'static str)]) -> Repo {

@@ -1703,7 +1703,7 @@ mod tests {
         for _ in 0..40 {
             body.push_str("bash c.sh\n");
         }
-        turborepo_trace_frameworks::fsx::with_contents(
+        turborepo_trace_core::fsx::with_contents(
             vec![
                 (wide, body.into_bytes()),
                 (child, b"cat notes.txt\n".to_vec()),
@@ -1739,7 +1739,7 @@ mod tests {
             files.push((root.join(format!("c{i}.sh")), b"echo ok\n".to_vec()));
         }
         files.push((wide, body.into_bytes()));
-        turborepo_trace_frameworks::fsx::with_contents(files, || {
+        turborepo_trace_core::fsx::with_contents(files, || {
             let out = recognize_at(&root, "bash wide.sh");
             assert!(
                 out.uncertainties

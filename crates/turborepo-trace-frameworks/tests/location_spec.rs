@@ -16,9 +16,9 @@ use std::{
     sync::Arc,
 };
 
-use turborepo_trace_core::DirCache;
+use turborepo_trace_core::{DirCache, fsx};
 use turborepo_trace_frameworks::{
-    FrameworkInputs, framework, fsx,
+    FrameworkInputs, framework,
     location::{ProjectSpec, Tree, verdict},
 };
 

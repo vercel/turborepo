@@ -537,10 +537,6 @@ mod test {
     use test_case::test_case;
     use tokio::sync::{broadcast, oneshot};
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_repository::{
-        discovery::{DiscoveryResponse, PackageDiscovery},
-        package_manager::PackageManager,
-    };
 
     use super::compare_versions;
     use crate::{
@@ -611,31 +607,6 @@ mod test {
             ),
             expected
         )
-    }
-
-    #[allow(dead_code)]
-    struct MockDiscovery;
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            Ok(DiscoveryResponse {
-                package_manager: PackageManager::Yarn,
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            self.discover_packages().await
-        }
     }
 
     // the windows runner starts a new thread to accept uds requests,

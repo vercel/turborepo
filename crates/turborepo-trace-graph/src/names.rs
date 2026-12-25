@@ -379,6 +379,90 @@ pub struct NameIndex {
 }
 
 impl NameIndex {
+    /// A name in a side-effect-free module can reach a test only through its
+    /// exports. Ask the barrel walk about all the first witnesses together:
+    /// only a test that observes **none** of those modules can use the reduced
+    /// index. Match again rather than dropping the test: a second naming file
+    /// may still select it. Keep all imports, including load-time effects in
+    /// dependencies of the pure modules.
+    pub fn without_unused<G: GraphView>(
+        &self,
+        engine: &Engine<'_, G>,
+        source: &dyn crate::barrel::ModuleSource,
+        results: &[NamedResult],
+        runtime: &NodeSet,
+        changes: &[Change],
+    ) -> Option<(NameIndex, NodeSet)> {
+        use crate::barrel::{self, Barrels, Candidate};
+        let g = engine.graph();
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        let mut deferred = Vec::new();
+        let mut excluded = NodeSet::new(g.node_count());
+        for r in results.iter().filter(|r| runtime.contains(r.entry)) {
+            let Some(&node) = r.witness.first() else {
+                continue;
+            };
+            if node == r.entry || !seen.insert(node) {
+                continue;
+            }
+            let path = g.path(node);
+            if let Some(exports) = source.pure_exports(path) {
+                excluded.insert(node);
+                deferred.push((node, candidates.len()));
+                candidates.push(Candidate {
+                    path: path.to_owned(),
+                    exports,
+                    ..Default::default()
+                });
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let b = Barrels::new(candidates, source);
+        let changes = crate::change::ChangeSet {
+            files: changes.to_vec(),
+            ..Default::default()
+        };
+        let report = barrel::resolve(
+            engine,
+            &b,
+            &changes,
+            &deferred,
+            runtime,
+            engine.options().traversal,
+            &mut NodeSet::new(g.node_count()),
+            &mut Vec::new(),
+        );
+        if report.unaffected.is_empty() {
+            return None;
+        }
+        let mut index = self.clone();
+        let keep = |r: &NameRef| !excluded.contains(r.node);
+        for map in [
+            &mut index.shapes,
+            &mut index.prefixes,
+            &mut index.locations,
+            &mut index.paths,
+        ] {
+            for refs in map.values_mut() {
+                refs.retain(keep);
+            }
+        }
+        for refs in index.patterns.values_mut() {
+            refs.retain(|p| keep(&p.at));
+        }
+        index.cwd_dirs.retain(|(r, ..)| keep(r));
+        index.everything.retain(keep);
+        index.cwd_users.retain(keep);
+        index.test_path_users.retain(keep);
+        Some((
+            index,
+            NodeSet::from_iter_in(g.node_count(), report.unaffected),
+        ))
+    }
+
     /// An empty index.
     pub fn new() -> Self {
         Self::default()

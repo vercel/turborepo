@@ -13,7 +13,9 @@ use turborepo_repository::{
     },
     package_graph::{PackageGraph, PackageName},
     package_json::PackageJson,
+    package_manager::PackageManager,
     relationships::{DependencyKind, Relationship},
+    test_support::StaticPackageDiscovery,
     toolchain::{
         DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
         DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
@@ -179,7 +181,7 @@ fn shared_api_graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
     runtime
         .block_on(
             PackageGraph::builder(root, PackageJson::default())
-                .with_package_discovery(super::MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
                 .with_lockfile(Some(Box::new(super::MockLockfile)))
                 .with_package_jsons(Some(package_jsons! { root, "api" => [] }))
                 .with_contributor(Arc::new(GoObservation { root: root.clone() }))

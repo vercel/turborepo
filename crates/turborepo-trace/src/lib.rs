@@ -26,6 +26,8 @@ mod affected;
 mod aliasdiff;
 mod api;
 mod barrel;
+#[cfg(feature = "rust")]
+mod cargodiff;
 mod configdiff;
 mod confignames;
 mod cycles;
@@ -58,9 +60,9 @@ mod xfile;
 
 pub use adapter::Packages;
 pub use api::{
-    AffectedRequest, AffectedTest, AffectedTests, CargoSelection, CargoTests, Changes, LintRequest,
-    Reason, Repo, RunnerSelection, UncoveredTask, WhyRequest, affected, affected_cargo_packages,
-    explain, lint, prefetch_requests, supported, why,
+    AffectedRequest, AffectedTest, AffectedTests, CargoSelection, CargoTests, Changes, Framework,
+    LintRequest, Reason, Repo, RunnerSelection, UncoveredTask, WhyRequest, affected,
+    affected_cargo_packages, explain, lint, prefetch_requests, supported, why,
 };
 pub use error::Error;
 pub use graph::evict_graph;

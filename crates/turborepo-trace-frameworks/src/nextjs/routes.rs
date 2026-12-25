@@ -22,8 +22,7 @@ use std::{
 };
 
 use serde::Serialize;
-
-use crate::fsx::PathFsx;
+use turborepo_trace_core::fsx::PathFsx;
 
 /// Default `pageExtensions`.
 pub const DEFAULT_PAGE_EXTS: &[&str] = &["tsx", "ts", "jsx", "js"];
@@ -456,7 +455,7 @@ fn rel_join(a: &str, b: &str) -> String {
 }
 
 fn list_dir(abs: &Path) -> Vec<(String, bool)> {
-    crate::fsx::read_dir(abs)
+    turborepo_trace_core::fsx::read_dir(abs)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|(p, d)| Some((p.file_name()?.to_str()?.to_string(), d)))
@@ -578,7 +577,7 @@ impl RouteTable {
             }
         }
         for (name, is_dir) in &entries {
-            if !*is_dir || crate::fsx::skip_dir(name) {
+            if !*is_dir || turborepo_trace_core::fsx::skip_dir(name) {
                 continue;
             }
             let child = rel_join(rel, name);
@@ -678,7 +677,7 @@ impl RouteTable {
         for (name, is_dir) in list_dir(&root.join(rel)) {
             let child = rel_join(rel, &name);
             if is_dir {
-                if crate::fsx::skip_dir(&name) {
+                if turborepo_trace_core::fsx::skip_dir(&name) {
                     continue;
                 }
                 let mut s = segs.clone();

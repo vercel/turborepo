@@ -920,6 +920,67 @@ fn test_extends_false_with_various_configs() {
     assert_eq!(all_dependencies(&engine), expected);
 }
 
+#[test]
+fn test_extends_false_description_and_env_mode_are_config() {
+    let repo_root_dir = TempDir::with_prefix("repo").unwrap();
+    let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
+    let package_graph = mock_package_graph(
+        &repo_root,
+        package_jsons! {
+            repo_root,
+            "app" => []
+        },
+    );
+
+    let turbo_jsons = vec![
+        (
+            PackageName::Root,
+            turbo_json(json!({
+                "tasks": {
+                    "build": { "outputs": ["dist/**"] },
+                    "lint": {}
+                }
+            })),
+        ),
+        (
+            PackageName::from("app"),
+            turbo_json(json!({
+                "extends": ["//"],
+                "tasks": {
+                    "build": {
+                        "extends": false,
+                        "description": "fresh build"
+                    },
+                    "lint": {
+                        "extends": false,
+                        "envMode": "loose"
+                    }
+                }
+            })),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let loader = TestTurboJsonLoader::new(turbo_jsons);
+    let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
+        .with_tasks(vec![
+            Spanned::new(TaskName::from("build")),
+            Spanned::new(TaskName::from("lint")),
+        ])
+        .with_workspaces(vec![PackageName::from("app")])
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        all_dependencies(&engine),
+        deps! {
+            "app#build" => ["___ROOT___"],
+            "app#lint" => ["___ROOT___"]
+        }
+    );
+}
+
 // Test add_all_tasks with excluded tasks - full engine build
 #[test]
 fn test_add_all_tasks_with_excluded_tasks_full_build() {

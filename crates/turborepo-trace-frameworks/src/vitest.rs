@@ -34,7 +34,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{
+    UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{ConfigObj, ConfigVal, FunctionShape, merge_deep},
@@ -46,8 +49,6 @@ use crate::{
         Item, ModuleResolver, Reader, common_test_inputs, config_values, drop_runner_files,
         is_path_request, module_target,
     },
-    fsx,
-    fsx::PathFsx,
     inputs::{
         Alias, AliasMatcher, EdgeKind, FrameworkInputs, FrameworkUncertainty, GlobalInputs,
         InputRef, InputRole, MockPolicy, Project, ResolutionOverrides, SnapshotPolicy,
