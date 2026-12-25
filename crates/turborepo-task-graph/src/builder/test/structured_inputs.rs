@@ -5,7 +5,7 @@ use super::*;
 fn engine_with_root_and_app_config(
     root_config: serde_json::Value,
     app_config: serde_json::Value,
-) -> Result<Engine<Built, TaskDefinition>, BuilderError> {
+) -> Result<TaskGraph<Built, TaskDefinition>, BuilderError> {
     let repo_root_dir = TempDir::new().unwrap();
     let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_dir.path()).unwrap();
     let package_graph = mock_package_graph(&repo_root, package_jsons! { repo_root, "app" => [] });
