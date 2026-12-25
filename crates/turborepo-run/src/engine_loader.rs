@@ -13,6 +13,10 @@ impl<'a> EngineTurboJsonLoader<'a> {
         Self(loader)
     }
 
+    #[expect(
+        clippy::result_large_err,
+        reason = "engine loader returns turborepo-task-graph's builder error"
+    )]
     pub fn load(&self, package: &PackageName) -> Result<&'a TurboJson, BuilderError> {
         self.0
             .load(package)

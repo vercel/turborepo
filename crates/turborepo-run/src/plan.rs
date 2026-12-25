@@ -845,11 +845,10 @@ fn map_scope_error(
 ) -> Error {
     match error {
         ResolutionError::NoPackagesMatchedWithName(name) => {
-            disabled_ecosystem_error(repo_root, future_flags, &name).unwrap_or(Error::Scope(
-                ResolutionError::NoPackagesMatchedWithName(name),
-            ))
+            disabled_ecosystem_error(repo_root, future_flags, &name)
+                .unwrap_or_else(|| Error::from(ResolutionError::NoPackagesMatchedWithName(name)))
         }
-        error => Error::Scope(error),
+        error => Error::from(error),
     }
 }
 
@@ -859,7 +858,7 @@ fn map_task_filter_error(
     error: turborepo_task_filter::Error,
 ) -> Error {
     match error {
-        turborepo_task_filter::Error::Scm(error) => Error::Scm(error),
+        turborepo_task_filter::Error::Scm(error) => Error::from(error),
         turborepo_task_filter::Error::Scope(error) => {
             map_scope_error(repo_root, future_flags, *error)
         }
@@ -1520,7 +1519,7 @@ impl<'a> TaskPlanner<'a> {
         };
         let task_io_environment =
             project_task_io_environment(pkg_dep_graph.task_io_env_vars_by_domain(), environment)
-                .map_err(Error::Env)?;
+                .map_err(Error::from)?;
         let mut builder = EngineBuilder::new(
             self.repo_root,
             pkg_dep_graph,
