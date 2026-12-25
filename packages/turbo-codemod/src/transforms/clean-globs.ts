@@ -68,6 +68,12 @@ function migrateConfig(config: SchemaV1) {
     taskDef.outputs = taskDef.outputs?.map(mapGlob);
   }
 
+  // globalDependencies is a glob list too, so the same invalid patterns can
+  // appear at the root of the config.
+  if (config.globalDependencies) {
+    config.globalDependencies = config.globalDependencies.map(mapGlob);
+  }
+
   return config;
 }
 
