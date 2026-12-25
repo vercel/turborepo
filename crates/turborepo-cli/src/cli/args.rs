@@ -872,28 +872,17 @@ impl Args {
     }
 
     pub fn track(&self, tel: &GenericEventBuilder) {
+        self.track_root_config_flags(tel);
+
         // track usage only
         track_usage!(tel, self.skip_infer, |val| val);
-        track_usage!(tel, self.no_update_notifier, |val| val);
         track_usage!(tel, self.color, |val| val);
         track_usage!(tel, self.no_color, |val| val);
-        track_usage!(tel, self.preflight, |val| val);
-        track_usage!(tel, &self.login, Option::is_some);
         track_usage!(tel, &self.cwd, Option::is_some);
         track_usage!(tel, &self.heap, Option::is_some);
-        track_usage!(tel, &self.team, Option::is_some);
-        track_usage!(tel, &self.token, Option::is_some);
         track_usage!(tel, &self.trace, Option::is_some);
-        track_usage!(tel, &self.api, Option::is_some);
 
         // track values
-        if let Some(remote_cache_timeout) = self.remote_cache_timeout {
-            tel.track_arg_value(
-                "remote-cache-timeout",
-                remote_cache_timeout,
-                turborepo_telemetry::events::EventType::NonSensitive,
-            );
-        }
         if self.verbosity.v > 0 {
             tel.track_arg_value(
                 "v",
@@ -1809,21 +1798,13 @@ impl RunArgs {
     pub fn track(&self, telemetry: &CommandEventBuilder) {
         // default to true
         track_usage!(telemetry, self.no_cache, |val| val);
-        track_usage!(telemetry, self.remote_only().unwrap_or_default(), |val| val);
-        track_usage!(telemetry, &self.force, Option::is_some);
         track_usage!(telemetry, self.daemon, |val| val);
         track_usage!(telemetry, self.no_daemon, |val| val);
         track_usage!(telemetry, self.parallel, |val| val);
-        track_usage!(
-            telemetry,
-            self.remote_cache_read_only().unwrap_or_default(),
-            |val| val
-        );
 
         // default to None
         track_usage!(telemetry, &self.profile, Option::is_some);
         track_usage!(telemetry, &self.anon_profile, Option::is_some);
-        track_usage!(telemetry, &self.summarize, Option::is_some);
 
         // track values
         if let Some(dry_run) = &self.dry_run {
