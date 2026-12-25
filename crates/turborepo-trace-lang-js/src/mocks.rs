@@ -46,9 +46,12 @@ pub enum MockRole {
     /// Undoes a replacement (`jest.unmock`, `jest.dontMock`, `vi.unmock`,
     /// `vi.doUnmock`).
     Unmock,
-    /// Switches automocking of every module for the file
+    /// Turns automocking of every module on for the file
     /// (`jest.enableAutomock`).
     Automock,
+    /// Turns automocking of every module off for the file
+    /// (`jest.disableAutomock`).
+    AutomockOff,
     /// Clears the module registry. Registered replacements stay
     /// (`jest.resetModules`, `jest.isolateModules`, `vi.resetModules`).
     Registry,
@@ -97,7 +100,7 @@ pub const MOCK_APIS: &[MockApi] = &[
     api("jest", "jest", "deepUnmock", MockRole::Unmock),
     api("jest", "jest", "unstable_unmockModule", MockRole::Unmock),
     api("jest", "jest", "enableAutomock", MockRole::Automock),
-    api("jest", "jest", "disableAutomock", MockRole::Automock),
+    api("jest", "jest", "disableAutomock", MockRole::AutomockOff),
     api("jest", "jest", "resetModules", MockRole::Registry),
     api("jest", "jest", "isolateModules", MockRole::Registry),
     api("jest", "jest", "isolateModulesAsync", MockRole::Registry),
@@ -116,6 +119,38 @@ pub const MOCK_APIS: &[MockApi] = &[
     api("vitest", "vitest", "doUnmock", MockRole::Unmock),
     api("vitest", "vitest", "resetModules", MockRole::Registry),
 ];
+
+impl MockApi {
+    /// Whether the first argument is a module request (`jest.mock('./a')`,
+    /// `jest.unmock('./a')`, ...). The automock and registry calls take no
+    /// module.
+    pub fn takes_module(&self) -> bool {
+        !matches!(
+            self.role,
+            MockRole::Automock | MockRole::AutomockOff | MockRole::Registry
+        )
+    }
+}
+
+/// The table row for a call on `object` named `method`, if any.
+pub fn find_api(object: &str, method: &str) -> Option<&'static MockApi> {
+    MOCK_APIS
+        .iter()
+        .find(|a| a.object == object && a.method == method)
+}
+
+/// Whether `object` is one of the runner objects of [`MOCK_APIS`].
+pub fn is_object(object: &[u8]) -> bool {
+    MOCK_APIS.iter().any(|a| a.object.as_bytes() == object)
+}
+
+/// Whether `method` is an API of [`MOCK_APIS`] whose first argument is a
+/// module request.
+pub fn takes_module(method: &[u8]) -> bool {
+    MOCK_APIS
+        .iter()
+        .any(|a| a.method.as_bytes() == method && a.takes_module())
+}
 
 /// Method names that are not ordinary words: used on any receiver, as a value
 /// or in a way [`scan`] cannot read as a call of [`MOCK_APIS`], they still
@@ -438,7 +473,7 @@ fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
         .and_then(|raw| decode(raw, EscapeRules::JS).ok());
     let Some(method) = method else {
         // `jest[name]` and `jest[obj.method]` are not a known API.
-        return if is_runner(toks[i].text(src)) {
+        return if is_object(toks[i].text(src)) {
             Bracket::Hazard
         } else {
             Bracket::No
@@ -463,14 +498,10 @@ fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
         }
         return Bracket::No;
     }
-    if is_runner(toks[i].text(src)) && call_paren(toks, j + 3).is_some() {
+    if is_object(toks[i].text(src)) && call_paren(toks, j + 3).is_some() {
         return Bracket::Hazard;
     }
     Bracket::No
-}
-
-fn is_runner(name: &[u8]) -> bool {
-    matches!(name, b"jest" | b"vi" | b"vitest")
 }
 
 /// The index of the `(` that opens the arguments of a call whose callee ends at

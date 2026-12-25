@@ -24,7 +24,9 @@ fn recognize_with(
 ) -> (Recognition, TaskSpec, Duration) {
     let dir = std::env::temp_dir();
     let cmd = shell::parse(script, &dir, &env).commands.remove(0);
+    let __ws_25 = turborepo_trace_tasks::sources::Workspace::from_roots(&dir, Vec::<String>::new());
     let cx = RecognizeCx {
+        workspace: &__ws_25,
         repo_root: &dir,
         package_root: &dir,
         env: &env,
@@ -95,7 +97,9 @@ fn exhausted_written_paths_cover_the_whole_repository() {
     }
     script.push_str(" /app/packages/shared/data.json");
     let cmd = shell::parse(&script, &app, &env).commands.remove(0);
+    let __ws_95 = turborepo_trace_tasks::sources::Workspace::from_roots(repo, Vec::<String>::new());
     let cx = RecognizeCx {
+        workspace: &__ws_95,
         repo_root: repo,
         package_root: &app,
         env: &env,

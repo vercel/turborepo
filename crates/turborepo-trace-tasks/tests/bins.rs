@@ -6,13 +6,15 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::{
     fmt::Write,
     path::{Path, PathBuf},
 };
 
 use turborepo_trace_tasks::{
-    Options, Task, TaskSet, discover, registry::Recognition, sources::Workspace, spec::EntryLang,
+    Options, Task, TaskSet, discover, registry::Recognition, spec::EntryLang,
 };
 
 fn root(name: &str) -> PathBuf {
@@ -65,7 +67,7 @@ fn has_membership_in(t: &Task, root: &Path, dir: &str) -> bool {
 #[test]
 fn linked() {
     let root = root("linked");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     insta::assert_snapshot!("linked", dump(&root, &set));
 
@@ -170,7 +172,7 @@ fn linked() {
 fn unlinked() {
     let root = root("unlinked");
     assert!(!root.join("node_modules").exists());
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     insta::assert_snapshot!("unlinked", dump(&root, &set));
 

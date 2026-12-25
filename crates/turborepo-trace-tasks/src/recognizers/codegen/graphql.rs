@@ -495,7 +495,9 @@ mod tests {
             .commands
             .remove(0);
         let budget = Budget::new();
+        let __ws_497 = crate::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_497,
             repo_root: &root,
             package_root: &root,
             env: &env,

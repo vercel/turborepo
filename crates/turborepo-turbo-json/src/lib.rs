@@ -52,7 +52,7 @@ pub use raw::{
 };
 pub use resolver::{
     AmbiguousExtends, ChainError, ChainLoader, ConfigResolver, CyclicExtends,
-    MissingTurboJsonExtends, resolve_extends,
+    MissingTurboJsonExtends, TaskLookup, resolve_extends,
 };
 pub use setup::{
     AdditionalTool, AdditionalToolSource, ArtifactFormat, ArtifactPlatform, BUILTIN_REGISTRY,

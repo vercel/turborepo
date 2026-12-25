@@ -33,9 +33,6 @@ use crate::{
 };
 
 mod definitions;
-mod inheritance;
-
-pub use inheritance::{TaskInheritanceResolver, ValidationMode};
 
 /// Internal construction outcome: the built engine, the distinct owners of
 /// inventory-only scopes whose task metadata construction consulted, and
@@ -310,11 +307,18 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let mut traversal_queue = VecDeque::with_capacity(1);
         let tasks: Vec<Spanned<TaskName<'static>>> = if self.add_all_tasks {
             let mut tasks_set = HashSet::new();
+            let task_resolver = ConfigResolver::new(
+                ChainLoaderAdapter(turbo_json_loader),
+                self.validator.clone(),
+            )
+            .with_package_graph(package_graph);
 
             // Collect tasks from root and its extends chain
-            let root_tasks = TaskInheritanceResolver::new(turbo_json_loader)
-                .with_graph(package_graph)
-                .resolve(&PackageName::Root)?;
+            let root_tasks = if self.should_validate_engine {
+                task_resolver.task_names(&PackageName::Root, &HashSet::new())?
+            } else {
+                task_resolver.task_names_unvalidated(&PackageName::Root, &HashSet::new())?
+            };
             tasks_set.extend(root_tasks);
 
             // Collect tasks from each workspace and its extends chain.
@@ -337,10 +341,11 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     } else {
                         HashSet::new()
                     };
-                let workspace_tasks = TaskInheritanceResolver::new(turbo_json_loader)
-                    .with_graph(package_graph)
-                    .with_implicit_tasks(implicit_tasks)
-                    .resolve(workspace)?;
+                let workspace_tasks = if self.should_validate_engine {
+                    task_resolver.task_names(workspace, &implicit_tasks)?
+                } else {
+                    task_resolver.task_names_unvalidated(workspace, &implicit_tasks)?
+                };
                 tasks_set.extend(workspace_tasks);
             }
 

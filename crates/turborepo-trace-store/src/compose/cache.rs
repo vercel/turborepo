@@ -375,6 +375,12 @@ mod tests {
             root: r.clone(),
             out: Some(out.clone()),
             threads: 2,
+            members: crate::workspace::Members(std::sync::Arc::new(
+                crate::workspace::ListedMembers {
+                    js: turborepo_trace_testkit::declared_workspace_dirs(&r),
+                    cargo: None,
+                },
+            )),
             ..Default::default()
         };
         let langs: Vec<Arc<dyn Language>> = vec![Arc::new(turborepo_trace_lang_js::JsLanguage)];

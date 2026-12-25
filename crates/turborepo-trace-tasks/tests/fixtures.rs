@@ -6,6 +6,8 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::{
     collections::BTreeMap,
     fmt::Write,
@@ -55,7 +57,10 @@ fn family(name: &str) -> String {
         let parsed = shell::parse(line, &root, &env);
         let mut spec = TaskSpec::default();
         spec.uncertainties.extend(parsed.uncertainties.clone());
+        let __ws_56 =
+            turborepo_trace_tasks::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_56,
             repo_root: &root,
             package_root: &pkg.dir,
             env: &env,
@@ -106,7 +111,7 @@ family_test!(fs);
 #[test]
 fn turbo_monorepo() {
     let root = fixtures().join("turbo-monorepo");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     assert_eq!(
         ws.packages
             .iter()

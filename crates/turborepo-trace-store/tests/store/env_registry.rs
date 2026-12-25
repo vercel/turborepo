@@ -28,6 +28,7 @@ fn graph(r: &Path) -> Graph {
     let out = r.join(".turbotrace");
     let opts = GraphOptions {
         root: r.to_path_buf(),
+        members: crate::support::members(r),
         out: Some(out.clone()),
         threads: 2,
         ..Default::default()

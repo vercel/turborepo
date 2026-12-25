@@ -6,6 +6,8 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::{
     fmt::Write,
     path::{Path, PathBuf},
@@ -71,7 +73,7 @@ fn deps_of(set: &TaskSet, id: &str) -> Vec<String> {
 #[test]
 fn nx_workspace() {
     let root = fixture("nx");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     insta::assert_snapshot!("nx", render(&set, &root, &["nx", "task"]));
     assert_eq!(
@@ -221,7 +223,7 @@ fn tox_and_nox() {
 #[test]
 fn cargo_aliases() {
     let root = fixture("cargo");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     insta::assert_snapshot!("cargo", render(&set, &root, &["cargo", "task"]));
     let x = set.get(&"cargo:.:xtask".parse().unwrap()).unwrap();
@@ -248,7 +250,7 @@ fn cargo_aliases() {
 #[test]
 fn github_actions() {
     let root = fixture("gha");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     insta::assert_snapshot!("gha", render(&set, &root, &["gha"]));
     let ci = ".github/workflows/ci.yml";

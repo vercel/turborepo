@@ -254,6 +254,21 @@ fn mocks_use_everything() {
 }
 
 #[test]
+fn every_module_mock_api_records_its_specifier() {
+    for api in crate::mocks::MOCK_APIS.iter().filter(|a| a.takes_module()) {
+        let src = format!("{}['{}']('./x');\n", api.object, api.method);
+        let s = ts(&src);
+        assert_eq!(s.mocked, ["./x"], "{}", api.method);
+        assert!(!s.uses_all, "{}", api.method);
+    }
+    for api in crate::mocks::MOCK_APIS.iter().filter(|a| !a.takes_module()) {
+        let src = format!("{}.{}('./x');\n", api.object, api.method);
+        let s = ts(&src);
+        assert!(s.mocked.is_empty(), "{}", api.method);
+    }
+}
+
+#[test]
 fn escaped_specifiers_are_not_listed() {
     let s = ts("import { a } from './\\x61';\n");
     assert!(s.uses.is_empty());

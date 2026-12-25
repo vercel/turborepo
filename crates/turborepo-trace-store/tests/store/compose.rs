@@ -108,6 +108,7 @@ fn lodash(r: &Path, version: &str, integrity: &str) {
 fn opts(root: &Path, out: &Path, externals: Externals) -> GraphOptions {
     GraphOptions {
         root: root.to_path_buf(),
+        members: crate::support::members(root),
         out: Some(out.to_path_buf()),
         externals,
         threads: 2,

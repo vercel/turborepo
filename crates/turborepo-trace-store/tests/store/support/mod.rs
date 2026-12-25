@@ -38,3 +38,16 @@ impl Rng {
         }
     }
 }
+
+use std::path::Path;
+
+/// The JavaScript workspace members a fixture declares, as the host supplies
+/// them to a build.
+pub fn members(root: &Path) -> turborepo_trace_store::workspace::Members {
+    turborepo_trace_store::workspace::Members(std::sync::Arc::new(
+        turborepo_trace_store::workspace::ListedMembers {
+            js: turborepo_trace_testkit::declared_workspace_dirs(root),
+            cargo: None,
+        },
+    ))
+}

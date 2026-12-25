@@ -1,7 +1,3 @@
-// Run orchestration returns rich, shared errors through 28 production methods.
-// Narrow annotations would duplicate this API-wide decision; revisit error
-// layout separately before changing its size or introducing allocations.
-#![allow(clippy::result_large_err)]
 pub mod affected_tests;
 pub mod boundaries;
 pub mod builder;
@@ -81,7 +77,9 @@ use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
 use turborepo_types::{TaskDefinition, UIMode};
 use turborepo_ui::TerminalSink;
 
-pub use crate::error::Error;
+pub use crate::error::{
+    CacheError, ConfigurationError, Error, ExecutionError, GraphError, IoError, RepositoryError,
+};
 use crate::opts::{Opts, RemoteCacheDisabledReason};
 
 /// Whether the `• turbo <version>` line should be shown. Disabled in CI and

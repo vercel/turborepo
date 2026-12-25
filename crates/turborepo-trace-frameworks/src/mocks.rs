@@ -704,7 +704,7 @@ pub fn mock_inputs(
         }
         let open = match (&c.request, c.api.role) {
             (_, MockRole::Registry) => None,
-            (_, MockRole::Automock) => Some((format!("{name}()"), c.line)),
+            (_, MockRole::Automock | MockRole::AutomockOff) => Some((format!("{name}()"), c.line)),
             (Some(r), MockRole::Replace | MockRole::ReplaceLate) => match c.arg {
                 MockArg::Factory => {
                     if replaces

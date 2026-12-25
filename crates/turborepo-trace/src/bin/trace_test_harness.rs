@@ -376,9 +376,79 @@ pub mod graph {
             Self {
                 root: c.root,
                 graph: c.graph,
-                members: Default::default(),
+                members: fixture_members(),
             }
         }
+    }
+
+    /// The fixture repository's JavaScript workspace members, through
+    /// Turborepo's workspace globs. Test fixtures often declare pnpm
+    /// workspaces without a lockfile or `packageManager`; those are pnpm.
+    fn fixture_members() -> turborepo_trace_store::workspace::Members {
+        use turbopath::AbsoluteSystemPathBuf;
+        use turborepo_repository::{
+            bootstrap::javascript::JavaScriptWorkspace,
+            package_json::PackageJson,
+            package_manager::{PackageManager, PackageManagerFallback},
+            repo_files::RepoFiles,
+        };
+        use turborepo_trace_store::workspace::{Members, WorkspaceMembers};
+
+        #[derive(Debug)]
+        struct FixtureMembers;
+
+        impl WorkspaceMembers for FixtureMembers {
+            fn js_members(
+                &self,
+                root: &std::path::Path,
+                _files: &[String],
+                _cache: &turborepo_trace_store::smallfiles::SmallFiles,
+            ) -> Vec<String> {
+                let Ok(abs) = AbsoluteSystemPathBuf::try_from(root) else {
+                    return Vec::new();
+                };
+                let Ok(pj) = PackageJson::load(&abs.join_component("package.json")) else {
+                    return Vec::new();
+                };
+                let repo_files = RepoFiles::new();
+                let resolved = JavaScriptWorkspace::resolve(
+                    &abs,
+                    &pj,
+                    &repo_files,
+                    PackageManagerFallback::DetectOrNpm,
+                )
+                .ok();
+                let globs = resolved
+                    .as_ref()
+                    .and_then(|r| r.workspace_globs().cloned())
+                    .or_else(|| {
+                        root.join("pnpm-workspace.yaml")
+                            .is_file()
+                            .then(|| {
+                                PackageManager::Pnpm
+                                    .get_workspace_globs(&abs, &repo_files)
+                                    .ok()
+                            })
+                            .flatten()
+                    });
+                let Some(globs) = globs else {
+                    return Vec::new();
+                };
+                let Ok(files) = globs.get_package_jsons(&abs) else {
+                    return Vec::new();
+                };
+                files
+                    .filter_map(|p| {
+                        let dir = p.parent()?;
+                        let rel = dir.as_std_path().strip_prefix(root).ok()?;
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        (!rel.is_empty()).then_some(rel)
+                    })
+                    .collect()
+            }
+        }
+
+        Members(std::sync::Arc::new(FixtureMembers))
     }
 }
 pub mod langs {
