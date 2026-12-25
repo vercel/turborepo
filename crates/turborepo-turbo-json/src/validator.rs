@@ -92,9 +92,6 @@ impl Validator {
         package_name: &PackageName,
         turbo_json: &TurboJson,
     ) -> Vec<Error> {
-        if !self.validate {
-            return Vec::new();
-        }
         // Check if this is the root turbo.json based on its path.
         // This can happen when a workspace includes "." as a package. In that
         // case, the root turbo.json would be loaded for that package but should
