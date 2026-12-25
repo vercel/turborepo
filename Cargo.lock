@@ -8701,7 +8701,6 @@ dependencies = [
  "miette",
  "serde_json",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
  "tracing",
  "turbo-trace",
@@ -8728,11 +8727,18 @@ name = "turborepo-query-api"
 version = "0.1.0"
 dependencies = [
  "miette",
+ "serde_json",
  "thiserror 2.0.18",
  "turbopath",
+ "turborepo-boundaries",
+ "turborepo-env",
  "turborepo-repository",
  "turborepo-run-context",
+ "turborepo-scm",
+ "turborepo-scope",
  "turborepo-signals",
+ "turborepo-task-graph",
+ "turborepo-task-hash",
  "turborepo-types",
 ]
 

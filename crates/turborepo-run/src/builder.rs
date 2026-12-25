@@ -2558,7 +2558,7 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageInDisabledEcosystem { ref name, .. } if name == "api"
+            crate::plan::SelectionError::PackageInDisabledEcosystem { ref name, .. } if name == "api"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Go support has an opt-in hint")
@@ -2601,7 +2601,7 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageInDisabledEcosystem { ref name, .. } if name == "py-app"
+            crate::plan::SelectionError::PackageInDisabledEcosystem { ref name, .. } if name == "py-app"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Python support has an opt-in hint")

@@ -57,11 +57,7 @@ impl turborepo_query_api::QueryServer for TurboQueryServer {
                 + 'a,
         >,
     > {
-        Box::pin(async move {
-            turborepo_query::execute_query(run, query, variables_json)
-                .await
-                .map_err(Into::into)
-        })
+        Box::pin(async move { turborepo_query::execute_query(run, query, variables_json).await })
     }
 
     fn run_query_server(
@@ -69,11 +65,7 @@ impl turborepo_query_api::QueryServer for TurboQueryServer {
         run: Arc<dyn turborepo_query_api::QueryRun>,
         signal: turborepo_signals::SignalHandler,
     ) -> Pin<Box<dyn Future<Output = Result<(), turborepo_query_api::Error>> + Send + '_>> {
-        Box::pin(async move {
-            turborepo_query::run_query_server(run, signal)
-                .await
-                .map_err(Into::into)
-        })
+        Box::pin(async move { turborepo_query::run_query_server(run, signal).await })
     }
 }
 

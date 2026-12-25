@@ -405,6 +405,33 @@ pub(crate) fn selectors_require_complete_graph(selectors: &[TargetSelector]) -> 
     })
 }
 
+/// Why package selection could not be resolved.
+#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+pub(crate) enum SelectionError {
+    #[error(transparent)]
+    Resolution(Box<ResolutionError>),
+    #[error("No package found with name '{name}' in workspace")]
+    #[diagnostic(help("{help}"))]
+    PackageInDisabledEcosystem { name: String, help: String },
+}
+
+impl From<ResolutionError> for SelectionError {
+    fn from(error: ResolutionError) -> Self {
+        Self::Resolution(Box::new(error))
+    }
+}
+
+impl From<SelectionError> for Error {
+    fn from(error: SelectionError) -> Self {
+        match error {
+            SelectionError::Resolution(error) => Error::from(*error),
+            SelectionError::PackageInDisabledEcosystem { name, help } => {
+                Error::PackageInDisabledEcosystem { name, help }
+            }
+        }
+    }
+}
+
 /// Resolve the set of packages that should participate in this run.
 ///
 /// Starts with the result of scope resolution (which handles `--filter`
@@ -431,7 +458,7 @@ pub(crate) fn calculate_filtered_packages(
     scm: &SCM,
     root_turbo_json: &TurboJson,
     repo_files: &RepoFiles,
-) -> Result<FilteredPackages, Error> {
+) -> Result<FilteredPackages, SelectionError> {
     let change_detector = scope::change_detector(
         &opts.scope_opts,
         selection,
@@ -458,7 +485,7 @@ pub(crate) fn calculate_filtered_packages_with_change_detector<D: GitChangeDetec
     pkg_dep_graph: &PackageGraph,
     change_detector: D,
     root_turbo_json: &TurboJson,
-) -> Result<FilteredPackages, Error> {
+) -> Result<FilteredPackages, SelectionError> {
     let (mut filtered_pkgs, filter_mode) = scope::resolve_packages_with_change_detector(
         selection,
         repo_root,
@@ -842,13 +869,16 @@ fn map_scope_error(
     repo_root: &AbsoluteSystemPath,
     future_flags: &FutureFlags,
     error: ResolutionError,
-) -> Error {
+) -> SelectionError {
     match error {
         ResolutionError::NoPackagesMatchedWithName(name) => {
-            disabled_ecosystem_error(repo_root, future_flags, &name)
-                .unwrap_or_else(|| Error::from(ResolutionError::NoPackagesMatchedWithName(name)))
+            disabled_ecosystem_error(repo_root, future_flags, &name).unwrap_or_else(|| {
+                SelectionError::Resolution(Box::new(ResolutionError::NoPackagesMatchedWithName(
+                    name,
+                )))
+            })
         }
-        error => Error::from(error),
+        error => SelectionError::Resolution(Box::new(error)),
     }
 }
 
@@ -860,7 +890,7 @@ fn map_task_filter_error(
     match error {
         turborepo_task_filter::Error::Scm(error) => Error::from(error),
         turborepo_task_filter::Error::Scope(error) => {
-            map_scope_error(repo_root, future_flags, *error)
+            map_scope_error(repo_root, future_flags, *error).into()
         }
     }
 }
@@ -869,7 +899,7 @@ fn disabled_ecosystem_error(
     repo_root: &AbsoluteSystemPath,
     future_flags: &FutureFlags,
     name: &str,
-) -> Option<Error> {
+) -> Option<SelectionError> {
     let enabled = Registry::from_flags(future_flags);
     ecosystem_descriptors()
         .iter()
@@ -877,7 +907,7 @@ fn disabled_ecosystem_error(
             !enabled.is_enabled(&descriptor.id()) && descriptor.defines_root(repo_root)
         })
         .and_then(EcosystemDescriptor::disabled_package_help)
-        .map(|help| Error::PackageInDisabledEcosystem {
+        .map(|help| SelectionError::PackageInDisabledEcosystem {
             name: name.to_owned(),
             help,
         })
