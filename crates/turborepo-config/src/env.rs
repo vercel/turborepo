@@ -162,7 +162,7 @@ impl ConfigLayerSource for EnvVars<'_> {
         let no_update_notifier = env.bool("TURBO_NO_UPDATE_NOTIFIER")?;
         let daemon = env.bool("TURBO_DAEMON")?;
         let env_mode = env.parse::<EnvMode>("TURBO_ENV_MODE", "loose or strict")?;
-        let cache_dir = env.string("TURBO_CACHE_DIR")?.map(Into::into);
+        let cache_dir = env.non_empty_string("TURBO_CACHE_DIR")?.map(Into::into);
         let cache_max_age = env.non_empty_string("TURBO_CACHE_MAX_AGE")?;
         let cache_max_size = env.non_empty_string("TURBO_CACHE_MAX_SIZE")?;
         let root_turbo_json_path = env
@@ -493,11 +493,13 @@ mod test {
         env.insert("turbo_allow_no_turbo_json".into(), "".into());
         env.insert("turbo_tui_scrollback_length".into(), "".into());
         env.insert("turbo_concurrency".into(), "".into());
+        env.insert("turbo_cache_dir".into(), "".into());
         let layer = EnvVars::new(&env)
             .layer(&ResolvedConfig::default())
             .unwrap();
         assert_eq!(layer.tui_scrollback_length, None);
         assert_eq!(layer.concurrency, None);
+        assert_eq!(layer.cache_dir, None);
         assert_eq!(layer.force, None);
         assert_eq!(layer.preflight, None);
         assert_eq!(layer.ui, None);
