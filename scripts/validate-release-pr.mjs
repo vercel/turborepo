@@ -14,6 +14,7 @@ export const CLI_PACKAGE_PATHS = [
 
 export const LIBRARY_PACKAGE_PATHS = [
   "packages/turbo-repository/js/package.json",
+  "packages/turbo-repository/package.json",
   "packages/turbo-repository/npm/darwin-arm64/package.json",
   "packages/turbo-repository/npm/darwin-x64/package.json",
   "packages/turbo-repository/npm/linux-arm64-gnu/package.json",

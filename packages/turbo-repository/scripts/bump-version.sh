@@ -32,3 +32,6 @@ done
 
 #finally, bump the top-level version of the metapackage
 cd "${PKG_ROOT}/js" && pnpm version "${TARGET}" --allow-same-version --no-git-checks --no-git-tag-version
+
+# Keep the workspace package version in sync so workspace consumers publish this version.
+cd "${PKG_ROOT}" && pnpm version "${TARGET}" --allow-same-version --no-git-checks --no-git-tag-version
