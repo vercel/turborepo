@@ -30,9 +30,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use turborepo_trace_core::glob::Glob;
 use turborepo_trace_graph::{
     AffectedReport, Change, GraphView, NodeId, NodeSet, PackageId, PackageVersion, Verdict,
-    glob::Glob,
 };
 use turborepo_trace_store::Graph;
 
