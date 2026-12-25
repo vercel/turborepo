@@ -26,7 +26,7 @@ use turborepo_repository_watcher::{
 };
 use turborepo_run as run;
 use turborepo_run::{
-    LogSinks, Run, RunBuilderInput, builder::RunBuilder, opts::Error as OptsError,
+    Run, RunBuilderInput, RunFrontend, builder::RunBuilder, opts::Error as OptsError,
 };
 use turborepo_run_cache::{OutputWatcher, OutputWatcherError};
 use turborepo_scope::target_selector::InvalidSelectorError;
@@ -35,7 +35,6 @@ use turborepo_task_graph::TaskNode;
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
-use turborepo_tui::TuiSender;
 
 #[derive(Debug)]
 enum ChangedPackages {
@@ -159,8 +158,7 @@ pub struct WatchClient {
     telemetry: CommandEventBuilder,
     handler: SignalHandler,
     shutdown_guard: Option<SubscriberGuard>,
-    ui_sender: Option<TuiSender>,
-    ui_handle: Option<JoinHandle<()>>,
+    frontend: RunFrontend,
     experimental_write_cache: bool,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
 }
@@ -487,11 +485,7 @@ impl WatchClient {
         let watching = WatchStack::start(
             base.repo_root.clone(),
             base.opts.repo_opts.allow_no_package_manager,
-            if base.opts.future_flags.hash_file_permissions {
-                turborepo_scm::FileHashMode::ExecutableBit
-            } else {
-                turborepo_scm::FileHashMode::ContentOnly
-            },
+            base.opts.scm_options(),
             true,
         )?;
         let source = watching.source();
@@ -534,53 +528,14 @@ impl WatchClient {
         if let Some(ref qs) = query_server {
             run_builder = run_builder.with_query_server(qs.clone());
         }
-        let sinks = LogSinks::new(base.color_config);
-        sinks.init_logger();
-
-        if let Some(message) = global_warning {
-            turborepo_log::warn(
-                turborepo_log::Source::turbo(turborepo_log::Subsystem::Shim),
-                message,
-            )
-            .emit();
-        }
-
-        if verbosity > 0
-            && let Ok(path) = subscriber.redirect_stderr_to_file(base.repo_root.as_std_path())
-        {
-            tracing::debug!("Verbose tracing redirected to {path}");
-        }
+        let mut frontend = RunFrontend::new(&base, subscriber, verbosity, global_warning);
 
         let (run, _analytics) = run_builder.build(&handler, telemetry.clone()).await?;
         let shared_pkg_graph = Some(run.pkg_dep_graph_handle());
         let run = Arc::new(run);
 
         let watched_packages = run.get_relevant_packages();
-
-        // Emit the prelude before TUI startup so it lands in the main terminal
-        // buffer (survives TUI alternate-screen). TuiSink buffers these events
-        // and flushes on connect().
-        run.emit_run_prelude_logs();
-
-        let (ui_sender, ui_handle) = run.start_ui(sinks.terminal.clone()).await?.unzip();
-
-        if let Some(ref tui_sender) = ui_sender {
-            sinks.tui.connect(tui_sender.clone());
-            if let Some(path) = subscriber.stderr_redirect_path() {
-                turborepo_log::info(
-                    turborepo_log::Source::turbo(turborepo_log::Subsystem::Tracing),
-                    format!("Verbose logs redirected to {path}"),
-                )
-                .emit();
-            } else {
-                subscriber.suppress_stderr();
-            }
-        } else {
-            sinks.enable_for_stream();
-            if subscriber.stderr_redirect_path().is_some() {
-                subscriber.restore_stderr();
-            }
-        }
+        frontend.start(&run).await?;
 
         Ok(Self {
             base,
@@ -597,8 +552,7 @@ impl WatchClient {
             telemetry,
             experimental_write_cache,
             lifecycle: WatchRunLifecycle::new(),
-            ui_sender,
-            ui_handle,
+            frontend,
             query_server,
         })
     }
@@ -876,13 +830,7 @@ impl WatchClient {
                 .await;
         }
 
-        if let Some(sender) = &self.ui_sender {
-            sender.stop().await;
-        }
-        // Render errors are logged by the watchdog inside `start_ui`.
-        if let Some(handle) = self.ui_handle.take() {
-            handle.await.ok();
-        }
+        self.frontend.finish().await;
         self.shutdown_guard.take();
     }
 
@@ -1031,7 +979,7 @@ impl WatchClient {
 
                 announce_task_list(turborepo_log::TaskEvent::Restarted { tasks: task_names });
 
-                let ui_sender = self.ui_sender.clone();
+                let ui_sender = self.frontend.ui_sender();
                 Ok(RunHandle {
                     stopper: run.stopper(),
                     run_task: tokio::spawn(async move { run.run(ui_sender, true).await }),
@@ -1072,7 +1020,7 @@ impl WatchClient {
                     .tasks_with_command(self.run.pkg_dep_graph());
                 announce_task_list(turborepo_log::TaskEvent::Planned { tasks: task_names });
 
-                let ui_sender = self.ui_sender.clone();
+                let ui_sender = self.frontend.ui_sender();
                 let run = self.run.clone();
                 Ok(RunHandle {
                     stopper: run.stopper(),
