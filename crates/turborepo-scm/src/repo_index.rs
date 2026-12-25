@@ -537,6 +537,23 @@ impl RepoGitIndex {
             .is_ok()
     }
 
+    /// The recorded blob hash of a clean tracked file, keyed by a
+    /// git-root-relative path. Dirty, untracked, deleted, and unknown paths
+    /// have no reusable hash.
+    pub(crate) fn clean_tracked_hash(&self, path: &RelativeUnixPathBuf) -> Option<OidHash> {
+        if self
+            .status_entries
+            .binary_search_by(|entry| entry.path.cmp(path))
+            .is_ok()
+        {
+            return None;
+        }
+        self.ls_tree_hashes
+            .binary_search_by(|(entry_path, _)| entry_path.cmp(path))
+            .ok()
+            .map(|idx| self.ls_tree_hashes[idx].1)
+    }
+
     /// Partition a set of existing git-root-relative file paths into:
     /// - clean tracked files whose blob OIDs can be reused immediately
     /// - files that still need content hashing because they are dirty,
@@ -555,21 +572,9 @@ impl RepoGitIndex {
         let mut to_hash = Vec::new();
 
         for path in paths {
-            let in_status = self
-                .status_entries
-                .binary_search_by(|entry| entry.path.as_str().cmp(path.as_str()))
-                .is_ok();
-            if in_status {
-                to_hash.push(path);
-                continue;
-            }
-
-            match self
-                .ls_tree_hashes
-                .binary_search_by(|(entry_path, _)| entry_path.as_str().cmp(path.as_str()))
-            {
-                Ok(idx) => known_hashes.push((path, self.ls_tree_hashes[idx].1)),
-                Err(_) => to_hash.push(path),
+            match self.clean_tracked_hash(&path) {
+                Some(hash) => known_hashes.push((path, hash)),
+                None => to_hash.push(path),
             }
         }
 
