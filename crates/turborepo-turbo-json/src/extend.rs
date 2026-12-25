@@ -123,7 +123,6 @@ mod test {
     use super::*;
     use crate::{
         HasConfigBeyondExtends, RawTaskDefinition,
-        future_flags::FutureFlags,
         processed::{Inheritable, ProcessedInputs},
         task_fields::{DependsOnEntry, EnvPattern, Glob},
     };
@@ -138,11 +137,8 @@ mod test {
             persistent: Some(Spanned::new(false)),
             outputs: Some(outputs(&["dist/**"])),
             inputs: Some(
-                ProcessedInputs::new_legacy(
-                    vec![Spanned::new(UnescapedString::from("src/**"))],
-                    &FutureFlags::default(),
-                )
-                .unwrap(),
+                ProcessedInputs::new_legacy(vec![Spanned::new(UnescapedString::from("src/**"))])
+                    .unwrap(),
             ),
             env: Some(env(&["NODE_ENV"])),
             depends_on: None,
@@ -166,11 +162,8 @@ mod test {
             persistent: Some(Spanned::new(true)),
             outputs: Some(outputs(&["build/**"])),
             inputs: Some(
-                ProcessedInputs::new_legacy(
-                    vec![Spanned::new(UnescapedString::from("lib/**"))],
-                    &FutureFlags::default(),
-                )
-                .unwrap(),
+                ProcessedInputs::new_legacy(vec![Spanned::new(UnescapedString::from("lib/**"))])
+                    .unwrap(),
             ),
             env: Some(env(&["PROD_ENV"])),
             output_logs: Some(Spanned::new(OutputLogsMode::Full)),
@@ -369,11 +362,8 @@ mod test {
         let second = TaskConfig {
             persistent: Some(Spanned::new(false)),
             inputs: Some(
-                ProcessedInputs::new_legacy(
-                    vec![Spanned::new(UnescapedString::from("src/**"))],
-                    &FutureFlags::default(),
-                )
-                .unwrap(),
+                ProcessedInputs::new_legacy(vec![Spanned::new(UnescapedString::from("src/**"))])
+                    .unwrap(),
             ),
             ..Default::default()
         };
@@ -637,11 +627,8 @@ mod test {
     #[test]
     fn test_extending_explicit_globs_does_not_add_default_files() {
         let mut inputs = Some(
-            ProcessedInputs::new_legacy(
-                vec![Spanned::new(UnescapedString::from("src/**"))],
-                &FutureFlags::default(),
-            )
-            .unwrap(),
+            ProcessedInputs::new_legacy(vec![Spanned::new(UnescapedString::from("src/**"))])
+                .unwrap(),
         );
         MergeField::merge_field(&mut inputs, Some(inputs_extending_with_glob()));
         let inputs = inputs.unwrap();
