@@ -294,7 +294,13 @@ impl MicrofrontendsConfigs {
 
             // If the current package contains the proxy task, then add that definition
             if proxy.package() == package_name.as_str() {
+                let had_extends = !turbo_json.extends.is_empty();
                 turbo_json.with_proxy(self.mfe_package);
+                if matches!(package_name, PackageName::Root) && !had_extends {
+                    // The root cannot extend itself; with_proxy's default
+                    // `extends: ["//"]` would create a cycle.
+                    turbo_json.extends = Default::default();
+                }
             }
 
             if let Some(dev) = dev {
