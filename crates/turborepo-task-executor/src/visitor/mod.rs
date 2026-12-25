@@ -1134,10 +1134,10 @@ mod visitor_tests {
 
     fn fake_command(marker: &AbsoluteSystemPathBuf, label: &str) -> TaskCommandOverride {
         let node = which::which("node").expect("node is required by the task-executor tests");
+        let script = marker.parent().unwrap().join_component("record-marker.cjs");
         TaskCommandOverride::Argv(vec![
             node.to_string_lossy().into_owned(),
-            "-e".to_string(),
-            "require('fs').appendFileSync(process.argv[1], process.argv[2] + '\\n')".to_string(),
+            script.as_str().to_owned(),
             marker.as_str().to_owned(),
             label.to_owned(),
         ])
@@ -1200,6 +1200,12 @@ mod visitor_tests {
             .to_realpath()
             .unwrap();
         let marker = repo_root.join_component("marker.log");
+        repo_root
+            .join_component("record-marker.cjs")
+            .create_with_contents(
+                "require('fs').appendFileSync(process.argv[2], process.argv[3] + '\\n')\n",
+            )
+            .unwrap();
         let package_graph = fake_workspace(&repo_root).await;
         let engine = Arc::new(fake_task_graph(&marker));
 
