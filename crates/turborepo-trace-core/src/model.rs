@@ -530,7 +530,7 @@ pub struct Uncertainty {
 /// Where the unknown part of an uncertain reference's value comes from. A
 /// change query treats the classes differently: a path built from a function
 /// parameter is the responsibility of the callers that construct it, a path
-/// from the environment is an input from outside the repository, and so on.
+/// from the environment may be resolved from assignments in other files.
 /// Values the analysis knows to lie outside the repository (temporary
 /// directories, absolute system paths) are not uncertain at all and get no
 /// record.

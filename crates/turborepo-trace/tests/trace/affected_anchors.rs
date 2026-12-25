@@ -84,7 +84,7 @@ fn explain(root: &Path, graph: &str, changed: &str, entry: &str) -> String {
 /// ```
 ///
 /// `CERT_DIR` is assigned nowhere: the path with the environment tail stays an
-/// environment read, which the default policy reports and does not count.
+/// environment read, so the cert reader must be selected.
 fn repo() -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
@@ -250,17 +250,15 @@ fn a_followed_location_names_where_it_goes() {
         ),
         [A, B, C, D]
     );
-    // Followed: the directories handed to dotenv-flow name their `.env*` files, and
-    // the path with the environment tail is the environment registry's. An
-    // exported root still names everything below it, and so does a path whose
-    // tail is the result of a function that is no environment helper.
+    // A reads a path supplied by an unset variable, B exports the root and
+    // C takes a path from an unknown function. Only D has a bounded path.
     assert_eq!(
         affected(r, ".tt", "docs/guide.md", &[]),
-        [B, C],
+        [A, B, C],
         "{}",
         explain(r, ".tt", "docs/guide.md", A)
     );
-    assert_eq!(affected(r, ".tt", "services/a/notes.txt", &[]), [B, C]);
+    assert_eq!(affected(r, ".tt", "services/a/notes.txt", &[]), [A, B, C]);
     // The default of the helper is a string of the file: a name like any other.
     assert_eq!(affected(r, ".tt", "etc/certs/k1", &[]), [A, B, C]);
 }
@@ -269,6 +267,13 @@ fn a_followed_location_names_where_it_goes() {
 fn directories_handed_to_dotenv_flow_name_env_files() {
     let d = repo();
     let r = d.path();
+    // Isolate the directory consumer from the unbounded certificate read.
+    write(
+        r,
+        A,
+        "require('../../../packages/config/env'); require('../../../packages/reader'); test('a', \
+         () => {});",
+    );
     // The repository root is two directories above the file.
     assert!(affected(r, ".tt", ".env.test", &[]).contains(&A.to_owned()));
     // The working directory of the test.

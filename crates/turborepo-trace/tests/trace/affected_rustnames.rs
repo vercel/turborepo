@@ -154,6 +154,33 @@ fn what_the_tests_of_a_crate_name_selects_only_them() {
 }
 
 #[test]
+fn reading_the_same_parent_twice_does_not_select_sibling_directories() {
+    let r = repo();
+    r.write(LOADER, "pub fn load() {}");
+    r.write(REPORT, "pub fn report() {}");
+    r.write(
+        RENDER,
+        r#"#[test] fn render() {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/cases");
+            let files = vec![root];
+            for file in &files {
+                let first = file.parent().unwrap();
+                let second = file.parent().unwrap();
+                assert_eq!(first, second);
+                let text = std::fs::read_to_string(first.join("result.txt")).unwrap();
+                assert!(!text.starts_with("../"));
+            }
+        }"#,
+    );
+    r.write("crates/data/cases/input.txt", "input");
+    r.write("crates/data/result.txt", "ok");
+    r.write("crates/other/file.txt", "unrelated");
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("crates/other/file.txt"), [""; 0]);
+    assert_eq!(r.affected("crates/data/result.txt"), [RENDER]);
+}
+
+#[test]
 fn reading_a_fresh_temporary_file_does_not_select_sibling_tests() {
     let r = repo();
     r.write(LOADER, "pub fn load() {}");

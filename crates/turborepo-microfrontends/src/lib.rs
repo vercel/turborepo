@@ -10,11 +10,12 @@
 //! ## Architecture
 //!
 //! **Data Flow:**
-//! 1. turborepo-cli loads configuration using
+//! 1. Discovery loads configuration using
 //!    `TurborepoMfeConfig::load_from_dir_with_mfe_dep()`
-//! 2. `TurborepoMfeConfig` only extracts Turborepo-relevant fields
-//! 3. When starting the proxy, `TurborepoMfeConfig` is converted to `Config`
-//!    via `into_config()`
+//! 2. `TurborepoMfeConfig` extracts Turborepo-relevant fields and converts to
+//!    `Config` via `into_config()`
+//! 3. `MicrofrontendsConfigs` retains the parsed `Config`, so the local proxy
+//!    starts without rereading the file
 //! 4. The proxy (`turborepo-microfrontends-proxy`) receives the full `Config`
 //!    and can route requests
 //! 5. Vercel-specific fields (asset_prefix, production, vercel config) are

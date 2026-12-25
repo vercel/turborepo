@@ -93,6 +93,7 @@ tempfile = { workspace = true }
 turborepo-trace = { path = ".", features = ["lint-harness"] }
 # The tests set debug switches.
 turborepo-trace-core = { workspace = true, features = ["debug-knobs"] }
+turborepo-trace-testkit = { workspace = true }
 # The package-root parity test builds turbo's package graph (async).
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

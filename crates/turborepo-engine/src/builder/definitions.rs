@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-use miette::{NamedSource, SourceSpan};
 use turborepo_errors::Spanned;
 use turborepo_repository::{
     native_tasks::{NativeTaskContract, NativeTaskExecution},
@@ -9,15 +8,16 @@ use turborepo_repository::{
 };
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{
-    HasConfigBeyondExtends, ProcessedCommand, RawTaskDefinition, TaskConfig, TurboJson,
+    ConfigResolver, HasConfigBeyondExtends, ProcessedCommand, RawTaskDefinition, TaskConfig,
+    TurboJson,
 };
 use turborepo_types::{TaskArgs, TaskCommandOverride, TaskDefinition};
 use wax::Program;
 
 use super::{EngineBuilder, inheritance::resolve_extends};
 use crate::{
-    BuilderError, CyclicExtends, MissingPackageTaskError, MissingRootTaskInTurboJsonError,
-    MissingTurboJsonExtends, TaskDefinitionFromProcessed, TaskDefinitionResult, TurboJsonLoader,
+    BuilderError, MissingPackageTaskError, MissingRootTaskInTurboJsonError,
+    TaskDefinitionFromProcessed, TaskDefinitionResult, TurboJsonLoader, loader::ChainLoaderAdapter,
 };
 
 /// Memo key for resolved task definitions: the turbo.json chain (by
@@ -271,23 +271,15 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     /// Resolves the merged `TaskDefinition` for a task, caching the turbo.json
     /// chain per package. The chain only depends on the package name (not the
     /// task), so multiple tasks in the same package share the cached chain.
-    pub(super) fn task_definition_cached<'b>(
+    pub(super) fn task_definition_cached<'b, 'g>(
         &self,
-        turbo_json_loader: &'b L,
+        chains: &ConfigResolver<'b, 'g, ChainLoaderAdapter<'b, L>>,
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
-        chain_cache: &mut HashMap<PackageName, Vec<&'b TurboJson>>,
         def_memo: &mut HashMap<TaskDefMemoKey, TaskDefinition>,
     ) -> Result<TaskDefinition, BuilderError> {
         let package_name = PackageName::from(task_id.package());
-        let turbo_json_chain = match chain_cache.get(&package_name) {
-            Some(cached) => cached.clone(),
-            None => {
-                let chain = self.turbo_json_chain(turbo_json_loader, &package_name)?;
-                chain_cache.insert(package_name.clone(), chain.clone());
-                chain
-            }
-        };
+        let turbo_json_chain = chains.chain(&package_name)?;
 
         let path_to_root = self.path_to_root(task_id.as_inner())?;
         let package_context = self.package_graph.package_task_context(&package_name);
@@ -680,6 +672,17 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         Ok(task_definitions)
     }
 
+    fn config_resolver<'b>(
+        &self,
+        turbo_json_loader: &'b L,
+    ) -> ConfigResolver<'b, 'a, ChainLoaderAdapter<'b, L>> {
+        ConfigResolver::new(
+            ChainLoaderAdapter(turbo_json_loader),
+            self.validator.clone(),
+        )
+        .with_package_graph(self.package_graph)
+    }
+
     // Provide the chain of turbo.json's to load to fully resolve all extends for a
     // package turbo.json.
     fn turbo_json_chain<'b>(
@@ -687,178 +690,8 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         turbo_json_loader: &'b L,
         package_name: &PackageName,
     ) -> Result<Vec<&'b TurboJson>, BuilderError> {
-        let validator = &self.validator;
-        let mut configs: HashMap<PackageName, &'b TurboJson> = HashMap::new();
-        let mut extends_by_package: HashMap<PackageName, Vec<PackageName>> = HashMap::new();
-
-        enum ReadReq {
-            // An inferred check we perform for each package to see if there is a package specific
-            // turbo.json
-            Infer(PackageName),
-            // A specifically requested read from a package name being present in `extends`
-            Request(Spanned<PackageName>),
-        }
-
-        impl ReadReq {
-            fn package_name(&self) -> &PackageName {
-                match self {
-                    ReadReq::Infer(package_name) => package_name,
-                    ReadReq::Request(package_name) => package_name.as_inner(),
-                }
-            }
-
-            fn required(&self) -> Option<(Option<SourceSpan>, NamedSource<String>)> {
-                match self {
-                    ReadReq::Infer(_) => None,
-                    ReadReq::Request(spanned) => Some(spanned.span_and_text("turbo.json")),
-                }
-            }
-        }
-
-        let mut read_stack = vec![(ReadReq::Infer(package_name.clone()), vec![])];
-        let mut visited = std::collections::HashSet::new();
-
-        while let Some((read_req, mut path)) = read_stack.pop() {
-            let package_name = read_req.package_name();
-
-            // Check for cycle by seeing if this package is already in the current path
-            if let Some(cycle_index) = path.iter().position(|p: &PackageName| p == package_name) {
-                // Found a cycle - build the cycle portion for error
-                let mut cycle = path[cycle_index..]
-                    .iter()
-                    .map(|p| p.to_string())
-                    .collect::<Vec<_>>();
-                cycle.push(package_name.to_string());
-
-                let (span, text) = read_req
-                    .required()
-                    .unwrap_or_else(|| (None, NamedSource::new("turbo.json", String::new())));
-
-                return Err(BuilderError::CyclicExtends(Box::new(CyclicExtends {
-                    cycle,
-                    span,
-                    text,
-                })));
-            }
-
-            // Skip if we've already fully processed this package
-            if visited.contains(package_name) {
-                continue;
-            }
-
-            let turbo_json = turbo_json_loader
-                .load(package_name)
-                .map(Some)
-                .or_else(|err| {
-                    if let Some((span, text)) = read_req.required() {
-                        if err.is_no_turbo_json() {
-                            Err(BuilderError::MissingTurboJsonExtends(Box::new(
-                                MissingTurboJsonExtends {
-                                    package_name: read_req.package_name().to_string(),
-                                    span,
-                                    text,
-                                },
-                            )))
-                        } else {
-                            Err(err)
-                        }
-                    } else if err.is_no_turbo_json() {
-                        Ok(None)
-                    } else {
-                        Err(err)
-                    }
-                })?;
-            if let Some(turbo_json) = turbo_json {
-                BuilderError::from_validation(
-                    validator
-                        .validate_turbo_json(package_name, turbo_json)
-                        .into_iter()
-                        .map(turborepo_config::Error::from)
-                        .collect(),
-                )?;
-                visited.insert(package_name.clone());
-
-                // Add current package to path for cycle detection
-                path.push(package_name.clone());
-
-                let (extends, span) = turbo_json.extends.clone().split();
-                let mut children = Vec::with_capacity(extends.len());
-                for extend_package in extends {
-                    children.push(resolve_extends(
-                        Some(self.package_graph),
-                        package_name,
-                        &extend_package,
-                    )?);
-                }
-                for child in children.iter().rev() {
-                    read_stack.push((
-                        ReadReq::Request(span.clone().to(child.clone())),
-                        path.clone(),
-                    ));
-                }
-                extends_by_package.insert(package_name.clone(), children);
-                configs.insert(package_name.clone(), turbo_json);
-            } else if configs.is_empty() {
-                // If there is no package turbo.json extend from root by default
-                read_stack.push((ReadReq::Infer(PackageName::Root), path));
-            }
-        }
-
-        fn append_chain<'b>(
-            package: &PackageName,
-            deferred: &HashSet<PackageName>,
-            visited: &mut HashSet<PackageName>,
-            configs: &HashMap<PackageName, &'b TurboJson>,
-            extends_by_package: &HashMap<PackageName, Vec<PackageName>>,
-            chain: &mut Vec<&'b TurboJson>,
-        ) {
-            if visited.contains(package) {
-                return;
-            }
-            let Some(turbo_json) = configs.get(package).copied() else {
-                return;
-            };
-            visited.insert(package.clone());
-
-            let extends = extends_by_package
-                .get(package)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            for (index, child) in extends.iter().enumerate() {
-                // A package listed later in this extends array is applied at
-                // its own position, after this one.
-                if deferred.contains(child) {
-                    continue;
-                }
-                let mut child_deferred = deferred.clone();
-                child_deferred.extend(extends[index + 1..].iter().cloned());
-                append_chain(
-                    child,
-                    &child_deferred,
-                    visited,
-                    configs,
-                    extends_by_package,
-                    chain,
-                );
-            }
-            chain.push(turbo_json);
-        }
-
-        let start = if configs.contains_key(package_name) {
-            package_name.clone()
-        } else {
-            PackageName::Root
-        };
-        let mut chain = Vec::with_capacity(configs.len());
-        append_chain(
-            &start,
-            &HashSet::new(),
-            &mut HashSet::new(),
-            &configs,
-            &extends_by_package,
-            &mut chain,
-        );
-        Ok(chain)
+        let chains = self.config_resolver(turbo_json_loader);
+        Ok(chains.chain(package_name)?)
     }
 }
 
