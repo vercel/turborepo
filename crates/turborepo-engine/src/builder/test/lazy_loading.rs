@@ -119,7 +119,11 @@ impl RepositoryContributor for DeclaredDependencyContributor {
                         .with_native_relationships(vec![Relationship::internal(
                             "native",
                             DependencyKind::Production,
-                        )]),
+                        )])
+                        .with_task_contract(
+                            turborepo_repository::task_contracts::ScopeTaskContract::empty()
+                                .with_package_json_scope(),
+                        ),
                 ],
                 vec![WorkspaceRoot::new(
                     "declared-relationships",

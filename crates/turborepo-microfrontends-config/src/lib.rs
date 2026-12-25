@@ -373,7 +373,10 @@ fn microfrontend_packages(
     // scan of every real package name per node (quadratic in package count).
     let real_package_names: HashSet<&str> = package_graph.real_package_names().collect();
     package_graph.node_views().filter_map(move |(node, view)| {
-        if !view.is_package_json_scope() {
+        if !view
+            .task_contract()
+            .is_some_and(|contract| contract.is_package_json_scope())
+        {
             return None;
         }
         let name = match node {

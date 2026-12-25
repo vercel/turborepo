@@ -34,9 +34,10 @@ pub(crate) fn js_member_dirs(graph: &PackageGraph) -> Vec<String> {
         .package_scope_directories()
         .filter(|(name, _)| *name != PackageName::Root)
         .filter(|(name, _)| {
-            graph
-                .package_view(name)
-                .is_some_and(|v| v.is_package_json_scope())
+            graph.package_view(name).is_some_and(|v| {
+                v.task_contract()
+                    .is_some_and(|contract| contract.is_package_json_scope())
+            })
         })
         .map(|(_, dir)| dir.to_unix().to_string())
         .filter(|d| !d.is_empty())

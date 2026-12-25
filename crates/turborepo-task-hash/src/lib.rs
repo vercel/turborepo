@@ -2234,6 +2234,7 @@ mod test {
             !graph
                 .package_task_context(&PackageName::Root)
                 .unwrap()
+                .task_contract()
                 .is_package_json_scope()
         );
         let task_id = TaskId::new("//", "build");

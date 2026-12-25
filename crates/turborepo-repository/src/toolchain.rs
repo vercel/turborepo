@@ -143,11 +143,14 @@ pub enum RootDependencyInputs {
 }
 
 impl RootDependencyInputs {
-    pub fn for_namespace(is_root_namespace: bool, toolchain: Option<&ToolchainId>) -> Self {
-        match toolchain {
+    pub fn for_namespace(
+        is_root_namespace: bool,
+        contract: Option<&crate::task_contracts::ScopeTaskContract>,
+    ) -> Self {
+        match contract {
             _ if is_root_namespace => Self::Inherited,
             None => Self::Inherited,
-            Some(id) if *id == ToolchainId::JAVASCRIPT => Self::Inherited,
+            Some(contract) if contract.is_package_json_scope() => Self::Inherited,
             Some(_) => Self::NotInherited,
         }
     }
@@ -1573,6 +1576,29 @@ mod tests {
         assert_eq!(custom.to_string(), "gleam");
         let dynamic = ToolchainId::new(String::from("python-uv"));
         assert_eq!(dynamic.as_str(), "python-uv");
+    }
+
+    #[test]
+    fn root_dependency_inputs_follow_package_json_scope_declaration() {
+        let package_json =
+            crate::task_contracts::ScopeTaskContract::empty().with_package_json_scope();
+        let native = crate::task_contracts::ScopeTaskContract::empty();
+        assert_eq!(
+            RootDependencyInputs::for_namespace(false, Some(&package_json)),
+            RootDependencyInputs::Inherited
+        );
+        assert_eq!(
+            RootDependencyInputs::for_namespace(false, Some(&native)),
+            RootDependencyInputs::NotInherited
+        );
+        assert_eq!(
+            RootDependencyInputs::for_namespace(true, Some(&native)),
+            RootDependencyInputs::Inherited
+        );
+        assert_eq!(
+            RootDependencyInputs::for_namespace(false, None),
+            RootDependencyInputs::Inherited
+        );
     }
 
     #[test]

@@ -512,7 +512,7 @@ impl<'a> MicroFrontendProxyProvider<'a> {
                 directory: package_directory.to_string(),
             });
         }
-        if !context.is_package_json_scope() {
+        if !context.task_contract().is_package_json_scope() {
             return Err(CommandProviderError::InvalidMfePackageContext {
                 package_name: context.package().clone(),
             });

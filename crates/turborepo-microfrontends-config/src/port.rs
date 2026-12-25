@@ -56,7 +56,9 @@ fn package_for_directory(
                 return None;
             }
             let component_count = directory.components().count();
-            let is_package_json_scope = view.is_package_json_scope();
+            let is_package_json_scope = view
+                .task_contract()
+                .is_some_and(|contract| contract.is_package_json_scope());
             cwd.strip_prefix(directory)
                 .map(|_| (component_count, is_package_json_scope, node, view))
         })
@@ -67,11 +69,17 @@ fn package_for_directory(
 
     match owner {
         (_, _, PackageNode::Workspace(PackageName::Other(name)), view)
-            if view.is_package_json_scope() =>
+            if view
+                .task_contract()
+                .is_some_and(|contract| contract.is_package_json_scope()) =>
         {
             Ok(name)
         }
-        (_, _, PackageNode::Workspace(PackageName::Root), view) if view.is_package_json_scope() => {
+        (_, _, PackageNode::Workspace(PackageName::Root), view)
+            if view
+                .task_contract()
+                .is_some_and(|contract| contract.is_package_json_scope()) =>
+        {
             package_graph
                 .root_javascript_scope_name()
                 .flatten()

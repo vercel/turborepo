@@ -1334,7 +1334,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                 .map(|identity| crate::native_tasks::NativeTaskObservation {
                     scope: identity,
                     tasks: native_tasks.unwrap_or_default(),
-                    task_contract,
+                    task_contract: task_contract.clone(),
                 });
         let observation = PackageScopeObservation {
             identity: name.clone(),
@@ -1345,6 +1345,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                 DiscoveredScopeKind::Package => ScopeKind::Package,
                 DiscoveredScopeKind::Aggregate => ScopeKind::Aggregate,
             },
+            task_contract,
         };
         let native_relationships = name.clone().map(|name| (name, native_relationships));
         if name.is_none() {
@@ -1452,6 +1453,9 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                                 DiscoveredScopeKind::Package => ScopeKind::Package,
                                 DiscoveredScopeKind::Aggregate => ScopeKind::Aggregate,
                             },
+                            task_contract: crate::task_contracts::ScopeTaskContract::unloaded(
+                                scope.manifest_path().as_std_path(),
+                            ),
                         };
                         inventory_scopes.push(observation);
                     }
