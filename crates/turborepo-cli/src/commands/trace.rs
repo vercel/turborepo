@@ -12,7 +12,6 @@ use std::{env, io::Write, time::Instant};
 use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_run::builder::RunBuilder;
-use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_trace::{
     AffectedRequest, AffectedTest, AffectedTests, Changes, Framework, LintRequest, Packages, Repo,
@@ -20,7 +19,7 @@ use turborepo_trace::{
 };
 
 use crate::{
-    cli::{self, Args, TraceAffectedArgs, TraceCommand, TraceWhyArgs},
+    cli::{self, Args, CliCommand, TraceAffectedArgs, TraceCommand, TraceWhyArgs},
     commands::{RunCtx, exec},
 };
 
@@ -194,25 +193,31 @@ fn why_request(
 
 /// Runs `turbo trace <command>` after the gate. With `affected --exit-code`
 /// every error becomes exit code 2 (turbo's `--exit-code` contract).
-pub async fn run(
-    base: RunCtx,
-    args: &Args,
-    telemetry: CommandEventBuilder,
-    command: Option<TraceCommand>,
-) -> Result<i32, cli::Error> {
-    let exit_code_contract = matches!(
-        &command,
-        Some(TraceCommand::Affected(TraceAffectedArgs {
-            exit_code: true,
-            ..
-        }))
-    );
-    match run_inner(base, args, telemetry, command).await {
-        Err(error) if exit_code_contract => {
-            turborepo_stdio::stderrln!("{:?}", miette::Report::new(error));
-            Ok(2)
+pub(crate) struct Trace<'a> {
+    pub command: Option<TraceCommand>,
+    pub args: &'a Args,
+}
+
+impl CliCommand for Trace<'_> {
+    type Context = RunCtx;
+    const NAME: &'static str = "trace";
+
+    async fn run(self, base: RunCtx, telemetry: CommandEventBuilder) -> Result<i32, cli::Error> {
+        let Trace { command, args } = self;
+        let exit_code_contract = matches!(
+            &command,
+            Some(TraceCommand::Affected(TraceAffectedArgs {
+                exit_code: true,
+                ..
+            }))
+        );
+        match run_inner(base, args, telemetry, command).await {
+            Err(error) if exit_code_contract => {
+                turborepo_stdio::stderrln!("{:?}", miette::Report::new(error));
+                Ok(2)
+            }
+            result => result,
         }
-        result => result,
     }
 }
 
@@ -235,8 +240,6 @@ async fn run_inner(
     // turbo (or `--cwd`), as for `turbo exec`.
     let cwd: AbsoluteSystemPathBuf = exec::invocation_cwd(args, |key| env::var_os(key))?;
 
-    let signal = get_signal()?;
-    let handler = SignalHandler::new(signal);
     let filtered = matches!(&command, TraceCommand::Affected(a) if !a.filter.is_empty());
     let scm_base = base.opts.scm_base().map(str::to_owned);
     let scm_head = base.opts.scm_head().map(str::to_owned);
@@ -269,15 +272,14 @@ async fn run_inner(
     } else {
         builder
     };
-    let (run, _analytics) = builder.build(&handler, telemetry).await?;
+    let (run, cache_handle) = builder.plan_with_cache(telemetry).await?;
 
-    // What the library needs of the run. The run itself (the package graph,
+    // What the library needs of the plan. The plan itself (the package graph,
     // the lockfile, the task graph) is dropped before the trace's heavy phase;
-    // the cache stays for the graph's transport.
+    // the cache handle stays for the graph's transport.
     let root = run.repo_root().to_owned();
     let packages = Packages::new(run.pkg_dep_graph());
     let scm = run.scm().clone();
-    let run_cache = run.run_cache().clone();
     let cache_config = run.opts().cache_opts.cache;
     let cache_dir =
         AbsoluteSystemPathBuf::from_unknown(&root, run.opts().cache_opts.cache_dir.clone());
@@ -308,7 +310,7 @@ async fn run_inner(
     // `affected` starts from the graph of a nearby commit in turbo's cache when
     // the repository has none, and CI puts the graph it built back
     // (`turborepo_trace::transport`). Neither can fail the command.
-    let cache = run_cache.async_cache();
+    let cache = cache_handle.async_cache();
     let transport = match &command {
         TraceCommand::Affected(args) => {
             Some(affected_request(args, None, scm_base.as_deref(), scm_head.as_deref())?.changes)

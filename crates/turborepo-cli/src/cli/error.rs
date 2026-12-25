@@ -7,7 +7,6 @@ use turborepo_daemon::DaemonError;
 use turborepo_json_rewrite::RewriteError;
 use turborepo_repository::package_graph::{self, PackageName, ROOT_PKG_NAME};
 use turborepo_run::{self as run, builder::RunBuilder};
-use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_style::{BOLD, GREY, color};
 use turborepo_task_graph::task_participates;
 use turborepo_telemetry::events::command::CommandEventBuilder;
@@ -119,12 +118,11 @@ pub struct DiscoveredTasks {
 pub async fn discover_picker_tasks(
     base: &RunCtx,
     telemetry: CommandEventBuilder,
-    handler: &SignalHandler,
 ) -> Result<DiscoveredTasks, Error> {
     let run_builder = RunBuilder::new(base.discovery_builder_input()?, None)?
         .add_all_tasks()
         .do_not_validate_engine();
-    let (run, _analytics) = run_builder.build(handler, telemetry).await?;
+    let run = run_builder.plan(telemetry).await?;
     let root_tasks = run
         .root_turbo_json()
         .tasks
@@ -162,12 +160,8 @@ pub async fn potential_tasks(
     base: &RunCtx,
     telemetry: CommandEventBuilder,
 ) -> Result<BTreeMap<String, Vec<String>>, Error> {
-    let signal = get_signal()?;
-    let handler = SignalHandler::new(signal);
     let run_builder = RunBuilder::new(base.discovery_builder_input()?, None)?;
-    let result = run_builder.build(&handler, telemetry).await;
-    handler.close().await;
-    let (run, _analytics) = result?;
+    let run = run_builder.plan(telemetry).await?;
     Ok(run.get_potential_tasks()?)
 }
 

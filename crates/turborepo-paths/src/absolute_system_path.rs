@@ -38,6 +38,7 @@ pub enum PathRelation {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
 pub struct AbsoluteSystemPath(Utf8Path);
 
 impl ToOwned for AbsoluteSystemPath {

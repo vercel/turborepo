@@ -201,7 +201,7 @@ pub async fn run(
         .add_all_tasks()
         .do_not_validate_engine();
     let (run, _analytics) = run_builder.build(&handler, telemetry).await?;
-    let run: Arc<dyn QueryRun> = Arc::new(run);
+    let query_run: Arc<dyn QueryRun> = run.plan();
 
     if let Some(subcommand) = subcommand {
         match &subcommand {
@@ -209,7 +209,7 @@ pub async fn run(
                 let input = affected_query_input(args, base.opts.scm_base(), base.opts.scm_head());
                 let query = build_affected_query(&input);
                 let (exit_code, result_json) =
-                    execute_query_and_print(run, query_server, &query, None, version).await?;
+                    execute_query_and_print(query_run, query_server, &query, None, version).await?;
 
                 if exit_code != 0 {
                     return Ok(exit_code);
@@ -246,7 +246,7 @@ pub async fn run(
             query
         } else {
             &fs::read_to_string(AbsoluteSystemPathBuf::from_unknown(
-                run.workspace().repo_root(),
+                query_run.workspace().repo_root(),
                 query,
             ))
             .map_err(|source| turborepo_query_api::Error::Server {
@@ -266,12 +266,17 @@ pub async fn run(
                 source,
             })?;
 
-        let (exit_code, _) =
-            execute_query_and_print(run, query_server, query, variables_json.as_deref(), version)
-                .await?;
+        let (exit_code, _) = execute_query_and_print(
+            query_run,
+            query_server,
+            query,
+            variables_json.as_deref(),
+            version,
+        )
+        .await?;
         Ok(exit_code)
     } else {
-        query_server.run_query_server(run, handler).await?;
+        query_server.run_query_server(query_run, handler).await?;
         Ok(0)
     }
 }
