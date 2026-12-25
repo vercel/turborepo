@@ -182,7 +182,7 @@ fn js_workspace_members(root: &Path) -> Vec<String> {
     use turborepo_repository::{
         bootstrap::javascript::JavaScriptWorkspace,
         package_json::PackageJson,
-        package_manager::{PackageManager, PackageManagerFallback},
+        package_manager::{JsPackageManager, PackageManagerFallback},
         repo_files::RepoFiles,
     };
 
@@ -205,7 +205,7 @@ fn js_workspace_members(root: &Path) -> Vec<String> {
         .and_then(|r| r.workspace_globs().cloned())
         .or_else(|| {
             root.join("pnpm-workspace.yaml").is_file().then(|| {
-                PackageManager::Pnpm
+                JsPackageManager::pnpm()
                     .get_workspace_globs(&abs, &repo_files)
                     .ok()
             })?

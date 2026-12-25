@@ -7,7 +7,13 @@
 
 use turbopath::{AbsoluteSystemPath, MAX_METADATA_FILE_BYTES};
 
-use crate::package_manager::{PackageManager, bun, pnpm, yarn, yarn::YarnDetector};
+use crate::package_manager::{
+    bun,
+    javascript::LockfileFormat,
+    pnpm::{self, PnpmVersion},
+    yarn,
+    yarn::YarnDetector,
+};
 
 pub const LOCKFILE: &str = "aube-lock.yaml";
 pub const WORKSPACE_CONFIGURATION_PATH: &str = "aube-workspace.yaml";
@@ -16,23 +22,25 @@ pub const WORKSPACE_CONFIGURATION_PATH: &str = "aube-workspace.yaml";
 /// root, using aube's documented write precedence. Defaults to npm when no
 /// lockfile is found yet because npm-family lockfile operations are the least
 /// surprising fallback for an empty project.
-pub fn underlying_lockfile_manager(repo_root: &AbsoluteSystemPath) -> PackageManager {
+pub fn underlying_lockfile_manager(repo_root: &AbsoluteSystemPath) -> LockfileFormat {
     if repo_root.join_component(LOCKFILE).exists() {
         repo_root
             .join_component(LOCKFILE)
             .read_bounded(MAX_METADATA_FILE_BYTES)
             .map(|contents| pnpm::detect_from_lockfile_contents(&contents))
-            .unwrap_or(PackageManager::Pnpm9)
+            .unwrap_or(LockfileFormat::Pnpm(PnpmVersion::Pnpm9))
     } else if repo_root.join_component(pnpm::LOCKFILE).exists() {
-        pnpm::detect_from_lockfile(repo_root).unwrap_or(PackageManager::Pnpm)
+        pnpm::detect_from_lockfile(repo_root)
+            .unwrap_or(LockfileFormat::Pnpm(PnpmVersion::Pnpm7And8))
     } else if repo_root.join_component(bun::LOCKFILE).exists() {
-        PackageManager::Bun
+        LockfileFormat::Bun
     } else if repo_root.join_component(yarn::LOCKFILE).exists() {
         YarnDetector::new(repo_root)
             .detect_from_lockfile()
-            .unwrap_or(PackageManager::Yarn)
+            .map(|manager| manager.lockfile_format())
+            .unwrap_or(LockfileFormat::Yarn)
     } else {
-        PackageManager::Npm
+        LockfileFormat::Npm
     }
 }
 
@@ -42,19 +50,19 @@ mod tests {
     use turbopath::AbsoluteSystemPathBuf;
 
     use super::*;
-    use crate::package_manager::{PackageManager, pnpm};
+    use crate::package_manager::pnpm;
 
     #[test]
     fn test_aube_underlying_lockfile_resolution() {
         let dir = tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(dir.path()).unwrap();
 
-        assert_eq!(underlying_lockfile_manager(&repo_root), PackageManager::Npm);
+        assert_eq!(underlying_lockfile_manager(&repo_root), LockfileFormat::Npm);
 
         repo_root.join_component(pnpm::LOCKFILE).create().unwrap();
         assert_eq!(
             underlying_lockfile_manager(&repo_root),
-            PackageManager::Pnpm
+            LockfileFormat::Pnpm(PnpmVersion::Pnpm7And8)
         );
 
         repo_root
@@ -63,7 +71,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             underlying_lockfile_manager(&repo_root),
-            PackageManager::Pnpm9
+            LockfileFormat::Pnpm(PnpmVersion::Pnpm9)
         );
     }
 }

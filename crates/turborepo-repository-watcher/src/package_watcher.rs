@@ -31,7 +31,7 @@ use turborepo_repository::{
         DiscoveryResponse, LocalPackageDiscoveryBuilder, PackageDiscovery, PackageDiscoveryBuilder,
         WorkspaceData, discover_turbo_config_path,
     },
-    package_manager::{self, PackageManager},
+    package_manager::{self, JsPackageManager},
     repo_files::RepoFiles,
     workspaces::WorkspaceGlobs,
 };
@@ -186,7 +186,7 @@ enum PackageState {
     NoPackageManager(String),
     InvalidGlobs(String),
     ValidWorkspaces {
-        package_manager: PackageManager,
+        package_manager: JsPackageManager,
         filter: Box<WorkspaceGlobs>,
         workspaces: HashMap<AbsoluteSystemPathBuf, WorkspaceData>,
     },
@@ -684,7 +684,7 @@ impl Subscriber {
                 ..
             } => {
                 let resp = DiscoveryResponse {
-                    package_manager: package_manager.clone(),
+                    package_manager: *package_manager,
                     workspaces: workspaces.values().cloned().collect(),
                 };
                 // Note that we could implement PartialEq for DiscoveryResponse, but we
@@ -745,7 +745,7 @@ mod test {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_filewatch::{FileSystemWatcher, WatchSource, cookies::CookieWriter};
     use turborepo_repository::{
-        discovery::WorkspaceData, package_manager::PackageManager, workspaces::WorkspaceGlobs,
+        discovery::WorkspaceData, package_manager::JsPackageManager, workspaces::WorkspaceGlobs,
     };
 
     use crate::package_watcher::{PackageWatcher, workspace_path_for_event};
@@ -1324,7 +1324,7 @@ mod test {
             .unwrap();
 
         let resp = package_watcher.discover_packages_blocking().await.unwrap();
-        assert_eq!(resp.package_manager, PackageManager::Pnpm);
+        assert_eq!(resp.package_manager, JsPackageManager::pnpm());
 
         // Remove workspaces file, verify we get an error
         workspaces_path.remove_file().unwrap();
@@ -1350,7 +1350,7 @@ mod test {
             .unwrap();
 
         let resp = package_watcher.discover_packages_blocking().await.unwrap();
-        assert_eq!(resp.package_manager, PackageManager::Pnpm);
+        assert_eq!(resp.package_manager, JsPackageManager::pnpm());
     }
 
     #[tokio::test]
@@ -1394,7 +1394,7 @@ mod test {
             .unwrap();
 
         let resp = package_watcher.discover_packages_blocking().await.unwrap();
-        assert_eq!(resp.package_manager, PackageManager::Npm);
+        assert_eq!(resp.package_manager, JsPackageManager::npm());
 
         // Remove workspaces file, verify we get an error
         root_package_json_path.remove_file().unwrap();
@@ -1419,7 +1419,7 @@ mod test {
             .create_with_contents(r#"{"packageManager": "npm@7.0.0", "workspaces": ["foo/*"]}"#)
             .unwrap();
         let resp = package_watcher.discover_packages_blocking().await.unwrap();
-        assert_eq!(resp.package_manager, PackageManager::Npm);
+        assert_eq!(resp.package_manager, JsPackageManager::npm());
     }
 
     #[tokio::test]
@@ -1456,7 +1456,7 @@ mod test {
             PackageWatcher::new(repo_root.clone(), recv, cookie_writer, false).unwrap();
 
         let resp = package_watcher.discover_packages_blocking().await.unwrap();
-        assert_eq!(resp.package_manager, PackageManager::Pnpm);
+        assert_eq!(resp.package_manager, JsPackageManager::pnpm());
 
         workspaces_path.remove_file().unwrap();
         // No more workspaces file, verify we're in an invalid state
@@ -1478,7 +1478,7 @@ mod test {
             .create_with_contents(r#"{"packageManager": "npm@7.0.0", "workspaces": ["foo/*"]}"#)
             .unwrap();
         let resp = package_watcher.discover_packages_blocking().await.unwrap();
-        assert_eq!(resp.package_manager, PackageManager::Npm);
+        assert_eq!(resp.package_manager, JsPackageManager::npm());
     }
 
     #[tokio::test]
@@ -1517,6 +1517,6 @@ mod test {
             PackageWatcher::new(repo_root.clone(), recv, cookie_writer, true).unwrap();
 
         let resp = package_watcher.discover_packages_blocking().await.unwrap();
-        assert_eq!(resp.package_manager, PackageManager::Pnpm);
+        assert_eq!(resp.package_manager, JsPackageManager::pnpm());
     }
 }
