@@ -2,8 +2,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    fmt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use turbopath::{
@@ -16,7 +17,7 @@ use turborepo_trace_core::repo::{
     RepoModel, TurboConfig, TurboFutureFlags, TurboGlobals, TurboRoot, TurboRootEntry, TurboTask,
 };
 use turborepo_turbo_json::{
-    ChainLoader, ConfigResolver, FutureFlags, HasConfigBeyondExtends, LoaderError,
+    AmbiguousExtends, ChainLoader, ConfigResolver, FutureFlags, HasConfigBeyondExtends,
     RawTaskDefinition, TaskConfig, TurboJson, TurboJsonLoader, TurboJsonReader, Validator,
 };
 
@@ -34,7 +35,7 @@ struct Scope {
 #[derive(Debug, Default)]
 pub struct DiskModel {
     scopes: BTreeMap<String, Vec<Scope>>,
-    loaders: Mutex<HashMap<(PathBuf, Option<String>), Result<Arc<LoaderState>, String>>>,
+    loaders: Mutex<HashMap<PathBuf, Result<Arc<LoaderState>, String>>>,
     packages: Mutex<HashMap<PackageKey, TurboConfig>>,
     roots: Mutex<HashMap<PathBuf, TurboRoot>>,
     microfrontends: Mutex<HashMap<(PathBuf, PathBuf), MicrofrontendsConfig>>,
@@ -51,6 +52,8 @@ struct PackageKey {
 struct LoaderState {
     loader: TurboJsonLoader,
     covered: BTreeSet<String>,
+    selectors: SelectorIndex,
+    configs: BTreeMap<PackageName, OnceLock<LoadedConfig>>,
 }
 
 impl std::fmt::Debug for LoaderState {
@@ -59,11 +62,131 @@ impl std::fmt::Debug for LoaderState {
     }
 }
 
-fn scope_toolchain(s: &Scope) -> Option<&str> {
-    s.qualified
-        .as_deref()
+enum LoadedConfig {
+    Missing,
+    Present(Box<TurboJson>),
+    Error(String),
+}
+
+impl LoaderState {
+    fn prepared<'a>(&'a self, package: &PackageName) -> Option<&'a LoadedConfig> {
+        let cell = self.configs.get(package)?;
+        Some(cell.get_or_init(|| self.prepare(package)))
+    }
+
+    fn prepare(&self, package: &PackageName) -> LoadedConfig {
+        let workspace = self
+            .selectors
+            .scope_for(package)
+            .map(|s| s.identity.clone())
+            .unwrap_or_else(|| package.clone());
+        match self.loader.load(package) {
+            Ok(config) => {
+                let mut config = config.clone();
+                for selector in config.extends.as_inner_mut().iter_mut() {
+                    match self.selectors.resolve_extends(&workspace, selector) {
+                        Ok(resolved) => *selector = resolved.to_string(),
+                        Err(error) => return LoadedConfig::Error(error.to_string()),
+                    }
+                }
+                LoadedConfig::Present(Box::new(config))
+            }
+            Err(error) if error.is_no_turbo_json() => LoadedConfig::Missing,
+            Err(error) => LoadedConfig::Error(error.to_string()),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TraceLoaderError(String);
+
+impl fmt::Display for TraceLoaderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TraceLoaderError {}
+
+#[derive(Clone, Debug)]
+struct SelectorScope {
+    identity: PackageName,
+    bare: String,
+    qualified: Option<String>,
+}
+
+impl SelectorScope {
+    fn toolchain(&self) -> Option<&str> {
+        qualified_toolchain(self.qualified.as_deref())
+    }
+}
+
+fn qualified_toolchain(qualified: Option<&str>) -> Option<&str> {
+    qualified
         .and_then(|q| q.split_once(':'))
         .map(|(toolchain, _)| toolchain)
+}
+
+#[derive(Clone, Debug, Default)]
+struct SelectorIndex {
+    scopes: BTreeMap<String, SelectorScope>,
+}
+
+impl SelectorIndex {
+    fn add(&mut self, scope: SelectorScope) {
+        self.scopes
+            .entry(scope.identity.as_str().to_owned())
+            .or_insert(scope);
+    }
+
+    fn scope_for(&self, package: &PackageName) -> Option<&SelectorScope> {
+        self.scopes.get(package.as_str()).or_else(|| {
+            self.scopes
+                .values()
+                .find(|s| s.qualified.as_deref() == Some(package.as_str()))
+        })
+    }
+
+    fn resolve_extends(
+        &self,
+        workspace: &PackageName,
+        selector: &str,
+    ) -> Result<PackageName, AmbiguousExtends> {
+        if selector == "//" {
+            return Ok(PackageName::Root);
+        }
+        let mut matches: Vec<&SelectorScope> = self
+            .scopes
+            .values()
+            .filter(|s| s.identity.as_str() == selector || s.qualified.as_deref() == Some(selector))
+            .collect();
+        if matches.is_empty() {
+            matches.extend(self.scopes.values().filter(|s| s.bare == selector));
+        }
+        matches.sort_by(|a, b| a.identity.cmp(&b.identity));
+        match matches.as_slice() {
+            [] => Ok(PackageName::from(selector)),
+            [only] => Ok(only.identity.clone()),
+            _ => {
+                let owner = self
+                    .scopes
+                    .get(workspace.as_str())
+                    .and_then(SelectorScope::toolchain);
+                if let Some(matched) = matches.iter().find(|s| s.toolchain() == owner) {
+                    return Ok(matched.identity.clone());
+                }
+                Err(AmbiguousExtends {
+                    workspace: workspace.clone(),
+                    selector: selector.to_owned(),
+                    choices: matches
+                        .iter()
+                        .map(|s| s.identity.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                })
+            }
+        }
+    }
 }
 
 impl DiskModel {
@@ -165,17 +288,15 @@ impl DiskModel {
     }
 
     fn loader_for(&self, root: &Path, extra: Option<&Scope>) -> Result<Arc<LoaderState>, String> {
-        let preferred = extra.and_then(scope_toolchain).map(str::to_owned);
-        let key = (root.to_path_buf(), preferred);
         let mut loaders = self.loaders.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(Ok(state)) = loaders.get(&key)
+        if let Some(Ok(state)) = loaders.get(root)
             && extra.is_none_or(|s| state.covered.contains(&s.rel))
         {
             return Ok(Arc::clone(state));
         }
         let state = self.build_loader(root, extra).map(Arc::new);
         if state.is_ok() {
-            loaders.insert(key, state.clone());
+            loaders.insert(root.to_path_buf(), state.clone());
         }
         state
     }
@@ -187,9 +308,9 @@ impl DiskModel {
         let abs_root_turbo = AbsoluteSystemPathBuf::try_from(root_turbo.as_path())
             .map_err(|e| format!("root turbo.json {}: {e}", root_turbo.display()))?;
 
-        let preferred = extra.and_then(scope_toolchain).unwrap_or("javascript");
         let mut dirs: BTreeMap<PackageName, AnchoredSystemPathBuf> = BTreeMap::new();
         let mut covered = BTreeSet::new();
+        let mut selectors = SelectorIndex::default();
         let add_scope = |s: &Scope, dirs: &mut BTreeMap<PackageName, AnchoredSystemPathBuf>| {
             let raw = if s.rel == "." { "" } else { s.rel.as_str() };
             let Ok(anchored) = AnchoredSystemPathBuf::from_raw(raw) else {
@@ -197,16 +318,6 @@ impl DiskModel {
             };
             dirs.entry(s.identity.clone())
                 .or_insert_with(|| anchored.clone());
-            if s.bare != "//" {
-                let bare = PackageName::from(s.bare.as_str());
-                if bare != s.identity
-                    && (scope_toolchain(s) == Some(preferred) || !dirs.contains_key(&bare))
-                {
-                    // Bare extends selectors resolve in the declaring toolchain;
-                    // another toolchain's same-named package must not shadow it.
-                    dirs.insert(bare, anchored.clone());
-                }
-            }
             if let Some(q) = &s.qualified {
                 let qualified = PackageName::from(q.as_str());
                 if qualified != s.identity && Some(q.as_str()) != Some(s.bare.as_str()) {
@@ -218,6 +329,11 @@ impl DiskModel {
             for s in scopes {
                 covered.insert(s.rel.clone());
                 add_scope(s, &mut dirs);
+                selectors.add(SelectorScope {
+                    identity: s.identity.clone(),
+                    bare: s.bare.clone(),
+                    qualified: s.qualified.clone(),
+                });
             }
         }
         if self.scopes.is_empty() {
@@ -225,22 +341,43 @@ impl DiskModel {
                 let identity = PackageName::from(name.as_str());
                 let raw = if rel == "." { "" } else { rel.as_str() };
                 if let Ok(anchored) = AnchoredSystemPathBuf::from_raw(raw) {
-                    dirs.entry(identity).or_insert(anchored);
+                    dirs.entry(identity.clone()).or_insert(anchored);
                 }
+                selectors.add(SelectorScope {
+                    identity,
+                    bare: name,
+                    qualified: None,
+                });
                 covered.insert(rel);
             }
         }
         if let Some(s) = extra {
             covered.insert(s.rel.clone());
             add_scope(s, &mut dirs);
+            selectors.add(SelectorScope {
+                identity: s.identity.clone(),
+                bare: s.bare.clone(),
+                qualified: s.qualified.clone(),
+            });
         }
         let reader = TurboJsonReader::new(abs_root);
+        let mut configs: BTreeMap<PackageName, OnceLock<LoadedConfig>> = dirs
+            .keys()
+            .cloned()
+            .map(|name| (name, OnceLock::new()))
+            .collect();
+        configs.entry(PackageName::Root).or_default();
         let loader = TurboJsonLoader::workspace(
             reader,
             abs_root_turbo,
             dirs.iter().map(|(name, dir)| (name.clone(), dir.as_ref())),
         );
-        Ok(LoaderState { loader, covered })
+        Ok(LoaderState {
+            loader,
+            covered,
+            selectors,
+            configs,
+        })
     }
 
     fn root_turbo_path(&self, root: &Path) -> PathBuf {
@@ -410,16 +547,25 @@ fn path_to_root(rel: &str) -> String {
     }
 }
 
-struct LoaderChain<'a>(&'a TurboJsonLoader);
+struct LoaderChain<'a> {
+    state: &'a LoaderState,
+}
 
 impl<'a> ChainLoader<'a> for LoaderChain<'a> {
-    type Error = LoaderError;
+    type Error = TraceLoaderError;
 
     fn load(&self, package: &PackageName) -> Result<Option<&'a TurboJson>, Self::Error> {
-        match self.0.load(package) {
+        if let Some(config) = self.state.prepared(package) {
+            return match config {
+                LoadedConfig::Missing => Ok(None),
+                LoadedConfig::Present(config) => Ok(Some(config.as_ref())),
+                LoadedConfig::Error(error) => Err(TraceLoaderError(error.clone())),
+            };
+        }
+        match self.state.loader.load(package) {
             Ok(tj) => Ok(Some(tj)),
             Err(e) if e.is_no_turbo_json() => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => Err(TraceLoaderError(e.to_string())),
         }
     }
 }
@@ -639,7 +785,7 @@ impl DiskModel {
         } else {
             primary.identity.clone()
         };
-        let resolver = ConfigResolver::new(LoaderChain(&state.loader), Validator::new());
+        let resolver = ConfigResolver::new(LoaderChain { state: &state }, Validator::new());
         let chain = match resolver.chain(&package) {
             Ok(chain) => chain,
             Err(e) => {
@@ -913,6 +1059,194 @@ mod tests {
             "{:?}",
             task.spec.uncertainties
         );
+    }
+
+    #[test]
+    fn missing_extended_config_is_observed_and_repaired_by_a_cold_build() {
+        let root = root_with(&[
+            ("package.json", r#"{"name":"root"}"#),
+            ("turbo.json", r#"{"tasks":{"build":{}}}"#),
+            (
+                "apps/web/package.json",
+                r#"{"name":"web","scripts":{"build":"node x.js"}}"#,
+            ),
+            (
+                "apps/web/turbo.json",
+                r#"{"extends":["//","shared"],"tasks":{"build":{"inputs":["src/**"]}}}"#,
+            ),
+            ("packages/shared/package.json", r#"{"name":"shared"}"#),
+        ]);
+
+        let mut ws = turborepo_trace_tasks::sources::Workspace::from_roots(
+            &root,
+            ["apps/web", "packages/shared"],
+        );
+        ws.model = Model::new(DiskModel::default());
+        let frame = turborepo_trace_core::record::start();
+        let set = turborepo_trace_tasks::discover(&ws, &turborepo_trace_tasks::Options::default());
+        let observations = frame.finish();
+        let shared = root.join("packages/shared");
+        assert!(
+            observations.missing.contains(&shared.join("turbo.json")),
+            "missing probes: {:?}",
+            observations.missing
+        );
+        assert!(
+            observations.missing.contains(&shared.join("turbo.jsonc")),
+            "missing probes: {:?}",
+            observations.missing
+        );
+        let web_build = set
+            .get(&"task:apps/web#build".parse().unwrap())
+            .expect("web build");
+        assert!(
+            web_build
+                .spec
+                .uncertainties
+                .iter()
+                .any(|u| u.kind == turborepo_trace_core::UncertaintyKind::ParseIncomplete),
+            "a missing extended config is incomplete: {:?}",
+            web_build.spec.uncertainties
+        );
+
+        std::fs::write(
+            shared.join("turbo.json"),
+            r#"{"extends":["//"],"tasks":{"build":{"inputs":["src/**"]}}}"#,
+        )
+        .unwrap();
+        let mut ws = turborepo_trace_tasks::sources::Workspace::from_roots(
+            &root,
+            ["apps/web", "packages/shared"],
+        );
+        ws.model = Model::new(DiskModel::default());
+        let set = turborepo_trace_tasks::discover(&ws, &turborepo_trace_tasks::Options::default());
+        let web_build = set
+            .get(&"task:apps/web#build".parse().unwrap())
+            .expect("web build");
+        assert!(
+            web_build.spec.uncertainties.is_empty(),
+            "a cold build loads the repaired config: {:?}",
+            web_build.spec.uncertainties
+        );
+        assert!(
+            web_build
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.dir.ends_with("apps/web/src")),
+            "repaired inputs apply: {:?}",
+            web_build.spec.memberships
+        );
+    }
+
+    #[test]
+    fn extends_selectors_resolve_in_their_declaring_toolchain() {
+        let root = root_with(&[
+            ("package.json", r#"{"name":"root"}"#),
+            ("turbo.json", r#"{"tasks":{"build":{}}}"#),
+            (
+                "crates/app/turbo.json",
+                r#"{"extends":["//","shared"],"tasks":{"build":{}}}"#,
+            ),
+            (
+                "crates/shared/turbo.json",
+                r#"{"extends":["//"],"tasks":{"build":{"outputs":["rust-out/**"],"env":["RUST_ENV"]}}}"#,
+            ),
+            (
+                "crates/proxy/turbo.json",
+                r#"{"extends":["//","javascript:web"],"tasks":{"build":{}}}"#,
+            ),
+            (
+                "packages/shared/turbo.json",
+                r#"{"extends":["//"],"tasks":{"build":{"outputs":["js-out/**"],"env":["JS_ENV"],"dependsOn":["js-only"]}}}"#,
+            ),
+            (
+                "packages/web/turbo.json",
+                r#"{"extends":["//","shared"],"tasks":{"build":{}}}"#,
+            ),
+        ]);
+        let scope = |identity: &str, bare: &str, qualified: &str, rel: &str| Scope {
+            identity: PackageName::from(identity),
+            bare: bare.to_owned(),
+            qualified: Some(qualified.to_owned()),
+            rel: rel.to_owned(),
+            has_mfe_dep: false,
+        };
+        let model = DiskModel {
+            scopes: BTreeMap::from([
+                (
+                    "crates/app".to_owned(),
+                    vec![scope("app", "app", "rust:app", "crates/app")],
+                ),
+                (
+                    "crates/shared".to_owned(),
+                    vec![scope(
+                        "rust:shared",
+                        "shared",
+                        "rust:shared",
+                        "crates/shared",
+                    )],
+                ),
+                (
+                    "crates/proxy".to_owned(),
+                    vec![scope("proxy", "proxy", "rust:proxy", "crates/proxy")],
+                ),
+                (
+                    "packages/shared".to_owned(),
+                    vec![scope(
+                        "javascript:shared",
+                        "shared",
+                        "javascript:shared",
+                        "packages/shared",
+                    )],
+                ),
+                (
+                    "packages/web".to_owned(),
+                    vec![scope("web", "web", "javascript:web", "packages/web")],
+                ),
+            ]),
+            ..Default::default()
+        };
+        let query = |rel: &str, name: &str, native: Option<&str>| {
+            let dir = root.join(rel);
+            model.turbo_package(
+                &root,
+                &PackageQuery {
+                    dir: &dir,
+                    rel,
+                    name: Some(name),
+                    native_name: native,
+                },
+            )
+        };
+
+        let native = query("crates/app", "app", Some("app"));
+        assert_eq!(native.error, None);
+        let task = &native.tasks["build"];
+        assert_eq!(task.env, ["RUST_ENV"]);
+        assert_eq!(task.outputs, ["rust-out/**"]);
+        assert!(!task.task_dependencies.contains(&"js-only".to_owned()));
+
+        let js = query("packages/web", "web", None);
+        assert_eq!(js.error, None);
+        let task = &js.tasks["build"];
+        assert_eq!(task.env, ["JS_ENV"]);
+        assert_eq_outputs(&task.outputs, &["js-out/**"]);
+
+        let proxy = query("crates/proxy", "proxy", Some("proxy"));
+        assert_eq!(proxy.error, None);
+        let task = &proxy.tasks["build"];
+        assert_eq!(task.env, ["JS_ENV"]);
+        assert!(!task.env.contains(&"RUST_ENV".to_owned()));
+        assert_eq_outputs(&task.outputs, &["js-out/**"]);
+    }
+
+    fn assert_eq_outputs(actual: &[String], expected: &[&str]) {
+        let mut actual = actual.to_vec();
+        actual.sort();
+        let mut expected: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+        expected.sort();
+        assert_eq!(actual, expected);
     }
 
     #[test]

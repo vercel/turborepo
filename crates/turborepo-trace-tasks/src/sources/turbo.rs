@@ -310,9 +310,11 @@ impl TaskSource for Turbo {
             native_name: native.as_deref(),
         };
         let config = ws.model.get().turbo_package(&ws.root, &query);
+        let mut read_files = Vec::new();
         for file in &config.files {
             if fsx::is_file(file) {
                 turborepo_trace_core::record::read(file);
+                read_files.push(file.clone());
             } else {
                 turborepo_trace_core::record::missing(file);
             }
@@ -326,7 +328,7 @@ impl TaskSource for Turbo {
             }
         }
         if let Some(error) = &config.error {
-            return unreadable(cx, &config.files, error);
+            return unreadable(cx, &read_files, error);
         }
         if config.tasks.is_empty() {
             return Vec::new();
@@ -341,7 +343,7 @@ impl TaskSource for Turbo {
         for (name, def) in config.tasks {
             let mut t = DiscoveredTask::new(cx.script_id(&name), name, pkg.dir.clone());
             t.mode = Contribution::Augments;
-            t.files = config.files.clone();
+            t.files = read_files.clone();
             apply_task(&def, &pkg.dir, &nested, &mut t.spec);
             apply_globals(&config.globals, &ws.root, &mut t.spec);
             out.push(t);
@@ -503,6 +505,40 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn startup_and_jit_input_exclusions_stay_in_their_mode() {
+        let pkg_dir = Path::new("/repo/apps/web");
+        let def = TurboTask {
+            inputs: vec!["!src/ignored/**".into(), "src/**".into()],
+            default_inputs: false,
+            jit_inputs: vec![
+                "generated/**".into(),
+                "!generated/private/**".into(),
+                "!src/**".into(),
+            ],
+            ..Default::default()
+        };
+        let mut spec = TaskSpec::default();
+        apply_task(&def, pkg_dir, &[], &mut spec);
+        spec.normalize();
+
+        let src = spec
+            .memberships
+            .iter()
+            .find(|m| m.dir == pkg_dir.join("src"))
+            .expect("startup src membership");
+        assert_eq!(src.pattern, "**");
+        assert_eq!(src.exclude, ["ignored/**"]);
+
+        let generated = spec
+            .memberships
+            .iter()
+            .find(|m| m.dir == pkg_dir.join("generated"))
+            .expect("jit generated membership");
+        assert_eq!(generated.pattern, "**");
+        assert_eq!(generated.exclude, ["private/**"]);
     }
 
     #[test]
