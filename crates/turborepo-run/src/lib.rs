@@ -1427,7 +1427,7 @@ impl turborepo_query_api::QueryRun for Run {
             self.execution.filter_selectors.clone(),
         )
         .with_affected_range(Some((base, head)));
-        builder::RunBuilder::calculate_filtered_packages(
+        plan::calculate_filtered_packages(
             self.repo_root(),
             &self.execution.opts,
             &selection,
@@ -1445,7 +1445,7 @@ impl turborepo_query_api::QueryRun for Run {
         base: Option<&str>,
         head: Option<&str>,
     ) -> Result<turborepo_types::TaskInputChanges, turborepo_query_api::AffectedPackagesError> {
-        match builder::changed_files_for_affected_range(self.scm(), self.repo_root(), base, head)
+        match plan::changed_files_for_affected_range(self.scm(), self.repo_root(), base, head)
             .map_err(|e| turborepo_query_api::AffectedPackagesError::Other(Box::new(e)))?
         {
             Ok(files) => Ok(files),

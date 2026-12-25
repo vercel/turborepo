@@ -27,7 +27,7 @@ use turborepo_scm::SCM;
 use turborepo_task_id::TaskId;
 use turborepo_types::{TaskCommandOverride, TaskDefinition};
 
-use crate::builder::RunEngine;
+use crate::plan::RunEngine;
 
 /// What the selection may read of the run.
 pub struct AffectedTestsContext<'a> {
