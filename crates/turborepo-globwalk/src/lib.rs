@@ -697,7 +697,17 @@ impl PatternSet {
 
     /// The disk-free reading of the set, for paths the caller already has.
     pub fn matcher(&self) -> Result<Matcher, WalkError> {
-        Matcher::compile(&self.include, &self.exclude)
+        Matcher::compile(&self.include, &self.exclude, IncludeLiteral::Tree)
+    }
+
+    /// The reading for a pattern set whose inclusions name individual paths,
+    /// such as a workspace glob naming a package directory. A literal
+    /// inclusion matches only the spelling it has after [`fix_glob_pattern`],
+    /// without the walker's normalization or directory-tree widening that
+    /// [`PatternSet::matcher`] applies. Exclusions keep the walker's rule that
+    /// `X` also excludes `X/**`.
+    pub fn exact_matcher(&self) -> Result<Matcher, WalkError> {
+        Matcher::compile(&self.include, &self.exclude, IncludeLiteral::Path)
     }
 
     /// The include patterns, after [`fix_glob_pattern`].
@@ -752,17 +762,33 @@ pub struct Matcher {
     exclude: Vec<MatcherPattern>,
 }
 
+#[derive(Clone, Copy)]
+enum IncludeLiteral {
+    Tree,
+    Path,
+}
+
 impl Matcher {
-    fn compile(include: &[String], exclude: &[String]) -> Result<Self, WalkError> {
+    fn compile(
+        include: &[String],
+        exclude: &[String],
+        include_literal: IncludeLiteral,
+    ) -> Result<Self, WalkError> {
         let mut include_patterns = Vec::with_capacity(include.len() * 2);
         for pattern in include {
             // `PatternSet::new` has already fixed the stored pattern once; the
-            // walker fixes it again in `preprocess_paths_and_globs`, so the
-            // matcher applies the same second pass before compiling.
+            // walker fixes it again in `preprocess_paths_and_globs`, so a
+            // walker-shaped matcher applies the same second pass before
+            // compiling. An exact matcher compiles the spelling as stored.
             let fixed = fix_glob_pattern(pattern);
-            let pattern = normalize_matcher_pattern(&fixed);
-            include_patterns.push(MatcherPattern::compile(&pattern)?);
-            if let Some(tree) = directory_inclusion_tree(&pattern) {
+            let normalized = match include_literal {
+                IncludeLiteral::Tree => normalize_matcher_pattern(&fixed),
+                IncludeLiteral::Path => Cow::Borrowed(pattern.as_str()),
+            };
+            include_patterns.push(MatcherPattern::compile(&normalized)?);
+            if matches!(include_literal, IncludeLiteral::Tree)
+                && let Some(tree) = directory_inclusion_tree(&normalized)
+            {
                 include_patterns.push(MatcherPattern::compile(&tree)?);
             }
         }
@@ -770,8 +796,11 @@ impl Matcher {
         let mut exclude_patterns = Vec::with_capacity(exclude.len() * 2);
         for pattern in exclude {
             let fixed = fix_glob_pattern(pattern);
-            let pattern = normalize_matcher_pattern(&fixed);
-            for variant in walk_exclusion_patterns(&pattern) {
+            let normalized = match include_literal {
+                IncludeLiteral::Tree => normalize_matcher_pattern(&fixed),
+                IncludeLiteral::Path => Cow::Borrowed(pattern.as_str()),
+            };
+            for variant in walk_exclusion_patterns(&normalized) {
                 exclude_patterns.push(MatcherPattern::compile(&variant)?);
             }
         }
@@ -5288,6 +5317,95 @@ mod pattern_set_test {
             patterns.matcher(),
             Err(WalkError::BadPattern(_, _))
         ));
+        assert!(matches!(
+            patterns.exact_matcher(),
+            Err(WalkError::BadPattern(_, _))
+        ));
+    }
+
+    #[test]
+    fn exact_matcher_matches_wax_for_directory_globs() {
+        use wax::Program as _;
+
+        use crate::fix_glob_pattern;
+
+        for patterns in [
+            vec!["packages/*"],
+            vec!["apps/*", "packages/**", "tools/{cli,web}"],
+            vec!["**/node_modules/**", "**/.git", "**/.yarn"],
+            vec!["пакеты/?", "apps/[a-z]*", "**foo"],
+            vec![".", "packages/", "literal\\*"],
+        ] {
+            let raw: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
+            let fixed: Vec<_> = raw
+                .iter()
+                .map(|pattern| fix_glob_pattern(pattern))
+                .collect();
+            let wax_any = wax::any(fixed.iter().map(|pattern| pattern.as_ref())).unwrap();
+            let exact = PatternSet::new(&raw, &[] as &[String])
+                .exact_matcher()
+                .unwrap();
+            for path in [
+                "",
+                ".",
+                "packages",
+                "packages/",
+                "packages/web",
+                "packages/a/b",
+                "apps/cli",
+                "tools/web",
+                "пакеты/猫",
+                "x/node_modules/pkg",
+                "node_modules/",
+                ".git",
+                "foo",
+                "afoo",
+                "literal*",
+                "apps/a\nb",
+            ] {
+                assert_eq!(
+                    exact.is_match(path),
+                    wax_any.is_match(path),
+                    "{patterns:?}: {path:?}"
+                );
+            }
+        }
+        let empty = PatternSet::new(&[] as &[&str], &[] as &[&str])
+            .exact_matcher()
+            .unwrap();
+        assert!(
+            !empty.is_match(""),
+            "an empty inclusion list selects nothing"
+        );
+    }
+
+    #[test]
+    fn exact_matcher_keeps_literal_inclusions_exact_and_widens_exclusions() {
+        let literal = PatternSet::new(&["packages/web"], &[] as &[&str])
+            .exact_matcher()
+            .unwrap();
+        assert!(literal.is_match("packages/web"));
+        assert!(
+            !literal.is_match("packages/web/src"),
+            "a literal workspace glob names its own directory, not its tree"
+        );
+        assert!(!literal.is_match("packages/other"), "negative case");
+        assert_eq!(
+            literal.is_match("Packages/Web"),
+            cfg!(windows),
+            "literal casing follows wax's platform rules"
+        );
+
+        let set = PatternSet::new(&["packages/**"], &["packages/excluded"])
+            .exact_matcher()
+            .unwrap();
+        assert!(set.is_match("packages/web/src"));
+        assert!(!set.is_match("packages/excluded"));
+        assert!(
+            !set.is_match("packages/excluded/nested"),
+            "a bare excluded directory also excludes its subtree"
+        );
+        assert!(set.is_match("packages/excluded-other"));
     }
 
     #[test]
