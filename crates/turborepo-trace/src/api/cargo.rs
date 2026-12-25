@@ -206,7 +206,7 @@ impl UnitGraph {
 
 pub(crate) struct TestPlan {
     #[cfg(feature = "rust")]
-    feature_units: Vec<base::FeatureUnit>,
+    graph: UnitGraph,
     #[cfg(feature = "rust")]
     probe_env: ProbeEnv,
     // Cargo can compile one source as several targets, even in different packages.
@@ -224,8 +224,6 @@ impl TestPlan {
         probe_env: &ProbeEnv,
     ) -> anyhow::Result<Self> {
         let graph = UnitGraph::load(root, &root.join("Cargo.toml"), probe_env)?;
-        #[cfg(feature = "rust")]
-        let feature_units = graph.feature_units(root);
         let metadata_output = probe_env
             .command("cargo", root)
             .current_dir(root)
@@ -274,7 +272,7 @@ impl TestPlan {
                 .is_some_and(|dir| src.starts_with(dir))
         };
         let mut features = BTreeMap::new();
-        for i in graph.roots {
+        for &i in &graph.roots {
             let unit = graph.units.get(i).context("invalid Cargo root")?;
             let name = members
                 .get(&unit.pkg_id)
@@ -313,7 +311,7 @@ impl TestPlan {
         }
         Ok(Self {
             #[cfg(feature = "rust")]
-            feature_units,
+            graph,
             #[cfg(feature = "rust")]
             probe_env: probe_env.clone(),
             roots,

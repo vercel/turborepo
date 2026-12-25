@@ -39,7 +39,7 @@ pub(crate) fn spare(
     g: &Graph,
     changes: &[Change],
     git: Option<&Git>,
-    plan: Option<&crate::api::cargo::TestPlan>,
+    compared_features: bool,
     patch: &mut Patch,
 ) -> Vec<(String, Vec<NodeId>)> {
     let Some(git) = git else { return Vec::new() };
@@ -70,11 +70,8 @@ pub(crate) fn spare(
         else {
             continue;
         };
-        // A changed member can enable a feature in an unchanged dependency.
-        // The root manifest alone cannot tell us which crates Cargo unifies.
-        if changed.len() > 1
-            && (path != "Cargo.toml" || !plan.is_some_and(|p| p.same_features(root, git)))
-        {
+        // Without a Cargo plan the member edits can change unified features.
+        if changed.len() > 1 && (path != "Cargo.toml" || !compared_features) {
             continue;
         }
         let mut members = HashMap::new();

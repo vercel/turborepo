@@ -280,6 +280,58 @@ fn adopting_a_workspace_dependency_can_enable_tests_in_an_unchanged_member() {
 }
 
 #[test]
+fn changing_a_members_features_also_selects_other_consumers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n",
+    );
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers=['crates/*']\nresolver='2'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> bool { cfg!(feature = \"extra\") }\n",
+    );
+    for name in ["consumer", "unrelated"] {
+        write(
+            &root,
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        write(
+            &root,
+            &format!("crates/{name}/src/lib.rs"),
+            "pub fn f() {}\n",
+        );
+    }
+    change(
+        &root,
+        "crates/consumer/Cargo.toml",
+        "[dependencies]\nlib-a={path='../lib-a'}\n",
+    );
+    write(
+        &root,
+        "crates/consumer/src/lib.rs",
+        "#[test] fn check() { assert!(!lib_a::greeting()); }\n",
+    );
+    commit(&root, "baseline");
+    write(
+        &root,
+        "crates/app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlib-a={path='../\
+         lib-a', features=['extra']}\n",
+    );
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["app", "consumer", "lib-a"]
+    );
+}
+
+#[test]
 fn an_example_does_not_disable_narrowing() {
     let (_tmp, root) = temp_repo();
     workspace(
