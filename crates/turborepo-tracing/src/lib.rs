@@ -332,6 +332,11 @@ impl TurboSubscriber {
         }
     }
 
+    /// A cloneable handle to the switchable tracing stderr writer.
+    pub fn stderr_handle(&self) -> SwitchableWriterHandle {
+        self.stderr_handle.clone()
+    }
+
     /// Suppress the tracing stderr layer. Used when the TUI is active
     /// and verbosity is off — tracing output is silently dropped.
     pub fn suppress_stderr(&self) {

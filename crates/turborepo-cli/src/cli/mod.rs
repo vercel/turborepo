@@ -1083,10 +1083,6 @@ async fn dispatch_command(
                 }
             }
             client.shutdown().await;
-            if let Some(path) = logger.stderr_redirect_path() {
-                logger.restore_stderr();
-                turborepo_stdio::stdoutln!("Verbose logs written to {path}");
-            }
             Ok(0)
         }
         Command::Prune {
