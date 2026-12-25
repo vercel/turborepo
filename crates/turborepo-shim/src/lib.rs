@@ -24,7 +24,8 @@ use std::process::ExitStatus;
 pub use args::{GlobalFlags, STARTUP_PATHS, STARTUP_SWITCHES, ShimArgs};
 pub use local_turbo_state::turbo_version_has_shim;
 pub use run::{
-    Error, INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR, ShimResult, ShimRuntime, run_with_args,
+    Error, HandOffKind, INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR, Plan, PlanError,
+    PlanResult, ShimResult, ShimRuntime, plan, run_with_args,
 };
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_dirs::ConfigDirs;
