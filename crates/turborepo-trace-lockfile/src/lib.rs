@@ -198,7 +198,7 @@ pub fn parse(kind: LockfileKind, contents: &str) -> Result<Lockfile> {
     if let Some((core_kind, format)) = core_kind {
         return match turborepo_lockfiles::parse_js(core_kind, contents) {
             Ok(core) => adapt::from_core(format, &*core),
-            Err(error) => Err(adapt::map_error(format, error)),
+            Err(error) => Err(adapt::map_parse_error(format, error, contents)),
         };
     }
     match kind {

@@ -1245,6 +1245,7 @@ impl BerryLockfile {
             lockfile: &BerryLockfile,
             locator: &Locator<'_>,
             package: &BerryPackage,
+            by_name: &std::collections::HashMap<String, Vec<String>>,
         ) -> Vec<ViewEdge> {
             let mut edges = Vec::new();
             for (name, range) in package.dependencies.iter().flatten() {
@@ -1259,7 +1260,13 @@ impl BerryLockfile {
                     .ok()
                     .and_then(|dep| lockfile.lockfile_entry_from(&dep, locator))
                     .map(|(_, resolved)| target_of(resolved))
-                    .unwrap_or_else(|| ViewTarget::Unresolved(range.clone()));
+                    .unwrap_or_else(|| match by_name.get(name).map(Vec::as_slice) {
+                        // A resolution may rewire a range to a version the lockfile
+                        // stores under another selector; the sole locked package of
+                        // that name is the same recovery Yarn's reader uses.
+                        Some([only]) => ViewTarget::Package(only.clone()),
+                        _ => ViewTarget::Unresolved(range.clone()),
+                    });
                 edges.push(ViewEdge {
                     name: name.clone(),
                     kind: if optional {
@@ -1303,10 +1310,22 @@ impl BerryLockfile {
             Some(rest[..rest.find('&').unwrap_or(rest.len())].to_string())
         }
 
+        let mut by_name: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for locator in self.locator_package.keys() {
+            if locator.reference.starts_with("workspace:") {
+                continue;
+            }
+            by_name
+                .entry(locator.ident.to_string())
+                .or_default()
+                .push(locator.to_string());
+        }
+
         let mut packages = Vec::new();
         let mut importers = Vec::new();
         for (locator, package) in &self.locator_package {
-            let dependencies = edges_of(self, locator, package);
+            let dependencies = edges_of(self, locator, package, &by_name);
             if let Some(path) = locator.reference.strip_prefix("workspace:") {
                 let mut imp = ViewImporter::new(path);
                 imp.name = Some(locator.ident.to_string());

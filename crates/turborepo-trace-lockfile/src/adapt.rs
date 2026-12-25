@@ -22,14 +22,35 @@ use crate::{
 
 /// Maps a `turborepo-lockfiles` error into the engine's parse error.
 pub(crate) fn map_error(format: LockfileFormat, error: turborepo_lockfiles::Error) -> Error {
-    match (format, &error) {
-        (LockfileFormat::Npm, turborepo_lockfiles::Error::UnsupportedNpmVersion) => {
-            Error::UnsupportedVersion {
-                format,
-                version: "1".to_string(),
-            }
-        }
-        _ => Error::Unsupported(format!("{format} lockfile: {error}")),
+    Error::Unsupported(format!("{format} lockfile: {error}"))
+}
+
+/// Maps a parse error, keeping the npm lockfile version the input names when
+/// the shared loader refuses it.
+pub(crate) fn map_parse_error(
+    format: LockfileFormat,
+    error: turborepo_lockfiles::Error,
+    contents: &str,
+) -> Error {
+    if matches!(
+        (format, &error),
+        (
+            LockfileFormat::Npm,
+            turborepo_lockfiles::Error::UnsupportedNpmVersion
+        )
+    ) && let Some(version) = npm_lockfile_version(contents)
+    {
+        return Error::UnsupportedVersion { format, version };
+    }
+    map_error(format, error)
+}
+
+fn npm_lockfile_version(contents: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(contents).ok()?;
+    match value.get("lockfileVersion")? {
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        serde_json::Value::String(version) => Some(version.clone()),
+        _ => None,
     }
 }
 

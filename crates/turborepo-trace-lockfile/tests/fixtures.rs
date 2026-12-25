@@ -391,6 +391,24 @@ fn npm_v1_is_unsupported() {
 }
 
 #[test]
+fn npm_unsupported_version_reports_the_input_version() {
+    for (src, expected) in [
+        (r#"{"lockfileVersion": 0, "packages": {}}"#, "0"),
+        (r#"{"lockfileVersion": -1, "packages": {}}"#, "-1"),
+        (
+            r#"{"lockfileVersion": 3, "dependencies": {"foo": {"version": "1.0.0"}}}"#,
+            "3",
+        ),
+    ] {
+        let err = parse(LockfileKind::Npm, src).unwrap_err();
+        assert!(
+            matches!(err, Error::UnsupportedVersion { ref version, .. } if version == expected),
+            "{src}: {err}"
+        );
+    }
+}
+
+#[test]
 fn yarn_classic() {
     let mut lock = load("yarn/classic/yarn.lock");
     assert_eq!(lock.format(), LockfileFormat::YarnClassic);

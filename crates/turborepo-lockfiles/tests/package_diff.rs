@@ -2,8 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use turborepo_lockfiles::{
-    ChangedFields, ImporterStatus, LockDiff, LockfileView, NpmLockfile, PnpmLockfile,
-    Yarn1Lockfile, diff_views, view,
+    BerryLockfile, ChangedFields, ImporterStatus, LockDiff, LockfileView, NpmLockfile,
+    PnpmLockfile, Yarn1Lockfile, diff_views, view,
 };
 
 const BASE: &str = "\
@@ -688,4 +688,48 @@ fn bun_file_dependency_keeps_its_resolution_out_of_the_version() {
     assert_eq!(sdk.version, "");
     assert_eq!(sdk.resolution.as_deref(), Some("file:lib/sdk"));
     assert!(diff_views(&view, &view).is_empty());
+}
+
+#[test]
+fn berry_sole_package_recovers_an_unlisted_resolution_range() {
+    use turborepo_lockfiles::diff::ViewTarget;
+
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../lockfile-tests/fixtures/berry-resolution-full/yarn.lock");
+    let src = std::fs::read_to_string(&path).unwrap();
+    let view_of = |src: &str| -> LockfileView {
+        let lock = BerryLockfile::load(src.as_bytes(), None).unwrap();
+        view(&lock).unwrap()
+    };
+    let old = view_of(&src);
+    let is_odd = old.packages().iter().find(|p| p.name == "is-odd").unwrap();
+    assert_eq!(
+        is_odd
+            .dependencies
+            .iter()
+            .find(|e| e.name == "is-number")
+            .unwrap()
+            .target,
+        ViewTarget::Package("is-number@npm:7.0.0".into())
+    );
+
+    let changed = src.replace("checksum: 456ac6f8", "checksum: 556ac6f8");
+    assert_ne!(changed, src);
+    let new = view_of(&changed);
+    let d = diff_views(&old, &new);
+    assert!(
+        d.affected_packages()
+            .closure_changed
+            .contains("is-odd@npm:3.0.1"),
+        "{:?}",
+        d.affected_packages()
+    );
+    assert_eq!(
+        d.importers
+            .iter()
+            .find(|i| i.path == "apps/web")
+            .unwrap()
+            .affected,
+        ["is-odd"]
+    );
 }
