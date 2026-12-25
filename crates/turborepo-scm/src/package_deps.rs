@@ -33,8 +33,10 @@ fn excluded_link(
     exclude_matcher.is_excluded(&relative)
 }
 
-fn exclusion_matcher(excludes: &[PackageInput]) -> Result<Option<Matcher>, Error> {
-    let patterns: Vec<&str> = excludes.iter().map(PackageInput::as_str).collect();
+pub(crate) fn exclusion_matcher<'a>(
+    excludes: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<Matcher>, Error> {
+    let patterns: Vec<&str> = excludes.into_iter().collect();
     if patterns.is_empty() {
         return Ok(None);
     }
@@ -46,18 +48,6 @@ fn exclusion_matcher(excludes: &[PackageInput]) -> Result<Option<Matcher>, Error
 pub(crate) enum InputSelection {
     Package { include_default_files: bool },
     Exact,
-}
-
-pub(crate) fn exact_input_exclusions<S: AsRef<str>>(
-    package_path: &str,
-    inputs: &[S],
-) -> Result<Option<Matcher>, Error> {
-    let exclusions: Vec<PackageInput> = inputs
-        .iter()
-        .filter(|input| input.as_ref().starts_with('!'))
-        .map(|input| PackageInput::resolve(package_path, input.as_ref()))
-        .collect::<Result<_, _>>()?;
-    exclusion_matcher(&exclusions)
 }
 
 impl SCM {
@@ -435,7 +425,7 @@ impl GitRepo {
                 to_hash.push(repo_relative);
             }
         }
-        let exclude_matcher = exclusion_matcher(excludes)?;
+        let exclude_matcher = exclusion_matcher(excludes.iter().map(PackageInput::as_str))?;
         to_hash.retain(|path| {
             !excluded_link(
                 turbo_root,
@@ -664,70 +654,33 @@ impl GitRepo {
         repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
         let full_pkg_path = turbo_root.resolve(package_path);
-        let package_unix_path_buf = package_path.to_unix();
-        let pkg_prefix = self.root().anchor(&full_pkg_path)?.to_unix();
-        let package_unix_path = package_unix_path_buf.as_str();
+        // Keep the git root anchoring check that moves a package whose Git
+        // root cannot address it onto the manual path.
+        self.root().anchor(&full_pkg_path)?;
 
-        let extra_inputs: &[&str] = if include_configs {
-            &globwalk::PACKAGE_CONFIG_INPUTS
+        let spec = if include_configs {
+            crate::input_selection::InputSpec::inputs_only(turbo_root, package_path, inputs)?
         } else {
-            &[]
+            crate::input_selection::InputSpec::exact(turbo_root, package_path, inputs)?
         };
-        let total_inputs = inputs.len() + extra_inputs.len();
-
-        let mut inclusions = Vec::with_capacity(total_inputs);
-        let mut exclusions = Vec::with_capacity(total_inputs);
-
-        let all_inputs = inputs
-            .iter()
-            .map(|s| s.as_ref())
-            .chain(extra_inputs.iter().copied());
-        for raw_glob in all_inputs {
-            let input = PackageInput::resolve(package_unix_path, raw_glob)?;
-            if input.is_exclusion() {
-                exclusions.push(input.into_glob());
-            } else {
-                inclusions.push(input.into_glob());
+        let policy = crate::input_selection::HashPolicy::with_attrs(
+            turbo_root,
+            self.root(),
+            self.git_attrs(),
+            self.slowest_files.as_ref(),
+        );
+        match repo_index {
+            Some(index) => {
+                let files = crate::input_selection::select(&spec, index)?;
+                crate::input_selection::hash(&files, index, &policy)
+            }
+            None => {
+                let view =
+                    crate::source_view::DirectoryWalkView::new(turbo_root, Some(self.root()));
+                let files = crate::input_selection::select(&spec, &view)?;
+                crate::input_selection::hash(&files, &view, &policy)
             }
         }
-        let files = globwalk::globwalk_with_settings(
-            turbo_root,
-            &inclusions,
-            &exclusions,
-            globwalk::WalkType::Files,
-            globwalk::Settings::default().follow_links_within_base(),
-        )?;
-        let exact_exclusions = if include_configs {
-            None
-        } else {
-            exact_input_exclusions(package_unix_path, inputs)?
-        };
-        let mut candidate_paths = Vec::with_capacity(files.len());
-        let mut outside_root = Vec::new();
-        for entry in &files {
-            if let Some(exact_exclusions) = exact_exclusions.as_ref() {
-                let repo_relative = AnchoredSystemPathBuf::relative_path_between(turbo_root, entry);
-                if exact_exclusions.is_excluded(&repo_relative) {
-                    continue;
-                }
-            }
-            match self.root().anchor(entry) {
-                Ok(git_relative) => candidate_paths.push(git_relative.to_unix()),
-                Err(PathError::NotParent(..)) => outside_root.push(entry.clone()),
-                Err(err) => return Err(err.into()),
-            }
-        }
-        let mut hashes = GitHashes::with_capacity(files.len());
-        self.extend_hashes_from_candidates(
-            turbo_root,
-            &full_pkg_path,
-            &pkg_prefix,
-            repo_index,
-            candidate_paths,
-            &mut hashes,
-        )?;
-        self.hash_files_outside_root(turbo_root, &full_pkg_path, &outside_root, &mut hashes)?;
-        Ok(hashes)
     }
 
     #[tracing::instrument(skip(self, turbo_root, inputs, repo_index))]
@@ -784,7 +737,7 @@ impl GitRepo {
                 .iter()
                 .copied()
                 .chain(globwalk::PACKAGE_CONFIG_INPUTS);
-            let link_exclusions = exclusion_matcher(&excludes)?;
+            let link_exclusions = exclusion_matcher(excludes.iter().map(PackageInput::as_str))?;
             for raw_glob in all {
                 if !globwalk::is_glob_pattern(raw_glob) {
                     // Literal file path — resolve directly via stat instead of
@@ -902,7 +855,8 @@ impl GitRepo {
         // we already know all the paths from the combined index + includes.
         // Hash keys are package-relative, so resolve them into the same
         // repo-root-relative space as the exclusion globs before matching.
-        if let Some(exclude_matcher) = exclusion_matcher(&excludes)? {
+        if let Some(exclude_matcher) = exclusion_matcher(excludes.iter().map(PackageInput::as_str))?
+        {
             hashes.retain(|key, _| {
                 let Some(repo_path) =
                     globwalk::resolve_package_path(package_unix_path, key.as_str())
@@ -2471,16 +2425,19 @@ mod tests {
     fn exclusion_matcher_preserves_external_paths_and_local_policy() -> Result<(), Error> {
         let resolve = |raw: &str| PackageInput::resolve("packages/app", raw);
         let external = [resolve("!../../../outside.txt")?];
-        let matcher = exclusion_matcher(&external)?.expect("external exclusion compiles");
+        let matcher = exclusion_matcher(external.iter().map(PackageInput::as_str))?
+            .expect("external exclusion compiles");
         assert!(matcher.is_excluded("../outside.txt"));
         assert!(!matcher.is_excluded("packages/app/outside.txt"));
 
         let external_tree = [resolve("!../../../**")?];
-        let matcher = exclusion_matcher(&external_tree)?.expect("external tree compiles");
+        let matcher = exclusion_matcher(external_tree.iter().map(PackageInput::as_str))?
+            .expect("external tree compiles");
         assert!(!matcher.is_excluded("packages/app/src/index.ts"));
 
         let local = [resolve("!src/**/**/skip.ts")?, resolve("!dist")?];
-        let matcher = exclusion_matcher(&local)?.expect("in-repo exclusions compile");
+        let matcher = exclusion_matcher(local.iter().map(PackageInput::as_str))?
+            .expect("in-repo exclusions compile");
         assert!(matcher.is_excluded("packages/app/src/skip.ts"));
         assert!(matcher.is_excluded("packages/app/src/nested/skip.ts"));
         assert!(!matcher.is_excluded("packages/app/src/not-skip.ts"));

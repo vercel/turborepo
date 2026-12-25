@@ -50,7 +50,8 @@ use turborepo_trace_graph::{
 };
 use turborepo_trace_store::Graph;
 
-/// Data files larger than this are not scanned.
+/// Ordinary data files larger than this are not scanned. Runtime manifests
+/// above this size share a separate budget in `data_facts`.
 const MAX_DATA_BYTES: u64 = 256 << 10;
 
 /// Whether the names layer is on.
@@ -747,7 +748,7 @@ struct DataEntry {
 /// Bump whenever the scanner or the encoding of a fact changes: an entry is
 /// validated per file by size and modification time, so a cache written by an
 /// older `turbo` would otherwise keep the names that older scanner read.
-const DATA_MAGIC: &[u8; 8] = b"TTNAMES5";
+const DATA_MAGIC: &[u8; 8] = b"TTNAMES6";
 
 /// What the list of data files is a function of: the manifest's shards.
 fn graph_key(g: &Graph) -> u64 {
@@ -838,6 +839,13 @@ fn reads_data(a: EdgeAttr) -> bool {
     !a.flags().contains(RefFlags::TYPE_ONLY) && a.kind() != RefKind::Manifest
 }
 
+/// A source that reads the contents, rather than a tool resolving through
+/// the manifest or a task that merely lists it as an input.
+pub(crate) fn runtime_reader(g: &impl GraphView, reader: NodeId, attr: EdgeAttr) -> bool {
+    turborepo_trace_graph::runtime_data_consumption(attr)
+        && g.lang(reader).is_some_and(|l| !l.starts_with("task"))
+}
+
 /// The data files that a first-party source file reads through an edge.
 ///
 /// A tool manifest is included only when a source imports or reads it as data.
@@ -857,7 +865,7 @@ fn data_nodes<G: GraphView, E: GraphView>(g: &G, engine: &Engine<'_, E>) -> Vec<
         let keep = if is_tool_manifest(path) {
             srcs.iter()
                 .zip(attrs)
-                .any(|(&s, &a)| turborepo_trace_graph::runtime_data_consumption(a) && source(s))
+                .any(|(&s, &a)| runtime_reader(g, NodeId(s), a))
         } else {
             srcs.iter()
                 .zip(attrs)
@@ -930,37 +938,55 @@ fn data_facts<V: GraphView>(
             .flat_map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
             .collect()
     });
+    // A lockfile can easily exceed the ordinary data limit. Charge even
+    // cached manifests so warm and cold queries make the same decision.
+    let mut remaining = turbopath::MAX_CONFIG_FILE_BYTES;
     let mut scanned = 0;
     for (e, now) in entries.iter_mut().zip(stats) {
         let path = g.path(NodeId(e.node));
         let abs = root.join(path);
+        let (len, mtime) = now.unwrap_or((u64::MAX, 1));
+        let large = len > MAX_DATA_BYTES;
+        if large {
+            if !is_tool_manifest(path) || len > remaining {
+                // A smaller preceding manifest could free up budget next time.
+                // Do not cache this decision as a fact of the file.
+                e.len = u64::MAX;
+                e.fact = unreadable_fact(path);
+                continue;
+            }
+            remaining -= len;
+        }
         if now == Some((e.len, e.mtime)) {
             continue;
         }
         scanned += 1;
-        let (len, mtime) = now.unwrap_or((u64::MAX, 1));
         e.len = len;
         e.mtime = mtime;
-        e.fact = if len > MAX_DATA_BYTES {
-            // A large ordinary data file is not scanned: a documented gap. A
-            // manifest consumed as data cannot be discarded the same way.
-            unreadable_fact(path)
+        let Ok(src) = turbopath::read_regular_file_bounded_bytes(&abs, len) else {
+            e.fact = unreadable_fact(path);
+            continue;
+        };
+        // The scanner skips long lines or strings. Don't replace an open
+        // read with an incomplete index of a large manifest.
+        if large
+            && (std::str::from_utf8(&src).is_err()
+                || src
+                    .split(|&b| b == b'\n')
+                    .any(|line| line.len() > facts::MAX_STRING))
+        {
+            e.fact = UNANALYZED.to_owned();
+            continue;
+        }
+        let names = if data_kind(path) == Some(true) {
+            facts::scan_json(&src)
         } else {
-            match std::fs::read(&abs) {
-                Ok(src) => {
-                    let names = if data_kind(path) == Some(true) {
-                        facts::scan_json(&src)
-                    } else {
-                        facts::scan_text(&src)
-                    };
-                    if names.is_empty() {
-                        String::new()
-                    } else {
-                        names.encode()
-                    }
-                }
-                Err(_) => unreadable_fact(path),
-            }
+            facts::scan_text(&src)
+        };
+        e.fact = if names.is_empty() {
+            String::new()
+        } else {
+            names.encode()
         };
     }
     if scanned > 0 || fresh_list {
@@ -972,9 +998,7 @@ fn data_facts<V: GraphView>(
             let (sources, attrs) = engine.reverse().neighbors(NodeId(e.node));
             for (&source, &attr) in sources.iter().zip(attrs) {
                 let reader = NodeId(source);
-                if turborepo_trace_graph::runtime_data_consumption(attr)
-                    && g.lang(reader).is_some_and(|l| !l.starts_with("task"))
-                {
+                if runtime_reader(g, reader, attr) {
                     if attr.is_test() {
                         open_readers.test_only.push(reader);
                     } else {

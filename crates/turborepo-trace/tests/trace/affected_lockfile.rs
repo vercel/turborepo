@@ -303,6 +303,28 @@ fn a_dependency_of_the_runner_is_bumped() {
 }
 
 #[test]
+fn a_test_reading_the_lockfile_sees_changes_outside_the_dependency_graph() {
+    let d = repo();
+    let r = d.path();
+    write(
+        r,
+        "packages/d/src/bytes.test.js",
+        r#"test('reads lock', () => {
+        const bytes = require('fs').readFileSync(__dirname + '/../../../pnpm-lock.yaml');
+        expect(bytes.length).toBeGreaterThan(0);
+    });"#,
+    );
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "read lockfile"]);
+    write(
+        r,
+        "pnpm-lock.yaml",
+        &format!("{}\n# comment\n", lock("27.1.0", "30.0.0", "1.3.0")),
+    );
+    assert_eq!(selected(r), ["packages/d/src/bytes.test.js"]);
+}
+
+#[test]
 fn a_dependency_no_test_loads_selects_nothing() {
     let d = repo();
     let r = d.path();
