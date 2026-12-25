@@ -253,6 +253,33 @@ fn workspace_path_entries_affect_consumers_and_explicit_readers() {
 }
 
 #[test]
+fn adopting_a_workspace_dependency_can_enable_tests_in_an_unchanged_member() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n[features]\nextra = []\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() {}\n#[test] fn defaults() { assert!(!cfg!(feature = \"extra\")); }\n",
+    );
+    commit(&root, "base");
+    change(
+        &root,
+        "Cargo.toml",
+        "\n[workspace.dependencies]\nlib-a = { path = 'crates/lib-a' }\n",
+    );
+    write(
+        &root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\nlib-a = { \
+         workspace = true, features = ['extra'] }\n",
+    );
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
 fn an_example_does_not_disable_narrowing() {
     let (_tmp, root) = temp_repo();
     workspace(

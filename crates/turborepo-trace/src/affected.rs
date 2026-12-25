@@ -1074,7 +1074,14 @@ fn affected(
     let cargo_spared = if cmd.no_refresh || cmd.strict || !crate::configdiff::enabled() {
         Vec::new()
     } else {
-        crate::cargodiff::spare(&root, &g, &changes, git.as_ref(), &mut patch)
+        crate::cargodiff::spare(
+            &root,
+            &g,
+            &changes,
+            git.as_ref(),
+            host.and_then(|h| h.cargo),
+            &mut patch,
+        )
     };
     let dg = turborepo_trace_graph::Patched::new(&g, patch);
     turborepo_trace_core::timing::mark("affected: derived layer");
