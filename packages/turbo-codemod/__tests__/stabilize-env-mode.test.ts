@@ -1,11 +1,9 @@
+import path from "node:path";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect } from "@jest/globals";
-import type { SchemaV2 } from "@turbo/types";
-import {
-  transformer,
-  migrateRootConfig,
-  migrateTaskConfigs
-} from "../src/transforms/v1/stabilize-env-mode";
+import stabilizeEnvMode, {
+  transformer
+} from "../src/transforms/stabilize-env-mode";
 
 describe("stabilize-env-mode", () => {
   const { useFixture } = setupTestFixtures({
@@ -13,60 +11,47 @@ describe("stabilize-env-mode", () => {
     test: "stabilize-env-mode"
   });
 
-  it("skips migrateRootConfig when no pipeline key", () => {
-    const config: SchemaV2 = {
-      $schema: "./docs/public/schema.json",
-      globalDependencies: ["$GLOBAL_ENV_KEY"],
-      tasks: {
-        test: {
-          outputs: ["coverage/**/*"],
-          dependsOn: ["^build"]
-        },
-        lint: {
-          outputs: []
-        },
-        dev: {
-          cache: false
-        },
-        build: {
-          outputs: ["dist/**/*", ".next/**/*", "!.next/cache/**"],
-          dependsOn: ["^build", "$TASK_ENV_KEY", "$ANOTHER_ENV_KEY"]
-        }
-      }
-    };
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-argument -- Testing a situation outside of types that users can get themselves into at runtime
-    const doneConfig = migrateRootConfig(config as any);
-
-    expect(doneConfig).toEqual(config);
+  it("exports the transform metadata and function", () => {
+    expect(stabilizeEnvMode.name).toBe("stabilize-env-mode");
+    expect(stabilizeEnvMode.description).toBe(
+      "Rewrite experimentalPassThroughEnv and experimentalGlobalPassThroughEnv"
+    );
+    expect(stabilizeEnvMode.introducedIn).toBe("1.10.0");
+    expect(stabilizeEnvMode.transformer).toBe(transformer);
   });
 
-  it("skips migrateTaskConfigs when no pipeline key", () => {
-    const config: SchemaV2 = {
-      $schema: "./docs/public/schema.json",
-      globalDependencies: ["$GLOBAL_ENV_KEY"],
-      tasks: {
-        test: {
-          outputs: ["coverage/**/*"],
-          dependsOn: ["^build"]
-        },
-        lint: {
-          outputs: []
-        },
-        dev: {
-          cache: false
-        },
-        build: {
-          outputs: ["dist/**/*", ".next/**/*", "!.next/cache/**"],
-          dependsOn: ["^build", "$TASK_ENV_KEY", "$ANOTHER_ENV_KEY"]
-        }
+  it("leaves a config without a pipeline key unchanged", () => {
+    const { root, read, write } = useFixture({
+      fixture: "has-old"
+    });
+    const before = [
+      "{",
+      '  "$schema": "https://turborepo.dev/schema.json",',
+      '  "experimentalGlobalPassThroughEnv": ["GLOBAL_PASSTHROUGH"],',
+      '  "tasks": {',
+      '    "build": {',
+      '      "experimentalPassThroughEnv": ["TASK_PASSTHROUGH"]',
+      "    }",
+      "  }",
+      "}",
+      ""
+    ].join("\n");
+    write("turbo.json", before);
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(result.changes).toEqual({
+      "turbo.json": {
+        action: "unchanged",
+        additions: 0,
+        deletions: 0
       }
-    };
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-argument -- Testing a situation outside of types that users can get themselves into at runtime
-    const doneConfig = migrateTaskConfigs(config as any);
-
-    expect(doneConfig).toEqual(config);
+    });
+    expect(read("turbo.json")).toBe(before);
   });
 
   it("migrates env-mode has-both", () => {
@@ -100,7 +85,7 @@ describe("stabilize-env-mode", () => {
         "turbo.json": {
           "action": "modified",
           "additions": 2,
-          "deletions": 4,
+          "deletions": 2,
         },
       }
     `);
@@ -141,8 +126,8 @@ describe("stabilize-env-mode", () => {
       {
         "turbo.json": {
           "action": "modified",
-          "additions": 2,
-          "deletions": 6,
+          "additions": 3,
+          "deletions": 4,
         },
       }
     `);
@@ -341,12 +326,12 @@ describe("stabilize-env-mode", () => {
         "apps/website/turbo.json": {
           "action": "modified",
           "additions": 1,
-          "deletions": 2,
+          "deletions": 1,
         },
         "turbo.json": {
           "action": "modified",
           "additions": 2,
-          "deletions": 4,
+          "deletions": 2,
         },
       }
     `);
@@ -404,5 +389,330 @@ describe("stabilize-env-mode", () => {
     expect(result.fatalError?.message).toContain(
       "Found both turbo.json and turbo.jsonc"
     );
+  });
+
+  it("preserves comments, formatting, key order and CRLF across root and workspace configs", () => {
+    const { root, read, write } = useFixture({
+      fixture: "with-comments"
+    });
+    const rootPackageJson = read("package.json");
+    const webPackageJson = read("apps/web/package.json");
+    const uiPackageJson = read("packages/ui/package.json");
+    write(
+      "packages/ui/turbo.json",
+      [
+        "{",
+        "  /* Workspace ui comment */",
+        '  "extends": ["//"],',
+        '  "pipeline": {',
+        "    // Task test comment",
+        '    "test": {',
+        '      "experimentalPassThroughEnv": ["UI_LEGACY", "UI_DUPLICATE"],',
+        '      "passThroughEnv": ["UI_EXISTING", "UI_DUPLICATE"],',
+        "    },",
+        "  },",
+        "}",
+        ""
+      ].join("\r\n")
+    );
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(result.changes["turbo.jsonc"]).toEqual({
+      action: "modified",
+      additions: 3,
+      deletions: 3
+    });
+    expect(result.changes[path.join("apps", "web", "turbo.jsonc")]).toEqual({
+      action: "modified",
+      additions: 1,
+      deletions: 1
+    });
+    expect(result.changes[path.join("packages", "ui", "turbo.json")]).toEqual({
+      action: "modified",
+      additions: 1,
+      deletions: 1
+    });
+
+    expect(read("turbo.jsonc")).toBe(
+      [
+        "{",
+        "  // Root schema comment",
+        '  "$schema": "https://turborepo.dev/schema.json",',
+        '  "globalPassThroughEnv": [',
+        '    "EXISTING_GLOBAL",',
+        '    "LEGACY_GLOBAL"',
+        "  ],",
+        '  "pipeline": {',
+        "    // Build task comment",
+        '    "build": {',
+        '      "passThroughEnv": [',
+        '        "EXISTING_BUILD",',
+        '        "LEGACY_BUILD"',
+        "      ],",
+        "      // Build outputs comment",
+        '      "outputs": ["dist/**"]',
+        "    },",
+        '    "lint": {},',
+        '    "dev": {',
+        "      // Dev passthrough comment",
+        '      "passThroughEnv": [',
+        '        "LEGACY_DEV_A",',
+        '        "LEGACY_DEV_B"',
+        "      ]",
+        "    }",
+        "  },",
+        '  "ui": "tui"',
+        "}",
+        ""
+      ].join("\n")
+    );
+
+    expect(read("apps/web/turbo.jsonc")).toBe(
+      [
+        "{",
+        "  // Workspace web comment",
+        '  "extends": ["//"],',
+        '  "pipeline": {',
+        '    "dev": {',
+        "      /* Old task passthrough comment */",
+        '      "passThroughEnv": ["LEGACY_WEB"]',
+        "    }",
+        "  }",
+        "}",
+        ""
+      ].join("\n")
+    );
+
+    expect(read("packages/ui/turbo.json")).toBe(
+      [
+        "{",
+        "  /* Workspace ui comment */",
+        '  "extends": ["//"],',
+        '  "pipeline": {',
+        "    // Task test comment",
+        '    "test": {',
+        '      "passThroughEnv": [',
+        '        "UI_DUPLICATE",',
+        '        "UI_EXISTING",',
+        '        "UI_LEGACY"',
+        "      ],",
+        "    },",
+        "  },",
+        "}",
+        ""
+      ].join("\r\n")
+    );
+
+    expect(read("package.json")).toBe(rootPackageJson);
+    expect(read("apps/web/package.json")).toBe(webPackageJson);
+    expect(read("packages/ui/package.json")).toBe(uiPackageJson);
+  });
+
+  it("supports dry runs without modifying files", () => {
+    const { root, read } = useFixture({
+      fixture: "with-comments"
+    });
+    const rootBefore = read("turbo.jsonc");
+    const webBefore = read("apps/web/turbo.jsonc");
+    const uiBefore = read("packages/ui/turbo.json");
+    const packageJsonBefore = read("package.json");
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: true, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(result.changes["turbo.jsonc"].action).toBe("skipped");
+    expect(result.changes["turbo.jsonc"].additions).toBeGreaterThan(0);
+    expect(result.changes["turbo.jsonc"].deletions).toBeGreaterThan(0);
+    expect(result.changes[path.join("apps", "web", "turbo.jsonc")].action).toBe(
+      "skipped"
+    );
+    expect(
+      result.changes[path.join("apps", "web", "turbo.jsonc")].additions
+    ).toBeGreaterThan(0);
+    expect(
+      result.changes[path.join("packages", "ui", "turbo.json")].action
+    ).toBe("skipped");
+    expect(
+      result.changes[path.join("packages", "ui", "turbo.json")].additions
+    ).toBeGreaterThan(0);
+
+    expect(read("turbo.jsonc")).toBe(rootBefore);
+    expect(read("apps/web/turbo.jsonc")).toBe(webBefore);
+    expect(read("packages/ui/turbo.json")).toBe(uiBefore);
+    expect(read("package.json")).toBe(packageJsonBefore);
+  });
+
+  it("is idempotent on repeat application and keeps comments", () => {
+    const { root, read } = useFixture({
+      fixture: "with-comments"
+    });
+
+    const firstResult = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+    expect(firstResult.fatalError).toBeUndefined();
+
+    const rootAfterFirst = read("turbo.jsonc");
+    const webAfterFirst = read("apps/web/turbo.jsonc");
+    const uiAfterFirst = read("packages/ui/turbo.json");
+
+    const secondResult = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(secondResult.fatalError).toBeUndefined();
+    expect(secondResult.changes).toEqual({
+      "turbo.jsonc": { action: "unchanged", additions: 0, deletions: 0 },
+      [path.join("apps", "web", "turbo.jsonc")]: {
+        action: "unchanged",
+        additions: 0,
+        deletions: 0
+      },
+      [path.join("packages", "ui", "turbo.json")]: {
+        action: "unchanged",
+        additions: 0,
+        deletions: 0
+      }
+    });
+    expect(read("turbo.jsonc")).toBe(rootAfterFirst);
+    expect(read("apps/web/turbo.jsonc")).toBe(webAfterFirst);
+    expect(read("packages/ui/turbo.json")).toBe(uiAfterFirst);
+    expect(rootAfterFirst).toContain("// Root schema comment");
+    expect(rootAfterFirst).toContain("// Build task comment");
+    expect(rootAfterFirst).toContain("// Build outputs comment");
+    expect(rootAfterFirst).toContain("// Dev passthrough comment");
+    expect(webAfterFirst).toContain("// Workspace web comment");
+    expect(webAfterFirst).toContain("/* Old task passthrough comment */");
+    expect(uiAfterFirst).toContain("/* Workspace ui comment */");
+    expect(uiAfterFirst).toContain("// Task test comment");
+  });
+
+  it("deduplicates and sorts existing canonical arrays", () => {
+    const { root, read, write } = useFixture({
+      fixture: "has-old"
+    });
+    write(
+      "turbo.json",
+      [
+        "{",
+        '  "globalPassThroughEnv": ["B", "A", "A"],',
+        '  "pipeline": {',
+        '    "build": {',
+        '      "passThroughEnv": ["D", "C", "C"]',
+        "    }",
+        "  }",
+        "}",
+        ""
+      ].join("\n")
+    );
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(JSON.parse(read("turbo.json"))).toStrictEqual({
+      globalPassThroughEnv: ["A", "B"],
+      pipeline: {
+        build: {
+          passThroughEnv: ["C", "D"]
+        }
+      }
+    });
+  });
+
+  it("keeps empty and null passthrough env behavior", () => {
+    const { root, read, write } = useFixture({
+      fixture: "has-old"
+    });
+    write(
+      "turbo.json",
+      [
+        "{",
+        '  "experimentalGlobalPassThroughEnv": null,',
+        '  "globalPassThroughEnv": [],',
+        '  "pipeline": {',
+        '    "build": {',
+        '      "experimentalPassThroughEnv": null,',
+        '      "passThroughEnv": []',
+        "    },",
+        '    "test": {',
+        '      "experimentalPassThroughEnv": "not-an-array",',
+        '      "passThroughEnv": null',
+        "    }",
+        "  }",
+        "}",
+        ""
+      ].join("\n")
+    );
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(JSON.parse(read("turbo.json"))).toStrictEqual({
+      globalPassThroughEnv: [],
+      pipeline: {
+        build: {
+          passThroughEnv: []
+        },
+        test: {}
+      }
+    });
+  });
+
+  it("aborts without writing any file when the root config cannot be parsed", () => {
+    const { root, read, write } = useFixture({
+      fixture: "with-comments"
+    });
+    const invalid = '{ "pipeline": [ }';
+    write("turbo.jsonc", invalid);
+    const webBefore = read("apps/web/turbo.jsonc");
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError?.message).toContain(
+      "Could not read turbo.jsonc: "
+    );
+    expect(result.changes).toEqual({});
+    expect(read("turbo.jsonc")).toBe(invalid);
+    expect(read("apps/web/turbo.jsonc")).toBe(webBefore);
+  });
+
+  it("aborts without writing any file when a workspace config cannot be parsed", () => {
+    const { root, read, write } = useFixture({
+      fixture: "with-comments"
+    });
+    const rootBefore = read("turbo.jsonc");
+    const invalid = '{ "extends": ["//"], "pipeline": [ }';
+    write("apps/web/turbo.jsonc", invalid);
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError?.message).toContain(
+      `Could not read ${path.join("apps", "web", "turbo.jsonc")}: `
+    );
+    expect(result.changes).toEqual({});
+    expect(read("turbo.jsonc")).toBe(rootBefore);
+    expect(read("apps/web/turbo.jsonc")).toBe(invalid);
   });
 });
