@@ -743,12 +743,15 @@ impl<'g, G: GraphView> Engine<'g, G> {
     /// changes. With `after_change`, deleted paths also match probes
     /// ([`AffectedOptions::after_change`]). `filter`: the traversal filter
     /// of the evaluation pass (importers of changed packages are seeded
-    /// over the edges it accepts).
+    /// over the edges it accepts). When the caller has a separate test walk,
+    /// hand it edits confined to the test build. Do not mark them seen: a
+    /// second, ordinary cause on the same node still has to reach consumers.
     pub(crate) fn seeds(
         &self,
         changes: &ChangeSet,
         after_change: bool,
         filter: EdgeFilter,
+        mut test_seeds: Option<&mut Vec<NodeId>>,
     ) -> (Vec<(NodeId, Cause)>, Vec<Change>) {
         let g = self.g;
         let mut seen = NodeSet::new(g.node_count());
@@ -768,13 +771,20 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     // it as modified (conservative).
                     if let Some(n) = node {
                         matched = true;
-                        add(
-                            n,
-                            &|| Cause::Modified {
-                                path: c.path.clone(),
-                            },
-                            &mut seeds,
-                        );
+                        if c.kind == ChangeKind::Modified
+                            && changes.test_only.contains(&n)
+                            && let Some(own) = test_seeds.as_deref_mut()
+                        {
+                            own.push(n);
+                        } else {
+                            add(
+                                n,
+                                &|| Cause::Modified {
+                                    path: c.path.clone(),
+                                },
+                                &mut seeds,
+                            );
+                        }
                     }
                 }
                 ChangeKind::Deleted => {
@@ -967,6 +977,9 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 }
             }
         }
+        if let Some(own) = test_seeds {
+            own.retain(|&n| !seen.contains(n));
+        }
         (seeds, unmatched)
     }
 
@@ -1015,7 +1028,13 @@ impl<'g, G: GraphView> Engine<'g, G> {
     ) -> (AffectedReport, crate::barrel::PruneReport) {
         let g = self.g;
         let rev = self.reverse();
-        let (mut seeds, unmatched) = self.seeds(changes, opts.after_change, filter);
+        let mut test_seeds = Vec::new();
+        let (mut seeds, unmatched) = self.seeds(
+            changes,
+            opts.after_change,
+            filter,
+            (!task_mode).then_some(&mut test_seeds),
+        );
         // Task mode (`crate::taskmode`): a byte read carries the read file's own change
         // one hop, and the walk skips byte reads and listing-only links.
         let base = filter;
@@ -1031,7 +1050,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
         if let Some(b) = barrels {
             let (rest, cands) = crate::barrel::split_changes(g, changes, b);
             if !cands.is_empty() {
-                let (rest_seeds, _) = self.seeds(&rest, opts.after_change, filter);
+                let (rest_seeds, _) = self.seeds(&rest, opts.after_change, filter, None);
                 deferred = crate::barrel::defer(&mut seeds, &rest_seeds, cands);
             }
         }
@@ -1051,7 +1070,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
             &mut q,
             |_| false,
             own_tests,
-            &[],
+            &test_seeds,
         );
         let reached_count = q.len();
         let cause_of: HashMap<u32, &Cause> = seeds.iter().map(|(n, c)| (n.0, c)).collect();
@@ -1061,7 +1080,12 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 is_affected.insert(n);
                 let mut witness = Self::chain(&parent, n);
                 witness.reverse();
-                let cause = cause_of.get(&witness[0].0).map(|c| (*c).clone());
+                let first = witness[0];
+                let cause = cause_of.get(&first.0).map(|c| (*c).clone()).or_else(|| {
+                    changes.test_only.contains(&first).then(|| Cause::Modified {
+                        path: g.path(first).to_owned(),
+                    })
+                });
                 results.push(EntryResult {
                     entry: n,
                     verdict: Verdict::Affected,
@@ -1212,7 +1236,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
             policy: opts.policy,
             entry_count: entries.len(),
             entries: results,
-            seed_count: seeds.len() + deferred.len(),
+            seed_count: seeds.len() + deferred.len() + test_seeds.len(),
             reached_count,
             unmatched,
         };

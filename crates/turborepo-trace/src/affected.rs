@@ -1272,6 +1272,18 @@ fn affected(
         aopts.clone()
     };
 
+    #[cfg(feature = "rust")]
+    if !cmd.strict
+        && !cmd.no_refresh
+        && cmd
+            .tests
+            .iter()
+            .any(|t| matches!(t.as_str(), "cargo-test" | "all"))
+        && let Some(base) = git.as_ref()
+    {
+        crate::rustnames::scope_test_edits(&root, &engine, base, &mut cs);
+    }
+
     // 4. Entries and evaluation.
     let t_lock = t0.elapsed() - t_changes;
     let mut specs = cmd.entries.clone();
