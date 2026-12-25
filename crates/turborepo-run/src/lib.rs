@@ -3,6 +3,7 @@ pub mod boundaries;
 pub mod builder;
 pub mod engine_loader;
 mod error;
+mod frontend;
 mod log_sinks;
 mod managed;
 mod microfrontends_proxy;
@@ -11,6 +12,7 @@ mod plan;
 mod session;
 mod task_plan;
 
+pub use frontend::RunFrontend;
 pub use log_sinks::LogSinks;
 pub use managed::ManagedRun;
 pub use session::{CacheHandle, RunSession};
@@ -421,7 +423,7 @@ impl Run {
     /// Emit run prelude through `turborepo_log`. In stream mode,
     /// `TerminalSink` writes these to stdout; in TUI mode, `TuiSink`
     /// captures them for the log panel.
-    pub fn emit_run_prelude_logs(&self) {
+    pub(crate) fn emit_run_prelude_logs(&self) {
         let pad = "   ";
         turborepo_log::info(
             turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
@@ -604,13 +606,13 @@ impl Run {
         self.plan.opts.run_opts.output.presenter.use_tui()
     }
 
-    pub fn should_start_ui(&self) -> Result<bool, Error> {
+    fn should_start_ui(&self) -> Result<bool, Error> {
         Ok(self.plan.opts.run_opts.output.presenter.use_tui()
             && self.plan.opts.run_opts.dry_run.is_none()
             && tui::terminal_big_enough()?)
     }
 
-    pub async fn start_ui(
+    pub(crate) async fn start_ui(
         self: &Arc<Self>,
         terminal_sink: Arc<TerminalSink>,
     ) -> UIResult<TuiSender> {

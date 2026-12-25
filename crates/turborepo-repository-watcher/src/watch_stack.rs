@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use thiserror::Error;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_filewatch::{FileSystemWatcher, WatchError, WatchSource, cookies::CookieWriter};
-use turborepo_scm::{FileHashMode, SCM};
+use turborepo_scm::{SCM, ScmOptions};
 
 use crate::{
     RepositoryIgnore, globwatcher::GlobWatcher, hash_watcher::HashWatcher,
@@ -40,7 +40,7 @@ impl WatchStack {
     pub fn start(
         repo_root: AbsoluteSystemPathBuf,
         allow_no_package_manager: bool,
-        file_hash_mode: FileHashMode,
+        scm_options: ScmOptions,
         watch_outputs: bool,
     ) -> Result<Self, WatchStackError> {
         let repository_ignore = Arc::new(RepositoryIgnore::new(repo_root.as_std_path()));
@@ -70,7 +70,7 @@ impl WatchStack {
             )
             .map_err(|error| WatchStackError::PackageWatcher(format!("{error:?}")))?,
         );
-        let scm = SCM::new(&repo_root).with_file_hash_mode(file_hash_mode);
+        let scm = SCM::from_options(&repo_root, scm_options);
         let hash_watcher = Arc::new(HashWatcher::new(
             repo_root,
             package_watcher.watch_discovery(),
@@ -116,7 +116,7 @@ mod tests {
     use turbopath::{
         AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPathBuf,
     };
-    use turborepo_scm::{FileHashMode, GitHashes};
+    use turborepo_scm::{FileHashMode, GitHashes, ScmOptions};
 
     use super::WatchStack;
     use crate::hash_watcher::{HashSpec, InputGlobs};
@@ -212,14 +212,26 @@ mod tests {
     #[tokio::test]
     async fn start_without_output_watcher_omits_glob_watcher() {
         let (_tmp, repo_root) = setup_fixture(true);
-        let stack = WatchStack::start(repo_root, false, FileHashMode::ContentOnly, false).unwrap();
+        let stack = WatchStack::start(
+            repo_root,
+            false,
+            ScmOptions::new(FileHashMode::ContentOnly),
+            false,
+        )
+        .unwrap();
         assert!(stack.glob_watcher().is_none());
     }
 
     #[tokio::test]
     async fn start_with_output_watcher_creates_glob_watcher() {
         let (_tmp, repo_root) = setup_fixture(true);
-        let stack = WatchStack::start(repo_root, false, FileHashMode::ContentOnly, true).unwrap();
+        let stack = WatchStack::start(
+            repo_root,
+            false,
+            ScmOptions::new(FileHashMode::ContentOnly),
+            true,
+        )
+        .unwrap();
         assert!(stack.glob_watcher().is_some());
     }
 
@@ -230,7 +242,13 @@ mod tests {
     )]
     async fn start_wires_hashes_that_skip_gitignored_paths() {
         let (_tmp, repo_root) = setup_fixture(true);
-        let stack = WatchStack::start(repo_root, false, FileHashMode::ContentOnly, false).unwrap();
+        let stack = WatchStack::start(
+            repo_root,
+            false,
+            ScmOptions::new(FileHashMode::ContentOnly),
+            false,
+        )
+        .unwrap();
         let hashes = package_hashes(&stack, "packages/foo").await;
         assert!(hashes.contains_key(&RelativeUnixPathBuf::new("keep.txt").unwrap()));
         assert!(hashes.contains_key(&RelativeUnixPathBuf::new("package.json").unwrap()));
@@ -246,14 +264,14 @@ mod tests {
         let executable_content_stack = WatchStack::start(
             executable_root.clone(),
             false,
-            FileHashMode::ContentOnly,
+            ScmOptions::new(FileHashMode::ContentOnly),
             false,
         )
         .unwrap();
         let content_content_stack = WatchStack::start(
             content_root.clone(),
             false,
-            FileHashMode::ContentOnly,
+            ScmOptions::new(FileHashMode::ContentOnly),
             false,
         )
         .unwrap();
@@ -261,10 +279,20 @@ mod tests {
             package_hashes(&executable_content_stack, "packages/foo").await;
         let content_content_hashes = package_hashes(&content_content_stack, "packages/foo").await;
 
-        let executable_bit_stack =
-            WatchStack::start(executable_root, false, FileHashMode::ExecutableBit, false).unwrap();
-        let content_bit_stack =
-            WatchStack::start(content_root, false, FileHashMode::ExecutableBit, false).unwrap();
+        let executable_bit_stack = WatchStack::start(
+            executable_root,
+            false,
+            ScmOptions::new(FileHashMode::ExecutableBit),
+            false,
+        )
+        .unwrap();
+        let content_bit_stack = WatchStack::start(
+            content_root,
+            false,
+            ScmOptions::new(FileHashMode::ExecutableBit),
+            false,
+        )
+        .unwrap();
         let executable_bit_hashes = package_hashes(&executable_bit_stack, "packages/foo").await;
         let content_bit_hashes = package_hashes(&content_bit_stack, "packages/foo").await;
 

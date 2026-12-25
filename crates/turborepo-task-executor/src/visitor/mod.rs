@@ -1075,3 +1075,295 @@ mod compiled_output_globs_tests {
         assert!(!globs.matches("src/index.ts"));
     }
 }
+
+#[cfg(test)]
+mod visitor_tests {
+    use std::{
+        collections::{BTreeMap, HashMap},
+        sync::Arc,
+    };
+
+    use chrono::Local;
+    use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_cache::{AsyncCache, CacheActions, CacheConfig, CacheOpts};
+    use turborepo_env::EnvironmentVariableMap;
+    use turborepo_process::ProcessManager;
+    use turborepo_repository::{
+        package_graph::{PackageGraph, PackageName},
+        package_json::PackageJson,
+    };
+    use turborepo_run_cache::RunCache;
+    use turborepo_run_context::Workspace;
+    use turborepo_run_summary::{RunTracker, SummaryConfig};
+    use turborepo_scm::{FileHashMode, LazyGitState, SCM};
+    use turborepo_style::ColorConfig;
+    use turborepo_task_graph::{Building, TaskGraph as RawTaskGraph, TaskNode};
+    use turborepo_task_hash::{
+        GlobalConfig, GlobalFileHashInputs, GlobalInputs, HashConfig, PackageInputsHashes,
+        compute_external_deps_hashes,
+    };
+    use turborepo_task_id::TaskId;
+    use turborepo_telemetry::events::generic::GenericEventBuilder;
+    use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
+    use turborepo_types::{
+        ContinueMode, EnvMode, ResolvedLogOrder, ResolvedLogPrefix, RunCacheOpts,
+        TaskCommandOverride, TaskDefinition, UIMode,
+    };
+
+    use super::Visitor;
+    use crate::{ExecConfig, TaskAccessProvider, TaskGraph};
+
+    #[derive(Clone)]
+    struct NoTaskAccess;
+
+    impl TaskAccessProvider for NoTaskAccess {
+        fn is_enabled(&self) -> bool {
+            false
+        }
+
+        fn get_env_var(&self, _task_hash: &str) -> (String, AbsoluteSystemPathBuf) {
+            (String::new(), AbsoluteSystemPathBuf::default())
+        }
+
+        fn can_cache(&self, _task_hash: &str, _task_id: &str) -> Option<bool> {
+            None
+        }
+
+        async fn save(&self) {}
+    }
+
+    #[cfg(windows)]
+    fn fake_command(marker: &AbsoluteSystemPathBuf, label: &str) -> TaskCommandOverride {
+        TaskCommandOverride::Argv(vec![
+            "cmd.exe".to_string(),
+            "/C".to_string(),
+            format!("echo {label}>>\"{}\"", marker.as_str()),
+        ])
+    }
+
+    #[cfg(not(windows))]
+    fn fake_command(marker: &AbsoluteSystemPathBuf, label: &str) -> TaskCommandOverride {
+        TaskCommandOverride::Argv(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("printf '%s\\n' '{label}' >> '{}'", marker.as_str()),
+        ])
+    }
+
+    async fn fake_workspace(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
+        repo_root
+            .join_component("package.json")
+            .create_with_contents(
+                r#"{"name":"root","private":true,"packageManager":"npm@10.0.0","workspaces":["packages/*"]}"#,
+            )
+            .unwrap();
+        for name in ["base", "lib", "app"] {
+            let package_json = repo_root.join_components(&["packages", name, "package.json"]);
+            package_json.ensure_dir().unwrap();
+            package_json
+                .create_with_contents(format!(r#"{{"name":"{name}"}}"#))
+                .unwrap();
+        }
+        let root_package = PackageJson::load(&repo_root.join_component("package.json")).unwrap();
+        PackageGraph::builder(repo_root, root_package)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    fn fake_task_graph(marker: &AbsoluteSystemPathBuf) -> TaskGraph {
+        let mut graph = RawTaskGraph::<Building, TaskDefinition>::new();
+        let base = TaskId::new("base", "build").into_owned();
+        let lib = TaskId::new("lib", "build").into_owned();
+        let app = TaskId::new("app", "build").into_owned();
+        for (task_id, label) in [
+            (base.clone(), "base#build"),
+            (lib.clone(), "lib#build"),
+            (app.clone(), "app#build"),
+        ] {
+            graph.get_index(&task_id);
+            graph.add_definition(
+                task_id,
+                TaskDefinition {
+                    command: Some(fake_command(marker, label)),
+                    ..Default::default()
+                },
+            );
+        }
+        let base_index = graph.get_index(&base);
+        let lib_index = graph.get_index(&lib);
+        let app_index = graph.get_index(&app);
+        graph.task_graph_mut().add_edge(app_index, lib_index, ());
+        graph.task_graph_mut().add_edge(lib_index, base_index, ());
+        graph.connect_to_root(&base);
+        graph.seal()
+    }
+
+    #[tokio::test]
+    async fn visitor_runs_three_tasks_with_a_fake_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let marker = repo_root.join_component("marker.log");
+        let package_graph = fake_workspace(&repo_root).await;
+        let engine = Arc::new(fake_task_graph(&marker));
+
+        let definitions = engine
+            .task_ids()
+            .map(|task_id| {
+                (
+                    task_id.clone(),
+                    engine.task_definition(task_id).unwrap().clone(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        let task_nodes = definitions
+            .keys()
+            .cloned()
+            .map(TaskNode::Task)
+            .collect::<Vec<_>>();
+        let scm = SCM::Manual(FileHashMode::ContentOnly);
+        let package_inputs_hashes = PackageInputsHashes::calculate_file_hashes(
+            &scm,
+            task_nodes.iter(),
+            &package_graph,
+            &definitions,
+            &repo_root,
+            None,
+            false,
+        )
+        .unwrap();
+        let external_deps_hashes = compute_external_deps_hashes(&package_graph).unwrap();
+
+        let cache_opts = CacheOpts {
+            cache_dir: repo_root.as_path().join(".turbo/cache"),
+            cache: CacheConfig {
+                local: CacheActions::enabled(),
+                remote: CacheActions::disabled(),
+            },
+            workers: 1,
+            remote_cache_opts: None,
+            cache_max_age: None,
+            cache_max_size: None,
+        };
+        let async_cache = AsyncCache::new(&cache_opts, &repo_root, None, None, None).unwrap();
+        let git_state = LazyGitState::new();
+        git_state.resolve(None);
+        let run_cache = Arc::new(RunCache::new(
+            async_cache,
+            &repo_root,
+            RunCacheOpts::default(),
+            &cache_opts,
+            None,
+            ColorConfig::new(false),
+            false,
+            git_state,
+        ));
+
+        let workspace = Workspace {
+            repo_root: repo_root.clone(),
+            color_config: ColorConfig::new(false),
+            version: "test",
+            scm: scm.clone(),
+            pkg_dep_graph: Arc::new(package_graph),
+            turbo_json_loader: TurboJsonLoader::noop(HashMap::from([(
+                PackageName::Root,
+                TurboJson::default(),
+            )])),
+            root_turbo_json: TurboJson::default(),
+        };
+
+        let env_at_execution_start = EnvironmentVariableMap::default();
+        let root_engines = BTreeMap::new();
+        let global_inputs = GlobalInputs::collect(
+            GlobalFileHashInputs {
+                global_file_hash_map: HashMap::new(),
+                global_hashable_env_vars: Default::default(),
+            },
+            None,
+            None,
+            "visitor-test-global-key".to_string(),
+            GlobalConfig {
+                root_engines: &root_engines,
+                env: &[],
+                pass_through_env: None,
+                env_mode: EnvMode::Strict,
+                framework_inference: false,
+                global_configuration: false,
+            },
+        );
+        let global_hashes = global_inputs.calculate_global_hashes();
+        let task_env = global_inputs.task_env(&env_at_execution_start).unwrap();
+        let global_env_patterns: [String; 0] = [];
+        let no_args: [String; 0] = [];
+
+        let task_access = NoTaskAccess;
+        let run_tracker = RunTracker::new(
+            Local::now(),
+            "turbo run build".to_string(),
+            "test",
+            None,
+            None,
+        );
+        let exec = ExecConfig {
+            pass_through_args: &no_args,
+            tasks: &no_args,
+            concurrency: 2,
+            env_mode: EnvMode::Strict,
+            continue_on_error: ContinueMode::Never,
+            log_order: ResolvedLogOrder::Stream,
+            log_prefix: ResolvedLogPrefix::None,
+            single_package: false,
+            is_github_actions: false,
+            ui_mode: UIMode::Stream,
+        };
+        let visitor = Visitor::new(
+            &workspace,
+            run_cache,
+            run_tracker,
+            &task_access,
+            exec,
+            SummaryConfig::default(),
+            HashConfig {
+                framework_inference: false,
+                single_package: false,
+                env_mode: EnvMode::Strict,
+                pass_through_args: Vec::new(),
+            },
+            package_inputs_hashes,
+            &env_at_execution_start,
+            &global_hashes,
+            ProcessManager::new(false, false),
+            task_env,
+            &global_env_patterns,
+            false,
+            None,
+            Some(external_deps_hashes),
+        )
+        .await
+        .unwrap();
+
+        let telemetry = GenericEventBuilder::new();
+        let errors = visitor.visit(engine.clone(), &telemetry).await.unwrap();
+        assert!(errors.is_empty(), "unexpected task errors: {errors:?}");
+        assert_eq!(
+            std::fs::read_to_string(marker.as_std_path())
+                .unwrap()
+                .replace("\r\n", "\n"),
+            "base#build\nlib#build\napp#build\n"
+        );
+        let tracker = visitor.hash_plan.hasher().task_hash_tracker();
+        for task_id in [
+            TaskId::new("base", "build"),
+            TaskId::new("lib", "build"),
+            TaskId::new("app", "build"),
+        ] {
+            assert!(
+                tracker.hash(&task_id).is_some(),
+                "missing hash for {task_id}"
+            );
+        }
+    }
+}
