@@ -3,6 +3,7 @@ pub mod affected_tasks;
 mod boundaries;
 mod external_package;
 mod file;
+mod file_trace;
 mod package;
 mod package_graph;
 mod server;
@@ -10,7 +11,6 @@ mod task;
 
 use std::{
     collections::{HashMap, HashSet},
-    io,
     ops::{Deref, DerefMut},
     sync::Arc,
 };
@@ -18,15 +18,15 @@ use std::{
 use async_graphql::*;
 use axum::{response, response::IntoResponse};
 use external_package::ExternalPackage;
+use file_trace::TraceError;
 use itertools::Itertools;
 use package::Package;
 use package_graph::{Edge, PackageGraph};
 pub use server::run_server;
 use tokio::select;
-use turbo_trace::TraceError;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 pub use turborepo_query_api::{
-    AffectedPackagesError, BoundariesFuture, QueryErrorLocation, QueryResult, QueryRun,
+    AffectedPackagesError, BoundariesFuture, Error, QueryErrorLocation, QueryResult, QueryRun,
     QueryTaskHash, QueryTaskId, SCHEMA_QUERY,
 };
 use turborepo_repository::{
@@ -34,62 +34,6 @@ use turborepo_repository::{
     package_graph::PackageName,
 };
 use turborepo_signals::SignalHandler;
-
-#[derive(thiserror::Error, Debug, miette::Diagnostic)]
-pub enum Error {
-    /// Errors that have a direct equivalent in `turborepo_query_api::Error`.
-    /// Using `#[from]` on the API error avoids duplicating variants.
-    #[error(transparent)]
-    #[diagnostic(transparent)]
-    Api(#[from] turborepo_query_api::Error),
-    #[error("Failed to get file dependencies")]
-    Trace(#[related] Vec<TraceError>),
-    #[error("No signal handler.")]
-    NoSignalHandler,
-    #[error("File `{0}` not found.")]
-    FileNotFound(String),
-    #[error("File `{0}` is outside the repository root.")]
-    FileOutsideRepository(String),
-    #[error("Package not found: {0}")]
-    PackageNotFound(PackageName),
-    #[error("Failed to serialize result: {0}")]
-    Serde(#[from] serde_json::Error),
-    #[error("Failed to parse file: {0}")]
-    Parse(String),
-    #[error("Failed to determine affected tasks.")]
-    AffectedTasks,
-}
-
-// Conversions from constituent error types into Error via the Api variant.
-impl From<io::Error> for Error {
-    fn from(e: io::Error) -> Self {
-        Error::Api(e.into())
-    }
-}
-impl From<turbopath::PathError> for Error {
-    fn from(e: turbopath::PathError) -> Self {
-        Error::Api(e.into())
-    }
-}
-impl From<AffectedPackagesError> for Error {
-    fn from(e: AffectedPackagesError) -> Self {
-        Error::Api(e.into())
-    }
-}
-impl From<turborepo_signals::listeners::Error> for Error {
-    fn from(e: turborepo_signals::listeners::Error) -> Self {
-        Error::Api(e.into())
-    }
-}
-
-impl From<Error> for turborepo_query_api::Error {
-    fn from(err: Error) -> Self {
-        match err {
-            Error::Api(e) => e,
-            other => turborepo_query_api::Error::Query(Box::new(other)),
-        }
-    }
-}
 
 pub struct RepositoryQuery {
     run: Arc<dyn QueryRun>,
@@ -1033,7 +977,7 @@ impl RepositoryQuery {
                         .then_with(|| a.import.cmp(&b.import))
                 })
                 .collect()),
-            Err(err) => Err(err.into()),
+            Err(err) => Err(err),
         }
     }
 

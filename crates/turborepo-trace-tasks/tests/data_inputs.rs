@@ -7,11 +7,12 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use turborepo_trace_tasks::{
     Options, Task, TaskSet, discover,
-    sources::Workspace,
     spec::{Membership, OutputKind, TaskId, TaskSpec},
 };
 
@@ -63,7 +64,7 @@ fn rel(root: &Path, paths: &[PathBuf]) -> Vec<String> {
 #[test]
 fn a_type_check_only_reads_its_project_and_its_declared_inputs() {
     let root = fixture();
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
 
     // `tsc -b` over a declaration-only project, with turbo `inputs:
@@ -125,7 +126,10 @@ fn tsc_emit_options_decide_what_is_only_read() {
     let recognize = |pkg: &str, line: &str| -> TaskSpec {
         let pkg = root.join(pkg);
         let parsed = turborepo_trace_tasks::shell::parse(line, &pkg, &env);
+        let __ws_123 =
+            turborepo_trace_tasks::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_123,
             repo_root: &root,
             package_root: &pkg,
             env: &env,
@@ -217,7 +221,7 @@ fn outputs(set: &TaskSet, root: &Path, id: &str) -> Vec<(String, OutputKind, boo
 fn a_task_of_tsc_parts_produces_what_its_parts_write() {
     use OutputKind::{Artifact, CacheOnly, Declared};
     let root = fixture();
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     let o = |p: &str, kind, part| (p.to_owned(), kind, part);
 

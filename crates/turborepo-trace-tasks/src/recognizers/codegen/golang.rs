@@ -1702,7 +1702,9 @@ mod tests {
             .commands
             .remove(0);
         let budget = crate::registry::Budget::new();
+        let __ws_1699 = crate::sources::Workspace::from_roots(&dir, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1699,
             repo_root: &dir,
             package_root: &dir,
             env: &env,
@@ -1755,7 +1757,9 @@ mod tests {
             .commands
             .remove(0);
         let budget = crate::registry::Budget::new();
+        let __ws_1751 = crate::sources::Workspace::from_roots(&dir, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1751,
             repo_root: &dir,
             package_root: &dir,
             env: &env,

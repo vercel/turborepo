@@ -135,7 +135,6 @@ impl JavaScriptFacts {
 #[derive(Debug)]
 pub struct PackageGraph {
     graph: petgraph::Graph<PackageNode, DependencyKind>,
-    root_node_index: NodeIndex,
     root_workspace_index: NodeIndex,
     #[allow(dead_code)]
     node_lookup: HashMap<PackageNode, petgraph::graph::NodeIndex>,
@@ -753,15 +752,6 @@ impl PackageGraph {
                 .filter(|n| scc.contains(n))
                 .min()?;
         }
-    }
-
-    pub fn remove_package_dependencies(&mut self) {
-        self.graph.retain_edges(|graph, index| {
-            let Some((_src, dst)) = graph.edge_endpoints(index) else {
-                return false;
-            };
-            dst == self.root_node_index
-        });
     }
 
     /// Returns the number of packages in the repo

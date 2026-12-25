@@ -56,9 +56,9 @@ use std::{
 use rayon::prelude::*;
 use turborepo_trace_core::{
     AnalyzeInput, DirCache, FileAnalysis, Language, PackageBoundary, Tracer, Uncertainty,
+    glob::Glob,
     timing::{Span, mark},
 };
-use turborepo_trace_graph::glob::Glob;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::{
@@ -2306,11 +2306,11 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     // use.
     if walk_state.0.is_none() {
         let fs = turborepo_trace_core::Fsx::new(Arc::clone(tracer.fs_arc()));
-        let root = repo.clone();
+        let task_ws = task_graph.ws.clone();
         let _ = std::thread::Builder::new()
             .name("turbo-trace-binindex".into())
             .spawn(move || {
-                turborepo_trace_tasks::recognizers::bins::npm::prewarm_index(&fs, &root)
+                turborepo_trace_tasks::recognizers::bins::npm::prewarm_index(&fs, &task_ws)
             });
     }
     let env_roots: Vec<PathBuf> = tracer

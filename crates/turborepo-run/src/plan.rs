@@ -405,6 +405,33 @@ pub(crate) fn selectors_require_complete_graph(selectors: &[TargetSelector]) -> 
     })
 }
 
+/// Why package selection could not be resolved.
+#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+pub(crate) enum SelectionError {
+    #[error(transparent)]
+    Resolution(Box<ResolutionError>),
+    #[error("No package found with name '{name}' in workspace")]
+    #[diagnostic(help("{help}"))]
+    PackageInDisabledEcosystem { name: String, help: String },
+}
+
+impl From<ResolutionError> for SelectionError {
+    fn from(error: ResolutionError) -> Self {
+        Self::Resolution(Box::new(error))
+    }
+}
+
+impl From<SelectionError> for Error {
+    fn from(error: SelectionError) -> Self {
+        match error {
+            SelectionError::Resolution(error) => Error::from(*error),
+            SelectionError::PackageInDisabledEcosystem { name, help } => {
+                Error::PackageInDisabledEcosystem { name, help }
+            }
+        }
+    }
+}
+
 /// Resolve the set of packages that should participate in this run.
 ///
 /// Starts with the result of scope resolution (which handles `--filter`
@@ -431,7 +458,7 @@ pub(crate) fn calculate_filtered_packages(
     scm: &SCM,
     root_turbo_json: &TurboJson,
     repo_files: &RepoFiles,
-) -> Result<FilteredPackages, Error> {
+) -> Result<FilteredPackages, SelectionError> {
     let change_detector = scope::change_detector(
         &opts.scope_opts,
         selection,
@@ -458,7 +485,7 @@ pub(crate) fn calculate_filtered_packages_with_change_detector<D: GitChangeDetec
     pkg_dep_graph: &PackageGraph,
     change_detector: D,
     root_turbo_json: &TurboJson,
-) -> Result<FilteredPackages, Error> {
+) -> Result<FilteredPackages, SelectionError> {
     let (mut filtered_pkgs, filter_mode) = scope::resolve_packages_with_change_detector(
         selection,
         repo_root,
@@ -842,14 +869,16 @@ fn map_scope_error(
     repo_root: &AbsoluteSystemPath,
     future_flags: &FutureFlags,
     error: ResolutionError,
-) -> Error {
+) -> SelectionError {
     match error {
         ResolutionError::NoPackagesMatchedWithName(name) => {
-            disabled_ecosystem_error(repo_root, future_flags, &name).unwrap_or(Error::Scope(
-                ResolutionError::NoPackagesMatchedWithName(name),
-            ))
+            disabled_ecosystem_error(repo_root, future_flags, &name).unwrap_or_else(|| {
+                SelectionError::Resolution(Box::new(ResolutionError::NoPackagesMatchedWithName(
+                    name,
+                )))
+            })
         }
-        error => Error::Scope(error),
+        error => SelectionError::Resolution(Box::new(error)),
     }
 }
 
@@ -859,9 +888,9 @@ fn map_task_filter_error(
     error: turborepo_task_filter::Error,
 ) -> Error {
     match error {
-        turborepo_task_filter::Error::Scm(error) => Error::Scm(error),
+        turborepo_task_filter::Error::Scm(error) => Error::from(error),
         turborepo_task_filter::Error::Scope(error) => {
-            map_scope_error(repo_root, future_flags, *error)
+            map_scope_error(repo_root, future_flags, *error).into()
         }
     }
 }
@@ -870,7 +899,7 @@ fn disabled_ecosystem_error(
     repo_root: &AbsoluteSystemPath,
     future_flags: &FutureFlags,
     name: &str,
-) -> Option<Error> {
+) -> Option<SelectionError> {
     let enabled = Registry::from_flags(future_flags);
     ecosystem_descriptors()
         .iter()
@@ -878,7 +907,7 @@ fn disabled_ecosystem_error(
             !enabled.is_enabled(&descriptor.id()) && descriptor.defines_root(repo_root)
         })
         .and_then(EcosystemDescriptor::disabled_package_help)
-        .map(|help| Error::PackageInDisabledEcosystem {
+        .map(|help| SelectionError::PackageInDisabledEcosystem {
             name: name.to_owned(),
             help,
         })
@@ -1121,7 +1150,7 @@ impl<'a> TaskPlanner<'a> {
                 Vec::new()
             };
             let (built_engine, demands) = self.build_pass_engine(
-                &mut pkg_dep_graph,
+                &pkg_dep_graph,
                 &pass,
                 &all_pkgs,
                 &filtered_pkgs,
@@ -1191,62 +1220,29 @@ impl<'a> TaskPlanner<'a> {
         }
     }
 
-    /// Builds one settlement pass's engine, rebuilding it without package
-    /// dependencies for `--parallel`, and returns the owners it demanded.
+    /// Builds one settlement pass's engine and returns the owners it demanded.
     fn build_pass_engine(
         &self,
-        pkg_dep_graph: &mut Arc<PackageGraph>,
+        pkg_dep_graph: &PackageGraph,
         pass: &PassEngineContext<'_>,
         all_pkgs: &[PackageName],
         filtered_pkgs: &HashMap<PackageName, PackageInclusionReason>,
         entrypoint_exclusions: &HashSet<TaskId<'static>>,
     ) -> Result<(RunEngine, HashSet<ToolchainId>), Error> {
-        let needs_all_packages = pass.needs_all_packages;
-        let engine_pkgs: Box<dyn Iterator<Item = &PackageName>> = if needs_all_packages {
+        let engine_pkgs: Box<dyn Iterator<Item = &PackageName>> = if pass.needs_all_packages {
             Box::new(all_pkgs.iter())
         } else {
             Box::new(filtered_pkgs.keys())
         };
 
-        let (mut engine, mut demands) = self.build_engine(
+        self.build_engine(
             pkg_dep_graph,
             pass.root_turbo_json,
             engine_pkgs,
             entrypoint_exclusions,
             pass.engine_loader,
             pass.env_at_execution_start,
-        )?;
-
-        // --parallel removes inter-package dependencies from the package
-        // graph, requiring a fresh engine build. Affected filtering runs
-        // once afterward rather than on both engines to avoid a
-        // redundant SCM query.
-        if self.opts.run_opts.parallel {
-            // A --parallel run never reuses a shared package graph (watch
-            // graph sharing opts out for parallel), so this Arc is uniquely
-            // owned here.
-            let Some(graph) = Arc::get_mut(pkg_dep_graph) else {
-                unreachable!("--parallel runs never reuse a shared package graph");
-            };
-            graph.remove_package_dependencies();
-            let engine_pkgs: Box<dyn Iterator<Item = &PackageName>> = if needs_all_packages {
-                Box::new(all_pkgs.iter())
-            } else {
-                Box::new(filtered_pkgs.keys())
-            };
-            let (rebuilt_engine, rebuilt_demands) = self.build_engine(
-                pkg_dep_graph,
-                pass.root_turbo_json,
-                engine_pkgs,
-                entrypoint_exclusions,
-                pass.engine_loader,
-                pass.env_at_execution_start,
-            )?;
-            engine = rebuilt_engine;
-            demands.extend(rebuilt_demands);
-        }
-
-        Ok((engine, demands))
+        )
     }
 
     /// Owners demanded by engine construction that the plan has not loaded.
@@ -1520,7 +1516,7 @@ impl<'a> TaskPlanner<'a> {
         };
         let task_io_environment =
             project_task_io_environment(pkg_dep_graph.task_io_env_vars_by_domain(), environment)
-                .map_err(Error::Env)?;
+                .map_err(Error::from)?;
         let mut builder = EngineBuilder::new(
             self.repo_root,
             pkg_dep_graph,
@@ -1543,6 +1539,10 @@ impl<'a> TaskPlanner<'a> {
 
         if self.add_all_tasks {
             builder = builder.add_all_tasks();
+        }
+
+        if self.opts.run_opts.parallel {
+            builder = builder.ignore_package_dependencies();
         }
 
         if !self.should_validate_engine {

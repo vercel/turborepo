@@ -45,6 +45,7 @@ fn graph_with_imports(imports: usize) -> (tempfile::TempDir, Graph) {
     let out = r.join(".turbotrace");
     let opts = GraphOptions {
         root: r.to_path_buf(),
+        members: crate::support::members(r),
         out: Some(out.clone()),
         externals: Externals::Opaque,
         threads: 2,

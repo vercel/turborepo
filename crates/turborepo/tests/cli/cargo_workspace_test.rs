@@ -2583,8 +2583,9 @@ fn test_root_javascript_dependency_change_does_not_affect_cargo_tasks() {
 /// nightly override. Use the same toolchain that built the tests.
 fn inferred_test_run(dir: &Path, args: &[&str]) -> std::process::Output {
     let toolchain = active_rustup_toolchain().expect("test toolchain is managed by rustup");
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     run_turbo_with_env(
-        dir,
+        &dir,
         args,
         &[("TURBO_SCM_BASE", "HEAD"), ("RUSTUP_TOOLCHAIN", &toolchain)],
     )
@@ -2847,6 +2848,22 @@ fn test_inferred_workspace_test_runs_only_selected_integration_binaries() {
         workspace_test_command(dir),
         "cargo test --workspace --locked"
     );
+}
+
+#[test]
+fn test_inferred_workspace_test_scopes_a_member_manifest_edit() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let manifest = dir.join("crates/app/Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[features]\ndefault = ['extra']\nextra = []\n");
+    fs::write(manifest, text).unwrap();
+
+    // Only app gains a feature. Its dependency lib-a still builds as before.
+    let command = workspace_test_command(dir);
+    assert!(command.contains("--exclude lib-a"), "{command}");
+    assert!(command.contains("app/extra"), "{command}");
 }
 
 #[test]

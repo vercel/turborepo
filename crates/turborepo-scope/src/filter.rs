@@ -765,8 +765,6 @@ pub enum ResolutionError {
     InvalidSelector(#[from] InvalidSelectorError),
     #[error("Invalid regex pattern")]
     InvalidRegex(#[from] regex::Error),
-    #[error("Invalid glob pattern")]
-    InvalidGlob(#[from] wax::BuildError),
     #[error("Unable to query SCM: {0}")]
     Scm(#[from] turborepo_scm::Error),
     #[error("Unable to calculate changes: {0}")]
@@ -774,7 +772,7 @@ pub enum ResolutionError {
     #[error("'Invalid directory filter '{glob}': {err}")]
     InvalidDirectoryGlob {
         glob: String,
-        err: Box<wax::BuildError>,
+        err: Box<globwalk::WalkError>,
     },
     #[error("Directory '{0}' specified in filter does not exist")]
     DirectoryDoesNotExist(AbsoluteSystemPathBuf),
@@ -1362,6 +1360,27 @@ mod test {
         }]);
 
         assert!(packages.is_err(), "non existing dir should error",);
+    }
+
+    #[test]
+    fn directory_glob_normalizes_repeated_globstars_without_selecting_siblings() {
+        let (_tempdir, resolver) = make_project(
+            &[("packages/app", "packages/lib")],
+            &["packages-other/extra"],
+            None,
+            TestChangeDetector::new(&[]),
+        );
+        let packages = resolver
+            .get_filtered_packages(vec![TargetSelector {
+                parent_dir: Some(AnchoredSystemPathBuf::try_from("packages/**/**").unwrap()),
+                ..Default::default()
+            }])
+            .unwrap();
+        assert_eq!(
+            packages.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("app"), PackageName::from("lib")]),
+            "the repeated globstar is normalized and a prefix-sharing sibling is not selected"
+        );
     }
 
     #[test]

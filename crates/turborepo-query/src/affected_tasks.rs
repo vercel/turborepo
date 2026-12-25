@@ -616,7 +616,7 @@ mod tests {
                     .map(|(task_id, file)| (query_task_id(&task_id), file))
                     .collect()
             })
-            .map_err(|error| AffectedPackagesError::Other(Box::new(error)))
+            .map_err(|error| AffectedPackagesError::Affectedness(Box::new(error)))
         }
 
         fn task_hashes(&self) -> turborepo_query_api::TaskHashesFuture<'_> {
@@ -1973,9 +1973,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((query.to_string(), variables_json.map(str::to_string)));
-                crate::execute_query(run, query, variables_json)
-                    .await
-                    .map_err(Into::into)
+                crate::execute_query(run, query, variables_json).await
             })
         }
 

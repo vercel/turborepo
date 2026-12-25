@@ -1226,7 +1226,9 @@ mod tests {
     fn builtins_and_functions() {
         let root = std::path::Path::new("/repo");
         let env = std::collections::BTreeMap::new();
+        let __ws_1221 = crate::sources::Workspace::from_roots(root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1221,
             repo_root: root,
             package_root: root,
             env: &env,
@@ -1271,7 +1273,9 @@ mod tests {
     fn inline_shell_environment_scope() {
         let root = Path::new("/repo");
         let env = std::collections::BTreeMap::new();
+        let __ws_1265 = crate::sources::Workspace::from_roots(root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1265,
             repo_root: root,
             package_root: root,
             env: &env,
@@ -1687,7 +1691,9 @@ mod tests {
     fn recognize_at(root: &Path, line: &str) -> TaskSpec {
         let env = Env::new();
         let cmd = shell::parse(line, root, &env).commands.remove(0);
+        let __ws_1680 = crate::sources::Workspace::from_roots(root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1680,
             repo_root: root,
             package_root: root,
             env: &env,

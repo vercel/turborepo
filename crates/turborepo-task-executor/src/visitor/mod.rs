@@ -13,6 +13,7 @@ use std::{
 use convert_case::{Case, Casing};
 use exec::ExecContextFactory;
 use futures::{StreamExt, stream::FuturesUnordered};
+use globwalk::{MatchPath, Matcher, PatternSet};
 use itertools::Itertools;
 use miette::{Diagnostic, NamedSource, SourceSpan};
 pub use recursive_invocation::command_invokes_turbo;
@@ -41,7 +42,6 @@ use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
 };
 use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix};
-use wax::Program;
 
 use crate::{
     ExecConfig, InternalError as TaskInternalError, TaskAccessProvider, TaskErrorCollector,
@@ -856,47 +856,14 @@ fn filter_hashes_to_declared_outputs(
         requested_hashes
             .0
             .iter()
-            .filter(|(path, _)| declared_outputs.matches(&path.to_string()))
+            .filter(|(path, _)| declared_outputs.matches(path))
             .cloned()
             .collect(),
     ))
 }
 
-/// same set turborepo-globwalk skips on in add_doublestar_to_dir
-const GLOB_META: [char; 13] = [
-    '?', '*', '$', ':', '<', '>', '(', ')', '[', ']', '{', '}', ',',
-];
-
-/// mirrors add_doublestar_to_dir in turborepo-globwalk, without the on disk
-/// check, which we cannot do here because we only have the glob
-fn inclusion_glob_variants(glob: &str) -> Vec<String> {
-    if glob.ends_with("/**") || glob.contains(GLOB_META) {
-        return vec![glob.to_owned()];
-    }
-
-    let trimmed = glob.strip_suffix('/').unwrap_or(glob);
-    vec![trimmed.to_owned(), format!("{trimmed}/**")]
-}
-
-/// mirrors add_trailing_double_star in turborepo-globwalk
-fn exclusion_glob_variants(glob: &str) -> Vec<String> {
-    if let Some(stripped) = glob.strip_suffix('/') {
-        if stripped.ends_with("**") {
-            return vec![stripped.to_owned()];
-        }
-        return vec![format!("{glob}**")];
-    }
-
-    if glob.ends_with("/**") {
-        return vec![glob.to_owned()];
-    }
-
-    vec![format!("{glob}/**"), glob.to_owned()]
-}
-
 struct CompiledOutputGlobs {
-    inclusions: Vec<wax::Glob<'static>>,
-    exclusions: Vec<wax::Glob<'static>>,
+    matcher: Option<Matcher>,
 }
 
 impl CompiledOutputGlobs {
@@ -906,33 +873,61 @@ impl CompiledOutputGlobs {
 
         for glob in globs {
             if let Some(exclusion) = glob.strip_prefix('!') {
-                for variant in exclusion_glob_variants(exclusion) {
-                    if let Ok(glob) = wax::Glob::new(&variant) {
-                        exclusions.push(glob.into_owned());
-                    }
-                }
+                exclusions.push(exclusion.to_owned());
             } else {
-                for variant in inclusion_glob_variants(glob) {
-                    if let Ok(glob) = wax::Glob::new(&variant) {
-                        inclusions.push(glob.into_owned());
-                    }
-                }
+                inclusions.push(glob.to_owned());
             }
         }
 
-        Self {
-            inclusions,
-            exclusions,
-        }
+        let matcher = output_matcher(&inclusions, &exclusions)
+            .or_else(|_| {
+                let inclusions = valid_output_patterns(inclusions, false);
+                let exclusions = valid_output_patterns(exclusions, true);
+                output_matcher(&inclusions, &exclusions)
+            })
+            .ok();
+        Self { matcher }
     }
 
-    fn matches(&self, path: &str) -> bool {
-        if self.exclusions.iter().any(|glob| glob.is_match(path)) {
-            return false;
-        }
-
-        self.inclusions.iter().any(|glob| glob.is_match(path))
+    fn matches(&self, path: &(impl MatchPath + ?Sized)) -> bool {
+        self.matcher
+            .as_ref()
+            .is_some_and(|matcher| matcher.is_match(path))
     }
+}
+
+/// Output globs are matched against package-relative paths, which may climb
+/// with `..` to a parent directory. Compile them with
+/// [`PatternSet::exact_matcher`] so those paths keep their declared scope
+/// instead of being normalized as base-relative walker patterns, and add the
+/// directory tree variant for literal inclusions the way the walker does.
+fn output_matcher(
+    inclusions: &[String],
+    exclusions: &[String],
+) -> Result<Matcher, globwalk::WalkError> {
+    let patterns = PatternSet::new(inclusions, exclusions);
+    let mut expanded = Vec::with_capacity(patterns.inclusions().len() * 2);
+    for inclusion in patterns.inclusions() {
+        expanded.push(inclusion.clone());
+        if let Some(tree) = globwalk::directory_inclusion_tree(inclusion) {
+            expanded.push(tree);
+        }
+    }
+    PatternSet::new(&expanded, patterns.exclusions()).exact_matcher()
+}
+
+fn valid_output_patterns(patterns: Vec<String>, exclusion: bool) -> Vec<String> {
+    patterns
+        .into_iter()
+        .filter(|pattern| {
+            let valid = if exclusion {
+                PatternSet::new(&[] as &[&str], &[pattern.as_str()]).exact_matcher()
+            } else {
+                PatternSet::new(&[pattern.as_str()], &[] as &[&str]).exact_matcher()
+            };
+            valid.is_ok()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1051,9 +1046,41 @@ mod compiled_output_globs_tests {
     }
 
     #[test]
+    fn parent_relative_outputs_keep_their_declared_scope() {
+        let globs = CompiledOutputGlobs::new(&[
+            "../shared/**".to_owned(),
+            "!../shared/cache/**".to_owned(),
+        ]);
+        assert!(globs.matches("../shared/file.js"));
+        assert!(!globs.matches("../shared/cache/item.js"));
+        assert!(!globs.matches("../other/file.js"));
+
+        let literal = CompiledOutputGlobs::new(&["../shared".to_owned()]);
+        assert!(literal.matches("../shared/file.js"));
+        assert!(!literal.matches("../other/file.js"));
+    }
+
+    #[test]
     fn literal_file_output_is_unaffected() {
         let globs = CompiledOutputGlobs::new(&["dist/only.txt".to_owned()]);
         assert!(globs.matches("dist/only.txt"));
         assert!(!globs.matches("dist/other.txt"));
+    }
+
+    #[test]
+    fn repeated_globstars_follow_the_shared_output_policy() {
+        let globs =
+            CompiledOutputGlobs::new(&["dist/**/**".to_owned(), "!dist/cache/**/**".to_owned()]);
+        assert!(globs.matches("dist/generated.txt"));
+        assert!(globs.matches("dist/cache-other/generated.txt"));
+        assert!(!globs.matches("dist/cache/tmp.txt"));
+        assert!(!globs.matches("other/generated.txt"));
+    }
+
+    #[test]
+    fn invalid_patterns_are_skipped_without_dropping_valid_ones() {
+        let globs = CompiledOutputGlobs::new(&["src/{".to_owned(), "dist/**".to_owned()]);
+        assert!(globs.matches("dist/generated.txt"));
+        assert!(!globs.matches("src/index.ts"));
     }
 }

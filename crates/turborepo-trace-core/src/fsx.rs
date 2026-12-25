@@ -33,7 +33,7 @@
 //!   ([`walk_files`], [`walk_dirs`]: `**`), or, for a walk that says which
 //!   paths it wants ([`walk_files_matching`], [`expand_glob`]), exactly those.
 //!   The record is the listing a graph store keeps for the pair (a path glob,
-//!   [`crate::path_glob::Glob`], over the paths relative to the directory, real
+//!   [`crate::glob::Glob`], over the paths relative to the directory, real
 //!   directories only), and the narrowed walks compute their result from the
 //!   entries that pattern matches and from nothing else, so the result cannot
 //!   change while the listing stays the same;
@@ -58,7 +58,7 @@ use std::{
     sync::Arc,
 };
 
-use crate::{DirCache, fs::EntryKind, path_glob::Glob};
+use crate::{DirCache, fs::EntryKind, glob::Glob};
 
 /// The file-access handle an adapter, task source or recognizer receives in
 /// its context.
@@ -412,7 +412,7 @@ pub struct Log {
     pub asked: Vec<PathBuf>,
     /// `(directory, pattern)`: the paths below the directory that match the
     /// pattern were enumerated. The pattern is stored as a string in the
-    /// syntax of [`crate::path_glob::Glob`], over paths relative to the
+    /// syntax of [`crate::glob::Glob`], over paths relative to the
     /// directory: `*` its own entries, `**` everything below it).
     pub listed: Vec<(PathBuf, String)>,
     /// The symbolic links that a [`realpath`] crossed: where each one leads
@@ -1764,7 +1764,7 @@ impl<'a> Wanted<'a> {
 }
 
 /// Calls `f` for every file below `root` whose path relative to `root` matches
-/// `pattern` (a [`crate::path_glob::Glob`]), sorted per directory,
+/// `pattern` (a [`crate::glob::Glob`]), sorted per directory,
 /// skipping [`skip_dir`]s. Logged as exactly that listing ([`Log::listed`]): a
 /// file that appears elsewhere below `root` is no change for the caller.
 /// Symbolic links to directories are not followed (jest's file map does not

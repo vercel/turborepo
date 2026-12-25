@@ -889,7 +889,9 @@ check = [{ use = "write", read_outputs = "gen outputs" }]
         let run = |line: &str| {
             let env = std::collections::BTreeMap::new();
             let cmd = crate::shell::parse(line, &dir, &env).commands.remove(0);
+            let __ws_883 = crate::sources::Workspace::from_roots(&dir, Vec::<String>::new());
             let cx = RecognizeCx {
+                workspace: &__ws_883,
                 repo_root: &dir,
                 package_root: &dir,
                 env: &env,

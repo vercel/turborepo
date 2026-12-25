@@ -93,7 +93,9 @@ fn recognize(script: &str) -> (Recognition, TaskSpec, usize) {
     let dir = std::env::temp_dir();
     let env = BTreeMap::new();
     let cmd = shell::parse(script, &dir, &env).commands.remove(0);
+    let __ws_91 = turborepo_trace_tasks::sources::Workspace::from_roots(&dir, Vec::<String>::new());
     let cx = RecognizeCx {
+        workspace: &__ws_91,
         repo_root: &dir,
         package_root: &dir,
         env: &env,

@@ -501,7 +501,10 @@ mod tests {
             .remove(0);
         let budget = Budget::new();
         let fs = Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()));
+        let __ws_497 =
+            crate::sources::Workspace::from_roots_with_fs(&fs, &root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_497,
             repo_root: &root,
             package_root: &root,
             env: &env,

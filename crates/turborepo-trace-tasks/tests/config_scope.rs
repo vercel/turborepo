@@ -154,7 +154,10 @@ fn a_large_config_is_extracted_without_copying_it_per_value() {
     let cmd = shell::parse("sqlc generate", dir.path(), &env)
         .commands
         .remove(0);
+    let __ws_152 =
+        turborepo_trace_tasks::sources::Workspace::from_roots(dir.path(), Vec::<String>::new());
     let cx = RecognizeCx {
+        workspace: &__ws_152,
         repo_root: dir.path(),
         package_root: dir.path(),
         env: &env,

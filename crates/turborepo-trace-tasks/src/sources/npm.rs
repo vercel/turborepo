@@ -782,7 +782,9 @@ mod tests {
         let command = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
         let script = format!("CMD='{command}'; concurrently \"$CMD\"");
         let parsed = shell::parse(&script, root, &env);
+        let __ws = crate::sources::Workspace::from_roots(root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws,
             repo_root: root,
             package_root: root,
             env: &env,
@@ -829,11 +831,13 @@ mod recognition_tests {
 
     fn cx<'a>(
         root: &'a Path,
+        workspace: &'a crate::sources::Workspace,
         env: &'a BTreeMap<String, String>,
         scripts: &'a [String],
         budget: &'a Budget,
     ) -> RecognizeCx<'a> {
         RecognizeCx {
+            workspace,
             repo_root: root,
             package_root: root,
             env,
@@ -858,7 +862,8 @@ mod recognition_tests {
         let env = BTreeMap::new();
         let scripts = vec!["fmt".to_string()];
         let budget = Budget::new();
-        let cx = cx(&root, &env, &scripts, &budget);
+        let __ws = crate::sources::Workspace::from_roots(&root, Vec::<String>::new());
+        let cx = cx(&root, &__ws, &env, &scripts, &budget);
         let plain = shell::parse("pnpm run fmt", &root, &env).commands.remove(0);
         let mut out = TaskSpec::default();
         assert_eq!(
@@ -892,7 +897,8 @@ mod recognition_tests {
         let env = BTreeMap::new();
         let scripts = Vec::new();
         let budget = Budget::new();
-        let cx = cx(root, &env, &scripts, &budget);
+        let __ws = crate::sources::Workspace::from_roots(root, Vec::<String>::new());
+        let cx = cx(root, &__ws, &env, &scripts, &budget);
         let mut argv = vec![Word::lit("pnpm"), Word::lit("run"), Word::lit("build")];
         for i in 0..=MAX_PM_ARGS {
             argv.push(Word::lit(format!("f{i}")));
@@ -929,7 +935,8 @@ mod recognition_tests {
         let env = BTreeMap::new();
         let scripts = Vec::new();
         let budget = Budget::new();
-        let cx = cx(&root, &env, &scripts, &budget);
+        let __ws = crate::sources::Workspace::from_roots(&root, Vec::<String>::new());
+        let cx = cx(&root, &__ws, &env, &scripts, &budget);
         let nested = shell::parse("concurrently \"echo hi\"", &root, &env)
             .commands
             .remove(0);

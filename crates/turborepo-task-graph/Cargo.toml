@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 convert_case = { workspace = true }
 futures = { workspace = true }
+globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 itertools = { workspace = true }
 layout-rs = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
@@ -32,7 +33,6 @@ turborepo-stdio = { workspace = true }
 turborepo-task-id = { path = "../turborepo-task-id" }
 turborepo-turbo-json = { path = "../turborepo-turbo-json" }
 turborepo-types = { workspace = true }
-wax = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]

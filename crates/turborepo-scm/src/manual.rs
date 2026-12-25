@@ -292,8 +292,8 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         for file_path in &files {
             if let Some(exact_exclusions) = exact_exclusions.as_ref() {
                 let repo_relative =
-                    AnchoredSystemPathBuf::relative_path_between(turbo_root, file_path).to_unix();
-                if exact_exclusions.is_excluded(repo_relative.as_str()) {
+                    AnchoredSystemPathBuf::relative_path_between(turbo_root, file_path);
+                if exact_exclusions.is_excluded(&repo_relative) {
                     continue;
                 }
             }
@@ -326,7 +326,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
     // way the git hasher filters that union in memory: the glob walk never
     // drops a literal include that an exclusion matches.
     if let Some(exclude_matcher) = exclude_matcher.as_ref() {
-        hashes.retain(|key, _| !exclude_matcher.is_excluded(key.as_str()));
+        hashes.retain(|key, _| !exclude_matcher.is_excluded(key));
     }
 
     // Default files are the package's files that `.gitignore` doesn't hide, so
@@ -380,9 +380,8 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
 
         let path = AbsoluteSystemPath::from_std_path(dirent.path())?;
         if let Some(exact_exclusions) = exact_exclusions.as_ref() {
-            let repo_relative =
-                AnchoredSystemPathBuf::relative_path_between(turbo_root, path).to_unix();
-            if exact_exclusions.is_excluded(repo_relative.as_str()) {
+            let repo_relative = AnchoredSystemPathBuf::relative_path_between(turbo_root, path);
+            if exact_exclusions.is_excluded(&repo_relative) {
                 continue;
             }
         }
@@ -391,7 +390,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
 
         // if we have excludes, and this path matches one of them, skip it
         if let Some(exclude_matcher) = exclude_matcher.as_ref()
-            && exclude_matcher.is_excluded(relative_path.as_str())
+            && exclude_matcher.is_excluded(&relative_path)
         {
             continue;
         }

@@ -6,7 +6,7 @@ use tracing::{debug, error, log::warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::SharedHttpClient;
 use turborepo_build_info::TurboState;
-use turborepo_config::{ConfigurationFileInputs, ConfigurationOptions};
+use turborepo_config::{ConfigurationFileInputs, ResolvedConfig};
 use turborepo_repository::inference::{RepoMode, RepoState};
 use turborepo_shim::Handoff;
 use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
@@ -210,7 +210,7 @@ fn should_maintain_agent_guidance(
 
 /// The configuration resolved once per invocation and shared by its consumers.
 struct ResolvedConfiguration {
-    config: ConfigurationOptions,
+    config: ResolvedConfig,
     root_config: Option<RootConfig>,
 }
 
@@ -694,23 +694,21 @@ async fn dispatch_command(
         Command::Exec { .. } => unreachable!("exec is dispatched before runtime startup"),
         Command::Bin => dispatch(bin::Bin, root_telemetry, || Ok(())).await,
         Command::GetMfePort => {
-            let event = CommandEventBuilder::new("get-mfe-port").with_parent(root_telemetry);
-            event.track_call();
-
-            let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            get_mfe_port::run(&base).await?;
-
-            Ok(0)
+            dispatch(get_mfe_port::GetMfePort, root_telemetry, || {
+                run_ctx(cli_args, repo_root, version, color_config, env, resolved)
+            })
+            .await
         }
         Command::Boundaries { ignore, reason, .. } => {
-            let event = CommandEventBuilder::new("boundaries").with_parent(root_telemetry);
-            let ignore = *ignore;
-            let reason = reason.clone();
-
-            event.track_call();
-            let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-
-            Ok(boundaries::run(base, event, ignore, reason).await?)
+            dispatch(
+                boundaries::Boundaries {
+                    ignore: *ignore,
+                    reason: reason.clone(),
+                },
+                root_telemetry,
+                || run_ctx(cli_args, repo_root, version, color_config, env, resolved),
+            )
+            .await
         }
         Command::Trace { command } => {
             let event = CommandEventBuilder::new("trace").with_parent(root_telemetry);
@@ -982,6 +980,8 @@ async fn dispatch_command(
             }
 
             run_args.track(&event);
+            cli_args.track_run_config_flags(&event);
+            cli_args.track_execution_config_flags(&event);
             let verbosity: u8 = cli_args.verbosity.into();
             let exit_code = run::run(
                 base,
@@ -1045,6 +1045,7 @@ async fn dispatch_command(
             event.track_call();
             let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
             event.track_ui_mode(base.ui_mode());
+            cli_args.track_execution_config_flags(&event);
 
             if execution_args.tasks.is_empty() {
                 print_potential_tasks(error::potential_tasks(&base, event).await?, color_config);

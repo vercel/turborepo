@@ -487,7 +487,6 @@ impl RunBuilder {
     /// one from disk. Only sound when workspace manifests, the lockfile, and
     /// workspace configuration are unchanged; used by watch-mode partial
     /// reruns where the watcher proves that from the changed-file set.
-    /// Ignored for `--parallel`, which mutates the graph after construction.
     pub fn with_shared_package_graph(mut self, graph: Arc<PackageGraph>) -> Self {
         self.shared_pkg_graph = Some(graph);
         self
@@ -913,9 +912,7 @@ impl RunBuilder {
             self.http_client.activate();
         }
 
-        // --parallel removes inter-package dependencies from the graph after
-        // construction, so a graph shared with other runs cannot be reused for
-        // it. A shared graph that still carries inventory-only scopes has no
+        // A shared graph that still carries inventory-only scopes has no
         // construction plan attached (snapshots never retain live toolchains),
         // so this run re-inventories instead of reusing it; only complete
         // snapshots are reusable — a generic property of the graph, with no
@@ -924,9 +921,7 @@ impl RunBuilder {
             .shared_pkg_graph
             .as_ref()
             .is_some_and(|graph| !graph.has_unloaded_scopes());
-        let shared_pkg_graph = if self.opts.run_opts.parallel {
-            None
-        } else if self.shared_pkg_graph.is_some() && !shared_is_reusable {
+        let shared_pkg_graph = if self.shared_pkg_graph.is_some() && !shared_is_reusable {
             tracing::debug!(
                 "bypassing shared package graph: inventory-only scopes require re-inventorying"
             );
@@ -965,8 +960,6 @@ impl RunBuilder {
 
                 match graph {
                     Ok(graph) => {
-                        // Take unique ownership of the graph so `--parallel`
-                        // can mutate it; the plan owns none of it.
                         let (graph, plan) = graph.into_parts();
                         lazy_plan = Some(plan);
                         graph
@@ -1032,7 +1025,7 @@ impl RunBuilder {
             match MicrofrontendsConfigs::from_disk(&self.repo_root, &pkg_dep_graph) {
                 Ok(configs) => configs,
                 Err(err) => {
-                    return Err(Error::MicroFrontends(err));
+                    return Err(err.into());
                 }
             }
         };
@@ -2120,7 +2113,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2386,7 +2379,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2428,10 +2421,14 @@ mod origins_match_tests {
         };
 
         assert!(matches!(
-            error,
-            Error::Scope(ResolutionError::InvalidSelector(
-                turborepo_scope::InvalidSelectorError::EmptyTag
-            ))
+            &error,
+            Error::Graph(crate::GraphError::Scope(scope))
+                if matches!(
+                    scope.as_ref(),
+                    ResolutionError::InvalidSelector(
+                        turborepo_scope::InvalidSelectorError::EmptyTag
+                    )
+                )
         ));
     }
 
@@ -2475,7 +2472,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2539,7 +2536,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2561,7 +2558,7 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageInDisabledEcosystem { ref name, .. } if name == "api"
+            crate::plan::SelectionError::PackageInDisabledEcosystem { ref name, .. } if name == "api"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Go support has an opt-in hint")
@@ -2582,7 +2579,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2604,7 +2601,7 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageInDisabledEcosystem { ref name, .. } if name == "py-app"
+            crate::plan::SelectionError::PackageInDisabledEcosystem { ref name, .. } if name == "py-app"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Python support has an opt-in hint")
@@ -2686,7 +2683,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();

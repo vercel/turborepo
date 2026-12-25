@@ -142,10 +142,10 @@ impl<K: std::hash::Hash + Eq, V: Clone> RecMemo<K, V> {
     }
 }
 
-/// Memo key: the dir cache's identity and a path.
-type MemoKey = (u64, PathBuf);
+/// Memo key: the dir cache's identity, a path, and a caller-supplied tag.
+type MemoKey = (u64, PathBuf, u128);
 
-/// Values computed once per dir cache and path.
+/// Values computed once per dir cache and path, for one tag.
 pub(crate) struct Memo<V> {
     map: Mutex<HashMap<MemoKey, (Weak<DirCache>, V)>>,
 }
@@ -157,11 +157,17 @@ impl<V: Clone> Memo<V> {
         }
     }
 
-    /// The memoized value for `key`, or `f()` (run under the lock). The flag
-    /// tells whether the value was memoized.
-    pub(crate) fn get_or(&self, fs: &Fsx, key: &Path, f: impl FnOnce() -> V) -> (V, bool) {
+    /// The memoized value for `(key, tag)`, or `f()` (run under the lock). The
+    /// flag tells whether the value was memoized.
+    pub(crate) fn get_or(
+        &self,
+        fs: &Fsx,
+        key: &Path,
+        tag: u128,
+        f: impl FnOnce() -> V,
+    ) -> (V, bool) {
         let cache = fs.cache();
-        let k = (cache.id(), key.to_path_buf());
+        let k = (cache.id(), key.to_path_buf(), tag);
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, v)) = map.get(&k) {
             return (v.clone(), true);
@@ -536,9 +542,21 @@ mod tests {
         let a = crate::Fsx::default();
         let b = crate::Fsx::default();
         let memo = Memo::new();
-        assert_eq!(memo.get_or(&a, std::path::Path::new("k"), || 1), (1, false));
-        assert_eq!(memo.get_or(&a, std::path::Path::new("k"), || 2), (1, true));
-        assert_eq!(memo.get_or(&b, std::path::Path::new("k"), || 3), (3, false));
-        assert_eq!(memo.get_or(&b, std::path::Path::new("k"), || 4), (3, true));
+        assert_eq!(
+            memo.get_or(&a, std::path::Path::new("k"), 0, || 1),
+            (1, false)
+        );
+        assert_eq!(
+            memo.get_or(&a, std::path::Path::new("k"), 0, || 2),
+            (1, true)
+        );
+        assert_eq!(
+            memo.get_or(&b, std::path::Path::new("k"), 0, || 3),
+            (3, false)
+        );
+        assert_eq!(
+            memo.get_or(&b, std::path::Path::new("k"), 0, || 4),
+            (3, true)
+        );
     }
 }

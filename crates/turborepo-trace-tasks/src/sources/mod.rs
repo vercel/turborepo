@@ -49,7 +49,8 @@ use std::{
 };
 
 use serde::Serialize;
-use turborepo_trace_core::{DirCache, Fsx, fsx};
+pub use turborepo_trace_core::Fsx;
+use turborepo_trace_core::{DirCache, fsx};
 
 use crate::{
     registry::Recognizer,
@@ -193,6 +194,9 @@ pub struct Workspace {
     /// Lookup tables over [`Workspace::packages`], built on first use.
     #[serde(skip)]
     index: OnceLock<PackageIndex>,
+    /// Digest of the workspace's membership, built on first use.
+    #[serde(skip)]
+    membership: OnceLock<u128>,
 }
 
 /// Reads a `package.json` (absolute path) for [`Workspace::from_roots_with`].
@@ -328,7 +332,32 @@ impl Workspace {
             packages,
             cargo_members: None,
             index: OnceLock::new(),
+            membership: OnceLock::new(),
         }
+    }
+
+    /// A digest of the root and the workspace's packages, for caches whose
+    /// result depends on which packages the workspace contains.
+    pub(crate) fn membership_key(&self) -> u128 {
+        *self.membership.get_or_init(|| {
+            let mut h = xxhash_rust::xxh3::Xxh3::new();
+            let put = |h: &mut xxhash_rust::xxh3::Xxh3, s: &str| {
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            };
+            put(&mut h, &self.root.to_string_lossy());
+            for p in &self.packages {
+                put(&mut h, &p.rel);
+                match &p.name {
+                    Some(n) => {
+                        h.update(&[1]);
+                        put(&mut h, n);
+                    }
+                    None => h.update(&[0]),
+                }
+            }
+            h.digest128()
+        })
     }
 
     fn index(&self) -> &PackageIndex {
@@ -344,133 +373,6 @@ impl Workspace {
             }
             ix
         })
-    }
-
-    /// Discovers JS workspace packages from the root `package.json`
-    /// `workspaces` and `pnpm-workspace.yaml` (with `!` exclusions).
-    pub fn discover(root: &Path) -> Workspace {
-        let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
-        Self::discover_with_fs(&fs, root)
-    }
-
-    /// [`Workspace::discover`] with a caller-provided file-access handle.
-    pub fn discover_with_fs(fs: &Fsx, root: &Path) -> Workspace {
-        let mut patterns: Vec<String> = Vec::new();
-        if let Some(m) = read_json(fs, &root.join("package.json")) {
-            match m.get("workspaces") {
-                Some(serde_json::Value::Array(a)) => {
-                    patterns.extend(a.iter().filter_map(|v| v.as_str().map(str::to_owned)))
-                }
-                Some(serde_json::Value::Object(o)) => {
-                    if let Some(a) = o.get("packages").and_then(|v| v.as_array()) {
-                        patterns.extend(a.iter().filter_map(|v| v.as_str().map(str::to_owned)));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Ok(y) = fs.read_to_string(root.join("pnpm-workspace.yaml")) {
-            patterns.extend(pnpm_workspace_packages(&y));
-        }
-        let (exclude, include): (Vec<_>, Vec<_>) =
-            patterns.iter().partition(|p| p.starts_with('!'));
-        let exclude: Vec<String> = exclude.iter().map(|p| norm_rel(&p[1..])).collect();
-        let include: Vec<String> = include.iter().map(|p| norm_rel(p)).collect();
-        let mut rels = Vec::new();
-        let mut truncated = false;
-        for pat in &include {
-            let (prefix, _) = crate::glob::split_static_prefix(pat);
-            let base = if prefix.is_empty() {
-                root.to_path_buf()
-            } else {
-                root.join(prefix)
-            };
-            truncated |= !fs.walk_dirs(&base, &mut |d| {
-                let Ok(rel) = d.strip_prefix(root) else {
-                    return;
-                };
-                let rel = rel.to_string_lossy().replace('\\', "/");
-                if rel.is_empty() || !crate::glob::matches(pat, &rel) {
-                    return;
-                }
-                if exclude.iter().any(|e| crate::glob::matches(e, &rel)) {
-                    return;
-                }
-                if fs.is_file(&d.join("package.json")) {
-                    rels.push(rel);
-                }
-            });
-        }
-        if truncated {
-            // A bounded walk could not finish replaying alias paths. Walk again
-            // with one canonical directory visit per link, pruning universally
-            // excluded prefixes, so the workspace patterns still select
-            // alias-only packages without admitting excluded fixtures.
-            for pat in &include {
-                for expanded in crate::glob::expand_braces(pat) {
-                    let pat = expanded.as_str();
-                    let (prefix, _) = crate::glob::split_static_prefix(pat);
-                    let base = if prefix.is_empty() {
-                        root.to_path_buf()
-                    } else {
-                        root.join(prefix)
-                    };
-                    let mut visit = |d: &Path| {
-                        let Ok(rel) = d.strip_prefix(root) else {
-                            return;
-                        };
-                        let rel = rel.to_string_lossy().replace('\\', "/");
-                        if rel.is_empty()
-                            || !crate::glob::matches(pat, &rel)
-                            || exclude.iter().any(|e| crate::glob::matches(e, &rel))
-                        {
-                            return;
-                        }
-                        if fs.is_file(&d.join("package.json")) {
-                            rels.push(rel);
-                        }
-                    };
-                    let mut prune = |d: &Path| {
-                        let Ok(rel) = d.strip_prefix(root) else {
-                            return false;
-                        };
-                        let rel = rel.to_string_lossy().replace('\\', "/");
-                        if rel.is_empty() {
-                            return false;
-                        }
-                        let probe = format!("{rel}/x");
-                        exclude.iter().any(|e| {
-                            (e == "**" || e.ends_with("/**")) && crate::glob::matches(e, &probe)
-                        })
-                    };
-                    let include_glob = crate::glob::GlobMatcher::new(pat);
-                    let exclude_globs: Vec<_> = exclude
-                        .iter()
-                        .map(|e| crate::glob::GlobMatcher::new(e))
-                        .collect();
-                    let mut filter = |d: &Path| {
-                        let Ok(rel) = d.strip_prefix(root) else {
-                            return Some(fsx::RouteFilter::rank_only(0));
-                        };
-                        let rel = rel.to_string_lossy().replace('\\', "/");
-                        let (include_rank, mut state) = include_glob.eval(&rel);
-                        let include_rank = include_rank?;
-                        let mut partial_exclude = false;
-                        for e in &exclude_globs {
-                            let (rank, exclude_state) = e.eval(&rel);
-                            partial_exclude |= rank.is_some();
-                            state.extend(exclude_state);
-                        }
-                        let rank = include_rank.saturating_mul(2) + usize::from(!partial_exclude);
-                        Some(fsx::RouteFilter::new(rank, state))
-                    };
-                    fs.walk_dirs_dedup(&base, &mut prune, &mut filter, &mut visit);
-                }
-            }
-        }
-        rels.sort();
-        rels.dedup();
-        Self::from_roots_with_fs(fs, root, rels)
     }
 
     /// The package with manifest name `name`, else with root `name`
@@ -539,43 +441,6 @@ pub fn norm_rel(s: &str) -> String {
 pub fn read_json(fs: &Fsx, p: &Path) -> Option<serde_json::Value> {
     let s = fs.read(p).ok()?;
     serde_json::from_slice(&s).ok()
-}
-
-/// `packages:` entries of a `pnpm-workspace.yaml` (block list, quoted or not).
-pub fn pnpm_workspace_packages(y: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_pk = false;
-    for line in y.lines() {
-        let t = line.trim_end();
-        if !t.starts_with(' ') && !t.starts_with('-') && !t.is_empty() {
-            in_pk = t.trim_start().starts_with("packages:");
-            if let Some(rest) = t.strip_prefix("packages:") {
-                // Flow style: packages: ['a/*', 'b']
-                let rest = rest.trim();
-                if rest.starts_with('[') {
-                    for item in rest.trim_matches(['[', ']']).split(',') {
-                        let v = item.trim().trim_matches(['\'', '"']);
-                        if !v.is_empty() {
-                            out.push(v.to_string());
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-        if in_pk && let Some(item) = t.trim_start().strip_prefix('-') {
-            let v = item
-                .split(" #")
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches(['\'', '"']);
-            if !v.is_empty() {
-                out.push(v.to_string());
-            }
-        }
-    }
-    out
 }
 
 /// What a task source sees.

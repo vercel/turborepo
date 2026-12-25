@@ -390,10 +390,27 @@ mod tests {
 
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{package_graph::PackageGraph, package_json::PackageJson};
-    use turborepo_trace_store::{
-        smallfiles::SmallFiles,
-        workspace::{DeclaredMembers, WorkspaceMembers},
-    };
+    use turborepo_trace_store::workspace::{ListedMembers, Members};
+
+    /// The fixture's declared JavaScript members, as a host supplies them.
+    fn members(root: &Path) -> Members {
+        Members(std::sync::Arc::new(ListedMembers {
+            js: turborepo_trace_testkit::declared_workspace_dirs(root),
+            cargo: None,
+        }))
+    }
+
+    #[test]
+    fn nested_scm_changes_and_base_links_use_graph_paths() {
+        let path = Path::new("src").join("link");
+        let list = super::change_list(vec![super::ChangedFile {
+            path: turbopath::AnchoredSystemPathBuf::try_from(path.as_path()).unwrap(),
+            status: super::ChangedFileStatus::Deleted,
+            is_symlink_at_base: true,
+        }]);
+        assert_eq!(list.changes[0].path, "src/link");
+        assert_eq!(list.links_at_base, ["src/link"]);
+    }
 
     /// The repositories of the fixture corpora: directories whose
     /// `package.json` declares workspaces, or that have a
@@ -469,8 +486,7 @@ mod tests {
         for root in workspace_roots() {
             let root = std::fs::canonicalize(&root).unwrap_or(root);
             let files = manifests(&root);
-            let ours: BTreeSet<String> = DeclaredMembers
-                .js_members(&root, &files, &SmallFiles::in_memory())
+            let ours: BTreeSet<String> = turborepo_trace_testkit::declared_workspace_dirs(&root)
                 .into_iter()
                 .collect();
             let Ok(abs) = AbsoluteSystemPathBuf::try_from(root.as_path()) else {
@@ -692,7 +708,7 @@ mod tests {
         let loc = crate::graph::GraphLoc {
             root: Some(root.to_path_buf()),
             graph: None,
-            members: Default::default(),
+            members: members(root),
         };
         let report = crate::graph::open_graph(crate::graph::OpenGraph {
             loc: &loc,
