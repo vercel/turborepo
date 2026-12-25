@@ -52,7 +52,7 @@ use turborepo_process::ProcessManager;
 use turborepo_query_api::{QueryTaskHash, QueryTaskId, TaskHashError};
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageNode};
 pub use turborepo_run_cache::RunCache;
-use turborepo_run_context::Workspace;
+pub use turborepo_run_context::Workspace;
 use turborepo_run_summary::{GlobalEnvVarSummary, GlobalHashSummary, RunTracker, SummaryConfig};
 use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_scope::Selection;
@@ -86,7 +86,7 @@ pub fn should_print_version() -> bool {
 /// Live status of the remote cache, determined by a preflight API check
 /// that runs concurrently with graph building.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum RemoteCacheUnavailableReason {
+pub enum RemoteCacheUnavailableReason {
     SavedVercelCredentialDestination,
     CouldNotConnect,
     UsageLimitExceeded,
@@ -98,7 +98,7 @@ pub(crate) enum RemoteCacheUnavailableReason {
 
 /// Resolved remote cache status for the run prelude display.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum RemoteCacheStatus {
+pub enum RemoteCacheStatus {
     Disabled(RemoteCacheDisabledReason),
     Enabled,
     /// Remote reads are enabled but uploads are skipped, either by the
@@ -418,6 +418,16 @@ impl Run {
     /// The planned tasks and repository state shared with query paths.
     pub fn plan(&self) -> Arc<TaskPlan> {
         self.plan.clone()
+    }
+
+    /// The run session a caller can reuse to plan another change.
+    pub fn session(&self) -> &RunSession {
+        &self.session
+    }
+
+    /// The remote cache status resolved for this session.
+    pub fn remote_cache_status(&self) -> RemoteCacheStatus {
+        self.remote_cache_status
     }
 
     /// Emit run prelude through `turborepo_log`. In stream mode,
