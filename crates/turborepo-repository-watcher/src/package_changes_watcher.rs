@@ -2728,7 +2728,7 @@ mod test {
     }
 
     fn discovery_for(repo_root: &AbsoluteSystemPathBuf, packages: &[&str]) -> DiscoveryResponse {
-        use turborepo_repository::{discovery::WorkspaceData, package_manager::PackageManager};
+        use turborepo_repository::{discovery::WorkspaceData, package_manager::JsPackageManager};
 
         DiscoveryResponse {
             workspaces: packages
@@ -2742,7 +2742,7 @@ mod test {
                     WorkspaceData::new(manifest, None).unwrap()
                 })
                 .collect(),
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
         }
     }
 

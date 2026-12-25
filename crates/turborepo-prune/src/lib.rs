@@ -1402,7 +1402,7 @@ mod tests {
         },
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         prune_knowledge::{PruneDomain, PruneDomainId, PruneOptions, PrunePlan},
         relationships::{DependencyKind, Relationship},
         task_contracts::{PrunePackageMode, ScopeTaskContract},
@@ -1694,7 +1694,7 @@ mod tests {
                 }))
                 .unwrap(),
             )
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["packages", "js-pkg", "package.json"]),
                 PackageJson::from_value(json!({ "name": "js-pkg" })).unwrap(),
@@ -1912,7 +1912,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["packages", "app", "package.json"]),
@@ -2076,7 +2076,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(manifests))
         .with_contributor(Arc::new(NativePruneObservation {
             root: root.clone(),
@@ -2243,7 +2243,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["packages", "pkg-a", "package.json"]),
@@ -2314,7 +2314,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(HashMap::from([(
             workspace_dir.join_component("package.json"),
             PackageJson::from_value(json!({ "name": "web" })).unwrap(),
@@ -2422,7 +2422,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["apps", "web", "package.json"]),
@@ -2501,7 +2501,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["packages", "pkg-b", "package.json"]),
@@ -2581,7 +2581,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["packages", "pkg-b", "package.json"]),

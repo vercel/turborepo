@@ -11,7 +11,7 @@ use turborepo_process::spawn_child;
 use turborepo_repository::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::{Family, JsPackageManager, LockfileFormat},
     repo_files::RepoFiles,
 };
 use turborepo_telemetry::events::command::CommandEventBuilder;
@@ -39,7 +39,7 @@ struct PackageManagerCommand {
     args: Vec<String>,
 }
 
-fn package_manager_for_generate(repo_root: &AbsoluteSystemPath) -> PackageManager {
+fn package_manager_for_generate(repo_root: &AbsoluteSystemPath) -> JsPackageManager {
     let package_json_path = repo_root.join_component("package.json");
     let package_json = PackageJson::load(&package_json_path).unwrap_or_default();
     JavaScriptWorkspace::resolve(
@@ -49,40 +49,42 @@ fn package_manager_for_generate(repo_root: &AbsoluteSystemPath) -> PackageManage
         PackageManagerFallback::DetectOrNpm,
     )
     .map(|resolved| resolved.into_package_manager())
-    .unwrap_or(PackageManager::Npm)
+    .unwrap_or(JsPackageManager::npm())
 }
 
-fn turbo_gen_command(package_manager: &PackageManager, tag: &str) -> PackageManagerCommand {
+fn turbo_gen_command(package_manager: &JsPackageManager, tag: &str) -> PackageManagerCommand {
     let package = format!("@turbo/gen@{tag}");
-    match package_manager {
-        PackageManager::Npm | PackageManager::Yarn => PackageManagerCommand {
+    match (package_manager.family(), package_manager.lockfile_format()) {
+        (Family::Npm, _) => PackageManagerCommand {
             executable: "npx",
             args: vec!["--yes".to_string(), package],
         },
-        PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => {
-            PackageManagerCommand {
-                executable: "pnpm",
-                args: vec!["dlx".to_string(), package],
-            }
-        }
-        PackageManager::Berry => PackageManagerCommand {
+        (Family::Pnpm, _) => PackageManagerCommand {
+            executable: "pnpm",
+            args: vec!["dlx".to_string(), package],
+        },
+        (Family::Yarn, LockfileFormat::Berry) => PackageManagerCommand {
             executable: "yarn",
             args: vec!["dlx".to_string(), package],
         },
-        PackageManager::Bun => PackageManagerCommand {
+        (Family::Yarn, _) => PackageManagerCommand {
+            executable: "npx",
+            args: vec!["--yes".to_string(), package],
+        },
+        (Family::Bun, _) => PackageManagerCommand {
             executable: "bun",
             args: vec!["x".to_string(), package],
         },
         // vlx reads flags as its own until a `--`
-        PackageManager::Vlt => PackageManagerCommand {
+        (Family::Vlt, _) => PackageManagerCommand {
             executable: "vlx",
             args: vec!["--yes".to_string(), "--".to_string(), package],
         },
-        PackageManager::Nub { .. } => PackageManagerCommand {
+        (Family::Nub, _) => PackageManagerCommand {
             executable: "nubx",
             args: vec![package],
         },
-        PackageManager::Aube { .. } => PackageManagerCommand {
+        (Family::Aube, _) => PackageManagerCommand {
             executable: "aubx",
             args: vec![package],
         },
@@ -125,10 +127,8 @@ fn call_turbo_gen(
             source,
         }
     })?;
-    if matches!(
-        package_manager,
-        PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9
-    ) && let Ok(output) = Command::new(&command_path).arg("--version").output()
+    if package_manager.family() == Family::Pnpm
+        && let Ok(output) = Command::new(&command_path).arg("--version").output()
         && output.status.success()
     {
         allow_pnpm_esbuild(
@@ -189,7 +189,7 @@ mod tests {
     #[test]
     fn uses_pnpm_dlx_for_pnpm() {
         assert_eq!(
-            turbo_gen_command(&PackageManager::Pnpm9, "1.2.3"),
+            turbo_gen_command(&JsPackageManager::pnpm9(), "1.2.3"),
             PackageManagerCommand {
                 executable: "pnpm",
                 args: vec!["dlx".to_string(), "@turbo/gen@1.2.3".to_string()],
@@ -201,7 +201,7 @@ mod tests {
     fn uses_vlx_for_vlt() {
         // the `--` keeps vlx from reading the generator's flags as its own
         assert_eq!(
-            turbo_gen_command(&PackageManager::Vlt, "1.2.3"),
+            turbo_gen_command(&JsPackageManager::vlt(), "1.2.3"),
             PackageManagerCommand {
                 executable: "vlx",
                 args: vec![
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn allows_esbuild_for_modern_pnpm_dlx() {
-        let mut command = turbo_gen_command(&PackageManager::Pnpm9, "1.2.3");
+        let mut command = turbo_gen_command(&JsPackageManager::pnpm9(), "1.2.3");
 
         allow_pnpm_esbuild(&mut command, "12.0.0\n");
 
@@ -231,7 +231,7 @@ mod tests {
 
     #[test]
     fn does_not_pass_allow_build_to_legacy_pnpm() {
-        let mut command = turbo_gen_command(&PackageManager::Pnpm9, "1.2.3");
+        let mut command = turbo_gen_command(&JsPackageManager::pnpm9(), "1.2.3");
 
         allow_pnpm_esbuild(&mut command, "9.15.9");
 
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn does_not_pass_allow_build_to_pnpm_before_10_2() {
         for version in ["10.0.0", "10.1.5"] {
-            let mut command = turbo_gen_command(&PackageManager::Pnpm9, "1.2.3");
+            let mut command = turbo_gen_command(&JsPackageManager::pnpm9(), "1.2.3");
 
             allow_pnpm_esbuild(&mut command, version);
 
@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn passes_allow_build_to_pnpm_10_2() {
-        let mut command = turbo_gen_command(&PackageManager::Pnpm9, "1.2.3");
+        let mut command = turbo_gen_command(&JsPackageManager::pnpm9(), "1.2.3");
 
         allow_pnpm_esbuild(&mut command, "10.2.0");
 
@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn uses_npx_for_npm() {
         assert_eq!(
-            turbo_gen_command(&PackageManager::Npm, "1.2.3"),
+            turbo_gen_command(&JsPackageManager::npm(), "1.2.3"),
             PackageManagerCommand {
                 executable: "npx",
                 args: vec!["--yes".to_string(), "@turbo/gen@1.2.3".to_string()],
@@ -296,7 +296,7 @@ mod tests {
 
         assert_eq!(
             package_manager_for_generate(&repo_root),
-            PackageManager::Pnpm9
+            JsPackageManager::pnpm9()
         );
     }
 

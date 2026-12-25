@@ -63,7 +63,7 @@ impl PackageGraph {
         let Some(pm) = self.javascript().package_manager() else {
             return true;
         };
-        let format = LockfileFormat::from(pm);
+        let format = pm.lockfile_format();
         let pnpm = format.is_pnpm();
         let configuration: HashSet<_> = [
             pnpm.then_some(".npmrc"),
@@ -144,7 +144,7 @@ impl PackageGraph {
         {
             return Err(unavailable());
         }
-        let format = LockfileFormat::from(pm);
+        let format = pm.lockfile_format();
         let yarnrc = format.read_yarnrc(self.repo_root())?;
         let previous = format.parse_lockfile(root, previous_contents, yarnrc.clone())?;
         let current = format.parse_lockfile(root, current_contents, yarnrc)?;

@@ -1266,14 +1266,14 @@ mod test {
     /// A monorepo with a Next.js package `web` and a plain package `other`.
     async fn nextjs_graph_at(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
         use turborepo_repository::{
-            package_manager::PackageManager, test_support::StaticPackageDiscovery,
+            package_manager::JsPackageManager, test_support::StaticPackageDiscovery,
         };
 
         PackageGraph::builder(
             repo_root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(HashMap::from([
             (
                 repo_root.join_components(&["apps", "web", "package.json"]),

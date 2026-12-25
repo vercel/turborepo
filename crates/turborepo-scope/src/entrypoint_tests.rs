@@ -10,7 +10,7 @@ use turborepo_repository::{
     discovery::{DiscoveryResponse, WorkspaceData},
     package_graph::{PackageGraph, PackageName},
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     relationships::{DependencyKind, Relationship},
     toolchain::{
         DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
@@ -76,7 +76,7 @@ async fn injected_graph_with_names(
     let app = root.join_components(&["packages", "app", "package.json"]);
     let lib = root.join_components(&["packages", "lib", "package.json"]);
     let response = DiscoveryResponse {
-        package_manager: PackageManager::Npm,
+        package_manager: JsPackageManager::npm(),
         workspaces: [app.clone(), lib.clone()]
             .into_iter()
             .map(|path| WorkspaceData::new(path, None).unwrap())
@@ -316,7 +316,7 @@ async fn injected_mixed_graph() -> (tempfile::TempDir, AbsoluteSystemPathBuf, Pa
     let web = root.join_components(&["packages", "web", "package.json"]);
     let shared = root.join_components(&["packages", "shared", "package.json"]);
     let discovery = DiscoveryResponse {
-        package_manager: PackageManager::Npm,
+        package_manager: JsPackageManager::npm(),
         workspaces: [web.clone(), shared.clone()]
             .into_iter()
             .map(|path| WorkspaceData::new(path, None).unwrap())
