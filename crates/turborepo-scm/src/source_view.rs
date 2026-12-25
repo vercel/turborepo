@@ -13,6 +13,9 @@ use crate::{Error, GitCli, IgnoreSnapshot, OidHash, RepoGitIndex, manual};
 
 /// The questions input selection and hashing ask of a file source.
 pub trait SourceView {
+    /// The absolute root that view-relative paths are anchored to.
+    fn root(&self) -> &AbsoluteSystemPath;
+
     /// The package's default files, as view-root-relative paths.
     fn default_files(
         &self,
@@ -29,6 +32,10 @@ pub trait SourceView {
 }
 
 impl SourceView for RepoGitIndex {
+    fn root(&self) -> &AbsoluteSystemPath {
+        RepoGitIndex::root(self)
+    }
+
     fn default_files(
         &self,
         package_path: &AnchoredSystemPath,
@@ -88,6 +95,10 @@ impl<'a> DirectoryWalkView<'a> {
 }
 
 impl SourceView for DirectoryWalkView<'_> {
+    fn root(&self) -> &AbsoluteSystemPath {
+        self.turbo_root
+    }
+
     fn default_files(
         &self,
         package_path: &AnchoredSystemPath,

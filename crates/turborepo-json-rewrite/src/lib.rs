@@ -1,12 +1,24 @@
+mod edit;
+mod format;
+
+pub use edit::{Edit, EditError, PathSegment, apply_edits};
 use jsonc_parser::{errors::ParseError, parse_to_ast};
 use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum RewriteError {
     #[error("The JSON document failed to parse. {0}")]
-    ParseError(ParseError),
+    ParseError(#[from] ParseError),
     #[error("The JSON document contains no root object.")]
     NoRoot,
+    #[error("The JSON document root must be a JSON object.")]
+    RootIsNotObject,
+    #[error("The JSON document failed to parse. Single-quoted strings are not valid JSON.")]
+    SingleQuotedString,
+    #[error("Failed to serialize a JSON value. {0}")]
+    Json(#[from] serde_json::Error),
+    #[error(transparent)]
+    Edit(#[from] EditError),
 }
 /**
  * When generating replacement content it's one of two things.

@@ -1126,6 +1126,25 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
         (fx, t_fx, t_warm, t_prepare)
     });
     turborepo_trace_core::timing::mark("affected: lockfiles | tables + engine indexes");
+    // A dependency diff replaces the install effects of a lockfile, not
+    // the file's bytes. Seed the file itself for explicit data reads, without
+    // treating every resolution that consulted the lockfile as changed.
+    let mut cs = ChangeSet::new();
+    for path in &fx.drop {
+        if let Some(node) = dg.node_by_path(path) {
+            let (sources, attrs) = engine.reverse().neighbors(node);
+            if sources
+                .iter()
+                .zip(attrs)
+                .any(|(&source, &attr)| crate::names::runtime_reader(dg, NodeId(source), attr))
+            {
+                cs.push_seed(
+                    node,
+                    turborepo_trace_graph::Cause::Modified { path: path.clone() },
+                );
+            }
+        }
+    }
     // A vitest config whose alias entries changed selects the tests that can load a
     // file with an affected request (crate::aliasdiff). For the workflow layer
     // below, such a config is not a changed definition of the script that runs
@@ -1246,7 +1265,6 @@ fn evaluate<'a, 'e, 'g>(input: EvaluateInput<'a, 'e, 'g>) -> Result<EvaluateOutp
     };
     fx.notes.extend(tsfx.notes.iter().cloned());
     turborepo_trace_core::timing::mark("affected: config diffs");
-    let mut cs = ChangeSet::new();
     for c in changes {
         if !fx.drop.contains(&c.path)
             && !cfx.drop.contains(&c.path)
