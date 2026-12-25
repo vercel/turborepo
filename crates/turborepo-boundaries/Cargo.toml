@@ -20,12 +20,11 @@ miette = { workspace = true, features = ["fancy"] }
 oxc_allocator = { workspace = true }
 oxc_ast = { workspace = true }
 oxc_parser = { workspace = true }
+oxc_resolver = { workspace = true }
 oxc_span = { workspace = true }
-oxc_syntax = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-turbo-trace = { workspace = true }
 turbopath = { workspace = true }
 turborepo-errors = { workspace = true }
 turborepo-lockfiles = { workspace = true }
@@ -35,8 +34,9 @@ turborepo-repository = { path = "../turborepo-repository" }
 turborepo-scm = { workspace = true }
 turborepo-stdio = { workspace = true }
 turborepo-style = { workspace = true }
+turborepo-trace-core = { workspace = true }
+turborepo-trace-lang-js = { workspace = true }
 turborepo-turbo-json = { workspace = true }
-unrs_resolver = { workspace = true }
 
 [dev-dependencies]
 dunce = { workspace = true }
