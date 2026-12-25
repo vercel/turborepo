@@ -108,7 +108,7 @@ fn every_cache_a_command_writes_is_one_eviction_knows() {
         changed: vec!["src/a.ts".to_owned()],
         ..Default::default()
     };
-    affected(cmd, &mut std::io::sink()).unwrap();
+    affected(cmd, &(), &mut std::io::sink()).unwrap();
 
     let names = cache_names(&out);
     // The run wrote these: without them the check below would pass for the wrong

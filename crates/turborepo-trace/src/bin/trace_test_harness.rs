@@ -14,9 +14,10 @@ pub mod affected {
     use std::path::PathBuf;
 
     use super::*;
-    /// `affected`.
-    #[derive(Debug, Args)]
-    pub struct AffectedCmd {
+
+    /// The `affected` options only the test harness sets.
+    #[derive(Debug, Args, Default)]
+    pub struct AffectedHarness {
         /// Entry files or globs (relative to the current directory; globs match
         /// graph files).
         #[usage(value_name = "ENTRIES")]
@@ -28,13 +29,6 @@ pub mod affected {
         /// graph root.
         #[usage(long, value_name = "FILE|-")]
         pub entries_from: Vec<String>,
-        /// Use the test files of a framework as entries: jest, vitest, pytest,
-        /// gotest, cargo-test, or `all`. Repeatable. `playwright`
-        /// selects the end-to-end specs of Next.js apps from source
-        /// (the routes the change reaches and the routes a spec visits)
-        /// and is its own command.
-        #[usage(long, value_name = "FRAMEWORK")]
-        pub tests: Vec<String>,
         /// Use build tasks as entries: a glob over task ids without the kind
         /// prefix (`apps/*#build`, `*#test`), or over full ids
         /// (`task:apps/*#build`, `make:*`). Repeatable. Task ids can
@@ -43,16 +37,12 @@ pub mod affected {
         pub tasks: Vec<String>,
         /// With --tasks: also the tasks a wildcard leaves out because they are
         /// run by hand by their nature: dev servers, watch modes and
-        /// the fix variants of checks (a `dev`, `start`, `serve`,
-        /// `preview`, `watch` or `fix` segment in the name), unless a CI job
+        /// the fix variants of checks (a `dev`, `start`, `serve`, `preview`,
+        /// `watch` or `fix` segment in the name), unless a CI job
         /// or an install script runs them. A task named exactly is always an
         /// entry.
         #[usage(long, requires = "tasks")]
         pub all_tasks: bool,
-        /// Changed paths (relative to the current directory): modified if the
-        /// path exists, deleted otherwise. Repeatable.
-        #[usage(long, value_name = "PATH", num_args = 1..)]
-        pub changed: Vec<String>,
         /// Read changes from a file (`-`: stdin): newline- or NUL-separated
         /// paths relative to the graph root, or `git diff
         /// --name-status` lines (`A`/`M`/`D`/`R`...).
@@ -91,30 +81,9 @@ pub mod affected {
         /// ignored.
         #[usage(long)]
         pub strict_eval: bool,
-        /// Let every uncertainty trigger --on-uncertain, including the ones
-        /// that are covered or ignored by default: JS/TS imports that
-        /// don't resolve (covered by the paths their resolution
-        /// probed), committed generated files, file reads whose path comes from
-        /// the command line, and code evaluation
-        /// (--strict-eval).
-        #[usage(long)]
-        pub strict: bool,
         /// Ignore type-only edges (pure test execution; typecheck reads them).
         #[usage(long)]
         pub runtime_only: bool,
-        /// Output format: the affected entries one per line, JSON with a
-        /// verdict and a witness chain per entry, or `selection`: the
-        /// document a CI pipeline reads: per package, the test files the
-        /// selection would run and what the caller must run under --mode.
-        #[usage(long, value_enum, default = "list")]
-        pub format: AffectedFormat,
-        /// With --format selection: the switch. `shadow` (the default): the
-        /// caller must run the full set, and the selection is recorded
-        /// next to it. `enforce`: the caller runs the selection.
-        /// Without the flag the environment variable TURBO_TRACE_DEBUG_MODE
-        /// decides.
-        #[usage(long, value_enum, value_name = "MODE")]
-        pub mode: Option<crate::selection::Mode>,
         /// With --format selection: a changed path that matches makes the
         /// caller run the full set in every mode, because it steers the
         /// selection itself (a glob relative to the repository root;
@@ -139,27 +108,10 @@ pub mod affected {
         /// never stops because of the selection step.
         #[usage(long)]
         pub no_fail_open: bool,
-        /// Print a readable reason for these entries instead of the list (they
-        /// are checked as entries too). Repeatable.
-        #[usage(long, value_name = "ENTRY")]
-        pub explain: Vec<String>,
-        /// Print the witnesses of this entry, link by link (`turbo trace why
-        /// <test>`), instead of the list.
-        #[usage(long, value_name = "ENTRY")]
-        pub why: Option<String>,
-        /// Print the constructs that select the entries, ranked (`turbo trace
-        /// why --summary`), instead of the list.
-        #[usage(long)]
-        pub why_summary: bool,
-        /// With --why or --why-summary: JSON.
-        #[usage(long)]
-        pub why_json: bool,
         /// Exit 0 if nothing is affected, 1 if an entry is affected, 2 if one
         /// is unknown.
         #[usage(long)]
         pub exit_code: bool,
-        #[usage(flatten)]
-        pub loc: GraphLoc,
         /// More repo steering files, as a glob relative to the graph root.
         /// Repeatable. Steering files (by default `.github/**`,
         /// `CODEOWNERS`, `.vercel.approvers`, `.gitattributes`,
@@ -185,49 +137,153 @@ pub mod affected {
         pub stats: bool,
     }
 
-    impl From<AffectedCmd> for turborepo_trace::commands::AffectedCmd {
+    impl turborepo_trace::commands::HarnessOptions for AffectedHarness {
+        fn entries(&self) -> &[String] {
+            &self.entries
+        }
+        fn entries_opt(&self) -> &[String] {
+            &self.entries_opt
+        }
+        fn entries_from(&self) -> &[String] {
+            &self.entries_from
+        }
+        fn tasks(&self) -> &[String] {
+            &self.tasks
+        }
+        fn all_tasks(&self) -> bool {
+            self.all_tasks
+        }
+        fn changed_from(&self) -> &[String] {
+            &self.changed_from
+        }
+        fn since(&self) -> Option<&str> {
+            self.since.as_deref()
+        }
+        fn exact_base(&self) -> bool {
+            self.exact_base
+        }
+        fn names_report(&self) -> Option<usize> {
+            self.names_report
+        }
+        fn on_uncertain(&self) -> turborepo_trace::commands::OnUncertain {
+            self.on_uncertain.into()
+        }
+        fn strict_eval(&self) -> bool {
+            self.strict_eval
+        }
+        fn runtime_only(&self) -> bool {
+            self.runtime_only
+        }
+        fn run_all_if_changed(&self) -> &[String] {
+            &self.run_all_if_changed
+        }
+        fn not_tests(&self) -> &[String] {
+            &self.not_tests
+        }
+        fn full_package(&self) -> &[String] {
+            &self.full_package
+        }
+        fn no_fail_open(&self) -> bool {
+            self.no_fail_open
+        }
+        fn exit_code(&self) -> bool {
+            self.exit_code
+        }
+        fn steering(&self) -> &[String] {
+            &self.steering
+        }
+        fn no_steering(&self) -> bool {
+            self.no_steering
+        }
+        fn no_workflows(&self) -> bool {
+            self.no_workflows
+        }
+        fn no_refresh(&self) -> bool {
+            self.no_refresh
+        }
+        fn stats(&self) -> bool {
+            self.stats
+        }
+    }
+
+    /// `affected`.
+    #[derive(Debug, Args)]
+    pub struct AffectedCmd {
+        /// Use the test files of a framework as entries: jest, vitest, pytest,
+        /// gotest, cargo-test, or `all`. Repeatable. `playwright`
+        /// selects the end-to-end specs of Next.js apps from source
+        /// (the routes the change reaches and the routes a spec visits)
+        /// and is its own command.
+        #[usage(long, value_name = "FRAMEWORK")]
+        pub tests: Vec<String>,
+        /// Let every uncertainty trigger --on-uncertain, including the ones
+        /// that are covered or ignored by default: JS/TS imports that
+        /// don't resolve (covered by the paths their resolution
+        /// probed), committed generated files, file reads whose path comes from
+        /// the command line, and code evaluation
+        /// (--strict-eval).
+        #[usage(long)]
+        pub strict: bool,
+        /// Changed paths (relative to the current directory): modified if the
+        /// path exists, deleted otherwise. Repeatable.
+        #[usage(long, value_name = "PATH", num_args = 1..)]
+        pub changed: Vec<String>,
+        /// Output format: the affected entries one per line, JSON with a
+        /// verdict and a witness chain per entry, or `selection`: the
+        /// document a CI pipeline reads: per package, the test files the
+        /// selection would run and what the caller must run under --mode.
+        #[usage(long, value_enum, default = "list")]
+        pub format: AffectedFormat,
+        /// With --format selection: the switch. `shadow` (the default): the
+        /// caller must run the full set, and the selection is recorded
+        /// next to it. `enforce`: the caller runs the selection.
+        /// Without the flag the environment variable TURBO_TRACE_DEBUG_MODE
+        /// decides.
+        #[usage(long, value_enum, value_name = "MODE")]
+        pub mode: Option<crate::selection::Mode>,
+        /// Print a readable reason for these entries instead of the list (they
+        /// are checked as entries too). Repeatable.
+        #[usage(long, value_name = "ENTRY")]
+        pub explain: Vec<String>,
+        /// Print the witnesses of this entry, link by link (`turbo trace why
+        /// <test>`), instead of the list.
+        #[usage(long, value_name = "ENTRY")]
+        pub why: Option<String>,
+        /// Print the constructs that select the entries, ranked (`turbo trace
+        /// why --summary`), instead of the list.
+        #[usage(long)]
+        pub why_summary: bool,
+        /// With --why or --why-summary: JSON.
+        #[usage(long)]
+        pub why_json: bool,
+        #[usage(flatten)]
+        pub loc: GraphLoc,
+        #[usage(flatten)]
+        pub harness: AffectedHarness,
+    }
+
+    impl From<AffectedCmd> for (turborepo_trace::commands::AffectedCmd, AffectedHarness) {
         fn from(c: AffectedCmd) -> Self {
-            Self {
-                entries: c.entries,
-                entries_opt: c.entries_opt,
-                entries_from: c.entries_from,
+            let why =
+                (c.why.is_some() || c.why_summary).then_some(turborepo_trace::commands::WhyOpts {
+                    test: c.why,
+                    summary: c.why_summary,
+                    json: c.why_json,
+                    top: 0,
+                });
+            let shared = turborepo_trace::commands::AffectedCmd {
                 tests: c.tests,
-                tasks: c.tasks,
-                all_tasks: c.all_tasks,
-                changed: c.changed,
-                changed_from: c.changed_from,
-                since: c.since,
-                exact_base: c.exact_base,
-                names_report: c.names_report,
-                on_uncertain: c.on_uncertain.into(),
-                strict_eval: c.strict_eval,
                 strict: c.strict,
-                runtime_only: c.runtime_only,
                 format: c.format.into(),
                 mode: c.mode.map(Into::into),
-                run_all_if_changed: c.run_all_if_changed,
-                not_tests: c.not_tests,
-                full_package: c.full_package,
-                no_fail_open: c.no_fail_open,
+                changed: c.changed,
                 explain: c.explain,
-                why: (c.why.is_some() || c.why_summary).then_some(
-                    turborepo_trace::commands::WhyOpts {
-                        test: c.why,
-                        summary: c.why_summary,
-                        json: c.why_json,
-                        top: 0,
-                    },
-                ),
-                exit_code: c.exit_code,
+                why,
                 loc: c.loc.into(),
-                steering: c.steering,
-                no_steering: c.no_steering,
-                no_workflows: c.no_workflows,
-                no_refresh: c.no_refresh,
-                stats: c.stats,
                 change_source: None,
                 cache_dirs: Vec::new(),
-            }
+            };
+            (shared, c.harness)
         }
     }
 
@@ -251,8 +307,9 @@ pub mod affected {
         }
     }
 
-    #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
     pub enum OnUncertain {
+        #[default]
         Affected,
         Unknown,
         Ignore,
@@ -794,6 +851,10 @@ fn floor(
     // A change of nothing (a path relative to the working directory, inside the
     // repository).
     let nothing = "no/such/file-of-the-floor";
+    let harness = affected::AffectedHarness {
+        no_refresh: true,
+        ..Default::default()
+    };
     let run = |format| {
         let mut buf = Vec::new();
         commands::affected(
@@ -802,9 +863,9 @@ fn floor(
                 changed: vec![nothing.to_owned()],
                 format,
                 loc: loc.clone(),
-                no_refresh: true,
                 ..Default::default()
             },
+            &harness,
             &mut buf,
         )
         .map(|_| buf)
@@ -869,15 +930,10 @@ fn main() -> std::process::ExitCode {
     let mut out = std::io::BufWriter::new(stdout.lock());
     let r = match cli.command {
         Command::Affected(c) => {
-            let mut cmd: commands::AffectedCmd = c.into();
-            cmd.loc.cwd = Some(cwd.clone());
-            commands::affected(cmd, &mut out)
+            let (cmd, harness) = c.into();
+            commands::affected(cmd, &harness, &mut out)
         }
-        Command::Lint(c) => {
-            let mut cmd: commands::LintCmd = c.into();
-            cmd.loc.cwd = Some(cwd.clone());
-            commands::lint(cmd, &mut out)
-        }
+        Command::Lint(c) => commands::lint(c.into(), &mut out),
         Command::Graph {
             command: GraphCmd::Build(c),
         } => {

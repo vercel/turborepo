@@ -1373,7 +1373,7 @@ fn direct_affected(root: &Path, changed: &str) -> Vec<String> {
         ..Default::default()
     };
     let mut out = Vec::new();
-    turborepo_trace::commands::affected(cmd, &mut out).unwrap();
+    turborepo_trace::commands::affected(cmd, &(), &mut out).unwrap();
     String::from_utf8(out)
         .unwrap()
         .lines()

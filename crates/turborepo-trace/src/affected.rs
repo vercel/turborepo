@@ -46,71 +46,111 @@ pub enum AffectedFormat {
     Selection,
 }
 
+/// The `affected` options that only the test harness sets.
+///
+/// `turbo trace` uses the typed API at the crate root. The harness's
+/// command line owns these switches; the defaults are the product behavior.
+pub trait HarnessOptions {
+    /// Entry files or globs.
+    fn entries(&self) -> &[String] {
+        &[]
+    }
+    /// More entry files or globs.
+    fn entries_opt(&self) -> &[String] {
+        &[]
+    }
+    /// Files to read entries from.
+    fn entries_from(&self) -> &[String] {
+        &[]
+    }
+    /// Task id globs used as entries.
+    fn tasks(&self) -> &[String] {
+        &[]
+    }
+    /// Include tasks a wildcard would leave out.
+    fn all_tasks(&self) -> bool {
+        false
+    }
+    /// Files to read changes from.
+    fn changed_from(&self) -> &[String] {
+        &[]
+    }
+    /// The revision to compare with.
+    fn since(&self) -> Option<&str> {
+        None
+    }
+    /// Compare with exactly `since`, without the merge-base step.
+    fn exact_base(&self) -> bool {
+        false
+    }
+    /// Number of naming files to report.
+    fn names_report(&self) -> Option<usize> {
+        None
+    }
+    /// Verdict for first-party uncertainty.
+    fn on_uncertain(&self) -> OnUncertain {
+        OnUncertain::Affected
+    }
+    /// Let code evaluation trigger [`Self::on_uncertain`].
+    fn strict_eval(&self) -> bool {
+        false
+    }
+    /// Ignore type-only edges.
+    fn runtime_only(&self) -> bool {
+        false
+    }
+    /// Paths that make the selection run everything.
+    fn run_all_if_changed(&self) -> &[String] {
+        &[]
+    }
+    /// Test-like files that belong to no requested runner.
+    fn not_tests(&self) -> &[String] {
+        &[]
+    }
+    /// Packages that run all their tests or none.
+    fn full_package(&self) -> &[String] {
+        &[]
+    }
+    /// Fail instead of writing a full-run document.
+    fn no_fail_open(&self) -> bool {
+        false
+    }
+    /// Exit with the affected/unknown verdict code.
+    fn exit_code(&self) -> bool {
+        false
+    }
+    /// More repo steering file globs.
+    fn steering(&self) -> &[String] {
+        &[]
+    }
+    /// Treat steering files like any other changed file.
+    fn no_steering(&self) -> bool {
+        false
+    }
+    /// Don't derive changed CI jobs and the tests they run.
+    fn no_workflows(&self) -> bool {
+        false
+    }
+    /// Use the stored graph without refreshing it.
+    fn no_refresh(&self) -> bool {
+        false
+    }
+    /// Print timings to stderr.
+    fn stats(&self) -> bool {
+        false
+    }
+}
+
+impl HarnessOptions for () {}
+
 /// `affected`.
 #[derive(Debug)]
 pub struct AffectedCmd {
-    /// Entry files or globs (relative to the current directory; globs match
-    /// graph files).
-    pub entries: Vec<String>,
-    /// More entry files or globs. Repeatable.
-    pub entries_opt: Vec<String>,
-    /// Read entries from a file (`-`: stdin), one per line, relative to the
-    /// graph root.
-    pub entries_from: Vec<String>,
     /// Use the test files of a framework as entries: jest, vitest, pytest,
     /// gotest, cargo-test, or `all`. Repeatable.
     pub tests: Vec<String>,
-    /// Use build tasks as entries: a glob over task ids without the kind prefix
-    /// (`apps/*#build`, `*#test`), or over full ids (`task:apps/*#build`,
-    /// `make:*`). Repeatable. Task ids can also be passed as entries
-    /// (`task:apps/web#build`).
-    pub tasks: Vec<String>,
-    /// With --tasks: also the tasks a wildcard leaves out because they are run
-    /// by hand by their nature: dev servers, watch modes and the fix
-    /// variants of checks (a `dev`, `start`, `serve`, `preview`, `watch` or
-    /// `fix` segment in the name), unless a CI job or an install script
-    /// runs them. A task named exactly is always an entry.
-    pub all_tasks: bool,
-    /// Changed paths (relative to the current directory): modified if the path
-    /// exists, deleted otherwise. Repeatable.
-    pub changed: Vec<String>,
-    /// Read changes from a file (`-`: stdin): newline- or NUL-separated paths
-    /// relative to the graph root, or `git diff --name-status` lines
-    /// (`A`/`M`/`D`/`R`...).
-    pub changed_from: Vec<String>,
-    /// The revision the branch is compared with, usually the default branch
-    /// (`origin/main`). The base is the merge base of <REV> and HEAD: the
-    /// latest commit of <REV> that the branch contains. Without other
-    /// change input, the changes are the difference between that commit's
-    /// tree and the working tree, plus untracked files: the branch's own
-    /// changes, not what <REV> gained since, and not what a merge of
-    /// <REV> into the branch brought in. The base is also the source of old
-    /// lockfiles, manifests and configs. It is printed on stderr. When it
-    /// can't be told (a shallow checkout that lacks the history between the
-    /// two), the command fails; with --format selection the document then
-    /// says that everything runs.
-    pub since: Option<String>,
-    /// Compare with exactly the --since revision, without the merge-base step:
-    /// for a caller that has resolved the base itself, such as a CI system
-    /// that hands over the base commit of a pull request (the environment
-    /// variable TURBO_TRACE_DEBUG_EXACT_BASE=1 does the same).
-    pub exact_base: bool,
-    /// Debug: print to stderr the N files whose names select the most entries
-    /// (one reachability pass per naming file: slow).
-    pub names_report: Option<usize>,
-    /// Verdict for entries that reach first-party uncertainty.
-    pub on_uncertain: OnUncertain,
-    /// Let `eval`, `new Function` and other code evaluation (`eval_like`)
-    /// trigger --on-uncertain. By default it is reported but ignored.
-    pub strict_eval: bool,
-    /// Let every uncertainty trigger --on-uncertain, including the ones that
-    /// are covered or ignored by default: JS/TS imports that don't resolve
-    /// (covered by the paths their resolution probed), committed generated
-    /// files, file reads whose path comes from the command line, and code
-    /// evaluation (--strict-eval).
+    /// Let every uncertainty trigger --on-uncertain.
     pub strict: bool,
-    /// Ignore type-only edges (pure test execution; typecheck reads them).
-    pub runtime_only: bool,
     /// Output format: the affected entries one per line, JSON with a verdict
     /// and a witness chain per entry, or `selection`: the document a CI
     /// pipeline reads: per package, the test files the selection would run
@@ -121,53 +161,17 @@ pub struct AffectedCmd {
     /// `enforce`: the caller runs the selection. Without the flag the
     /// environment variable TURBO_TRACE_DEBUG_MODE decides.
     pub mode: Option<crate::selection::Mode>,
-    /// With --format selection: a changed path that matches makes the caller
-    /// run the full set in every mode, because it steers the selection
-    /// itself (a glob relative to the repository root; repeatable).
-    pub run_all_if_changed: Vec<String>,
-    /// With --format selection: files that look like tests (`*.test.*`,
-    /// `*.spec.*`) and belong to a runner that was not asked for, such as
-    /// end-to-end specs. They are not listed as unknown tests (a glob
-    /// relative to the repository root; repeatable).
-    pub not_tests: Vec<String>,
-    /// With --format selection: packages that run all their tests or none,
-    /// never a part, because they check something over the whole run, such
-    /// as a coverage threshold (a glob over package directories relative to
-    /// the repository root; repeatable).
-    pub full_package: Vec<String>,
-    /// With --format selection: exit with an error when the selection can't be
-    /// computed. By default the document then says that the full set runs
-    /// and why, and the exit code is 0, so that a pipeline never stops
-    /// because of the selection step.
-    pub no_fail_open: bool,
+    /// Changed paths (relative to the current directory): modified if the path
+    /// exists, deleted otherwise. Repeatable.
+    pub changed: Vec<String>,
     /// Print a readable reason for these entries instead of the list (they are
     /// checked as entries too). Repeatable.
     pub explain: Vec<String>,
     /// `why`: the witnesses of one entry, link by link, or the constructs that
     /// select the entries, instead of the list (`crate::witness`).
     pub why: Option<crate::witness::WhyOpts>,
-    /// Exit 0 if nothing is affected, 1 if an entry is affected, 2 if one is
-    /// unknown.
-    pub exit_code: bool,
     /// Where the graph lives.
     pub loc: GraphLoc,
-    /// More repo steering files, as a glob relative to the graph root.
-    /// Repeatable. Steering files (by default `.github/**`, `CODEOWNERS`,
-    /// `.vercel.approvers`, `.gitattributes`, `.git-blame-ignore-revs`,
-    /// `.editorconfig`, `.mergify.yml`, `renovate.json`, `.renovaterc*`)
-    /// can't change what an application does: a changed one affects only the
-    /// entries that reference it explicitly.
-    pub steering: Vec<String>,
-    /// Treat repo steering files like any other changed file.
-    pub no_steering: bool,
-    /// Don't derive changed CI jobs and the tests they run from the changes
-    /// (README "CI workflow changes"): an A/B switch for measuring what
-    /// that rule selects.
-    pub no_workflows: bool,
-    /// Use the stored graph as is, without refreshing it.
-    pub no_refresh: bool,
-    /// Print timings to stderr.
-    pub stats: bool,
     /// Changes with their status from a host (`turbo trace`: Turborepo's SCM
     /// layer), instead of `changed`, `changed_from` and `since`; the
     /// source's base is the base revision.
@@ -235,36 +239,14 @@ fn emit_selection(doc: crate::selection::Document, out: &mut dyn Write) -> Resul
 impl Default for AffectedCmd {
     fn default() -> Self {
         AffectedCmd {
-            entries: Default::default(),
-            entries_opt: Default::default(),
-            entries_from: Default::default(),
             tests: Default::default(),
-            tasks: Default::default(),
-            all_tasks: Default::default(),
-            changed: Default::default(),
-            changed_from: Default::default(),
-            since: Default::default(),
-            exact_base: Default::default(),
-            names_report: Default::default(),
-            on_uncertain: OnUncertain::Affected,
-            strict_eval: Default::default(),
             strict: Default::default(),
-            runtime_only: Default::default(),
             format: AffectedFormat::List,
             mode: Default::default(),
-            run_all_if_changed: Default::default(),
-            not_tests: Default::default(),
-            full_package: Default::default(),
-            no_fail_open: Default::default(),
+            changed: Default::default(),
             explain: Default::default(),
             why: None,
-            exit_code: Default::default(),
             loc: Default::default(),
-            steering: Default::default(),
-            no_steering: Default::default(),
-            no_workflows: Default::default(),
-            no_refresh: Default::default(),
-            stats: Default::default(),
             change_source: None,
             cache_dirs: Vec::new(),
         }
@@ -712,26 +694,34 @@ fn write_notes_once(
     Ok(())
 }
 
-pub fn cmd_affected(cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
-    cmd_affected_for(cmd, out)
+pub fn cmd_affected<H: HarnessOptions + ?Sized>(
+    cmd: AffectedCmd,
+    harness: &H,
+    out: &mut dyn Write,
+) -> Result<ExitCode> {
+    cmd_affected_for(cmd, harness, out)
 }
 
 /// The option set of `affected`, through the selection document's fail-open
 /// contract.
-fn cmd_affected_for(cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
+fn cmd_affected_for<H: HarnessOptions + ?Sized>(
+    cmd: AffectedCmd,
+    harness: &H,
+    out: &mut dyn Write,
+) -> Result<ExitCode> {
     if cmd.format != AffectedFormat::Selection {
         if cmd.mode.is_some()
-            || !cmd.run_all_if_changed.is_empty()
-            || !cmd.not_tests.is_empty()
-            || !cmd.full_package.is_empty()
-            || cmd.no_fail_open
+            || !harness.run_all_if_changed().is_empty()
+            || !harness.not_tests().is_empty()
+            || !harness.full_package().is_empty()
+            || harness.no_fail_open()
         {
             bail!(
                 "--mode, --run-all-if-changed, --not-tests, --full-package and --no-fail-open \
                  need --format selection"
             );
         }
-        return affected(cmd, out);
+        return affected(cmd, harness, out);
     }
     // The selection document: whatever fails, the caller gets a document that says
     // the full set runs and why.
@@ -739,11 +729,11 @@ fn cmd_affected_for(cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
     if let Some(n) = note {
         turborepo_stdio::stderrln!("turbo trace: {n}");
     }
-    let base = cmd.since.clone().filter(|s| !s.is_empty());
+    let base = harness.since().filter(|s| !s.is_empty()).map(str::to_owned);
     let frameworks = cmd.tests.clone();
-    let fail_open = !cmd.no_fail_open;
+    let fail_open = !harness.no_fail_open();
     let mut buf: Vec<u8> = Vec::new();
-    match affected(cmd, &mut buf) {
+    match affected(cmd, harness, &mut buf) {
         Ok(code) => {
             out.write_all(&buf)?;
             Ok(code)
@@ -2331,7 +2321,11 @@ fn prepare_engine(
     })
 }
 
-fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
+fn affected<H: HarnessOptions + ?Sized>(
+    mut cmd: AffectedCmd,
+    harness: &H,
+    out: &mut dyn Write,
+) -> Result<ExitCode> {
     let t0 = Instant::now();
     // The test `why` explains is an entry, as one of `--explain` is.
     if let Some(test) = cmd.why.as_ref().and_then(|w| w.test.clone()) {
@@ -2340,11 +2334,11 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
     turborepo_trace_core::timing::mark("affected: start");
     let (root, _) = cmd.loc.resolve()?;
     let root = std::fs::canonicalize(&root).unwrap_or(root);
-    if cmd.entries.is_empty()
-        && cmd.entries_opt.is_empty()
-        && cmd.entries_from.is_empty()
+    if harness.entries().is_empty()
+        && harness.entries_opt().is_empty()
+        && harness.entries_from().is_empty()
         && cmd.tests.is_empty()
-        && cmd.tasks.is_empty()
+        && harness.tasks().is_empty()
         && cmd.explain.is_empty()
         && cmd.why.is_none()
     {
@@ -2359,13 +2353,13 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
     let since = if cmd.change_source.is_some() {
         source_base.as_deref()
     } else {
-        cmd.since.as_deref().filter(|s| !s.is_empty())
+        harness.since().filter(|s| !s.is_empty())
     };
     // The base: the merge base of the revision and HEAD (lockdiff::Git). Everything
     // below that reads the base reads it through `git`.
     let git = match since {
         Some(rev) => Some(
-            Git::new(&root, rev, lockdiff::exact_base(cmd.exact_base))
+            Git::new(&root, rev, lockdiff::exact_base(harness.exact_base()))
                 .map_err(|e| e.context(DiffUnreadable))?,
         ),
         None => None,
@@ -2380,8 +2374,9 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
     let since_given = since;
     let since = git.as_ref().map(|g| g.rev.as_str());
 
-    let explicit =
-        !cmd.changed.is_empty() || !cmd.changed_from.is_empty() || cmd.change_source.is_some();
+    let explicit = !cmd.changed.is_empty()
+        || !harness.changed_from().is_empty()
+        || cmd.change_source.is_some();
     if !explicit && git.is_none() {
         bail!("no changes: pass --changed, --changed-from or --since");
     }
@@ -2392,10 +2387,11 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
     // The git thread also parses changed lockfiles (old and new sides) ahead of
     // step 3.
     let root_ref = &root;
-    let stats = cmd.stats;
+    let stats = harness.stats();
     // A refresh reports the walked files: the untracked scan then needs git's
     // tracked list.
-    let prefetch_ls = !cmd.no_refresh;
+    let no_refresh = harness.no_refresh();
+    let prefetch_ls = !no_refresh;
     let (mut g, report, tracked) = std::thread::scope(|s| {
         let diff = (!explicit)
             .then(|| {
@@ -2405,8 +2401,8 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
             .flatten();
         let opened = open_graph(OpenGraph {
             loc: &cmd.loc,
-            no_refresh: cmd.no_refresh,
-            stats: cmd.stats,
+            no_refresh,
+            stats,
         });
         turborepo_trace_core::timing::mark("affected: refresh + load");
         let tracked = diff.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
@@ -2421,11 +2417,11 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
         git: git.as_ref(),
         tracked,
         changed: &cmd.changed,
-        changed_from: &cmd.changed_from,
+        changed_from: harness.changed_from(),
         change_source: cmd.change_source.as_ref(),
         cache_dirs: &cmd.cache_dirs,
-        steering: &cmd.steering,
-        no_steering: cmd.no_steering,
+        steering: harness.steering(),
+        no_steering: harness.no_steering(),
     })?;
     let ChangesOutput {
         changes,
@@ -2437,7 +2433,7 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
     let t_changes = t0.elapsed();
     turborepo_trace_core::timing::mark("affected: changes");
 
-    let policy = match cmd.on_uncertain {
+    let policy = match harness.on_uncertain() {
         OnUncertain::Affected => Policy::Affected,
         OnUncertain::Unknown => Policy::Unknown,
         OnUncertain::Ignore => Policy::Ignore,
@@ -2456,11 +2452,11 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
         git.as_ref(),
         &changes,
         policy,
-        cmd.runtime_only,
+        harness.runtime_only(),
         cmd.strict,
-        cmd.strict_eval,
-        cmd.no_refresh,
-        cmd.stats,
+        harness.strict_eval(),
+        no_refresh,
+        stats,
         None,
     )?;
     let dg = turborepo_trace_graph::Patched::new(&g, patch);
@@ -2517,16 +2513,16 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
         policy,
         aopts: &aopts,
         strict: cmd.strict,
-        no_workflows: cmd.no_workflows,
-        no_refresh: cmd.no_refresh,
+        no_workflows: harness.no_workflows(),
+        no_refresh,
         why: cmd.why.is_some(),
-        names_report: cmd.names_report,
-        entry_specs: &cmd.entries,
-        entries_opt: &cmd.entries_opt,
-        entries_from: &cmd.entries_from,
+        names_report: harness.names_report(),
+        entry_specs: harness.entries(),
+        entries_opt: harness.entries_opt(),
+        entries_from: harness.entries_from(),
         tests: &cmd.tests,
-        tasks: &cmd.tasks,
-        all_tasks: cmd.all_tasks,
+        tasks: harness.tasks(),
+        all_tasks: harness.all_tasks(),
         explain: &cmd.explain,
     })?;
     let t_lock = before_evaluate + lock_elapsed;
@@ -2553,7 +2549,7 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
         Policy::Ignore => None,
     };
 
-    if cmd.stats {
+    if stats {
         turborepo_stdio::stderrln!(
             "affected: {} change(s) ({} dropped as diffed lockfiles), {} changed package link(s); \
              {} entr(ies); {} seed(s), {} reached; changes+graph {} ms, lockfiles+indexes {} ms \
@@ -2651,14 +2647,14 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
         since_given,
         since,
         merge_bases: git.as_ref().map_or(&[][..], |g| g.bases.as_slice()),
-        entry_specs: &cmd.entries,
-        entries_opt: &cmd.entries_opt,
-        entries_from: &cmd.entries_from,
+        entry_specs: harness.entries(),
+        entries_opt: harness.entries_opt(),
+        entries_from: harness.entries_from(),
         tests: &cmd.tests,
         explain: &cmd.explain,
-        not_tests: &cmd.not_tests,
-        run_all_if_changed: &cmd.run_all_if_changed,
-        full_package: &cmd.full_package,
+        not_tests: harness.not_tests(),
+        run_all_if_changed: harness.run_all_if_changed(),
+        full_package: harness.full_package(),
     })?;
 
     let ReportOutput {
@@ -2696,7 +2692,7 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
         out,
     })?;
     turborepo_trace_core::timing::mark("affected: output");
-    if cmd.exit_code {
+    if harness.exit_code() {
         out.flush()?;
         return Ok(exit_code);
     }
