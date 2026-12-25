@@ -27,12 +27,12 @@ describe("add-package-names", () => {
         "packages/ui/package.json": {
           "action": "modified",
           "additions": 1,
-          "deletions": 0,
+          "deletions": 1,
         },
         "packages/utils/package.json": {
           "action": "modified",
           "additions": 1,
-          "deletions": 0,
+          "deletions": 1,
         },
       }
     `);

@@ -352,7 +352,7 @@ pub fn analyze_package_with_fs(
                     if !parsed.uncertainties.is_empty() {
                         // Skipped constructs (`case`, `eval`, functions) may run anything.
                         spec.membership(pkg.dir.clone(), "**", "unsupported shell syntax");
-                        runs::scan_unsupported_shell(fs, line, &ws.root, &mut spec);
+                        runs::scan_unsupported_shell(fs, line, &ws.root, &ws.model, &mut spec);
                     }
                     let shell_issue = !parsed.uncertainties.is_empty();
                     opaque |= shell_issue;

@@ -6,8 +6,30 @@
 
 use serde::Serialize;
 use ts_rs::TS;
+use turbopath::{AbsoluteSystemPath, PathError};
 
-use crate::package_manager::{Family, JsPackageManager, PackageManagerVariant, RegistryCommand};
+use crate::{
+    bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback, ResolvedJavaScript},
+    package_json::{self, PackageJson},
+    package_manager::{self, Family, JsPackageManager, PackageManagerVariant, RegistryCommand},
+    repo_files::RepoFiles,
+    workspaces::{self, WorkspaceGlobs},
+};
+
+/// A repository could not be described from its files.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    PackageManager(#[from] package_manager::Error),
+    #[error(transparent)]
+    PackageJson(#[from] package_json::Error),
+    #[error(transparent)]
+    Workspaces(#[from] workspaces::Error),
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error("Unable to describe repository workspaces: {0}")]
+    WorkspaceGlobs(String),
+}
 
 /// The facts TypeScript tools need about one repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
@@ -65,6 +87,70 @@ pub struct RepoPackage {
     pub name: String,
     /// Package directory relative to the repository root, with `/` separators.
     pub path: String,
+}
+
+impl RepoDescription {
+    /// Describe a repository through the same workspace resolution used by
+    /// repository commands.
+    pub fn from_root(
+        repo_root: &AbsoluteSystemPath,
+        package_json: &PackageJson,
+        repo_files: &RepoFiles,
+        fallback: PackageManagerFallback,
+    ) -> Result<Self, Error> {
+        let resolved = JavaScriptWorkspace::resolve(repo_root, package_json, repo_files, fallback)?;
+        Self::from_resolved(repo_root, &resolved)
+    }
+
+    /// Describe a repository from one resolved JavaScript workspace.
+    pub fn from_resolved(
+        repo_root: &AbsoluteSystemPath,
+        resolved: &ResolvedJavaScript,
+    ) -> Result<Self, Error> {
+        let package_manager = resolved.package_manager();
+        let (globs, packages) = match resolved.globs() {
+            Ok(workspace_globs) => (
+                resolved.configured_globs().unwrap_or_default().to_vec(),
+                packages_for_workspace_globs(repo_root, workspace_globs)?,
+            ),
+            Err(error) if matches!(error.as_ref(), package_manager::Error::Workspace(_)) => {
+                (Vec::new(), Vec::new())
+            }
+            Err(error) => return Err(Error::WorkspaceGlobs(error.to_string())),
+        };
+
+        Ok(Self {
+            root: repo_root.to_string(),
+            package_manager: RepoPackageManager::new(package_manager, resolved.declared_version()),
+            globs,
+            packages,
+        })
+    }
+}
+
+fn packages_for_workspace_globs(
+    repo_root: &AbsoluteSystemPath,
+    globs: &WorkspaceGlobs,
+) -> Result<Vec<RepoPackage>, Error> {
+    let mut packages = Vec::new();
+    for manifest_path in globs.get_package_jsons(repo_root)? {
+        let Some(directory) = manifest_path.parent() else {
+            continue;
+        };
+        let package_json = PackageJson::load(&manifest_path)?;
+        let name = package_json
+            .name
+            .as_deref()
+            .map(String::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| directory.file_name().unwrap_or_default().to_owned());
+        packages.push(RepoPackage {
+            name,
+            path: repo_root.anchor(directory)?.to_unix().to_string(),
+        });
+    }
+    packages.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(packages)
 }
 
 #[cfg(test)]
@@ -289,5 +375,99 @@ mod tests {
                 }
             })
         );
+    }
+
+    fn write_repository_file(root: &AbsoluteSystemPath, relative: &str, contents: &str) {
+        let path = root.join_components(&relative.split('/').collect::<Vec<_>>());
+        if let Some(parent) = path.parent() {
+            parent.create_dir_all().unwrap();
+        }
+        path.create_with_contents(contents).unwrap();
+    }
+
+    #[test]
+    fn describes_a_repository_from_disk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        write_repository_file(
+            root,
+            "package.json",
+            r#"{"name":"root","packageManager":"pnpm@9.12.3"}"#,
+        );
+        write_repository_file(
+            root,
+            "pnpm-workspace.yaml",
+            "packages:\n  - \"packages/*\"\n  - \"!packages/excluded\"\n",
+        );
+        write_repository_file(root, "packages/ui/package.json", r#"{"name":"ui"}"#);
+        write_repository_file(root, "packages/app/package.json", r#"{"name":"app"}"#);
+        write_repository_file(
+            root,
+            "packages/excluded/package.json",
+            r#"{"name":"excluded"}"#,
+        );
+        write_repository_file(root, "packages/unnamed/package.json", r#"{}"#);
+
+        let package_json = PackageJson::load(&root.join_component("package.json")).unwrap();
+        let description = RepoDescription::from_root(
+            root,
+            &package_json,
+            &RepoFiles::new(),
+            PackageManagerFallback::DetectOrNpm,
+        )
+        .unwrap();
+
+        assert_eq!(description.root, root.to_string());
+        assert_eq!(description.package_manager.name, Family::Pnpm);
+        assert_eq!(
+            description.package_manager.variant,
+            PackageManagerVariant::Pnpm9
+        );
+        assert_eq!(
+            description.package_manager.declared_version.as_deref(),
+            Some("9.12.3")
+        );
+        assert_eq!(description.globs, vec!["packages/*", "!packages/excluded"]);
+        assert_eq!(
+            description.packages,
+            vec![
+                RepoPackage {
+                    name: "app".to_string(),
+                    path: "packages/app".to_string(),
+                },
+                RepoPackage {
+                    name: "ui".to_string(),
+                    path: "packages/ui".to_string(),
+                },
+                RepoPackage {
+                    name: "unnamed".to_string(),
+                    path: "packages/unnamed".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn describes_a_repository_without_workspaces_as_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        write_repository_file(
+            root,
+            "package.json",
+            r#"{"name":"root","packageManager":"npm@10.9.0"}"#,
+        );
+
+        let package_json = PackageJson::load(&root.join_component("package.json")).unwrap();
+        let description = RepoDescription::from_root(
+            root,
+            &package_json,
+            &RepoFiles::new(),
+            PackageManagerFallback::DetectOrNpm,
+        )
+        .unwrap();
+
+        assert_eq!(description.package_manager.name, Family::Npm);
+        assert!(description.globs.is_empty());
+        assert!(description.packages.is_empty());
     }
 }

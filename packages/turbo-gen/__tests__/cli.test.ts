@@ -748,5 +748,43 @@ describeIfBuilt("@turbo/gen CLI", () => {
         expect(output).not.toMatch(/SyntaxError.*import/);
       }
     });
+
+    it("raw run uses the repo description instead of resolving the repository", () => {
+      const payloadDir = path.join(tmpDir, "raw-payload");
+      const genDir = path.join(payloadDir, "turbo", "generators");
+      fs.mkdirSync(genDir, { recursive: true });
+      fs.writeFileSync(path.join(payloadDir, "turbo.json"), "{}");
+      fs.writeFileSync(
+        path.join(genDir, "config.js"),
+        JS_CJS_CONFIG("payload-generator")
+      );
+
+      run(
+        [
+          "raw",
+          "run",
+          "--json",
+          JSON.stringify({
+            root: payloadDir,
+            generator_name: "payload-generator",
+            repo_description: {
+              root: payloadDir,
+              packageManager: {
+                name: "npm",
+                variant: "npm",
+                lockfile: "package-lock.json",
+                registryCommand: { executable: "npx", args: ["--yes"] }
+              },
+              globs: ["packages/*"],
+              packages: []
+            }
+          })
+        ],
+        payloadDir
+      );
+
+      const outFile = path.join(payloadDir, "out", "payload-generator.md");
+      expect(fs.existsSync(outFile)).toBe(true);
+    });
   });
 });

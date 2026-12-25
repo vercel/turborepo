@@ -28,7 +28,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_filewatch::{FileSystemWatcher, WatchError, WatchScope};
 use turborepo_repository::package_manager;
 use turborepo_repository_watcher::WatchStack;
-use turborepo_scm::FileHashMode;
+use turborepo_scm::{FileHashMode, ScmOptions};
 
 use super::{bump_timeout::BumpTimeout, endpoint::SocketOpenError, proto};
 use crate::{
@@ -101,7 +101,7 @@ impl<W: PackageChangesWatcher + 'static> FileWatching<W> {
         let stack = WatchStack::start(
             repo_root.clone(),
             allow_no_package_manager,
-            FileHashMode::ContentOnly,
+            ScmOptions::new(FileHashMode::ContentOnly),
             false,
         )?;
 

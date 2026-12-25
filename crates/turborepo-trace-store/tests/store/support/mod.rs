@@ -48,6 +48,7 @@ pub fn members(root: &Path) -> turborepo_trace_store::workspace::Members {
         turborepo_trace_store::workspace::ListedMembers {
             js: turborepo_trace_testkit::declared_workspace_dirs(root),
             cargo: None,
+            model: turborepo_trace_testkit::repo_model(root),
         },
     ))
 }

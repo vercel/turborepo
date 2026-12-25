@@ -727,6 +727,7 @@ impl StepsCx<'_> {
                         &run,
                         &format!("a `{shell}` step"),
                         self.root,
+                        &self.ws.model,
                         &mut t.spec,
                     );
                 }
@@ -746,6 +747,7 @@ impl StepsCx<'_> {
                                     &s,
                                     &format!("`with.{k}` of {uses}"),
                                     self.root,
+                                    &self.ws.model,
                                     &mut base.spec,
                                 );
                             }

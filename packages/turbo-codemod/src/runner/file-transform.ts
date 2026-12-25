@@ -1,23 +1,38 @@
 import os from "node:os";
 import path from "node:path";
 import * as logger from "@turbo/utils/logger";
-import { readTurboJson } from "@turbo/utils/turbo-json";
+import { readRegularFile } from "@turbo/utils/regular-file";
 import picocolors from "picocolors";
 import type { Change } from "diff";
-import { diffLines, diffJson } from "diff";
-import { readFileSync, writeJsonSync, writeFileSync } from "fs-extra";
+import { diffLines } from "diff";
+import { writeFileSync } from "fs-extra";
 import { assertWritablePath } from "../utils/assert-writable-path";
 import type { FileTransformArgs, LogFileArgs } from "./types";
+
+function assertTextContent(filePath: string, content: unknown): void {
+  if (
+    content !== undefined &&
+    content !== null &&
+    typeof content !== "string"
+  ) {
+    throw new TypeError(
+      `FileTransform writes text only: pass the text of ${filePath}, not an object. Edit turbo.json with editTurboJson.`
+    );
+  }
+}
 
 export class FileTransform {
   filePath: string;
   rootPath: string;
-  before: string | object;
-  after?: string | object | null;
+  before: string;
+  after?: string | null;
   error?: Error;
   changes: Array<Change> = [];
 
   constructor(args: FileTransformArgs) {
+    assertTextContent(args.filePath, args.before);
+    assertTextContent(args.filePath, args.after);
+
     this.filePath = args.filePath;
     this.rootPath = args.rootPath;
     this.after = args.after;
@@ -26,12 +41,7 @@ export class FileTransform {
     // load original file for comparison
     if (args.before === undefined) {
       try {
-        const ext = path.extname(args.filePath);
-        if (ext === ".json" || ext === ".jsonc") {
-          this.before = readTurboJson(args.filePath).value;
-        } else {
-          this.before = readFileSync(args.filePath);
-        }
+        this.before = readRegularFile(args.filePath).toString("utf8");
       } catch (err) {
         this.before = "";
       }
@@ -43,11 +53,7 @@ export class FileTransform {
 
     // determine diff
     if (args.after) {
-      if (typeof this.before === "object" || typeof args.after === "object") {
-        this.changes = diffJson(this.before, args.after);
-      } else {
-        this.changes = diffLines(this.before, args.after);
-      }
+      this.changes = diffLines(this.before, args.after);
     } else {
       this.changes = [];
     }
@@ -60,11 +66,7 @@ export class FileTransform {
   write(): void {
     if (this.after) {
       assertWritablePath(this.rootPath, this.filePath);
-      if (typeof this.after === "object") {
-        writeJsonSync(this.filePath, this.after, { spaces: 2 });
-      } else {
-        writeFileSync(this.filePath, this.after);
-      }
+      writeFileSync(this.filePath, this.after);
     }
   }
 

@@ -31,6 +31,8 @@ Transforms are run using the [TransformRunner](../runner/Runner.ts). This class 
 
 To use the TransformRunner:
 
-1. Transform each file in memory (do not write it back to disk `TransformRunner` takes care of this depending on the options passed in by the user), and pass to `TransformRunner.modifyFile` method.
+1. Transform each file as text (do not write it back to disk `TransformRunner` takes care of this depending on the options passed in by the user), and pass to `TransformRunner.modifyFile` method. `modifyFile` takes the file's text, never an object.
 2. If the transform encounters an unrecoverable error, pass it to the `TransformRunner.abortTransform` method.
 3. When all files have been modified and passed to `TransformRunner.modifyFile`, call `TransformRunner.finish` method to write the files to disk (when not running in `dry` mode) and log the results.
+
+For `turbo.json` and `turbo.jsonc`, use [`defineTurboJsonTransform`](../runner/define-turbo-json-transform.ts). It finds the config, reads it with `readTurboJson`, and applies `TurboJsonEdit`s through `editTurboJson`, which keeps comments and formatting intact.

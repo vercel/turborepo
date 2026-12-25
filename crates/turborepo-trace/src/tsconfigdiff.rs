@@ -328,7 +328,7 @@ fn reference_is_inert(
                 "{at}: `extends` names a package that is not installed here"
             ));
         }
-        let doc = turborepo_trace_tasks::sources::turbo::parse_jsonc(&text)
+        let doc = turborepo_trace_core::jsonc::parse(&text)
             .filter(Value::is_object)
             .ok_or_else(|| format!("{at} does not parse"))?;
         let mut written: Vec<String> = Vec::new();
@@ -505,7 +505,7 @@ pub fn effects(
                 .push(format!("tsconfig {}: a whole-file change: {why}", c.path));
         };
         let parse = |text: Option<String>| {
-            text.and_then(|t| turborepo_trace_tasks::sources::turbo::parse_jsonc(&t))
+            text.and_then(|t| turborepo_trace_core::jsonc::parse(&t))
                 .filter(Value::is_object)
         };
         let (Some(old), Some(new)) = (

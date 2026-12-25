@@ -4,6 +4,7 @@ import fs from "fs-extra";
 import type { Transformer, TransformerArgs } from "../types";
 import type { TransformerResults } from "../runner";
 import { getTransformerHelpers } from "../utils/get-transformer-helpers";
+import { formatJson } from "../utils/format-json";
 
 // transformer details
 const TRANSFORMER = "add-package-names";
@@ -145,10 +146,10 @@ export async function transformer({
   for (const [pkgJsonPath, pkgJsonContent, newName] of newNames) {
     runner.modifyFile({
       filePath: pkgJsonPath,
-      after: {
+      after: formatJson({
         ...pkgJsonContent,
         name: newName
-      }
+      })
     });
   }
 

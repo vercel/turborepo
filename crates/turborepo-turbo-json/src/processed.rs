@@ -613,6 +613,7 @@ impl TaskConfig {
             // Never from turbo.json: the run adds them to an inferred command.
             added_args: Vec::new(),
             cargo_test_binaries: Default::default(),
+            cargo_test_libraries: Default::default(),
         })
     }
 
