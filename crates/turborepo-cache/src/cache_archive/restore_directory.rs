@@ -137,7 +137,11 @@ impl CachedDirTree {
 
         #[cfg(windows)]
         {
-            let root = open_windows_restore_root(&initial_anchor)?;
+            let root = open_windows_restore_root(&initial_anchor).map_err(|source| Error::IO {
+                operation: "restore_root",
+                source,
+                backtrace: Backtrace::capture(),
+            })?;
             Ok(Self {
                 root,
                 root_path: initial_anchor,
@@ -431,10 +435,20 @@ impl CachedDirTree {
         _mode: u32,
     ) -> Result<WindowsDirectory, Error> {
         let mut current_path = self.root_path.clone();
-        let mut handles = vec![self.root.try_clone()?];
+        let mut handles = vec![self.root.try_clone().map_err(|source| Error::IO {
+            operation: "open_or_create_directory",
+            source,
+            backtrace: Backtrace::capture(),
+        })?];
         for component in path.components() {
             current_path = current_path.join_component(component.as_str());
-            handles.push(open_or_create_windows_directory(&current_path)?);
+            handles.push(
+                open_or_create_windows_directory(&current_path).map_err(|source| Error::IO {
+                    operation: "open_or_create_directory",
+                    source,
+                    backtrace: Backtrace::capture(),
+                })?,
+            );
         }
         Ok(WindowsDirectory {
             handles,
@@ -745,11 +759,19 @@ impl RestoreDestination {
         _mode: u32,
     ) -> Result<Option<std::fs::Metadata>, Error> {
         let destination = self.parent_path.join_component(&self.file_name);
-        let mut file = create_new_windows_file(&destination)?;
+        let mut file = create_new_windows_file(&destination).map_err(|source| Error::IO {
+            operation: "write_regular",
+            source,
+            backtrace: Backtrace::capture(),
+        })?;
         if let Err(error) = io::copy(reader, &mut file) {
             drop(file);
             remove_windows_entry(&destination).ok();
-            return Err(error.into());
+            return Err(Error::IO {
+                operation: "write_regular",
+                source: error,
+                backtrace: Backtrace::capture(),
+            });
         }
 
         Ok(None)
@@ -766,16 +788,29 @@ impl RestoreDestination {
             match result {
                 Ok(()) => return Ok(()),
                 Err(error) if error.is_io_error(io::ErrorKind::AlreadyExists) => {
-                    remove_existing_windows_entry(&destination)?;
+                    remove_existing_windows_entry(&destination).map_err(|source| Error::IO {
+                        operation: "write_symlink",
+                        source,
+                        backtrace: Backtrace::capture(),
+                    })?;
                 }
-                Err(error) => return Err(io::Error::other(error).into()),
+                Err(error) => {
+                    return Err(Error::IO {
+                        operation: "write_symlink",
+                        source: io::Error::other(error),
+                        backtrace: Backtrace::capture(),
+                    });
+                }
             }
         }
 
-        Err(io::Error::other(format!(
-            "cache restore destination changed repeatedly: {destination}"
-        ))
-        .into())
+        Err(Error::IO {
+            operation: "write_symlink",
+            source: io::Error::other(format!(
+                "cache restore destination changed repeatedly: {destination}"
+            )),
+            backtrace: Backtrace::capture(),
+        })
     }
 }
 

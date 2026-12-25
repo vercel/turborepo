@@ -287,7 +287,12 @@ fn real_directory(path: &Path) -> Result<(), Error> {
     #[cfg(windows)]
     match dacl::open(path, true) {
         Ok(file) => store_object(&file)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e.into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(crate::Error::Io {
+                operation: "real_directory",
+                source: e,
+            });
+        }
         Err(_) => return Err(Error::UnsafePath),
     }
     Ok(())

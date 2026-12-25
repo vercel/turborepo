@@ -185,8 +185,15 @@ mod windows {
                 .read(true)
                 .share_mode(SHARE_NO_DELETE)
                 .custom_flags(OPEN_DIRECTORY_ITSELF)
-                .open(&path)?;
-            let m = pin.metadata()?;
+                .open(&path)
+                .map_err(|source| Error::Io {
+                    operation: "open_repo_turbo",
+                    source,
+                })?;
+            let m = pin.metadata().map_err(|source| Error::Io {
+                operation: "open_repo_turbo",
+                source,
+            })?;
             if !m.is_dir() || m.file_attributes() & REPARSE_POINT != 0 {
                 return Err(Error::UnsafePath);
             }

@@ -660,7 +660,14 @@ fn archive_source(
             header,
         })
     } else if path_info.is_symlink() {
-        let target = source_path.read_link()?.into_unix();
+        let target = source_path
+            .read_link()
+            .map_err(|source| Error::IO {
+                operation: "archive_source",
+                source,
+                backtrace: Backtrace::capture(),
+            })?
+            .into_unix();
         let header = CacheWriter::create_header(&path_info)?;
         Ok(ArchiveSource::Symlink { target, header })
     } else {
@@ -1041,8 +1048,18 @@ fn open_regular_file_for_archive(
     options.read(true);
     set_no_follow(&mut options);
 
-    let file = source_path.open_with_options(options)?;
-    let file_info = file.metadata()?;
+    let file = source_path
+        .open_with_options(options)
+        .map_err(|source| Error::IO {
+            operation: "open_regular_file_for_archive",
+            source,
+            backtrace: Backtrace::capture(),
+        })?;
+    let file_info = file.metadata().map_err(|source| Error::IO {
+        operation: "open_regular_file_for_archive",
+        source,
+        backtrace: Backtrace::capture(),
+    })?;
     if !file_info.is_file() {
         return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
     }
@@ -1095,7 +1112,11 @@ fn ensure_windows_path_is_under_anchor(
 
 #[cfg(windows)]
 fn windows_final_path(file: &fs::File) -> Result<std::path::PathBuf, Error> {
-    Ok(turbopath::file_realpath(file)?)
+    turbopath::file_realpath(file).map_err(|source| Error::IO {
+        operation: "file_realpath",
+        source,
+        backtrace: Backtrace::capture(),
+    })
 }
 
 #[cfg(windows)]

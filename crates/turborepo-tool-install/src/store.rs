@@ -878,7 +878,10 @@ pub(crate) fn replace_link(link: &Path, target: &Path, directory: &Path) -> Resu
     // A Windows directory link cannot be renamed over; remove it first.
     #[cfg(windows)]
     if fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink()) {
-        fs::remove_dir(link)?;
+        fs::remove_dir(link).map_err(|source| crate::Error::Io {
+            operation: "replace_link",
+            source,
+        })?;
     }
     staged.persist(link).map_err(|e| Error::Io {
         operation: "persist_link",
@@ -967,7 +970,12 @@ fn make_shim(path: &Path, shim: Shim) -> Result<(), Error> {
             Ok(())
         }
         #[cfg(windows)]
-        Shim::HardLink(target) => Ok(fs::hard_link(target, path)?),
+        Shim::HardLink(target) => fs::hard_link(target, path)
+            .map_err(|source| crate::Error::Io {
+                operation: "make_shim",
+                source,
+            })
+            .map(|_| ()),
         Shim::Launcher(target) => {
             let launcher = [launcher::PROGRAM, &launcher::trailer::encode(&target)].concat();
             make_shim(path, Shim::Script(launcher))
@@ -1030,7 +1038,13 @@ fn check_shim(path: &Path, shim: Shim, launcher: Option<&str>) -> Result<bool, E
                 })? == target
         }
         #[cfg(windows)]
-        Shim::HardLink(target) => regular && same_file::is_same_file(path, target)?,
+        Shim::HardLink(target) => {
+            regular
+                && same_file::is_same_file(path, target).map_err(|source| crate::Error::Io {
+                    operation: "check_shim",
+                    source,
+                })?
+        }
         // Any program the seal vouches for, then exactly this trailer.
         Shim::Launcher(target) => {
             let file = fs::read(path).map_err(|source| crate::Error::Io {
