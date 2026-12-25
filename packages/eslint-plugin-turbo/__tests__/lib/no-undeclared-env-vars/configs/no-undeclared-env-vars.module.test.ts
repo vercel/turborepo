@@ -156,10 +156,23 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
           delete import.meta.env.CI;
         `,
       ...options()
+    },
+    {
+      code: `
+        if (import.meta.env.DEV) console.log(import.meta.env.MODE);
+        const { BASE_URL, PROD } = import.meta.env;
+        const isServer = import.meta.env["SSR"];
+      `,
+      ...options()
     }
   ],
 
   invalid: [
+    {
+      code: "const mode = process.env.MODE;",
+      ...options(),
+      errors: [{ message: "MODE is not listed as a dependency in turbo.json" }]
+    },
     {
       code: "let { X } = import.meta.env;",
       ...options(),
