@@ -326,17 +326,11 @@ impl ScopeTaskContract {
         self
     }
 
-    /// Contract for a scope observed only as inventory, before its owning
-    /// contributor supplies the full observation. Inventory carries no
-    /// producer contract, so the authoritative manifest name declares whether
-    /// the scope is a JavaScript package until loading replaces it.
-    pub fn unloaded(manifest_path: &std::path::Path) -> Self {
-        let contract = Self::empty();
-        if manifest_path.file_name() == Some("package.json".as_ref()) {
-            contract.with_package_json_scope()
-        } else {
-            contract
-        }
+    /// Clears the package.json-scope declaration when the scope is an
+    /// execution-only aggregate rather than a real package.
+    pub(crate) fn without_package_json_scope(mut self) -> Self {
+        self.package_json = false;
+        self
     }
 
     /// Declares the `command` map key this scope's tasks resolve.
@@ -534,18 +528,6 @@ mod tests {
                 }),
             )
             .is_package_json_scope()
-        );
-    }
-
-    #[test]
-    fn unloaded_scope_contract_recognizes_package_json_manifest() {
-        assert!(
-            ScopeTaskContract::unloaded(std::path::Path::new("packages/app/package.json"))
-                .is_package_json_scope()
-        );
-        assert!(
-            !ScopeTaskContract::unloaded(std::path::Path::new("crates/app/Cargo.toml"))
-                .is_package_json_scope()
         );
     }
 

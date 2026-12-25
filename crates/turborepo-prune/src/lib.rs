@@ -366,7 +366,9 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
                     }
                     continue;
                 }
-                if context.task_contract().is_package_json_scope() {
+                if context.kind() != PackageTaskContextKind::Aggregate
+                    && context.task_contract().is_package_json_scope()
+                {
                     prune.copy_workspace(
                         context.package(),
                         context.directory(),
