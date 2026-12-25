@@ -15,7 +15,6 @@ use tokio::sync::{Mutex, Notify, broadcast, oneshot, watch};
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_config::{CONFIG_FILE, CONFIG_FILE_JSONC, resolve_turbo_config_path};
 use turborepo_filewatch::{WatchScope, WatchSource};
-use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_repository::{
     change_mapper::{
         ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
@@ -27,7 +26,7 @@ use turborepo_repository::{
     toolchain::WatchSpec,
 };
 use turborepo_scm::GitHashes;
-use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
+use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonLoader, TurboJsonReader};
 
 use crate::{
     PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait,
@@ -674,12 +673,12 @@ impl Subscriber {
                         .collect()
                 })
                 .unwrap_or_default();
-            UnifiedTurboJsonLoader::single_package(reader, config_path, root_scripts)
+            TurboJsonLoader::single_package(reader, config_path, root_scripts)
         } else {
             // A native-only graph still has Turbo's root task namespace, but
             // it does not have a root JavaScript scope to synthesize config
             // from. Workspace loading preserves that distinction.
-            UnifiedTurboJsonLoader::workspace(
+            TurboJsonLoader::workspace(
                 reader,
                 config_path,
                 pkg_dep_graph.package_scope_directories(),
