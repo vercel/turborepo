@@ -118,6 +118,52 @@ fn test_default_engine() {
     assert_eq!(all_dependencies(&engine), expected);
 }
 
+#[test]
+fn ignore_package_dependencies_keeps_same_package_and_explicit_dependencies() {
+    let repo_root_dir = TempDir::with_prefix("repo").unwrap();
+    let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
+    let package_graph = mock_package_graph(
+        &repo_root,
+        package_jsons! {
+            repo_root,
+            "a" => [],
+            "b" => ["a"],
+            "c" => ["b"]
+        },
+    );
+    let loader = TestTurboJsonLoader::new(HashMap::from([(
+        PackageName::Root,
+        turbo_json(json!({
+            "tasks": {
+                "build": { "dependsOn": ["^build", "prepare", "a#special"] },
+                "prepare": {},
+                "a#special": {}
+            }
+        })),
+    )]));
+    let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
+        .with_tasks(Some(Spanned::new(TaskName::from("build"))))
+        .with_workspaces(vec![
+            PackageName::from("a"),
+            PackageName::from("b"),
+            PackageName::from("c"),
+        ])
+        .ignore_package_dependencies()
+        .build()
+        .unwrap();
+
+    let expected = deps! {
+        "a#build" => ["a#prepare", "a#special"],
+        "a#prepare" => ["___ROOT___"],
+        "a#special" => ["___ROOT___"],
+        "b#build" => ["a#special", "b#prepare"],
+        "b#prepare" => ["___ROOT___"],
+        "c#build" => ["a#special", "c#prepare"],
+        "c#prepare" => ["___ROOT___"]
+    };
+    assert_eq!(all_dependencies(&engine), expected);
+}
+
 fn aggregate_engine(
     repo_root: &AbsoluteSystemPathBuf,
     root_config: serde_json::Value,

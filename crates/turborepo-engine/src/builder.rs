@@ -71,6 +71,7 @@ pub struct EngineBuilder<'a, L: TurboJsonLoader> {
     allowed_workspaces: Option<Vec<PackageName>>,
     tasks_only: bool,
     add_all_tasks: bool,
+    ignore_package_dependencies: bool,
     should_validate_engine: bool,
     validator: Validator,
     future_flags: FutureFlags,
@@ -105,6 +106,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             allowed_workspaces: None,
             tasks_only: false,
             add_all_tasks: false,
+            ignore_package_dependencies: false,
             should_validate_engine: true,
             validator: Validator::new(),
             future_flags: FutureFlags::default(),
@@ -182,6 +184,14 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     /// specified
     pub fn add_all_tasks(mut self) -> Self {
         self.add_all_tasks = true;
+        self
+    }
+
+    /// Ignore package dependency edges when expanding topological `^task`
+    /// dependencies. Explicit task dependencies and same-package dependencies
+    /// still apply.
+    pub fn ignore_package_dependencies(mut self) -> Self {
+        self.ignore_package_dependencies = true;
         self
     }
 
@@ -618,16 +628,23 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             let to_task_index = engine.get_index(&to_task_id);
 
             let package = PackageName::from(to_task_id.package());
-            let dep_pkgs = self
-                .package_graph
-                .ordering_relationships()
-                .direct_dependencies(&package)?;
+            let dep_pkgs = if self.ignore_package_dependencies {
+                None
+            } else {
+                Some(
+                    self.package_graph
+                        .ordering_relationships()
+                        .direct_dependencies(&package)?,
+                )
+            };
 
             let mut has_deps = false;
             let mut has_topo_deps = false;
 
-            topo_deps.iter().cartesian_product(dep_pkgs).for_each(
-                |((from, span), dependency_workspace)| {
+            topo_deps
+                .iter()
+                .cartesian_product(dep_pkgs.into_iter().flatten())
+                .for_each(|((from, span), dependency_workspace)| {
                     let from_task_id = TaskId::from_graph(dependency_workspace, from);
                     if let Some(allowed_tasks) = &allowed_tasks
                         && !allowed_tasks.contains(&from_task_id)
@@ -655,8 +672,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                         .add_edge(to_task_index, from_task_index, ());
                     let from_task_id = span.to(from_task_id);
                     traversal_queue.push_back(from_task_id);
-                },
-            );
+                });
 
             for (sibling, span) in task_definition
                 .with

@@ -699,9 +699,6 @@ impl<P> LazyPackageGraph<P> {
     }
 
     /// Split into the graph and the load plan.
-    ///
-    /// The graph is returned as a uniquely owned `Arc` so callers such as
-    /// `--parallel` may mutate it before loading.
     pub fn into_parts(self) -> (Arc<PackageGraph>, LazyPlan<P>) {
         (self.graph, self.plan)
     }
@@ -998,7 +995,6 @@ struct PackageGraphAssembler {
 
 struct PackageGraphAssembly {
     workspace_graph: Graph<PackageNode, DependencyKind>,
-    root_node_index: NodeIndex,
     root_workspace_index: NodeIndex,
     node_lookup: HashMap<PackageNode, NodeIndex>,
 }
@@ -1118,7 +1114,6 @@ impl PackageGraphAssembler {
     fn finish(self) -> PackageGraphAssembly {
         PackageGraphAssembly {
             workspace_graph: self.workspace_graph,
-            root_node_index: self.root_node_index,
             root_workspace_index: self.root_workspace_index,
             node_lookup: self.node_lookup,
         }
@@ -1615,7 +1610,6 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
         )?);
         let PackageGraphAssembly {
             workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
         } = assembler.finish();
@@ -1712,7 +1706,6 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
 
         Ok(PackageGraph {
             graph: workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
             javascript: JavaScriptFacts {
@@ -2049,7 +2042,6 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
         }
         let PackageGraphAssembly {
             workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
         } = assembler.finish();
@@ -2142,7 +2134,6 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
 
         Ok(PackageGraph {
             graph: workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
             javascript: JavaScriptFacts {

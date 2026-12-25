@@ -488,7 +488,6 @@ impl RunBuilder {
     /// one from disk. Only sound when workspace manifests, the lockfile, and
     /// workspace configuration are unchanged; used by watch-mode partial
     /// reruns where the watcher proves that from the changed-file set.
-    /// Ignored for `--parallel`, which mutates the graph after construction.
     pub fn with_shared_package_graph(mut self, graph: Arc<PackageGraph>) -> Self {
         self.shared_pkg_graph = Some(graph);
         self
@@ -913,9 +912,7 @@ impl RunBuilder {
             self.http_client.activate();
         }
 
-        // --parallel removes inter-package dependencies from the graph after
-        // construction, so a graph shared with other runs cannot be reused for
-        // it. A shared graph that still carries inventory-only scopes has no
+        // A shared graph that still carries inventory-only scopes has no
         // construction plan attached (snapshots never retain live toolchains),
         // so this run re-inventories instead of reusing it; only complete
         // snapshots are reusable — a generic property of the graph, with no
@@ -924,9 +921,7 @@ impl RunBuilder {
             .shared_pkg_graph
             .as_ref()
             .is_some_and(|graph| !graph.has_unloaded_scopes());
-        let shared_pkg_graph = if self.opts.run_opts.parallel {
-            None
-        } else if self.shared_pkg_graph.is_some() && !shared_is_reusable {
+        let shared_pkg_graph = if self.shared_pkg_graph.is_some() && !shared_is_reusable {
             tracing::debug!(
                 "bypassing shared package graph: inventory-only scopes require re-inventorying"
             );
@@ -965,8 +960,6 @@ impl RunBuilder {
 
                 match graph {
                     Ok(graph) => {
-                        // Take unique ownership of the graph so `--parallel`
-                        // can mutate it; the plan owns none of it.
                         let (graph, plan) = graph.into_parts();
                         lazy_plan = Some(plan);
                         graph
