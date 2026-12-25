@@ -1053,22 +1053,6 @@ expression: run.json(&run.root)
     },
     {
       "from": "node_modules/.prisma/client/index.js",
-      "kind": "asset",
-      "phase": "runtime",
-      "flags": [],
-      "spec": "special-case prisma: schema.prisma",
-      "span": [
-        0,
-        0
-      ],
-      "line": 1,
-      "target": {
-        "type": "file",
-        "path": "node_modules/.prisma/client/schema.prisma"
-      }
-    },
-    {
-      "from": "node_modules/.prisma/client/index.js",
       "kind": "native_addon",
       "phase": "runtime",
       "flags": [],
@@ -1097,6 +1081,22 @@ expression: run.json(&run.root)
       "target": {
         "type": "file",
         "path": "node_modules/.prisma/client/package.json"
+      }
+    },
+    {
+      "from": "node_modules/.prisma/client/index.js",
+      "kind": "asset",
+      "phase": "runtime",
+      "flags": [],
+      "spec": "special-case prisma: schema.prisma",
+      "span": [
+        0,
+        0
+      ],
+      "line": 1,
+      "target": {
+        "type": "file",
+        "path": "node_modules/.prisma/client/schema.prisma"
       }
     },
     {
@@ -1499,6 +1499,22 @@ expression: run.json(&run.root)
     },
     {
       "from": "node_modules/esbuild/lib/main.js",
+      "kind": "manifest",
+      "phase": "runtime",
+      "flags": [],
+      "spec": "package.json scope",
+      "span": [
+        0,
+        0
+      ],
+      "line": 1,
+      "target": {
+        "type": "file",
+        "path": "node_modules/esbuild/package.json"
+      }
+    },
+    {
+      "from": "node_modules/esbuild/lib/main.js",
       "kind": "asset",
       "phase": "runtime",
       "flags": [],
@@ -1516,22 +1532,6 @@ expression: run.json(&run.root)
           "node_modules/@esbuild/linux-x64/package.json"
         ],
         "truncated": false
-      }
-    },
-    {
-      "from": "node_modules/esbuild/lib/main.js",
-      "kind": "manifest",
-      "phase": "runtime",
-      "flags": [],
-      "spec": "package.json scope",
-      "span": [
-        0,
-        0
-      ],
-      "line": 1,
-      "target": {
-        "type": "file",
-        "path": "node_modules/esbuild/package.json"
       }
     },
     {
@@ -1853,22 +1853,6 @@ expression: run.json(&run.root)
     },
     {
       "from": "node_modules/semver/index.js",
-      "kind": "asset",
-      "phase": "runtime",
-      "flags": [],
-      "spec": "special-case semver: preload.js",
-      "span": [
-        0,
-        0
-      ],
-      "line": 1,
-      "target": {
-        "type": "file",
-        "path": "node_modules/semver/preload.js"
-      }
-    },
-    {
-      "from": "node_modules/semver/index.js",
       "kind": "manifest",
       "phase": "runtime",
       "flags": [],
@@ -1881,6 +1865,22 @@ expression: run.json(&run.root)
       "target": {
         "type": "file",
         "path": "node_modules/semver/package.json"
+      }
+    },
+    {
+      "from": "node_modules/semver/index.js",
+      "kind": "asset",
+      "phase": "runtime",
+      "flags": [],
+      "spec": "special-case semver: preload.js",
+      "span": [
+        0,
+        0
+      ],
+      "line": 1,
+      "target": {
+        "type": "file",
+        "path": "node_modules/semver/preload.js"
       }
     },
     {
