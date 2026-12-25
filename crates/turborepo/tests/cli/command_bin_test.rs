@@ -42,22 +42,27 @@ fn test_bin_shows_turbo_path() {
 fn test_bin_prints_the_binary_path_without_reading_configuration() {
     let tempdir = tempfile::tempdir().unwrap();
     std::fs::write(tempdir.path().join("turbo.json"), "{").unwrap();
+    std::fs::create_dir(tempdir.path().join("other")).unwrap();
+    let expected = std::fs::canonicalize(env!("CARGO_BIN_EXE_turbo")).unwrap();
 
     for args in [
         vec!["bin", "--skip-infer"],
-        vec!["bin", "--skip-infer", "--cwd", "missing"],
+        vec!["bin", "--skip-infer", "--cwd", "other"],
     ] {
         let output = crate::common::turbo_command(tempdir.path())
             .env("TURBO_CONCURRENCY", "invalid")
             .args(&args)
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines.len(), 1, "{args:?}: {stdout}");
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            format!("{}\n", env!("CARGO_BIN_EXE_turbo")),
-            "{args:?}"
+            std::fs::canonicalize(lines[0]).unwrap(),
+            expected,
+            "{args:?}: {stdout}"
         );
         assert!(output.stderr.is_empty(), "{args:?}: {stderr}");
     }
