@@ -1182,6 +1182,7 @@ pub(crate) fn apply<V: GraphView>(
     report: &mut AffectedReport,
     also: Option<(&NodeSet, &mut AffectedReport)>,
     frameworks: &[String],
+    source: Option<&dyn turborepo_trace_graph::barrel::ModuleSource>,
 ) -> usize {
     if !opts.named {
         return 0;
@@ -1204,7 +1205,20 @@ pub(crate) fn apply<V: GraphView>(
     let pass_with = |index: &NameIndex, entries: &NodeSet, runtime: &NodeSet| {
         engine.named_affected(index, changes, entries, Some(runtime), opts, &cwds, &tasks)
     };
-    let pass = |entries: &NodeSet, runtime: &NodeSet| pass_with(&layer.index, entries, runtime);
+    let pass = |entries: &NodeSet, runtime: &NodeSet| {
+        let mut hits = pass_with(&layer.index, entries, runtime);
+        if let Some(source) = source
+            && let Some((index, retry)) =
+                layer
+                    .index
+                    .without_unused(engine, source, &hits, runtime_entries, changes)
+        {
+            hits.retain(|r| !retry.contains(r.entry));
+            hits.extend(pass_with(&index, &retry, &retry));
+            hits.sort_unstable_by_key(|r| r.entry.0);
+        }
+        hits
+    };
     let mut also = also;
     if let Some((extra, into)) = &mut also {
         retain_uncertainty(g, engine, &layer.open_readers, extra, extra, opts, into);

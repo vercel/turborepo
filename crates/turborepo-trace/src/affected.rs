@@ -1283,6 +1283,40 @@ fn affected(
     let t_eval0 = Instant::now();
     // With a base revision, modified files that only reach entries through barrels
     // whose names they don't provide are skipped (crate::barrel).
+    let relations = crate::barrel::Relations::new(engine.graph(), &root);
+    let graph_facts = crate::barrel::GraphFacts {
+        mock_files: &|| {
+            g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, _| {
+                Some(n)
+            })
+        },
+        mocks: &|needles| {
+            g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, f| {
+                // A call with a computed module name has `null` after its method;
+                // any other call matters only when its text has one of the names.
+                if !f.contains("\",null,") && !needles.iter().any(|n| f.contains(n.as_str())) {
+                    return None;
+                }
+                let scan = turborepo_trace_lang_js::mocks::MockScan::decode(f)?;
+                // Also the uses that are not a call the scan can read: a mock call
+                // on another receiver names a module just the same.
+                let requests = scan
+                    .calls
+                    .iter()
+                    .map(|c| c.request.clone())
+                    .chain(scan.loose.iter().map(|l| l.request.clone()))
+                    .collect();
+                Some((n, requests))
+            })
+        },
+    };
+    let source = crate::barrel::query_source(
+        engine.graph(),
+        &root,
+        &cs,
+        eval_opts.strict,
+        Some((&relations, graph_facts)),
+    );
     let outcome = crate::barrel::evaluate(
         &engine,
         &root,
@@ -1291,33 +1325,7 @@ fn affected(
         &eval_opts,
         git.as_ref(),
         None,
-        // What was traced with each file: the mock calls.
-        Some(crate::barrel::GraphFacts {
-            mock_files: &|| {
-                g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, _| {
-                    Some(n)
-                })
-            },
-            mocks: &|needles| {
-                g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, f| {
-                    // A call with a computed module name has `null` after its method;
-                    // any other call matters only when its text has one of the names.
-                    if !f.contains("\",null,") && !needles.iter().any(|n| f.contains(n.as_str())) {
-                        return None;
-                    }
-                    let scan = turborepo_trace_lang_js::mocks::MockScan::decode(f)?;
-                    // Also the uses that are not a call the scan can read: a mock call
-                    // on another receiver names a module just the same.
-                    let requests = scan
-                        .calls
-                        .iter()
-                        .map(|c| c.request.clone())
-                        .chain(scan.loose.iter().map(|l| l.request.clone()))
-                        .collect();
-                    Some((n, requests))
-                })
-            },
-        }),
+        Some(&source),
     );
     // Erased-equal files and per-entry edge modes (crate::erase,
     // query::barrel::modes).
@@ -1506,6 +1514,8 @@ fn affected(
         {
             also = Some((&p.set, &mut p.named));
         }
+        let name_source = (!cmd.no_refresh && !aopts.strict && crate::barrel::enabled("BARRELS"))
+            .then_some(&source as &dyn turborepo_trace_graph::barrel::ModuleSource);
         let added = crate::names::apply(
             &g,
             &engine,
@@ -1517,6 +1527,7 @@ fn affected(
             &mut report,
             also,
             &cmd.tests,
+            name_source,
         );
         if let Some(r) = alone.layer(&report) {
             crate::names::apply(
@@ -1530,6 +1541,7 @@ fn affected(
                 r,
                 None,
                 &cmd.tests,
+                name_source,
             );
         }
         format!(
