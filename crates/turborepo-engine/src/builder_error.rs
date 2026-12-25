@@ -122,6 +122,7 @@ impl From<turborepo_turbo_json::ChainError<Error>> for Error {
                     .map(turborepo_config::Error::from)
                     .collect(),
             },
+            ChainError::TaskNotInExtendsChain(err) => Error::TurboJson(*err),
         }
     }
 }

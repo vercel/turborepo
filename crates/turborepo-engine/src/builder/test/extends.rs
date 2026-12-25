@@ -207,9 +207,9 @@ fn test_add_all_tasks_discovers_extended_tasks() {
     );
 }
 
-// Test A→B→A cycle handling (gracefully handled via visited set)
+// Test A→B→A cycle is reported as an error
 #[test]
-fn test_cyclic_extends_between_packages_graceful() {
+fn test_cyclic_extends_between_packages_errors() {
     let repo_root_dir = TempDir::with_prefix("repo").unwrap();
     let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
     let _package_graph = mock_package_graph(
@@ -256,45 +256,31 @@ fn test_cyclic_extends_between_packages_graceful() {
 
     let loader = TestTurboJsonLoader::new(turbo_jsons);
 
-    // The cycle is handled gracefully via the visited set - it doesn't error,
-    // it just stops recursion when it encounters a visited package.
-    // This test verifies that the cycle doesn't cause infinite recursion
-    // and that we still collect all reachable tasks.
     let mut tasks = HashSet::new();
     let mut visited = HashSet::new();
-    collect_tasks_from_extends_chain(
+    let err = collect_tasks_from_extends_chain(
         &loader,
         &PackageName::from("pkg-a"),
         &mut tasks,
         &mut visited,
     )
-    .unwrap();
-
-    // Should have collected tasks from pkg-a, pkg-b, and root (despite the cycle)
+    .expect_err("cycle must be reported");
+    assert!(matches!(err, BuilderError::CyclicExtends(_)), "got {err:?}");
     assert!(
-        tasks.contains(&TaskName::from("task-a")),
-        "Should have task-a"
-    );
-    assert!(
-        tasks.contains(&TaskName::from("task-b")),
-        "Should have task-b"
-    );
-    assert!(
-        tasks.contains(&TaskName::from("root-task")),
-        "Should have root-task"
+        err.to_string().contains("pkg-a -> pkg-b -> pkg-a"),
+        "cycle diagnostic should show the cycle: {err}"
     );
 
-    // Also verify has_task_definition_in_run handles the cycle gracefully
     let task_name = TaskName::from("task-b");
     let task_id = TaskId::try_from("pkg-a#task-b").unwrap();
-    let has_def = EngineBuilder::has_task_definition_in_run(
+    let err = EngineBuilder::has_task_definition_in_run(
         &loader,
         &PackageName::from("pkg-a"),
         &task_name,
         &task_id,
     )
-    .unwrap();
-    assert!(has_def, "Should find task-b via extends chain");
+    .expect_err("cycle must be reported");
+    assert!(matches!(err, BuilderError::CyclicExtends(_)), "got {err:?}");
 }
 
 // Test deep extends chain: A extends B extends C extends D extends root

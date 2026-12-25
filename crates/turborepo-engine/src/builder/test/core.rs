@@ -1204,6 +1204,7 @@ fn test_filter_removes_task_def() {
         (
             PackageName::from("app1"),
             turbo_json(json!({
+                "extends": ["//"],
                 "tasks": {
                     "app1-only": {},
                 }

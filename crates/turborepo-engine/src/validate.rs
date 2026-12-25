@@ -15,50 +15,6 @@ pub enum Error {
     InvalidTaskName(#[from] Box<InvalidTaskNameError>),
 }
 
-/// Result of checking if a task has a definition in the current run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TaskDefinitionResult {
-    /// True if the task has a valid definition.
-    has_definition: bool,
-    /// True if the task was excluded via `extends: false` somewhere in the
-    /// chain.
-    is_excluded: bool,
-}
-
-impl TaskDefinitionResult {
-    fn new(has_definition: bool, is_excluded: bool) -> Self {
-        Self {
-            has_definition,
-            is_excluded,
-        }
-    }
-
-    /// Creates a result indicating no definition was found.
-    pub fn not_found() -> Self {
-        Self::new(false, false)
-    }
-
-    /// Creates a result indicating the task was explicitly excluded.
-    pub fn excluded() -> Self {
-        Self::new(false, true)
-    }
-
-    /// Creates a result indicating a definition was found.
-    pub fn found() -> Self {
-        Self::new(true, false)
-    }
-
-    /// Returns true if the task has a valid definition.
-    pub fn has_definition(&self) -> bool {
-        self.has_definition
-    }
-
-    /// Returns true if the task was excluded.
-    pub fn is_excluded(&self) -> bool {
-        self.is_excluded
-    }
-}
-
 /// Validates a task name, returning an error if it contains invalid tokens.
 pub fn validate_task_name(task: Spanned<&str>) -> Result<(), Error> {
     INVALID_TOKENS

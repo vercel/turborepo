@@ -27,12 +27,13 @@ use turborepo_repository::{
 };
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{
-    FutureFlags, RawPackageTurboJson, RawRootTurboJson, RawTurboJson, TurboJson,
+    ConfigResolver, FutureFlags, RawPackageTurboJson, RawRootTurboJson, RawTurboJson, TurboJson,
+    Validator,
 };
 use turborepo_types::{OutputLogsMode, TaskDefinition};
 
 use crate::{
-    BuilderError, Built, CyclicExtends, Engine, EngineBuilder, TaskInheritanceResolver, TaskNode,
+    BuilderError, Built, CyclicExtends, Engine, EngineBuilder, TaskNode, loader::ChainLoaderAdapter,
 };
 
 /// Test implementation of TurboJsonLoader that returns pre-configured
@@ -478,15 +479,15 @@ fn turbo_json(value: serde_json::Value) -> TurboJson {
     TurboJson::try_from(raw).unwrap()
 }
 
-/// Helper function to collect tasks from extends chain using
-/// TaskInheritanceResolver
+/// Helper function to collect tasks from a workspace's extends chain.
 fn collect_tasks_from_extends_chain<L: crate::TurboJsonLoader>(
     loader: &L,
     workspace: &PackageName,
     tasks: &mut HashSet<TaskName<'static>>,
     _visited: &mut HashSet<PackageName>,
 ) -> Result<(), BuilderError> {
-    let resolved_tasks = TaskInheritanceResolver::new(loader).resolve(workspace)?;
+    let resolver = ConfigResolver::new(ChainLoaderAdapter(loader), Validator::new());
+    let resolved_tasks = resolver.task_names(workspace, &HashSet::new())?;
     tasks.extend(resolved_tasks);
     Ok(())
 }
@@ -521,6 +522,7 @@ fn test_task_definition(
         (
             PackageName::from("b"),
             turbo_json(json!({
+                "extends": ["//"],
                 "tasks": {
                     "build": { "inputs": ["outer"]},
                     "special": {},
