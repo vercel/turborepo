@@ -245,3 +245,42 @@ fn test_parallel_ignores_package_edges() {
     );
     assert!(run.status.success(), "{}", combined_output(&run));
 }
+
+#[test]
+fn test_graph_does_not_open_cache_when_task_access_is_off() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_topological(tempdir.path());
+
+    let output = run_turbo(tempdir.path(), &["build", "-F", "my-app", "--graph"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("digraph {"));
+    assert!(
+        !tempdir.path().join(".turbo/cache").exists(),
+        "--graph opened a cache it does not use"
+    );
+}
+
+#[test]
+fn test_graph_keeps_cache_when_task_access_is_on() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"repo","private":true,"packageManager":"npm@10.5.0","scripts":{"build":"next build"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        r#"{"name":"repo","lockfileVersion":3,"requires":true,"packages":{"":{"name":"repo"}}}"#,
+    )
+    .unwrap();
+    setup::setup_git(dir).unwrap();
+
+    let output = run_turbo(dir, &["run", "build", "--graph"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("digraph {"));
+    assert!(
+        dir.join(".turbo/cache").exists(),
+        "task access keeps its cache handle on every command"
+    );
+}
