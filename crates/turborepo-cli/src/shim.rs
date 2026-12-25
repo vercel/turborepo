@@ -11,7 +11,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_repository::inference::RepoState;
 use turborepo_shim::{
     ChildSpawner, ConfigProvider, Handoff, ShimArgs, ShimConfigurationOptions, ShimResult,
-    ShimRuntime, TurboRunner, VersionProvider,
+    ShimRuntime, TurboRunner,
 };
 use turborepo_style::ColorConfig;
 use turborepo_tracing::TurboSubscriber;
@@ -246,15 +246,6 @@ fn read_no_update_notifier_from_turbo_json(
     }
 }
 
-/// Implementation of `VersionProvider` that returns the current turbo version.
-struct TurboVersionProvider;
-
-impl VersionProvider for TurboVersionProvider {
-    fn get_version(&self) -> &'static str {
-        get_version()
-    }
-}
-
 /// Hands off to another turbo (a repository's local CLI) so that killing this
 /// turbo kills it and everything it started: on Unix this process becomes it,
 /// and on Windows it runs in a kill-on-close job object.
@@ -332,7 +323,6 @@ pub fn run(
         TurboCliRunner::new(&subscriber, query_server, env, invocation),
         TurboConfigProvider { env },
         TurboChildSpawner,
-        TurboVersionProvider,
     );
 
     // Run the shim with pre-parsed args (avoids double parsing)

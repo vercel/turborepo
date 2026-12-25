@@ -206,31 +206,6 @@ impl ShimConfigurationOptions {
     }
 }
 
-/// Default configuration provider that returns default options.
-///
-/// This can be used when no configuration infrastructure is available,
-/// or for testing purposes.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DefaultConfigProvider;
-
-impl ConfigProvider for DefaultConfigProvider {
-    fn get_config(
-        &self,
-        _root: &AbsoluteSystemPath,
-        _root_turbo_json: Option<&AbsoluteSystemPathBuf>,
-    ) -> ShimConfigurationOptions {
-        ShimConfigurationOptions::default()
-    }
-}
-
-/// Trait for getting the current turbo version.
-///
-/// This is used to decouple version detection from the shim logic.
-pub trait VersionProvider: Send + Sync {
-    /// Get the version of the currently running turbo binary.
-    fn get_version(&self) -> &'static str;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,15 +226,5 @@ mod tests {
 
         let opts = ShimConfigurationOptions::new(None);
         assert!(!opts.no_update_notifier());
-    }
-
-    #[test]
-    fn test_default_config_provider() -> Result<(), Box<dyn std::error::Error>> {
-        let provider = DefaultConfigProvider;
-        let fake_root =
-            AbsoluteSystemPathBuf::new(if cfg!(windows) { "C:\\repo" } else { "/repo" })?;
-        let config = provider.get_config(&fake_root, None);
-        assert!(!config.no_update_notifier());
-        Ok(())
     }
 }
