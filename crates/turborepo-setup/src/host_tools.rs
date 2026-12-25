@@ -988,13 +988,9 @@ fn run_probe_with_env(
             .output()
         {
             Ok(output) => break output,
-            Err(err)
-                if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 =>
-            {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
                 attempts += 1;
-                std::thread::sleep(std::time::Duration::from_millis(
-                    10 * u64::from(attempts),
-                ));
+                std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempts)));
             }
             Err(e) => return Err(format!("failed to execute: {e}")),
         }
