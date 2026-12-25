@@ -232,6 +232,18 @@ describe("editTurboJson", () => {
 }`);
   });
 
+  it("deletes a key with its trailing line comment in a CR-only file", () => {
+    const config = read(
+      `{\r "experimentalUI": true, // legacy\r "tasks": {}\r}\r`
+    );
+    const edited = editTurboJson(config, [
+      { kind: "delete", path: ["experimentalUI"] }
+    ]);
+
+    expect(edited).toBe(`{\r "tasks": {}\r}\r`);
+    expect(read(edited).value).toEqual({ tasks: {} });
+  });
+
   it("deletes a middle key with a trailing comment after its comma", () => {
     const config = read(`{
   "outputMode": "new-only", // removed output mode

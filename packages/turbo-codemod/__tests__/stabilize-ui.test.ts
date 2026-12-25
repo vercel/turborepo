@@ -259,6 +259,45 @@ describe("stabilize-ui", () => {
     );
   });
 
+  it("preserves a CR-only config when removing experimentalUI", () => {
+    const { root, read, write } = useFixture({
+      fixture: "with-comments"
+    });
+    write(
+      "turbo.jsonc",
+      [
+        "{",
+        "  // Root schema comment",
+        '  "$schema": "https://turborepo.dev/schema.json",',
+        '  "experimentalUI": true, // legacy',
+        '  "tasks": {',
+        '    "build": {}',
+        "  }",
+        "}",
+        ""
+      ].join("\r")
+    );
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(read("turbo.jsonc")).toBe(
+      [
+        "{",
+        "  // Root schema comment",
+        '  "$schema": "https://turborepo.dev/schema.json",',
+        '  "tasks": {',
+        '    "build": {}',
+        "  }",
+        "}",
+        ""
+      ].join("\r")
+    );
+  });
+
   it("overwrites an existing ui value in place when disabled", () => {
     const { root, read, write } = useFixture({
       fixture: "with-comments"
