@@ -32,4 +32,6 @@ pub enum Error {
     Vlt(#[from] crate::vlt::Error),
     #[error("Lockfile contains invalid path: {0}")]
     Path(#[from] turbopath::PathError),
+    #[error("Unsupported lockfile for per-package diff: {0}")]
+    UnsupportedLockfile(String),
 }

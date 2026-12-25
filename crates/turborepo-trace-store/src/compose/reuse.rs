@@ -66,9 +66,9 @@ fn cache_key(path: &Path) -> Option<u128> {
 }
 
 /// Records the manifest the composed cache now holds the parts of.
-pub(super) fn stamp(out: &Path, manifest: &Manifest) {
+pub(super) fn stamp(cache: &Path, manifest: &Manifest) {
     if let Ok(bytes) = serde_json::to_vec(manifest) {
-        let _ = crate::write_atomic(&crate::cache_dir(out).join(STAMP), &bytes);
+        let _ = crate::write_atomic(&cache.join(STAMP), &bytes);
     }
 }
 
@@ -137,6 +137,7 @@ pub(super) fn across_edit(
     manifest: &Manifest,
     shards: &[LoadedShard],
     pack: Option<&shard::Pack>,
+    cache: &Path,
 ) -> Option<Taken> {
     if turborepo_trace_core::debug::var_os("NO_COMPOSED_CACHE").is_some()
         || turborepo_trace_core::debug::var_os("NO_COMPOSE_REUSE").is_some()
@@ -144,13 +145,10 @@ pub(super) fn across_edit(
         return None;
     }
     // The cache is this manifest's already: the usual case, decided from 24 bytes.
-    if cache_key(&crate::cache_dir(out).join(crate::cache_file::COMPOSED))
-        == Some(cache::key(manifest))
-    {
+    if cache_key(&cache.join(crate::cache_file::COMPOSED)) == Some(cache::key(manifest)) {
         return None;
     }
-    let old: Manifest =
-        serde_json::from_slice(&std::fs::read(crate::cache_dir(out).join(STAMP)).ok()?).ok()?;
+    let old: Manifest = serde_json::from_slice(&std::fs::read(cache.join(STAMP)).ok()?).ok()?;
     if old.files != manifest.files
         || old.shards.len() != manifest.shards.len()
         || !old.names_are_canonical()
@@ -199,7 +197,7 @@ pub(super) fn across_edit(
         }
     }
     let shard_files: Vec<usize> = shards.iter().map(|s| s.get().files.len()).collect();
-    let bytes = std::fs::read(crate::cache_dir(out).join(crate::cache_file::COMPOSED)).ok()?;
+    let bytes = std::fs::read(cache.join(crate::cache_file::COMPOSED)).ok()?;
     let composed = cache::Composed::decode(&bytes, cache::key(&old), &shard_files)?;
     Some(Taken {
         composed,

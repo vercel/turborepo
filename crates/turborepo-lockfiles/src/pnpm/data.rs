@@ -1759,6 +1759,316 @@ pub fn pnpm_global_change(
     Ok(prev_data.global_fields() != curr_data.global_fields())
 }
 
+impl PnpmLockfile {
+    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+        use crate::diff::{
+            LockfileView, ViewCatalogEntry, ViewDepKind, ViewEdge, ViewFlags, ViewImporter,
+            ViewMeta, ViewPackage, ViewPlatform, ViewTarget, join_importer_path, pnpm_patch_hash,
+            split_name_at, strip_paren_suffix,
+        };
+
+        let major_v6 = self
+            .lockfile_version
+            .version
+            .split('.')
+            .next()
+            .and_then(|m| m.parse::<u32>().ok())
+            .is_none_or(|m| m < 9);
+        let normalize_id = |raw: &str| raw.strip_prefix('/').unwrap_or(raw).to_string();
+
+        fn ref_to_id(name: &str, reference: &str, major_v6: bool) -> String {
+            if major_v6 {
+                if let Some(r) = reference.strip_prefix('/') {
+                    return r.to_string();
+                }
+                let before_paren = strip_paren_suffix(reference);
+                if reference.starts_with("file:") || before_paren.contains('/') {
+                    reference.to_string()
+                } else {
+                    format!("{name}@{reference}")
+                }
+            } else {
+                if reference.starts_with('@') {
+                    return reference.to_string();
+                }
+                let Some(at) = reference.find('@') else {
+                    return format!("{name}@{reference}");
+                };
+                let colon = reference.find(':');
+                let paren = reference.find('(');
+                if colon.is_none_or(|c| at < c) && paren.is_none_or(|p| at < p) {
+                    reference.to_string()
+                } else {
+                    format!("{name}@{reference}")
+                }
+            }
+        }
+
+        let resolve_ref = |base: &str, name: &str, reference: &str| -> ViewTarget {
+            if let Some(rel) = reference.strip_prefix("link:") {
+                return ViewTarget::Importer(join_importer_path(base, rel));
+            }
+            if reference.is_empty() {
+                return ViewTarget::Unresolved(String::new());
+            }
+            if self.has_package(reference) {
+                return ViewTarget::Package(normalize_id(reference));
+            }
+            let formatted = self.format_key(name, reference);
+            if self.has_package(&formatted) {
+                return ViewTarget::Package(normalize_id(&formatted));
+            }
+            ViewTarget::Package(normalize_id(&ref_to_id(name, reference, major_v6)))
+        };
+
+        let parse_name_version = |raw: &str| -> (String, String) {
+            let without_peers = strip_paren_suffix(raw);
+            if major_v6 {
+                let input = if raw.starts_with('/') {
+                    raw.to_string()
+                } else {
+                    format!("/{}", without_peers)
+                };
+                if let Ok(dp) = DepPath::parse(self.version(), &input) {
+                    return (dp.name.to_string(), dp.version.to_string());
+                }
+            } else if let Ok(dp) = DepPath::parse(self.version(), raw) {
+                return (dp.name.to_string(), dp.version.to_string());
+            }
+            match split_name_at(without_peers) {
+                Some((name, version)) => (name.to_string(), version.to_string()),
+                None => (without_peers.to_string(), String::new()),
+            }
+        };
+
+        let yaml_strings = |value: Option<&serde_yaml_ng::Value>| -> Vec<String> {
+            match value {
+                Some(serde_yaml_ng::Value::String(s)) => vec![s.clone()],
+                Some(serde_yaml_ng::Value::Sequence(seq)) => seq
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+
+        let package_from_snapshot = |id: &str,
+                                     snapshot: &PackageSnapshotV7,
+                                     info: Option<&PackageSnapshot>|
+         -> ViewPackage {
+            let (mut name, mut version) = parse_name_version(id);
+            let mut integrity = None;
+            let mut resolution = None;
+            let mut platform = ViewPlatform::default();
+            let mut flags = ViewFlags::default();
+            if let Some(info) = info {
+                if let Some(n) = &info.name {
+                    name = n.clone();
+                }
+                if let Some(v) = &info.version {
+                    version = v.clone();
+                }
+                integrity = info.resolution.integrity.clone();
+                resolution = if let Some(t) = &info.resolution.tarball {
+                    Some(t.clone())
+                } else if let Some(d) = &info.resolution.directory {
+                    Some(format!("directory:{d}"))
+                } else if let Some(repo) = &info.resolution.repo {
+                    Some(format!(
+                        "git+{repo}#{}",
+                        info.resolution.commit.as_deref().unwrap_or("")
+                    ))
+                } else if let Some(t) = &info.resolution.type_field {
+                    let path = info
+                        .resolution
+                        .other
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    Some(format!("{t}:{path}"))
+                } else {
+                    None
+                };
+                platform = ViewPlatform {
+                    os: yaml_strings(info.other.get("os")),
+                    cpu: yaml_strings(info.other.get("cpu")),
+                    libc: yaml_strings(info.other.get("libc")),
+                };
+                flags.optional = info.snapshot.optional
+                    || info
+                        .other
+                        .get("optional")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                flags.dev = info
+                    .other
+                    .get("dev")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            }
+            flags.optional |= snapshot.optional;
+            let mut pkg = ViewPackage::new(id, name, version);
+            pkg.integrity = integrity;
+            pkg.resolution = resolution;
+            pkg.platform = platform;
+            pkg.flags = flags;
+            pkg.patch = pnpm_patch_hash(id).map(str::to_string);
+            for (section, kind) in [
+                (&snapshot.dependencies, ViewDepKind::Prod),
+                (&snapshot.optional_dependencies, ViewDepKind::Optional),
+            ] {
+                for (dep_name, reference) in section.iter().flatten() {
+                    pkg.dependencies.push(ViewEdge {
+                        name: dep_name.clone(),
+                        kind,
+                        target: resolve_ref(".", dep_name, reference),
+                        specifier: None,
+                    });
+                }
+            }
+            pkg
+        };
+
+        let mut packages = Vec::new();
+        if let Some(snapshots) = &self.snapshots {
+            let mut covered = std::collections::BTreeSet::new();
+            for (key, snapshot) in snapshots {
+                let package_key = self
+                    .package_key_for_snapshot(key)
+                    .unwrap_or_else(|_| key.clone());
+                covered.insert(package_key.clone());
+                let info = self.get_packages(&package_key);
+                packages.push(package_from_snapshot(&normalize_id(key), snapshot, info));
+            }
+            if let Some(entries) = &self.packages {
+                for (key, info) in entries {
+                    if covered.contains(key) {
+                        continue;
+                    }
+                    packages.push(package_from_snapshot(
+                        &normalize_id(key),
+                        &PackageSnapshotV7 {
+                            optional: false,
+                            dependencies: None,
+                            optional_dependencies: None,
+                            transitive_peer_dependencies: None,
+                        },
+                        Some(info),
+                    ));
+                }
+            }
+        } else if let Some(entries) = &self.packages {
+            for (key, info) in entries {
+                packages.push(package_from_snapshot(
+                    &normalize_id(key),
+                    &info.snapshot,
+                    Some(info),
+                ));
+            }
+        }
+
+        let mut importers = Vec::new();
+        for (path, importer) in &self.importers {
+            let mut imp = ViewImporter::new(path);
+            let sections = |kind: ViewDepKind,
+                            entries: Vec<(String, Option<String>, String)>,
+                            imp: &mut ViewImporter| {
+                for (name, specifier, reference) in entries {
+                    imp.dependencies.push(ViewEdge {
+                        name: name.clone(),
+                        kind,
+                        target: resolve_ref(&imp.path, &name, &reference),
+                        specifier,
+                    });
+                }
+            };
+            match &importer.dependencies {
+                DependencyInfo::PreV6 {
+                    specifiers,
+                    dependencies,
+                    optional_dependencies,
+                    dev_dependencies,
+                } => {
+                    let collect = |map: &Option<Map<String, String>>| {
+                        map.iter()
+                            .flatten()
+                            .map(|(name, reference)| {
+                                (
+                                    name.clone(),
+                                    specifiers.as_ref().and_then(|s| s.get(name).cloned()),
+                                    reference.clone(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    sections(ViewDepKind::Prod, collect(dependencies), &mut imp);
+                    sections(ViewDepKind::Dev, collect(dev_dependencies), &mut imp);
+                    sections(
+                        ViewDepKind::Optional,
+                        collect(optional_dependencies),
+                        &mut imp,
+                    );
+                }
+                DependencyInfo::V6 {
+                    dependencies,
+                    optional_dependencies,
+                    dev_dependencies,
+                } => {
+                    let collect = |map: &Option<Map<String, Dependency>>| {
+                        map.iter()
+                            .flatten()
+                            .map(|(name, dep)| {
+                                (
+                                    name.clone(),
+                                    Some(dep.specifier.clone()),
+                                    dep.version.clone(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    sections(ViewDepKind::Prod, collect(dependencies), &mut imp);
+                    sections(ViewDepKind::Dev, collect(dev_dependencies), &mut imp);
+                    sections(
+                        ViewDepKind::Optional,
+                        collect(optional_dependencies),
+                        &mut imp,
+                    );
+                }
+            }
+            importers.push(imp);
+        }
+
+        let mut meta = ViewMeta::default();
+        if let Some(overrides) = &self.overrides {
+            meta.overrides = overrides.clone();
+        }
+        if let Some(catalogs) = &self.catalogs {
+            for (catalog, entries) in catalogs {
+                let m = entries
+                    .iter()
+                    .map(|(name, dep)| {
+                        (
+                            name.clone(),
+                            ViewCatalogEntry {
+                                specifier: dep.specifier.clone(),
+                                version: dep.version.clone(),
+                            },
+                        )
+                    })
+                    .collect();
+                meta.catalogs.insert(catalog.clone(), m);
+            }
+        }
+        if let Some(patched) = &self.patched_dependencies {
+            for (selector, patch) in patched {
+                meta.patched_dependencies
+                    .insert(selector.clone(), patch.hash().to_string());
+            }
+        }
+        LockfileView::from_parts(packages, importers, Default::default(), meta)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

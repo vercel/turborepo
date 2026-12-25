@@ -4,11 +4,6 @@ import fs from "fs-extra";
 import { describe, it, expect } from "@jest/globals";
 import { Logger } from "../src/logger";
 import { getWorkspaceDetails } from "../src/get-workspace-details";
-import {
-  getUnderlyingLockfileManager,
-  getUnderlyingLockfileName,
-  getWorkspacePackageManager
-} from "../src/utils";
 import { MANAGERS } from "../src/managers";
 
 function makeWorkspace(files: Record<string, unknown>): string {
@@ -30,16 +25,20 @@ function makeWorkspace(files: Record<string, unknown>): string {
 }
 
 describe("aube", () => {
-  describe("getWorkspacePackageManager", () => {
-    it("reads aube from packageManager field", () => {
+  describe("package manager resolution", () => {
+    it("reads aube from packageManager field", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "aube@0.1.0" }
       });
 
-      expect(getWorkspacePackageManager({ workspaceRoot })).toEqual("aube");
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).resolves.toMatchObject({
+        packageManager: "aube"
+      });
     });
 
-    it("reads aube from devEngines.packageManager", () => {
+    it("reads aube from devEngines.packageManager", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": {
           devEngines: {
@@ -51,82 +50,92 @@ describe("aube", () => {
         }
       });
 
-      expect(getWorkspacePackageManager({ workspaceRoot })).toEqual("aube");
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).resolves.toMatchObject({
+        packageManager: "aube"
+      });
     });
   });
 
   describe("underlying lockfile resolution", () => {
-    it("defaults to npm when no lockfile exists", () => {
+    it("defaults to npm when no lockfile exists", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "aube@0.1.0" }
       });
 
-      expect(getUnderlyingLockfileManager({ workspaceRoot })).toEqual("npm");
-      expect(getUnderlyingLockfileName({ workspaceRoot })).toEqual(
-        "package-lock.json"
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
+      expect(project.paths.lockfile).toEqual(
+        path.join(workspaceRoot, "package-lock.json")
       );
     });
 
-    it("uses aube-lock.yaml when present", () => {
+    it("uses aube-lock.yaml when present", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "aube@0.1.0" },
         "aube-lock.yaml": "lockfileVersion: '9.0'\n"
       });
 
-      expect(getUnderlyingLockfileManager({ workspaceRoot })).toEqual("pnpm");
-      expect(getUnderlyingLockfileName({ workspaceRoot })).toEqual(
-        "aube-lock.yaml"
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
+      expect(project.paths.lockfile).toEqual(
+        path.join(workspaceRoot, "aube-lock.yaml")
       );
     });
 
-    it("prefers its native lockfile over a co-present nub lockfile", () => {
+    it("prefers its native lockfile over a co-present nub lockfile", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "aube@0.1.0" },
         "aube-lock.yaml": "lockfileVersion: '9.0'\n",
         "nub.lock": "lockfileVersion: '9.0'\n"
       });
 
-      expect(getUnderlyingLockfileManager({ workspaceRoot })).toEqual("pnpm");
-      expect(getUnderlyingLockfileName({ workspaceRoot })).toEqual(
-        "aube-lock.yaml"
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
+      expect(project.paths.lockfile).toEqual(
+        path.join(workspaceRoot, "aube-lock.yaml")
       );
     });
 
-    it("prefers bun over non-native foreign lockfiles", () => {
+    it("prefers pnpm over other non-native foreign lockfiles", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "aube@0.1.0" },
         "bun.lock": "",
-        "pnpm-lock.yaml": "",
-        "yarn.lock": "",
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+        "yarn.lock": "# yarn lockfile v1\n",
         "package-lock.json": "{}"
       });
 
-      expect(getUnderlyingLockfileManager({ workspaceRoot })).toEqual("bun");
-      expect(getUnderlyingLockfileName({ workspaceRoot })).toEqual("bun.lock");
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
+      expect(project.paths.lockfile).toEqual(
+        path.join(workspaceRoot, "pnpm-lock.yaml")
+      );
     });
   });
 
   describe("detection", () => {
-    it("detects aube only via packageManager field", async () => {
+    it("requires a declaration even when aube-lock.yaml is present", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": {},
         "aube-lock.yaml": "lockfileVersion: '9.0'\n"
       });
 
-      await expect(MANAGERS.aube.detect({ workspaceRoot })).resolves.toEqual(
-        false
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).rejects.toThrow(
+        "Missing `devEngines.packageManager` or legacy `packageManager` field in package.json"
       );
     });
 
-    it("detects aube when packageManager field is set", async () => {
+    it("resolves aube when packageManager field is set", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "aube@0.1.0" },
         "aube-lock.yaml": "lockfileVersion: '9.0'\n"
       });
 
-      await expect(MANAGERS.aube.detect({ workspaceRoot })).resolves.toEqual(
-        true
-      );
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).resolves.toMatchObject({
+        packageManager: "aube"
+      });
     });
   });
 
@@ -183,7 +192,7 @@ describe("aube", () => {
         },
         "package-lock.json": "{}"
       });
-      const project = await MANAGERS.npm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
       const packageJsonPath = path.join(workspaceRoot, "package.json");
 
       await MANAGERS.aube.create({
@@ -208,7 +217,7 @@ describe("aube", () => {
         },
         "package-lock.json": "{}"
       });
-      const project = await MANAGERS.npm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.aube.create({
         project: { ...project, workspaceData: { globs: [], workspaces: [] } },
@@ -233,7 +242,7 @@ describe("aube", () => {
         },
         "package-lock.json": "{}"
       });
-      const project = await MANAGERS.npm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.aube.create({
         project: { ...project, workspaceData: { globs: [], workspaces: [] } },
@@ -263,7 +272,7 @@ describe("aube", () => {
         "packages/app/package.json": { name: "app" },
         "packages/app/node_modules/.keep": ""
       });
-      const project = await MANAGERS.aube.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.aube.remove({
         project,
@@ -294,7 +303,7 @@ describe("aube", () => {
           workspaces: ["packages/*"]
         }
       });
-      const project = await MANAGERS.aube.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.aube.remove({
         project,
@@ -321,7 +330,7 @@ describe("aube", () => {
         },
         "aube-lock.yaml": "lockfileVersion: '9.0'\n"
       });
-      const project = await MANAGERS.aube.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.aube.clean({
         project,
@@ -341,7 +350,7 @@ describe("aube", () => {
         },
         "aube-lock.yaml": "lockfileVersion: '9.0'\n"
       });
-      const project = await MANAGERS.aube.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.aube.clean({
         project,
@@ -362,7 +371,7 @@ describe("aube", () => {
         },
         "pnpm-lock.yaml": "lockfileVersion: '9.0'\n"
       });
-      const project = await MANAGERS.pnpm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.aube.convertLock({
         project,
@@ -383,7 +392,7 @@ describe("aube", () => {
         },
         "package-lock.json": "{}"
       });
-      const project = await MANAGERS.npm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.aube.convertLock({
         project,
@@ -406,7 +415,7 @@ describe("aube", () => {
         "aube-workspace.yaml": "packages:\n  - packages/*\n"
       });
 
-      const project = await MANAGERS.aube.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       expect(project.packageManager).toEqual("aube");
       expect(project.paths.lockfile).toEqual(
@@ -416,17 +425,6 @@ describe("aube", () => {
         path.join(workspaceRoot, "aube-workspace.yaml")
       );
       expect(project.workspaceData.globs).toEqual(["packages/*"]);
-    });
-
-    it("throws when read is called on a non-aube project", async () => {
-      const workspaceRoot = makeWorkspace({
-        "package.json": { packageManager: "npm@10.0.0" },
-        "package-lock.json": "{}"
-      });
-
-      await expect(MANAGERS.aube.read({ workspaceRoot })).rejects.toThrow(
-        "Not an aube project"
-      );
     });
   });
 });

@@ -3,26 +3,18 @@ import fs from "fs-extra";
 import { ConvertError } from "../errors";
 import { updateDependencies } from "../update-dependencies";
 import type {
-  DetectArgs,
-  ReadArgs,
   CreateArgs,
   RemoveArgs,
   ConvertArgs,
   CleanArgs,
-  Project,
   ManagerHandler,
   Manager
 } from "../types";
 import {
   getMainStep,
-  getWorkspaceInfo,
   getPackageJson,
-  expandPaths,
-  expandWorkspaces,
-  getWorkspacePackageManager,
   setPackageManagerDeclaration,
   removePackageManagerDeclaration,
-  parseWorkspacePackages,
   isCompatibleWithBunWorkspaces,
   removeLockFile
 } from "../utils";
@@ -32,9 +24,8 @@ const PACKAGE_MANAGER_DETAILS: Manager = {
   lock: "bun.lock"
 };
 
-// bun wrote a binary `bun.lockb` before v1.2 and a text `bun.lock` after it. Both
-// identify the project, and the text lockfile wins when a repository has both,
-// matching `getUnderlyingLockfileName`.
+// bun wrote a binary `bun.lockb` before v1.2 and a text `bun.lock` after it. The
+// text lockfile wins when a repository has both.
 const LOCK_FILES = [PACKAGE_MANAGER_DETAILS.lock, "bun.lockb"];
 
 function getLockFileName({
@@ -45,57 +36,6 @@ function getLockFileName({
   return LOCK_FILES.find((lockFile) =>
     fs.existsSync(path.join(workspaceRoot, lockFile))
   );
-}
-
-/**
- * Check if a given project is using bun workspaces
- * Verify by checking for the existence of:
- *  1. Package manager declaration in package.json, which decides on its own
- *  2. bun.lock or bun.lockb when nothing is declared
- */
-// eslint-disable-next-line @typescript-eslint/require-await -- must match the detect type signature
-async function detect(args: DetectArgs): Promise<boolean> {
-  const packageManager = getWorkspacePackageManager({
-    workspaceRoot: args.workspaceRoot
-  });
-  if (packageManager) {
-    return packageManager === PACKAGE_MANAGER_DETAILS.name;
-  }
-  return getLockFileName(args) !== undefined;
-}
-
-/**
-  Read workspace data from bun workspaces into generic format
-*/
-async function read(args: ReadArgs): Promise<Project> {
-  const isBun = await detect(args);
-  if (!isBun) {
-    throw new ConvertError("Not a bun project", {
-      type: "package_manager-unexpected"
-    });
-  }
-
-  const packageJson = getPackageJson(args);
-  const { name, description } = getWorkspaceInfo(args);
-  const workspaceGlobs = parseWorkspacePackages({
-    workspaces: packageJson.workspaces
-  });
-  return {
-    name,
-    description,
-    packageManager: PACKAGE_MANAGER_DETAILS.name,
-    paths: expandPaths({
-      root: args.workspaceRoot,
-      lockFile: getLockFileName(args) ?? PACKAGE_MANAGER_DETAILS.lock
-    }),
-    workspaceData: {
-      globs: workspaceGlobs,
-      workspaces: expandWorkspaces({
-        workspaceGlobs,
-        ...args
-      })
-    }
-  };
 }
 
 /**
@@ -299,8 +239,6 @@ async function convertLock(args: ConvertArgs): Promise<void> {
 }
 
 export const bun: ManagerHandler = {
-  detect,
-  read,
   create,
   remove,
   clean,

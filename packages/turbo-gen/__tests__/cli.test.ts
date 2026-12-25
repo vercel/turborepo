@@ -31,7 +31,11 @@ function createProject(
   const genDir = path.join(root, "turbo", "generators");
   fs.mkdirSync(genDir, { recursive: true });
 
-  const pkg: Record<string, unknown> = { name: "test", version: "1.0.0" };
+  const pkg: Record<string, unknown> = {
+    name: "test",
+    version: "1.0.0",
+    packageManager: "npm@10.9.0"
+  };
   if (opts.type) pkg.type = opts.type;
   fs.writeFileSync(path.join(root, "package.json"), JSON.stringify(pkg));
   fs.writeFileSync(path.join(root, "turbo.json"), "{}");

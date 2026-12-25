@@ -43,10 +43,10 @@
 //!   could name other bytes.
 //!
 //! `cache/<name>` is where a section's file lives in the graph directory's
-//! cache directory, [`crate::cache_dir`]: by default `<graph dir>/cache`, and a
-//! per-machine directory when the host sets one ([`crate::set_machine_cache`]),
-//! as `turbo trace` does so that nothing keyed by stamps is in a directory
-//! that travels with the repository.
+//! cache directory ([`crate::cache_dir`]): by default `<graph dir>/cache`, and
+//! a per-machine directory when the host passes one, as `turbo trace` does so
+//! that nothing keyed by stamps is in a directory that travels with the
+//! repository.
 //!
 //! Everything else in `cache/` stays behind (`cache/xfile-facts` is keyed by
 //! content and would be valid, but is large; it is extracted again when it is
@@ -187,11 +187,11 @@ pub struct Located {
 }
 
 /// Where the file of a section lives for the graph directory `out`: a
-/// `cache/<name>` section in the directory's [`crate::cache_dir`], every other
-/// one in `out`.
-fn file_of(out: &Path, name: &str) -> PathBuf {
+/// `cache/<name>` section in the graph's `cache` directory, every other one in
+/// `out`.
+fn file_of(out: &Path, cache: &Path, name: &str) -> PathBuf {
     match name.strip_prefix("cache/") {
-        Some(rest) => crate::cache_dir(out).join(rest),
+        Some(rest) => cache.join(rest),
         None => out.join(name),
     }
 }
@@ -308,6 +308,8 @@ pub struct PackOptions {
     pub level: i32,
     /// Content bytes per chunk.
     pub chunk: usize,
+    /// Cache directory of `out`; default `<out>/cache`.
+    pub cache_dir: Option<PathBuf>,
     /// Small text files of the graph directory to carry along
     /// ([`Header::extra`]).
     pub extra: Vec<String>,
@@ -320,6 +322,7 @@ impl Default for PackOptions {
             caches: false,
             level: DEFAULT_LEVEL,
             chunk: DEFAULT_CHUNK,
+            cache_dir: None,
             extra: Vec::new(),
         }
     }
@@ -345,17 +348,16 @@ fn sum_hex(b: &[u8]) -> String {
 #[allow(clippy::expect_used)]
 pub fn pack(out: &Path, dest: &Path, opts: &PackOptions) -> Result<PackReport, ArtifactError> {
     let t0 = Instant::now();
-    crate::wait_for_cache_writes();
+    let cache = opts.cache_dir.clone().unwrap_or_else(|| out.join("cache"));
     let mut manifest = Manifest::read(out).ok_or_else(|| ArtifactError::NotBuilt(out.into()))?;
     let store = out.join("store");
     if opts.caches {
         // Composes (or reads back) the graph of this manifest and its tables, which
         // writes both cache files for exactly this manifest.
-        let g = crate::Graph::from_manifest(out, manifest.clone())
+        let g = crate::Graph::from_manifest_with_cache(out, manifest.clone(), &cache)
             .map_err(|e| ArtifactError::Store(e.to_string()))?;
         g.warm();
         drop(g);
-        crate::wait_for_cache_writes();
     }
     let packed = shard::Pack::open(&store);
     let shards: Vec<shard::LoadedShard> = manifest
@@ -412,13 +414,13 @@ pub fn pack(out: &Path, dest: &Path, opts: &PackOptions) -> Result<PackReport, A
     contents.push((PACK, pack_bytes));
     if opts.caches {
         for name in [COMPOSED, TABLES] {
-            let p = file_of(out, name);
+            let p = file_of(out, &cache, name);
             contents.push((name, std::fs::read(&p).map_err(io(&p))?));
         }
     }
     // What is checked against the graph it is used with: when the directory has it.
     for name in CHECKED {
-        if let Ok(bytes) = std::fs::read(file_of(out, name))
+        if let Ok(bytes) = std::fs::read(file_of(out, &cache, name))
             && !bytes.is_empty()
         {
             contents.push((*name, bytes));
@@ -651,6 +653,20 @@ pub fn unpack(
     extra: &[&str],
     force: bool,
 ) -> Result<UnpackReport, ArtifactError> {
+    let cache = out.join("cache");
+    unpack_with_cache(src, out, &cache, root, expect, extra, force)
+}
+
+/// [`unpack`] with the graph's cache directory `cache_dir`.
+pub fn unpack_with_cache(
+    src: &Path,
+    out: &Path,
+    cache_dir: &Path,
+    root: &Path,
+    expect: &dyn Fn(&Header) -> Result<String, String>,
+    extra: &[&str],
+    force: bool,
+) -> Result<UnpackReport, ArtifactError> {
     let t0 = Instant::now();
     // A checkout controls `.turbo/trace`: a link at it, above it, or at the store
     // must not carry the installed graph outside the repository.
@@ -661,7 +677,7 @@ pub fn unpack(
     crate::real_dir(&out.join("store"), base.as_deref()).map_err(install)?;
     // Neither at the directory of its caches, whose files are replaced or
     // removed: below the graph directory unless the host keeps it elsewhere.
-    crate::real_dir(&crate::cache_dir(out), base.as_deref()).map_err(install)?;
+    crate::real_dir(cache_dir, base.as_deref()).map_err(install)?;
     let file = std::fs::File::open(src).map_err(io(src))?;
     let len = file.metadata().map_err(io(src))?.len();
     if len == 0 {
@@ -873,16 +889,16 @@ pub fn unpack(
     }
     for (name, bytes) in &caches {
         match bytes {
-            Some(b) => written += put(&file_of(out, name), b)?,
+            Some(b) => written += put(&file_of(out, cache_dir, name), b)?,
             None => {
-                let _ = std::fs::remove_file(file_of(out, name));
+                let _ = std::fs::remove_file(file_of(out, cache_dir, name));
             }
         }
     }
     // (One that a replaced graph left behind stays: it is checked like the
     // artifact's.)
     for (name, bytes) in &checked {
-        written += put(&file_of(out, name), bytes)?;
+        written += put(&file_of(out, cache_dir, name), bytes)?;
     }
     for name in extra {
         if let Some(text) = header.extra.get(*name) {

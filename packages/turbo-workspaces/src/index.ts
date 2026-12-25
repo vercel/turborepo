@@ -5,6 +5,10 @@ import { convertProject } from "./convert";
 import { Logger } from "./logger";
 import { install, getPackageManagerMeta } from "./install";
 import { ConvertError } from "./errors";
+import {
+  getProjectFromDescription,
+  projectFromRepoDescription
+} from "./project-from-description";
 import { MANAGERS } from "./managers";
 import type { Options, InstallArgs, Workspace, Project } from "./types";
 import type { ConvertErrorType } from "./errors";
@@ -41,5 +45,7 @@ export {
   install,
   MANAGERS,
   getPackageManagerMeta,
-  ConvertError
+  ConvertError,
+  projectFromRepoDescription,
+  getProjectFromDescription
 };

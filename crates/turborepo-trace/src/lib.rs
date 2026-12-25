@@ -140,7 +140,6 @@ pub mod commands {
             let d = crate::graph::derived(&g, false)?;
             Ok(f(&d, &root))
         })();
-        turborepo_trace_store::wait_for_cache_writes();
         opened.map_err(Error::from)
     }
 
@@ -149,8 +148,6 @@ pub mod commands {
     /// `TURBO_TRACE_DEBUG_TIMING` reports its spans.
     pub(crate) fn finish_anyhow<T>(r: anyhow::Result<T>) -> anyhow::Result<T> {
         turborepo_trace_core::timing::mark("command done (results dropped)");
-        turborepo_trace_store::wait_for_cache_writes();
-        turborepo_trace_core::timing::mark("background cache writes done");
         turborepo_trace_core::timing::report_spans();
         r
     }

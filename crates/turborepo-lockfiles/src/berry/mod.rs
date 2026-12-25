@@ -1227,6 +1227,140 @@ impl BerryManifest {
     }
 }
 
+impl BerryLockfile {
+    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+        use crate::diff::{
+            LockfileView, ViewDepKind, ViewEdge, ViewImporter, ViewMeta, ViewPackage, ViewPlatform,
+            ViewTarget, join_importer_path,
+        };
+
+        fn target_of(locator: &Locator<'_>) -> ViewTarget {
+            if let Some(path) = locator.reference.strip_prefix("workspace:") {
+                ViewTarget::Importer(join_importer_path(".", path))
+            } else {
+                ViewTarget::Package(locator.to_string())
+            }
+        }
+        fn edges_of(
+            lockfile: &BerryLockfile,
+            locator: &Locator<'_>,
+            package: &BerryPackage,
+            by_name: &std::collections::HashMap<String, Vec<String>>,
+        ) -> Vec<ViewEdge> {
+            let mut edges = Vec::new();
+            for (name, range) in package.dependencies.iter().flatten() {
+                let optional = package
+                    .dependencies_meta
+                    .as_ref()
+                    .and_then(|m| m.get(name))
+                    .and_then(|m| m.optional)
+                    .unwrap_or(false);
+                let target = lockfile
+                    .resolve_dependency(locator, name, range)
+                    .ok()
+                    .and_then(|dep| lockfile.lockfile_entry_from(&dep, locator))
+                    .map(|(_, resolved)| target_of(resolved))
+                    .unwrap_or_else(|| match by_name.get(name).map(Vec::as_slice) {
+                        // A resolution may rewire a range to a version the lockfile
+                        // stores under another selector; the sole locked package of
+                        // that name is the same recovery Yarn's reader uses.
+                        Some([only]) => ViewTarget::Package(only.clone()),
+                        _ => ViewTarget::Unresolved(range.clone()),
+                    });
+                edges.push(ViewEdge {
+                    name: name.clone(),
+                    kind: if optional {
+                        ViewDepKind::Optional
+                    } else {
+                        ViewDepKind::Prod
+                    },
+                    target,
+                    specifier: Some(range.clone()),
+                });
+            }
+            for (name, range) in package.peer_dependencies.iter().flatten() {
+                edges.push(ViewEdge {
+                    name: name.clone(),
+                    kind: ViewDepKind::Peer,
+                    target: ViewTarget::Unresolved(range.clone()),
+                    specifier: Some(range.clone()),
+                });
+            }
+            edges
+        }
+        fn parse_conditions(c: &str) -> ViewPlatform {
+            let mut p = ViewPlatform::default();
+            for term in c.split(['&', '|', '(', ')']) {
+                let Some((k, v)) = term.trim().split_once('=') else {
+                    continue;
+                };
+                let v = v.trim().to_string();
+                match k.trim() {
+                    "os" => p.os.push(v),
+                    "cpu" => p.cpu.push(v),
+                    "libc" => p.libc.push(v),
+                    _ => {}
+                }
+            }
+            p
+        }
+        fn patch_hash(locator: &str) -> Option<String> {
+            let i = locator.find("hash=")?;
+            let rest = &locator[i + "hash=".len()..];
+            Some(rest[..rest.find('&').unwrap_or(rest.len())].to_string())
+        }
+
+        let mut by_name: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for locator in self.locator_package.keys() {
+            if locator.reference.starts_with("workspace:") {
+                continue;
+            }
+            by_name
+                .entry(locator.ident.to_string())
+                .or_default()
+                .push(locator.to_string());
+        }
+
+        let mut packages = Vec::new();
+        let mut importers = Vec::new();
+        for (locator, package) in &self.locator_package {
+            let dependencies = edges_of(self, locator, package, &by_name);
+            if let Some(path) = locator.reference.strip_prefix("workspace:") {
+                let mut imp = ViewImporter::new(path);
+                imp.name = Some(locator.ident.to_string());
+                imp.dependencies = dependencies;
+                importers.push(imp);
+                continue;
+            }
+            let locator_string = locator.to_string();
+            let mut pkg = ViewPackage::new(
+                locator_string.clone(),
+                locator.ident.to_string(),
+                package.version.clone(),
+            );
+            pkg.integrity = package.checksum.clone();
+            if !locator_string.contains("@npm:") || locator_string.contains("@patch:") {
+                pkg.resolution = Some(locator_string.clone());
+            }
+            if locator_string.contains("@patch:") {
+                pkg.patch = patch_hash(&locator_string);
+            }
+            pkg.dependencies = dependencies;
+            if let Some(conditions) = package.conditions.as_deref() {
+                pkg.platform = parse_conditions(conditions);
+            }
+            packages.push(pkg);
+        }
+        let descriptors = self
+            .resolutions
+            .iter()
+            .map(|(descriptor, locator)| (descriptor.to_string(), locator.to_string()))
+            .collect();
+        LockfileView::from_parts(packages, importers, descriptors, ViewMeta::default())
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

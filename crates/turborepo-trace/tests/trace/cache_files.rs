@@ -77,7 +77,7 @@ fn repo() -> tempfile::TempDir {
 
 /// The names in the cache directory of `out`.
 fn cache_names(out: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(turborepo_trace_store::cache_dir(out))
+    let mut names: Vec<String> = std::fs::read_dir(turborepo_trace_store::cache_dir(out, None))
         .map(|d| {
             d.filter_map(|e| e.ok())
                 .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -109,7 +109,6 @@ fn every_cache_a_command_writes_is_one_eviction_knows() {
         ..Default::default()
     };
     affected(cmd, &(), &mut std::io::sink()).unwrap();
-    turborepo_trace_store::wait_for_cache_writes();
 
     let names = cache_names(&out);
     // The run wrote these: without them the check below would pass for the wrong

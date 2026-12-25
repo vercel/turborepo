@@ -270,6 +270,92 @@ fn npm_alias_target_from_key(key: &str) -> Option<&str> {
     package_name_from_key(target)
 }
 
+impl Yarn1Lockfile {
+    pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
+        use crate::diff::{
+            LockfileView, ViewDepKind, ViewEdge, ViewMeta, ViewPackage, ViewTarget,
+            split_descriptors, split_name_at,
+        };
+
+        let names: Vec<String> = self
+            .inner
+            .keys()
+            .map(|key| {
+                let descriptor = split_descriptors(key)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| key.clone());
+                let (name, range) = split_name_at(&descriptor).unwrap_or((&descriptor, ""));
+                match range.strip_prefix("npm:").and_then(split_name_at) {
+                    Some((real, _)) => real.to_string(),
+                    None => name.to_string(),
+                }
+            })
+            .collect();
+        let keys: Vec<&String> = self.inner.keys().collect();
+        let mut groups: std::collections::HashMap<(String, String), Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, key) in keys.iter().enumerate() {
+            let entry = &self.inner[*key];
+            groups
+                .entry((names[i].clone(), entry.version.clone()))
+                .or_default()
+                .push(i);
+        }
+        let mut ids: Vec<String> = vec![String::new(); keys.len()];
+        for ((name, version), members) in &groups {
+            let source = |i: usize| {
+                let entry = &self.inner[keys[i]];
+                entry
+                    .integrity
+                    .as_deref()
+                    .or(entry.resolved.as_deref())
+                    .unwrap_or("")
+            };
+            let distinct = members.iter().any(|&i| source(i) != source(members[0]));
+            for &i in members {
+                ids[i] = if distinct {
+                    format!("{name}@{version}#{}", source(i))
+                } else {
+                    format!("{name}@{version}")
+                };
+            }
+        }
+        let mut descriptors = std::collections::BTreeMap::new();
+        for (i, key) in keys.iter().enumerate() {
+            for descriptor in split_descriptors(key) {
+                descriptors.insert(descriptor, ids[i].clone());
+            }
+        }
+        let mut packages = Vec::with_capacity(keys.len());
+        for (i, key) in keys.iter().enumerate() {
+            let entry = &self.inner[*key];
+            let mut pkg = ViewPackage::new(ids[i].clone(), names[i].clone(), entry.version.clone());
+            pkg.integrity = entry.integrity.clone();
+            pkg.resolution = entry.resolved.clone();
+            for (section, kind) in [
+                (&entry.dependencies, ViewDepKind::Prod),
+                (&entry.optional_dependencies, ViewDepKind::Optional),
+            ] {
+                for (name, range) in section.iter().flatten() {
+                    let target = match descriptors.get(&format!("{name}@{range}")) {
+                        Some(id) => ViewTarget::Package(id.clone()),
+                        None => ViewTarget::Unresolved(range.clone()),
+                    };
+                    pkg.dependencies.push(ViewEdge {
+                        name: name.clone(),
+                        kind,
+                        target,
+                        specifier: Some(range.clone()),
+                    });
+                }
+            }
+            packages.push(pkg);
+        }
+        LockfileView::from_parts(packages, Vec::new(), descriptors, ViewMeta::default())
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

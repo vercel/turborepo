@@ -28,7 +28,7 @@ pub fn fixture_json(
     let dir = if dir.is_absolute() {
         normalize(dir)
     } else {
-        normalize(&std::env::current_dir().expect("cwd").join(dir))
+        normalize(&std::path::absolute(dir).expect("cwd"))
     };
     assert!(
         dir.is_dir(),

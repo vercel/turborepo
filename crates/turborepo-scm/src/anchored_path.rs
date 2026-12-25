@@ -336,6 +336,40 @@ mod tests {
     }
 
     #[test]
+    fn nested_repo_input_hashes_keep_package_anchor() {
+        let (_tmp, git_root) = test_utils::tmp_dir();
+        test_utils::init_repo(&git_root);
+        let repo_root = git_root.join_components(&["packages", "app"]);
+        write(&repo_root, ".gitignore", "packages/app/ignored.log\n");
+        write(&repo_root, "packages/app/package.json", "{}");
+        write(&repo_root, "packages/app/src/main.rs", "fn main() {}");
+        write(&repo_root, "packages/app/ignored.log", "ignored");
+        write(&repo_root, "packages/other/sibling.txt", "sibling");
+        test_utils::commit_all(&git_root);
+
+        let scm = SCM::new(&repo_root);
+        let index = scm.build_repo_index(16).unwrap();
+        let package = AnchoredSystemPath::new("packages/app").unwrap();
+        let inputs = ["src/**", "../other/sibling.txt"];
+        let hashes = scm
+            .get_package_file_hashes::<&str>(&repo_root, package, &inputs, true, None, Some(&index))
+            .unwrap();
+
+        let mut keys: Vec<_> = hashes.keys().map(|key| key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["../other/sibling.txt", "package.json", "src/main.rs"]
+        );
+
+        let manual = crate::manual::get_package_file_hashes_without_git(
+            &repo_root, package, &inputs, true, None, None,
+        )
+        .unwrap();
+        assert_eq!(hashes, manual);
+    }
+
+    #[test]
     fn rejects_paths_outside_package() {
         let fixture = fixture();
         let git = git_repo(&fixture);

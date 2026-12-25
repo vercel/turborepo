@@ -815,6 +815,8 @@ mod tests {
             root: Some(root.to_path_buf()),
             graph: None,
             members: members(root),
+            cwd: None,
+            cache_base: None,
         };
         let report = crate::graph::open_graph(crate::graph::OpenGraph {
             loc: &loc,
