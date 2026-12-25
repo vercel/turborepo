@@ -18,7 +18,6 @@ use std::{
 use async_graphql::*;
 use axum::{response, response::IntoResponse};
 use external_package::ExternalPackage;
-use file_trace::TraceError;
 use itertools::Itertools;
 use package::Package;
 use package_graph::{Edge, PackageGraph};

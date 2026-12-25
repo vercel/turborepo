@@ -689,7 +689,7 @@ mod tests {
         bootstrap::Registry,
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         test_support::StaticPackageDiscovery,
         toolchain::ToolchainId,
     };
@@ -711,7 +711,7 @@ mod tests {
             pkgs.insert(path, pkg);
         }
         PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(pkgs))
             .build()
             .await
@@ -1035,7 +1035,7 @@ version = "0.1.0""#
         }
         root.join_component("js").create_dir_all().unwrap();
         let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["js", "package.json"]),
                 PackageJson {
@@ -1202,7 +1202,7 @@ version = "0.1.0""#
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let pkg_graph = PackageGraph::builder_optional(root, None)
-            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .build()
             .await

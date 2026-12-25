@@ -383,7 +383,7 @@ mod tests {
     async fn injected_summary_graph() -> (tempfile::TempDir, PackageGraph) {
         use turborepo_repository::{
             discovery::{DiscoveryResponse, WorkspaceData},
-            package_manager::PackageManager,
+            package_manager::JsPackageManager,
         };
 
         let tempdir = tempdir().unwrap();
@@ -391,7 +391,7 @@ mod tests {
         let app_path = root.join_components(&["packages", "app", "package.json"]);
         let lib_path = root.join_components(&["packages", "lib", "package.json"]);
         let response = DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: [app_path.clone(), lib_path.clone()]
                 .into_iter()
                 .map(|path| WorkspaceData::new(path, None).unwrap())
@@ -1088,14 +1088,14 @@ mod tests {
     async fn injected_cargo_dry_run_summaries_keep_native_commands_and_scope_paths() {
         use turborepo_repository::{
             discovery::{DiscoveryResponse, WorkspaceData},
-            package_manager::PackageManager,
+            package_manager::JsPackageManager,
         };
 
         let temp = tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
         let web_manifest = root.join_components(&["packages", "web", "package.json"]);
         let discovery = DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: vec![WorkspaceData::new(web_manifest.clone(), None).unwrap()],
         };
         let graph = PackageGraph::builder_optional(
@@ -1256,7 +1256,7 @@ mod tests {
             native_tasks::{
                 NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
             },
-            package_manager::PackageManager,
+            package_manager::JsPackageManager,
             toolchain::{
                 DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
                 DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, WorkspaceRoot,
@@ -1336,7 +1336,7 @@ mod tests {
         );
         let web_path = root.join_components(&["packages", "web", "package.json"]);
         let response = DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: vec![WorkspaceData::new(web_path.clone(), None).unwrap()],
         };
         let graph = PackageGraph::builder(&root, PackageJson::default())

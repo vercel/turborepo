@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-use turborepo_repository::{package_json::PackageJson, package_manager::PackageManager};
+use turborepo_repository::{package_json::PackageJson, package_manager::JsPackageManager};
 
 const TABLE: &str = include_str!("fixtures/repository-conformance/cases.json");
 
@@ -77,7 +77,7 @@ enum Answer {
 }
 
 impl Answer {
-    fn of(package_manager: &PackageManager) -> Self {
+    fn of(package_manager: &JsPackageManager) -> Self {
         match package_manager.command() {
             "npm" => Answer::Npm,
             "pnpm" => Answer::Pnpm,
@@ -140,7 +140,7 @@ fn resolve(root: &AbsoluteSystemPath) -> Answer {
     let Ok(package_json) = PackageJson::load(&root.join_component("package.json")) else {
         return Answer::Unresolved;
     };
-    PackageManager::read_or_detect_package_manager(&package_json, root)
+    JsPackageManager::read_or_detect_package_manager(&package_json, root)
         .map_or(Answer::Unresolved, |manager| Answer::of(&manager))
 }
 
