@@ -120,6 +120,52 @@ fn what_only_the_tests_of_a_library_have_selects_only_them() {
 }
 
 #[test]
+fn a_large_lockfile_is_an_input_not_a_reason_to_run_on_every_change() {
+    let r = repo();
+    let lock = "crates/parser/pnpm-lock.yaml";
+    r.write(
+        lock,
+        &format!("{}version: 1\n", "# dependency\n".repeat(24_000)),
+    );
+    let original = std::fs::read_to_string(r.root.join(PARSER)).unwrap()
+        + "\npub fn read(p: &str) { let _ = std::fs::read(p); }\n";
+    r.write(
+        PARSER,
+        &format!(
+            "{original}\n#[test] fn lock() {{ let _ = include_str!(\"../pnpm-lock.yaml\"); }}\n"
+        ),
+    );
+    assert!(r.affected("docs/notes.md").is_empty());
+    assert!(r.affected(lock).iter().any(|path| path == PARSER));
+}
+
+#[test]
+fn large_manifest_budget_applies_on_cache_hits_and_recovers_after_a_shrink() {
+    let r = repo();
+    let original = std::fs::read_to_string(r.root.join(PARSER)).unwrap()
+        + "\npub fn read(p: &str) { let _ = std::fs::read(p); }\n";
+    r.write(
+        PARSER,
+        &format!(
+            r#"{original}
+        #[test] fn locks() {{
+            let _ = include_str!("../a/pnpm-lock.yaml");
+            let _ = include_str!("../b/pnpm-lock.yaml");
+        }}"#
+        ),
+    );
+    let padding = format!("#{}\n", "x".repeat(4094));
+    let half = padding.repeat(turbopath::MAX_CONFIG_FILE_BYTES as usize / 2 / padding.len() + 1);
+    let first = "crates/parser/a/pnpm-lock.yaml";
+    r.write(first, &half);
+    r.write("crates/parser/b/pnpm-lock.yaml", &half);
+    assert_eq!(r.affected("docs/notes.md"), [PARSER]);
+    assert_eq!(r.affected("docs/notes.md"), [PARSER]);
+    r.write(first, "version: 1\n");
+    assert!(r.affected("docs/notes.md").is_empty());
+}
+
+#[test]
 fn an_oversized_manifest_read_only_in_unit_tests_does_not_reach_consumers() {
     let r = repo();
     r.write("crates/parser/pnpm-lock.yaml", &"x".repeat(300_000));
