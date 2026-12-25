@@ -14,7 +14,7 @@ use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 
 use crate::{
-    EventResult, NotifyError, RepositoryIgnore, SubscriptionRegistry, WatchError,
+    EventResult, NotifyError, SubscriptionRegistry, WatchError, WatchIgnore,
     backend::{
         READINESS_COOKIE_NAME, READINESS_COOKIE_TIMEOUT, WatchHandle, add_control_watches,
         ancestors, is_cookie_event, reconcile_control_watches, remove_readiness_cookie,
@@ -37,7 +37,7 @@ pub(crate) struct RecursiveEventHandler {
     readiness_cookie: AbsoluteSystemPathBuf,
     watch_root: AbsoluteSystemPathBuf,
     registry: Arc<SubscriptionRegistry>,
-    repository_ignore: RepositoryIgnore,
+    repository_ignore: Arc<dyn WatchIgnore>,
     watch_ancestors: bool,
 }
 
@@ -50,7 +50,7 @@ impl EventHandler for RecursiveEventHandler {
             &self.readiness_cookie,
             &self.watch_root,
             &self.registry,
-            &self.repository_ignore,
+            self.repository_ignore.as_ref(),
             self.watch_ancestors,
             event,
         );
@@ -63,7 +63,7 @@ pub(crate) struct RecursiveStarted<W> {
     recv_file_events: mpsc::UnboundedReceiver<EventResult>,
     registry: Arc<SubscriptionRegistry>,
     watched: HashSet<PathBuf>,
-    repository_ignore: RepositoryIgnore,
+    repository_ignore: Arc<dyn WatchIgnore>,
     backend_ready: Arc<AtomicBool>,
     policy: RecursivePolicy,
 }
@@ -83,7 +83,7 @@ impl<W: WatchHandle> RecursiveStarted<W> {
                     if let Err(error) = route_driver_event(
                         &self.watch_root,
                         &self.registry,
-                        &self.repository_ignore,
+                        self.repository_ignore.as_ref(),
                         &mut self.watcher,
                         &mut self.watched,
                         self.policy,
@@ -107,7 +107,7 @@ impl<W: WatchHandle> RecursiveStarted<W> {
 pub(crate) async fn start_recursive<W, F>(
     watch_root: AbsoluteSystemPathBuf,
     cookie_dir: AbsoluteSystemPathBuf,
-    repository_ignore: RepositoryIgnore,
+    repository_ignore: Arc<dyn WatchIgnore>,
     registry: Arc<SubscriptionRegistry>,
     make_watcher: F,
     policy: RecursivePolicy,
@@ -221,7 +221,7 @@ pub(crate) fn dispatch_event(
     readiness_cookie: &AbsoluteSystemPath,
     watch_root: &AbsoluteSystemPath,
     registry: &SubscriptionRegistry,
-    repository_ignore: &RepositoryIgnore,
+    repository_ignore: &dyn WatchIgnore,
     watch_ancestors: bool,
     event: EventResult,
 ) {
@@ -233,7 +233,7 @@ pub(crate) fn dispatch_event(
                 .any(|path| repository_ignore.should_refresh(path))
         });
         if requires_driver {
-            // Refreshing RepositoryIgnore can spawn Git and walk the worktree.
+            // Refreshing WatchIgnore can spawn Git and walk the worktree.
             // Backend callback threads only classify control events and hand
             // them to the async driver; ordinary bursts remain direct.
             ordered_driver_delivery.store(true, Ordering::Release);
@@ -274,7 +274,7 @@ fn route_direct_event(
 pub(crate) async fn route_driver_event<W: WatchHandle>(
     watch_root: &AbsoluteSystemPath,
     registry: &SubscriptionRegistry,
-    repository_ignore: &RepositoryIgnore,
+    repository_ignore: &dyn WatchIgnore,
     watcher: &mut W,
     watched: &mut HashSet<PathBuf>,
     policy: RecursivePolicy,

@@ -12,9 +12,9 @@ use std::{
 
 use tokio::sync::broadcast;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_filewatch::PackageChangeEvent;
 use turborepo_log::{LogEvent, LogSink, Logger, TaskEvent};
 use turborepo_repository::package_graph::PackageName;
+use turborepo_repository_watcher::PackageChangeEvent;
 use turborepo_run::{
     RunBuilderInput,
     opts::{Ambient, Opts, RunInvocation},

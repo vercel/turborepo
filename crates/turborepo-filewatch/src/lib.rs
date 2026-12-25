@@ -2,23 +2,9 @@
 //! designed to work across multiple platforms, with consistent behavior and
 //! consistent ordering.
 //!
-//! Also includes watchers that take in file change events and produce derived
-//! data like changed packages or the workspaces in a repository.
-//!
-//! ## Watcher Implementation
-//! It's important to note that when implementing a watcher, you should aim to
-//! make file change event processing as fast as possible. There should be
-//! almost no slow code in the main event loop. Otherwise, the receiver will lag
-//! behind, and return a `Lagged` event.
-//!
-//! A common pattern that we use to avoid lag is having a separate event thread
-//! that processes events and accumulates them into a data structure, say a
-//! `Trie` for changed files, or a `HashSet` for changed packages. From there, a
-//! second thread is responsible for actually taking that accumulated data and
-//! processing it. This second thread can do slower tasks like executing a run
-//! or mapping files to changed packages. It can either be parked and awoken
-//! using `tokio::sync::Notify` or it can run periodically using
-//! `tokio::time::interval`.
+//! The watcher owns the platform backends, the subscription registry, and the
+//! cookie files that order events. Watchers that derive repository state from
+//! these events live in `turborepo-repository-watcher`.
 
 #![deny(clippy::all)]
 #![allow(clippy::mutable_key_type)]
@@ -41,22 +27,13 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathRelation};
 
 mod backend;
 pub mod cookies;
-mod debouncer;
 #[cfg(target_os = "macos")]
 mod fsevent;
-pub mod globwatcher;
-pub mod hash_watcher;
 mod optional_watch;
-mod package_changes;
-pub mod package_watcher;
-mod repository_ignore;
-mod scm_resource;
-mod watch_stack;
+pub mod watch_ignore;
 
 pub use optional_watch::OptionalWatch;
-pub use package_changes::{PackageChangeEvent, PackageChangesWatcher, RepositoryDiscoveryError};
-pub use repository_ignore::RepositoryIgnore;
-pub use watch_stack::{WatchStack, WatchStackError};
+pub use watch_ignore::{WatchIgnore, WatchIgnoreRefresh, WatchIgnoreRefreshFuture};
 
 type EventResult = Result<Event, notify::Error>;
 
@@ -269,7 +246,7 @@ impl SubscriptionRegistry {
 pub struct WatchSource {
     ready: watch::Receiver<SourceState>,
     registry: Arc<SubscriptionRegistry>,
-    repository_ignore: Option<RepositoryIgnore>,
+    repository_ignore: Option<Arc<dyn WatchIgnore>>,
 }
 
 impl WatchSource {
@@ -294,16 +271,19 @@ impl WatchSource {
     }
 
     #[doc(hidden)]
-    pub fn channel_for_root(root: &Path) -> (WatchEventSender, Self) {
+    pub fn channel_with_ignore(ignore: Arc<dyn WatchIgnore>) -> (WatchEventSender, Self) {
         let (mut sender, mut source) = Self::channel();
-        let repository_ignore = RepositoryIgnore::new(root);
-        sender.repository_ignore = Some(repository_ignore.clone());
-        source.repository_ignore = Some(repository_ignore);
+        sender.repository_ignore = Some(ignore.clone());
+        source.repository_ignore = Some(ignore);
         (sender, source)
     }
 
-    pub fn repository_ignore(&self) -> Option<RepositoryIgnore> {
-        self.repository_ignore.clone()
+    pub fn repository_ignore<T: WatchIgnore>(&self) -> Option<Arc<T>> {
+        self.repository_ignore
+            .clone()?
+            .into_any()
+            .downcast::<T>()
+            .ok()
     }
 
     pub async fn ready(&self) -> Result<(), SubscribeError> {
@@ -374,7 +354,7 @@ impl WatchSource {
 pub struct WatchEventSender {
     ready: watch::Sender<SourceState>,
     registry: Arc<SubscriptionRegistry>,
-    repository_ignore: Option<RepositoryIgnore>,
+    repository_ignore: Option<Arc<dyn WatchIgnore>>,
 }
 
 impl WatchEventSender {
@@ -525,16 +505,24 @@ pub struct FileSystemWatcher {
 }
 
 impl FileSystemWatcher {
-    pub fn new_with_default_cookie_dir(root: &AbsoluteSystemPath) -> Result<Self, WatchError> {
+    pub fn new_with_default_cookie_dir(
+        root: &AbsoluteSystemPath,
+        repository_ignore: Arc<dyn WatchIgnore>,
+    ) -> Result<Self, WatchError> {
         // We already store logs in .turbo and recommend it be gitignore'd.
         // Watchman uses .git, but we can't guarantee that git is present _or_
         // that the turbo root is the same as the git root.
-        Self::new(root, root.join_components(&[".turbo", "cookies"]))
+        Self::new(
+            root,
+            root.join_components(&[".turbo", "cookies"]),
+            repository_ignore,
+        )
     }
 
     pub fn new(
         root: &AbsoluteSystemPath,
         cookie_dir: AbsoluteSystemPathBuf,
+        repository_ignore: Arc<dyn WatchIgnore>,
     ) -> Result<Self, WatchError> {
         tracing::debug!("initing file-system watcher");
 
@@ -548,7 +536,6 @@ impl FileSystemWatcher {
         let (ready_tx, ready_rx) = watch::channel(SourceState::Starting);
         let (watch_control_tx, watch_control_rx) = backend::active::control_channel();
         let registry = Arc::new(SubscriptionRegistry::new(watch_control_tx));
-        let repository_ignore = RepositoryIgnore::new(root.as_std_path());
         let source_repository_ignore = repository_ignore.clone();
 
         tokio::task::spawn({
@@ -692,6 +679,99 @@ mod test {
         (path, tmp)
     }
 
+    struct TestIgnore {
+        root: std::path::PathBuf,
+        ignored: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
+    }
+
+    impl TestIgnore {
+        fn new(root: &Path) -> Arc<Self> {
+            Arc::new(Self {
+                root: root.to_path_buf(),
+                ignored: Arc::new(std::sync::RwLock::new(Self::load(root))),
+            })
+        }
+
+        fn load(root: &Path) -> std::collections::HashSet<String> {
+            std::fs::read_to_string(root.join(".gitignore"))
+                .unwrap_or_default()
+                .lines()
+                .map(|line| line.trim().trim_end_matches('/').to_owned())
+                .filter(|line| !line.is_empty())
+                .collect()
+        }
+
+        fn refresh(&self) {
+            *self
+                .ignored
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Self::load(&self.root);
+        }
+    }
+
+    impl crate::WatchIgnore for TestIgnore {
+        fn refresh_for_event<'a>(
+            &'a self,
+            paths: &'a [std::path::PathBuf],
+        ) -> crate::WatchIgnoreRefreshFuture<'a> {
+            let gitignore = paths.iter().any(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == std::ffi::OsStr::new(".gitignore"))
+            });
+            let invalidates_consumers = paths.iter().any(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == std::ffi::OsStr::new(".gitignore"))
+                    && !path.starts_with(&self.root)
+            });
+            if gitignore {
+                self.refresh();
+            }
+            Box::pin(async move {
+                Ok(crate::WatchIgnoreRefresh {
+                    invalidates_consumers,
+                    previous_controls: gitignore.then(Vec::new),
+                })
+            })
+        }
+
+        fn control_paths(&self) -> Vec<std::path::PathBuf> {
+            Vec::new()
+        }
+
+        fn is_relevant(&self, path: &Path, _is_dir: bool) -> bool {
+            if path
+                .components()
+                .any(|component| matches!(component.as_os_str().to_str(), Some("dist" | ".cache")))
+            {
+                return false;
+            }
+            let Ok(relative) = path.strip_prefix(&self.root) else {
+                return true;
+            };
+            let ignored = self
+                .ignored
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            !relative
+                .components()
+                .any(|component| ignored.contains(component.as_os_str().to_string_lossy().as_ref()))
+        }
+
+        fn should_refresh(&self, path: &Path) -> bool {
+            path.file_name()
+                .is_some_and(|name| name == std::ffi::OsStr::new(".gitignore"))
+        }
+
+        fn into_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+            self
+        }
+    }
+
+    fn fs_watcher(root: &AbsoluteSystemPath) -> FileSystemWatcher {
+        FileSystemWatcher::new_with_default_cookie_dir(root, TestIgnore::new(root.as_std_path()))
+            .unwrap()
+    }
+
     #[test]
     fn missing_watch_errors_are_only_tolerated_during_cleanup() {
         let missing_watch = notify::Error::watch_not_found();
@@ -729,7 +809,8 @@ mod test {
             output.create_dir_all().unwrap();
             let output = output.as_std_path().to_owned();
             let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
-            let repository_ignore = super::RepositoryIgnore::new(repo_root.as_std_path());
+            let repository_ignore: Arc<dyn super::WatchIgnore> =
+                TestIgnore::new(repo_root.as_std_path());
             assert!(!repository_ignore.is_relevant(&output, true));
             let mut watcher =
                 crate::backend::active::make_watcher(|_: notify::Result<Event>| {}).unwrap();
@@ -742,7 +823,7 @@ mod test {
                 &mut watcher,
                 &mut watched,
                 &mut explicit_watched,
-                &repository_ignore,
+                repository_ignore.as_ref(),
             )
             .unwrap();
             assert!(watched.contains(&output));
@@ -755,7 +836,7 @@ mod test {
                     &[],
                     &mut watcher,
                     &mut watched,
-                    &repository_ignore,
+                    repository_ignore.as_ref(),
                 )
                 .unwrap();
                 assert!(!watched.contains(&output));
@@ -772,7 +853,7 @@ mod test {
                     &mut watcher,
                     &mut watched,
                     &mut explicit_watched,
-                    &repository_ignore,
+                    repository_ignore.as_ref(),
                 )
                 .unwrap();
                 assert!(!watched.contains(&output));
@@ -787,7 +868,7 @@ mod test {
                 &mut watcher,
                 &mut watched,
                 &mut explicit_watched,
-                &repository_ignore,
+                repository_ignore.as_ref(),
             )
             .unwrap();
             assert!(watched.contains(&output));
@@ -936,8 +1017,12 @@ mod test {
         blocked_parent
             .create_with_contents("not a directory")
             .unwrap();
-        let watcher =
-            FileSystemWatcher::new(&repo_root, blocked_parent.join_component("cookies")).unwrap();
+        let watcher = FileSystemWatcher::new(
+            &repo_root,
+            blocked_parent.join_component("cookies"),
+            TestIgnore::new(repo_root.as_std_path()),
+        )
+        .unwrap();
         let source = watcher.source();
 
         let error = source.ready().await.unwrap_err();
@@ -968,7 +1053,8 @@ mod test {
         let (repo_root, _tmp) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
         let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
-        let repository_ignore = super::RepositoryIgnore::new(repo_root.as_std_path());
+        let repository_ignore: Arc<dyn super::WatchIgnore> =
+            TestIgnore::new(repo_root.as_std_path());
         let registry = Arc::new(super::SubscriptionRegistry::new(None));
         crate::backend::prepare_cookie_dir(&cookie_dir)
             .await
@@ -1026,7 +1112,8 @@ mod test {
         let (startup_sender, mut startup_receiver) = mpsc::unbounded_channel();
         let backend_ready = std::sync::atomic::AtomicBool::new(true);
         let ordered_driver_delivery = std::sync::atomic::AtomicBool::new(false);
-        let repository_ignore = super::RepositoryIgnore::new(repo_root.as_std_path());
+        let repository_ignore: Arc<dyn super::WatchIgnore> =
+            TestIgnore::new(repo_root.as_std_path());
 
         for index in 0..30_000 {
             crate::backend::recursive::dispatch_event(
@@ -1036,7 +1123,7 @@ mod test {
                 &repo_root.join_components(&[".turbo", "cookies", ".turbo-cookie"]),
                 &repo_root,
                 &registry,
-                &repository_ignore,
+                repository_ignore.as_ref(),
                 false,
                 Ok(
                     Event::new(EventKind::Create(notify::event::CreateKind::File)).add_path(
@@ -1055,7 +1142,7 @@ mod test {
             &repo_root.join_components(&[".turbo", "cookies", ".turbo-cookie"]),
             &repo_root,
             &registry,
-            &repository_ignore,
+            repository_ignore.as_ref(),
             false,
             Ok(
                 Event::new(EventKind::Create(notify::event::CreateKind::File))
@@ -1076,7 +1163,8 @@ mod test {
         let (startup_sender, mut startup_receiver) = mpsc::unbounded_channel();
         let backend_ready = std::sync::atomic::AtomicBool::new(true);
         let ordered_driver_delivery = std::sync::atomic::AtomicBool::new(false);
-        let repository_ignore = super::RepositoryIgnore::new(repo_root.as_std_path());
+        let repository_ignore: Arc<dyn super::WatchIgnore> =
+            TestIgnore::new(repo_root.as_std_path());
         let gitignore = repo_root.join_component(".gitignore");
 
         crate::backend::recursive::dispatch_event(
@@ -1086,7 +1174,7 @@ mod test {
             &repo_root.join_components(&[".turbo", "cookies", ".turbo-cookie"]),
             &repo_root,
             &registry,
-            &repository_ignore,
+            repository_ignore.as_ref(),
             false,
             Ok(Event::new(EventKind::Modify(ModifyKind::Any))
                 .add_path(gitignore.as_std_path().to_owned())),
@@ -1103,67 +1191,13 @@ mod test {
             &repo_root.join_components(&[".turbo", "cookies", ".turbo-cookie"]),
             &repo_root,
             &registry,
-            &repository_ignore,
+            repository_ignore.as_ref(),
             false,
             Ok(Event::new(EventKind::Modify(ModifyKind::Any))
                 .add_path(source.as_std_path().to_owned())),
         );
         let queued = startup_receiver.try_recv().unwrap().unwrap();
         assert_eq!(queued.paths, vec![source.as_std_path().to_owned()]);
-    }
-
-    #[tokio::test]
-    async fn synthetic_sender_refreshes_inherited_gitignore_before_invalidating() {
-        let (worktree, _tmp) = temp_dir();
-        let worktree = worktree.to_realpath().unwrap();
-        let repo_root = worktree.join_components(&["nested", "turbo"]);
-        repo_root.create_dir_all().unwrap();
-        let status = std::process::Command::new("git")
-            .args(["init", "-q"])
-            .current_dir(worktree.as_std_path())
-            .status()
-            .unwrap();
-        assert!(status.success(), "git init failed");
-        let inherited = worktree.join_components(&["nested", ".gitignore"]);
-        inherited.create_with_contents("before.txt\n").unwrap();
-        repo_root
-            .join_component("before.txt")
-            .create_with_contents("before")
-            .unwrap();
-        repo_root
-            .join_component("after.txt")
-            .create_with_contents("after")
-            .unwrap();
-
-        let (sender, source) = super::WatchSource::channel_for_root(repo_root.as_std_path());
-        let repository_ignore = source.repository_ignore().unwrap();
-        let before = repo_root.join_component("before.txt");
-        let after = repo_root.join_component("after.txt");
-        assert!(!repository_ignore.is_relevant(before.as_std_path(), false));
-        assert!(repository_ignore.is_relevant(after.as_std_path(), false));
-
-        let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
-        inherited.create_with_contents("after.txt\n").unwrap();
-        sender
-            .send(Ok(Event::new(EventKind::Modify(ModifyKind::Any))
-                .add_path(inherited.as_std_path().to_owned())))
-            .await
-            .unwrap();
-
-        let invalidation = tokio::time::timeout(Duration::from_secs(2), subscription.recv())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        assert!(invalidation.is_invalidation());
-        assert!(
-            repository_ignore.is_relevant(before.as_std_path(), false),
-            "the refreshed snapshot must drop the removed inherited rule"
-        );
-        assert!(
-            !repository_ignore.is_relevant(after.as_std_path(), false),
-            "the refreshed snapshot must apply the new inherited rule"
-        );
     }
 
     #[tokio::test]
@@ -1299,7 +1333,7 @@ mod test {
         let sibling_path = parent_path.join_component("sibling");
         sibling_path.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
 
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
@@ -1355,7 +1389,7 @@ mod test {
         let child_path = parent_path.join_component("child");
         child_path.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
 
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
@@ -1397,7 +1431,7 @@ mod test {
         let child_path = parent_path.join_component("child");
         child_path.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
@@ -1426,7 +1460,7 @@ mod test {
         let child_path = parent_path.join_component("child");
         child_path.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
@@ -1458,7 +1492,7 @@ mod test {
         let child_path = parent_path.join_component("child");
         child_path.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
@@ -1489,7 +1523,7 @@ mod test {
         let child_path = parent_path.join_component("child");
         child_path.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
@@ -1530,7 +1564,7 @@ mod test {
         let symlink_path = repo_root.join_component("symlink");
         symlink_path.symlink_to_dir(child_path.as_str()).unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
@@ -1569,7 +1603,7 @@ mod test {
         let symlink_path = repo_root.join_component("symlink");
         symlink_path.symlink_to_dir(child_path.as_str()).unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
@@ -1613,7 +1647,7 @@ mod test {
         let child_path = parent_path.join_component("child");
         child_path.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
@@ -1651,7 +1685,7 @@ mod test {
         let child_path = parent_path.join_component("child");
         child_path.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
         expect_watching(&mut recv, &[&repo_root, &parent_path, &child_path]).await;
 
@@ -1685,7 +1719,7 @@ mod test {
         let src_dir = repo_root.join_component("src");
         src_dir.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
 
         expect_watching(&mut recv, &[&repo_root, &src_dir]).await;
@@ -1765,7 +1799,7 @@ mod test {
         let ignored = repo_root.join_components(&["ignored", "nested"]);
         ignored.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
         let unseen = ignored.join_component("file");
         unseen.create_with_contents("ignored").unwrap();
@@ -1786,7 +1820,7 @@ mod test {
         let ignored = repo_root.join_component("ignored");
         ignored.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let interest = super::WatchInterest::new();
         interest.replace([ignored.as_std_path().to_owned()]);
         let mut recv = watcher
@@ -1812,7 +1846,7 @@ mod test {
             .unwrap();
         let future_dir = repo_root.join_components(&["ignored", "generated", "deep"]);
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let interest = super::WatchInterest::new();
         interest.replace([future_dir.as_std_path().to_owned()]);
         let mut recv = watcher
@@ -1840,7 +1874,7 @@ mod test {
         let ignored = repo_root.join_component("ignored");
         ignored.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let interest = super::WatchInterest::new();
         interest.replace([ignored.as_std_path().to_owned()]);
         let mut recv = watcher
@@ -1867,7 +1901,7 @@ mod test {
             .join_component(".gitignore")
             .create_with_contents("ignored/\n")
             .unwrap();
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
 
         let ignored = repo_root.join_components(&["ignored", "nested"]);
@@ -1889,7 +1923,7 @@ mod test {
         let ignored = repo_root.join_component("ignored");
         ignored.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let mut recv = watcher.subscribe().await.unwrap();
 
         gitignore.create_with_contents("").unwrap();
@@ -1915,7 +1949,7 @@ mod test {
         let mut recv = {
             // create and immediately drop the watcher, which should trigger the exit
             // channel
-            let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+            let watcher = fs_watcher(&repo_root);
             watcher.subscribe().await.unwrap()
         };
 
@@ -1937,7 +1971,7 @@ mod test {
         let (repo_root, _tmp_repo_root) = temp_dir();
         let repo_root = repo_root.to_realpath().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let source = watcher.source();
         let mut subscription = source.subscribe(super::WatchScope::all()).await.unwrap();
         drop(watcher);
@@ -1969,7 +2003,11 @@ mod test {
         repo_root.create_dir_all().unwrap();
         outside_cookie.create_dir_all().unwrap();
 
-        let err = match FileSystemWatcher::new(&repo_root, outside_cookie) {
+        let err = match FileSystemWatcher::new(
+            &repo_root,
+            outside_cookie,
+            TestIgnore::new(repo_root.as_std_path()),
+        ) {
             Ok(_) => panic!("expected cookie directory outside root to fail"),
             Err(err) => err,
         };
@@ -2086,7 +2124,8 @@ mod test {
             .await
             .unwrap();
         let cookie_path = cookie_dir.join_component(".turbo-cookie");
-        let repository_ignore = super::RepositoryIgnore::new(repo_root.as_std_path());
+        let repository_ignore: Arc<dyn super::WatchIgnore> =
+            TestIgnore::new(repo_root.as_std_path());
         let registry = Arc::new(super::SubscriptionRegistry::new(None));
 
         let strict_err = crate::backend::recursive::start_recursive(
@@ -2221,7 +2260,7 @@ mod test {
         let ignored = repo_root.join_component("ignored");
         ignored.create_dir_all().unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let interest = super::WatchInterest::new();
         interest.replace([ignored.as_std_path().to_owned()]);
         let mut recv = watcher

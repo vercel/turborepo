@@ -14,7 +14,7 @@ use std::{
     process::Command,
 };
 
-use turborepo_filewatch::RepositoryIgnore;
+use turborepo_repository_watcher::RepositoryIgnore;
 
 fn git(dir: &Path, args: &[&str]) {
     let output = Command::new("git")

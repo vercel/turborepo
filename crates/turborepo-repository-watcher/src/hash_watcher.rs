@@ -17,12 +17,13 @@ use tokio::{
 };
 use tracing::{debug, trace};
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
+use turborepo_filewatch::{WatchInterest, WatchScope, WatchSource};
 use turborepo_repository::discovery::DiscoveryResponse;
 use turborepo_scm::{Error as SCMError, GitHashes, SCM};
 
 use crate::{
-    RepositoryIgnore, WatchInterest, WatchScope, WatchSource, debouncer::Debouncer,
-    globwatcher::GlobSet, package_watcher::DiscoveryData, scm_resource::SCMResource,
+    RepositoryIgnore, debouncer::Debouncer, globwatcher::GlobSet, package_watcher::DiscoveryData,
+    scm_resource::SCMResource,
 };
 
 pub struct HashWatcher {
@@ -270,7 +271,7 @@ struct DynamicWatchScope {
 impl DynamicWatchScope {
     fn new(
         repo_root: AbsoluteSystemPathBuf,
-        repository_ignore: RepositoryIgnore,
+        repository_ignore: Arc<RepositoryIgnore>,
     ) -> (Self, WatchScope) {
         let state = Arc::new(RwLock::new(WatchScopeState::default()));
         let dynamic = Self {
@@ -549,8 +550,8 @@ impl Subscriber {
     async fn watch(mut self, mut exit_rx: oneshot::Receiver<()>, file_events: WatchSource) {
         debug!("starting file hash watcher");
         let repository_ignore = file_events
-            .repository_ignore()
-            .unwrap_or_else(|| RepositoryIgnore::new(self.repo_root.as_std_path()));
+            .repository_ignore::<RepositoryIgnore>()
+            .unwrap_or_else(|| Arc::new(RepositoryIgnore::new(self.repo_root.as_std_path())));
         let (dynamic_scope, scope) =
             DynamicWatchScope::new(self.repo_root.clone(), repository_ignore);
         let mut file_events_recv = match file_events.subscribe(scope).await {
@@ -1080,12 +1081,12 @@ mod tests {
     use turbopath::{
         AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPathBuf,
     };
+    use turborepo_filewatch::{FileSystemWatcher, WatchSource, cookies::CookieWriter};
     use turborepo_scm::{GitHashes, OidHash, SCM};
 
     use super::{DynamicWatchScope, FileHashes, HashState, Query, Subscriber, Version};
     use crate::{
-        FileSystemWatcher, RepositoryIgnore, WatchSource,
-        cookies::CookieWriter,
+        RepositoryIgnore,
         debouncer::Debouncer,
         globwatcher::GlobSet,
         hash_watcher::{HashSpec, HashWatcher, InputGlobs},
@@ -1094,6 +1095,14 @@ mod tests {
 
     fn make_glob_set(raw_includes: Vec<String>, raw_excludes: Vec<String>) -> GlobSet {
         GlobSet::new(globwalk::PatternSet::new(&raw_includes, &raw_excludes)).unwrap()
+    }
+
+    fn fs_watcher(root: &AbsoluteSystemPath) -> FileSystemWatcher {
+        FileSystemWatcher::new_with_default_cookie_dir(
+            root,
+            Arc::new(RepositoryIgnore::new(root.as_std_path())),
+        )
+        .unwrap()
     }
 
     fn commit_all(repo_root: &AbsoluteSystemPath) {
@@ -1247,7 +1256,7 @@ mod tests {
 
         let (scope, _watch_scope) = DynamicWatchScope::new(
             repo_root.clone(),
-            RepositoryIgnore::new(repo_root.as_std_path()),
+            Arc::new(RepositoryIgnore::new(repo_root.as_std_path())),
         );
         scope.replace(&hashes);
 
@@ -1291,7 +1300,7 @@ mod tests {
             .unwrap();
         commit_all(&repo_root);
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let (_package_discovery_tx, package_discovery_rx) = tokio::sync::watch::channel(None);
         let hash_watcher = HashWatcher::new(
             repo_root.clone(),
@@ -1338,7 +1347,7 @@ mod tests {
     async fn test_basic_file_changes() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
 
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
@@ -1437,7 +1446,7 @@ mod tests {
             .create_with_contents(vec![0u8; 8 * 1024 * 1024])
             .unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
             watcher.cookie_dir(),
@@ -1479,7 +1488,7 @@ mod tests {
     async fn test_switch_branch() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
 
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
@@ -1534,7 +1543,7 @@ mod tests {
     async fn test_non_existent_package() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
 
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
@@ -1827,7 +1836,7 @@ mod tests {
     async fn test_basic_file_changes_with_inputs() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
 
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
@@ -1885,7 +1894,7 @@ mod tests {
     async fn test_switch_branch_with_inputs() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
 
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
@@ -1948,7 +1957,7 @@ mod tests {
             .create_with_contents("included in inputs")
             .unwrap();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
 
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(
@@ -2035,7 +2044,7 @@ mod tests {
     async fn test_negative_inputs() {
         let (_tmp, repo_root) = setup_fixture();
 
-        let watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root).unwrap();
+        let watcher = fs_watcher(&repo_root);
 
         let recv = watcher.watch();
         let cookie_writer = CookieWriter::new(

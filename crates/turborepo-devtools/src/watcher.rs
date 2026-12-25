@@ -15,6 +15,7 @@ use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, trace, warn};
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_filewatch::{FileSystemWatcher, WatchInterest, WatchScope, WatchSource};
+use turborepo_repository_watcher::RepositoryIgnore;
 
 /// Errors that can occur during file watching
 #[derive(Debug, Error)]
@@ -71,7 +72,9 @@ impl DevtoolsWatcher {
         exact_paths: Vec<AbsoluteSystemPathBuf>,
     ) -> Result<Self, WatchError> {
         // Create file system watcher
-        let file_watcher = FileSystemWatcher::new_with_default_cookie_dir(&repo_root)?;
+        let repository_ignore = Arc::new(RepositoryIgnore::new(repo_root.as_std_path()));
+        let file_watcher =
+            FileSystemWatcher::new_with_default_cookie_dir(&repo_root, repository_ignore)?;
         let exact_paths = exact_watch_paths(&repo_root, exact_paths);
 
         // Set up channels
