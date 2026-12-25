@@ -123,7 +123,8 @@ const {
   PackageManager,
   Workspace: NativeWorkspace,
   StaticWorkspace,
-  Package
+  Package,
+  editTurboJson
 } = nativeBinding;
 
 class Workspace extends NativeWorkspace {
@@ -140,3 +141,4 @@ module.exports.Workspace = Workspace;
 module.exports.StaticWorkspace = StaticWorkspace;
 module.exports.PackageDetails = PackageDetails;
 module.exports.Package = Package;
+module.exports.editTurboJson = editTurboJson;

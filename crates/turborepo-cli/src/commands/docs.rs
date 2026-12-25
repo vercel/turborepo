@@ -4,8 +4,12 @@ use semver::Version;
 use serde::Deserialize;
 use thiserror::Error;
 use turborepo_http::ClientConfig;
+use turborepo_telemetry::events::command::CommandEventBuilder;
 
-use crate::get_version;
+use crate::{
+    cli::{CliCommand, Error as CliError},
+    get_version,
+};
 
 const DOCS_SEARCH_PATH: &str = "/api/search";
 const MIN_DOCS_VERSION: &str = "2.7.5-canary.12";
@@ -68,7 +72,27 @@ fn build_client() -> Result<reqwest::Client, Error> {
     Ok(ClientConfig::default().build()?)
 }
 
-pub async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
+/// Searches the Turborepo documentation.
+pub(crate) struct Docs {
+    pub query: String,
+    pub docs_version: Option<String>,
+}
+
+impl CliCommand for Docs {
+    type Context = ();
+    const NAME: &'static str = "docs";
+
+    async fn run(self, (): (), _event: CommandEventBuilder) -> Result<i32, CliError> {
+        let Docs {
+            query,
+            docs_version,
+        } = self;
+        run(&query, docs_version.as_deref()).await?;
+        Ok(0)
+    }
+}
+
+async fn run(query: &str, docs_version: Option<&str>) -> Result<(), Error> {
     let version = match docs_version {
         Some(v) => {
             validate_version(v)?;

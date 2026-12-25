@@ -569,6 +569,9 @@ importers:
       '@inquirer/prompts':
         specifier: 'catalog:'
         version: 7.10.1(@types/node@20.11.30)
+      '@turbo/repository':
+        specifier: workspace:*
+        version: link:../turbo-repository
       brace-expansion:
         specifier: 'catalog:'
         version: 5.0.12
@@ -950,6 +953,9 @@ importers:
 
   packages/turbo-utils:
     dependencies:
+      '@turbo/repository':
+        specifier: workspace:*
+        version: link:../turbo-repository
       jsonc-parser:
         specifier: 'catalog:'
         version: 3.3.1
