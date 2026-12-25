@@ -43,21 +43,12 @@ const PACKAGE_VALIDATIONS: &[TurboJSONValidation] = &[
 ///   etc.
 /// - Package turbo.json: Must have `extends`, cannot use package task syntax
 #[derive(Clone)]
-pub struct Validator {
-    validate: bool,
-}
+pub struct Validator {}
 
 impl Validator {
     /// Creates a new validator instance
     pub fn new() -> Self {
-        Self { validate: true }
-    }
-
-    /// Skips validation for callers that only inspect task existence or
-    /// listing.
-    pub fn without_validation(mut self) -> Self {
-        self.validate = false;
-        self
+        Self {}
     }
 
     /// Builder method to configure the validator with future flags
