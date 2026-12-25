@@ -2,7 +2,7 @@
 
 use std::{
     backtrace::Backtrace,
-    collections::HashSet,
+    collections::{BTreeMap, BTreeSet, HashSet},
     env::{self, VarError},
     fs,
     path::PathBuf,
@@ -58,6 +58,14 @@ fn unable_to_detect_range<T>(
     }))
 }
 
+fn is_unknown_object_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("no merge base")
+        || message.contains("bad object")
+        || message.contains("not a valid commit name")
+        || message.contains("not a valid object name")
+}
+
 fn finish_changed_result<T>(
     result: Result<T, Error>,
     from_commit: Option<&str>,
@@ -67,8 +75,7 @@ fn finish_changed_result<T>(
     match result {
         Ok(value) => Ok(Ok(value)),
         Err(ref error @ Error::Git(ref message, _))
-            if allow_unknown_objects
-                && (message.contains("no merge base") || message.contains("bad object")) =>
+            if allow_unknown_objects && is_unknown_object_message(message) =>
         {
             unable_to_detect_range(error, from_commit, to_commit)
         }
@@ -1130,6 +1137,16 @@ impl GitRepo {
         let turbo_root_relative_to_git_root = self.root().anchor(turbo_root)?;
         let pathspec = turbo_root_relative_to_git_root.as_str();
 
+        let untracked: BTreeSet<AnchoredSystemPathBuf> = if include_uncommitted {
+            let output = self.execute_git_command(
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+                pathspec,
+            )?;
+            self.changed_paths_from_stdout(turbo_root, output)?
+        } else {
+            BTreeSet::new()
+        };
+
         let mut files = Vec::new();
         for base in &bases {
             let mut args = vec![
@@ -1144,14 +1161,32 @@ impl GitRepo {
                 args.push(to_commit);
             }
             let output = self.execute_git_command(&args, pathspec)?;
-            self.add_changed_files_from_raw_diff(&mut files, turbo_root, output)?;
-        }
-        if include_uncommitted {
-            let output = self.execute_git_command(
-                &["ls-files", "--others", "--exclude-standard", "-z"],
-                pathspec,
-            )?;
-            self.add_untracked_files(&mut files, turbo_root, output)?;
+            let mut by_path: BTreeMap<AnchoredSystemPathBuf, ChangedFile> = self
+                .changed_files_from_raw_diff(turbo_root, output)?
+                .into_iter()
+                .map(|file| (file.path.clone(), file))
+                .collect();
+            for path in &untracked {
+                match by_path.get_mut(path) {
+                    // Tracked at the base and removed from the index, but still
+                    // present untracked in the working tree: both ends have it.
+                    Some(file) if file.status != ChangedFileStatus::Added => {
+                        file.status = ChangedFileStatus::Modified;
+                    }
+                    Some(_) => {}
+                    None => {
+                        by_path.insert(
+                            path.clone(),
+                            ChangedFile {
+                                path: path.clone(),
+                                status: ChangedFileStatus::Added,
+                                is_symlink_at_base: false,
+                            },
+                        );
+                    }
+                }
+            }
+            files.extend(by_path.into_values());
         }
         files.sort();
         files.dedup();
@@ -1178,10 +1213,15 @@ impl GitRepo {
             "",
         ) {
             Ok(output) => output,
-            Err(Error::Git(message, _))
+            Err(Error::Git(message, backtrace))
                 if message.contains("no merge base") || message.trim().is_empty() =>
             {
-                return Err(Error::UnableToResolveRef);
+                let message = if message.trim().is_empty() {
+                    "no merge base found".to_owned()
+                } else {
+                    message
+                };
+                return Err(Error::Git(message, backtrace));
             }
             Err(e) => return Err(e),
         };
@@ -1192,18 +1232,21 @@ impl GitRepo {
             .map(str::to_owned)
             .collect();
         if bases.is_empty() {
-            return Err(Error::UnableToResolveRef);
+            return Err(Error::Git(
+                "no merge base found".to_owned(),
+                Backtrace::capture(),
+            ));
         }
         Ok(bases)
     }
 
-    fn add_changed_files_from_raw_diff(
+    fn changed_files_from_raw_diff(
         &self,
-        files: &mut Vec<ChangedFile>,
         turbo_root: &AbsoluteSystemPath,
         stdout: Vec<u8>,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<ChangedFile>, Error> {
         let stdout = String::from_utf8_lossy(&stdout);
+        let mut files = Vec::new();
         let mut entries = stdout.split('\0').filter(|entry| !entry.is_empty());
         while let Some(meta) = entries.next() {
             let Some(path) = entries.next() else {
@@ -1222,26 +1265,21 @@ impl GitRepo {
                 is_symlink_at_base: meta.starts_with(":120000 "),
             });
         }
-        Ok(())
+        Ok(files)
     }
 
-    fn add_untracked_files(
+    fn changed_paths_from_stdout(
         &self,
-        files: &mut Vec<ChangedFile>,
         turbo_root: &AbsoluteSystemPath,
         stdout: Vec<u8>,
-    ) -> Result<(), Error> {
+    ) -> Result<BTreeSet<AnchoredSystemPathBuf>, Error> {
         let stdout = String::from_utf8_lossy(&stdout);
+        let mut paths = BTreeSet::new();
         for path in stdout.split('\0').filter(|entry| !entry.is_empty()) {
             let path = RelativeUnixPath::new(path)?;
-            let path = self.reanchor_path_from_git_root_to_turbo_root(turbo_root, path)?;
-            files.push(ChangedFile {
-                path,
-                status: ChangedFileStatus::Added,
-                is_symlink_at_base: false,
-            });
+            paths.insert(self.reanchor_path_from_git_root_to_turbo_root(turbo_root, path)?);
         }
-        Ok(())
+        Ok(paths)
     }
 
     pub fn execute_git_command(&self, args: &[&str], pathspec: &str) -> Result<Vec<u8>, Error> {
@@ -3655,6 +3693,70 @@ mod tests {
                 ("gone.txt".to_string(), (ChangedFileStatus::Deleted, true)),
                 ("new.txt".to_string(), (ChangedFileStatus::Added, false)),
             ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn changed_files_with_status_keeps_untracked_addition_removed_from_index() -> Result<(), Error>
+    {
+        let (repo_root, repo_path) = setup_repository(Some("main"))?;
+        fs::write(repo_path.join("keep.txt"), "old")?;
+        run_git(&repo_path, &["add", "."]);
+        run_git(&repo_path, &["commit", "-m", "base"]);
+        run_git(&repo_path, &["checkout", "-b", "work"]);
+        fs::write(repo_path.join("new.txt"), "new")?;
+        run_git(&repo_path, &["add", "new.txt"]);
+        run_git(&repo_path, &["commit", "-m", "add"]);
+        run_git(&repo_path, &["rm", "--cached", "new.txt"]);
+
+        let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
+        let scm = SCM::new(&root);
+        let statuses =
+            |from: &str, merge_base: bool| -> Result<BTreeMap<String, ChangedFileStatus>, Error> {
+                let files = scm
+                    .changed_files_with_status(&root, Some(from), None, true, false, merge_base)?
+                    .unwrap();
+                Ok(files
+                    .into_iter()
+                    .map(|f| (f.path.to_string(), f.status))
+                    .collect())
+            };
+        assert_eq!(
+            statuses("main", true)?,
+            BTreeMap::from([("new.txt".to_string(), ChangedFileStatus::Added)])
+        );
+        assert_eq!(
+            statuses("HEAD", false)?,
+            BTreeMap::from([("new.txt".to_string(), ChangedFileStatus::Modified)])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn changed_files_with_status_honors_allow_unknown_objects() -> Result<(), Error> {
+        let (repo_root, repo_path) = setup_repository(Some("main"))?;
+        fs::write(repo_path.join("a.txt"), "a")?;
+        run_git(&repo_path, &["add", "a.txt"]);
+        run_git(&repo_path, &["commit", "-m", "base"]);
+        let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
+        let scm = SCM::new(&root);
+        let missing = "1111111111111111111111111111111111111111";
+
+        let existing = scm
+            .changed_files(&root, Some(missing), None, true, true, true)?
+            .unwrap_err();
+        assert_eq!(existing.from_ref.as_deref(), Some(missing));
+        assert_eq!(existing.to_ref, None);
+
+        let range = scm
+            .changed_files_with_status(&root, Some(missing), None, true, true, true)?
+            .unwrap_err();
+        assert_eq!(range.from_ref.as_deref(), Some(missing));
+        assert_eq!(range.to_ref, None);
+        assert!(
+            scm.changed_files_with_status(&root, Some(missing), None, true, false, true)
+                .is_err()
         );
         Ok(())
     }

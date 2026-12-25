@@ -146,13 +146,14 @@ impl ScmChanges {
         };
         let changes = match queries(base, head, !exact).as_slice() {
             [q] => changed_paths_with_status(scm, root, q).map(change_list),
-            [committed, working] => {
-                changed_paths_with_status(scm, root, committed).and_then(|committed| {
-                    changed_paths_with_status(scm, root, working)
-                        .map(|working| merge_head_changes(committed, working))
-                })
-            }
-            _ => unreachable!("queries returns one or two queries"),
+            [overall, committed, working] => changed_paths_with_status(scm, root, overall)
+                .and_then(|overall| {
+                    changed_paths_with_status(scm, root, committed).and_then(|committed| {
+                        changed_paths_with_status(scm, root, working)
+                            .map(|working| merge_head_changes(overall, committed, working))
+                    })
+                }),
+            _ => unreachable!("queries returns one or three queries"),
         };
         // The changes are against the merge base, and so must be the base's
         // contents: the merge base itself when there is one (`main` may have
@@ -215,9 +216,9 @@ struct Query {
 }
 
 /// The queries of the changes from `base` to `head`: from the merge base of
-/// `base` and HEAD to the working tree; with `head`, from that merge base to
-/// `head`, and from `head` to the working tree. From `base` itself without
-/// `merge_base`.
+/// `base` and HEAD to the working tree; with `head`, that same query plus the
+/// changes from that merge base to `head`, and from `head` to the working
+/// tree. From `base` itself without `merge_base`.
 fn queries(base: Option<&str>, head: Option<&str>, merge_base: bool) -> Vec<Query> {
     let base = base.filter(|b| !b.is_empty()).map(str::to_owned);
     match head {
@@ -227,20 +228,29 @@ fn queries(base: Option<&str>, head: Option<&str>, merge_base: bool) -> Vec<Quer
             uncommitted: true,
             merge_base,
         }],
-        Some(h) => vec![
-            Query {
-                from: base,
-                to: Some(h.to_owned()),
-                uncommitted: false,
-                merge_base,
-            },
-            Query {
-                from: Some(h.to_owned()),
-                to: None,
-                uncommitted: true,
-                merge_base: false,
-            },
-        ],
+        Some(h) => {
+            let h = h.to_owned();
+            vec![
+                Query {
+                    from: base.clone(),
+                    to: None,
+                    uncommitted: true,
+                    merge_base,
+                },
+                Query {
+                    from: base,
+                    to: Some(h.clone()),
+                    uncommitted: false,
+                    merge_base,
+                },
+                Query {
+                    from: Some(h),
+                    to: None,
+                    uncommitted: true,
+                    merge_base: false,
+                },
+            ]
+        }
     }
 }
 
@@ -317,22 +327,31 @@ fn change_list(files: Vec<ChangedFile>) -> ChangeList {
     }
 }
 
-/// The changes of `--head`: the committed query's files from the base to
-/// `head`, and the working-tree query's files from `head` to the working tree.
-/// A path in both is judged by whether it exists at the base and in the working
-/// tree; a path deleted at `head` and present again in the working tree is
-/// modified, and one added at `head` and gone from the working tree is not a
-/// change.
-fn merge_head_changes(committed: Vec<ChangedFile>, working: Vec<ChangedFile>) -> ChangeList {
-    let merged = {
+/// The changes of `--head`: the base-to-working-tree query is the final state
+/// of each path against every merge base. The committed and working-tree
+/// queries add paths that differ between `head` and the working tree but are
+/// unchanged between the base and the working tree. A path in both is judged
+/// by whether it exists at the base and in the working tree; a path deleted at
+/// `head` and present again in the working tree is modified, and one added at
+/// `head` and gone from the working tree is not a change.
+fn merge_head_changes(
+    overall: Vec<ChangedFile>,
+    committed: Vec<ChangedFile>,
+    working: Vec<ChangedFile>,
+) -> ChangeList {
+    let extra = {
+        let overall_paths: BTreeSet<&str> = overall.iter().map(|f| f.path.as_str()).collect();
         let working_by_path: BTreeMap<&str, &ChangedFile> =
             working.iter().map(|f| (f.path.as_str(), f)).collect();
         let mut in_committed = BTreeSet::new();
-        let mut merged = Vec::with_capacity(committed.len() + working.len());
+        let mut extra = Vec::new();
         for f in &committed {
             in_committed.insert(f.path.as_str());
+            if overall_paths.contains(f.path.as_str()) {
+                continue;
+            }
             let Some(w) = working_by_path.get(f.path.as_str()) else {
-                merged.push(f.clone());
+                extra.push(f.clone());
                 continue;
             };
             let base_present = f.status != ChangedFileStatus::Added;
@@ -343,19 +362,21 @@ fn merge_head_changes(committed: Vec<ChangedFile>, working: Vec<ChangedFile>) ->
                 (true, false) => ChangedFileStatus::Deleted,
                 (false, false) => continue,
             };
-            merged.push(ChangedFile {
+            extra.push(ChangedFile {
                 path: f.path.clone(),
                 status,
                 is_symlink_at_base: f.is_symlink_at_base,
             });
         }
         for w in &working {
-            if !in_committed.contains(w.path.as_str()) {
-                merged.push(w.clone());
+            if !in_committed.contains(w.path.as_str()) && !overall_paths.contains(w.path.as_str()) {
+                extra.push(w.clone());
             }
         }
-        merged
+        extra
     };
+    let mut merged = overall;
+    merged.extend(extra);
     change_list(merged)
 }
 
@@ -832,6 +853,75 @@ mod tests {
         assert!(a.is_empty(), "{a:?}");
         assert_eq!(a, b, "own diff (left) vs turbo's SCM (right)");
         assert_eq!(la, lb, "links at the base");
+    }
+
+    /// `--head HEAD`: a file added at head, then removed from the index while
+    /// still in the working tree, remains an addition.
+    #[test]
+    fn head_keeps_an_untracked_addition_after_staged_removal() {
+        let d = change_repo(&[("src/keep.js", "module.exports = 1;\n")]);
+        let r = std::fs::canonicalize(d.path()).unwrap();
+        git(&r, &["checkout", "-qb", "work"]);
+        write(&r, "src/new.js", "module.exports = 2;\n");
+        git(&r, &["add", "-A"]);
+        git(&r, &["commit", "-qm", "add new"]);
+        git(&r, &["rm", "--cached", "-q", "src/new.js"]);
+
+        let (a, la) = ours(&r, "main");
+        assert!(
+            a.contains(&("added".to_owned(), "src/new.js".to_owned())),
+            "{a:?}"
+        );
+        let (b, lb) = theirs(&r, "main", Some("HEAD"));
+        assert_eq!(a, b, "own diff (left) vs turbo's SCM + head (right)");
+        assert_eq!(la, lb, "links at the base");
+        let (c, lc) = theirs(&r, "main", None);
+        assert_eq!(a, c, "own diff (left) vs turbo's SCM (right)");
+        assert_eq!(la, lc, "links at the base");
+    }
+
+    /// `--head HEAD`: with two merge bases, a path deleted in the working tree
+    /// stays deleted when head matches it in one merge base.
+    #[test]
+    fn head_keeps_a_deletion_from_an_unchanged_merge_base() {
+        let d = tempfile::tempdir().unwrap();
+        let r = std::fs::canonicalize(d.path()).unwrap();
+        git(&r, &["init", "-q"]);
+        write(&r, "base.js", "module.exports = 0;\n");
+        git(&r, &["add", "-A"]);
+        git(&r, &["commit", "-qm", "base"]);
+        git(&r, &["checkout", "-qb", "feature"]);
+        write(&r, "x.js", "module.exports = 1;\n");
+        git(&r, &["add", "-A"]);
+        git(&r, &["commit", "-qm", "feature: x"]);
+        let f1 = head_sha(&r);
+        git(&r, &["checkout", "-q", "main"]);
+        write(&r, "m.js", "module.exports = 2;\n");
+        git(&r, &["add", "-A"]);
+        git(&r, &["commit", "-qm", "main: m"]);
+        let m1 = head_sha(&r);
+        git(
+            &r,
+            &["merge", "-q", "--no-ff", "-m", "main merges feature", &f1],
+        );
+        git(&r, &["checkout", "-q", "feature"]);
+        git(
+            &r,
+            &["merge", "-q", "--no-ff", "-m", "feature merges main", &m1],
+        );
+        std::fs::remove_file(r.join("x.js")).unwrap();
+
+        let (a, la) = ours(&r, "main");
+        assert!(
+            a.contains(&("deleted".to_owned(), "x.js".to_owned())),
+            "{a:?}"
+        );
+        let (b, lb) = theirs(&r, "main", Some("HEAD"));
+        assert_eq!(a, b, "own diff (left) vs turbo's SCM + head (right)");
+        assert_eq!(la, lb, "links at the base");
+        let (c, lc) = theirs(&r, "main", None);
+        assert_eq!(a, c, "own diff (left) vs turbo's SCM (right)");
+        assert_eq!(la, lc, "links at the base");
     }
 
     /// A small repository on `main`: one commit.
