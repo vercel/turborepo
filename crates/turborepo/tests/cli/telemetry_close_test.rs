@@ -4,7 +4,7 @@ use std::{fs, net::TcpListener, path::Path};
 
 use serde_json::Value;
 
-use crate::common::turbo_command;
+use crate::common::{setup, turbo_command};
 
 /// Variables that would let `maintain_agent_guidance` write a file into the
 /// fixture repository before the command runs.
@@ -212,6 +212,86 @@ fn telemetry_closes_when_boundaries_context_fails() {
         run.stdout
     );
     assert!(has_command_call(&run, "boundaries"), "{}", run.stdout);
+}
+
+#[cfg(unix)]
+#[test]
+fn telemetry_closes_after_trace_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    setup::copy_fixture("trace_jest", dir.path()).unwrap();
+    setup::setup_git(dir.path()).unwrap();
+    let run = run_with_telemetry(
+        dir.path(),
+        &[
+            "trace",
+            "affected",
+            "--changed",
+            "packages/app/src/greet.js",
+        ],
+        &[("TURBO_EXPERIMENTAL_TRACE", "1")],
+    );
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(
+        run.stdout
+            .lines()
+            .any(|line| line == "packages/app/test/greet.test.js"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "trace"), "{}", run.stdout);
+}
+
+#[test]
+fn telemetry_closes_when_trace_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("turbo.json"), "{}").unwrap();
+    let run = run_with_telemetry(
+        dir.path(),
+        &["trace"],
+        &[
+            ("TURBO_EXPERIMENTAL_TRACE", "1"),
+            ("TURBO_CONCURRENCY", "invalid"),
+        ],
+    );
+
+    assert_eq!(run.status, Some(1), "{}", run.stdout);
+    assert!(
+        run.stderr.contains("Invalid value for"),
+        "expected run option error, got: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stderr.contains("turbo trace affected"),
+        "command ran after context failed: {}",
+        run.stderr
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "trace"), "{}", run.stdout);
 }
 
 #[test]
