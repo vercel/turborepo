@@ -67,7 +67,7 @@ use std::{
 use super::{Asked, Budget, Callee, Cond, Export, FUEL, Kind, Module, Oracle, Prop, Step, Taint};
 use crate::{
     Dialect,
-    extract::exports::{self as ex, Names, scan_shape},
+    extract::exports::{self as ex, Names, scan_tokens},
 };
 
 /// The tag of the fact string.
@@ -1166,7 +1166,8 @@ pub fn has_this(src: &[u8]) -> bool {
 /// module its rows. `None` for a file with nothing to say (a file that is not
 /// valid UTF-8).
 pub fn fact(path: &Path, src: &[u8]) -> Option<String> {
-    let shape = scan_shape(src, Dialect::from_path(path));
+    let mut shape = scan_tokens(src, Dialect::from_path(path));
+    let mut parsed = false;
     let has_this = || has_this(src);
     let mut flags = Flags::default();
     let rows = if shape.understood && shape.module_syntax {
@@ -1174,12 +1175,25 @@ pub fn fact(path: &Path, src: &[u8]) -> Option<String> {
         if src.len() > MAX_PARSED {
             flags.reads_this = has_this();
             Err("a file too large to parse at every trace")
-        } else if !shape.mocked.is_empty() {
-            // A mock call names `jest` or `vi`: the parse would end with this answer.
+        } else if !crate::flow::shallow_enough(src, Dialect::from_path(path)) {
             flags.reads_this = has_this();
-            Err("test-runner mocks")
+            Err("syntax too deep to parse")
         } else {
-            match Module::read(&path.to_string_lossy(), text, false) {
+            match Module::read_with_record(
+                &path.to_string_lossy(),
+                text,
+                false,
+                |parsed_file, semantic| {
+                    shape.add_declarations(text, parsed_file, semantic);
+                    parsed = true;
+                },
+            ) {
+                // Retain the import names for unmocked modules, but do not use
+                // definition-level facts from a file that installs mocks.
+                _ if !shape.mocked.is_empty() => {
+                    flags.reads_this = has_this();
+                    Err("test-runner mocks")
+                }
                 Ok(m) => {
                     flags.es_module = true;
                     flags.reads_this = m.reads_this();
@@ -1196,6 +1210,9 @@ pub fn fact(path: &Path, src: &[u8]) -> Option<String> {
         flags.reads_this = has_this();
         Ok(Rows::default())
     };
+    shape.finish();
+    shape.exports_open |= !parsed;
+    shape.uses_all |= shape.module_syntax && !parsed;
     Some(encode(&shape, rows.as_ref().map_err(|e| *e), flags))
 }
 

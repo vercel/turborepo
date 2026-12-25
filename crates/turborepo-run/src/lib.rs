@@ -66,6 +66,7 @@ use turborepo_run_summary::{
     SummaryConfig,
 };
 use turborepo_scm::{RepoGitIndex, SCM};
+use turborepo_scope::Selection;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
 use turborepo_task_access::TaskAccess;
@@ -1421,12 +1422,15 @@ impl turborepo_query_api::QueryRun for Run {
         >,
         turborepo_query_api::AffectedPackagesError,
     > {
-        let mut opts = self.execution.opts.as_ref().clone();
-        opts.scope_opts.affected_range = Some((base, head));
+        let selection = Selection::from_scope_opts(
+            &self.execution.opts.scope_opts,
+            self.execution.filter_selectors.clone(),
+        )
+        .with_affected_range(Some((base, head)));
         builder::RunBuilder::calculate_filtered_packages(
             self.repo_root(),
-            &opts,
-            &self.execution.filter_selectors,
+            &self.execution.opts,
+            &selection,
             self.pkg_dep_graph(),
             self.scm(),
             self.root_turbo_json(),

@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 
 use crate::{
+    bootstrap::javascript::ResolvedJavaScript,
     repo_files::RepoFiles,
     toolchain::{
         self, DiscoveredPackageScopes, DiscoveredScopeKind, ProbeEnv, RepositoryContributor,
@@ -304,6 +305,23 @@ impl RootObservation {
         (Option<crate::package_json::PackageJson>, ContributorPlan),
         crate::package_json::Error,
     > {
+        self.into_graph_parts_with_javascript()
+            .map(|(javascript, _, plan)| (javascript, plan))
+    }
+
+    /// Like [`Self::into_graph_parts`], retaining the JavaScript resolution
+    /// already performed for this root so graph construction passes it on
+    /// instead of resolving again.
+    pub fn into_graph_parts_with_javascript(
+        self,
+    ) -> Result<
+        (
+            Option<crate::package_json::PackageJson>,
+            Option<ResolvedJavaScript>,
+            ContributorPlan,
+        ),
+        crate::package_json::Error,
+    > {
         if self.plan.native_workspaces.is_empty()
             && let Some(error) = self.missing_javascript
         {
@@ -314,12 +332,17 @@ impl RootObservation {
         // JavaScript graph participant (and require a JS package manager) for an
         // otherwise native-only root.
         let has_native_workspace = !self.plan.native_workspaces.is_empty();
-        Ok((
-            self.javascript
-                .filter(|workspace| !has_native_workspace || workspace.participates_in_graph())
-                .map(|workspace| workspace.into_root().package_json),
-            self.plan,
-        ))
+        let workspace = self
+            .javascript
+            .filter(|workspace| !has_native_workspace || workspace.participates_in_graph());
+        let (package_json, resolved) = match workspace {
+            Some(workspace) => {
+                let (root, resolved) = workspace.into_root_and_resolution();
+                (Some(root.package_json), resolved)
+            }
+            None => (None, None),
+        };
+        Ok((package_json, resolved, self.plan))
     }
 }
 

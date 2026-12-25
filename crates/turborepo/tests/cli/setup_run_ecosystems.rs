@@ -32,8 +32,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use turborepo_build_info::TurboState;
 use turborepo_setup::test_support::{LoopbackServer, OwnedSetupFixture};
-use turborepo_shim::TurboState;
 
 /// Language tools a managed run must never take from the host PATH.
 const HOST_TOOLS: &[&str] = &[

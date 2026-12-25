@@ -13,9 +13,8 @@ use tracing::debug;
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES, read_regular_file_bounded,
 };
+use turborepo_build_info::TurboState;
 use turborepo_repository::package_json::PackageJson;
-
-use crate::TurboState;
 
 /// Structure that holds information on an existing local turbo install
 #[derive(Debug)]

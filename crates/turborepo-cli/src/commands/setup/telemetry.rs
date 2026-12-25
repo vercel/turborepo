@@ -216,8 +216,8 @@ pub(super) fn record(
         // The standard root event, without argument tracking.
         let root = GenericEventBuilder::new();
         root.track_start();
-        root.track_platform(turborepo_shim::TurboState::platform_name());
-        root.track_version(turborepo_shim::TurboState::version());
+        root.track_platform(turborepo_build_info::TurboState::platform_name());
+        root.track_version(turborepo_build_info::TurboState::version());
         root.track_ai_agent(turborepo_ai_agents::get_agent());
         let event = CommandEventBuilder::new("setup").with_parent(&root);
         event.track_call();

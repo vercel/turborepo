@@ -12,33 +12,20 @@ use turborepo_repository::{
     repo_files::RepoFiles,
 };
 use turborepo_scm::SCM;
-use turborepo_scope::{
-    GitChangeDetector, ScopeChangeDetector, TargetSelector, filter::ResolutionError,
-};
+use turborepo_scope::{GitChangeDetector, ScopeChangeDetector, Selection, filter::ResolutionError};
 use turborepo_turbo_json::TurboJson;
 use turborepo_types::{FilterMode, ScopeOpts};
 
 pub fn change_detector<'a>(
     opts: &'a ScopeOpts,
+    selection: &Selection,
     turbo_root: &'a AbsoluteSystemPath,
     pkg_graph: &'a PackageGraph,
     scm: &'a SCM,
     root_turbo_json: &'a TurboJson,
     repo_files: &RepoFiles,
 ) -> Result<ScopeChangeDetector<'a>, ResolutionError> {
-    // With `globalConfiguration`, `global.inputs` are task inputs only for an
-    // affected-range request that opted into task-input matching; package-level
-    // queries keep the legacy all-packages behavior even when `filterUsingTasks`
-    // is on. Without this, that early return skips lockfile and root-dependency
-    // resolution, and tasks that exclude the global input still need those
-    // changes.
-    let task_level_inputs =
-        opts.affected_range.is_some() && root_turbo_json.future_flags.affected_using_task_inputs;
-    let root_global_deps = if task_level_inputs {
-        root_turbo_json.global_deps_for_hash()
-    } else {
-        root_turbo_json.global_deps.as_slice()
-    };
+    let root_global_deps = root_global_deps(selection, root_turbo_json);
     let global_deps = opts
         .global_deps
         .iter()
@@ -58,6 +45,22 @@ pub fn change_detector<'a>(
     .map_err(ResolutionError::GlobalDependenciesGlob)
 }
 
+fn root_global_deps<'a>(selection: &Selection, root_turbo_json: &'a TurboJson) -> &'a [String] {
+    // With `globalConfiguration`, `global.inputs` are task inputs only for an
+    // affected-range request that opted into task-input matching; package-level
+    // queries keep the legacy all-packages behavior even when `filterUsingTasks`
+    // is on. Without this, that early return skips lockfile and root-dependency
+    // resolution, and tasks that exclude the global input still need those
+    // changes.
+    let task_level_inputs = selection.affected_range().is_some()
+        && root_turbo_json.future_flags.affected_using_task_inputs;
+    if task_level_inputs {
+        root_turbo_json.global_deps_for_hash()
+    } else {
+        root_turbo_json.global_deps.as_slice()
+    }
+}
+
 /// A local, uncommitted setup lock does not opt change detection into managed
 /// mode. Reading HEAD also keeps a working-tree deletion globally affected.
 pub(crate) fn has_committed_setup_lock(
@@ -72,17 +75,46 @@ pub(crate) fn has_committed_setup_lock(
 }
 
 pub fn resolve_packages_with_change_detector<T: GitChangeDetector>(
-    opts: &ScopeOpts,
-    selectors: &[TargetSelector],
+    selection: &Selection,
     turbo_root: &AbsoluteSystemPath,
     pkg_graph: &PackageGraph,
     change_detector: T,
 ) -> Result<(HashMap<PackageName, PackageInclusionReason>, FilterMode), ResolutionError> {
     turborepo_scope::resolve_packages_with_change_detector(
-        opts,
-        selectors,
+        selection,
         turbo_root,
         pkg_graph,
         change_detector,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use turborepo_turbo_json::{FutureFlags, TurboJson};
+
+    use super::*;
+
+    #[test]
+    fn change_detector_reads_affected_policy_from_selection() {
+        let mut root_turbo_json = TurboJson::default();
+        root_turbo_json.global_deps = vec!["tsconfig.json".to_string()];
+        root_turbo_json.future_flags = FutureFlags {
+            affected_using_task_inputs: true,
+            global_configuration: true,
+            ..Default::default()
+        };
+        let affected =
+            Selection::default().with_affected_range(Some((Some("main".to_string()), None)));
+
+        assert_eq!(
+            root_global_deps(&affected, &root_turbo_json),
+            &[] as &[String],
+            "task-input matching excludes global inputs from the global hash"
+        );
+        assert_eq!(
+            root_global_deps(&Selection::default(), &root_turbo_json),
+            ["tsconfig.json"],
+            "a selection without an affected range keeps package-level globals"
+        );
+    }
 }

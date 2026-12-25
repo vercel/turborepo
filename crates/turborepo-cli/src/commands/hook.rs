@@ -1099,8 +1099,16 @@ mod tests {
         let session = store.begin_setup(&root, Reuse::Sealed).unwrap();
         let stage = |_: &Tool, tree: &Path| {
             fs::create_dir_all(tree.join("bin"))?;
-            fs::write(tree.join("bin/node"), "#!/bin/sh\n")?;
-            fs::set_permissions(tree.join("bin/node"), fs::Permissions::from_mode(0o755))?;
+            {
+                let node = tree.join("bin/node");
+                let stub = tempfile::Builder::new()
+                    .prefix("node")
+                    .tempfile_in(tree.join("bin"))?
+                    .into_temp_path();
+                fs::write(&stub, b"#!/bin/sh\n")?;
+                fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+                stub.persist(&node).map_err(|error| error.error)?;
+            }
             Ok(())
         };
         // Installed but never recorded, for example by an interrupted setup.

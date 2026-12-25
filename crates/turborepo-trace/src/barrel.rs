@@ -53,7 +53,6 @@ use turborepo_trace_graph::{
     },
 };
 use turborepo_trace_lang_js::{
-    Dialect,
     extract::exports::{self as ex, Names, scan_shape},
     symbols::{
         self, Alone, Callee, Oracle, Prop, Step,
@@ -821,11 +820,13 @@ impl<'a> DiskSource<'a> {
         let Ok(src) = std::fs::read_to_string(self.root.join(target)) else {
             return false;
         };
-        let shape = scan_shape(src.as_bytes(), Dialect::from_path(Path::new(target)));
+        let Some((shape, names)) = scan_shape(target, &src) else {
+            return false;
+        };
         if !shape.understood || !shape.module_syntax {
             return false;
         }
-        if clean_exports(target, &src).is_some_and(|names| names.iter().any(|n| n == name)) {
+        if names.iter().any(|n| n == name) {
             return true;
         }
         // `export *` hands on every name but `default`.
@@ -1334,65 +1335,14 @@ fn shape_of(fact: &Fact<'_>, specs: &[(u32, String)]) -> Shape {
 /// Whether `src` parses as `path` without syntax or early errors.
 #[cfg(test)]
 fn parses_cleanly(path: &str, src: &str) -> bool {
-    clean_exports(path, src).is_some()
-}
-
-/// The names `src` exports at run time (types left out; `default` for the
-/// default export; sorted) when it parses as `path` without syntax or early
-/// errors, else `None`.
-fn clean_exports(path: &str, src: &str) -> Option<Vec<String>> {
-    let Ok(st) = oxc_span::SourceType::from_path(path) else {
-        return None;
-    };
-    let alloc = oxc_allocator::Allocator::default();
-    let ret = oxc_parser::Parser::new(&alloc, src, st).parse();
-    if ret.fatal_error || !ret.diagnostics.is_empty() || ret.is_flow_language {
-        return None;
-    }
-    // oxc skips the duplicate-export check for TypeScript (`export type A` next to
-    // `export const A` is fine there); transpilers reject duplicate value
-    // exports. Any duplicate non-type export name (TS overloads included,
-    // conservatively) disqualifies.
-    let r = &ret.module_record;
-    let mut seen = std::collections::HashSet::new();
-    for e in r
-        .local_export_entries
-        .iter()
-        .chain(r.indirect_export_entries.iter())
-        .chain(r.star_export_entries.iter())
-    {
-        if e.is_type {
-            continue;
-        }
-        let name = if e.export_name.is_default() {
-            "default"
-        } else if let Some(sp) = e.export_name.span() {
-            src.get(sp.start as usize..sp.end as usize)
-                .unwrap_or("")
-                .trim_matches(|c| c == '"' || c == '\'')
-        } else {
-            continue;
-        };
-        if !seen.insert(name) {
-            return None;
-        }
-    }
-    let sem = oxc_semantic::SemanticBuilder::new()
-        .with_check_syntax_error(true)
-        .build(&ret.program);
-    if !sem.diagnostics.is_empty() || symbols::import_redeclared(sem.semantic.scoping()) {
-        return None;
-    }
-    let mut names: Vec<String> = seen.into_iter().map(str::to_owned).collect();
-    names.sort_unstable();
-    Some(names)
+    scan_shape(path, src).is_some()
 }
 
 /// Why a version of a modified file is not skippable, or its shape facts
 /// (`side_effect_free` says whether its top level runs code) and what linking
 /// asks of it and of the modules it imports ([`links`]).
 fn check_version<'s>(path: &str, src: &'s str) -> Result<(ex::Shape<'s>, Links), &'static str> {
-    let s = scan_shape(src.as_bytes(), Dialect::from_path(Path::new(path)));
+    let (s, exports) = scan_shape(path, src).ok_or("parse errors")?;
     if !s.understood {
         return Err("not understood");
     }
@@ -1402,9 +1352,6 @@ fn check_version<'s>(path: &str, src: &'s str) -> Result<(ex::Shape<'s>, Links),
     if s.exports_open {
         return Err("exports not fully known");
     }
-    let Some(exports) = clean_exports(path, src) else {
-        return Err("parse errors");
-    };
     let links = links(&s, exports);
     Ok((s, links))
 }

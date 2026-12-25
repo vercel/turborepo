@@ -520,6 +520,9 @@ struct Eval<'g> {
     vars: Vec<String>,
     /// One of them is declared in the hints file.
     declared: bool,
+    /// An environment value had no bounded value: a bare variable nothing
+    /// assigns or declares, or an assignment that could not be evaluated.
+    open_env: bool,
     /// The value of a variable already evaluated, by depth: files that share an
     /// acyclic chain of assignments would otherwise expand it once per path
     /// through the chain.
@@ -570,6 +573,40 @@ impl<'g> Eval<'g> {
             }
         }
         Ok(out)
+    }
+
+    /// Keep successful paths even if another branch calls an unknown function.
+    /// Only whole paths are independent: an unknown part of a nested expression
+    /// must still fail that expression rather than produce a partial path.
+    fn read_alts(&mut self, alts: &[EnvAlt], cx: Cx<'_>) -> (Vec<Conc>, Result<(), String>) {
+        let mut out = Vec::new();
+        let mut status = Ok(());
+        for alt in alts {
+            match self.alts(std::slice::from_ref(alt), cx, 0) {
+                Ok(values) => {
+                    for value in values {
+                        if out.contains(&value) {
+                            continue;
+                        }
+                        if out.len() >= MAX_VALUES {
+                            self.open_env = true;
+                            return (out, Err("too many alternatives".to_owned()));
+                        }
+                        out.push(value);
+                    }
+                }
+                Err(e) => {
+                    if self.steps > MAX_STEPS {
+                        self.open_env = true;
+                        return (out, Err(e));
+                    }
+                    if status.is_ok() {
+                        status = Err(e);
+                    }
+                }
+            }
+        }
+        (out, status)
     }
 
     fn term(
@@ -638,7 +675,10 @@ impl<'g> Eval<'g> {
                                 bare: None,
                                 ext_head: false,
                             }),
-                            Err(e) => return Err(e),
+                            Err(e) => {
+                                self.open_env = true;
+                                return Err(e);
+                            }
                         }
                     }
                     vals
@@ -2137,6 +2177,7 @@ impl Graph {
                 sites: Vec::new(),
                 vars: Vec::new(),
                 declared: false,
+                open_env: false,
                 memo: HashMap::new(),
                 steps: 0,
                 cuts: 0,
@@ -2154,7 +2195,11 @@ impl Graph {
                 if walked_buf.is_none() {
                     return Err("the snapshot has no file list".to_owned());
                 }
-                let concs = ev.alts(&u.value.alts, cx, 0)?;
+                let (concs, status) = if module {
+                    (ev.alts(&u.value.alts, cx, 0)?, Ok(()))
+                } else {
+                    ev.read_alts(&u.value.alts, cx)
+                };
                 if module
                     && !ev.declared
                     && !concs.is_empty()
@@ -2166,23 +2211,20 @@ impl Graph {
                     ));
                 }
                 // Check each alternative independently. A fallback or a known value
-                // for X cannot bound Y in `read(process.env.X ?? process.env.Y)`.
-                if !module
-                    && let Some(name) =
-                        concs
-                            .iter()
-                            .filter_map(|c| c.bare.as_deref())
-                            .find(|&name| {
-                                !declared.contains_key(name)
-                                    && !task_sets.contains_key(name)
-                                    && sets.get(name).is_none_or(|v| v.iter().all(|s| s.candidate))
-                            })
-                {
-                    return Err(format!(
-                        "the repository never assigns {name}: the path could name any file"
-                    ));
-                }
+                // for X cannot bound Y in `read(process.env.X ?? process.env.Y)`,
+                // and the known alternatives still name dependencies.
+                let mut unbound: Option<String> = None;
                 for c in &concs {
+                    if !module
+                        && let Some(name) = c.bare.as_deref()
+                        && !declared.contains_key(name)
+                        && !task_sets.contains_key(name)
+                        && sets.get(name).is_none_or(|v| v.iter().all(|s| s.candidate))
+                    {
+                        ev.open_env = true;
+                        unbound.get_or_insert_with(|| name.to_owned());
+                        continue;
+                    }
                     for target in self.env_targets(c, module, &walked, &mut truncated)? {
                         if report.is_some() {
                             values.push(format!("{target:?}"));
@@ -2190,6 +2232,12 @@ impl Graph {
                         let (node, kind) = (u.node, u.kind);
                         self.env_resolve(&walked, &names, node, kind, u.from, target, &mut res)?;
                     }
+                }
+                status?;
+                if let Some(name) = unbound {
+                    return Err(format!(
+                        "the repository never assigns {name}: the path could name any file"
+                    ));
                 }
                 Ok(())
             })();
@@ -2302,7 +2350,7 @@ impl Graph {
                 // value. Keep its record and add the unresolved read separately.
                 Err(reason)
                     if !module
-                        && !ev.vars.is_empty()
+                        && ev.open_env
                         && (shared || !env_fed(&u.value.alts, cx, &helpers, self)) =>
                 {
                     patch.add_uncertainty_from(

@@ -4,6 +4,25 @@ use std::time::{Duration, Instant};
 
 use super::*;
 
+fn scan_shape(src: &[u8], dialect: Dialect) -> Shape<'_> {
+    let path = match dialect {
+        Dialect::TS => "a.ts",
+        Dialect::TSX => "a.tsx",
+        Dialect::JSX => "a.jsx",
+        _ => "a.js",
+    };
+    // Malformed inputs still exercise the conservative lexer fallback.
+    if let Ok(text) = std::str::from_utf8(src)
+        && let Some((shape, _)) = super::scan_shape(path, text)
+    {
+        return shape;
+    }
+    let mut shape = scan_tokens(src, dialect);
+    shape.finish();
+    shape.exports_open = true;
+    shape
+}
+
 fn ts(src: &str) -> Shape<'_> {
     scan_shape(src.as_bytes(), Dialect::TS)
 }
@@ -80,11 +99,58 @@ fn namespace_with_static_members() {
 }
 
 #[test]
+fn literal_namespace_keys_use_the_same_names_as_dot_access() {
+    let s = ts("import * as ns from './x'; ns['a']; ns?.[`b`]; ns.a;");
+    assert_eq!(use_of(&s, "./x"), names(&["a", "b"]));
+}
+
+#[test]
+fn inherited_object_prototype_members_use_everything() {
+    for src in [
+        "import * as ns from './x'; ns.valueOf;",
+        "import * as ns from './x'; ns['valueOf'];",
+        "import * as ns from './x'; ns.valueOf();",
+        "import * as ns from './x'; ns['valueOf']();",
+        "import * as ns from './x'; ns.hasOwnProperty('a');",
+        "import * as ns from './x'; ns['hasOwnProperty']('a');",
+        "import * as ns from './x'; ns.valueOf?.();",
+        "import * as ns from './x'; ns?.['valueOf']();",
+    ] {
+        assert_eq!(use_of(&ts(src), "./x"), Names::All, "{src}");
+    }
+}
+
+#[test]
+fn namespace_members_belong_to_the_imported_binding() {
+    let s = ts("import d, * as ns from './x'; function local(ns: any) { return ns.b; } ns.a(d);");
+    assert_eq!(use_of(&s, "./x"), names(&["a", "default"]));
+    for src in [
+        r"import * as ns from './x'; ns.\u0062;",
+        "import * as ns from './x'; function f() { return eval('ns.b'); }",
+    ] {
+        assert_eq!(use_of(&ts(src), "./x"), Names::All, "{src}");
+    }
+}
+
+#[test]
+fn module_loads_keep_source_order_across_declaration_kinds() {
+    let src = "import './a'; export import m = require('./b'); export { type T, c } from './c'; \
+               export type * from './t'; import './d';";
+    let s = ts(src);
+    assert_eq!(s.executes, ["./a", "./b", "./c", "./d"]);
+    assert_eq!(use_of(&s, "./b"), Names::All);
+    assert_eq!(s.uses[1].start as usize, src.find("import m").unwrap());
+}
+
+#[test]
 fn namespace_used_as_value_uses_everything() {
     for src in [
         "import * as ns from './x';\nf(ns);\n",
         "import * as ns from './x';\nconst { a } = ns;\n",
-        "import * as ns from './x';\nns['a'];\n",
+        "import * as ns from './x';\nns[key];\n",
+        "import * as ns from './x';\nns[`a${key}`];\n",
+        "import * as ns from './x';\nns[/a/];\n",
+        r"import * as ns from './x'; ns['\u0061'];",
         "import * as ns from './x';\nexport { ns };\n",
         "import * as ns from './x';\ntype T = typeof ns;\n",
         "import d, * as ns from './x';\nconsole.log(ns);\n",
@@ -116,6 +182,16 @@ fn import_equals_require_uses_everything() {
 }
 
 #[test]
+fn escaped_require_members_do_not_narrow_to_the_raw_spelling() {
+    for src in [
+        r"require('./x').\u0062;",
+        r"const { \u0062: b } = require('./x');",
+    ] {
+        assert_eq!(use_of(&js(src), "./x"), Names::All);
+    }
+}
+
+#[test]
 fn require_shapes() {
     let s = js("const { a, b: c, 'd': e } = require('./x');\n");
     assert_eq!(use_of(&s, "./x"), names(&["a", "b", "d"]));
@@ -127,6 +203,13 @@ fn require_shapes() {
     assert_eq!(use_of(&s, "./x"), Names::All);
     let s = js("const f = require('./x').foo;\n");
     assert_eq!(use_of(&s, "./x"), names(&["foo"]));
+    for src in [
+        "const f = require('./x').valueOf;\n",
+        "const f = require('./x')['valueOf'];\n",
+        "const { valueOf } = require('./x');\n",
+    ] {
+        assert_eq!(use_of(&js(src), "./x"), Names::All, "{src}");
+    }
     let s = js("require('./x')['foo'];\n");
     assert_eq!(use_of(&s, "./x"), Names::All);
     let s = js("require('./x')();\n");
@@ -234,7 +317,6 @@ fn open_export_sets() {
         "exports.a = 1;\n",
         "Object.defineProperty(exports, 'a', { value: 1 });\n",
         "export = foo;\n",
-        "export const { a, b } = obj;\n",
         "export * from './x';\n",
     ] {
         assert!(ts(src).exports_open, "{src}");
@@ -242,27 +324,46 @@ fn open_export_sets() {
 }
 
 #[test]
-fn declarator_names_are_cross_checked() {
+fn export_names_use_the_spelling_seen_by_the_runner() {
+    let (_, names) =
+        super::scan_shape("a.ts", r#"const a = 1; export { a as "\u0062" };"#).expect("module");
+    assert_eq!(names, ["b"]);
+    assert!(
+        super::scan_shape("a.ts", r#"export const b = 1; export { b as "\u0062" };"#).is_none()
+    );
+    let (shape, _) =
+        super::scan_shape("a.ts", "import { a } from './dep'; export { a as b };").expect("module");
+    assert_eq!(shape.exports, ["b"]);
+}
+
+#[test]
+fn destructured_bindings_have_local_export_names() {
+    let s = ts("export const { a: local, b, ...rest } = obj;");
+    assert!(!s.exports_open);
+    assert_eq!(s.exports, ["b", "local", "rest"]);
+    assert!(!s.side_effect_free);
+}
+
+#[test]
+fn comparisons_do_not_hide_exported_declarators() {
     // `a < b, c > d` is a comparison, not type arguments: `y` must still be an
     // export.
     let s = ts("export const x = 1 < 2, y = 3 > 2;\n");
     assert!(s.side_effect_free);
-    assert!(s.exports_open || s.exports.contains(&"y"), "{s:?}");
+    assert!(!s.exports_open);
+    assert_eq!(s.exports, ["x", "y"]);
 }
 
 #[test]
 fn unclosed_angle_brackets_are_comparisons() {
-    // Semicolon-free `1 < 2` never closes its `<`, and reading it as a
-    // type-argument list holds the `,` and newline rules back for every
-    // declaration after it, so the scan runs to the end of the file once per
-    // declarator (`ANGLE_LIMIT`). Where such a declarator ends is then not
-    // known: the export set is not complete.
+    // Repeated comparisons must not hide later declarators.
     let src: String = (0..1000)
         .map(|i| format!("export const a{i} = 1 < 2\n"))
         .collect();
     let s = ts(&src);
     assert!(s.understood);
-    assert!(s.exports_open, "{s:?}");
+    assert!(!s.exports_open);
+    assert_eq!(s.exports.len(), 1000);
 
     // A type-argument list that closes still hides its own `,`.
     let s = ts("export const a: Map<string, number> = m, b = 1;\n");
@@ -529,7 +630,7 @@ fn scan_is_linear() {
         "<<<<",
         "((((",
         "export const x = 1 < 2, y = 3 > 2;\n",
-        // Comparisons whose `<` never closes (see `ANGLE_LIMIT`).
+        // Comparisons whose `<` never closes.
         "export const a = 1 < 2\n",
         "export const a = 1 < 2,\n",
     ];
