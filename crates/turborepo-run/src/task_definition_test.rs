@@ -3,18 +3,14 @@ use biome_json_parser::JsonParserOptions;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
 use turbopath::RelativeUnixPath;
-use turborepo_engine::TaskDefinitionFromProcessed;
 use turborepo_errors::{Spanned, json::deserialize_from_json_str};
-use turborepo_turbo_json::{RawTaskDefinition, raw::RawTaskInput};
+use turborepo_turbo_json::{FutureFlags, RawTaskDefinition, TaskConfig, raw::RawTaskInput};
 use turborepo_types::{TaskDefinition, TaskInputs, TaskOutputs};
 
 fn raw_input(value: &str) -> RawTaskInput {
     RawTaskInput::String(turborepo_unescape::UnescapedString::from(value.to_string()))
 }
 
-// This test stays with turborepo-run because it uses TaskDefinition::from_raw
-// which requires turborepo-engine (and turborepo-turbo-json cannot depend on
-// turborepo-engine due to the reverse dependency).
 #[test_case(
         "{}",
         RawTaskDefinition::default(),
@@ -194,8 +190,8 @@ fn test_deserialize_task_definition(
     let raw_task_definition: RawTaskDefinition = deserialized.unwrap();
     assert_eq!(raw_task_definition, expected_raw_task_definition);
 
-    let task_definition =
-        TaskDefinition::from_raw(raw_task_definition, RelativeUnixPath::new("../..").unwrap())?;
+    let task_definition = TaskConfig::from_raw(raw_task_definition, &FutureFlags::default())?
+        .resolve(RelativeUnixPath::new("../..").unwrap())?;
     assert_eq!(task_definition, expected_task_definition);
 
     Ok(())
