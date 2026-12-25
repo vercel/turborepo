@@ -2099,7 +2099,7 @@ mod tests {
             ["packages", "app"].join(std::path::MAIN_SEPARATOR_STR),
         )?;
         let git = SCM::new(&repo_root);
-        let index = git.build_repo_index_eager();
+        let index = git.build_repo_index(usize::MAX);
         let manual = SCM::Manual(crate::FileHashMode::ContentOnly);
         fn keys(hashes: &GitHashes) -> Vec<&str> {
             let mut keys: Vec<&str> = hashes.keys().map(|key| key.as_str()).collect();
