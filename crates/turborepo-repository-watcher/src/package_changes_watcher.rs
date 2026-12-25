@@ -362,7 +362,7 @@ fn classify_changed_files(
     repo_root: &AbsoluteSystemPathBuf,
     repository_ignore: &RepositoryIgnore,
     custom_turbo_json_path: Option<&AbsoluteSystemPathBuf>,
-    change_mapper: &ChangeMapper<'_, GlobalDepsPackageChangeMapper<'_>>,
+    change_mapper: &ChangeMapper<'_, GlobalDepsPackageChangeMapper>,
     watch_spec: &WatchSpec,
     global_inputs: &[String],
 ) -> FileChangeAction {
@@ -461,7 +461,8 @@ fn classify_changed_files(
         );
         let deleted_global_input = matcher.is_ok_and(|matcher| {
             changed_files.iter().any(|path| {
-                matcher.is_match(path.clean().as_str()) && !repo_root.resolve(path).exists()
+                matcher.is_match(path.clean().to_unix().as_str())
+                    && !repo_root.resolve(path).exists()
             })
         });
         if deleted_global_input {
@@ -491,7 +492,7 @@ fn path_is_under_prefix(path: &AnchoredSystemPath, prefix: &str) -> bool {
 }
 
 impl RepoState {
-    fn get_change_mapper(&self) -> Option<ChangeMapper<'_, GlobalDepsPackageChangeMapper<'_>>> {
+    fn get_change_mapper(&self) -> Option<ChangeMapper<'_, GlobalDepsPackageChangeMapper>> {
         // With `watchUsingTaskInputs`, global inputs are each task's inputs, so
         // a global input change must reach the task filter with its changed
         // files rather than rediscovering every package.
