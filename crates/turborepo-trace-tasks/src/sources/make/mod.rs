@@ -57,7 +57,7 @@ use std::{
     },
 };
 
-use turborepo_trace_core::{Observations, UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, Observations, UncertaintyKind, fsx};
 
 use self::{
     eval::{Exp, Glob, Issue, Origin, Var, Vars, has_unknown, pattern_match, subst_stem},
@@ -95,8 +95,8 @@ const MAX_RECIPE_BYTES: usize = 1024 * 1024;
 const MAX_PROBE_COPY_BYTES: usize = 64 * 1024;
 
 /// The makefile GNU make would read in `dir`.
-pub fn find_makefile(dir: &Path) -> Option<PathBuf> {
-    fsx::first_existing(dir, MAKEFILE_NAMES)
+pub fn find_makefile(fs: &Fsx, dir: &Path) -> Option<PathBuf> {
+    fs.first_existing(dir, MAKEFILE_NAMES)
 }
 
 /// One recipe of a target, with what its automatic variables refer to.
@@ -177,8 +177,8 @@ const BUILTIN_RULES: &[(&str, &str, &str)] = &[
 ];
 
 /// Parses `makefile` and resolves its targets.
-pub fn analyze(makefile: &Path) -> Analysis {
-    let db = parse::parse_file(makefile);
+pub fn analyze(fs: &Fsx, makefile: &Path) -> Analysis {
+    let db = parse::parse_file(fs, makefile);
     resolve(db)
 }
 
@@ -449,7 +449,7 @@ impl Analysis {
                 let ok = prereqs.iter().all(|p| {
                     mentions.contains(p)
                         || self.targets.contains_key(p)
-                        || fsx::exists(&fsx::join(&self.db.dir, p))
+                        || self.db.fs.exists(&fsx::join(&self.db.dir, p))
                         || self
                             .implicit(rules, mentions, p, depth + 1, budget)
                             .is_some()
@@ -499,7 +499,7 @@ impl Analysis {
             if !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 continue;
             }
-            let mut e = Exp::new(&self.db.vars, &self.db.dir);
+            let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
             let val = e.var(k);
             if !has_unknown(&val) && e.issues.is_empty() {
                 out.insert(k.clone(), val);
@@ -515,7 +515,7 @@ impl Analysis {
         let mut globs = Vec::new();
         let tvars = self.target_vars(&t.name, &mut issues, &mut globs);
         for r in &t.recipes {
-            let mut e = Exp::new(&self.db.vars, &self.db.dir);
+            let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
             e.push_locals(tvars.clone());
             let mut auto = Vars::new();
             let mut set = |k: &str, v: String| {
@@ -618,7 +618,7 @@ impl Analysis {
                 .get(&tv.name)
                 .cloned()
                 .or_else(|| self.db.vars.get(&tv.name).cloned());
-            let mut e = Exp::new(&self.db.vars, &self.db.dir);
+            let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
             e.push_locals(out.clone());
             let var = match tv.op.as_str() {
                 ":=" | "::=" | ":::=" => Var::simple(e.expand(&tv.rhs)),
@@ -879,7 +879,7 @@ impl TaskSource for MakeSource {
             // memberships of the tasks that use them instead of observations shared by
             // every task of the package.
             turborepo_trace_core::record::pause_listings(|| {
-                let a = analyze(mk);
+                let a = analyze(cx.fs, mk);
                 for name in a.targets.keys() {
                     if let Some(mut t) = a.task(cx.workspace, name) {
                         if walk_incomplete {
@@ -975,6 +975,7 @@ fn find_quietly_status(
     let all = M
         .get_or_init(crate::recognizers::bins::RecMemo::new)
         .get_or(
+            cx.fs,
             (
                 cx.workspace.root.clone(),
                 cx.package.dir.clone(),
@@ -1070,12 +1071,12 @@ impl Recognizer for MakeRun {
                 _ => targets.push(w.to_string()),
             }
         }
-        let default_mk = find_makefile(&dir);
+        let default_mk = find_makefile(cx.fs, &dir);
         let mk = match &file {
             Some(f) => Some(fsx::join(&dir, f)),
             None => default_mk.clone(),
         };
-        let Some(mk) = mk.filter(|m| fsx::is_file(m)) else {
+        let Some(mk) = mk.filter(|m| cx.fs.is_file(m)) else {
             out.uncertain(
                 UncertaintyKind::UnknownCommand,
                 format!("make: no makefile in {}", rel_of(cx.repo_root, &dir)),
@@ -1107,7 +1108,7 @@ impl Recognizer for MakeRun {
             out.membership(dir, "**", "make in an undiscovered directory");
             return Recognition::Partial;
         }
-        let a = analyze(&mk);
+        let a = analyze(cx.fs, &mk);
         if targets.is_empty() {
             match a.db.default_goal() {
                 Some(g) => targets.push(g),
@@ -1183,7 +1184,6 @@ pub fn rel_of(root: &Path, p: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_core::Fsx;
 
     use super::*;
 
@@ -1354,7 +1354,7 @@ mod tests {
         let cx = crate::sources::SourceCx {
             workspace: &ws,
             package: &ws.packages[0],
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let (files, incomplete) = cx.find_files_capped(4, &|n| n == "Makefile");
         let _ = std::fs::remove_dir_all(&root);

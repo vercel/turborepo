@@ -16,6 +16,10 @@ use turborepo_trace_frameworks::{
 };
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
+
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../turborepo-trace-testkit/fixtures/frameworks/playwright-factory")
@@ -31,7 +35,7 @@ fn rel(root: &Path, p: &Path) -> String {
 }
 
 fn specs(root: &Path, inputs: &FrameworkInputs) -> Vec<String> {
-    playwright::discover_specs(inputs)
+    playwright::discover_specs(&new_fs(), inputs)
         .iter()
         .map(|p| rel(root, p))
         .collect()
@@ -84,7 +88,8 @@ fn files(root: &Path, inputs: &FrameworkInputs) -> Vec<String> {
 #[test]
 fn factory_of_a_workspace_package_is_followed() {
     let root = fixture();
-    let (inputs, _) = playwright::load_config(&root.join("apps/docs/playwright.config.ts"));
+    let (inputs, _) =
+        playwright::load_config(&new_fs(), &root.join("apps/docs/playwright.config.ts"));
 
     // The specs are the e2e files; the vitest test is not one.
     assert_eq!(
@@ -171,7 +176,8 @@ fn factory_of_a_workspace_package_is_followed() {
 #[test]
 fn spread_of_the_factory_result_overrides_fields() {
     let root = fixture();
-    let (inputs, _) = playwright::load_config(&root.join("apps/shop/playwright.config.ts"));
+    let (inputs, _) =
+        playwright::load_config(&new_fs(), &root.join("apps/shop/playwright.config.ts"));
     assert_eq!(specs(&root, &inputs), ["apps/shop/spec/cart.spec.ts"]);
     assert_eq!(
         discovery_uncertainties(&inputs),
@@ -191,7 +197,8 @@ fn spread_of_the_factory_result_overrides_fields() {
 #[test]
 fn cts_config_requires_the_factory() {
     let root = fixture();
-    let (inputs, _) = playwright::load_config(&root.join("apps/blog/playwright.config.cts"));
+    let (inputs, _) =
+        playwright::load_config(&new_fs(), &root.join("apps/blog/playwright.config.cts"));
     assert_eq!(specs(&root, &inputs), ["apps/blog/app/home.e2e.ts"]);
     assert_eq!(
         discovery_uncertainties(&inputs),
@@ -203,7 +210,8 @@ fn cts_config_requires_the_factory() {
 #[test]
 fn unknown_test_match_of_a_factory_is_reported() {
     let root = fixture();
-    let (inputs, _) = playwright::load_config(&root.join("apps/opaque/playwright.config.ts"));
+    let (inputs, _) =
+        playwright::load_config(&new_fs(), &root.join("apps/opaque/playwright.config.ts"));
     // `testMatch: specPattern(dir)`, a call into an installed package.
     let unc = discovery_uncertainties(&inputs);
     assert_eq!(unc.len(), 1, "{unc:?}");
@@ -231,7 +239,8 @@ fn unknown_test_match_of_a_factory_is_reported() {
 #[test]
 fn define_config_of_an_installed_package_is_the_identity() {
     let root = fixture();
-    let (inputs, _) = playwright::load_config(&root.join("apps/plain/playwright.config.ts"));
+    let (inputs, _) =
+        playwright::load_config(&new_fs(), &root.join("apps/plain/playwright.config.ts"));
     // `node_modules/@playwright/test` is a real directory there: never evaluated.
     assert_eq!(specs(&root, &inputs), ["apps/plain/e2e/login.e2e.ts"]);
     assert_eq!(uncertainties(&inputs), Vec::<&FrameworkUncertainty>::new());
@@ -247,7 +256,8 @@ fn define_config_of_an_installed_package_is_the_identity() {
 fn factory_that_cannot_be_found_is_reported() {
     let root = fixture();
     // No `node_modules` link: `defineConfig(__dirname)` is `__dirname`, a string.
-    let (inputs, _) = playwright::load_config(&root.join("apps/unlinked/playwright.config.ts"));
+    let (inputs, _) =
+        playwright::load_config(&new_fs(), &root.join("apps/unlinked/playwright.config.ts"));
     let unc = uncertainties(&inputs);
     assert!(
         unc.iter()
@@ -259,6 +269,7 @@ fn factory_that_cannot_be_found_is_reported() {
 /// The config object of `file` and the files read, relative to the fixture.
 fn loaded(root: &Path, file: &str, follow_factories: bool) -> (Vec<String>, Vec<String>, usize) {
     let l = jsconfig::load(
+        &new_fs(),
         &root.join(file),
         LoadOptions {
             follow_factories,
@@ -303,7 +314,7 @@ fn jest_and_vitest_do_not_follow_factories() {
         ("jest", "apps/legacy/jest.config.ts"),
         ("vitest", "apps/legacy/vitest.config.ts"),
     ] {
-        let inputs = framework(fw).unwrap().load(&root.join(config), &Fsx);
+        let inputs = framework(fw).unwrap().load(&root.join(config), &new_fs());
         assert_eq!(
             uncertainties(&inputs),
             Vec::<&FrameworkUncertainty>::new(),
@@ -313,7 +324,7 @@ fn jest_and_vitest_do_not_follow_factories() {
         let tests: Vec<String> = inputs
             .projects
             .iter()
-            .flat_map(|p| p.discovery.enumerate())
+            .flat_map(|p| p.discovery.enumerate(&new_fs()))
             .map(|t| rel(&root, &t))
             .collect();
         assert_eq!(tests, ["apps/legacy/src/sum.test.ts"], "{fw}");
@@ -356,7 +367,8 @@ fn workspace_reached_through_a_link_keeps_the_callers_paths() {
     let alias = tmp.path().join("alias");
     turborepo_trace_core::os::symlink(&real, &alias).unwrap();
 
-    let (inputs, _) = playwright::load_config(&alias.join("apps/a/playwright.config.ts"));
+    let (inputs, _) =
+        playwright::load_config(&new_fs(), &alias.join("apps/a/playwright.config.ts"));
     assert_eq!(specs(&alias, &inputs), ["apps/a/flows/pay.e2e.ts"]);
     assert_eq!(
         files(&alias, &inputs),

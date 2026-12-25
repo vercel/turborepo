@@ -34,10 +34,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::{
-    Fsx, UncertaintyKind,
-    fsx::{self, PathFsx},
-};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{ConfigObj, ConfigVal, FunctionShape, merge_deep},
@@ -166,27 +163,27 @@ impl Framework for Vitest {
         CONFIG_NAMES.contains(&name) || WORKSPACE_NAMES.contains(&name)
     }
 
-    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut visit = |d: &Path| {
-            if let Some(w) = fsx::first_existing(d, WORKSPACE_NAMES) {
+            if let Some(w) = fs.first_existing(d, WORKSPACE_NAMES) {
                 out.push(w);
-            } else if let Some(c) = fsx::first_existing(d, CONFIG_NAMES) {
+            } else if let Some(c) = fs.first_existing(d, CONFIG_NAMES) {
                 out.push(c);
             }
         };
-        if !fsx::walk_dirs(root, &mut visit) {
-            fsx::walk_real_dirs(root, &mut visit);
+        if !fs.walk_dirs(root, &mut visit) {
+            fs.walk_real_dirs(root, &mut visit);
             out.sort();
             out.dedup();
         }
         out
     }
 
-    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, fs: &Fsx) -> Option<PathBuf> {
         let mut d = test.parent();
         while let Some(dir) = d {
-            if let Some(c) = fsx::first_existing(dir, CONFIG_NAMES) {
+            if let Some(c) = fs.first_existing(dir, CONFIG_NAMES) {
                 return Some(c);
             }
             d = dir.parent();
@@ -194,8 +191,8 @@ impl Framework for Vitest {
         None
     }
 
-    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
-        load_config(config)
+    fn load(&self, config: &Path, fs: &Fsx) -> FrameworkInputs {
+        load_config(fs, config)
     }
 
     fn test_inputs(
@@ -216,11 +213,11 @@ impl Framework for Vitest {
         src: &[u8],
         resolver: &dyn ModuleResolver,
         mocks: Option<&crate::mocks::MockScan>,
-        _fs: &Fsx,
+        fs: &Fsx,
     ) -> TestInputs {
         let dialect = Dialect::from_path(test);
         let scanned = scan::scan(src, dialect, &["vi"], "vitest-environment");
-        let mut out = common_test_inputs(project, test, &scanned, resolver, &env_request);
+        let mut out = common_test_inputs(project, test, &scanned, resolver, &env_request, fs);
         let own;
         let mocks = match mocks {
             Some(m) => m,
@@ -236,9 +233,10 @@ impl Framework for Vitest {
             mocks,
             true,
             resolver,
+            fs,
             &mut out,
         );
-        file_snapshot_inputs(test, src, dialect, &mut out);
+        file_snapshot_inputs(fs, test, src, dialect, &mut out);
         out
     }
 }
@@ -246,13 +244,13 @@ impl Framework for Vitest {
 /// `expect(x).toMatchFileSnapshot(path)`: the file at `path`, relative to the
 /// test file, is compared with the value (and written when it is missing). A
 /// path that is not a literal names any file.
-fn file_snapshot_inputs(test: &Path, src: &[u8], dialect: Dialect, out: &mut TestInputs) {
+fn file_snapshot_inputs(fs: &Fsx, test: &Path, src: &[u8], dialect: Dialect, out: &mut TestInputs) {
     let dir = test.parent().unwrap_or(Path::new("/"));
     for (path, line) in scan::file_snapshots(src, dialect) {
         match path {
             Some(p) => {
                 let file = fsx::join(dir, &p);
-                if file.fx_is_file() {
+                if fs.is_file(&file) {
                     crate::common::push_edge(out, EdgeKind::Snapshot, file, "file snapshot");
                 } else {
                     crate::common::push_probe(out, file);
@@ -318,7 +316,7 @@ fn budget_stop(path: &Path) -> FrameworkInputs {
 }
 
 /// Loads a vitest/vite config or workspace file.
-pub fn load_config(path: &Path) -> FrameworkInputs {
+pub fn load_config(fs: &Fsx, path: &Path) -> FrameworkInputs {
     let top = VITEST_LOAD.with(|s| s.borrow().is_none());
     if top {
         VITEST_LOAD.with(|s| {
@@ -330,15 +328,15 @@ pub fn load_config(path: &Path) -> FrameworkInputs {
             });
         });
     }
-    let out = load_config_memo(path);
+    let out = load_config_memo(fs, path);
     if top {
         VITEST_LOAD.with(|s| *s.borrow_mut() = None);
     }
     out
 }
 
-fn load_config_memo(path: &Path) -> FrameworkInputs {
-    let key = fsx::realpath(path).unwrap_or_else(|| path.to_path_buf());
+fn load_config_memo(fs: &Fsx, path: &Path) -> FrameworkInputs {
+    let key = fs.realpath(path).unwrap_or_else(|| path.to_path_buf());
     if let Some(hit) = VITEST_LOAD.with(|s| {
         s.borrow()
             .as_ref()
@@ -366,9 +364,9 @@ fn load_config_memo(path: &Path) -> FrameworkInputs {
         });
         return stop;
     }
-    let inputs = match jsconfig::listing_projects(path, || load_with(path, true)) {
+    let inputs = match jsconfig::listing_projects(path, || load_with(fs, path, true)) {
         Some(inputs) => inputs,
-        None => load_with(path, false),
+        None => load_with(fs, path, false),
     };
     let over = VITEST_LOAD.with(|s| {
         s.borrow_mut().as_mut().is_some_and(|session| {
@@ -400,8 +398,8 @@ fn load_config_memo(path: &Path) -> FrameworkInputs {
 }
 
 /// [`load_config`]; `lists`: whether the config's list of projects is followed.
-fn load_with(path: &Path, lists: bool) -> FrameworkInputs {
-    let loaded = jsconfig::load(path, opts());
+fn load_with(fs: &Fsx, path: &Path, lists: bool) -> FrameworkInputs {
+    let loaded = jsconfig::load(fs, path, opts());
     let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let mut out = FrameworkInputs {
@@ -415,7 +413,7 @@ fn load_with(path: &Path, lists: bool) -> FrameworkInputs {
         .unwrap_or(ConfigVal::Obj(ConfigObj::default()));
     if lists && WORKSPACE_NAMES.contains(&name) {
         let mut r = Reader::new(cfg.clone(), path.to_path_buf(), &loaded.src);
-        out.projects = workspace_projects(&mut r, &cfg, &dir, &loaded, None);
+        out.projects = workspace_projects(fs, &mut r, &cfg, &dir, &loaded, None);
         out.uncertainties.extend(r.unc);
         out.uncertainties
             .extend(loaded.uncertainties.iter().cloned());
@@ -431,7 +429,7 @@ fn load_with(path: &Path, lists: bool) -> FrameworkInputs {
                 // `test.workspace: './vitest.workspace.ts'`.
                 ConfigVal::Str(v) if v.is_known() => {
                     let wp = fsx::join(&dir, v.as_str().unwrap_or(""));
-                    let mut fi = load_config(&wp);
+                    let mut fi = load_config(fs, &wp);
                     for p in &mut fi.projects {
                         add_parent_files(p, &loaded);
                     }
@@ -441,7 +439,7 @@ fn load_with(path: &Path, lists: bool) -> FrameworkInputs {
                 }
                 l => l,
             };
-            out.projects = workspace_projects(&mut r, &list, &dir, &loaded, Some(&cfg));
+            out.projects = workspace_projects(fs, &mut r, &list, &dir, &loaded, Some(&cfg));
             out.uncertainties.extend(r.unc);
             out.uncertainties
                 .extend(loaded.uncertainties.iter().cloned());
@@ -449,7 +447,7 @@ fn load_with(path: &Path, lists: bool) -> FrameworkInputs {
         }
     }
     out.projects
-        .push(build_project(&mut r, Some(path), &dir, &loaded));
+        .push(build_project(fs, &mut r, Some(path), &dir, &loaded));
     out
 }
 
@@ -468,6 +466,7 @@ fn add_parent_files(p: &mut Project, parent: &Loaded) {
 
 /// Projects of a workspace list (`defineWorkspace([...])`, `test.projects`).
 fn workspace_projects(
+    fs: &Fsx,
     r: &mut Reader<'_>,
     list: &ConfigVal,
     dir: &Path,
@@ -517,8 +516,8 @@ fn workspace_projects(
                     // directory that the pattern itself names is a project for vitest 2
                     // and none for 3.2: taken as one.)
                     let links = fsx::Links::Follow;
-                    let mut ps = fsx::expand_glob(&abs.to_string_lossy(), true, links);
-                    ps.extend(fsx::expand_glob(&abs.to_string_lossy(), false, links));
+                    let mut ps = fs.expand_glob(&abs.to_string_lossy(), true, links);
+                    ps.extend(fs.expand_glob(&abs.to_string_lossy(), false, links));
                     ps.sort();
                     ps
                 } else {
@@ -540,20 +539,20 @@ fn workspace_projects(
                         );
                         return out;
                     }
-                    let cfg_path = if p.fx_is_dir() {
-                        fsx::first_existing(&p, CONFIG_NAMES)
-                    } else if p.fx_is_file() && is_config_like(&p) {
+                    let cfg_path = if fs.is_dir(&p) {
+                        fs.first_existing(&p, CONFIG_NAMES)
+                    } else if fs.is_file(&p) && is_config_like(&p) {
                         Some(p.clone())
                     } else {
                         None
                     };
                     let mut projects = match cfg_path {
-                        Some(c) => load_config(&c).projects,
-                        None if p.fx_is_dir() => {
+                        Some(c) => load_config(fs, &c).projects,
+                        None if fs.is_dir(&p) => {
                             let empty = Loaded::default();
                             let mut pr =
                                 Reader::new(ConfigVal::Obj(ConfigObj::default()), p.clone(), &[]);
-                            vec![build_project(&mut pr, None, &p, &empty)]
+                            vec![build_project(fs, &mut pr, None, &p, &empty)]
                         }
                         None => Vec::new(),
                     };
@@ -570,7 +569,7 @@ fn workspace_projects(
                 match it.field("extends") {
                     Some(ConfigVal::Str(v)) if v.is_known() => {
                         let base = fsx::join(dir, v.as_str().unwrap_or(""));
-                        let bl = jsconfig::load(&base, opts());
+                        let bl = jsconfig::load(fs, &base, opts());
                         if let Some(bv) = &bl.value {
                             cfg = merge_deep(bv.clone(), cfg);
                         }
@@ -611,6 +610,7 @@ fn workspace_projects(
                 push_projects(
                     &mut out,
                     vec![build_project(
+                        fs,
                         &mut pr,
                         Some(r.file.as_path()),
                         dir,
@@ -779,14 +779,14 @@ fn strings(r: &mut Reader<'_>, field: &str, v: &ConfigVal) -> Vec<String> {
 
 /// vitest `resolvePath(file, root)`: module resolution from the root, falling
 /// back to a path relative to the root (`setupFiles: 'src/setup.ts'`).
-fn vitest_target(it: &Item, root: &Path) -> Option<crate::inputs::Target> {
+fn vitest_target(fs: &Fsx, it: &Item, root: &Path) -> Option<crate::inputs::Target> {
     if let Item::Str(s) = it
         && !is_path_request(s)
-        && let Some(p) = jsconfig::resolve_local(&fsx::join(root, s))
+        && let Some(p) = jsconfig::resolve_local(fs, &fsx::join(root, s))
     {
         return Some(crate::inputs::Target::Path(p));
     }
-    module_target(it, root, root)
+    module_target(fs, it, root, root)
 }
 
 /// The env files vite loads when the config is resolved, for `import.meta.env`
@@ -795,7 +795,7 @@ fn vitest_target(it: &Item, root: &Path) -> Option<crate::inputs::Target> {
 /// `false`: none). The mode of a test run is `test` whatever `mode` the config
 /// sets (vitest 3, 4 and 5); a `--mode` on the command line, which loads the
 /// files of that mode instead, is not seen here.
-fn env_file_inputs(r: &mut Reader<'_>, root: &Path, global: &mut GlobalInputs) {
+fn env_file_inputs(fs: &Fsx, r: &mut Reader<'_>, root: &Path, global: &mut GlobalInputs) {
     let dir = match r.get("envDir") {
         Some(ConfigVal::Bool(false)) => return,
         Some(ConfigVal::Str(v)) if v.is_known() => fsx::join(root, v.as_str().unwrap_or("")),
@@ -809,7 +809,7 @@ fn env_file_inputs(r: &mut Reader<'_>, root: &Path, global: &mut GlobalInputs) {
     let names = [".env", ".env.local", ".env.test", ".env.test.local"];
     for n in names {
         let p = dir.join(n);
-        if p.fx_is_file() {
+        if fs.is_file(&p) {
             if !global.reads.contains(&p) {
                 global.reads.push(p);
             }
@@ -820,6 +820,7 @@ fn env_file_inputs(r: &mut Reader<'_>, root: &Path, global: &mut GlobalInputs) {
 }
 
 fn build_project(
+    fs: &Fsx,
     r: &mut Reader<'_>,
     config_file: Option<&Path>,
     config_dir: &Path,
@@ -838,14 +839,14 @@ fn build_project(
         js_entries: loaded.code_files.clone(),
         ..GlobalInputs::default()
     };
-    env_file_inputs(r, &root, &mut global);
+    env_file_inputs(fs, r, &root, &mut global);
     for (field, role) in [
         ("test.setupFiles", InputRole::SetupFile),
         ("test.globalSetup", InputRole::GlobalSetup),
     ] {
         if let Some(items) = r.items(field) {
             for it in items {
-                if let Some(t) = vitest_target(&it, &root) {
+                if let Some(t) = vitest_target(fs, &it, &root) {
                     let e = InputRef { role, target: t };
                     if !global.entries.contains(&e) {
                         global.entries.push(e);
@@ -856,7 +857,7 @@ fn build_project(
     }
     if let Some(env) = r.string("test.environment")
         && let Some(req) = env_request(&env)
-        && let Some(t) = module_target(&Item::Str(req), &root, &root)
+        && let Some(t) = module_target(fs, &Item::Str(req), &root, &root)
     {
         global.entries.push(InputRef {
             role: InputRole::TestEnvironment,
@@ -1015,7 +1016,7 @@ fn build_project(
     {
         for n in CONFIG_NAMES {
             let p = dir.join(n);
-            if !p.fx_exists() {
+            if !fs.exists(&p) {
                 global.probes.push(p);
             }
         }
@@ -1065,7 +1066,10 @@ mod tests {
              };\n",
         )
         .unwrap();
-        let inputs = load_config(&root.join("vitest.config.ts"));
+        let inputs = load_config(
+            &Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new())),
+            &root.join("vitest.config.ts"),
+        );
         let names: Vec<_> = inputs.projects.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["child"]);
         assert_eq!(

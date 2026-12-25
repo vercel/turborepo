@@ -171,6 +171,15 @@ struct MetadataPackage {
 #[cfg(feature = "rust")]
 mod base;
 
+/// A single Cargo graph on Windows can mix verbatim workspace paths with
+/// ordinary dependency paths. Keep the original spelling for long paths
+/// and simplify only when the native prefix comparison fails.
+fn cargo_relative<'a>(src: &'a Path, root: &Path) -> Option<&'a Path> {
+    src.strip_prefix(root)
+        .or_else(|_| dunce::simplified(src).strip_prefix(dunce::simplified(root)))
+        .ok()
+}
+
 impl UnitGraph {
     fn load(root: &Path, manifest: &Path, probe_env: &ProbeEnv) -> anyhow::Result<Self> {
         let output = probe_env
@@ -260,7 +269,7 @@ impl TestPlan {
         let mut deps = BTreeMap::<String, BTreeSet<_>>::new();
         let path = |unit: &Unit| -> anyhow::Result<String> {
             let src = turborepo_trace_core::fs::normalize(Path::new(&unit.target.src_path));
-            let path = src.strip_prefix(root).with_context(|| {
+            let path = cargo_relative(&src, root).with_context(|| {
                 format!(
                     "Cargo target {} is outside {}",
                     src.display(),
@@ -273,7 +282,7 @@ impl TestPlan {
             let src = turborepo_trace_core::fs::normalize(Path::new(&unit.target.src_path));
             package_dirs
                 .get(&unit.pkg_id)
-                .is_some_and(|dir| src.starts_with(dir))
+                .is_some_and(|dir| cargo_relative(&src, dir).is_some())
         };
         let mut features = BTreeMap::new();
         for &i in &graph.roots {

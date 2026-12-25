@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 /// Start of an unknown marker.
 pub const UNK_OPEN: char = '\u{1}';
@@ -230,6 +230,7 @@ const FUNCS: &[&str] = &[
 /// target variables, `call` arguments, `foreach` variables), and what was
 /// observed.
 pub struct Exp<'a> {
+    fs: &'a Fsx,
     vars: &'a Vars,
     dir: &'a Path,
     locals: Vec<Vars>,
@@ -245,8 +246,9 @@ pub struct Exp<'a> {
 
 impl<'a> Exp<'a> {
     /// An expander over `vars`, with the makefile directory `dir` (make's cwd).
-    pub fn new(vars: &'a Vars, dir: &'a Path) -> Exp<'a> {
+    pub fn new(fs: &'a Fsx, vars: &'a Vars, dir: &'a Path) -> Exp<'a> {
         Exp {
+            fs,
             vars,
             dir,
             locals: Vec::new(),
@@ -912,7 +914,7 @@ impl<'a> Exp<'a> {
                 out.push(w.to_string());
                 continue;
             }
-            let (results, glob, limited) = wildcard_word(self.dir, w);
+            let (results, glob, limited) = wildcard_word(self.fs, self.dir, w);
             if !self.globs.contains(&glob) {
                 self.globs.push(glob);
             }
@@ -930,7 +932,7 @@ impl<'a> Exp<'a> {
 
 /// Expands one wildcard word relative to `dir`: the matches (as written:
 /// relative words stay relative) and the glob to watch.
-pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob, bool) {
+pub fn wildcard_word(fs: &Fsx, dir: &Path, w: &str) -> (Vec<String>, Glob, bool) {
     let abs = w.starts_with('/');
     let (prefix, rest) = crate::glob::split_static_prefix(w);
     let base = fsx::join(dir, if prefix.is_empty() { "." } else { prefix });
@@ -945,7 +947,7 @@ pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob, bool) {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let r = if fsx::exists(&p) {
+        let r = if fs.exists(&p) {
             vec![w.to_string()]
         } else {
             Vec::new()
@@ -962,7 +964,7 @@ pub fn wildcard_word(dir: &Path, w: &str) -> (Vec<String>, Glob, bool) {
     let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
     let mut found = Vec::new();
     let mut walk = GlobWalk::default();
-    walk_glob(&base, &segs, &mut found, 0, &mut walk);
+    walk_glob(fs, &base, &segs, &mut found, 0, &mut walk);
     found.sort();
     let shown = found
         .into_iter()
@@ -1027,7 +1029,14 @@ fn pathdiff(base: &Path, p: &Path) -> String {
     parts.join("/")
 }
 
-fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, walk: &mut GlobWalk) {
+fn walk_glob(
+    fs: &Fsx,
+    dir: &Path,
+    segs: &[&str],
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+    walk: &mut GlobWalk,
+) {
     if walk.limited {
         return;
     }
@@ -1039,7 +1048,7 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, wa
         return;
     };
     let pattern = segs.join("/");
-    if !walk.seen.insert((fsx::dir_identity(dir), pattern)) {
+    if !walk.seen.insert((fs.dir_identity(dir), pattern)) {
         return;
     }
     walk.dirs += 1;
@@ -1051,15 +1060,15 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, wa
     if !crate::glob::is_glob(seg) {
         let p = dir.join(seg);
         if rest.is_empty() {
-            if fsx::exists(&p) {
+            if fs.exists(&p) {
                 out.push(p);
             }
-        } else if fsx::is_dir(&p) {
-            walk_glob(&p, rest, out, depth + 1, walk);
+        } else if fs.is_dir(&p) {
+            walk_glob(fs, &p, rest, out, depth + 1, walk);
         }
         return;
     }
-    let Some(entries) = fsx::read_dir(dir) else {
+    let Some(entries) = fs.read_dir(dir) else {
         return;
     };
     for (p, is_dir) in entries {
@@ -1078,7 +1087,7 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, wa
         if rest.is_empty() {
             out.push(p);
         } else if is_dir {
-            walk_glob(&p, rest, out, depth + 1, walk);
+            walk_glob(fs, &p, rest, out, depth + 1, walk);
         }
     }
 }
@@ -1236,7 +1245,7 @@ mod tests {
             );
         }
         let dir = PathBuf::from("/nonexistent-make-dir");
-        let mut e = Exp::new(&v, &dir);
+        let mut e = Exp::new(crate::test_fs(), &v, &dir);
         e.expand(s)
     }
 
@@ -1298,7 +1307,7 @@ mod tests {
     fn automatic_variables() {
         let v = Vars::new();
         let dir = PathBuf::from("/d");
-        let mut e = Exp::new(&v, &dir);
+        let mut e = Exp::new(crate::test_fs(), &v, &dir);
         let mut l = Vars::new();
         l.insert("@".into(), Var::simple("out/bin/app"));
         l.insert("<".into(), Var::simple("cmd/app/main.go"));
@@ -1324,7 +1333,7 @@ mod tests {
         let to = "b".repeat(2_000);
         let v = Vars::new();
         let dir = PathBuf::from("/nonexistent-make-dir");
-        let mut e = Exp::new(&v, &dir);
+        let mut e = Exp::new(crate::test_fs(), &v, &dir);
         let out = e.expand(&format!("$(subst a,{to},{text})"));
         assert!(has_unknown(&out));
         assert!(
@@ -1344,7 +1353,7 @@ mod tests {
         }
         let v = Vars::new();
         let dir = PathBuf::from("/nonexistent-make-dir");
-        let mut e = Exp::new(&v, &dir);
+        let mut e = Exp::new(crate::test_fs(), &v, &dir);
         let out = e.expand(&expr);
         assert!(has_unknown(&out));
         assert!(
@@ -1364,7 +1373,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
         // The temp directory itself may be reached through a link, as on macOS.
         std::os::unix::fs::symlink(&root, &linked).unwrap();
-        let (matches, glob, limited) = wildcard_word(&linked, "*/*.c");
+        let (matches, glob, limited) = wildcard_word(crate::test_fs(), &linked, "*/*.c");
         assert!(
             !limited,
             "one alias of a directory is within the walk budget"
@@ -1387,7 +1396,7 @@ mod tests {
     fn literal_copy_is_charged() {
         let v = Vars::new();
         let dir = PathBuf::from("/nonexistent-make-dir");
-        let mut e = Exp::new(&v, &dir);
+        let mut e = Exp::new(crate::test_fs(), &v, &dir);
         let big = "z".repeat(MAX_LEN + 8);
         let out = e.expand(&big);
         assert!(has_unknown(&out));

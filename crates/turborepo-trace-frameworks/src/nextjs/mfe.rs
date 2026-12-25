@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use turborepo_trace_core::fsx::PathFsx;
 
 use super::p2r::PathPattern;
 
@@ -121,16 +120,16 @@ pub struct Middleware {
 
 impl Middleware {
     /// Finds the middleware of the app at `root`.
-    pub fn load(root: &Path) -> Middleware {
+    pub fn load(fs: &turborepo_trace_core::Fsx, root: &Path) -> Middleware {
         let files: Vec<PathBuf> = MIDDLEWARE_NAMES
             .iter()
             .map(|n| root.join(n))
-            .filter(|p| p.fx_is_file())
+            .filter(|p| fs.is_file(p))
             .collect();
         let mut matcher = None;
         if let Some(f) = files.first() {
             use turborepo_trace_lang_js::extract::config::{ConfigVal, NoLoad, eval_config};
-            let src = turborepo_trace_core::fsx::read(f).unwrap_or_default();
+            let src = fs.read(f).unwrap_or_default();
             let m = eval_config(
                 &src,
                 turborepo_trace_lang_js::Dialect::from_path(f),

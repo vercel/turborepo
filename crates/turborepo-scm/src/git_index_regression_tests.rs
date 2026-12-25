@@ -94,7 +94,7 @@ impl TestRepo {
 
     fn get_hashes(&self, package_path: &str) -> GitHashes {
         let scm = self.scm();
-        let pkg = AnchoredSystemPathBuf::from_raw(package_path).unwrap();
+        let pkg = AnchoredSystemPathBuf::try_from(package_path).unwrap();
         let index = self.build_repo_index();
         scm.get_package_file_hashes::<&str>(&self.root, &pkg, &[], false, None, Some(&index))
             .unwrap()
@@ -102,14 +102,14 @@ impl TestRepo {
 
     fn get_hashes_with_index(&self, package_path: &str, index: &RepoGitIndex) -> GitHashes {
         let scm = self.scm();
-        let pkg = AnchoredSystemPathBuf::from_raw(package_path).unwrap();
+        let pkg = AnchoredSystemPathBuf::try_from(package_path).unwrap();
         scm.get_package_file_hashes::<&str>(&self.root, &pkg, &[], false, None, Some(index))
             .unwrap()
     }
 
     fn get_hashes_no_index(&self, package_path: &str) -> GitHashes {
         let scm = self.scm();
-        let pkg = AnchoredSystemPathBuf::from_raw(package_path).unwrap();
+        let pkg = AnchoredSystemPathBuf::try_from(package_path).unwrap();
         scm.get_package_file_hashes::<&str>(&self.root, &pkg, &[], false, None, None)
             .unwrap()
     }
@@ -144,7 +144,7 @@ fn test_repo_index_defers_non_utf8_paths_until_matching_package_query() {
     assert!(web_hashes.contains_key(&path("package.json")));
 
     let scm = repo.scm();
-    let root_pkg = AnchoredSystemPathBuf::from_raw("").unwrap();
+    let root_pkg = AnchoredSystemPathBuf::try_from("").unwrap();
     let mut reported = Vec::new();
     let err = scm
         .get_package_file_hashes::<&str>(
@@ -994,7 +994,7 @@ fn test_index_equivalence_no_commits_graceful() {
     // Whether it returns Some or None, it should not panic.
     // If it returns Some, the hashes should be reasonable.
     if let Some(ref idx) = index {
-        let pkg = turbopath::AnchoredSystemPathBuf::from_raw("pkg-a").unwrap();
+        let pkg = turbopath::AnchoredSystemPathBuf::try_from("pkg-a").unwrap();
         let hashes = scm
             .get_package_file_hashes::<&str>(&root, &pkg, &[], false, None, Some(idx))
             .unwrap();
@@ -1056,7 +1056,7 @@ fn oidc_hashes_across_scm_paths(
 ) -> GitHashes {
     let git = repo.scm();
     let manual = SCM::Manual(crate::FileHashMode::ContentOnly);
-    let package = AnchoredSystemPathBuf::from_raw(package_path).unwrap();
+    let package = AnchoredSystemPathBuf::try_from(package_path).unwrap();
     let index = repo.build_repo_index();
     let indexed = git
         .get_package_file_hashes(
@@ -1094,7 +1094,7 @@ fn oidc_hashes_across_scm_paths(
         .collect();
     let files: Vec<_> = global_expected
         .keys()
-        .map(|relative| AnchoredSystemPathBuf::from_raw(relative.as_str()).unwrap())
+        .map(|relative| AnchoredSystemPathBuf::try_from(relative.as_str()).unwrap())
         .collect();
     for (label, scm) in [("Git", &git), ("Manual", &manual)] {
         let strict = scm.hash_files(&repo.root, files.iter()).unwrap();

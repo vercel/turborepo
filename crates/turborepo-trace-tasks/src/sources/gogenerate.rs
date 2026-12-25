@@ -46,7 +46,7 @@ impl TaskSource for GoGenerateSource {
 
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         let root = &cx.package.dir;
-        if !fsx::is_file(&root.join("go.mod")) {
+        if !cx.fs.is_file(&root.join("go.mod")) {
             return Vec::new();
         }
         // The scan is not recorded: discovery observations are shared by every task of
@@ -62,7 +62,7 @@ impl TaskSource for GoGenerateSource {
                 let scanned = files
                     .into_iter()
                     .filter_map(|f| {
-                        let src = fsx::read(&f).ok()?;
+                        let src = cx.fs.read(&f).ok()?;
                         (memchr::memmem::find(&src, b"//go:generate").is_some()).then_some((f, src))
                     })
                     .collect();
@@ -135,7 +135,7 @@ fn walk(cx: &SourceCx<'_>, root: &Path, out: &mut Vec<PathBuf>) -> bool {
     let mut listed = 0usize;
     let mut truncated = false;
     while let Some((dir, depth)) = stack.pop() {
-        let id = fsx::realpath(&dir).unwrap_or_else(|| fsx::normalize(&dir));
+        let id = cx.fs.realpath(&dir).unwrap_or_else(|| fsx::normalize(&dir));
         if !seen.insert(id) {
             continue;
         }
@@ -144,13 +144,16 @@ fn walk(cx: &SourceCx<'_>, root: &Path, out: &mut Vec<PathBuf>) -> bool {
             truncated = true;
             break;
         }
-        let Some(entries) = fsx::read_dir(&dir) else {
+        let Some(entries) = cx.fs.read_dir(&dir) else {
             continue;
         };
         for (p, is_dir) in entries {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if is_dir {
-                if !descend_go_dir(&p, name) || !cx.owns(&p) || fsx::is_file(&p.join("go.mod")) {
+                if !descend_go_dir(cx.fs, &p, name)
+                    || !cx.owns(&p)
+                    || cx.fs.is_file(&p.join("go.mod"))
+                {
                     continue;
                 }
                 if depth >= 32 {
@@ -168,7 +171,6 @@ fn walk(cx: &SourceCx<'_>, root: &Path, out: &mut Vec<PathBuf>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_core::Fsx;
 
     use super::*;
     use crate::{
@@ -201,7 +203,7 @@ mod tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let tasks = GoGenerateSource.discover(&cx);
         let lines: usize = tasks

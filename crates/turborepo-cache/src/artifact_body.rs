@@ -303,8 +303,8 @@ mod tests {
         dist.join_component("bundle.js")
             .create_with_contents(&text)?;
         let files = vec![
-            AnchoredSystemPathBuf::from_raw("dist")?,
-            AnchoredSystemPathBuf::from_raw("dist/bundle.js")?,
+            AnchoredSystemPathBuf::try_from("dist")?,
+            AnchoredSystemPathBuf::try_from("dist/bundle.js")?,
         ];
         let artifact = Artifact::from_files(&anchor, &files)?;
         let body = artifact.body().as_ref();
@@ -326,9 +326,9 @@ mod tests {
         dist.join_component("blob.bin")
             .create_with_contents(&noise)?;
         let files = vec![
-            AnchoredSystemPathBuf::from_raw("dist")?,
-            AnchoredSystemPathBuf::from_raw("dist/blob.bin")?,
-            AnchoredSystemPathBuf::from_raw("dist/bundle.js")?,
+            AnchoredSystemPathBuf::try_from("dist")?,
+            AnchoredSystemPathBuf::try_from("dist/blob.bin")?,
+            AnchoredSystemPathBuf::try_from("dist/bundle.js")?,
         ];
         let artifact = Artifact::from_files(&anchor, &files)?;
         let body = artifact.body().as_ref();

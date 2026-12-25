@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use turborepo_trace_core::Fsx;
 use turborepo_trace_frameworks::{
     common::SimpleResolver,
     nextjs::{
@@ -21,6 +22,10 @@ use turborepo_trace_frameworks::{
     },
 };
 use turborepo_trace_graph::{EdgeSpec, MemGraph, RefKind};
+
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -40,6 +45,7 @@ fn load_app(root: &Path) -> NextApp {
         .get()
         .microfrontends(root, root, package_name.as_deref());
     NextApp::load_with(
+        &new_fs(),
         root,
         &turborepo_trace_frameworks::nextjs::LoadOptions {
             microfrontends: Some(microfrontends),
@@ -50,7 +56,7 @@ fn load_app(root: &Path) -> NextApp {
 
 fn code_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    turborepo_trace_core::fsx::walk_files(root, &mut |p| {
+    new_fs().walk_files(root, &mut |p| {
         if p.extension().is_some_and(|e| e == "ts" || e == "tsx") {
             files.push(p.to_path_buf());
         }
@@ -70,15 +76,19 @@ fn graph(root: &Path, files: &[PathBuf]) -> MemGraph {
         .collect();
     let r = SimpleResolver::default();
     for (i, f) in files.iter().enumerate() {
-        let js = JsFile::read(f).unwrap();
+        let js = JsFile::read(&new_fs(), f).unwrap();
         let specs = js
             .imports
             .iter()
             .map(|i| (&i.module, RefKind::Import))
             .chain(js.reexports.iter().map(|r| (&r.module, RefKind::ReExport)));
         for (spec, kind) in specs {
-            let to =
-                turborepo_trace_frameworks::ModuleResolver::resolve(&r, spec, f.parent().unwrap());
+            let to = turborepo_trace_frameworks::ModuleResolver::resolve(
+                &r,
+                &new_fs(),
+                spec,
+                f.parent().unwrap(),
+            );
             if let Some(to) = to
                 && let Some(j) = files.iter().position(|x| *x == to)
             {
@@ -110,7 +120,12 @@ fn setup_of(name: &str) -> Setup {
 fn setup_at(root: PathBuf) -> Setup {
     let files = code_files(&root);
     let app = load_app(&root);
-    let scan = invoke::scan(&files, &default_url_apis(), &SimpleResolver::default());
+    let scan = invoke::scan(
+        &new_fs(),
+        &files,
+        &default_url_apis(),
+        &SimpleResolver::default(),
+    );
     let g = graph(&root, &files);
     let opts = RelationOptions {
         graph_root: root.clone(),
@@ -530,7 +545,12 @@ fn unknown_bound() {
     let root = fixture("next-invoke");
     let files = code_files(&root);
     let app = load_app(&root);
-    let scan = invoke::scan(&files, &default_url_apis(), &SimpleResolver::default());
+    let scan = invoke::scan(
+        &new_fs(),
+        &files,
+        &default_url_apis(),
+        &SimpleResolver::default(),
+    );
     let g = graph(&root, &files);
     let opts = RelationOptions {
         graph_root: root.clone(),
@@ -558,7 +578,7 @@ fn unknown_bound() {
     // (every handler). So do the four of the sources page.
     assert_eq!(rel.stats.pages_unbounded, 2);
     assert_eq!(rel.stats.unbounded_sites, 5);
-    let b = invoke::build_relation(&app, &g, &root);
+    let b = invoke::build_relation(&new_fs(), &app, &g, &root);
     let unknown: Vec<String> = b
         .routes
         .values()

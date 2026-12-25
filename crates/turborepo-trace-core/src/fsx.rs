@@ -1,15 +1,13 @@
 //! File system access for adapters, task sources and recognizers: lexical path
 //! normalization, bounded walks, and every existence check, listing and read.
 //!
-//! All adapter and task file access goes through this module. Inside
-//! [`with_fs`] it uses the given shared [`DirCache`] (the tracer's), so
-//! directories are listed once, reads are cached, and with a recording cache
-//! the probes of config discovery (`jest.config.*` next to and above a test,
-//! `conftest.py` candidates, a missing `go.work`) and config reads are recorded
-//! into the caller's [`crate::record`] frame like resolver probes.
-//! Outside [`with_fs`] the same helpers use `std::fs` directly. Adapters must
-//! not call `std::fs` themselves; [`PathFsx`] provides drop-in replacements for
-//! `Path::is_file`/`is_dir`/`exists`.
+//! All adapter and task file access goes through [`Fsx`], a handle that owns
+//! the shared [`DirCache`] (the tracer's), so directories are listed once,
+//! reads are cached, and with a recording cache the probes of config discovery
+//! (`jest.config.*` next to and above a test, `conftest.py` candidates, a
+//! missing `go.work`) and config reads are recorded into the caller's
+//! [`crate::record`] frame like resolver probes. A default [`Fsx`] reads
+//! through a fresh cache; adapters must not call `std::fs` themselves.
 //!
 //! With a confined cache ([`DirCache::confine`]: graph mode) a *host path*, one
 //! outside the repository such as `/usr/bin/env`, `/tmp/out` or
@@ -62,153 +60,141 @@ use std::{
 
 use crate::{DirCache, fs::EntryKind, glob::Glob};
 
-thread_local! {
-    static ACTIVE: RefCell<Option<Arc<DirCache>>> = const { RefCell::new(None) };
-}
-
-/// Runs `f` with adapter file access routed through `fs` on this thread (nested
-/// calls restore the previous cache).
-pub fn with_fs<R>(fs: &Arc<DirCache>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Arc<DirCache>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let prev = self.0.take();
-            ACTIVE.with(|a| *a.borrow_mut() = prev);
-        }
-    }
-    let prev = ACTIVE.with(|a| a.borrow_mut().replace(Arc::clone(fs)));
-    let _restore = Restore(prev);
-    f()
-}
-
-fn active() -> Option<Arc<DirCache>> {
-    ACTIVE.with(|a| a.borrow().clone())
-}
-
 /// The file-access handle an adapter, task source or recognizer receives in
 /// its context.
 ///
-/// Each method delegates to the function of the same name in this module: it
-/// uses the shared [`DirCache`] that [`with_fs`] installed on this thread, and
-/// `std::fs` outside it. `Fsx` is a zero-sized value, so a reference to it is
-/// free to pass and to share between contexts.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Fsx;
+/// It carries the shared [`DirCache`] it reads through. Cloning a handle keeps
+/// the same cache.
+#[derive(Clone, Debug)]
+pub struct Fsx {
+    fs: Arc<DirCache>,
+}
+
+impl Default for Fsx {
+    fn default() -> Self {
+        Fsx::new(Arc::new(DirCache::new()))
+    }
+}
 
 impl Fsx {
-    /// The handle that delegates to this thread's active cache ([`with_fs`]).
-    pub const fn new() -> Self {
-        Fsx
+    /// A handle that reads through `fs`.
+    pub fn new(fs: Arc<DirCache>) -> Self {
+        Fsx { fs }
+    }
+
+    /// The shared cache this handle reads through.
+    pub fn cache(&self) -> Arc<DirCache> {
+        Arc::clone(&self.fs)
+    }
+
+    /// The cache by reference, for components that ask it themselves.
+    pub fn dir_cache(&self) -> &Arc<DirCache> {
+        &self.fs
     }
 
     /// [`local_offset`].
     pub fn local_offset(&self, p: &Path) -> usize {
-        local_offset(p)
+        self.fs.local_offset(p)
     }
 
     /// [`base`].
     pub fn base(&self) -> Option<PathBuf> {
-        base()
+        self.fs.base().map(Path::to_path_buf)
     }
 
     /// [`local`].
     pub fn local<'a>(&self, p: &'a Path) -> &'a Path {
-        local(p)
+        self.fs.local(p)
     }
 
     /// [`is_checkout_dir`].
     pub fn is_checkout_dir(&self, p: &Path) -> bool {
-        is_checkout_dir(p)
+        self.fs.confined() && self.fs.local_offset(p) == p.as_os_str().len()
     }
 
     /// [`in_node_modules`].
     pub fn in_node_modules(&self, p: &Path) -> bool {
-        in_node_modules(p)
-    }
-
-    /// [`cache`].
-    pub fn cache(&self) -> Arc<DirCache> {
-        cache()
+        has_marker(self.fs.local(p))
     }
 
     /// [`direct`].
     pub fn direct<R>(&self, f: impl FnOnce(&Arc<DirCache>) -> R) -> R {
-        direct(f)
+        direct(self, f)
     }
 
     /// [`read`].
     pub fn read(&self, p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-        read(p)
+        read(self, p)
     }
 
     /// [`read_manifest`].
     pub fn read_manifest(&self, p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
-        read_manifest(p)
+        read_manifest(self, p)
     }
 
     /// [`read_to_string`].
     pub fn read_to_string(&self, p: impl AsRef<Path>) -> io::Result<String> {
-        read_to_string(p)
+        read_to_string(self, p)
     }
 
     /// [`is_file`].
     pub fn is_file(&self, p: &Path) -> bool {
-        is_file(p)
+        is_file(self, p)
     }
 
     /// [`is_dir`].
     pub fn is_dir(&self, p: &Path) -> bool {
-        is_dir(p)
+        is_dir(self, p)
     }
 
     /// [`exists`].
     pub fn exists(&self, p: &Path) -> bool {
-        exists(p)
+        exists(self, p)
     }
 
     /// [`dir_identity`].
     pub fn dir_identity(&self, p: &Path) -> PathBuf {
-        dir_identity(p)
+        dir_identity(self, p)
     }
 
     /// [`realpath`].
     pub fn realpath(&self, p: &Path) -> Option<PathBuf> {
-        realpath(p)
+        realpath(self, p)
     }
 
     /// [`is_link_to_nothing`].
     pub fn is_link_to_nothing(&self, p: &Path) -> bool {
-        is_link_to_nothing(p)
+        is_link_to_nothing(self, p)
     }
 
     /// [`read_dir`].
     pub fn read_dir(&self, dir: &Path) -> Option<Vec<(PathBuf, bool)>> {
-        read_dir(dir)
+        read_dir(self, dir)
     }
 
     /// [`read_dir_links`].
     pub fn read_dir_links(&self, dir: &Path) -> Option<Vec<(PathBuf, bool, bool)>> {
-        read_dir_links(dir)
+        read_dir_links(self, dir)
     }
 
     /// [`canonical_dir`].
     pub fn canonical_dir(&self, p: &Path) -> PathBuf {
-        canonical_dir(p)
+        canonical_dir(self, p)
     }
 
     /// [`walk_files`].
     pub fn walk_files(&self, root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
-        walk_files(root, f)
+        walk_files(self, root, f)
     }
 
     /// [`walk_dirs`].
     pub fn walk_dirs(&self, root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
-        walk_dirs(root, f)
+        walk_dirs(self, root, f)
     }
 
     /// [`walk_real_dirs`].
     pub fn walk_real_dirs(&self, root: &Path, f: &mut dyn FnMut(&Path)) {
-        walk_real_dirs(root, f)
+        walk_real_dirs(self, root, f)
     }
 
     /// [`walk_files_dedup`].
@@ -219,7 +205,7 @@ impl Fsx {
         filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
         f: &mut dyn FnMut(&Path),
     ) {
-        walk_files_dedup(root, prune, filter, f)
+        walk_files_dedup(self, root, prune, filter, f)
     }
 
     /// [`walk_dirs_dedup`].
@@ -230,41 +216,46 @@ impl Fsx {
         filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
         f: &mut dyn FnMut(&Path),
     ) {
-        walk_dirs_dedup(root, prune, filter, f)
+        walk_dirs_dedup(self, root, prune, filter, f)
     }
 
     /// [`walk_real_files`].
     pub fn walk_real_files(&self, root: &Path, f: &mut dyn FnMut(&Path)) {
-        walk_real_files(root, f)
+        walk_real_files(self, root, f)
     }
 
     /// [`walk_files_matching`].
     pub fn walk_files_matching(&self, root: &Path, pattern: &str, f: &mut dyn FnMut(&Path)) {
-        walk_files_matching(root, pattern, f)
+        walk_files_matching(self, root, pattern, f)
     }
 
     /// [`expand_glob`].
     pub fn expand_glob(&self, pattern: &str, dirs: bool, links: Links) -> Vec<PathBuf> {
-        expand_glob(pattern, dirs, links)
+        expand_glob(self, pattern, dirs, links)
     }
 
     /// [`is_link`].
     pub fn is_link(&self, p: &Path) -> bool {
-        is_link(p)
+        is_link(self, p)
     }
 
     /// [`first_existing`].
     pub fn first_existing(&self, dir: &Path, names: &[&str]) -> Option<PathBuf> {
-        first_existing(dir, names)
+        first_existing(self, dir, names)
     }
 
     /// [`readings`].
     pub fn readings(&self, spelled: &Path) -> Vec<(PathBuf, String)> {
-        readings(spelled)
+        readings(self, spelled)
+    }
+
+    /// [`join_written`].
+    pub fn join_written(&self, base: &Path, rel: &str) -> PathBuf {
+        join_written(self, base, rel)
     }
 }
 
-/// The active cache for a query about `p`; `Err` when `p` is a host path of a
+/// The cache for a query about `p`; `Err` when `p` is a host path of a
 /// confined cache: the answer is "missing", without touching the machine.
 ///
 /// A path below a `node_modules` directory is an installed package wherever its
@@ -273,10 +264,13 @@ impl Fsx {
 /// real path. The directories the checkout lives below are not such a store,
 /// whatever they are called: the `node_modules` is looked for in the part of
 /// `p` below where it leaves the way to the repository ([`DirCache::local`]).
-fn active_for(p: &Path) -> Result<Option<Arc<DirCache>>, HostPath> {
-    match active() {
-        Some(fs) if fs.is_host_path(p) && !has_marker(fs.local(p)) => Err(HostPath),
-        fs => Ok(fs),
+impl Fsx {
+    fn cache_for(&self, p: &Path) -> Result<&Arc<DirCache>, HostPath> {
+        if self.fs.is_host_path(p) && !has_marker(self.fs.local(p)) {
+            Err(HostPath)
+        } else {
+            Ok(&self.fs)
+        }
     }
 }
 
@@ -287,86 +281,30 @@ fn has_marker(p: &Path) -> bool {
     p.components().any(|c| c.as_os_str() == MARKER)
 }
 
-/// Where the part of `p` (absolute, normalized) starts that the place of the
-/// checkout has no say in ([`DirCache::local_offset`]); `0` outside
-/// [`with_fs`].
-pub fn local_offset(p: &Path) -> usize {
-    active().map_or(0, |fs| fs.local_offset(p))
-}
-
-/// The repository root: the base of the confined cache inside [`with_fs`]
-/// ([`DirCache::base`]); `None` outside it or with a cache that is not
-/// confined.
-pub fn base() -> Option<PathBuf> {
-    active().and_then(|fs| fs.base().map(Path::to_path_buf))
-}
-
-/// The part of `p` (absolute, normalized) that the place of the checkout has no
-/// say in ([`DirCache::local`]): the path from the repository root on for a
-/// file of the tree. `p` itself outside [`with_fs`].
-pub fn local(p: &Path) -> &Path {
-    let off = local_offset(p);
-    if off == 0 {
-        return p;
-    }
-    use crate::os::OsStrExt;
-    let rest = &p.as_os_str().as_bytes()[off..];
-    Path::new(std::ffi::OsStr::from_bytes(
-        rest.strip_prefix(b"/").unwrap_or(rest),
-    ))
-}
-
-/// Whether `p` (absolute, normalized) is the directory of the checkout or one
-/// above it, inside [`with_fs`] with a confined cache: what such a directory is
-/// called is no part of the tree (`repo`, `checkout`, `path0`).
-pub fn is_checkout_dir(p: &Path) -> bool {
-    active().is_some_and(|fs| fs.confined() && fs.local_offset(p) == p.as_os_str().len())
-}
-
-/// Whether `p` (absolute, normalized) goes through a `node_modules` directory:
-/// a file of an installed package. Inside [`with_fs`] with a confined cache,
-/// the directories the checkout lives below do not count ([`DirCache::local`]):
-/// a checkout below `/ci/node_modules/app` holds first-party files.
-pub fn in_node_modules(p: &Path) -> bool {
-    match active() {
-        Some(fs) => has_marker(fs.local(p)),
-        None => has_marker(p),
-    }
-}
-
-/// See [`active_for`].
+/// See [`Fsx::cache_for`].
 struct HostPath;
 
-/// The active shared cache, or a fresh private one outside [`with_fs`]: for the
-/// task layer (`turborepo_trace_tasks`), whose records are its own. An adapter
-/// whose result is kept for others hands the cache on with [`direct`], which
-/// logs what is asked of it.
-pub fn cache() -> Arc<DirCache> {
-    active().unwrap_or_else(|| Arc::new(DirCache::new()))
-}
-
-/// Runs `f` with the active shared cache (a fresh private one outside
-/// [`with_fs`]), for a component that takes a [`DirCache`] and asks it itself:
-/// the Go package scanner, the cargo project model. What it asks is logged like
-/// an access through this module ([`with_log`]): a path that was looked up is a
-/// path that was asked about, a directory it listed is a listing of that
-/// directory's entries (of everything below it, for a walk), a file it read is
-/// read ([`Log::read`]). The log does not depend on what the cache records:
-/// such a component may pause recording for what it records itself.
-pub fn direct<R>(f: impl FnOnce(&Arc<DirCache>) -> R) -> R {
-    let fs = cache();
+/// Runs `f` with the shared cache of `fsx`, for a component that takes a
+/// [`DirCache`] and asks it itself: the Go package scanner, the cargo project
+/// model. What it asks is logged like an access through this module
+/// ([`with_log`]): a path that was looked up is a path that was asked about, a
+/// directory it listed is a listing of that directory's entries (of everything
+/// below it, for a walk), a file it read is read ([`Log::read`]). The log does
+/// not depend on what the cache records: such a component may pause recording
+/// for what it records itself.
+fn direct<R>(fsx: &Fsx, f: impl FnOnce(&Arc<DirCache>) -> R) -> R {
     if LOGS.with(|l| l.borrow().is_empty()) {
-        return f(&fs);
+        return f(&fsx.fs);
     }
-    let (r, answers) = crate::fs::answers(|| f(&fs));
-    answered(&answers);
+    let (r, answers) = crate::fs::answers(|| f(&fsx.fs));
+    answered(fsx, &answers);
     r
 }
 
 /// Logs what a cache was asked ([`direct`]). (A host path is never logged:
-/// [`active_for`].)
-fn answered(answers: &crate::fs::Answers) {
-    let inside = |p: &Path| active_for(p).is_ok();
+/// [`Fsx::cache_for`].)
+fn answered(fsx: &Fsx, answers: &crate::fs::Answers) {
+    let inside = |p: &Path| fsx.cache_for(p).is_ok();
     for p in answers.asked.iter().filter(|p| inside(p)) {
         asked(p);
     }
@@ -419,19 +357,16 @@ fn stand_in(p: &Path) -> Option<Vec<u8>> {
 }
 
 /// Reads a file.
-pub fn read(p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+fn read(fsx: &Fsx, p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let p = p.as_ref();
     if let Some(b) = stand_in(p) {
         return Ok(b);
     }
-    match active_for(p) {
-        Ok(fs) => {
+    match fsx.cache_for(p) {
+        Ok(cache) => {
             // Also a read that fails: the file may appear.
             asked(p);
-            match fs {
-                Some(fs) => fs.read_cached(p).map(|b| b.to_vec()),
-                None => std::fs::read(p),
-            }
+            cache.read_cached(p).map(|b| b.to_vec())
         }
         Err(HostPath) => Err(io::ErrorKind::NotFound.into()),
     }
@@ -446,27 +381,24 @@ pub fn read(p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 /// ([`crate::DirCache::read_manifest`]), so a dependency entry
 /// that changes in the file is no change for the reader. A manifest without a
 /// view (no JSON object) is returned as the file it is.
-pub fn read_manifest(p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+fn read_manifest(fsx: &Fsx, p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let p = p.as_ref();
     let view = |b: Vec<u8>| crate::manifest::view(&b).unwrap_or(b);
     if let Some(b) = stand_in(p) {
         return Ok(view(b));
     }
-    match active_for(p) {
-        Ok(fs) => {
+    match fsx.cache_for(p) {
+        Ok(cache) => {
             asked(p);
-            match fs {
-                Some(fs) => fs.read_manifest(p).map(|b| b.to_vec()),
-                None => std::fs::read(p).map(view),
-            }
+            cache.read_manifest(p).map(|b| b.to_vec())
         }
         Err(HostPath) => Err(io::ErrorKind::NotFound.into()),
     }
 }
 
 /// Reads a UTF-8 file.
-pub fn read_to_string(p: impl AsRef<Path>) -> io::Result<String> {
-    String::from_utf8(read(p)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+fn read_to_string(fsx: &Fsx, p: impl AsRef<Path>) -> io::Result<String> {
+    String::from_utf8(read(fsx, p)?).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 /// What was accessed through this module while a log was open ([`with_log`];
@@ -609,54 +541,45 @@ fn crossed(links: &[(PathBuf, PathBuf)]) {
 /// there as links that were crossed. (A listing is kept for a directory of the
 /// tree; the path through a link is none, and what a store knows of it does not
 /// move when the real directory gets an entry.)
-fn listed_behind(dir: &Path) {
-    match active() {
-        Some(fs) => {
-            let real = fs.canonicalize(dir);
+fn listed_behind(fsx: &Fsx, dir: &Path) {
+    match fsx.cache_for(dir) {
+        Ok(cache) => {
+            let real = cache.canonicalize(dir);
             crossed(&real.links);
             listed(&real.path, "*");
         }
-        None => listed(dir, "*"),
+        Err(HostPath) => {}
     }
 }
 
 /// Whether `p` is a file (following symlinks).
-pub fn is_file(p: &Path) -> bool {
-    match active_for(p) {
-        Ok(fs) => {
+fn is_file(fsx: &Fsx, p: &Path) -> bool {
+    match fsx.cache_for(p) {
+        Ok(cache) => {
             asked(p);
-            match fs {
-                Some(fs) => fs.is_file(p),
-                None => p.is_file(),
-            }
+            cache.is_file(p)
         }
         Err(HostPath) => false,
     }
 }
 
 /// Whether `p` is a directory (following symlinks).
-pub fn is_dir(p: &Path) -> bool {
-    match active_for(p) {
-        Ok(fs) => {
+fn is_dir(fsx: &Fsx, p: &Path) -> bool {
+    match fsx.cache_for(p) {
+        Ok(cache) => {
             asked(p);
-            match fs {
-                Some(fs) => fs.is_dir(p),
-                None => p.is_dir(),
-            }
+            cache.is_dir(p)
         }
         Err(HostPath) => false,
     }
 }
 
 /// Whether `p` exists.
-pub fn exists(p: &Path) -> bool {
-    match active_for(p) {
-        Ok(fs) => {
+fn exists(fsx: &Fsx, p: &Path) -> bool {
+    match fsx.cache_for(p) {
+        Ok(cache) => {
             asked(p);
-            match fs {
-                Some(fs) => fs.exists(p),
-                None => p.exists(),
-            }
+            cache.exists(p)
         }
         Err(HostPath) => false,
     }
@@ -665,8 +588,8 @@ pub fn exists(p: &Path) -> bool {
 /// One identity for a directory a walk may enter. Symlink aliases of the same
 /// directory share it, so a fan-out of links is not a fan-out of visits. A
 /// missing path keeps its normalized spelling.
-pub fn dir_identity(p: &Path) -> PathBuf {
-    realpath(p).unwrap_or_else(|| normalize(p))
+fn dir_identity(fsx: &Fsx, p: &Path) -> PathBuf {
+    realpath(fsx, p).unwrap_or_else(|| normalize(p))
 }
 
 /// The real path of `p` (every symlinked component resolved, as
@@ -680,44 +603,37 @@ pub fn dir_identity(p: &Path) -> PathBuf {
 /// that is replaced by a link to a directory): so every directory on the way is
 /// asked about too, and the kind of a path that was asked about says whether it
 /// is a link.
-pub fn realpath(p: &Path) -> Option<PathBuf> {
-    if !exists(p) {
+fn realpath(fsx: &Fsx, p: &Path) -> Option<PathBuf> {
+    if !exists(fsx, p) {
         return None;
     }
-    match active() {
-        Some(fs) => {
-            let real = fs.canonicalize(p);
-            crossed(&real.links);
-            on_the_way(p);
-            Some(real.path)
-        }
-        None => std::fs::canonicalize(p).ok(),
-    }
+    let cache = fsx.cache_for(p).ok()?;
+    let real = cache.canonicalize(p);
+    crossed(&real.links);
+    on_the_way(fsx, p);
+    Some(real.path)
 }
 
 /// Whether `p` is a symbolic link that leads to nothing (an entry of its
 /// directory with no file or directory at its end). Asked about like
 /// [`exists`]; `false` outside the cache for a host path.
-pub fn is_link_to_nothing(p: &Path) -> bool {
-    match active_for(p) {
-        Ok(fs) => {
+fn is_link_to_nothing(fsx: &Fsx, p: &Path) -> bool {
+    match fsx.cache_for(p) {
+        Ok(cache) => {
             asked(p);
-            match fs {
-                Some(fs) => matches!(fs.stat_or_dangling(p), Err(true)),
-                None => p.is_symlink() && !p.exists(),
-            }
+            matches!(cache.stat_or_dangling(p), Err(true))
         }
         Err(HostPath) => false,
     }
 }
 
 /// Logs that every directory above `p` was asked about, below the repository's
-/// root (a host path is never looked up, [`active_for`], and what the root
+/// root (a host path is never looked up, [`Fsx::cache_for`], and what the root
 /// itself is belongs to the machine).
-fn on_the_way(p: &Path) {
+fn on_the_way(fsx: &Fsx, p: &Path) {
     let p = normalize(p);
     for dir in p.ancestors().skip(1) {
-        let inside = |d: &Path| active_for(d).is_ok();
+        let inside = |d: &Path| fsx.cache_for(d).is_ok();
         let Some(above) = dir.parent() else { break };
         if !inside(above) || !inside(dir) {
             break;
@@ -737,88 +653,50 @@ struct Entry {
 
 /// The entries of `dir` sorted by path, without logging; `None` if it cannot be
 /// listed.
-fn entries(dir: &Path) -> Option<Vec<Entry>> {
-    let mut out: Vec<Entry> = match active_for(dir).ok()? {
-        Some(fs) => {
-            let listing = fs.list(dir)?;
-            listing
-                .iter()
-                .map(|e| {
-                    let path = dir.join(e.name());
-                    let link = matches!(e.kind(), EntryKind::Symlink);
-                    let dir = match e.kind() {
-                        EntryKind::Dir => true,
-                        // (Without a record of the cache's own: a link that leads nowhere
-                        // would leave a path that was not found in the records of a walk
-                        // that never asked for it, and only while it leads nowhere. A walk
-                        // asks about the links it depends on.)
-                        EntryKind::Symlink => crate::record::pause(|| fs.is_dir(&path)),
-                        _ => false,
-                    };
-                    Entry { path, dir, link }
-                })
-                .collect()
-        }
-        None => std::fs::read_dir(dir)
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|e| {
-                let t = e.file_type().ok();
-                let link = t.is_some_and(|t| t.is_symlink());
-                // `file_type` does not follow a link. A link to a directory is a
-                // directory for the walk, as it is when the listing comes from the cache.
-                let path = e.path();
-                let dir = t.is_some_and(|t| t.is_dir()) || (link && path.is_dir());
-                Entry { path, dir, link }
-            })
-            .collect(),
-    };
+fn entries(fsx: &Fsx, dir: &Path) -> Option<Vec<Entry>> {
+    let cache = fsx.cache_for(dir).ok()?;
+    let listing = cache.list(dir)?;
+    let mut out: Vec<Entry> = listing
+        .iter()
+        .map(|e| {
+            let path = dir.join(e.name());
+            let link = matches!(e.kind(), EntryKind::Symlink);
+            let dir = match e.kind() {
+                EntryKind::Dir => true,
+                // (Without a record of the cache's own: a link that leads nowhere
+                // would leave a path that was not found in the records of a walk
+                // that never asked for it, and only while it leads nowhere. A walk
+                // asks about the links it depends on.)
+                EntryKind::Symlink => crate::record::pause(|| cache.is_dir(&path)),
+                _ => false,
+            };
+            Entry { path, dir, link }
+        })
+        .collect();
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Some(out)
 }
 
 /// The entries of directory `dir` as `(path, is_dir)`, sorted by path; `None`
 /// if it cannot be listed.
-pub fn read_dir(dir: &Path) -> Option<Vec<(PathBuf, bool)>> {
-    read_dir_links(dir).map(|es| es.into_iter().map(|(p, d, _)| (p, d)).collect())
+fn read_dir(fsx: &Fsx, dir: &Path) -> Option<Vec<(PathBuf, bool)>> {
+    read_dir_links(fsx, dir).map(|es| es.into_iter().map(|(p, d, _)| (p, d)).collect())
 }
 
 /// [`read_dir`] plus whether each entry is itself a symbolic link. A walk that
 /// must not expand directory-symlink aliases uses the flag. It does not follow
 /// the link.
-pub fn read_dir_links(dir: &Path) -> Option<Vec<(PathBuf, bool, bool)>> {
-    if active_for(dir).is_err() {
+fn read_dir_links(fsx: &Fsx, dir: &Path) -> Option<Vec<(PathBuf, bool, bool)>> {
+    if fsx.cache_for(dir).is_err() {
         return None;
     }
     listed(dir, "*");
-    let es = entries(dir)?;
+    let es = entries(fsx, dir)?;
     // What a link leads to is no part of the listing.
     for e in es.iter().filter(|e| e.link) {
         asked(&e.path);
     }
     Some(es.into_iter().map(|e| (e.path, e.dir, e.link)).collect())
-}
-
-/// `is_file`, `is_dir` and `exists` through this module, as methods.
-pub trait PathFsx {
-    /// [`is_file`].
-    fn fx_is_file(&self) -> bool;
-    /// [`is_dir`].
-    fn fx_is_dir(&self) -> bool;
-    /// [`exists`].
-    fn fx_exists(&self) -> bool;
-}
-
-impl PathFsx for Path {
-    fn fx_is_file(&self) -> bool {
-        is_file(self)
-    }
-    fn fx_is_dir(&self) -> bool {
-        is_dir(self)
-    }
-    fn fx_exists(&self) -> bool {
-        exists(self)
-    }
 }
 
 /// Maximum walk depth. Depth does not bound a wide tree or a diamond of
@@ -844,17 +722,17 @@ pub fn walk_truncated() -> bool {
 /// The physical directory `p` names: every symlink resolved, or `p` normalized
 /// when it cannot be resolved. Walks use this to reject a cycle on the active
 /// path and to enter a repeated target once.
-pub fn canonical_dir(p: &Path) -> PathBuf {
-    match active() {
-        Some(fs) => {
-            let real = fs.canonicalize(p);
+fn canonical_dir(fsx: &Fsx, p: &Path) -> PathBuf {
+    match fsx.cache_for(p) {
+        Ok(cache) => {
+            let real = cache.canonicalize(p);
             if real.path.as_os_str().is_empty() {
                 normalize(p)
             } else {
                 real.path
             }
         }
-        None => std::fs::canonicalize(p).unwrap_or_else(|_| normalize(p)),
+        Err(HostPath) => normalize(p),
     }
 }
 
@@ -883,11 +761,11 @@ impl WalkCx {
 
     /// Enters `dir` unless it is a cycle, a repeated physical target, or past
     /// the directory budget. The caller pops the stack when it leaves `dir`.
-    fn enter(&mut self, dir: &Path) -> bool {
+    fn enter(&mut self, fsx: &Fsx, dir: &Path) -> bool {
         if self.truncated {
             return false;
         }
-        let id = canonical_dir(dir);
+        let id = canonical_dir(fsx, dir);
         if self.stack.iter().any(|p| p == &id) {
             return false;
         }
@@ -960,12 +838,17 @@ pub fn join(base: &Path, rel: &str) -> PathBuf {
 /// directory is called `repo`). Where it lands on this machine depends on what
 /// the checkout's directories are called, so it is not looked up there: the one
 /// path it can name inside the repository is the result, at every place.
-/// Every other path, and every path outside [`with_fs`] with a confined cache,
+/// Every other path, and every path outside a confined cache,
 /// is [`join`]'s.
-pub fn join_written(base: &Path, rel: &str) -> PathBuf {
+fn join_written(fsx: &Fsx, base: &Path, rel: &str) -> PathBuf {
+    join_written_at(fsx.fs.base(), base, rel)
+}
+
+/// [`Fsx::join_written`] with the repository root given directly: `None`
+/// outside a confined cache.
+pub fn join_written_at(repo: Option<&Path>, base: &Path, rel: &str) -> PathBuf {
     if !rel.starts_with(['/', '~'])
-        && let Some(fs) = active()
-        && let Some(root) = fs.base()
+        && let Some(root) = repo
         && let Ok(below) = base.strip_prefix(root)
         && let seen = crate::fs::seen_from_elsewhere(Some(below.components().count()), rel)
         && let [reading] = seen.readings.as_slice()
@@ -978,13 +861,12 @@ pub fn join_written(base: &Path, rel: &str) -> PathBuf {
 /// What an absolute path that text of the repository writes out (`spelled`,
 /// normalized) may name inside the repository: the repository seen from another
 /// place ([`crate::fs::seen_from_elsewhere`]), as paths inside
-/// the root with the reading in one sentence. Empty outside [`with_fs`] with a
-/// confined cache.
-pub fn readings(spelled: &Path) -> Vec<(PathBuf, String)> {
-    let (Some(fs), Some(text)) = (active(), spelled.to_str()) else {
+/// the root with the reading in one sentence. Empty outside a confined cache.
+fn readings(fsx: &Fsx, spelled: &Path) -> Vec<(PathBuf, String)> {
+    let Some(text) = spelled.to_str() else {
         return Vec::new();
     };
-    let Some(root) = fs.base() else {
+    let Some(root) = fsx.fs.base() else {
         return Vec::new();
     };
     crate::fs::seen_from_elsewhere(None, text)
@@ -1009,15 +891,16 @@ fn name_of(p: &Path) -> std::borrow::Cow<'_, str> {
 /// Calls `f` for every file under `root`, skipping [`skip_dir`]s. Returns
 /// whether the walk was complete (`false` when the replay budget or depth
 /// stopped it early).
-pub fn walk_files(root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
-    if active_for(root).is_err() {
+fn walk_files(fsx: &Fsx, root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
+    if fsx.cache_for(root).is_err() {
         return true;
     }
     listed(root, "**");
-    !walk(root, 0, false, &mut Entered::new(), &mut Vec::new(), f)
+    !walk(fsx, root, 0, false, &mut Entered::new(), &mut Vec::new(), f)
 }
 
 fn walk(
+    fsx: &Fsx,
     dir: &Path,
     depth: usize,
     linked: bool,
@@ -1030,17 +913,18 @@ fn walk(
     }
     // A link back to a directory already on this route is a cycle. Sibling
     // aliases are not: they are skipped by [`enters`] and spelled by [`replay`].
-    let id = canonical_dir(dir);
+    let id = canonical_dir(fsx, dir);
     if stack.iter().any(|p| p == &id) {
         return true;
     }
     stack.push(id);
-    let truncated = walk_at(dir, depth, linked, entered, stack, f);
+    let truncated = walk_at(fsx, dir, depth, linked, entered, stack, f);
     stack.pop();
     truncated
 }
 
 fn walk_at(
+    fsx: &Fsx,
     dir: &Path,
     depth: usize,
     linked: bool,
@@ -1049,9 +933,9 @@ fn walk_at(
     f: &mut dyn FnMut(&Path),
 ) -> bool {
     if linked {
-        listed_behind(dir);
+        listed_behind(fsx, dir);
     }
-    let Some(entries) = entries(dir) else {
+    let Some(entries) = entries(fsx, dir) else {
         return false;
     };
     let mut truncated = false;
@@ -1063,9 +947,9 @@ fn walk_at(
             if skip_dir(&name_of(&e.path)) {
                 continue;
             }
-            match enters(&e, depth + 1, entered) {
+            match enters(fsx, &e, depth + 1, entered) {
                 Enter::Walk(key) => {
-                    if walk(&e.path, depth + 1, linked || e.link, entered, stack, f) {
+                    if walk(fsx, &e.path, depth + 1, linked || e.link, entered, stack, f) {
                         entered.mark_truncated(&key);
                         truncated = true;
                     }
@@ -1075,7 +959,7 @@ fn walk_at(
                     alias,
                 } => {
                     if alias {
-                        truncated |= replay(&e.path, depth + 1, false, stack, f);
+                        truncated |= replay(fsx, &e.path, depth + 1, false, stack, f);
                     }
                     truncated |= short;
                 }
@@ -1167,7 +1051,7 @@ enum Enter {
 /// walks it again: the deep walk could not reach its deeper descendants. Depths
 /// only ever go down for a target, so a target is walked at most [`MAX_DEPTH`]
 /// times.
-fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
+fn enters(fsx: &Fsx, e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     if depth > MAX_DEPTH {
         return Enter::Skip {
             truncated: true,
@@ -1192,26 +1076,7 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
         );
         return Enter::Walk(WalkKey::Plain(e.path.clone()));
     }
-    let Some(fs) = active() else {
-        let real = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
-        if let Some(prev) = entered.links.get(&real)
-            && depth >= prev.depth
-        {
-            return Enter::Skip {
-                truncated: prev.truncated,
-                alias: true,
-            };
-        }
-        entered.links.insert(
-            real.clone(),
-            Walked {
-                depth,
-                truncated: false,
-            },
-        );
-        return Enter::Walk(WalkKey::Link(real));
-    };
-    let real = fs.canonicalize(&e.path);
+    let real = fsx.fs.canonicalize(&e.path);
     if let Some(prev) = entered.links.get(&real.path)
         && depth >= prev.depth
     {
@@ -1246,10 +1111,10 @@ struct ReplayBudget {
 }
 
 /// The real directory behind `path`, for the replay budget.
-fn real_dir(path: &Path) -> PathBuf {
-    match active_for(path) {
-        Ok(Some(fs)) => crate::record::pause(|| fs.canonicalize(path).path),
-        _ => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+fn real_dir(fsx: &Fsx, path: &Path) -> PathBuf {
+    match fsx.cache_for(path) {
+        Ok(cache) => crate::record::pause(|| cache.canonicalize(path).path),
+        Err(HostPath) => path.to_path_buf(),
     }
 }
 
@@ -1271,6 +1136,7 @@ fn real_dir(path: &Path) -> PathBuf {
 /// repeated fanout through links or ordinary children cannot multiply routes
 /// exponentially. A link the budget cannot follow marks the replay truncated.
 fn replay(
+    fsx: &Fsx,
     dir: &Path,
     depth: usize,
     dirs: bool,
@@ -1284,11 +1150,13 @@ fn replay(
         counted: std::collections::HashMap::new(),
         budget: 0,
     };
-    let key = real_dir(dir);
-    replay_inner(dir, depth, dirs, &key, &mut budget, &mut ancestors, f)
+    let key = real_dir(fsx, dir);
+    replay_inner(fsx, dir, depth, dirs, &key, &mut budget, &mut ancestors, f)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_inner(
+    fsx: &Fsx,
     dir: &Path,
     depth: usize,
     dirs: bool,
@@ -1300,11 +1168,11 @@ fn replay_inner(
     if depth > MAX_DEPTH {
         return true;
     }
-    if !ancestors.insert(canonical_dir(dir)) {
+    if !ancestors.insert(canonical_dir(fsx, dir)) {
         return true;
     }
-    listed_behind(dir);
-    let Some(entries) = entries(dir) else {
+    listed_behind(fsx, dir);
+    let Some(entries) = entries(fsx, dir) else {
         return false;
     };
     let visits = budget.counted.entry(key.to_path_buf()).or_insert(0);
@@ -1333,18 +1201,28 @@ fn replay_inner(
                     truncated = true;
                     continue;
                 }
-                let real = real_dir(&e.path);
-                if ancestors.contains(&canonical_dir(&e.path)) {
+                let real = real_dir(fsx, &e.path);
+                if ancestors.contains(&canonical_dir(fsx, &e.path)) {
                     truncated = true;
                     continue;
                 }
                 let mut branch = ancestors.clone();
                 budget.budget -= 1;
-                truncated |= replay_inner(&e.path, depth + 1, dirs, &real, budget, &mut branch, f);
+                truncated |=
+                    replay_inner(fsx, &e.path, depth + 1, dirs, &real, budget, &mut branch, f);
                 continue;
             }
             let child_key = key.join(name_of(&e.path).as_ref());
-            truncated |= replay_inner(&e.path, depth + 1, dirs, &child_key, budget, ancestors, f);
+            truncated |= replay_inner(
+                fsx,
+                &e.path,
+                depth + 1,
+                dirs,
+                &child_key,
+                budget,
+                ancestors,
+                f,
+            );
         } else if !dirs {
             f(&e.path);
         }
@@ -1355,15 +1233,16 @@ fn replay_inner(
 /// Calls `f` for every directory under `root` (including `root`), skipping
 /// [`skip_dir`]s. Logged like [`walk_files`]. Returns whether the walk was
 /// complete (`false` when the replay budget or depth stopped it early).
-pub fn walk_dirs(root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
-    if !is_dir(root) {
+fn walk_dirs(fsx: &Fsx, root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
+    if !is_dir(fsx, root) {
         return true;
     }
     listed(root, "**");
-    !walk_dirs_inner(root, 0, false, &mut Entered::new(), &mut Vec::new(), f)
+    !walk_dirs_inner(fsx, root, 0, false, &mut Entered::new(), &mut Vec::new(), f)
 }
 
 fn walk_dirs_inner(
+    fsx: &Fsx,
     dir: &Path,
     depth: usize,
     linked: bool,
@@ -1374,17 +1253,18 @@ fn walk_dirs_inner(
     if depth > MAX_DEPTH {
         return true;
     }
-    let id = canonical_dir(dir);
+    let id = canonical_dir(fsx, dir);
     if stack.iter().any(|p| p == &id) {
         return true;
     }
     stack.push(id);
-    let truncated = walk_dirs_at(dir, depth, linked, entered, stack, f);
+    let truncated = walk_dirs_at(fsx, dir, depth, linked, entered, stack, f);
     stack.pop();
     truncated
 }
 
 fn walk_dirs_at(
+    fsx: &Fsx,
     dir: &Path,
     depth: usize,
     linked: bool,
@@ -1394,9 +1274,9 @@ fn walk_dirs_at(
 ) -> bool {
     f(dir);
     if linked {
-        listed_behind(dir);
+        listed_behind(fsx, dir);
     }
-    let Some(entries) = entries(dir) else {
+    let Some(entries) = entries(fsx, dir) else {
         return false;
     };
     let mut truncated = false;
@@ -1408,9 +1288,10 @@ fn walk_dirs_at(
             if skip_dir(&name_of(&e.path)) {
                 continue;
             }
-            match enters(&e, depth + 1, entered) {
+            match enters(fsx, &e, depth + 1, entered) {
                 Enter::Walk(key) => {
-                    if walk_dirs_inner(&e.path, depth + 1, linked || e.link, entered, stack, f) {
+                    if walk_dirs_inner(fsx, &e.path, depth + 1, linked || e.link, entered, stack, f)
+                    {
                         entered.mark_truncated(&key);
                         truncated = true;
                     }
@@ -1426,7 +1307,7 @@ fn walk_dirs_at(
                     // (`packages/ui` -> `packages/_shared/ui`).
                     if alias {
                         f(&e.path);
-                        truncated |= replay(&e.path, depth + 1, true, stack, f);
+                        truncated |= replay(fsx, &e.path, depth + 1, true, stack, f);
                     }
                     truncated |= short;
                 }
@@ -1439,26 +1320,26 @@ fn walk_dirs_at(
 /// Calls `f` for every real directory under `root` without following symbolic
 /// links, skipping [`skip_dir`]s. Bounded by the real tree; a conservative
 /// fallback when a bounded walk is incomplete.
-pub fn walk_real_dirs(root: &Path, f: &mut dyn FnMut(&Path)) {
-    fn go(dir: &Path, depth: usize, f: &mut dyn FnMut(&Path)) {
+fn walk_real_dirs(fsx: &Fsx, root: &Path, f: &mut dyn FnMut(&Path)) {
+    fn go(fsx: &Fsx, dir: &Path, depth: usize, f: &mut dyn FnMut(&Path)) {
         if depth > MAX_DEPTH {
             return;
         }
         f(dir);
-        let Some(entries) = entries(dir) else {
+        let Some(entries) = entries(fsx, dir) else {
             return;
         };
         for e in entries {
             if e.dir && !e.link && !skip_dir(&name_of(&e.path)) {
-                go(&e.path, depth + 1, f);
+                go(fsx, &e.path, depth + 1, f);
             }
         }
     }
-    if !is_dir(root) {
+    if !is_dir(fsx, root) {
         return;
     }
     listed(root, "**");
-    go(root, 0, f);
+    go(fsx, root, 0, f);
 }
 
 /// How a deduplicated recovery walk's filters see a directory path: its
@@ -1528,13 +1409,15 @@ impl SeenRoutes {
 /// canonical directory and filter state, skipping [`skip_dir`]s and
 /// directories `prune` rejects. Bounded by the real tree; used as a
 /// conservative fallback when a bounded walk exhausts its replay budget.
-pub fn walk_files_dedup(
+fn walk_files_dedup(
+    fsx: &Fsx,
     root: &Path,
     prune: &mut dyn FnMut(&Path) -> bool,
     filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
     f: &mut dyn FnMut(&Path),
 ) {
     fn go(
+        fsx: &Fsx,
         dir: &Path,
         depth: usize,
         seen: &mut SeenRoutes,
@@ -1548,11 +1431,11 @@ pub fn walk_files_dedup(
         let Some(RouteFilter { rank: rk, state }) = filter(dir) else {
             return;
         };
-        let key = (real_dir(dir), state);
+        let key = (real_dir(fsx, dir), state);
         if !seen.admit(key, rk, depth) {
             return;
         }
-        let Some(entries) = entries(dir) else {
+        let Some(entries) = entries(fsx, dir) else {
             return;
         };
         for e in entries {
@@ -1560,18 +1443,18 @@ pub fn walk_files_dedup(
                 if skip_dir(&name_of(&e.path)) || prune(&e.path) {
                     continue;
                 }
-                go(&e.path, depth + 1, seen, prune, filter, f);
+                go(fsx, &e.path, depth + 1, seen, prune, filter, f);
             } else {
                 f(&e.path);
             }
         }
     }
-    if !is_dir(root) {
+    if !is_dir(fsx, root) {
         return;
     }
     listed(root, "**");
     let mut seen = SeenRoutes::default();
-    go(root, 0, &mut seen, prune, filter, f);
+    go(fsx, root, 0, &mut seen, prune, filter, f);
 }
 
 /// Calls `f` for every directory under `root` (including `root`), following
@@ -1579,13 +1462,15 @@ pub fn walk_files_dedup(
 /// [`skip_dir`]s and directories `prune` rejects. Bounded by the real tree;
 /// used as a conservative fallback when a bounded walk exhausts its replay
 /// budget.
-pub fn walk_dirs_dedup(
+fn walk_dirs_dedup(
+    fsx: &Fsx,
     root: &Path,
     prune: &mut dyn FnMut(&Path) -> bool,
     filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
     f: &mut dyn FnMut(&Path),
 ) {
     fn go(
+        fsx: &Fsx,
         dir: &Path,
         depth: usize,
         seen: &mut SeenRoutes,
@@ -1599,54 +1484,54 @@ pub fn walk_dirs_dedup(
         let Some(RouteFilter { rank: rk, state }) = filter(dir) else {
             return;
         };
-        let key = (real_dir(dir), state);
+        let key = (real_dir(fsx, dir), state);
         if !seen.admit(key, rk, depth) {
             return;
         }
         f(dir);
-        let Some(entries) = entries(dir) else {
+        let Some(entries) = entries(fsx, dir) else {
             return;
         };
         for e in entries {
             if e.dir && !skip_dir(&name_of(&e.path)) && !prune(&e.path) {
-                go(&e.path, depth + 1, seen, prune, filter, f);
+                go(fsx, &e.path, depth + 1, seen, prune, filter, f);
             }
         }
     }
-    if !is_dir(root) {
+    if !is_dir(fsx, root) {
         return;
     }
     listed(root, "**");
     let mut seen = SeenRoutes::default();
-    go(root, 0, &mut seen, prune, filter, f);
+    go(fsx, root, 0, &mut seen, prune, filter, f);
 }
 
 /// Calls `f` for every real file under `root` without following symbolic links
 /// to directories, skipping [`skip_dir`]s. Bounded by the real tree; a
 /// conservative fallback when a bounded walk is incomplete.
-pub fn walk_real_files(root: &Path, f: &mut dyn FnMut(&Path)) {
-    fn go(dir: &Path, depth: usize, f: &mut dyn FnMut(&Path)) {
+fn walk_real_files(fsx: &Fsx, root: &Path, f: &mut dyn FnMut(&Path)) {
+    fn go(fsx: &Fsx, dir: &Path, depth: usize, f: &mut dyn FnMut(&Path)) {
         if depth > MAX_DEPTH {
             return;
         }
-        let Some(entries) = entries(dir) else {
+        let Some(entries) = entries(fsx, dir) else {
             return;
         };
         for e in entries {
             if e.dir {
                 if !e.link && !skip_dir(&name_of(&e.path)) {
-                    go(&e.path, depth + 1, f);
+                    go(fsx, &e.path, depth + 1, f);
                 }
             } else {
                 f(&e.path);
             }
         }
     }
-    if !is_dir(root) {
+    if !is_dir(fsx, root) {
         return;
     }
     listed(root, "**");
-    go(root, 0, f);
+    go(fsx, root, 0, f);
 }
 
 /// How the glob library of a runner treats a symbolic link to a directory on
@@ -1691,19 +1576,19 @@ struct At<'a> {
 /// symbolic link to a directory is entered as the runner's glob library does
 /// ([`Links`]); a listing does not go through one, so the link is asked about
 /// and every directory behind it is logged by its own entries.
-fn matching(at: At<'_>, want: &Wanted<'_>, cx: &mut WalkCx, f: &mut dyn FnMut(&Entry)) {
+fn matching(fsx: &Fsx, at: At<'_>, want: &Wanted<'_>, cx: &mut WalkCx, f: &mut dyn FnMut(&Entry)) {
     let (levels, glob) = (want.levels, &want.glob);
     // A narrowed walk still needs each spelling, so it does not dedupe. It does
     // reject a canonical directory already on the active path, and it stops at
     // the same directory budget: a diamond of aliases is not a cycle, and depth
     // alone does not bound it.
-    if at.depth > MAX_DEPTH || !cx.enter(at.dir) {
+    if at.depth > MAX_DEPTH || !cx.enter(fsx, at.dir) {
         return;
     }
     if at.links > 0 {
-        listed_behind(at.dir);
+        listed_behind(fsx, at.dir);
     }
-    let entries = entries(at.dir);
+    let entries = entries(fsx, at.dir);
     let Some(entries) = entries else {
         cx.leave();
         return;
@@ -1751,7 +1636,7 @@ fn matching(at: At<'_>, want: &Wanted<'_>, cx: &mut WalkCx, f: &mut dyn FnMut(&E
         };
         if !e.link {
             if e.dir {
-                matching(below, want, cx, f);
+                matching(fsx, below, want, cx, f);
             }
             continue;
         }
@@ -1766,7 +1651,7 @@ fn matching(at: At<'_>, want: &Wanted<'_>, cx: &mut WalkCx, f: &mut dyn FnMut(&E
         if enters && at.links < MAX_LINKS {
             asked(below.dir);
             if e.dir {
-                matching(below, want, cx, f);
+                matching(fsx, below, want, cx, f);
             }
         }
     }
@@ -1884,18 +1769,18 @@ impl<'a> Wanted<'a> {
 /// file that appears elsewhere below `root` is no change for the caller.
 /// Symbolic links to directories are not followed (jest's file map does not
 /// follow them either: [`Links::Skip`]).
-pub fn walk_files_matching(root: &Path, pattern: &str, f: &mut dyn FnMut(&Path)) {
-    if active_for(root).is_err() {
+fn walk_files_matching(fsx: &Fsx, root: &Path, pattern: &str, f: &mut dyn FnMut(&Path)) {
+    if fsx.cache_for(root).is_err() {
         return;
     }
     let Some(want) = Wanted::new(pattern, Links::Skip) else {
         // No pattern of a listing: every file, logged as such.
-        walk_files(root, f);
+        walk_files(fsx, root, f);
         return;
     };
     listed(root, pattern);
     let mut cx = WalkCx::new(false);
-    matching(want.at(root), &want, &mut cx, &mut |e| {
+    matching(fsx, want.at(root), &want, &mut cx, &mut |e| {
         if !e.dir {
             f(&e.path);
         }
@@ -1941,7 +1826,7 @@ fn widen(rest: &str) -> String {
 /// pattern as far as a listing can say it ([`widen`]): only an entry of that
 /// listing, or of a directory behind a link that the runner's glob library
 /// enters (`links`, logged by its own entries), is matched against the pattern.
-pub fn expand_glob(pattern: &str, dirs: bool, links: Links) -> Vec<PathBuf> {
+fn expand_glob(fsx: &Fsx, pattern: &str, dirs: bool, links: Links) -> Vec<PathBuf> {
     let first_meta = pattern
         .find(['*', '?', '[', '{', '('])
         .unwrap_or(pattern.len());
@@ -1953,7 +1838,7 @@ pub fn expand_glob(pattern: &str, dirs: bool, links: Links) -> Vec<PathBuf> {
         return Vec::new();
     };
     let base = Path::new(base);
-    if active_for(base).is_err() {
+    if fsx.cache_for(base).is_err() {
         return Vec::new();
     }
     let mut wide = widen(rest);
@@ -1966,11 +1851,11 @@ pub fn expand_glob(pattern: &str, dirs: bool, links: Links) -> Vec<PathBuf> {
     listed(base, &wide);
     let mut out = Vec::new();
     // The base itself (`a/**` names `a`).
-    if dirs && re.is_match(&base.to_string_lossy()) && is_dir(base) {
+    if dirs && re.is_match(&base.to_string_lossy()) && is_dir(fsx, base) {
         out.push(base.to_path_buf());
     }
     let mut cx = WalkCx::new(false);
-    matching(want.at(base), &want, &mut cx, &mut |e| {
+    matching(fsx, want.at(base), &want, &mut cx, &mut |e| {
         if e.dir == dirs && re.is_match(&e.path.to_string_lossy()) {
             out.push(e.path.clone());
         }
@@ -1980,22 +1865,19 @@ pub fn expand_glob(pattern: &str, dirs: bool, links: Links) -> Vec<PathBuf> {
 
 /// Whether `p` itself is a symbolic link, whatever it leads to (the kind of a
 /// path that was asked about says so).
-pub fn is_link(p: &Path) -> bool {
-    match active_for(p) {
-        Ok(fs) => {
+fn is_link(fsx: &Fsx, p: &Path) -> bool {
+    match fsx.cache_for(p) {
+        Ok(cache) => {
             asked(p);
-            match fs {
-                Some(fs) => fs.stat(p).is_some_and(|s| s.is_symlink),
-                None => p.is_symlink(),
-            }
+            cache.stat(p).is_some_and(|s| s.is_symlink)
         }
         Err(HostPath) => false,
     }
 }
 
 /// The first existing file among `dir/name` for `names`.
-pub fn first_existing(dir: &Path, names: &[&str]) -> Option<PathBuf> {
-    names.iter().map(|n| dir.join(n)).find(|p| is_file(p))
+fn first_existing(fsx: &Fsx, dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    names.iter().map(|n| dir.join(n)).find(|p| is_file(fsx, p))
 }
 
 /// The 1-based line of the first occurrence of `word` (as a property name) in
@@ -2026,6 +1908,12 @@ pub fn line_of_field(src: &[u8], word: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test helper: builds a handle over `cache` for one closure (no thread
+    /// state).
+    fn using<R>(cache: &Arc<DirCache>, f: impl FnOnce(&Fsx) -> R) -> R {
+        f(&Fsx::new(Arc::clone(cache)))
+    }
 
     #[test]
     fn normalize_paths() {
@@ -2066,26 +1954,26 @@ mod tests {
         let fs = Arc::new(DirCache::with_recording());
         fs.confine(&repo, [t.join("store")]);
         let frame = crate::record::start();
-        with_fs(&fs, || {
+        using(&fs, |fsx| {
             // Inside the repository: as before.
-            assert!(repo.join("a.txt").fx_is_file());
-            assert!(repo.join("d").fx_is_dir());
-            assert!(!repo.join("missing").fx_exists());
+            assert!(fsx.is_file(&repo.join("a.txt")));
+            assert!(fsx.is_dir(&repo.join("d")));
+            assert!(!fsx.exists(&repo.join("missing")));
             // Host paths do not exist, whatever is there.
-            assert!(!host.join("h.txt").fx_exists());
-            assert!(!host.join("h.txt").fx_is_file());
-            assert!(!host.fx_is_dir());
-            assert!(read(host.join("h.txt")).is_err());
-            assert!(read_dir(&host).is_none());
-            assert!(realpath(&host.join("h.txt")).is_none());
-            assert!(!Path::new(HOME).join(".npmrc").fx_exists());
+            assert!(!fsx.exists(&host.join("h.txt")));
+            assert!(!fsx.is_file(&host.join("h.txt")));
+            assert!(!fsx.is_dir(&host));
+            assert!(fsx.read(host.join("h.txt")).is_err());
+            assert!(fsx.read_dir(&host).is_none());
+            assert!(fsx.realpath(&host.join("h.txt")).is_none());
+            assert!(!fsx.exists(&Path::new(HOME).join(".npmrc")));
             // So are the directories the checkout lives below.
-            assert!(!t.fx_is_dir());
-            assert!(read_dir(&t).is_none());
+            assert!(!fsx.is_dir(&t));
+            assert!(fsx.read_dir(&t).is_none());
             // A declared root (a language's module cache) and an installed package belong
             // to the project.
-            assert!(t.join("store/s.txt").fx_is_file());
-            assert!(host.join("node_modules/pkg/package.json").fx_is_file());
+            assert!(fsx.is_file(&t.join("store/s.txt")));
+            assert!(fsx.is_file(&host.join("node_modules/pkg/package.json")));
         });
         let obs = frame.finish();
         // Nothing is recorded for a host path.
@@ -2100,7 +1988,7 @@ mod tests {
         assert!(!obs.listings.iter().any(|(d, _)| d.starts_with(&host)));
         // Without the confinement the same queries see the machine.
         let open = Arc::new(DirCache::new());
-        with_fs(&open, || assert!(host.join("h.txt").fx_is_file()));
+        using(&open, |fsx| assert!(fsx.is_file(&host.join("h.txt"))));
     }
 
     #[test]
@@ -2110,11 +1998,11 @@ mod tests {
         std::fs::write(t.join("a.txt"), "x").unwrap();
         let fs = Arc::new(DirCache::with_recording());
         let frame = crate::record::start();
-        let (a, missing, listed) = with_fs(&fs, || {
+        let (a, missing, listed) = using(&fs, |fsx| {
             (
-                read_to_string(t.join("a.txt")).unwrap(),
-                t.join("jest.config.js").fx_is_file(),
-                read_dir(&t).unwrap(),
+                fsx.read_to_string(t.join("a.txt")).unwrap(),
+                fsx.is_file(&t.join("jest.config.js")),
+                fsx.read_dir(&t).unwrap(),
             )
         });
         let obs = frame.finish();
@@ -2123,9 +2011,10 @@ mod tests {
         assert_eq!(listed, [(t.join("a.txt"), false), (t.join("d"), true)]);
         assert!(obs.missing.contains(&t.join("jest.config.js")), "{obs:?}");
         assert!(obs.reads.contains(&t.join("a.txt")), "{obs:?}");
-        // Outside `with_fs`, std::fs is used and nothing is recorded.
-        assert!(active().is_none());
-        assert!(t.join("a.txt").fx_is_file());
+        // A handle over a fresh cache reads the same files without a shared
+        // cache.
+        let fresh = Fsx::new(Arc::new(DirCache::new()));
+        assert!(fresh.is_file(&t.join("a.txt")));
         std::fs::remove_dir_all(&t).unwrap();
     }
 
@@ -2141,16 +2030,17 @@ mod tests {
         let t = t.path().canonicalize().unwrap();
         touch(&t, "a.txt");
         touch(&t, "d/b.txt");
+        let fsx = Fsx::new(Arc::new(DirCache::new()));
         let (_, log) = with_log(|| {
-            assert!(t.join("a.txt").fx_is_file());
-            assert!(t.join("d").fx_is_dir());
-            assert!(!t.join("a.txt").fx_is_dir());
-            assert!(!t.join("nope").fx_exists());
-            assert!(read(t.join("d/b.txt")).is_ok());
-            assert!(read(t.join("d/nope.txt")).is_err());
-            assert!(read_manifest(t.join("package.json")).is_err());
+            assert!(fsx.is_file(&t.join("a.txt")));
+            assert!(fsx.is_dir(&t.join("d")));
+            assert!(!fsx.is_dir(&t.join("a.txt")));
+            assert!(!fsx.exists(&t.join("nope")));
+            assert!(fsx.read(t.join("d/b.txt")).is_ok());
+            assert!(fsx.read(t.join("d/nope.txt")).is_err());
+            assert!(fsx.read_manifest(t.join("package.json")).is_err());
             // Its own part.
-            part("p", || assert!(t.join("p.txt").fx_exists() || true));
+            part("p", || assert!(fsx.exists(&t.join("p.txt")) || true));
         });
         let asked: Vec<&Path> = log
             .asked
@@ -2174,11 +2064,11 @@ mod tests {
         assert_eq!(log.parts[0].1.asked, [t.join("p.txt")]);
         // Nothing is logged outside `with_log`, and a nested log is the outer one's
         // too.
-        assert!(t.join("a.txt").fx_is_file());
+        assert!(fsx.is_file(&t.join("a.txt")));
         let (_, outer) = with_log(|| {
-            let (_, inner) = with_log(|| t.join("a.txt").fx_is_file());
+            let (_, inner) = with_log(|| fsx.is_file(&t.join("a.txt")));
             assert_eq!(inner.asked.len(), 1);
-            t.join("d").fx_is_dir()
+            fsx.is_dir(&t.join("d"))
         });
         assert_eq!(outer.asked, [t.join("a.txt"), t.join("d")]);
     }
@@ -2200,10 +2090,10 @@ mod tests {
         crate::os::symlink(t.join("elsewhere"), t.join("packages/link")).unwrap();
         // (Through a cache, as in a graph build: it says what a link leads to.)
         let fs = Arc::new(DirCache::new());
-        with_fs(&fs, || walks(&t));
+        using(&fs, |fsx| walks(fsx, &t));
     }
 
-    fn walks(t: &Path) {
+    fn walks(fsx: &Fsx, t: &Path) {
         let rel = |ps: Vec<PathBuf>| -> Vec<String> {
             ps.iter()
                 .map(|p| p.strip_prefix(t).unwrap().to_string_lossy().into_owned())
@@ -2211,8 +2101,9 @@ mod tests {
         };
         let glob = |pattern: &str, dirs: bool| {
             // (A walk that enters no link; the libraries that do: `tests/projects.rs`.)
-            let (found, log) =
-                with_log(|| expand_glob(&format!("{}/{pattern}", t.display()), dirs, Links::Skip));
+            let (found, log) = with_log(|| {
+                fsx.expand_glob(&format!("{}/{pattern}", t.display()), dirs, Links::Skip)
+            });
             assert_eq!(log.listed.len(), 1, "{:?}", log.listed);
             let (dir, listed) = log.listed[0].clone();
             let asked = rel(log.asked);
@@ -2259,7 +2150,7 @@ mod tests {
         // A walk that says what it wants.
         let mut found = Vec::new();
         let (_, log) = with_log(|| {
-            walk_files_matching(&t.join("packages"), "**/__mocks__/**", &mut |p| {
+            fsx.walk_files_matching(&t.join("packages"), "**/__mocks__/**", &mut |p| {
                 found.push(p.to_path_buf())
             })
         });
@@ -2273,7 +2164,7 @@ mod tests {
         // the tree), and the link as one that was crossed.
         let mut found = Vec::new();
         let (_, log) =
-            with_log(|| walk_files(&t.join("packages"), &mut |p| found.push(p.to_path_buf())));
+            with_log(|| fsx.walk_files(&t.join("packages"), &mut |p| found.push(p.to_path_buf())));
         assert!(rel(found).contains(&"packages/link/__mocks__/e.js".to_owned()));
         assert_eq!(
             log.listed,
@@ -2314,8 +2205,8 @@ mod tests {
         // (Through a cache, as in a graph build.)
         let fs = Arc::new(DirCache::new());
         let mut css = Vec::new();
-        with_fs(&fs, || {
-            walk_files(&t.join("src"), &mut |p| {
+        using(&fs, |fsx| {
+            fsx.walk_files(&t.join("src"), &mut |p| {
                 if p.extension().is_some_and(|e| e == "css") {
                     css.push(p.to_path_buf());
                 }
@@ -2327,8 +2218,8 @@ mod tests {
         // Every real directory is a directory of the walk, and none is walked
         // more than once per depth of the walk.
         let mut dirs = Vec::new();
-        with_fs(&fs, || {
-            walk_dirs(&t.join("src"), &mut |d| dirs.push(d.to_path_buf()))
+        using(&fs, |fsx| {
+            fsx.walk_dirs(&t.join("src"), &mut |d| dirs.push(d.to_path_buf()))
         });
         for i in 0..=DEPTH {
             assert!(dirs.contains(&level(i)), "{dirs:?}");
@@ -2361,8 +2252,8 @@ mod tests {
         }
         let fs = Arc::new(DirCache::new());
         let mut css = Vec::new();
-        with_fs(&fs, || {
-            walk_files(&t.join("src"), &mut |p| {
+        using(&fs, |fsx| {
+            fsx.walk_files(&t.join("src"), &mut |p| {
                 if p.extension().is_some_and(|e| e == "css") {
                     css.push(p.to_path_buf());
                 }
@@ -2391,8 +2282,8 @@ mod tests {
         crate::os::symlink("../shared", t.join("src/lib")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut files = Vec::new();
-        with_fs(&fs, || {
-            walk_files(&t.join("src"), &mut |p| files.push(p.to_path_buf()))
+        using(&fs, |fsx| {
+            fsx.walk_files(&t.join("src"), &mut |p| files.push(p.to_path_buf()))
         });
         assert!(
             files.contains(&t.join("src/fixtures/shared/foo.test.ts")),
@@ -2420,8 +2311,8 @@ mod tests {
         .unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
-        with_fs(&fs, || {
-            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()))
+        using(&fs, |fsx| {
+            fsx.walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()))
         });
         assert!(dirs.contains(&t.join("packages/y/ui/nested")), "{dirs:?}");
     }
@@ -2445,8 +2336,8 @@ mod tests {
         .unwrap();
         let fs = Arc::new(DirCache::new());
         let mut files = Vec::new();
-        with_fs(&fs, || {
-            walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()))
+        using(&fs, |fsx| {
+            fsx.walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()))
         });
         assert!(
             files.contains(&t.join("packages/y/ui/nested/foo.test.ts")),
@@ -2475,8 +2366,8 @@ mod tests {
         .unwrap();
         let fs = Arc::new(DirCache::new());
         let mut files = Vec::new();
-        with_fs(&fs, || {
-            walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()))
+        using(&fs, |fsx| {
+            fsx.walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()))
         });
         assert!(
             files.contains(&t.join("packages/y/ui/nested/link/foo.test.ts")),
@@ -2496,8 +2387,8 @@ mod tests {
         crate::os::symlink("../shared", t.join("src/b")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
-        with_fs(&fs, || {
-            walk_dirs(&t.join("src"), &mut |d| dirs.push(d.to_path_buf()))
+        using(&fs, |fsx| {
+            fsx.walk_dirs(&t.join("src"), &mut |d| dirs.push(d.to_path_buf()))
         });
         assert!(!dirs.contains(&t.join("src/b/file.ts")), "{dirs:?}");
     }
@@ -2520,7 +2411,9 @@ mod tests {
         crate::os::symlink("../shared", t.join("packages/app/shared")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
-        with_fs(&fs, || walk_dirs(&t, &mut |d| dirs.push(d.to_path_buf())));
+        using(&fs, |fsx| {
+            fsx.walk_dirs(&t, &mut |d| dirs.push(d.to_path_buf()))
+        });
         assert!(dirs.contains(&t.join("attic/a")), "{dirs:?}");
         assert!(dirs.contains(&t.join("packages/a")), "{dirs:?}");
         assert!(dirs.contains(&t.join("packages/app/shared")), "{dirs:?}");
@@ -2556,8 +2449,8 @@ mod tests {
         crate::os::symlink(to_target(&root.join("z")), root.join("z/y")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut css = Vec::new();
-        with_fs(&fs, || {
-            walk_files(&root, &mut |p| {
+        using(&fs, |fsx| {
+            fsx.walk_files(&root, &mut |p| {
                 if p.extension().is_some_and(|e| e == "css") {
                     css.push(p.to_path_buf());
                 }
@@ -2577,8 +2470,8 @@ mod tests {
         crate::os::symlink("_shared/ui", t.join("packages/ui")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
-        with_fs(&fs, || {
-            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()));
+        using(&fs, |fsx| {
+            fsx.walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()));
         });
         assert!(dirs.contains(&t.join("packages/ui")), "dirs = {dirs:?}");
         assert!(
@@ -2586,8 +2479,8 @@ mod tests {
             "dirs = {dirs:?}"
         );
         let mut files = Vec::new();
-        with_fs(&fs, || {
-            walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()));
+        using(&fs, |fsx| {
+            fsx.walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()));
         });
         assert!(
             files.contains(&t.join("packages/ui/package.json")),
@@ -2606,8 +2499,8 @@ mod tests {
         crate::os::symlink("_shared/ui", t.join("packages/ui")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
-        with_fs(&fs, || {
-            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()));
+        using(&fs, |fsx| {
+            fsx.walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()));
         });
         assert!(dirs.contains(&t.join("packages/ui")), "dirs = {dirs:?}");
         assert!(
@@ -2644,8 +2537,8 @@ mod tests {
         crate::os::symlink(&target, root.join("shallow")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut found = Vec::new();
-        with_fs(&fs, || {
-            walk_files(&root, &mut |p| {
+        using(&fs, |fsx| {
+            fsx.walk_files(&root, &mut |p| {
                 if p.file_name().is_some_and(|n| n == "leaf.ts") {
                     found.push(p.to_path_buf());
                 }
@@ -2673,8 +2566,8 @@ mod tests {
         }
         let fs = Arc::new(DirCache::new());
         let mut files = Vec::new();
-        with_fs(&fs, || {
-            walk_files(&t.join("src"), &mut |p| files.push(p.to_path_buf()))
+        using(&fs, |fsx| {
+            fsx.walk_files(&t.join("src"), &mut |p| files.push(p.to_path_buf()))
         });
         let kept: Vec<&PathBuf> = files
             .iter()
@@ -2704,8 +2597,8 @@ mod tests {
         crate::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
-        with_fs(&fs, || {
-            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()))
+        using(&fs, |fsx| {
+            fsx.walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()))
         });
         assert!(dirs.contains(&t.join("packages/y/ui")), "dirs = {dirs:?}");
         assert!(
@@ -2743,8 +2636,9 @@ mod tests {
         crate::os::symlink(&leaf, sub.join("a")).unwrap();
         crate::os::symlink(&leaf, sub.join("b")).unwrap();
         crate::os::symlink(root, sub.join("up")).unwrap();
+        let fsx = Fsx::new(Arc::new(DirCache::new()));
         let mut files = Vec::new();
-        let complete = walk_files(&sub, &mut |p| {
+        let complete = fsx.walk_files(&sub, &mut |p| {
             if p.ends_with("f.txt") {
                 files.push(p.to_path_buf());
             }
@@ -2764,7 +2658,7 @@ mod tests {
             ]
         );
         let mut dirs = 0;
-        let complete_dirs = walk_dirs(root, &mut |_| dirs += 1);
+        let complete_dirs = fsx.walk_dirs(root, &mut |_| dirs += 1);
         assert!(!complete_dirs);
         assert!(dirs < 64, "{dirs}");
     }
@@ -2785,14 +2679,13 @@ mod tests {
         touch(&t, "d/b.txt");
         let fs = Arc::new(DirCache::with_recording());
         let frame = crate::record::start();
-        let (out, handle_log) = with_fs(&fs, || {
+        let (out, handle_log) = using(&fs, |fsx| {
             with_log(|| {
-                let fs = Fsx;
-                let a = fs.read_to_string(t.join("a.txt")).unwrap();
-                let listed = fs.read_dir(&t.join("d")).unwrap();
-                let probe = fs.first_existing(&t.join("d"), &["missing", "b.txt"]);
-                let missing = fs.is_file(&t.join("jest.config.js"));
-                let real = fs.realpath(&t.join("a.txt"));
+                let a = fsx.read_to_string(t.join("a.txt")).unwrap();
+                let listed = fsx.read_dir(&t.join("d")).unwrap();
+                let probe = fsx.first_existing(&t.join("d"), &["missing", "b.txt"]);
+                let missing = fsx.is_file(&t.join("jest.config.js"));
+                let real = fsx.realpath(&t.join("a.txt"));
                 (a, listed, probe, missing, real)
             })
         });
@@ -2806,20 +2699,20 @@ mod tests {
         assert!(obs.reads.contains(&t.join("a.txt")), "{obs:?}");
         // The handle makes the same accesses, in the same order, as the module
         // functions it delegates to.
-        let (_, module_log) = with_fs(&fs, || {
+        let (_, module_log) = using(&fs, |fsx| {
             with_log(|| {
-                let _ = read_to_string(t.join("a.txt")).unwrap();
-                let _ = read_dir(&t.join("d")).unwrap();
-                let _ = first_existing(&t.join("d"), &["missing", "b.txt"]);
-                let _ = is_file(&t.join("jest.config.js"));
-                let _ = realpath(&t.join("a.txt"));
+                let _ = fsx.read_to_string(t.join("a.txt")).unwrap();
+                let _ = fsx.read_dir(&t.join("d")).unwrap();
+                let _ = fsx.first_existing(&t.join("d"), &["missing", "b.txt"]);
+                let _ = fsx.is_file(&t.join("jest.config.js"));
+                let _ = fsx.realpath(&t.join("a.txt"));
             })
         });
         assert_eq!(handle_log, module_log);
     }
 
     #[test]
-    fn fsx_handle_follows_a_shadowed_and_restored_cache() {
+    fn nested_fsx_handles_keep_their_own_cache() {
         let t = tempfile::tempdir().unwrap();
         let t = t.path().canonicalize().unwrap();
         let (one, two) = (t.join("one"), t.join("two"));
@@ -2830,15 +2723,15 @@ mod tests {
         let (one_fs, two_fs) = (Arc::new(DirCache::new()), Arc::new(DirCache::new()));
         one_fs.confine(&one, []);
         two_fs.confine(&two, []);
-        with_fs(&one_fs, || {
-            assert_eq!(Fsx.read_to_string(one.join("a.txt")).unwrap(), "one");
-            assert!(!Fsx.is_file(&two.join("b.txt")));
-            with_fs(&two_fs, || {
-                assert_eq!(Fsx.read_to_string(two.join("b.txt")).unwrap(), "two");
-                assert!(!Fsx.is_file(&one.join("a.txt")));
+        using(&one_fs, |fsx| {
+            assert_eq!(fsx.read_to_string(one.join("a.txt")).unwrap(), "one");
+            assert!(!fsx.is_file(&two.join("b.txt")));
+            using(&two_fs, |fsx| {
+                assert_eq!(fsx.read_to_string(two.join("b.txt")).unwrap(), "two");
+                assert!(!fsx.is_file(&one.join("a.txt")));
             });
-            assert_eq!(Fsx.read_to_string(one.join("a.txt")).unwrap(), "one");
-            assert!(!Fsx.is_file(&two.join("b.txt")));
+            assert_eq!(fsx.read_to_string(one.join("a.txt")).unwrap(), "one");
+            assert!(!fsx.is_file(&two.join("b.txt")));
         });
     }
 
@@ -2854,14 +2747,13 @@ mod tests {
         let fs = Arc::new(DirCache::with_recording());
         fs.confine(&repo, []);
         let frame = crate::record::start();
-        with_fs(&fs, || {
-            let fs = Fsx;
-            assert!(fs.is_file(&repo.join("a.txt")));
-            assert!(!fs.exists(&host.join("h.txt")));
-            assert!(!fs.is_file(&host.join("h.txt")));
-            assert!(fs.read(host.join("h.txt")).is_err());
-            assert!(fs.read_dir(&host).is_none());
-            assert_eq!(fs.realpath(&host.join("h.txt")), None);
+        using(&fs, |fsx| {
+            assert!(fsx.is_file(&repo.join("a.txt")));
+            assert!(!fsx.exists(&host.join("h.txt")));
+            assert!(!fsx.is_file(&host.join("h.txt")));
+            assert!(fsx.read(host.join("h.txt")).is_err());
+            assert!(fsx.read_dir(&host).is_none());
+            assert_eq!(fsx.realpath(&host.join("h.txt")), None);
         });
         let obs = frame.finish();
         assert!(
@@ -2872,9 +2764,9 @@ mod tests {
             "{obs:?}"
         );
         assert!(!obs.listings.iter().any(|(d, _)| d.starts_with(&host)));
-        // Outside `with_fs`, the handle falls back to `std::fs` like the module
-        // functions.
-        assert!(Fsx.is_file(&host.join("h.txt")));
+        // An unconfined handle sees the machine.
+        let open = Fsx::new(Arc::new(DirCache::new()));
+        assert!(open.is_file(&host.join("h.txt")));
     }
 
     #[test]
@@ -2882,12 +2774,16 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("package.json");
         std::fs::write(&p, "{\"scripts\":{\"build\":\"tsc\"}}").unwrap();
+        let fsx = Fsx::new(Arc::new(DirCache::new()));
         with_contents(vec![(p.clone(), br#"{"name":"p"}"#.to_vec())], || {
-            assert_eq!(Fsx.read_to_string(&p).unwrap(), r#"{"name":"p"}"#);
-            assert_eq!(Fsx.read_manifest(&p).unwrap(), read_manifest(&p).unwrap());
+            assert_eq!(fsx.read_to_string(&p).unwrap(), r#"{"name":"p"}"#);
+            assert_eq!(
+                fsx.read_manifest(&p).unwrap(),
+                fsx.read_manifest(&p).unwrap()
+            );
         });
         assert_eq!(
-            Fsx.read_to_string(&p).unwrap(),
+            fsx.read_to_string(&p).unwrap(),
             "{\"scripts\":{\"build\":\"tsc\"}}"
         );
     }

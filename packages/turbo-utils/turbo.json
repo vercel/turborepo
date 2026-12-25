@@ -4,6 +4,10 @@
   "tasks": {
     "test": {
       "command": ["pnpm", "exec", "jest"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/crates/turborepo-repository/tests/fixtures/repo-description/**"
+      ],
       "tags": ["ci"]
     },
     "lint:prettier": {

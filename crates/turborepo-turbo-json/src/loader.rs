@@ -1247,7 +1247,7 @@ mod tests {
             .join_component(CONFIG_FILE)
             .create_with_contents(r#"{"extends":["//"],"tasks":{"check":{}}}"#)
             .unwrap();
-        let authoritative_dir = AnchoredSystemPathBuf::from_raw("workspace").unwrap();
+        let authoritative_dir = AnchoredSystemPathBuf::try_from("workspace").unwrap();
 
         let loader = TurboJsonLoader::workspace(
             TurboJsonReader::new(repo_root.to_owned()),
@@ -1306,7 +1306,7 @@ mod tests {
                 vec!["build".to_owned(), "lint".to_owned(), "special".to_owned()],
             ),
         ]);
-        let pkg_a_dir = AnchoredSystemPathBuf::from_raw("packages/pkg-a").unwrap();
+        let pkg_a_dir = AnchoredSystemPathBuf::try_from("packages/pkg-a").unwrap();
 
         let reader = TurboJsonReader::new(repo_root.to_owned());
         let loader = TurboJsonLoader::workspace_no_turbo_json(
@@ -1351,7 +1351,7 @@ mod tests {
     fn test_no_turbo_json_keeps_aggregate_scope_without_scripts() {
         let root_dir = tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(root_dir.path()).unwrap();
-        let aggregate_dir = AnchoredSystemPathBuf::from_raw("workspace").unwrap();
+        let aggregate_dir = AnchoredSystemPathBuf::try_from("workspace").unwrap();
         let loader = TurboJsonLoader::workspace_no_turbo_json(
             TurboJsonReader::new(repo_root.to_owned()),
             std::iter::once((PackageName::from("cargo-workspace"), &*aggregate_dir)),
@@ -2258,7 +2258,7 @@ mod tests {
         let custom_root = RootConfig::read(repo_root, &custom_root_path)
             .unwrap()
             .unwrap();
-        let root_scope_dir = AnchoredSystemPathBuf::from_raw("").unwrap();
+        let root_scope_dir = AnchoredSystemPathBuf::try_from("").unwrap();
         let scope = PackageName::from("root-scope");
         let loader = TurboJsonLoader::workspace(
             TurboJsonReader::new(repo_root.to_owned()).with_root_config(Some(custom_root)),

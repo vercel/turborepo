@@ -1648,7 +1648,7 @@ mod tests {
         let scope = ScopeOpts {
             affected_range: affected.then_some((None, None)),
             pkg_inference_root: inference
-                .then(|| AnchoredSystemPathBuf::from_raw("packages/app").unwrap()),
+                .then(|| AnchoredSystemPathBuf::try_from("packages/app").unwrap()),
             ..Default::default()
         };
         SelectionStrategy::resolve(

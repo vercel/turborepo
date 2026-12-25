@@ -203,7 +203,7 @@ fn unavailable_resolution_domain(
         ExternalResolutionData::Unavailable(ResolutionUnavailableReason::new(code, message)),
     )
     .with_fallback_inputs([
-        AnchoredSystemPathBuf::from_raw("package.json").expect("static path is valid")
+        AnchoredSystemPathBuf::try_from("package.json").expect("static path is valid")
     ])
 }
 
@@ -564,7 +564,7 @@ mod tests {
             &test_members(knowledge),
             test_dependencies(),
             Some(lockfile),
-            AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
+            AnchoredSystemPathBuf::try_from("bun.lock").unwrap(),
         )
         .map_err(|error| error.to_string())
         .map(|domain| test_resolution_data(knowledge, domain))
@@ -666,7 +666,7 @@ mod tests {
                 &test_members(&knowledge),
                 dependencies.clone(),
                 Some(&bun_artifact_lockfile(checksum)),
-                AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
+                AnchoredSystemPathBuf::try_from("bun.lock").unwrap(),
             )
             .unwrap();
             test_resolution_data(&knowledge, domain)
@@ -715,7 +715,7 @@ mod tests {
                 &test_members(&knowledge),
                 dependencies.clone(),
                 Some(&npm_lockfile(integrity)),
-                AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+                AnchoredSystemPathBuf::try_from("package-lock.json").unwrap(),
             )
             .unwrap();
             test_resolution_data(&knowledge, domain)
@@ -787,7 +787,7 @@ mod tests {
                 &test_members(&knowledge),
                 dependencies,
                 Some(&lockfile_for(nested_child)),
-                AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
+                AnchoredSystemPathBuf::try_from("bun.lock").unwrap(),
             )
             .unwrap();
             domain.data().clone()
@@ -894,7 +894,7 @@ mod tests {
                     BTreeMap::from([("foo".to_string(), "1.0.0".to_string())]),
                 )]),
                 Some(lockfile),
-                AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
+                AnchoredSystemPathBuf::try_from("bun.lock").unwrap(),
             )
         };
         let error = resolve(&bun_lockfile("missing.patch"))

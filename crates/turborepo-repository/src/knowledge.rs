@@ -334,7 +334,7 @@ impl RepositoryKnowledge {
         // each manifest's resolution for containment and duplicate detection
         // instead of walking the same filesystem paths for both checks.
         let physical_repository_root = canonical_physical_path(repository_root.as_std_path());
-        let root_definition_path = AnchoredSystemPathBuf::from_raw("package.json")?;
+        let root_definition_path = AnchoredSystemPathBuf::try_from("package.json")?;
         let root_javascript_scope =
             root_javascript_name.map(|user_facing_name| RootJavaScriptScope {
                 user_facing_name,

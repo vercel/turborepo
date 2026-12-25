@@ -43,6 +43,7 @@ lint-harness = ["dep:toml"]
 
 [dependencies]
 anyhow = { workspace = true }
+dunce = { workspace = true }
 miette = { workspace = true }
 # `affected` barrel pruning: candidates must parse without errors at both revisions.
 oxc_allocator = { workspace = true }

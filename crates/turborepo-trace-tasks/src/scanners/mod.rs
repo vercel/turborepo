@@ -60,8 +60,8 @@ pub struct Scanner {
 pub const SCANNERS: &[Scanner] = &[
     Scanner {
         name: "refs",
-        scan: |_, t, out| {
-            refs::add_spec(t.base, t.text, t.ctx_dir, out);
+        scan: |cx, t, out| {
+            refs::add_spec(cx.fs, t.base, t.text, t.ctx_dir, out);
         },
     },
     Scanner {

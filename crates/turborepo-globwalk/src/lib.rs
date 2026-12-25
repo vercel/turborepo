@@ -5354,7 +5354,7 @@ mod pattern_set_test {
 
         for path in entries(tmp.path()) {
             let anchored =
-                AnchoredSystemPathBuf::from_raw(path.replace('/', std::path::MAIN_SEPARATOR_STR))
+                AnchoredSystemPathBuf::try_from(path.replace('/', std::path::MAIN_SEPARATOR_STR))
                     .unwrap();
             let unix = RelativeUnixPathBuf::new(path.clone()).unwrap();
             let expected = walked.contains(&path);
@@ -5363,7 +5363,7 @@ mod pattern_set_test {
             assert_eq!(matcher.is_match(&anchored), expected, "anchored {path:?}");
         }
 
-        let excluded = AnchoredSystemPathBuf::from_raw(
+        let excluded = AnchoredSystemPathBuf::try_from(
             ["pkg", "src", "inner", "util.ts"].join(std::path::MAIN_SEPARATOR_STR),
         )
         .unwrap();
@@ -5373,7 +5373,7 @@ mod pattern_set_test {
         assert!(!matcher.is_match(&outside));
         assert!(!matcher.is_excluded(&outside));
 
-        let cased = AnchoredSystemPathBuf::from_raw(
+        let cased = AnchoredSystemPathBuf::try_from(
             ["PKG", "src", "index.ts"].join(std::path::MAIN_SEPARATOR_STR),
         )
         .unwrap();

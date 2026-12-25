@@ -7,7 +7,6 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::fsx;
 use turborepo_trace_tasks::{
     Options, TaskSet, discover,
     sources::Workspace,
@@ -395,9 +394,7 @@ fn go_modules_have_the_tasks_turbo_derives() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join("packages/lib/cmd"), root.join("apps/api/linked"))
         .unwrap();
-    let set = fsx::with_fs(&fsx::cache(), || {
-        tasks(&root, &[".", "apps/api", "packages/lib", "tools/other"])
-    });
+    let set = tasks(&root, &[".", "apps/api", "packages/lib", "tools/other"]);
     assert_eq!(
         names(&set, "apps/api"),
         ["build", "dev", "format", "lint", "test"]

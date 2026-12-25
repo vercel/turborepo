@@ -164,6 +164,32 @@ fn test_task_hashes() -> Result<(), anyhow::Error> {
 }
 
 #[test]
+fn test_query_does_not_open_cache_when_task_access_is_off() -> Result<(), anyhow::Error> {
+    let repo = turborepo_testkit::TestRepo::builder()
+        .fixture("basic_monorepo")
+        .package_manager("npm@10.5.0")
+        .build()?;
+
+    let output = repo
+        .turbo()?
+        .args([
+            "query",
+            "query { packages { items { tasks { items { fullName hash } } } } }",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "query failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !repo.root().join(".turbo/cache").exists(),
+        "query opened a run session cache it does not use"
+    );
+    Ok(())
+}
+
+#[test]
 fn test_task_hashes_match_dry_run() -> Result<(), anyhow::Error> {
     let repo = turborepo_testkit::TestRepo::builder()
         .fixture("task_hash")

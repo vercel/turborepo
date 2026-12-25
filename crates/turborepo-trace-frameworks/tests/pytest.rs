@@ -9,10 +9,15 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use turborepo_trace_core::Fsx;
 use turborepo_trace_frameworks::{
-    Framework, Fsx, InputRole, SimpleResolver, Target, framework,
+    Framework, InputRole, SimpleResolver, Target, framework,
     pytest::{self, ImportMode, Pytest},
 };
+
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -48,9 +53,9 @@ fn registered() {
 fn pyproject_config_and_discovery() {
     let root = fixture("pytest-basic");
     let test_a = root.join("tests/test_a.py");
-    let config = Pytest.config_for(&test_a, &Fsx).unwrap();
+    let config = Pytest.config_for(&test_a, &new_fs()).unwrap();
     assert_eq!(config, root.join("pyproject.toml"));
-    let cfg = pytest::load_config(&config);
+    let cfg = pytest::load_config(&new_fs(), &config);
     assert_eq!(cfg.rootdir, root);
     assert_eq!(cfg.import_mode, ImportMode::Importlib);
     assert_eq!(cfg.plugins, ["demo_plugin"]);
@@ -58,7 +63,7 @@ fn pyproject_config_and_discovery() {
     assert_eq!(cfg.pythonpath, [root.join("src")]);
     assert_eq!(cfg.testpaths, ["tests"]);
 
-    let inputs = Pytest.load(&config, &Fsx);
+    let inputs = Pytest.load(&config, &new_fs());
     let p = &inputs.projects[0];
     assert_eq!(p.global.config_files, [root.join("pyproject.toml")]);
     assert_eq!(
@@ -68,7 +73,7 @@ fn pyproject_config_and_discovery() {
     assert_eq!(p.resolution.module_paths, [root.join("src")]);
     let tests: Vec<String> = p
         .discovery
-        .enumerate()
+        .enumerate(&new_fs())
         .iter()
         .map(|t| rel(&root, t))
         .collect();
@@ -83,7 +88,13 @@ fn pyproject_config_and_discovery() {
     );
 
     let resolver = SimpleResolver::default();
-    let ti = Pytest.test_inputs(p, &test_a, b"from demo import thing\n", &resolver, &Fsx);
+    let ti = Pytest.test_inputs(
+        p,
+        &test_a,
+        b"from demo import thing\n",
+        &resolver,
+        &new_fs(),
+    );
     assert_eq!(
         entry_names(&root, &ti),
         [
@@ -107,7 +118,7 @@ fn pyproject_config_and_discovery() {
 
     let test_b = root.join("tests/unit/test_b.py");
     let src = std::fs::read(&test_b).unwrap();
-    let ti = Pytest.test_inputs(p, &test_b, &src, &resolver, &Fsx);
+    let ti = Pytest.test_inputs(p, &test_b, &src, &resolver, &new_fs());
     assert_eq!(
         entry_names(&root, &ti),
         [
@@ -126,7 +137,7 @@ fn pyproject_config_and_discovery() {
         ]
     );
     // importlib mode: only pythonpath goes on sys.path.
-    let (front, back) = pytest::test_import_roots(&cfg, &test_b);
+    let (front, back) = pytest::test_import_roots(&new_fs(), &cfg, &test_b);
     assert_eq!(front, [root.join("src")]);
     assert!(back.is_empty());
 }
@@ -137,20 +148,20 @@ fn rootdir_rules_and_confcutdir() {
     let test = root.join("pkg/sub/thing_spec.py");
     // setup.cfg without [tool:pytest] is not a config; pytest.ini wins over
     // tox.ini.
-    let (rootdir, config) = pytest::rootdir_for(&test);
+    let (rootdir, config) = pytest::rootdir_for(&new_fs(), &test);
     assert_eq!(rootdir, root);
     assert_eq!(config, Some(root.join("pytest.ini")));
-    let inputs = Pytest.load(&root.join("pytest.ini"), &Fsx);
+    let inputs = Pytest.load(&root.join("pytest.ini"), &new_fs());
     let p = &inputs.projects[0];
     assert!(p.global.probes.is_empty());
     let tests: Vec<String> = p
         .discovery
-        .enumerate()
+        .enumerate(&new_fs())
         .iter()
         .map(|t| rel(&root, t))
         .collect();
     assert_eq!(tests, ["pkg/sub/thing_spec.py"]);
-    let ti = Pytest.test_inputs(p, &test, b"", &SimpleResolver::default(), &Fsx);
+    let ti = Pytest.test_inputs(p, &test, b"", &SimpleResolver::default(), &new_fs());
     // confcutdir = pkg: the root conftest.py is not loaded.
     assert_eq!(entry_names(&root, &ti), ["pkg/conftest.py"]);
     assert_eq!(
@@ -166,18 +177,18 @@ fn rootdir_rules_and_confcutdir() {
 fn setup_py_rootdir_prepend_mode() {
     let root = fixture("pytest-setuppy");
     let test = root.join("lib/tests/test_x.py");
-    let config = Pytest.config_for(&test, &Fsx).unwrap();
+    let config = Pytest.config_for(&test, &new_fs()).unwrap();
     assert_eq!(config, root.join("setup.py"));
-    let inputs = Pytest.load(&config, &Fsx);
+    let inputs = Pytest.load(&config, &new_fs());
     let p = &inputs.projects[0];
     assert_eq!(p.root_dir, root);
     assert!(p.global.config_files.is_empty());
-    let cfg = pytest::load_config(&config);
+    let cfg = pytest::load_config(&new_fs(), &config);
     assert_eq!(cfg.import_mode, ImportMode::Prepend);
-    let (front, back) = pytest::test_import_roots(&cfg, &test);
+    let (front, back) = pytest::test_import_roots(&new_fs(), &cfg, &test);
     assert_eq!(front, [root.join("lib/tests")]);
     assert!(back.is_empty());
-    let ti = Pytest.test_inputs(p, &test, b"", &SimpleResolver::default(), &Fsx);
+    let ti = Pytest.test_inputs(p, &test, b"", &SimpleResolver::default(), &new_fs());
     assert_eq!(
         ti.probes,
         [
@@ -192,15 +203,15 @@ fn setup_py_rootdir_prepend_mode() {
 #[test]
 fn snapshot_of_inputs() {
     let root = fixture("pytest-basic");
-    let inputs = Pytest.load(&root.join("pyproject.toml"), &Fsx);
+    let inputs = Pytest.load(&root.join("pyproject.toml"), &new_fs());
     let p = &inputs.projects[0];
     let tests: Vec<_> = p
         .discovery
-        .enumerate()
+        .enumerate(&new_fs())
         .iter()
         .map(|t| {
             let src = std::fs::read(t).unwrap();
-            Pytest.test_inputs(p, t, &src, &SimpleResolver::default(), &Fsx)
+            Pytest.test_inputs(p, t, &src, &SimpleResolver::default(), &new_fs())
         })
         .collect();
     let v = json!({ "inputs": inputs, "tests": tests });

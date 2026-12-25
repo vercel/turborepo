@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     recognizers::{
@@ -19,7 +19,7 @@ use crate::{
 /// uncertainties (with a membership of `cfg_dir`), a glob is a membership, a
 /// directory a `**` membership. Returns false when something was not statically
 /// known.
-pub fn add_spec(base: &Path, s: &str, cfg_dir: &Path, out: &mut TaskSpec) -> bool {
+pub fn add_spec(fs: &Fsx, base: &Path, s: &str, cfg_dir: &Path, out: &mut TaskSpec) -> bool {
     if is_url(s) {
         unknown(
             out,
@@ -30,11 +30,11 @@ pub fn add_spec(base: &Path, s: &str, cfg_dir: &Path, out: &mut TaskSpec) -> boo
         return false;
     }
     if crate::glob::is_glob(s) || s.starts_with('!') {
-        add_glob(base, s, "API spec", out);
+        add_glob(fs, base, s, "API spec", out);
         return true;
     }
     let p = fsx::join(base, s);
-    if fsx::is_dir(&p) {
+    if fs.is_dir(&p) {
         out.membership(p, "**", "API spec directory");
         return true;
     }
@@ -46,7 +46,7 @@ pub fn add_spec(base: &Path, s: &str, cfg_dir: &Path, out: &mut TaskSpec) -> boo
             continue;
         }
         out.input(f.clone());
-        let Ok(text) = fsx::read_to_string(&f) else {
+        let Ok(text) = fs.read_to_string(&f) else {
             continue;
         };
         let dir = f.parent().unwrap_or(base).to_path_buf();

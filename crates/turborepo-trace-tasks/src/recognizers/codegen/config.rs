@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_lang_js::extract::config::{ConfigObj, ConfigVal};
 
 pub use crate::scanners::refs::{add_spec, spec_refs};
@@ -31,26 +31,26 @@ use crate::{
 /// Loads the config file `path` (recorded as a config of `out`; a missing file
 /// is a probe). Returns `None` when the file is missing or unreadable as its
 /// format.
-pub fn load(path: &Path, out: &mut TaskSpec) -> Option<ConfigVal> {
+pub fn load(fs: &Fsx, path: &Path, out: &mut TaskSpec) -> Option<ConfigVal> {
     out.config(path.to_path_buf());
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     match ext {
         "js" | "cjs" | "mjs" | "ts" | "cts" | "mts" => {
-            if !fsx::is_file(path) {
+            if !fs.is_file(path) {
                 return None;
             }
-            load_js_config(path, out)
+            load_js_config(fs, path, out)
         }
         "yml" | "yaml" => {
-            let s = fsx::read_to_string(path).ok()?;
+            let s = fs.read_to_string(path).ok()?;
             parse_yaml(&s)
         }
         "toml" => {
-            let s = fsx::read_to_string(path).ok()?;
+            let s = fs.read_to_string(path).ok()?;
             parse_toml(&s)
         }
         _ => {
-            let bytes = fsx::read(path).ok()?;
+            let bytes = fs.read(path).ok()?;
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 return Some(from_json(&v));
             }
@@ -63,14 +63,15 @@ pub fn load(path: &Path, out: &mut TaskSpec) -> Option<ConfigVal> {
                 }
             }
             // JSONC: the JS evaluator reads it as an expression.
-            load_js_json(path)
+            load_js_json(fs, path)
         }
     }
 }
 
 /// A JSON-with-comments file through the JS evaluator.
-fn load_js_json(path: &Path) -> Option<ConfigVal> {
+fn load_js_json(fs: &Fsx, path: &Path) -> Option<ConfigVal> {
     let l = turborepo_trace_frameworks::jsconfig::load(
+        fs,
         path,
         turborepo_trace_frameworks::jsconfig::LoadOptions::default(),
     );
@@ -289,7 +290,9 @@ pub enum PathRole {
 /// (network), a glob a membership, a directory a `**` membership (or
 /// `dir_pattern`), a file an input. Returns false when something was not
 /// statically known.
+#[allow(clippy::too_many_arguments)]
 pub fn add_location(
+    fs: &Fsx,
     base: &Path,
     s: &str,
     role: PathRole,
@@ -321,20 +324,20 @@ pub fn add_location(
         return false;
     }
     if let Some(neg) = s.strip_prefix('!') {
-        add_glob(base, &format!("!{neg}"), reason, out);
+        add_glob(fs, base, &format!("!{neg}"), reason, out);
         return true;
     }
     if crate::glob::is_glob(s) {
-        add_glob(base, s, reason, out);
-        if role == PathRole::Code && !expand_code(base, s, reason, cfg_dir, out) {
+        add_glob(fs, base, s, reason, out);
+        if role == PathRole::Code && !expand_code(fs, base, s, reason, cfg_dir, out) {
             return false;
         }
         return true;
     }
     let p = fsx::join(base, s);
-    if fsx::is_dir(&p) {
+    if fs.is_dir(&p) {
         out.membership(p.clone(), dir_pattern, reason);
-        if role == PathRole::Code && !expand_code(&p, dir_pattern, reason, cfg_dir, out) {
+        if role == PathRole::Code && !expand_code(fs, &p, dir_pattern, reason, cfg_dir, out) {
             return false;
         }
     } else {
@@ -360,20 +363,21 @@ struct GlobWalk {
     truncated: bool,
 }
 
-fn dir_key(p: &Path) -> PathBuf {
-    fsx::realpath(p).unwrap_or_else(|| fsx::normalize(p))
+fn dir_key(fs: &Fsx, p: &Path) -> PathBuf {
+    fs.realpath(p).unwrap_or_else(|| fsx::normalize(p))
 }
 
 /// Loads matching JS modules. A walk that stops early records uncertainty; the
 /// membership already added is the conservative coverage.
 fn expand_code(
+    fs: &Fsx,
     base: &Path,
     pattern: &str,
     reason: &str,
     cfg_dir: &Path,
     out: &mut TaskSpec,
 ) -> bool {
-    let walked = expand_glob_walk(base, pattern);
+    let walked = expand_glob_walk(fs, base, pattern);
     for f in walked.files {
         if EntryLang::of(&f) == EntryLang::Js {
             out.entry(f, EntryLang::Js);
@@ -395,12 +399,13 @@ fn expand_code(
 /// [`MAX_GLOB_FILES`], sorted. Walks only below the pattern's static prefix,
 /// skipping `node_modules` and VCS directories. Each canonical directory is
 /// listed once, and directory and entry visits stop at their own budgets.
-pub fn expand_glob(base: &Path, pattern: &str) -> Vec<PathBuf> {
-    expand_glob_walk(base, pattern).files
+pub fn expand_glob(fs: &Fsx, base: &Path, pattern: &str) -> Vec<PathBuf> {
+    expand_glob_walk(fs, base, pattern).files
 }
 
-fn expand_glob_walk(base: &Path, pattern: &str) -> GlobWalk {
+fn expand_glob_walk(fs: &Fsx, base: &Path, pattern: &str) -> GlobWalk {
     expand_glob_limited(
+        fs,
         base,
         pattern,
         MAX_GLOB_DIRS,
@@ -410,6 +415,7 @@ fn expand_glob_walk(base: &Path, pattern: &str) -> GlobWalk {
 }
 
 fn expand_glob_limited(
+    fs: &Fsx,
     base: &Path,
     pattern: &str,
     max_dirs: usize,
@@ -420,7 +426,7 @@ fn expand_glob_limited(
     let root = fsx::join(base, prefix);
     let mut files = Vec::new();
     if rest.is_empty() {
-        if fsx::is_file(&root) {
+        if fs.is_file(&root) {
             files.push(root);
         }
         return GlobWalk {
@@ -434,7 +440,7 @@ fn expand_glob_limited(
     let mut entries = 0usize;
     let mut truncated = false;
     while let Some((d, depth)) = stack.pop() {
-        let id = dir_key(&d);
+        let id = dir_key(fs, &d);
         if !seen.insert(id) {
             continue;
         }
@@ -443,7 +449,7 @@ fn expand_glob_limited(
             truncated = true;
             break;
         }
-        for (p, is_dir) in fsx::read_dir(&d).unwrap_or_default() {
+        for (p, is_dir) in fs.read_dir(&d).unwrap_or_default() {
             entries += 1;
             if entries > max_entries {
                 truncated = true;
@@ -504,8 +510,6 @@ pub fn dir_of(p: &Path) -> PathBuf {
 mod tests {
     use std::path::Path;
 
-    use turborepo_trace_core::fsx;
-
     use super::{expand_glob_limited, *};
     use crate::spec::TaskSpec;
 
@@ -525,6 +529,7 @@ mod tests {
         let dir = Path::new(".");
         let mut out = TaskSpec::default();
         let known = add_location(
+            crate::test_fs(),
             dir,
             "https://user:s3cret@example.test/schema.graphql?token=s3cret#frag",
             PathRole::Data,
@@ -548,6 +553,7 @@ mod tests {
 
         let mut clean = TaskSpec::default();
         add_location(
+            crate::test_fs(),
             dir,
             "https://example.test/schema.graphql",
             PathRole::Data,
@@ -579,19 +585,18 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("a.js"), "export {}\n").unwrap();
         std::os::unix::fs::symlink(&sub, root.join("alias")).unwrap();
-        let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+        let fs = Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()));
         let mut out = TaskSpec::default();
-        fsx::with_fs(&fs, || {
-            add_location(
-                &root,
-                "**/*.js",
-                PathRole::Code,
-                "**",
-                "graphql schema",
-                &root,
-                &mut out,
-            );
-        });
+        add_location(
+            &fs,
+            &root,
+            "**/*.js",
+            PathRole::Code,
+            "**",
+            "graphql schema",
+            &root,
+            &mut out,
+        );
         let listed = out
             .entries
             .iter()
@@ -621,7 +626,7 @@ mod tests {
         std::fs::create_dir_all(root.join("a")).unwrap();
         std::fs::create_dir_all(root.join("b")).unwrap();
         std::fs::write(root.join("a/f.js"), "").unwrap();
-        let walked = expand_glob_limited(&root, "**/*.js", 1, 100, 10);
+        let walked = expand_glob_limited(crate::test_fs(), &root, "**/*.js", 1, 100, 10);
         assert!(walked.truncated);
         assert!(walked.files.len() <= 1);
         let _ = std::fs::remove_dir_all(&root);

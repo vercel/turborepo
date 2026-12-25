@@ -23,9 +23,9 @@
 //!
 //! All of it lives in one group per file, with
 //! [`crate::shard::FRAMEWORK_LEVEL`] as its reference index. Adapters read the
-//! filesystem through the tracer's recording dir cache
-//! ([`turborepo_trace_core::fsx::with_fs`]), so config discovery probes
-//! and config reads are recorded too.
+//! filesystem through an [`turborepo_trace_core::Fsx`] handle over the tracer's
+//! recording dir cache, so config discovery probes and config reads are
+//! recorded too.
 //!
 //! Invalidation: the test's group lists its config files as config inputs
 //! (contents are part of the shard key, and `affected` treats them as inputs of
@@ -125,11 +125,13 @@ pub struct ConfigPaths {
     /// Node.js test runner its scripts start
     /// ([`ConfigPaths::node_test_runs`]), read when first asked for.
     manifests: Vec<(String, OnceLock<String>)>,
+    /// File access.
+    fs: Fsx,
 }
 
 impl ConfigPaths {
     /// The config files among `files` (repo-relative, sorted).
-    pub fn new(repo: &Path, files: &[String]) -> Self {
+    pub fn new(fs: Fsx, repo: &Path, files: &[String]) -> Self {
         let names = config_names();
         let paths: Vec<String> = files
             .iter()
@@ -161,6 +163,7 @@ impl ConfigPaths {
             multi,
             digests: Mutex::default(),
             below_node_modules: repo.components().any(|c| c.as_os_str() == "node_modules"),
+            fs,
         }
     }
 
@@ -244,8 +247,10 @@ impl ConfigPaths {
             })
             .map(|(path, runs)| {
                 runs.get_or_init(|| {
-                    let runs =
-                        turborepo_trace_frameworks::nodetest::manifest_runs(&self.repo.join(path));
+                    let runs = turborepo_trace_frameworks::nodetest::manifest_runs(
+                        &self.fs,
+                        &self.repo.join(path),
+                    );
                     if runs.is_empty() {
                         return String::new();
                     }
@@ -728,10 +733,14 @@ impl<'a> Fw<'a> {
     /// of the package that goes keeps no file of it anyway).
     fn recorded<R>(&self, f: impl FnOnce() -> R) -> (R, Observations) {
         let frame = record::start();
-        let r = fsx::with_fs(self.tracer.fs_arc(), f);
+        let r = f();
         let mut obs = frame.finish();
         obs.listings.clear();
         (r, obs)
+    }
+
+    fn fsx(&self) -> Fsx {
+        Fsx::new(Arc::clone(self.tracer.fs_arc()))
     }
 
     /// Distinct configs loaded (diagnostics).
@@ -744,8 +753,9 @@ impl<'a> Fw<'a> {
         crate::once::init_once(&cell, || {
             let fw = self.adapters[ai].0;
             // `config_for` looks at the test's parent directory only.
+            let fs = self.fsx();
             let ((config, obs), log) = fsx::with_log(|| {
-                self.recorded(|| fw.config_for(&dir.join("__turbotrace_probe__"), &Fsx))
+                self.recorded(|| fw.config_for(&dir.join("__turbotrace_probe__"), &fs))
             });
             let levels = self.walk_levels(ai, self.key_of(&obs, &log, &[]));
             Arc::new((config, obs, levels))
@@ -865,8 +875,9 @@ impl<'a> Fw<'a> {
         Arc::clone(crate::once::init_once(&cell, || {
             LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (fw, lang) = self.adapters[ai];
+            let fs = self.fsx();
             let ((mut inputs, obs), mut log) =
-                fsx::with_log(|| self.recorded(|| fw.load(config, &Fsx)));
+                fsx::with_log(|| self.recorded(|| fw.load(config, &fs)));
             dedupe_project_identities(&mut inputs);
             let mut config_files: Vec<PathBuf> = inputs.config_file.iter().cloned().collect();
             for p in &inputs.projects {
@@ -1290,9 +1301,10 @@ impl<'a> Fw<'a> {
                             !rel.components().any(|c| c.as_os_str() == "node_modules")
                         }) {
                             let res = Resolver::new(self, l.lang);
+                            let fs = self.fsx();
                             let (ti, o) = self.recorded(|| {
-                                let src = fsx::read(&*path).unwrap_or_default();
-                                l.fw.test_inputs(p, &path, &src, &res, &Fsx)
+                                let src = fs.read(&*path).unwrap_or_default();
+                                l.fw.test_inputs(p, &path, &src, &res, &fs)
                             });
                             obs.extend(o);
                             st.reached.extend(res.reached.take());
@@ -1780,9 +1792,10 @@ impl<'a> Fw<'a> {
                 out.reached.extend(st.reached.iter().cloned());
                 let project: &Project = &l.inputs.projects[pi];
                 let res = Resolver::new(self, fw_lang);
+                let fs = self.fsx();
                 let (ti, tobs) = self.recorded(|| {
-                    let src = fsx::read(path).unwrap_or_default();
-                    fw.test_inputs_scanned(project, path, &src, &res, mocks.as_ref(), &Fsx)
+                    let src = fs.read(path).unwrap_or_default();
+                    fw.test_inputs_scanned(project, path, &src, &res, mocks.as_ref(), &fs)
                 });
                 obs.extend(tobs);
                 out.reached.extend(res.reached.take());
@@ -1952,17 +1965,18 @@ impl<'a> Fw<'a> {
         {
             let projects = self.js_projects_for(dir);
             let res = Resolver::new(self, "js");
+            let fs = self.fsx();
             let (ti, tobs) = self.recorded(|| {
                 let mut ti = TestInputs {
                     test: path.to_path_buf(),
                     ..TestInputs::default()
                 };
                 if projects.is_empty() {
-                    mock_inputs(None, "", path, &scan, false, &res, &mut ti);
+                    mock_inputs(None, "", path, &scan, false, &res, &fs, &mut ti);
                 }
                 for (l, pi) in projects.iter() {
                     let p = &l.inputs.projects[*pi];
-                    mock_inputs(Some(p), l.fw.id(), path, &scan, false, &res, &mut ti);
+                    mock_inputs(Some(p), l.fw.id(), path, &scan, false, &res, &fs, &mut ti);
                 }
                 ti
             });
@@ -2176,7 +2190,7 @@ impl<'f, 'a> Resolver<'f, 'a> {
 }
 
 impl ModuleResolver for Resolver<'_, '_> {
-    fn resolve(&self, request: &str, from_dir: &Path) -> Option<PathBuf> {
+    fn resolve(&self, _fs: &Fsx, request: &str, from_dir: &Path) -> Option<PathBuf> {
         self.with(request, from_dir, |r| {
             r.succ
                 .first()
@@ -2184,7 +2198,7 @@ impl ModuleResolver for Resolver<'_, '_> {
         })
     }
 
-    fn resolve_all(&self, request: &str, from_dir: &Path) -> Vec<PathBuf> {
+    fn resolve_all(&self, _fs: &Fsx, request: &str, from_dir: &Path) -> Vec<PathBuf> {
         self.with(request, from_dir, |r| self.all(r))
     }
 }
@@ -2543,7 +2557,7 @@ mod tests {
             if !with_root_multi {
                 w("jest.config.js", "module.exports = {};");
             }
-            let c = ConfigPaths::new(r, &files);
+            let c = ConfigPaths::new(Fsx::default(), r, &files);
             assert_eq!(c.paths.len(), 6, "every fixture file is a config");
             // Twice: computed, then memoized.
             for _ in 0..2 {

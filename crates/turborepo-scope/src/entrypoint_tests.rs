@@ -57,7 +57,7 @@ impl GitChangeDetector for RecordingDetector {
         Ok(HashMap::from([(
             PackageName::from("lib"),
             PackageInclusionReason::FileChanged {
-                file: AnchoredSystemPathBuf::from_raw("packages/lib/src/index.ts").unwrap(),
+                file: AnchoredSystemPathBuf::try_from("packages/lib/src/index.ts").unwrap(),
             },
         )]))
     }
@@ -382,7 +382,7 @@ impl GitChangeDetector for MatrixDetector {
                 (
                     name,
                     PackageInclusionReason::FileChanged {
-                        file: AnchoredSystemPathBuf::from_raw("changed/file.txt").unwrap(),
+                        file: AnchoredSystemPathBuf::try_from("changed/file.txt").unwrap(),
                     },
                 )
             })

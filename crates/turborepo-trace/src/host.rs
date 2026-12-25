@@ -315,7 +315,7 @@ impl DiskModel {
         let mut selectors = SelectorIndex::default();
         let add_scope = |s: &Scope, dirs: &mut BTreeMap<PackageName, AnchoredSystemPathBuf>| {
             let raw = if s.rel == "." { "" } else { s.rel.as_str() };
-            let Ok(anchored) = AnchoredSystemPathBuf::from_raw(raw) else {
+            let Ok(anchored) = AnchoredSystemPathBuf::from_system_path(Path::new(raw)) else {
                 return;
             };
             dirs.entry(s.identity.clone())
@@ -343,7 +343,7 @@ impl DiskModel {
             for (name, rel) in disk_package_dirs(root) {
                 let identity = PackageName::from(name.as_str());
                 let raw = if rel == "." { "" } else { rel.as_str() };
-                if let Ok(anchored) = AnchoredSystemPathBuf::from_raw(raw) {
+                if let Ok(anchored) = AnchoredSystemPathBuf::from_system_path(Path::new(raw)) {
                     dirs.entry(identity.clone()).or_insert(anchored);
                 }
                 selectors.add(SelectorScope {

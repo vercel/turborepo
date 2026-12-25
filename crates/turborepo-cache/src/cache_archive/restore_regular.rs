@@ -160,7 +160,7 @@ mod tests {
 
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
         let destination = dir_cache.destination(&path)?;
         anchor
@@ -196,7 +196,7 @@ mod tests {
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
         std::fs::hard_link(&outside_target, anchor.join_component("index.js").as_path())?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
 
         dir_cache
@@ -219,7 +219,7 @@ mod tests {
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
         std::fs::write(anchor.join_component("index.js").as_path(), b"stale")?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
 
         dir_cache
@@ -245,7 +245,7 @@ mod tests {
         let directory = anchor.join_component("folder");
         directory.create_dir_all()?;
         std::fs::write(directory.join_component("child").as_path(), b"keep")?;
-        let path = AnchoredSystemPathBuf::from_raw("folder")?;
+        let path = AnchoredSystemPathBuf::try_from("folder")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
 
         let error = dir_cache
@@ -272,7 +272,7 @@ mod tests {
 
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
 
         assert!(
@@ -298,7 +298,7 @@ mod tests {
             ("large", 700_001),
         ] {
             let contents: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-            let path = AnchoredSystemPathBuf::from_raw(format!("nested/dir/{name}"))?;
+            let path = AnchoredSystemPathBuf::try_from(format!("nested/dir/{name}"))?;
             let metadata = dir_cache
                 .destination(&path)?
                 .write_regular(&mut contents.as_slice(), 0o644)?
@@ -320,7 +320,7 @@ mod tests {
         let outside_dir = tempdir()?;
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("escape/payload")?;
+        let path = AnchoredSystemPathBuf::try_from("escape/payload")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
         let destination = dir_cache.destination(&path)?;
 
@@ -372,7 +372,7 @@ mod windows_tests {
 
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
         let destination = dir_cache.destination(&path)?;
         anchor
@@ -400,7 +400,7 @@ mod windows_tests {
 
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("index.js")?;
+        let path = AnchoredSystemPathBuf::try_from("index.js")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
         let destination = dir_cache.destination(&path)?;
         anchor
@@ -425,7 +425,7 @@ mod windows_tests {
         let directory = anchor.join_component("folder");
         directory.create_dir_all()?;
         std::fs::write(directory.join_component("child").as_path(), b"keep")?;
-        let path = AnchoredSystemPathBuf::from_raw("folder")?;
+        let path = AnchoredSystemPathBuf::try_from("folder")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
 
         assert!(
@@ -446,7 +446,7 @@ mod windows_tests {
     fn restore_destination_locks_intermediate_directory() -> Result<()> {
         let output_dir = tempdir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
-        let path = AnchoredSystemPathBuf::from_raw("escape/payload")?;
+        let path = AnchoredSystemPathBuf::try_from("escape/payload")?;
         let dir_cache = CachedDirTree::new(anchor.clone())?;
         let destination = dir_cache.destination(&path)?;
 

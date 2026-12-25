@@ -96,7 +96,7 @@ mod tests {
     fn scope_options_fill_one_selection() {
         let scope = ScopeOpts {
             affected_range: Some((Some("main".to_string()), Some("HEAD".to_string()))),
-            pkg_inference_root: Some(AnchoredSystemPathBuf::from_raw("packages/app").unwrap()),
+            pkg_inference_root: Some(AnchoredSystemPathBuf::try_from("packages/app").unwrap()),
             ..Default::default()
         };
         let selection = Selection::from_scope_opts(&scope, [selector("app")]);
@@ -108,7 +108,7 @@ mod tests {
         );
         assert_eq!(
             selection.pkg_inference_root(),
-            Some(&AnchoredSystemPathBuf::from_raw("packages/app").unwrap())
+            Some(&AnchoredSystemPathBuf::try_from("packages/app").unwrap())
         );
     }
 
@@ -117,7 +117,7 @@ mod tests {
         let selection = Selection::new(
             [selector("app")],
             Some((Some("main".to_string()), None)),
-            Some(AnchoredSystemPathBuf::from_raw("packages/app").unwrap()),
+            Some(AnchoredSystemPathBuf::try_from("packages/app").unwrap()),
         );
 
         let without_affected = selection.clone().without_affected_range();

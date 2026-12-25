@@ -569,7 +569,7 @@ fn scope_opts_from_inputs(
         .invocation
         .pkg_inference_root
         .as_ref()
-        .map(AnchoredSystemPathBuf::from_raw)
+        .map(|root| AnchoredSystemPathBuf::try_from(root.as_str()))
         .transpose()?;
 
     let affected_range = inputs

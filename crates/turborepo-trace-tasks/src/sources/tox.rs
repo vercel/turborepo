@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::{Args, opt, opts},
@@ -732,18 +732,18 @@ fn toml_config(file: PathBuf, t: &toml::Table, dir: &Path) -> ToxConfig {
 
 /// The tox configuration of `dir`: `tox.ini`, else `tox.toml`, else
 /// `pyproject.toml` `[tool.tox]` (native or `legacy_tox_ini`).
-fn tox_config(dir: &Path) -> Option<ToxConfig> {
+fn tox_config(fs: &Fsx, dir: &Path) -> Option<ToxConfig> {
     let ini = dir.join("tox.ini");
-    if let Ok(s) = fsx::read_to_string(&ini) {
+    if let Ok(s) = fs.read_to_string(&ini) {
         return Some(ini_config(ini, &s, dir));
     }
     let tt = dir.join("tox.toml");
-    if let Ok(s) = fsx::read_to_string(&tt) {
+    if let Ok(s) = fs.read_to_string(&tt) {
         let t: toml::Table = toml::from_str(&s).unwrap_or_default();
         return Some(toml_config(tt, &t, dir));
     }
     let pp = dir.join("pyproject.toml");
-    let s = fsx::read_to_string(&pp).ok()?;
+    let s = fs.read_to_string(&pp).ok()?;
     let t: toml::Table = toml::from_str(&s).ok()?;
     let tox = t.get("tool")?.get("tox")?.as_table()?;
     if let Some(legacy) = tox.get("legacy_tox_ini").and_then(|v| v.as_str()) {
@@ -766,7 +766,7 @@ impl TaskSource for Tox {
 
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         let dir = &cx.package.dir;
-        let Some(cfg) = tox_config(dir) else {
+        let Some(cfg) = tox_config(cx.fs, dir) else {
             return Vec::new();
         };
         let rel = repo_rel(&cx.workspace.root, dir);
@@ -800,9 +800,9 @@ impl TaskSource for Tox {
                 }
             }
             t.spec.env.extend(e.passenv.iter().cloned());
-            requirements(&e.deps, dir, &mut t.spec);
+            requirements(cx.fs, &e.deps, dir, &mut t.spec);
             if !e.skip_install {
-                package_configs(dir, &mut t.spec);
+                package_configs(cx.fs, dir, &mut t.spec);
             }
             out.push(t);
         }
@@ -814,7 +814,7 @@ impl TaskSource for Tox {
 /// `deps` / `session.install` arguments: requirement and constraint files are
 /// inputs, local paths (`.`, `-e .`) the project configs, names toolchain
 /// packages.
-fn requirements(deps: &[String], dir: &Path, spec: &mut TaskSpec) {
+fn requirements(fs: &Fsx, deps: &[String], dir: &Path, spec: &mut TaskSpec) {
     let mut words: Vec<String> = Vec::new();
     for d in deps {
         words.extend(d.split_whitespace().map(str::to_string));
@@ -847,7 +847,7 @@ fn requirements(deps: &[String], dir: &Path, spec: &mut TaskSpec) {
         }
         if w == "." || w.starts_with("./") || w.starts_with("../") || w.starts_with('/') {
             let p = fsx::join(dir, w.split('[').next().unwrap_or(w));
-            package_configs(&p, spec);
+            package_configs(fs, &p, spec);
             continue;
         }
         let name: String = w
@@ -860,10 +860,10 @@ fn requirements(deps: &[String], dir: &Path, spec: &mut TaskSpec) {
     }
 }
 
-fn package_configs(dir: &Path, spec: &mut TaskSpec) {
+fn package_configs(fs: &Fsx, dir: &Path, spec: &mut TaskSpec) {
     for n in ["pyproject.toml", "setup.py", "setup.cfg"] {
         let p = dir.join(n);
-        if fsx::is_file(&p) {
+        if fs.is_file(&p) {
             spec.config(p);
         }
     }
@@ -902,7 +902,7 @@ impl Recognizer for ToxCli {
         let dir = match opt(&args, &["-c", "--conf"]).or_else(|| opt(&args, &["--root"])) {
             Some(c) => {
                 let p = cmd.path(c);
-                if fsx::is_dir(&p) {
+                if cx.fs.is_dir(&p) {
                     p
                 } else {
                     p.parent().unwrap_or(&cmd.cwd).to_path_buf()
@@ -921,7 +921,7 @@ impl Recognizer for ToxCli {
             || envs.iter().any(|e| e == "ALL")
             || !opts(&args, &["-m", "-f"]).is_empty()
         {
-            envs = tox_config(&dir)
+            envs = tox_config(cx.fs, &dir)
                 .map(|c| c.envs.into_iter().map(|(n, _)| n).collect())
                 .unwrap_or_default();
         }
@@ -1296,7 +1296,7 @@ impl TaskSource for Nox {
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         let dir = &cx.package.dir;
         let file = dir.join("noxfile.py");
-        let Ok(src) = fsx::read_to_string(&file) else {
+        let Ok(src) = cx.fs.read_to_string(&file) else {
             return Vec::new();
         };
         let rel = repo_rel(&cx.workspace.root, dir);
@@ -1345,7 +1345,7 @@ impl TaskSource for Nox {
                     }
                     "install" | "conda_install" => {
                         let lits: Vec<String> = c.args.iter().flatten().cloned().collect();
-                        requirements(&[lits.join(" ")], &cwd, &mut base.spec);
+                        requirements(cx.fs, &[lits.join(" ")], &cwd, &mut base.spec);
                         if c.args.iter().any(Option::is_none) {
                             base.spec.tool("pypi", "<computed>");
                         }
@@ -1442,7 +1442,9 @@ impl Recognizer for NoxCli {
             }
         }
         if names.is_empty() {
-            names = fsx::read_to_string(&file)
+            names = cx
+                .fs
+                .read_to_string(&file)
                 .map(|s| scan_noxfile(&s).into_iter().map(|s| s.name).collect())
                 .unwrap_or_default();
         }

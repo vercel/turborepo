@@ -492,7 +492,7 @@ mod tests {
             let pkg_name = PackageName::Other(name.into());
             self.packages.push((
                 pkg_name,
-                turbopath::AnchoredSystemPathBuf::from_raw(format!("packages/{name}")).unwrap(),
+                turbopath::AnchoredSystemPathBuf::try_from(format!("packages/{name}")).unwrap(),
             ));
         }
 

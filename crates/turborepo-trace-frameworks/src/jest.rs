@@ -37,10 +37,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::{
-    Fsx, UncertaintyKind,
-    fsx::{self, PathFsx},
-};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{ConfigObj, ConfigVal, FunctionShape},
@@ -173,30 +170,30 @@ impl Framework for Jest {
         CONFIG_NAMES
     }
 
-    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
+    fn is_config_file(&self, path: &Path, fs: &Fsx) -> bool {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        CONFIG_NAMES.contains(&name) || (name == "package.json" && package_json_has_jest(path))
+        CONFIG_NAMES.contains(&name) || (name == "package.json" && package_json_has_jest(fs, path))
     }
 
-    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut visit = |d: &Path| {
-            if let Some(c) = config_in_dir(d) {
+            if let Some(c) = config_in_dir(fs, d) {
                 out.push(c);
             }
         };
-        if !fsx::walk_dirs(root, &mut visit) {
-            fsx::walk_real_dirs(root, &mut visit);
+        if !fs.walk_dirs(root, &mut visit) {
+            fs.walk_real_dirs(root, &mut visit);
             out.sort();
             out.dedup();
         }
         out
     }
 
-    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, fs: &Fsx) -> Option<PathBuf> {
         let mut d = test.parent();
         while let Some(dir) = d {
-            if let Some(c) = config_in_dir(dir) {
+            if let Some(c) = config_in_dir(fs, dir) {
                 return Some(c);
             }
             d = dir.parent();
@@ -204,8 +201,8 @@ impl Framework for Jest {
         None
     }
 
-    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
-        load_config(config)
+    fn load(&self, config: &Path, fs: &Fsx) -> FrameworkInputs {
+        load_config(fs, config)
     }
 
     fn test_inputs(
@@ -226,12 +223,18 @@ impl Framework for Jest {
         src: &[u8],
         resolver: &dyn ModuleResolver,
         mocks: Option<&crate::mocks::MockScan>,
-        _fs: &Fsx,
+        fs: &Fsx,
     ) -> TestInputs {
         let dialect = Dialect::from_path(test);
         let scanned = scan::scan(src, dialect, &["jest"], "jest-environment");
-        let mut out =
-            common_test_inputs(project, test, &scanned, resolver, &|e| Some(env_request(e)));
+        let mut out = common_test_inputs(
+            project,
+            test,
+            &scanned,
+            resolver,
+            &|e| Some(env_request(e)),
+            fs,
+        );
         let own;
         let mocks = match mocks {
             Some(m) => m,
@@ -247,6 +250,7 @@ impl Framework for Jest {
             mocks,
             true,
             resolver,
+            fs,
             &mut out,
         );
         out
@@ -256,8 +260,8 @@ impl Framework for Jest {
 /// Whether the manifest at `path` has a `jest` key: a question for its
 /// resolution view (the key is a part of it), so a dependency entry or a script
 /// that changes in the manifest is no change for whoever asked.
-fn package_json_has_jest(path: &Path) -> bool {
-    fsx::read_manifest(path)
+fn package_json_has_jest(fs: &Fsx, path: &Path) -> bool {
+    fs.read_manifest(path)
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .is_some_and(|v| v.get("jest").is_some())
@@ -265,10 +269,10 @@ fn package_json_has_jest(path: &Path) -> bool {
 
 /// The jest config in `dir`: a config file, else a `package.json` with a
 /// `"jest"` key.
-pub fn config_in_dir(dir: &Path) -> Option<PathBuf> {
-    fsx::first_existing(dir, CONFIG_NAMES).or_else(|| {
+pub fn config_in_dir(fs: &Fsx, dir: &Path) -> Option<PathBuf> {
+    fs.first_existing(dir, CONFIG_NAMES).or_else(|| {
         let p = dir.join("package.json");
-        (p.fx_is_file() && package_json_has_jest(&p)).then_some(p)
+        (fs.is_file(&p) && package_json_has_jest(fs, &p)).then_some(p)
     })
 }
 
@@ -445,11 +449,11 @@ fn project_budget_uncertainty(path: &Path) -> FrameworkUncertainty {
 }
 
 /// Loads a jest config (file or `package.json`).
-pub fn load_config(path: &Path) -> FrameworkInputs {
-    with_project_load(|| load_config_bounded(path))
+pub fn load_config(fs: &Fsx, path: &Path) -> FrameworkInputs {
+    with_project_load(|| load_config_bounded(fs, path))
 }
 
-fn load_config_bounded(path: &Path) -> FrameworkInputs {
+fn load_config_bounded(fs: &Fsx, path: &Path) -> FrameworkInputs {
     if let Some(hit) = project_memo(path) {
         return hit;
     }
@@ -468,7 +472,7 @@ fn load_config_bounded(path: &Path) -> FrameworkInputs {
         return inputs;
     }
     let expand = begin_project(path);
-    let mut inputs = load_config_once(path, expand);
+    let mut inputs = load_config_once(fs, path, expand);
     if !expand {
         inputs.uncertainties.push(project_budget_uncertainty(path));
     }
@@ -477,8 +481,8 @@ fn load_config_bounded(path: &Path) -> FrameworkInputs {
     inputs
 }
 
-fn load_config_once(path: &Path, expand_projects: bool) -> FrameworkInputs {
-    let loaded = jsconfig::load(path, load_opts(path));
+fn load_config_once(fs: &Fsx, path: &Path, expand_projects: bool) -> FrameworkInputs {
+    let loaded = jsconfig::load(fs, path, load_opts(path));
     let config_dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
     let mut out = FrameworkInputs {
         framework: "jest",
@@ -513,7 +517,7 @@ fn load_config_once(path: &Path, expand_projects: bool) -> FrameworkInputs {
     // project too: the list is not expanded.
     let listed = expand_projects.then(|| {
         jsconfig::listing_projects(path, || {
-            list_projects(path, &mut reader, &root_dir, &config_dir, &loaded)
+            list_projects(fs, path, &mut reader, &root_dir, &config_dir, &loaded)
         })
     });
     if let Some(Some(Some(projects))) = listed {
@@ -523,7 +527,7 @@ fn load_config_once(path: &Path, expand_projects: bool) -> FrameworkInputs {
             .extend(loaded.uncertainties.iter().cloned());
         return out;
     }
-    let proj = build_project(&mut reader, Some(path), &config_dir, &loaded, true);
+    let proj = build_project(fs, &mut reader, Some(path), &config_dir, &loaded, true);
     out.projects.push(proj);
     out
 }
@@ -548,6 +552,7 @@ fn emit_projects(out: &mut Vec<Project>, added: Vec<Project>, reader: &mut Reade
 /// The projects that the config `path` lists (`projects`), `None` when it lists
 /// none.
 fn list_projects(
+    fs: &Fsx,
     path: &Path,
     reader: &mut Reader<'_>,
     root_dir: &Path,
@@ -576,9 +581,9 @@ fn list_projects(
                             // `lstat` says is no directory and has no config file's
                             // extension: a link to a directory is no project directory.
                             let links = fsx::Links::NodeGlob;
-                            let mut ps = fsx::expand_glob(&abs.to_string_lossy(), true, links);
-                            ps.retain(|p| !fsx::is_link(p));
-                            ps.extend(fsx::expand_glob(&abs.to_string_lossy(), false, links));
+                            let mut ps = fs.expand_glob(&abs.to_string_lossy(), true, links);
+                            ps.retain(|p| !fs.is_link(p));
+                            ps.extend(fs.expand_glob(&abs.to_string_lossy(), false, links));
                             ps.sort();
                             ps
                         } else {
@@ -589,14 +594,15 @@ fn list_projects(
                             if !seen_paths.insert(p.clone()) {
                                 continue;
                             }
-                            if !emit_projects(&mut out, project_from_path(&p, loaded), reader) {
+                            if !emit_projects(&mut out, project_from_path(fs, &p, loaded), reader) {
                                 return Some(out);
                             }
                         }
                     }
                     ConfigVal::Obj(_) => {
                         let mut pr = Reader::new(it.clone(), path.to_path_buf(), &loaded.src);
-                        let proj = build_project(&mut pr, Some(path), config_dir, loaded, false);
+                        let proj =
+                            build_project(fs, &mut pr, Some(path), config_dir, loaded, false);
                         if !emit_projects(&mut out, vec![proj], reader) {
                             return Some(out);
                         }
@@ -620,17 +626,17 @@ fn reasons(v: &ConfigVal) -> String {
 
 /// A `projects` entry that is a path: a config file, or a directory (its
 /// config, else defaults rooted there).
-fn project_from_path(p: &Path, parent: &Loaded) -> Vec<Project> {
-    let cfg_path = if p.fx_is_dir() {
-        config_in_dir(p)
-    } else if p.fx_is_file() {
+fn project_from_path(fs: &Fsx, p: &Path, parent: &Loaded) -> Vec<Project> {
+    let cfg_path = if fs.is_dir(p) {
+        config_in_dir(fs, p)
+    } else if fs.is_file(p) {
         Some(p.to_path_buf())
     } else {
         None
     };
     let mut projects = match cfg_path {
         Some(c) => {
-            let fi = load_config(&c);
+            let fi = load_config(fs, &c);
             let mut ps = fi.projects;
             for pr in &mut ps {
                 pr.uncertainties.extend(fi.uncertainties.iter().cloned());
@@ -640,7 +646,7 @@ fn project_from_path(p: &Path, parent: &Loaded) -> Vec<Project> {
         None => {
             let empty = Loaded::default();
             let mut r = Reader::new(ConfigVal::Obj(ConfigObj::default()), p.to_path_buf(), &[]);
-            vec![build_project(&mut r, None, p, &empty, false)]
+            vec![build_project(fs, &mut r, None, p, &empty, false)]
         }
     };
     // The root config decides which projects exist: it is an input of every
@@ -741,11 +747,11 @@ fn isolated_ts_jest(value: &ConfigVal) -> bool {
 
 /// The preset file for `preset` from `root`: a local path, or
 /// `node_modules/<preset>/jest-preset.*` found walking up.
-fn find_preset(preset: &str, root: &Path) -> Option<PathBuf> {
+fn find_preset(fs: &Fsx, preset: &str, root: &Path) -> Option<PathBuf> {
     if preset.starts_with('.') || preset.starts_with('/') {
         let p = fsx::join(root, preset);
-        return jsconfig::resolve_local(&p).or_else(|| {
-            fsx::first_existing(
+        return jsconfig::resolve_local(fs, &p).or_else(|| {
+            fs.first_existing(
                 &p,
                 &[
                     "jest-preset.json",
@@ -759,7 +765,7 @@ fn find_preset(preset: &str, root: &Path) -> Option<PathBuf> {
     let mut d = Some(root);
     while let Some(dir) = d {
         let pkg = dir.join("node_modules").join(preset);
-        if let Some(f) = fsx::first_existing(
+        if let Some(f) = fs.first_existing(
             &pkg,
             &[
                 "jest-preset.json",
@@ -798,8 +804,8 @@ fn fallback_discovery(d: &TestDiscovery, root: &Path) -> TestDiscovery {
 }
 
 /// Whether `d` matches a file below its roots.
-fn finds_a_test(d: &TestDiscovery) -> bool {
-    d.any_test()
+fn finds_a_test(fs: &Fsx, d: &TestDiscovery) -> bool {
+    d.any_test(fs)
 }
 
 /// The directories, extensions and patterns of the discovery that the config
@@ -895,6 +901,7 @@ struct DiscoveryFields {
 }
 
 fn build_project(
+    fs: &Fsx,
     r: &mut Reader<'_>,
     config_file: Option<&Path>,
     config_dir: &Path,
@@ -924,9 +931,9 @@ fn build_project(
     // Preset.
     if let Some(preset) = r.string("preset") {
         let preset = replace_root_dir(&preset, &root);
-        match find_preset(&preset, &root) {
+        match find_preset(fs, &preset, &root) {
             Some(f) => {
-                let pl = jsconfig::load(&f, LoadOptions::default());
+                let pl = jsconfig::load(fs, &f, LoadOptions::default());
                 if let Some(pv) = &pl.value {
                     global.isolated_ts_jest = matches!(&r.cfg, ConfigVal::Obj(o) if o.open.is_none())
                         && r.get("transform").is_none()
@@ -968,7 +975,7 @@ fn build_project(
     let add = |r: &mut Reader<'_>, field: &str, role: InputRole, global: &mut GlobalInputs| {
         if let Some(items) = r.items(field) {
             for it in items {
-                if let Some(t) = module_target(&it, &root, &root) {
+                if let Some(t) = module_target(fs, &it, &root, &root) {
                     let e = InputRef { role, target: t };
                     if !global.entries.contains(&e) {
                         global.entries.push(e);
@@ -1016,7 +1023,7 @@ fn build_project(
                 Target::Path(p) => Some(p.clone()),
                 Target::Module { .. } => None,
             })
-            .and_then(|p| jsconfig::load(&p, LoadOptions::default()).exported_function)
+            .and_then(|p| jsconfig::load(fs, &p, LoadOptions::default()).exported_function)
             .and_then(|f| f.shape);
         match shape {
             Some(FunctionShape::DefaultResolverConditions(Some(requests))) => {
@@ -1040,7 +1047,7 @@ fn build_project(
     // Environment.
     let env = r.string("testEnvironment").unwrap_or_else(|| "node".into());
     let env_req = replace_root_dir(&env_request(&env), &root);
-    if let Some(t) = module_target(&Item::Str(env_req), &root, &root) {
+    if let Some(t) = module_target(fs, &Item::Str(env_req), &root, &root) {
         global.entries.push(InputRef {
             role: InputRole::TestEnvironment,
             target: t,
@@ -1067,7 +1074,7 @@ fn build_project(
     if uses_next_jest(loaded) {
         for name in NEXT_JEST_READS {
             let p = config_dir.join(name);
-            if p.fx_is_file() {
+            if fs.is_file(&p) {
                 global.reads.push(p);
             } else {
                 global.probes.push(p);
@@ -1100,7 +1107,7 @@ fn build_project(
                             })
                             .collect();
                         for it in modules.iter().flat_map(|m| r.items_of("transform", m)) {
-                            if let Some(t) = module_target(&it, &root, &root) {
+                            if let Some(t) = module_target(fs, &it, &root, &root) {
                                 let e = InputRef {
                                     role: InputRole::Transform,
                                     target: t,
@@ -1192,7 +1199,7 @@ fn build_project(
     // How the config writes each directory it searches: below `<rootDir>` or
     // relative to it without `..` is the same directory of the tree wherever
     // the checkout is.
-    let repo = fsx::base().unwrap_or_else(|| PathBuf::from("/"));
+    let repo = fs.base().unwrap_or_else(|| PathBuf::from("/"));
     let roots_written: Vec<bool> = match r.items("roots") {
         Some(items) => items
             .into_iter()
@@ -1354,9 +1361,10 @@ fn build_project(
                 .chain(&exclude)
                 .any(|p| !p.rooted && p.text.contains(repo_s.as_str()));
         let spells_root = named
-            && sources
-                .iter()
-                .any(|f| fsx::read_to_string(f).is_ok_and(|src| src.contains(repo_s.as_str())));
+            && sources.iter().any(|f| {
+                fs.read_to_string(f)
+                    .is_ok_and(|src| src.contains(repo_s.as_str()))
+            });
         let roots = d
             .roots
             .iter()
@@ -1390,12 +1398,12 @@ fn build_project(
     {
         let neutral = Path::new(crate::location::NEUTRAL_ROOTS[0]);
         let cfg = jsconfig::as_if(&repo, neutral, || {
-            let seen = jsconfig::load(file, load_opts(file));
+            let seen = jsconfig::load(fs, file, load_opts(file));
             let mut cfg = seen
                 .value
                 .unwrap_or_else(|| ConfigVal::Obj(ConfigObj::default()));
             if let Some(f) = &preset_file
-                && let Some(pv) = jsconfig::load(f, LoadOptions::default()).value
+                && let Some(pv) = jsconfig::load(fs, f, LoadOptions::default()).value
             {
                 cfg = merge_preset(&cfg, &pv);
             }
@@ -1451,7 +1459,7 @@ fn build_project(
     } else if resolver_decides {
         Some("a custom resolver decides which file a request names".to_owned())
     } else {
-        crate::mocks::transform_keeps_mocks(r.get("transform").as_ref(), &root)
+        crate::mocks::transform_keeps_mocks(fs, r.get("transform").as_ref(), &root)
     };
     let mut mocks = MockPolicy {
         root_mock_dirs: resolution.roots.clone(),
@@ -1470,7 +1478,7 @@ fn build_project(
         // `__mocks__` directory every file is one.)
         let inside = root_d.components().any(|c| c.as_os_str() == "__mocks__");
         let wanted = if inside { "**" } else { "**/__mocks__/**" };
-        fsx::walk_files_matching(root_d, wanted, &mut |p| {
+        fs.walk_files_matching(root_d, wanted, &mut |p| {
             if !charge_discovery() {
                 return;
             }
@@ -1572,7 +1580,7 @@ fn build_project(
         let part = format!("discovery {}", root.display());
         let configured_can_match = !discovery.roots.is_empty() && !discovery.include.is_empty();
         let falls_back = fsx::part(&part, || {
-            !finds_a_test(&discovery) && finds_a_test(&fallback)
+            !finds_a_test(fs, &discovery) && finds_a_test(fs, &fallback)
         });
         if falls_back {
             let (kind, why) = if discovery.include.is_empty() {
@@ -1633,7 +1641,7 @@ fn build_project(
     {
         for n in CONFIG_NAMES {
             let p = dir.join(n);
-            if !p.fx_exists() {
+            if !fs.exists(&p) {
                 global.probes.push(p);
             }
         }
@@ -1680,6 +1688,10 @@ fn build_project(
 mod tests {
     use super::*;
 
+    fn fs() -> Fsx {
+        Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+    }
+
     #[test]
     fn repeated_project_path_is_one_project() {
         let d = tempfile::tempdir().unwrap();
@@ -1696,7 +1708,7 @@ mod tests {
             "module.exports = { projects: ['./pkg', './pkg'] };",
         )
         .unwrap();
-        let inputs = load_config(&root.join("jest.config.js"));
+        let inputs = load_config(&fs(), &root.join("jest.config.js"));
         let names: Vec<_> = inputs.projects.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["child"]);
         assert!(
@@ -1722,7 +1734,7 @@ mod tests {
             "module.exports = { rootDir: '.' };",
         )
         .unwrap();
-        let inputs = load_config(&root.join("jest.config.js"));
+        let inputs = load_config(&fs(), &root.join("jest.config.js"));
         let mocks = &inputs.projects[0].mocks.haste_mocks;
         let fs_mocks: Vec<_> = mocks.iter().filter(|(n, _)| n == "fs").collect();
         assert_eq!(fs_mocks.len(), 1);

@@ -3,6 +3,8 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
+    io,
+    process::Command,
     sync::{Arc, OnceLock},
 };
 
@@ -137,6 +139,73 @@ impl TaskPlan {
         }
         Ok(tasks)
     }
+
+    /// Write the task graph when the invocation asked for `--graph`.
+    ///
+    /// The graph needs only the plan: it opens no run session, cache, network
+    /// client, or terminal UI.
+    pub fn write_graph(&self) -> Result<(), Error> {
+        let Some(graph_opts) = &self.opts.run_opts.graph else {
+            return Ok(());
+        };
+        let spawner = SharedChildSpawner;
+        let graphviz_warning: turborepo_task_graph::GraphvizWarningFn =
+            Box::new(emit_graphviz_warning);
+        turborepo_task_graph::write_graph(
+            graph_opts,
+            &self.engine,
+            self.opts.run_opts.single_package,
+            self.repo_root(),
+            &spawner,
+            Some(graphviz_warning),
+            Some(&|filename: &AbsoluteSystemPath| {
+                turborepo_log::info(
+                    turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
+                    format!("\n✓ Generated task graph in {filename}"),
+                )
+                .emit();
+            }),
+        )?;
+        Ok(())
+    }
+}
+
+/// Implementation of `ChildSpawner` for graph visualizer using `SpawnedChild`.
+struct SharedChildSpawner;
+
+impl turborepo_task_graph::ChildSpawner for SharedChildSpawner {
+    type Child = SharedChildWrapper;
+
+    fn spawn(&self, command: Command) -> Result<Self::Child, io::Error> {
+        turborepo_process::spawn_child(command).map(SharedChildWrapper)
+    }
+}
+
+/// Wrapper around `SpawnedChild` to implement `ChildProcess` trait.
+struct SharedChildWrapper(turborepo_process::SpawnedChild);
+
+impl turborepo_task_graph::ChildProcess for SharedChildWrapper {
+    fn take_stdin(&self) -> Option<Box<dyn io::Write + Send>> {
+        self.0
+            .take_stdin()
+            .map(|s| Box::new(s) as Box<dyn io::Write + Send>)
+    }
+
+    fn wait(&self) -> Result<(), io::Error> {
+        self.0.wait().map(|_| ())
+    }
+}
+
+fn emit_graphviz_warning() -> Result<(), io::Error> {
+    turborepo_log::warn(
+        turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
+        "`turbo` uses Graphviz to generate an image of your graph, but Graphviz isn't installed \
+         on this machine.\n\nNote: --graph output to .png, .jpg, .pdf, and .json is deprecated \
+         and will be removed in version 3.0. Use .svg, .html, .mermaid, or .dot instead.\n\nIn \
+         the meantime, you can use this string output with an online Dot graph viewer.",
+    )
+    .emit();
+    Ok(())
 }
 
 impl TaskPlan {

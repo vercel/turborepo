@@ -1655,7 +1655,7 @@ mod test {
                     ToolchainId::RUST,
                     AnchoredSystemPathBuf::default(),
                     [crate_name.clone(), workspace_name.clone()],
-                    [AnchoredSystemPathBuf::from_raw("Cargo.lock").unwrap()],
+                    [AnchoredSystemPathBuf::try_from("Cargo.lock").unwrap()],
                     ExternalResolutionData::Resolved {
                         completeness: ResolutionCompleteness::Complete,
                         packages: vec![
@@ -2416,7 +2416,7 @@ mod test {
     fn a_finished_task_records_its_cache_hit_and_expanded_outputs() {
         let tracker = TaskHashTracker::default();
         let task_id: TaskId<'static> = TaskId::new("pkg", "build");
-        let outputs = vec![AnchoredSystemPathBuf::from_raw("dist").unwrap()];
+        let outputs = vec![AnchoredSystemPathBuf::try_from("dist").unwrap()];
 
         tracker.record_cache(
             task_id.clone(),

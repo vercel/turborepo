@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use super::{
     config::{self, add_spec, as_str, get_path, unknown},
@@ -71,10 +71,10 @@ impl Recognizer for DatamodelCodegen {
             .collect();
         if input.is_none() && url.is_none() {
             // pyproject.toml [tool.datamodel-codegen]
-            match find_up(&cmd.cwd, "pyproject.toml", Some(cx.repo_root)) {
+            match find_up(cx.fs, &cmd.cwd, "pyproject.toml", Some(cx.repo_root)) {
                 Some(pp) => {
                     let dir = config::dir_of(&pp);
-                    if let Some(v) = config::load(&pp, out) {
+                    if let Some(v) = config::load(cx.fs, &pp, out) {
                         let s = |k: &str| {
                             get_path(&v, &["tool", "datamodel-codegen", k])
                                 .as_ref()
@@ -105,7 +105,7 @@ impl Recognizer for DatamodelCodegen {
         }
         match (input, url) {
             (Some(i), _) => {
-                add_spec(&base, &i, &base, out);
+                add_spec(cx.fs, &base, &i, &base, out);
             }
             (None, Some(u)) => unknown(
                 out,
@@ -137,7 +137,7 @@ impl Recognizer for Strawberry {
     fn programs(&self) -> &'static [&'static str] {
         &["strawberry"]
     }
-    fn recognize(&self, cmd: &Command, _cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
+    fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
         out.tool("pypi", "strawberry-graphql");
         let args = Args::new(
@@ -168,7 +168,7 @@ impl Recognizer for Strawberry {
         match sub {
             "export-schema" | "server" => {
                 match pos.get(1) {
-                    Some(m) => module_entry(&app_dir, m, out),
+                    Some(m) => module_entry(cx.fs, &app_dir, m, out),
                     None => unknown(
                         out,
                         &cmd.cwd,
@@ -184,7 +184,7 @@ impl Recognizer for Strawberry {
             }
             "codegen" => {
                 match opt(&args, &["--schema"]) {
-                    Some(m) => module_entry(&app_dir, m, out),
+                    Some(m) => module_entry(cx.fs, &app_dir, m, out),
                     None => unknown(
                         out,
                         &cmd.cwd,
@@ -193,7 +193,7 @@ impl Recognizer for Strawberry {
                     ),
                 }
                 for q in &pos[1..] {
-                    crate::recognizers::util::add_path_input(cmd, q, "graphql queries", out);
+                    crate::recognizers::util::add_path_input(cx.fs, cmd, q, "graphql queries", out);
                 }
                 if let Some(o) = opt(&args, &["--output-dir", "-o"]) {
                     out.output(cmd.path(o));
@@ -213,12 +213,12 @@ impl Recognizer for Strawberry {
 
 /// `pkg.mod[:symbol]` → `<dir>/pkg/mod.py` or `<dir>/pkg/mod/__init__.py` (a
 /// Python entry).
-fn module_entry(dir: &Path, m: &str, out: &mut TaskSpec) {
+fn module_entry(fs: &Fsx, dir: &Path, m: &str, out: &mut TaskSpec) {
     let module = m.split(':').next().unwrap_or(m);
     let rel = module.replace('.', "/");
     let file = dir.join(format!("{rel}.py"));
     let init = dir.join(&rel).join("__init__.py");
-    let p = if fsx::is_file(&file) || !fsx::is_file(&init) {
+    let p = if fs.is_file(&file) || !fs.is_file(&init) {
         file
     } else {
         init

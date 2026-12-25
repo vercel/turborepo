@@ -3606,7 +3606,7 @@ fn assemble_uv_contribution(
 
     let fallback_inputs =
         std::iter::once(
-            AnchoredSystemPathBuf::from_raw(PYPROJECT_TOML).expect("static path is valid"),
+            AnchoredSystemPathBuf::try_from(PYPROJECT_TOML).expect("static path is valid"),
         )
         .chain(packages.iter().filter_map(|package| {
             AnchoredSystemPathBuf::new(repo_root, &package.manifest_path).ok()
@@ -3712,7 +3712,7 @@ fn assemble_uv_contribution(
         ToolchainId::PYTHON,
         AnchoredSystemPathBuf::default(),
         members,
-        [AnchoredSystemPathBuf::from_raw(UV_LOCK)
+        [AnchoredSystemPathBuf::try_from(UV_LOCK)
             .map_err(Error::from)
             .map_err(|error| toolchain::Error::Failed(Box::new(error)))?],
         ExternalResolutionData::Resolved {
@@ -4019,7 +4019,7 @@ mod test {
             ChangeMapper, ChangedResolutionFile, GlobalDepsPackageChangeMapper, LockfileContents,
             PackageChanges,
         };
-        let lock_path = AnchoredSystemPathBuf::from_raw(UV_LOCK).unwrap();
+        let lock_path = AnchoredSystemPathBuf::try_from(UV_LOCK).unwrap();
         let changed = HashSet::from([lock_path.clone()]);
         let classify = |graph: &crate::package_graph::PackageGraph, current: &str| {
             root.join_component(UV_LOCK)
@@ -4062,7 +4062,7 @@ mod test {
         // The Python domain has no comparison for `.python-version`, so a
         // changed file selects every package the domain owns, including py-lib
         // whose closure did not move.
-        let python_version = AnchoredSystemPathBuf::from_raw(".python-version").unwrap();
+        let python_version = AnchoredSystemPathBuf::try_from(".python-version").unwrap();
         let detector =
             GlobalDepsPackageChangeMapper::new(&upgraded, std::iter::empty::<&str>()).unwrap();
         let mapper = ChangeMapper::new(&upgraded, Vec::new(), detector);
@@ -4224,7 +4224,7 @@ mod test {
         let detector =
             GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>()).unwrap();
         let mapper = ChangeMapper::new(&graph, Vec::new(), detector);
-        let lock_path = AnchoredSystemPathBuf::from_raw(UV_LOCK).unwrap();
+        let lock_path = AnchoredSystemPathBuf::try_from(UV_LOCK).unwrap();
         let changes = mapper
             .changed_packages(
                 HashSet::from([lock_path.clone()]),
@@ -4246,7 +4246,7 @@ mod test {
         );
 
         let comment_only_previous = format!("# leading comment\n{current}");
-        let lock_path = AnchoredSystemPathBuf::from_raw(UV_LOCK).unwrap();
+        let lock_path = AnchoredSystemPathBuf::try_from(UV_LOCK).unwrap();
         let PackageChanges::Some(comment_only_changes) = mapper
             .changed_packages(
                 HashSet::from([lock_path.clone()]),

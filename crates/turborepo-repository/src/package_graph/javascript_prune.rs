@@ -310,7 +310,7 @@ impl JavaScriptPruneKnowledge {
             .root_javascript_scope()
             .map(|scope| scope.definition_path().to_owned())
             .unwrap_or_else(|| {
-                AnchoredSystemPathBuf::from_raw("package.json").expect("static path")
+                AnchoredSystemPathBuf::try_from("package.json").expect("static path")
             });
         let root_definition = root_definition_anchored.to_unix().to_string();
         let root_package_contents = repo_root
@@ -329,7 +329,7 @@ impl JavaScriptPruneKnowledge {
                     .scope(identity)
                     .map(|scope| scope.definition_path().to_owned())
                     .unwrap_or_else(|| {
-                        AnchoredSystemPathBuf::from_raw("package.json").expect("static path")
+                        AnchoredSystemPathBuf::try_from("package.json").expect("static path")
                     })
             };
             let definition_contents = if identity == "//" {

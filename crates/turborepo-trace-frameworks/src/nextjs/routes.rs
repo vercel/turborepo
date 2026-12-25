@@ -22,7 +22,6 @@ use std::{
 };
 
 use serde::Serialize;
-use turborepo_trace_core::fsx::PathFsx;
 
 /// Default `pageExtensions`.
 pub const DEFAULT_PAGE_EXTS: &[&str] = &["tsx", "ts", "jsx", "js"];
@@ -436,11 +435,14 @@ impl ClosureWalk {
 
 /// The app dir and pages dir of an app root (`app`/`src/app`,
 /// `pages`/`src/pages`).
-pub fn router_dirs(root: &Path) -> (Option<String>, Option<String>) {
+pub fn router_dirs(
+    fs: &turborepo_trace_core::Fsx,
+    root: &Path,
+) -> (Option<String>, Option<String>) {
     let pick = |names: [&str; 2]| {
         names
             .into_iter()
-            .find(|n| root.join(n).fx_is_dir())
+            .find(|n| fs.is_dir(&root.join(n)))
             .map(String::from)
     };
     (pick(["app", "src/app"]), pick(["pages", "src/pages"]))
@@ -454,8 +456,8 @@ fn rel_join(a: &str, b: &str) -> String {
     }
 }
 
-fn list_dir(abs: &Path) -> Vec<(String, bool)> {
-    turborepo_trace_core::fsx::read_dir(abs)
+fn list_dir(fs: &turborepo_trace_core::Fsx, abs: &Path) -> Vec<(String, bool)> {
+    fs.read_dir(abs)
         .unwrap_or_default()
         .into_iter()
         .filter_map(|(p, d)| Some((p.file_name()?.to_str()?.to_string(), d)))
@@ -503,13 +505,13 @@ fn metadata_url(file: &str, exts: &[String]) -> Option<String> {
 impl RouteTable {
     /// Scans `root` (the app root, the directory of `next.config.*`) with the
     /// given page extensions (empty: the defaults).
-    pub fn scan(root: &Path, page_exts: &[String]) -> RouteTable {
+    pub fn scan(fs: &turborepo_trace_core::Fsx, root: &Path, page_exts: &[String]) -> RouteTable {
         let exts: Vec<String> = if page_exts.is_empty() {
             DEFAULT_PAGE_EXTS.iter().map(|s| s.to_string()).collect()
         } else {
             page_exts.to_vec()
         };
-        let (app_dir, pages_dir) = router_dirs(root);
+        let (app_dir, pages_dir) = router_dirs(fs, root);
         let mut t = RouteTable {
             app_dir: app_dir.clone(),
             pages_dir: pages_dir.clone(),
@@ -517,10 +519,10 @@ impl RouteTable {
             ..RouteTable::default()
         };
         if let Some(a) = &app_dir {
-            t.walk_app(root, a, None, Vec::new(), None, None, 0);
+            t.walk_app(fs, root, a, None, Vec::new(), None, None, 0);
         }
         if let Some(p) = &pages_dir {
-            t.walk_pages(root, p, p, Vec::new(), 0);
+            t.walk_pages(fs, root, p, p, Vec::new(), 0);
         }
         t.routes.sort_by(|a, b| a.id.cmp(&b.id));
         t.find_conflicts();
@@ -530,6 +532,7 @@ impl RouteTable {
     #[allow(clippy::too_many_arguments)]
     fn walk_app(
         &mut self,
+        fs: &turborepo_trace_core::Fsx,
         root: &Path,
         rel: &str,
         parent: Option<usize>,
@@ -548,7 +551,7 @@ impl RouteTable {
             slot: slot.clone(),
             ..DirInfo::default()
         });
-        let entries = list_dir(&root.join(rel));
+        let entries = list_dir(fs, &root.join(rel));
         for (name, is_dir) in &entries {
             if *is_dir {
                 continue;
@@ -586,6 +589,7 @@ impl RouteTable {
                 DirKind::Slot => {
                     let ci = self.dirs.len();
                     self.walk_app(
+                        fs,
                         root,
                         &child,
                         Some(idx),
@@ -601,6 +605,7 @@ impl RouteTable {
                     }
                 }
                 DirKind::Group => self.walk_app(
+                    fs,
                     root,
                     &child,
                     Some(idx),
@@ -625,6 +630,7 @@ impl RouteTable {
                         s.push(seg);
                     }
                     self.walk_app(
+                        fs,
                         root,
                         &child,
                         Some(idx),
@@ -641,6 +647,7 @@ impl RouteTable {
                     let mut s = segs.clone();
                     s.push(seg);
                     self.walk_app(
+                        fs,
                         root,
                         &child,
                         Some(idx),
@@ -670,11 +677,19 @@ impl RouteTable {
         }
     }
 
-    fn walk_pages(&mut self, root: &Path, top: &str, rel: &str, segs: Vec<Seg>, depth: usize) {
+    fn walk_pages(
+        &mut self,
+        fs: &turborepo_trace_core::Fsx,
+        root: &Path,
+        top: &str,
+        rel: &str,
+        segs: Vec<Seg>,
+        depth: usize,
+    ) {
         if depth > 64 {
             return;
         }
-        for (name, is_dir) in list_dir(&root.join(rel)) {
+        for (name, is_dir) in list_dir(fs, &root.join(rel)) {
             let child = rel_join(rel, &name);
             if is_dir {
                 if turborepo_trace_core::fsx::skip_dir(&name) {
@@ -686,7 +701,7 @@ impl RouteTable {
                 } else {
                     s.push(Seg::Static(name.clone()));
                 }
-                self.walk_pages(root, top, &child, s, depth + 1);
+                self.walk_pages(fs, root, top, &child, s, depth + 1);
                 continue;
             }
             if name.contains(".d.") {
@@ -1032,6 +1047,10 @@ mod tests {
 
     use super::*;
 
+    fn fs() -> turborepo_trace_core::Fsx {
+        turborepo_trace_core::Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+    }
+
     /// An app holding `files`, each an empty source file.
     fn table<S: AsRef<str>>(files: &[S]) -> (tempfile::TempDir, RouteTable) {
         let dir = tempfile::tempdir().unwrap();
@@ -1040,7 +1059,7 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, "export default () => null;\n").unwrap();
         }
-        let table = RouteTable::scan(dir.path(), &[]);
+        let table = RouteTable::scan(&fs(), dir.path(), &[]);
         (dir, table)
     }
 
@@ -1063,7 +1082,7 @@ mod tests {
     /// Scans an app whose only page sits `depth` directories below `app/`.
     fn scan_page_at(root: &Path, depth: usize) -> (RouteTable, String) {
         write(&nested(&root.join("app"), depth).join("page.tsx"), PAGE);
-        let t = RouteTable::scan(root, &[]);
+        let t = RouteTable::scan(&fs(), root, &[]);
         let id = t
             .routes
             .iter()

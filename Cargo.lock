@@ -8617,7 +8617,9 @@ dependencies = [
 name = "turborepo-package-manager"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
+ "ts-rs",
 ]
 
 [[package]]
@@ -8792,6 +8794,7 @@ dependencies = [
  "toml",
  "toml_edit 0.22.15",
  "tracing",
+ "ts-rs",
  "turbopath",
  "turborepo-errors",
  "turborepo-graph-utils",
@@ -9380,6 +9383,7 @@ name = "turborepo-trace"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dunce",
  "miette",
  "oxc_allocator",
  "oxc_ast",

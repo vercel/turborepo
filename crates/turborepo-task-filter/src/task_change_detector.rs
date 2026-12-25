@@ -445,7 +445,7 @@ mod tests {
     fn changed(files: &[&str]) -> HashSet<AnchoredSystemPathBuf> {
         files
             .iter()
-            .map(|f| AnchoredSystemPathBuf::from_raw(f).unwrap())
+            .map(|f| AnchoredSystemPathBuf::try_from(*f).unwrap())
             .collect()
     }
 
@@ -579,7 +579,7 @@ mod tests {
             turborepo_repository::package_graph::ExternalDependencyChange {
                 package: turborepo_repository::package_graph::WorkspacePackage {
                     name: PackageName::from(package),
-                    path: AnchoredSystemPathBuf::from_raw(format!("packages/{package}")).unwrap(),
+                    path: AnchoredSystemPathBuf::try_from(format!("packages/{package}")).unwrap(),
                 },
                 added: Vec::new(),
                 removed: Vec::new(),
@@ -670,7 +670,7 @@ mod tests {
         let cases: [fn() -> LockfileContents; 3] = [
             || {
                 LockfileContents::Changed(vec![ChangedResolutionFile {
-                    path: AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+                    path: AnchoredSystemPathBuf::try_from("package-lock.json").unwrap(),
                     previous_contents: b"not a lockfile".to_vec(),
                 }])
             },

@@ -46,7 +46,7 @@
 
 use std::{cell::Cell, path::Path};
 
-use turborepo_trace_core::fsx;
+use turborepo_trace_core::Fsx;
 
 use crate::{
     registry::{CommandReport, Recognition, RecognizeCx},
@@ -194,12 +194,14 @@ fn turbo_test_task(
 
 /// Scans `text` (shown as `what`) for a launch word and records what it found.
 pub fn scan_text(
+    fs: &Fsx,
     text: &str,
     what: &str,
     repo_root: &Path,
     model: &turborepo_trace_core::repo::Model,
     out: &mut TaskSpec,
 ) {
+    let _ = fs;
     match launch_word(text) {
         Some((_, Launch::Framework(fw))) => out.test_run(fw, repo_root),
         Some((w, Launch::Any)) => out.runs_unknown(format!("{what} names `{w}` with a test task")),
@@ -245,6 +247,7 @@ fn js_code(path: &Path, text: &str) -> Option<String> {
 /// Scans the parts of a command line the shell parser does not model: command
 /// substitutions (`$(…)`, backticks) and `eval`.
 pub fn scan_unsupported_shell(
+    fs: &Fsx,
     line: &str,
     repo_root: &Path,
     model: &turborepo_trace_core::repo::Model,
@@ -292,7 +295,7 @@ pub fn scan_unsupported_shell(
         }
     }
     if !hidden.is_empty() {
-        scan_text(&hidden, "a command substitution", repo_root, model, out);
+        scan_text(fs, &hidden, "a command substitution", repo_root, model, out);
     }
 }
 
@@ -491,7 +494,7 @@ pub fn observe(
                 continue;
             }
             // Recorded: the script's text decides what the task runs.
-            if let Ok(text) = fsx::read_to_string(&p) {
+            if let Ok(text) = cx.fs.read_to_string(&p) {
                 // A comment starts nothing.
                 let code = (lang == EntryLang::Js || EntryLang::of(&p) == EntryLang::Js)
                     .then(|| js_code(&p, &text))
@@ -503,6 +506,7 @@ pub fn observe(
                     .to_string_lossy()
                     .replace('\\', "/");
                 scan_text(
+                    cx.fs,
                     &text,
                     &format!("script {shown}"),
                     cx.repo_root,
@@ -530,6 +534,7 @@ pub fn observe(
         || only_computed;
     if opaque {
         scan_text(
+            cx.fs,
             &rep.text,
             &format!("`{}`", rep.text.trim()),
             cx.repo_root,
@@ -629,6 +634,7 @@ mod tests {
     fn substitutions() {
         let mut out = TaskSpec::default();
         scan_unsupported_shell(
+            crate::test_fs(),
             "X=$(pnpm --silent test:list)\necho $X",
             Path::new("/r"),
             &turborepo_trace_core::repo::Model::default(),
@@ -638,6 +644,7 @@ mod tests {
         assert!(is_unknown(&out.runs[0]));
         let mut out = TaskSpec::default();
         scan_unsupported_shell(
+            crate::test_fs(),
             "X=$(date +%s)\necho $((1 + 2))",
             Path::new("/r"),
             &turborepo_trace_core::repo::Model::default(),

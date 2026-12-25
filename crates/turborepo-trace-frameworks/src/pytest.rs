@@ -38,10 +38,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{
-    Fsx, UncertaintyKind,
-    fsx::{self, PathFsx},
-};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 pub use crate::iniconf::{IniValue, ini_section, toml_table};
 use crate::{
@@ -136,40 +133,40 @@ impl Framework for Pytest {
         CONFIG_NAMES
     }
 
-    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
-        is_pytest_config(path)
+    fn is_config_file(&self, path: &Path, fs: &Fsx) -> bool {
+        is_pytest_config(fs, path)
     }
 
-    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut visit = |d: &Path| {
             if let Some(c) = CONFIG_NAMES
                 .iter()
                 .map(|n| d.join(n))
-                .find(|p| p.fx_is_file() && is_pytest_config(p))
+                .find(|p| fs.is_file(p) && is_pytest_config(fs, p))
             {
                 out.push(c);
             }
         };
-        if !fsx::walk_dirs(root, &mut visit) {
-            fsx::walk_real_dirs(root, &mut visit);
+        if !fs.walk_dirs(root, &mut visit) {
+            fs.walk_real_dirs(root, &mut visit);
             out.sort();
             out.dedup();
         }
         out
     }
 
-    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
-        let (rootdir, config) = rootdir_for(test);
+    fn config_for(&self, test: &Path, fs: &Fsx) -> Option<PathBuf> {
+        let (rootdir, config) = rootdir_for(fs, test);
         config.or_else(|| {
             let setup = rootdir.join("setup.py");
-            setup.fx_is_file().then_some(setup)
+            fs.is_file(&setup).then_some(setup)
         })
     }
 
-    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
-        let cfg = load_config(config);
-        inputs_of(&cfg)
+    fn load(&self, config: &Path, fs: &Fsx) -> FrameworkInputs {
+        let cfg = load_config(fs, config);
+        inputs_of(fs, &cfg)
     }
 
     fn test_inputs(
@@ -178,13 +175,13 @@ impl Framework for Pytest {
         test: &Path,
         src: &[u8],
         _resolver: &dyn ModuleResolver,
-        _fs: &Fsx,
+        fs: &Fsx,
     ) -> TestInputs {
         let cfg = match &project.config_file {
-            Some(c) => load_config(c),
+            Some(c) => load_config(fs, c),
             None => defaults(&project.root_dir, None),
         };
-        test_inputs_of(&cfg, test, src)
+        test_inputs_of(fs, &cfg, test, src)
     }
 }
 
@@ -192,11 +189,12 @@ impl Framework for Pytest {
 
 /// Whether `path` is a pytest config file (by name and, for shared files, by
 /// section).
-pub fn is_pytest_config(path: &Path) -> bool {
+pub fn is_pytest_config(fs: &Fsx, path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     match name {
         "pytest.ini" | ".pytest.ini" => true,
-        "pyproject.toml" | "tox.ini" | "setup.cfg" => fsx::read_to_string(path)
+        "pyproject.toml" | "tox.ini" | "setup.cfg" => fs
+            .read_to_string(path)
             .map(|s| section_of(name, &s).is_some())
             .unwrap_or(false),
         _ => false,
@@ -218,8 +216,8 @@ fn section_of(name: &str, text: &str) -> Option<Vec<(String, IniValue)>> {
 }
 
 /// pytest's rootdir and config file for a run on `test` (a file or directory).
-pub fn rootdir_for(test: &Path) -> (PathBuf, Option<PathBuf>) {
-    let start = if test.fx_is_dir() {
+pub fn rootdir_for(fs: &Fsx, test: &Path) -> (PathBuf, Option<PathBuf>) {
+    let start = if fs.is_dir(test) {
         test.to_path_buf()
     } else {
         test.parent().unwrap_or(Path::new("/")).to_path_buf()
@@ -227,7 +225,7 @@ pub fn rootdir_for(test: &Path) -> (PathBuf, Option<PathBuf>) {
     for dir in start.ancestors() {
         for n in CONFIG_NAMES {
             let p = dir.join(n);
-            if p.fx_is_file() && is_pytest_config(&p) {
+            if fs.is_file(&p) && is_pytest_config(fs, &p) {
                 return (dir.to_path_buf(), Some(p));
             }
         }
@@ -235,12 +233,12 @@ pub fn rootdir_for(test: &Path) -> (PathBuf, Option<PathBuf>) {
     // pytest >= 8.1: a pyproject.toml without the table still defines the rootdir.
     for dir in start.ancestors() {
         let p = dir.join("pyproject.toml");
-        if p.fx_is_file() {
+        if fs.is_file(&p) {
             return (dir.to_path_buf(), Some(p));
         }
     }
     for dir in start.ancestors() {
-        if dir.join("setup.py").fx_is_file() {
+        if fs.is_file(&dir.join("setup.py")) {
             return (dir.to_path_buf(), None);
         }
     }
@@ -271,9 +269,9 @@ fn defaults(rootdir: &Path, config: Option<&Path>) -> PytestConfig {
 /// Loads a config file (`pytest.ini`, `.pytest.ini`, `pyproject.toml`,
 /// `tox.ini`, `setup.cfg`), or a `setup.py` / directory as a config-less
 /// rootdir.
-pub fn load_config(path: &Path) -> PytestConfig {
+pub fn load_config(fs: &Fsx, path: &Path) -> PytestConfig {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if path.fx_is_dir() {
+    if fs.is_dir(path) {
         return defaults(path, None);
     }
     let dir = path.parent().unwrap_or(Path::new("/"));
@@ -281,7 +279,7 @@ pub fn load_config(path: &Path) -> PytestConfig {
         return defaults(dir, None);
     }
     let mut cfg = defaults(dir, Some(path));
-    let text = match fsx::read_to_string(path) {
+    let text = match fs.read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
             cfg.uncertainties.push(uncertainty(
@@ -433,7 +431,7 @@ fn uncertainty(
 // ---- Inputs ----
 
 /// The [`FrameworkInputs`] of a configuration.
-pub fn inputs_of(cfg: &PytestConfig) -> FrameworkInputs {
+pub fn inputs_of(fs: &Fsx, cfg: &PytestConfig) -> FrameworkInputs {
     let root = &cfg.rootdir;
     let mut global = GlobalInputs::default();
     if let Some(c) = &cfg.config_file {
@@ -443,12 +441,12 @@ pub fn inputs_of(cfg: &PytestConfig) -> FrameworkInputs {
         let dir = c.parent().unwrap_or(root);
         for n in CONFIG_NAMES.iter().take_while(|n| **n != name) {
             let p = dir.join(n);
-            if !p.fx_exists() {
+            if !fs.exists(&p) {
                 global.probes.push(p);
             }
         }
     }
-    global.package = project_package(root);
+    global.package = project_package(fs, root);
     for p in &cfg.plugins {
         global.entries.push(InputRef {
             role: InputRole::Plugin,
@@ -466,11 +464,7 @@ pub fn inputs_of(cfg: &PytestConfig) -> FrameworkInputs {
             let abs = fsx::join(root, t);
             if crate::pattern::is_glob(t) {
                 // (Python's `glob` follows links.)
-                v.extend(fsx::expand_glob(
-                    &abs.to_string_lossy(),
-                    true,
-                    fsx::Links::Follow,
-                ));
+                v.extend(fs.expand_glob(&abs.to_string_lossy(), true, fsx::Links::Follow));
             } else {
                 v.push(abs);
             }
@@ -529,10 +523,14 @@ pub fn inputs_of(cfg: &PytestConfig) -> FrameworkInputs {
 /// The directories pytest adds to `sys.path` for `test`: the test's import root
 /// (the first directory upwards without `__init__.py`) in front (`prepend`) or
 /// at the end (`append`), plus `pythonpath` in front. Returns `(front, back)`.
-pub fn test_import_roots(cfg: &PytestConfig, test: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+pub fn test_import_roots(
+    fs: &Fsx,
+    cfg: &PytestConfig,
+    test: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut front = cfg.pythonpath.clone();
     let mut back = Vec::new();
-    let basedir = import_root(test);
+    let basedir = import_root(fs, test);
     match cfg.import_mode {
         ImportMode::Prepend => front.insert(0, basedir),
         ImportMode::Append => back.push(basedir),
@@ -543,8 +541,8 @@ pub fn test_import_roots(cfg: &PytestConfig, test: &Path) -> (Vec<PathBuf>, Vec<
 
 /// The Python project rooted at `dir`: `name` and `version` of `[project]` (PEP
 /// 621) or `[tool.poetry]` in `dir/pyproject.toml`, canonicalized (PEP 503).
-pub fn project_package(dir: &Path) -> Option<PackageRef> {
-    let text = fsx::read_to_string(dir.join("pyproject.toml")).ok()?;
+pub fn project_package(fs: &Fsx, dir: &Path) -> Option<PackageRef> {
+    let text = fs.read_to_string(dir.join("pyproject.toml")).ok()?;
     let mut section = "";
     let (mut name, mut version) = (None, None);
     for line in text.lines() {
@@ -574,9 +572,9 @@ pub fn project_package(dir: &Path) -> Option<PackageRef> {
     })
 }
 
-fn import_root(test: &Path) -> PathBuf {
+fn import_root(fs: &Fsx, test: &Path) -> PathBuf {
     let mut dir = test.parent().unwrap_or(Path::new("/"));
-    while dir.join("__init__.py").fx_is_file() {
+    while fs.is_file(&dir.join("__init__.py")) {
         match dir.parent() {
             Some(p) => dir = p,
             None => break,
@@ -586,11 +584,11 @@ fn import_root(test: &Path) -> PathBuf {
 }
 
 /// Per-test inputs (see the module docs).
-pub fn test_inputs_of(cfg: &PytestConfig, test: &Path, src: &[u8]) -> TestInputs {
-    let (front, back) = test_import_roots(cfg, test);
+pub fn test_inputs_of(fs: &Fsx, cfg: &PytestConfig, test: &Path, src: &[u8]) -> TestInputs {
+    let (front, back) = test_import_roots(fs, cfg, test);
     let mut out = TestInputs {
         test: test.to_path_buf(),
-        package: project_package(&cfg.rootdir),
+        package: project_package(fs, &cfg.rootdir),
         import_roots: ImportRoots { front, back },
         ..TestInputs::default()
     };
@@ -607,12 +605,12 @@ pub fn test_inputs_of(cfg: &PytestConfig, test: &Path, src: &[u8]) -> TestInputs
     let mut plugin_sources: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     for d in dirs {
         let c = d.join("conftest.py");
-        if c.fx_is_file() {
+        if fs.is_file(&c) {
             out.entries.push(InputRef {
                 role: InputRole::Conftest,
                 target: Target::Path(c.clone()),
             });
-            if let Ok(s) = fsx::read(&c) {
+            if let Ok(s) = fs.read(&c) {
                 plugin_sources.push((c, s));
             }
         } else {
@@ -623,7 +621,7 @@ pub fn test_inputs_of(cfg: &PytestConfig, test: &Path, src: &[u8]) -> TestInputs
     let mut d = test_dir;
     loop {
         let init = d.join("__init__.py");
-        if init.fx_is_file() {
+        if fs.is_file(&init) {
             out.entries.push(InputRef {
                 role: InputRole::ImportedByTest,
                 target: Target::Path(init),
@@ -661,7 +659,7 @@ pub fn test_inputs_of(cfg: &PytestConfig, test: &Path, src: &[u8]) -> TestInputs
     }
     // syrupy snapshots: __snapshots__/<stem>.ambr or __snapshots__/<stem>/...
     let snaps = test_dir.join("__snapshots__");
-    if snaps.fx_is_dir()
+    if fs.is_dir(&snaps)
         && let Some(stem) = test.file_stem().and_then(|s| s.to_str())
     {
         out.memberships.push(MembershipSpec {

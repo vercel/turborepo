@@ -1114,7 +1114,7 @@ mod tests {
             .create_with_contents("node_modules/\n")
             .unwrap();
         commit_all(&root);
-        let package = AnchoredSystemPathBuf::from_raw("pkg").unwrap();
+        let package = AnchoredSystemPathBuf::try_from("pkg").unwrap();
         let git = SCM::new(&root);
         assert!(!git.is_manual());
         for scm in [git, SCM::Manual(crate::FileHashMode::ContentOnly)] {
@@ -1189,7 +1189,7 @@ mod tests {
         let (_tmp, repo_root) = tmp_dir();
         setup_repository(&repo_root);
         let scm = SCM::new(&repo_root);
-        let missing = AnchoredSystemPathBuf::from_raw("missing-global-dependency.txt").unwrap();
+        let missing = AnchoredSystemPathBuf::try_from("missing-global-dependency.txt").unwrap();
 
         let error = scm
             .get_hashes_for_files(&repo_root, std::slice::from_ref(&missing), false)
@@ -1205,7 +1205,7 @@ mod tests {
             .unwrap();
         assert!(hashes.is_empty());
 
-        let directory = AnchoredSystemPathBuf::from_raw("directory").unwrap();
+        let directory = AnchoredSystemPathBuf::try_from("directory").unwrap();
         repo_root.resolve(&directory).create_dir_all().unwrap();
         let hashes = SCM::Manual(crate::FileHashMode::ContentOnly)
             .hash_discovered_files(&repo_root, [missing, directory].iter())
@@ -1228,7 +1228,7 @@ mod tests {
         let SCM::Git(git) = SCM::new(&repo_root) else {
             panic!("expected git SCM");
         };
-        let root_package = AnchoredSystemPathBuf::from_raw("")?;
+        let root_package = AnchoredSystemPathBuf::try_from("")?;
         let inputs = ["**/*", ".git/config"];
 
         let git_hashes =
@@ -1316,7 +1316,7 @@ mod tests {
         let SCM::Git(git) = SCM::new(&worktree_root) else {
             panic!("expected git SCM");
         };
-        let root_package = AnchoredSystemPathBuf::from_raw("")?;
+        let root_package = AnchoredSystemPathBuf::try_from("")?;
         let inputs = ["**/*", ".git"];
 
         let git_hashes =
@@ -1519,7 +1519,7 @@ mod tests {
         token_file_path.ensure_dir()?;
         token_file_path.create_with_contents("maybe-rename?")?;
 
-        let package_path = AnchoredSystemPathBuf::from_raw("my-pkg")?;
+        let package_path = AnchoredSystemPathBuf::try_from("my-pkg")?;
 
         let all_expected = to_hash_map(&[
             ("committed-file", "3a29e62ea9ba15c4a4009d1f605d391cdd262033"),
@@ -1733,7 +1733,7 @@ mod tests {
         };
 
         // This is the call that previously failed with "is not parent of"
-        let package_path = AnchoredSystemPathBuf::from_raw("my-pkg")?;
+        let package_path = AnchoredSystemPathBuf::try_from("my-pkg")?;
         let hashes =
             git.get_package_file_hashes::<&str>(&worktree_path, &package_path, &[], false, None)?;
 
@@ -1809,7 +1809,7 @@ mod tests {
         let crate::SCM::Git(git) = scm else {
             panic!("expected git SCM");
         };
-        let package_path = AnchoredSystemPathBuf::from_raw("my-pkg")?;
+        let package_path = AnchoredSystemPathBuf::try_from("my-pkg")?;
 
         let hashes =
             git.get_package_file_hashes(&turbo_root, &package_path, &["**/*-file"], false, None)?;
@@ -1870,7 +1870,7 @@ mod tests {
         let crate::SCM::Git(git) = &scm else {
             panic!("expected git SCM");
         };
-        let package_path = AnchoredSystemPathBuf::from_raw("packages/app")?;
+        let package_path = AnchoredSystemPathBuf::try_from("packages/app")?;
         let outside = RelativeUnixPathBuf::new("../../../outside.txt").unwrap();
 
         // (inputs, include_default_files, whether the outside file is hashed).
@@ -1985,7 +1985,7 @@ mod tests {
             panic!("expected git SCM");
         };
         let package_path =
-            AnchoredSystemPathBuf::from_raw(["crates", "app"].join(std::path::MAIN_SEPARATOR_STR))?;
+            AnchoredSystemPathBuf::try_from(["crates", "app"].join(std::path::MAIN_SEPARATOR_STR))?;
 
         let hashes = git.get_package_file_hashes(
             &repo_root,
@@ -2033,7 +2033,7 @@ mod tests {
         setup_repository(&repo_root);
         commit_all(&repo_root);
 
-        let package_path = AnchoredSystemPathBuf::from_raw(
+        let package_path = AnchoredSystemPathBuf::try_from(
             ["packages", "app"].join(std::path::MAIN_SEPARATOR_STR),
         )?;
         let inputs = [
@@ -2093,7 +2093,7 @@ mod tests {
         setup_repository(&repo_root);
         commit_all(&repo_root);
 
-        let package_path = AnchoredSystemPathBuf::from_raw(
+        let package_path = AnchoredSystemPathBuf::try_from(
             ["packages", "app"].join(std::path::MAIN_SEPARATOR_STR),
         )?;
         let git = SCM::new(&repo_root);
@@ -2204,7 +2204,7 @@ mod tests {
         setup_repository(&repo_root);
         commit_all(&repo_root);
 
-        let package_path = AnchoredSystemPathBuf::from_raw(
+        let package_path = AnchoredSystemPathBuf::try_from(
             ["packages", "app"].join(std::path::MAIN_SEPARATOR_STR),
         )?;
         let git = SCM::new(&repo_root);
@@ -2274,7 +2274,7 @@ mod tests {
         require_git_cmd(&repo_root, &["config", "--local", "core.autocrlf", "false"]);
         commit_all(&repo_root);
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
         // Hash via git path
         let git = SCM::new(&repo_root);
@@ -2347,7 +2347,7 @@ mod tests {
         require_git_cmd(&repo_root, &["config", "--local", "core.autocrlf", "false"]);
         commit_all(&repo_root);
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
         // Hash via git path
         let git = SCM::new(&repo_root);
@@ -2374,7 +2374,7 @@ mod tests {
             std::fs::write(prune_pkg.as_std_path().join(pkg_relative), content).unwrap();
         }
 
-        let prune_pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let prune_pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
         let manual_hashes = get_package_file_hashes_without_git::<&str>(
             &prune_root,
             &prune_pkg_path,
@@ -2460,7 +2460,7 @@ mod tests {
         require_git_cmd(&repo_root, &["config", "--local", "core.autocrlf", "false"]);
         commit_all(&repo_root);
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
         // Hash via git path (uses git ls-tree OIDs which are LF-normalized)
         let git = SCM::new(&repo_root);
@@ -2493,7 +2493,7 @@ mod tests {
             .unwrap();
         }
 
-        let prune_pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let prune_pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
         // Hash via manual path (no .git/ in pruned output)
         let manual_hashes = get_package_file_hashes_without_git::<&str>(
@@ -2557,7 +2557,7 @@ mod tests {
         require_git_cmd(&repo_root, &["config", "--local", "core.autocrlf", "false"]);
         commit_all(&repo_root);
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
         // Get committed hash (from git ls-tree — uses normalized blob OID)
         let git = SCM::new(&repo_root);
@@ -2617,7 +2617,7 @@ mod tests {
         require_git_cmd(&repo_root, &["config", "--local", "core.autocrlf", "false"]);
         commit_all(&repo_root);
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
         let key = RelativeUnixPathBuf::new("data.txt").unwrap();
         let scm = SCM::new(&repo_root);
         let SCM::Git(git) = &scm else {
@@ -2710,7 +2710,7 @@ mod tests {
         require_git_cmd(&repo_root, &["config", "--local", "core.autocrlf", "false"]);
         commit_all(&repo_root);
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
         // Hash via git path
         let git = SCM::new(&repo_root);
@@ -2799,7 +2799,7 @@ mod tests {
             let expected = String::from_utf8(git_output.stdout).unwrap();
             let expected = expected.trim();
 
-            let files = [AnchoredSystemPathBuf::from_raw(name).unwrap()];
+            let files = [AnchoredSystemPathBuf::try_from(*name).unwrap()];
             let hashes = crate::manual::hash_files(&root, files.iter(), false, None, None).unwrap();
             let key = RelativeUnixPathBuf::new(*name).unwrap();
             let actual = hashes.get(&key).expect("file should be in hashes");
@@ -2844,7 +2844,7 @@ mod tests {
         require_git_cmd(&repo_root, &["config", "--local", "core.autocrlf", "true"]);
         commit_all(&repo_root);
 
-        let pkg_path = AnchoredSystemPathBuf::from_raw("my-pkg").unwrap();
+        let pkg_path = AnchoredSystemPathBuf::try_from("my-pkg").unwrap();
 
         // Hash via git path (with autocrlf=true)
         let git = SCM::new(&repo_root);

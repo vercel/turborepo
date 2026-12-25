@@ -106,6 +106,17 @@ fn has_command_call(run: &TelemetryRun, command: &str) -> bool {
     })
 }
 
+fn has_command_ui_mode(run: &TelemetryRun, command: &str, mode: &str) -> bool {
+    run.events.iter().any(|event| {
+        let Some(body) = event.get("command") else {
+            return false;
+        };
+        body.get("command").and_then(Value::as_str) == Some(command)
+            && body.get("key").and_then(Value::as_str) == Some("ui")
+            && body.get("value").and_then(Value::as_str) == Some(mode)
+    })
+}
+
 #[test]
 fn telemetry_closes_after_a_successful_command() {
     let dir = tempfile::tempdir().unwrap();
@@ -320,4 +331,79 @@ fn telemetry_closes_when_a_command_returns_early() {
         run.stdout
     );
     assert!(has_command_call(&run, "login"), "{}", run.stdout);
+}
+
+#[test]
+fn telemetry_closes_after_daemon_returns_early() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("turbo.json"), "{}").unwrap();
+    let run = run_with_telemetry(dir.path(), &["daemon", "status"], &[]);
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("daemon is not running"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "daemon"), "{}", run.stdout);
+    assert!(
+        has_command_ui_mode(&run, "daemon", "stream"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_when_daemon_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("turbo.json"), "{}").unwrap();
+    let run = run_with_telemetry(
+        dir.path(),
+        &["daemon", "status"],
+        &[("TURBO_LOG_ORDER", "sideways")],
+    );
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("Invalid value for TURBO_LOG_ORDER"),
+        "expected configuration error, got: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stdout.contains("daemon is not running"),
+        "command ran after context failed: {}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "daemon"), "{}", run.stdout);
 }

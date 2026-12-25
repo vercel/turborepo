@@ -129,8 +129,13 @@ impl Scan {
 }
 
 /// Scans `files` (absolute paths of first-party code) for invocation sites.
-pub fn scan(files: &[PathBuf], apis: &[UrlApi], resolver: &dyn ImportResolver) -> Scan {
-    let cache = super::jseval::Files::new(resolver);
+pub fn scan(
+    fs: &turborepo_trace_core::Fsx,
+    files: &[PathBuf],
+    apis: &[UrlApi],
+    resolver: &dyn ImportResolver,
+) -> Scan {
+    let cache = super::jseval::Files::new(resolver, fs);
     let timing = turborepo_trace_core::debug::var_os("INVOKE_TIMING").is_some();
     let t0 = std::time::Instant::now();
     cache.preload(files);
@@ -200,6 +205,7 @@ pub fn graph_code_files<G: turborepo_trace_graph::GraphView>(
 /// The relation of `app` over `graph` (paths relative to `graph_root`) in its
 /// shared form, with the default API table.
 pub fn static_relation<G: turborepo_trace_graph::GraphView>(
+    fs: &turborepo_trace_core::Fsx,
     app: &NextApp,
     graph: &G,
     graph_root: &Path,
@@ -207,7 +213,7 @@ pub fn static_relation<G: turborepo_trace_graph::GraphView>(
 ) -> (Scan, SharedRelation) {
     let files = graph_code_files(graph, graph_root);
     let resolver = super::select::GraphImports::from_graph(graph, graph_root);
-    let scan = static_scan(&files, &resolver);
+    let scan = static_scan(fs, &files, &resolver);
     let mut rel = relation_of(app, graph, graph_root, &scan, bound);
     rel.stats.files = files.len();
     (scan, rel)
@@ -215,8 +221,12 @@ pub fn static_relation<G: turborepo_trace_graph::GraphView>(
 
 /// Scans `files` with the default API table. One scan serves the relations of
 /// several apps ([`relation_of`]).
-pub fn static_scan(files: &[PathBuf], resolver: &dyn ImportResolver) -> Scan {
-    scan(files, &super::fetch::default_url_apis(), resolver)
+pub fn static_scan(
+    fs: &turborepo_trace_core::Fsx,
+    files: &[PathBuf],
+    resolver: &dyn ImportResolver,
+) -> Scan {
+    scan(fs, files, &super::fetch::default_url_apis(), resolver)
 }
 
 /// The first-party code files (absolute paths) that the nodes `seeds` load:
@@ -420,11 +430,12 @@ pub fn to_build(rel: &SharedRelation) -> crate::nextjs::build::invokes::InvokeRe
 /// [`static_relation`] (bounded) in the shape the build fingerprints combine
 /// ([`to_build`]).
 pub fn build_relation<G: turborepo_trace_graph::GraphView>(
+    fs: &turborepo_trace_core::Fsx,
     app: &NextApp,
     graph: &G,
     graph_root: &Path,
 ) -> crate::nextjs::build::invokes::InvokeRelation {
-    to_build(&static_relation(app, graph, graph_root, true).1)
+    to_build(&static_relation(fs, app, graph, graph_root, true).1)
 }
 
 /// Reads a relation file for the build fingerprints: the shared form written by
