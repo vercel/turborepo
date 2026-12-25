@@ -12,6 +12,7 @@ use thiserror::Error;
 use tracing::{debug, warn};
 use turbo_updater::{UpdateCheckConfig, display_update_check};
 use turbopath::AbsoluteSystemPathBuf;
+use turborepo_build_info::TurboState;
 use turborepo_dirs::ConfigDirs;
 use turborepo_repository::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
@@ -23,7 +24,7 @@ use turborepo_style::ColorConfig;
 use which::which;
 
 use crate::{
-    ChildSpawner, ConfigProvider, Handoff, ShimConfigurationOptions, TurboRunner, VersionProvider,
+    ChildSpawner, ConfigProvider, Handoff, ShimConfigurationOptions, TurboRunner,
     args::ShimArgs,
     local_turbo_config::LocalTurboConfig,
     local_turbo_state::{LocalTurboState, turbo_version_has_shim},
@@ -51,13 +52,11 @@ pub const INVOCATION_CWD_ENV_VAR: &str = "TURBO_INVOCATION_CWD";
 /// * `R` - Implementation of `TurboRunner` for running the CLI
 /// * `C` - Implementation of `ConfigProvider` for loading configuration
 /// * `S` - Implementation of `ChildSpawner` for spawning child processes
-/// * `V` - Implementation of `VersionProvider` for getting the current version
-pub struct ShimRuntime<R, C, S, V>
+pub struct ShimRuntime<R, C, S>
 where
     R: TurboRunner,
     C: ConfigProvider,
     S: ChildSpawner,
-    V: VersionProvider,
 {
     /// The turbo runner implementation
     pub runner: R,
@@ -65,24 +64,20 @@ where
     pub config_provider: C,
     /// The child spawner implementation
     pub child_spawner: S,
-    /// The version provider implementation
-    pub version_provider: V,
 }
 
-impl<R, C, S, V> ShimRuntime<R, C, S, V>
+impl<R, C, S> ShimRuntime<R, C, S>
 where
     R: TurboRunner,
     C: ConfigProvider,
     S: ChildSpawner,
-    V: VersionProvider,
 {
     /// Create a new ShimRuntime with the given implementations.
-    pub fn new(runner: R, config_provider: C, child_spawner: S, version_provider: V) -> Self {
+    pub fn new(runner: R, config_provider: C, child_spawner: S) -> Self {
         Self {
             runner,
             config_provider,
             child_spawner,
-            version_provider,
         }
     }
 }
@@ -163,15 +158,14 @@ pub enum ShimResult<E> {
 /// A `ShimResult` containing either the exit code, a shim error, or a CLI
 /// error.
 #[tracing::instrument(skip_all)]
-pub fn run_with_args<R, C, S, V>(
-    runtime: &ShimRuntime<R, C, S, V>,
+pub fn run_with_args<R, C, S>(
+    runtime: &ShimRuntime<R, C, S>,
     args: ShimArgs,
 ) -> ShimResult<R::Error>
 where
     R: TurboRunner,
     C: ConfigProvider,
     S: ChildSpawner,
-    V: VersionProvider,
 {
     let color_config = args.color_config();
 
@@ -203,10 +197,7 @@ where
         }));
     }
 
-    debug!(
-        "Global turbo version: {}",
-        runtime.version_provider.get_version()
-    );
+    debug!("Global turbo version: {}", TurboState::version());
 
     // If skip_infer is passed, we're probably running local turbo with
     // global turbo having handled the inference. We can run without any
@@ -255,8 +246,8 @@ where
 /// Builds the startup [`Handoff`] from the resolved config directories and the
 /// global-install warning, and passes it in-process instead of through the
 /// process environment.
-fn run_cli<R, C, S, V>(
-    runtime: &ShimRuntime<R, C, S, V>,
+fn run_cli<R, C, S>(
+    runtime: &ShimRuntime<R, C, S>,
     config_dirs: &ConfigDirs,
     global_warning: Option<String>,
     repo_state: Option<RepoState>,
@@ -266,7 +257,6 @@ where
     R: TurboRunner,
     C: ConfigProvider,
     S: ChildSpawner,
-    V: VersionProvider,
 {
     let handoff = Handoff::new(config_dirs.clone(), global_warning);
     match runtime.runner.run(&handoff, repo_state, ui) {
@@ -279,8 +269,8 @@ where
 /// then finding local turbo installation. If the current binary is the
 /// local turbo installation, then we run current turbo. Otherwise we
 /// kick over to the local turbo installation.
-fn run_correct_turbo<R, C, S, V>(
-    runtime: &ShimRuntime<R, C, S, V>,
+fn run_correct_turbo<R, C, S>(
+    runtime: &ShimRuntime<R, C, S>,
     config_dirs: &ConfigDirs,
     repo_state: RepoState,
     shim_args: ShimArgs,
@@ -290,7 +280,6 @@ where
     R: TurboRunner,
     C: ConfigProvider,
     S: ChildSpawner,
-    V: VersionProvider,
 {
     let requirement = match runtime.runner.managed_run_requirement(&repo_state.root, ui) {
         Ok(requirement) => requirement,
@@ -303,8 +292,7 @@ where
             Err(e) => return ShimResult::ShimError(Error::LocalTurboPath(e.to_string())),
         };
         if let Some(local) = local {
-            let capabilities =
-                crate::capabilities::Capabilities::current(runtime.version_provider.get_version());
+            let capabilities = crate::capabilities::Capabilities::current(TurboState::version());
             if let Err(error) =
                 crate::managed_run::select(&requirement, &capabilities, Some(local.binary()))
             {
@@ -369,7 +357,7 @@ where
             shim_args,
         )
     } else {
-        let version = runtime.version_provider.get_version();
+        let version = TurboState::version();
         let config = runtime
             .config_provider
             .get_config(&repo_state.root, shim_args.root_turbo_json.as_ref());
@@ -425,8 +413,8 @@ where
     }
 }
 
-fn spawn_local_turbo<R, C, S, V>(
-    runtime: &ShimRuntime<R, C, S, V>,
+fn spawn_local_turbo<R, C, S>(
+    runtime: &ShimRuntime<R, C, S>,
     config_dirs: &ConfigDirs,
     repo_state: &RepoState,
     local_turbo_state: LocalTurboState,
@@ -436,7 +424,6 @@ where
     R: TurboRunner,
     C: ConfigProvider,
     S: ChildSpawner,
-    V: VersionProvider,
 {
     let local_turbo_path = match fs_canonicalize(local_turbo_state.binary()) {
         Ok(path) => path,
@@ -478,8 +465,8 @@ where
     spawn_child_turbo(runtime, command, Error::LocalTurboProcess)
 }
 
-fn spawn_downloaded_turbo<R, C, S, V>(
-    runtime: &ShimRuntime<R, C, S, V>,
+fn spawn_downloaded_turbo<R, C, S>(
+    runtime: &ShimRuntime<R, C, S>,
     config_dirs: &ConfigDirs,
     repo_state: &RepoState,
     turbo_version: &str,
@@ -489,7 +476,6 @@ where
     R: TurboRunner,
     C: ConfigProvider,
     S: ChildSpawner,
-    V: VersionProvider,
 {
     let package_manager = package_manager_for_download(repo_state);
     let (executable, runner_args) = turbo_download_command(&package_manager, turbo_version);
@@ -624,8 +610,8 @@ fn modify_args_for_local(
     raw_args
 }
 
-fn spawn_child_turbo<R, C, S, V>(
-    runtime: &ShimRuntime<R, C, S, V>,
+fn spawn_child_turbo<R, C, S>(
+    runtime: &ShimRuntime<R, C, S>,
     command: process::Command,
     err: fn(std::io::Error) -> Error,
 ) -> ShimResult<R::Error>
@@ -633,7 +619,6 @@ where
     R: TurboRunner,
     C: ConfigProvider,
     S: ChildSpawner,
-    V: VersionProvider,
 {
     // On Unix, turbo's spawner returns only if the other turbo cannot start:
     // this process became it, so signals, Ctrl+C, and the status are its own.
@@ -793,7 +778,6 @@ mod tests {
                 ManagedRunner,
                 MockConfigProvider,
                 CheckedSpawner(binary.as_std_path().to_owned()),
-                MockVersionProvider,
             );
             let state = RepoState::infer_with_config(&root, None).unwrap();
             let result = run_correct_turbo(
@@ -873,12 +857,8 @@ mod tests {
                 Some(root.join_component("apps")),
             ),
         ] {
-            let runtime = ShimRuntime::new(
-                Unmanaged,
-                MockConfigProvider,
-                Recording(Default::default()),
-                MockVersionProvider,
-            );
+            let runtime =
+                ShimRuntime::new(Unmanaged, MockConfigProvider, Recording(Default::default()));
             let args = boundary_args(&root, Some(&cwd), None);
             let state = RepoState::infer_with_config(&root, None).unwrap();
             let result =
@@ -941,13 +921,6 @@ mod tests {
         }
     }
 
-    struct MockVersionProvider;
-    impl VersionProvider for MockVersionProvider {
-        fn get_version(&self) -> &'static str {
-            "2.0.0"
-        }
-    }
-
     struct InferenceRunner {
         expected_root: Option<AbsoluteSystemPathBuf>,
         calls: std::sync::atomic::AtomicUsize,
@@ -990,8 +963,7 @@ mod tests {
 
     fn inference_runtime(
         expected_root: Option<AbsoluteSystemPathBuf>,
-    ) -> ShimRuntime<InferenceRunner, MockConfigProvider, UnexpectedChildSpawner, MockVersionProvider>
-    {
+    ) -> ShimRuntime<InferenceRunner, MockConfigProvider, UnexpectedChildSpawner> {
         ShimRuntime::new(
             InferenceRunner {
                 expected_root,
@@ -999,7 +971,6 @@ mod tests {
             },
             MockConfigProvider,
             UnexpectedChildSpawner,
-            MockVersionProvider,
         )
     }
 
@@ -1296,13 +1267,7 @@ mod tests {
 
     #[test]
     fn test_global_command_runtime_creation_and_routing() {
-        let runtime = ShimRuntime::new(
-            MockRunner,
-            MockConfigProvider,
-            DefaultChildSpawner,
-            MockVersionProvider,
-        );
-        assert_eq!(runtime.version_provider.get_version(), "2.0.0");
+        let runtime = ShimRuntime::new(MockRunner, MockConfigProvider, DefaultChildSpawner);
         let mut args = boundary_args(&AbsoluteSystemPathBuf::cwd().unwrap(), None, None);
         args.remaining_turbo_args = vec!["--help".into()];
         assert!(RepoState::infer(&args.cwd).is_ok());
@@ -1335,16 +1300,13 @@ mod tests {
         }
     }
 
-    fn warning_runtime()
-    -> ShimRuntime<WarningRunner, MockConfigProvider, UnexpectedChildSpawner, MockVersionProvider>
-    {
+    fn warning_runtime() -> ShimRuntime<WarningRunner, MockConfigProvider, UnexpectedChildSpawner> {
         ShimRuntime::new(
             WarningRunner {
                 warning: std::sync::Mutex::new(None),
             },
             MockConfigProvider,
             UnexpectedChildSpawner,
-            MockVersionProvider,
         )
     }
 
