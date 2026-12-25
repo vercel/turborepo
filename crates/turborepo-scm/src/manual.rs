@@ -123,7 +123,7 @@ pub(crate) fn hash_discovered_files(
 /// revisit each dependency once per path through the package graph.
 ///
 /// `skipped_dir` is pruned along with its contents.
-fn bounded_entry_filter(
+pub(crate) fn bounded_entry_filter(
     walk_root: &AbsoluteSystemPath,
     repo_root: &AbsoluteSystemPath,
     skipped_dir: Option<AbsoluteSystemPathBuf>,
@@ -177,7 +177,7 @@ fn bounded_entry_filter(
 
 /// Whether a walk error is a directory link back to one of its ancestors.
 /// The bounded walk skips those links instead of failing.
-fn is_link_cycle(error: &ignore::Error) -> bool {
+pub(crate) fn is_link_cycle(error: &ignore::Error) -> bool {
     match error {
         ignore::Error::Loop { .. } => true,
         ignore::Error::WithPath { err, .. }
@@ -191,7 +191,7 @@ fn is_link_cycle(error: &ignore::Error) -> bool {
 /// links, so a dangling symlink is reported as a `NotFound` error instead of
 /// an entry, and a file deleted mid-walk surfaces the same way. Neither is a
 /// reason to fail the run.
-fn is_missing_entry(error: &ignore::Error) -> bool {
+pub(crate) fn is_missing_entry(error: &ignore::Error) -> bool {
     error
         .io_error()
         .is_some_and(|error| error.kind() == ErrorKind::NotFound)

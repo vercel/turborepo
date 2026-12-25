@@ -721,27 +721,22 @@ async fn dispatch_command(
             )
             .await
         }
-        #[allow(unused_variables)]
         Command::Daemon {
             command,
             idle_time,
             turbo_json_path,
         } => {
-            let event = CommandEventBuilder::new("daemon").with_parent(root_telemetry);
-            event.track_call();
-            let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            event.track_ui_mode(base.ui_mode());
-
-            match command {
-                Some(command) => {
-                    daemon::daemon_client(command, &base, turbo_json_path.clone()).await
-                }
-                None => {
-                    daemon::daemon_server(&base, idle_time, turbo_json_path.clone(), logger).await
-                }
-            }?;
-
-            Ok(0)
+            dispatch(
+                daemon::Daemon {
+                    command: *command,
+                    idle_time: idle_time.as_str(),
+                    turbo_json_path: turbo_json_path.as_deref(),
+                    logger,
+                },
+                root_telemetry,
+                || config_ctx(cli_args, repo_root, version, color_config, env, resolved),
+            )
+            .await
         }
         Command::Devtools { port, no_open } => {
             let event = CommandEventBuilder::new("devtools").with_parent(root_telemetry);
@@ -939,7 +934,7 @@ async fn dispatch_command(
                 }
                 let signal = get_signal()?;
                 let handler = SignalHandler::new(signal);
-                let discovered = error::discover_picker_tasks(&base, event.clone(), &handler).await;
+                let discovered = error::discover_picker_tasks(&base, event.clone()).await;
                 let discovered = match discovered {
                     Ok(discovered) => discovered,
                     Err(err) => {

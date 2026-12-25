@@ -11,8 +11,22 @@ use serde::{Deserialize, Serialize};
 use crate::{AbsoluteSystemPath, AnchoredSystemPath, PathError, PathValidation, check_path};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(try_from = "String", into = "String")]
 pub struct AnchoredSystemPathBuf(pub(crate) Utf8PathBuf);
+
+impl TryFrom<String> for AnchoredSystemPathBuf {
+    type Error = PathError;
+
+    fn try_from(path: String) -> Result<Self, Self::Error> {
+        Self::try_from(path.as_str())
+    }
+}
+
+impl From<AnchoredSystemPathBuf> for String {
+    fn from(path: AnchoredSystemPathBuf) -> Self {
+        path.0.into_string()
+    }
+}
 
 impl TryFrom<&str> for AnchoredSystemPathBuf {
     type Error = PathError;
@@ -231,6 +245,7 @@ impl AsRef<Path> for AnchoredSystemPathBuf {
 mod tests {
     use std::path::Path;
 
+    use serde::{Deserialize, Serialize};
     use test_case::test_case;
 
     use crate::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
@@ -276,6 +291,62 @@ mod tests {
             AnchoredSystemPathBuf::from_system_path(Path::new(path)),
             Err(crate::PathError::NotRelative(_))
         ));
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct TestSchema {
+        field: AnchoredSystemPathBuf,
+    }
+
+    #[test]
+    fn test_deserialization_roundtrip() {
+        let value = serde_json::json!({ "field": "relative/path" });
+        let parsed: TestSchema = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(parsed.field.as_str(), "relative/path");
+        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+    }
+
+    #[test]
+    fn test_deserialization_matches_try_from_validation() {
+        for path in ["", ".", "..", "relative/path"] {
+            let parsed: TestSchema =
+                serde_json::from_value(serde_json::json!({ "field": path })).unwrap();
+            let constructed = AnchoredSystemPathBuf::try_from(path).unwrap();
+            assert_eq!(parsed.field, constructed);
+        }
+    }
+
+    #[test]
+    fn test_deserialization_rejects_absolute_path() {
+        #[cfg(unix)]
+        let path = "/absolute/path";
+        #[cfg(windows)]
+        let path = "C:\\absolute\\path";
+
+        let err = serde_json::from_value::<TestSchema>(serde_json::json!({ "field": path }))
+            .expect_err("deserialization must reject absolute paths");
+        assert_eq!(err.to_string(), format!("Path is not relative: {path}"));
+        assert_eq!(
+            AnchoredSystemPathBuf::try_from(path)
+                .expect_err("constructor must reject absolute paths")
+                .to_string(),
+            err.to_string()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_deserialization_rejects_windows_absolute_paths() {
+        for path in [
+            "C:/absolute/path",
+            "C:\\absolute\\path",
+            "\\\\server\\share\\path",
+        ] {
+            assert!(
+                serde_json::from_value::<TestSchema>(serde_json::json!({ "field": path })).is_err(),
+                "expected {path} to be rejected"
+            );
+        }
     }
 
     #[test_case(Path::new("test.txt"), Ok("test.txt"), Ok("test.txt") ; "hello world")]

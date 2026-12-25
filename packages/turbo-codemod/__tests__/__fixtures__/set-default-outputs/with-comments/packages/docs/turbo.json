@@ -1,0 +1,9 @@
+{
+  // Workspace without legacy pipeline
+  "extends": ["//"],
+  "tasks": {
+    "build": {
+      "outputs": ["dist/**"]
+    }
+  }
+}
