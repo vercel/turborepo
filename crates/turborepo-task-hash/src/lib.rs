@@ -26,12 +26,12 @@ use turbopath::{
     RelativeUnixPathBuf,
 };
 use turborepo_cache::CacheHitMetadata;
-use turborepo_engine::TaskNode;
 use turborepo_env::{BySource, DetailedMap, EnvironmentVariableMap, WildcardMapCache};
 use turborepo_frameworks::{Framework, Slug as FrameworkSlug, infer_framework};
 use turborepo_hash::{FileHashes, TaskHashable, TurboHash};
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageTaskContext};
 use turborepo_scm::{OidHash, RepoGitIndex, SCM};
+use turborepo_task_graph::TaskNode;
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::task::PackageTaskEventBuilder;
 use turborepo_types::{
@@ -2948,7 +2948,7 @@ mod test {
 
     #[tokio::test]
     async fn hash_plan_compute_and_resolve_surface_task_facts() {
-        use turborepo_engine::{Building, Engine};
+        use turborepo_task_graph::{Building, TaskGraph};
         use turborepo_telemetry::events::generic::GenericEventBuilder;
 
         let tmp = tempdir().unwrap();
@@ -2977,7 +2977,7 @@ mod test {
         };
         let dependent_def = TaskDefinition::default();
 
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         engine.get_index(&eager_id);
         let deferred_idx = engine.get_index(&deferred_id);
         let dependent_idx = engine.get_index(&dependent_id);
