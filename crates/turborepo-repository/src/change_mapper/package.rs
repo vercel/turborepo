@@ -235,31 +235,11 @@ mod tests {
             AllPackageChangeReason, ChangeMapper, LockfileContents, PackageChanges,
             PackageInclusionReason,
         },
-        discovery::{self, PackageDiscovery},
         package_graph::{PackageGraphBuilder, WorkspacePackage},
         package_json::PackageJson,
         package_manager::PackageManager,
+        test_support::StaticPackageDiscovery,
     };
-
-    #[allow(dead_code)]
-    pub struct MockDiscovery;
-
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-            Ok(discovery::DiscoveryResponse {
-                package_manager: PackageManager::Npm,
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-            self.discover_packages().await
-        }
-    }
 
     #[tokio::test]
     async fn nested_package_owns_its_files() -> Result<(), anyhow::Error> {
@@ -272,37 +252,13 @@ mod tests {
         child_manifest.ensure_dir()?;
         child_manifest.create_with_contents(r#"{"name":"child"}"#)?;
 
-        struct NestedDiscovery {
-            parent_manifest: AbsoluteSystemPathBuf,
-            child_manifest: AbsoluteSystemPathBuf,
-        }
-        impl PackageDiscovery for NestedDiscovery {
-            async fn discover_packages(
-                &self,
-            ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-                Ok(discovery::DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
-                    // Parent first reproduces the observation order that used
-                    // to make it incorrectly claim the child's files.
-                    workspaces: vec![
-                        discovery::WorkspaceData::new(self.parent_manifest.clone(), None)?,
-                        discovery::WorkspaceData::new(self.child_manifest.clone(), None)?,
-                    ],
-                })
-            }
-
-            async fn discover_packages_blocking(
-                &self,
-            ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-                self.discover_packages().await
-            }
-        }
-
+        // Parent first reproduces the observation order that used to make it
+        // incorrectly claim the child's files.
         let graph = PackageGraphBuilder::new(root, PackageJson::default())
-            .with_package_discovery(NestedDiscovery {
-                parent_manifest,
-                child_manifest,
-            })
+            .with_package_discovery(StaticPackageDiscovery::from_workspace_paths(
+                PackageManager::Npm,
+                [parent_manifest, child_manifest],
+            )?)
             .build()
             .await?;
         let file = AnchoredSystemPathBuf::from_raw(
@@ -346,40 +302,14 @@ mod tests {
             r#"{"name": "lib-a"}"#,
         )?;
 
-        struct RootedDiscovery {
-            root: AbsoluteSystemPathBuf,
-        }
-        impl PackageDiscovery for RootedDiscovery {
-            async fn discover_packages(
-                &self,
-            ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-                Ok(discovery::DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
-                    workspaces: vec![
-                        discovery::WorkspaceData::new(
-                            self.root.join_component("package.json"),
-                            None,
-                        )?,
-                        discovery::WorkspaceData::new(
-                            self.root
-                                .join_components(&["packages", "lib-a", "package.json"]),
-                            None,
-                        )?,
-                    ],
-                })
-            }
-
-            async fn discover_packages_blocking(
-                &self,
-            ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-                self.discover_packages().await
-            }
-        }
-
         let pkg_graph = PackageGraphBuilder::new(root, PackageJson::default())
-            .with_package_discovery(RootedDiscovery {
-                root: root.to_owned(),
-            })
+            .with_package_discovery(StaticPackageDiscovery::from_workspace_paths(
+                PackageManager::Npm,
+                [
+                    root.join_component("package.json"),
+                    root.join_components(&["packages", "lib-a", "package.json"]),
+                ],
+            )?)
             .build()
             .await?;
 
@@ -493,7 +423,7 @@ mod tests {
             manifests.insert(path.clone(), PackageJson::load(&path)?);
         }
         let mut builder = PackageGraphBuilder::new(root, root_package_json)
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(manifests));
         for (id, manifest) in native_packages {
             builder = builder.with_contributor(Arc::new(SharedDirContributor {
@@ -657,27 +587,10 @@ mod tests {
         manifest.create_with_contents(r#"{"name":"lib-a"}"#)?;
 
         let graph = PackageGraphBuilder::new(root, PackageJson::default())
-            .with_package_discovery({
-                struct D(AbsoluteSystemPathBuf);
-                impl PackageDiscovery for D {
-                    async fn discover_packages(
-                        &self,
-                    ) -> Result<discovery::DiscoveryResponse, discovery::Error>
-                    {
-                        Ok(discovery::DiscoveryResponse {
-                            package_manager: PackageManager::Npm,
-                            workspaces: vec![discovery::WorkspaceData::new(self.0.clone(), None)?],
-                        })
-                    }
-                    async fn discover_packages_blocking(
-                        &self,
-                    ) -> Result<discovery::DiscoveryResponse, discovery::Error>
-                    {
-                        self.discover_packages().await
-                    }
-                }
-                D(manifest)
-            })
+            .with_package_discovery(StaticPackageDiscovery::from_workspace_paths(
+                PackageManager::Npm,
+                [manifest],
+            )?)
             .build()
             .await?;
 
@@ -706,7 +619,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             root_package_json,
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .build()
         .await?;
 
@@ -766,7 +679,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             PackageJson::default(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .build()
         .await?;
 
@@ -806,7 +719,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             PackageJson::default(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .build()
         .await?;
 
@@ -839,7 +752,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             PackageJson::default(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .build()
         .await?;
 
@@ -870,7 +783,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             PackageJson::default(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .build()
         .await?;
 
@@ -902,7 +815,7 @@ mod tests {
             AbsoluteSystemPath::from_std_path(repo_root.path())?,
             PackageJson::default(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .build()
         .await?;
 
@@ -940,24 +853,11 @@ mod tests {
         manifest.ensure_dir()?;
         manifest.create_with_contents(r#"{"name":"a"}"#)?;
 
-        struct D(AbsoluteSystemPathBuf);
-        impl PackageDiscovery for D {
-            async fn discover_packages(
-                &self,
-            ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-                Ok(discovery::DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
-                    workspaces: vec![discovery::WorkspaceData::new(self.0.clone(), None)?],
-                })
-            }
-            async fn discover_packages_blocking(
-                &self,
-            ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-                self.discover_packages().await
-            }
-        }
         let pkg_graph = PackageGraphBuilder::new(root, PackageJson::default())
-            .with_package_discovery(D(manifest))
+            .with_package_discovery(StaticPackageDiscovery::from_workspace_paths(
+                PackageManager::Npm,
+                [manifest],
+            )?)
             .build()
             .await?;
 
