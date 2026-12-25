@@ -290,6 +290,18 @@ fn structured_input_error(span: &Spanned<()>, message: String) -> Error {
     }
 }
 
+/// Parses one `with` entry, rejecting topological prefixes.
+pub(crate) fn parse_with_entry(
+    sibling: Spanned<UnescapedString>,
+) -> Result<Spanned<TaskName<'static>>, Error> {
+    if sibling.starts_with(TOPOLOGICAL_PIPELINE_DELIMITER) {
+        let (span, text) = sibling.span_and_text("turbo.json");
+        return Err(Error::InvalidTaskWith { span, text });
+    }
+    let (sibling, span) = sibling.split();
+    Ok(span.to(TaskName::from(String::from(sibling))))
+}
+
 /// Parses the `with` list, rejecting topological prefixes and recording
 /// whether the list extends inherited siblings.
 pub(crate) fn parse_with(
@@ -299,15 +311,10 @@ pub(crate) fn parse_with(
     let (processed_with, extends) =
         extract_turbo_extends(raw_with, |task| task.as_str() == TURBO_EXTENDS);
 
-    let mut tasks = Vec::with_capacity(processed_with.len());
-    for sibling in processed_with {
-        if sibling.starts_with(TOPOLOGICAL_PIPELINE_DELIMITER) {
-            let (span, text) = sibling.span_and_text("turbo.json");
-            return Err(Error::InvalidTaskWith { span, text });
-        }
-        let (sibling, span) = sibling.split();
-        tasks.push(span.to(TaskName::from(String::from(sibling))));
-    }
+    let tasks = processed_with
+        .into_iter()
+        .map(parse_with_entry)
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Inheritable {
         value: tasks,
         extends,
