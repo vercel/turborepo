@@ -13,31 +13,7 @@ pub(super) fn resolve_extends(
     workspace: &PackageName,
     selector: &str,
 ) -> Result<PackageName, BuilderError> {
-    let Some(graph) = graph else {
-        return Ok(PackageName::from(selector));
-    };
-    let matches = graph.resolve_package_selector(selector);
-    match matches.as_slice() {
-        // Preserve the authored name for the loader's missing-config diagnostic.
-        [] => Ok(PackageName::from(selector)),
-        [only] => Ok(only.clone()),
-        _ => {
-            let owner = graph.package_toolchain(workspace);
-            matches
-                .iter()
-                .find(|candidate| graph.package_toolchain(candidate) == owner)
-                .cloned()
-                .ok_or_else(|| BuilderError::AmbiguousExtends {
-                    workspace: workspace.clone(),
-                    selector: selector.to_owned(),
-                    choices: matches
-                        .iter()
-                        .map(PackageName::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                })
-        }
-    }
+    turborepo_turbo_json::resolve_extends(graph, workspace, selector).map_err(BuilderError::from)
 }
 
 /// Controls whether validation is performed during task inheritance resolution.
