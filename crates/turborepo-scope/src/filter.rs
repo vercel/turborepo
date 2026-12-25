@@ -765,8 +765,6 @@ pub enum ResolutionError {
     InvalidSelector(#[from] InvalidSelectorError),
     #[error("Invalid regex pattern")]
     InvalidRegex(#[from] regex::Error),
-    #[error("Invalid glob pattern")]
-    InvalidGlob(#[from] wax::BuildError),
     #[error("Unable to query SCM: {0}")]
     Scm(#[from] turborepo_scm::Error),
     #[error("Unable to calculate changes: {0}")]
@@ -774,7 +772,7 @@ pub enum ResolutionError {
     #[error("'Invalid directory filter '{glob}': {err}")]
     InvalidDirectoryGlob {
         glob: String,
-        err: Box<wax::BuildError>,
+        err: Box<globwalk::WalkError>,
     },
     #[error("Directory '{0}' specified in filter does not exist")]
     DirectoryDoesNotExist(AbsoluteSystemPathBuf),
@@ -801,11 +799,11 @@ mod test {
     use turborepo_errors::Spanned;
     use turborepo_repository::{
         change_mapper::{AllPackageChangeReason, PackageInclusionReason},
-        discovery::PackageDiscovery,
         package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
         package_json::PackageJson,
         package_manager::PackageManager,
         relationships::{DependencyKind, Relationship, RelationshipTarget},
+        test_support::StaticPackageDiscovery,
         toolchain::{
             DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackages, RepositoryContributor,
             ToolchainId, WorkspaceRoot,
@@ -847,30 +845,6 @@ mod test {
         }
 
         (None, name)
-    }
-
-    struct MockDiscovery;
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            Ok(turborepo_repository::discovery::DiscoveryResponse {
-                package_manager: PackageManager::Pnpm6,
-                workspaces: vec![], // we don't care about this
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            self.discover_packages().await
-        }
     }
 
     struct AggregateContributor {
@@ -975,7 +949,7 @@ mod test {
                 .unwrap();
             rt.block_on(
                 PackageGraph::builder(turbo_root, Default::default())
-                    .with_package_discovery(MockDiscovery)
+                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
                     .with_package_jsons(Some(package_jsons))
                     .build(),
             )
@@ -1389,6 +1363,27 @@ mod test {
     }
 
     #[test]
+    fn directory_glob_normalizes_repeated_globstars_without_selecting_siblings() {
+        let (_tempdir, resolver) = make_project(
+            &[("packages/app", "packages/lib")],
+            &["packages-other/extra"],
+            None,
+            TestChangeDetector::new(&[]),
+        );
+        let packages = resolver
+            .get_filtered_packages(vec![TargetSelector {
+                parent_dir: Some(AnchoredSystemPathBuf::try_from("packages/**/**").unwrap()),
+                ..Default::default()
+            }])
+            .unwrap();
+        assert_eq!(
+            packages.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("app"), PackageName::from("lib")]),
+            "the repeated globstar is normalized and a prefix-sharing sibling is not selected"
+        );
+    }
+
+    #[test]
     fn invalid_directory_glob_uses_one_policy_for_every_selector_path() {
         let (_tempdir, resolver) = make_project(
             &[("packages/foo", "packages/bar")],
@@ -1618,7 +1613,7 @@ mod test {
                 .unwrap();
             rt.block_on(
                 PackageGraph::builder(turbo_root, Default::default())
-                    .with_package_discovery(MockDiscovery)
+                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
                     .with_package_jsons(Some(package_jsons))
                     .build(),
             )
@@ -1657,7 +1652,7 @@ mod test {
             .unwrap()
             .block_on(
                 PackageGraph::builder_optional(turbo_root, root_package_json)
-                    .with_package_discovery(MockDiscovery)
+                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
                     .with_package_jsons(Some(HashMap::new()))
                     .with_contributor(aggregate)
                     .build(),
@@ -1924,7 +1919,7 @@ mod test {
             .into_iter()
             .collect();
         let mut builder = PackageGraph::builder(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
             .with_package_jsons(Some(package_jsons))
             .with_contributor(Arc::new(ColocatedContributor {
                 id: ToolchainId::new("test-consumer"),
@@ -1934,7 +1929,11 @@ mod test {
                             Some("consumer".to_string()),
                             root.join_components(&["packages", "consumer", "package.json"]),
                         )
-                        .with_native_relationships(consumer_relationships),
+                        .with_native_relationships(consumer_relationships)
+                        .with_task_contract(
+                            turborepo_repository::task_contracts::ScopeTaskContract::empty()
+                                .with_package_json_scope(),
+                        ),
                     ],
                     vec![WorkspaceRoot::new("test-consumer", root.clone())],
                 ),

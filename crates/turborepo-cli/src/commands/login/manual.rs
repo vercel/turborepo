@@ -5,7 +5,7 @@ use turborepo_json_rewrite::set_path;
 use turborepo_types::APIClientOpts;
 
 use super::{Error, write_token};
-use crate::commands::CommandBase;
+use crate::commands::ConfigCtx;
 
 #[derive(Default, Debug, PartialEq)]
 struct ManualLoginOptions<'a> {
@@ -28,10 +28,10 @@ enum TeamIdentifier<T> {
 }
 
 /// Manually write a turborepo token, API url, teamid
-pub async fn login_manual(base: &mut CommandBase, force: bool) -> Result<(), Error> {
+pub async fn login_manual(base: &ConfigCtx, force: bool) -> Result<(), Error> {
     let manual_login_opts = force
         .then(ManualLoginOptions::default)
-        .unwrap_or_else(|| ManualLoginOptions::from(&base.opts().api_client_opts));
+        .unwrap_or_else(|| ManualLoginOptions::from(base.api_client_opts()));
     let mut api_client = base.api_client()?;
     // fill in the missing information via prompts
     let ResolvedManualLoginOptions {
@@ -55,7 +55,7 @@ impl<'a> From<&'a APIClientOpts> for ManualLoginOptions<'a> {
     fn from(value: &'a APIClientOpts) -> Self {
         let api_url = Some(value.api_url.as_str())
             // We ignore the default value for api_url
-            .filter(|api_url| *api_url != crate::config::ConfigurationOptions::default().api_url());
+            .filter(|api_url| *api_url != crate::config::ResolvedConfig::default().api_url());
         let team_id = value.team_id.as_deref().map(TeamIdentifier::Id);
         let team_slug = value.team_slug.as_deref().map(TeamIdentifier::Slug);
         let team_identifier = team_id.or(team_slug);

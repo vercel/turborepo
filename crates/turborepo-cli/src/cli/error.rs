@@ -4,15 +4,15 @@ use itertools::Itertools;
 use miette::Diagnostic;
 use thiserror::Error;
 use turborepo_daemon::DaemonError;
-use turborepo_engine::task_participates;
 use turborepo_json_rewrite::RewriteError;
 use turborepo_repository::package_graph::{self, PackageName, ROOT_PKG_NAME};
 use turborepo_run::{self as run, builder::RunBuilder};
 use turborepo_style::{BOLD, GREY, color};
+use turborepo_task_graph::task_participates;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_watch as watch;
 
-use crate::commands::{CommandBase, bin, docs, generate, get_mfe_port, link, login, ls, prune};
+use crate::commands::{RunCtx, bin, docs, generate, get_mfe_port, link, login, ls, prune};
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
@@ -112,7 +112,7 @@ pub struct DiscoveredTasks {
 }
 
 pub async fn discover_picker_tasks(
-    base: &CommandBase,
+    base: &RunCtx,
     telemetry: CommandEventBuilder,
 ) -> Result<DiscoveredTasks, Error> {
     let run_builder = RunBuilder::new(base.discovery_builder_input()?, None)?
@@ -153,7 +153,7 @@ pub async fn discover_picker_tasks(
 }
 
 pub async fn potential_tasks(
-    base: &CommandBase,
+    base: &RunCtx,
     telemetry: CommandEventBuilder,
 ) -> Result<BTreeMap<String, Vec<String>>, Error> {
     let run_builder = RunBuilder::new(base.discovery_builder_input()?, None)?;

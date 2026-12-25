@@ -1,22 +1,12 @@
 use std::{collections::HashSet, io::ErrorKind, path::PathBuf, sync::Mutex};
 
-use globwalk::{PackageInput, fix_glob_pattern};
+use globwalk::{PackageInput, PatternSet};
 use tracing::info;
 use turbopath::{
-    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, IntoUnix,
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };
-use wax::{Glob, Program, any};
 
 use crate::{Error, GitCli, GitHashes, IgnoreSnapshot, OidHash, package_deps::InputSelection};
-
-fn to_glob(input: &str) -> Result<Glob<'static>, Error> {
-    let glob = fix_glob_pattern(input).into_unix();
-    // Walked paths are package-relative and never start with `./`. Native
-    // workspace contracts and authored inputs may include that prefix.
-    let g = Glob::new(glob.as_str().trim_start_matches("./")).map(|g| g.into_owned())?;
-
-    Ok(g)
-}
 
 /// Hash a set of files as git blob objects, applying CRLF→LF normalization
 /// when `.gitattributes` requires it.
@@ -249,7 +239,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
     let package_unix_path = package_path.to_unix();
     let mut hashes = GitHashes::new();
     let exact_exclusions = if include_configs {
-        Vec::new()
+        None
     } else {
         crate::package_deps::exact_input_exclusions(package_unix_path.as_str(), inputs)?
     };
@@ -300,13 +290,10 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
             globwalk::Settings::default().follow_links_within_base(),
         )?;
         for file_path in &files {
-            if !exact_exclusions.is_empty() {
+            if let Some(exact_exclusions) = exact_exclusions.as_ref() {
                 let repo_relative =
-                    AnchoredSystemPathBuf::relative_path_between(turbo_root, file_path).to_unix();
-                if exact_exclusions
-                    .iter()
-                    .any(|glob| glob.is_match(repo_relative.as_str()))
-                {
+                    AnchoredSystemPathBuf::relative_path_between(turbo_root, file_path);
+                if exact_exclusions.is_excluded(&repo_relative) {
                     continue;
                 }
             }
@@ -329,24 +316,17 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         return Ok(hashes);
     }
 
-    let mut excludes = Vec::new();
-    for exclusion in &local_exclusions {
-        for pattern in globwalk::walk_exclusion_patterns(exclusion) {
-            excludes.push(to_glob(&pattern)?);
-        }
-    }
-
-    let exclude_pattern = if excludes.is_empty() {
+    let exclude_matcher = if local_exclusions.is_empty() {
         None
     } else {
-        Some(any(excludes)?)
+        Some(PatternSet::new(&[] as &[String], &local_exclusions).matcher()?)
     };
 
     // Exclusions apply to the union of default files and explicit inputs, the
     // way the git hasher filters that union in memory: the glob walk never
     // drops a literal include that an exclusion matches.
-    if let Some(exclude_pattern) = exclude_pattern.as_ref() {
-        hashes.retain(|key, _| !exclude_pattern.is_match(key.as_str()));
+    if let Some(exclude_matcher) = exclude_matcher.as_ref() {
+        hashes.retain(|key, _| !exclude_matcher.is_excluded(key));
     }
 
     // Default files are the package's files that `.gitignore` doesn't hide, so
@@ -399,13 +379,9 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         }
 
         let path = AbsoluteSystemPath::from_std_path(dirent.path())?;
-        if !exact_exclusions.is_empty() {
-            let repo_relative =
-                AnchoredSystemPathBuf::relative_path_between(turbo_root, path).to_unix();
-            if exact_exclusions
-                .iter()
-                .any(|glob| glob.is_match(repo_relative.as_str()))
-            {
+        if let Some(exact_exclusions) = exact_exclusions.as_ref() {
+            let repo_relative = AnchoredSystemPathBuf::relative_path_between(turbo_root, path);
+            if exact_exclusions.is_excluded(&repo_relative) {
                 continue;
             }
         }
@@ -413,8 +389,8 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         let relative_path = relative_path.to_unix();
 
         // if we have excludes, and this path matches one of them, skip it
-        if let Some(exclude_pattern) = exclude_pattern.as_ref()
-            && exclude_pattern.is_match(relative_path.as_str())
+        if let Some(exclude_matcher) = exclude_matcher.as_ref()
+            && exclude_matcher.is_excluded(&relative_path)
         {
             continue;
         }

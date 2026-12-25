@@ -3,15 +3,16 @@
 
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use chrono::{DateTime, Local};
+use tracing::Instrument;
 use turbopath::AbsoluteSystemPath;
 use turborepo_cache::AsyncCache;
-use turborepo_engine::{Built, Engine};
 use turborepo_env::EnvironmentVariableMap;
-use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
+use turborepo_microfrontends_config::MicrofrontendsConfigs;
+use turborepo_query_api::TaskHashError;
 use turborepo_repository::{
     package_graph::{PackageGraph, PackageName, PackageNode},
     repo_files::RepoFiles,
@@ -22,11 +23,18 @@ use turborepo_scm::SCM;
 use turborepo_scope::TargetSelector;
 use turborepo_style::ColorConfig;
 use turborepo_task_access::TaskAccess;
+use turborepo_task_graph::{Built, TaskGraph};
+use turborepo_task_hash::{
+    GlobalConfig, GlobalHashes, GlobalInputs, PackageInputsHashes, collect_global_file_hash_inputs,
+    compute_external_deps_hashes, get_internal_deps_hash, global_hash::GLOBAL_CACHE_KEY,
+};
 use turborepo_telemetry::events::generic::GenericEventBuilder;
-use turborepo_turbo_json::TurboJson;
+use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
 use turborepo_types::TaskDefinition;
 
-use crate::{Error, ManagedRun, PendingRepoIndex, RunHashInputs, opts::Opts};
+use crate::{
+    Error, ManagedRun, PendingRepoIndex, RunHashInputs, hash_config, opts::Opts, query_task_id,
+};
 
 /// The final task graph and everything planned around it.
 pub struct TaskPlan {
@@ -37,7 +45,7 @@ pub struct TaskPlan {
     pub(crate) env_at_execution_start: EnvironmentVariableMap,
     pub(crate) managed_environment: Option<Arc<ManagedRun>>,
     pub(crate) filtered_pkgs: HashSet<PackageName>,
-    pub(crate) engine: Arc<Engine<Built, TaskDefinition>>,
+    pub(crate) engine: Arc<TaskGraph<Built, TaskDefinition>>,
     pub(crate) micro_frontend_configs: Option<MicrofrontendsConfigs>,
     pub(crate) task_access: Option<TaskAccess>,
     pub(crate) repo_index: PendingRepoIndex,
@@ -68,7 +76,7 @@ impl TaskPlan {
         &self.workspace.scm
     }
 
-    pub fn turbo_json_loader(&self) -> &UnifiedTurboJsonLoader {
+    pub fn turbo_json_loader(&self) -> &TurboJsonLoader {
         &self.workspace.turbo_json_loader
     }
 
@@ -84,7 +92,7 @@ impl TaskPlan {
         self.workspace.pkg_dep_graph.clone()
     }
 
-    pub fn engine(&self) -> &Engine<Built, TaskDefinition> {
+    pub fn engine(&self) -> &TaskGraph<Built, TaskDefinition> {
         &self.engine
     }
 
@@ -134,5 +142,190 @@ impl TaskPlan {
 
     pub(crate) fn task_access(&self) -> Option<&TaskAccess> {
         self.task_access.as_ref()
+    }
+}
+
+impl TaskPlan {
+    /// The run's pre-execution hash inputs, computed on first use.
+    ///
+    /// Execution hands them to the visitor; a query hashes tasks from them.
+    /// Both need the same expensive inputs, so they are computed once per run
+    /// instead of per consumer.
+    pub(crate) async fn hash_inputs(&self) -> Result<&RunHashInputs, TaskHashError> {
+        self.hash_inputs
+            .get_or_try_init(|| async {
+                // Barrier for the untracked-file scan: file hashing below needs
+                // the complete index. Nothing executes before this resolves, so
+                // hash error semantics are unchanged from when `Run`
+                // construction waited.
+                let repo_index_arc = {
+                    self.repo_index
+                        .get()
+                        .instrument(tracing::info_span!("repo_index_untracked_await"))
+                        .await
+                };
+                let repo_index = repo_index_arc.as_ref().as_ref();
+
+                let is_monorepo = !self.opts.run_opts.single_package;
+
+                // Run four expensive operations concurrently using rayon::scope:
+                // 1. Package file hashing - walks every package's files and computes hashes
+                // 2. Internal deps hashing - walks root internal dependency packages
+                // 3. Global file hash inputs - globwalks global deps and hashes them
+                // 4. External deps hashing - hashes every package's transitive lockfile
+                //    dependencies (consumed later by the task hasher)
+                //
+                // These are completely independent and dominate the pre-execution
+                // phase. Running them in parallel can significantly reduce wall-clock
+                // time.
+                let internal_dep_paths = is_monorepo.then(|| {
+                    self.pkg_dep_graph()
+                        .root_internal_package_dependencies_paths()
+                });
+
+                let mut file_hash_result = None;
+                let mut internal_deps_result = None;
+                let mut global_file_result = None;
+                let mut external_deps_hashes = None;
+
+                let _hash_scope_span = tracing::info_span!("hash_scope").entered();
+                turborepo_rayon_compat::block_in_place(|| {
+                    rayon::scope(|s| {
+                        s.spawn(|_| {
+                            let _span = tracing::info_span!("calculate_file_hashes_task").entered();
+                            let needs_expanded = self.opts.run_opts.dry_run.is_some()
+                                || self.opts.run_opts.summarize
+                                || self.observability_enabled;
+                            file_hash_result = Some(PackageInputsHashes::calculate_file_hashes(
+                                self.scm(),
+                                self.engine.tasks(),
+                                self.pkg_dep_graph(),
+                                self.engine.task_definitions(),
+                                self.repo_root(),
+                                repo_index,
+                                needs_expanded,
+                            ));
+                        });
+                        s.spawn(|_| {
+                            let _span =
+                                tracing::info_span!("get_internal_deps_hash_task").entered();
+                            internal_deps_result = Some(
+                                internal_dep_paths
+                                    .map(|dep_paths| {
+                                        get_internal_deps_hash(
+                                            self.scm(),
+                                            self.repo_root(),
+                                            dep_paths,
+                                            repo_index,
+                                        )
+                                    })
+                                    .transpose(),
+                            );
+                        });
+                        s.spawn(|_| {
+                            let _span = tracing::info_span!("collect_global_file_hash_inputs_task")
+                                .entered();
+                            let resolution_file_fallback = self
+                                .pkg_dep_graph()
+                                .external_resolution_fallback_inputs()
+                                .unwrap_or_default();
+                            global_file_result = Some(collect_global_file_hash_inputs(
+                                self.repo_root(),
+                                self.pkg_dep_graph().javascript().package_manager(),
+                                &resolution_file_fallback,
+                                self.root_turbo_json().global_deps_for_hash(),
+                                &self.env_at_execution_start,
+                                &self.root_turbo_json().global_env,
+                                self.scm(),
+                                &self.repo_files,
+                            ));
+                        });
+                        if is_monorepo {
+                            s.spawn(|_| {
+                                let _span =
+                                    tracing::info_span!("compute_external_deps_hashes_task")
+                                        .entered();
+                                external_deps_hashes =
+                                    Some(compute_external_deps_hashes(self.pkg_dep_graph()));
+                            });
+                        }
+                    });
+                });
+
+                drop(_hash_scope_span);
+
+                let package_inputs_hashes =
+                    file_hash_result.ok_or(TaskHashError::FileHashTaskIncomplete)??;
+                let root_internal_dependencies_hash =
+                    internal_deps_result.ok_or(TaskHashError::InternalDepsTaskIncomplete)??;
+                let global_file_inputs =
+                    global_file_result.ok_or(TaskHashError::GlobalFileHashTaskIncomplete)??;
+                let external_deps_hashes = external_deps_hashes.transpose()?;
+
+                let root_external_dependencies_hash = if is_monorepo {
+                    let cache = external_deps_hashes.as_ref().ok_or_else(|| {
+                        TaskHashError::TaskHash(Box::new(
+                            turborepo_task_hash::Error::MissingExternalDependencyHash(
+                                PackageName::Root,
+                            ),
+                        ))
+                    })?;
+                    Some(
+                        cache
+                            .get(PackageName::Root.as_str())
+                            .cloned()
+                            .ok_or_else(|| {
+                                TaskHashError::TaskHash(Box::new(
+                                    turborepo_task_hash::Error::MissingExternalDependencyHash(
+                                        PackageName::Root,
+                                    ),
+                                ))
+                            })?,
+                    )
+                } else {
+                    None
+                };
+
+                // Bind every task to the selected portable snapshot, never the
+                // local generation path. Preserve the exact original key when
+                // unconfigured.
+                let global_cache_key = self
+                    .managed_environment
+                    .as_ref()
+                    .map(|tools| {
+                        format!(
+                            "{GLOBAL_CACHE_KEY}:turborepo.setup.execution.v1:{}",
+                            tools.snapshot().fingerprint()
+                        )
+                    })
+                    .unwrap_or_else(|| GLOBAL_CACHE_KEY.to_string());
+
+                let global = GlobalInputs::collect(
+                    global_file_inputs,
+                    root_internal_dependencies_hash,
+                    root_external_dependencies_hash,
+                    global_cache_key,
+                    GlobalConfig {
+                        root_engines: self.pkg_dep_graph().root_engines(),
+                        env: &self.root_turbo_json().global_env,
+                        pass_through_env: self.root_turbo_json().global_pass_through_env.as_deref(),
+                        env_mode: self.opts.run_opts.env_mode,
+                        framework_inference: self.opts.run_opts.framework_inference,
+                        global_configuration: self.opts.future_flags.global_configuration,
+                    },
+                );
+                let global_hashes = global.calculate_global_hashes();
+                let task_env = global.task_env(&self.env_at_execution_start)?;
+
+                Ok(RunHashInputs {
+                    package_inputs_hashes,
+                    external_deps_hashes,
+                    global,
+                    global_hashes,
+                    task_env,
+                    task_hashes: OnceLock::new(),
+                })
+            })
+            .await
     }
 }

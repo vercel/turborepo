@@ -38,10 +38,10 @@ use std::{
 
 use turborepo_trace_core::{
     AnalyzedEdge, Edge, FileAnalysis, Phase, RefFlags, RefKind, Span, Target, Tracer, Uncertainty,
-    UncertaintyKind,
+    UncertaintyKind, fsx,
+    glob::{Glob, is_glob, matches},
     record::{self, Observations},
 };
-use turborepo_trace_frameworks::fsx;
 use turborepo_trace_tasks::{
     Options, Task,
     registry::Recognition,
@@ -541,12 +541,8 @@ impl<'a> Tasks<'a> {
         };
         let start = files.partition_point(|f| f.as_str() < prefix.as_str());
         // Compiled once per membership (the root package's hubs see every walked file).
-        let pat = crate::glob::FastGlob::new(m.pattern);
-        let exc: Vec<crate::glob::FastGlob> = m
-            .exclude
-            .iter()
-            .map(|e| crate::glob::FastGlob::new(e))
-            .collect();
+        let pat = Glob::new_lenient(m.pattern);
+        let exc: Vec<Glob> = m.exclude.iter().map(|e| Glob::new_lenient(e)).collect();
         let mut out = Vec::new();
         for f in &files[start..] {
             let Some(rel) = f.strip_prefix(prefix.as_str()) else {
@@ -1257,15 +1253,11 @@ impl<'a> Tasks<'a> {
         obs: &mut Observations,
     ) -> Vec<TaskId> {
         let mut out = Vec::new();
-        if turborepo_trace_tasks::glob::is_glob(package) {
+        if is_glob(package) {
             let pat = turborepo_trace_tasks::sources::norm_rel(package);
             for p in &self.ws.packages {
                 obs.reads.push(p.dir.join("package.json"));
-                if p.name
-                    .as_deref()
-                    .is_some_and(|n| turborepo_trace_tasks::glob::matches(package, n))
-                    || turborepo_trace_tasks::glob::matches(&pat, &p.rel)
-                {
+                if p.name.as_deref().is_some_and(|n| matches(package, n)) || matches(&pat, &p.rel) {
                     out.push(TaskId::script(p.rel.clone(), name));
                 }
             }
@@ -1430,15 +1422,6 @@ pub fn is_pseudo_lang(lang: Option<&str>) -> bool {
 /// task id, `members:<dir>/<pattern>`, or a part's `<kind>:<path>`).
 pub fn pseudo_node_path(rel: &str) -> &str {
     rel.strip_prefix('#').unwrap_or(rel)
-}
-
-/// The workspace of `root` as the graph build sees it (every first-party
-/// package, any language), for task discovery without a graph. `out_dir` is
-/// the graph directory, which the walk skips.
-pub fn discover_workspace(root: &Path, out_dir: &Path) -> TaskWorkspace {
-    let files = crate::walk::walk(root, out_dir, 0);
-    let ws = Workspace::discover(root, &files);
-    TaskWorkspace::from_roots(root, ws.packages.iter().map(|p| p.root.clone()))
 }
 
 #[cfg(test)]

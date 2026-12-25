@@ -15,6 +15,7 @@ use std::{
     },
 };
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     registry::{Budget, Recognition, RecognizeCx, registry},
     shell,
@@ -89,7 +90,9 @@ fn recognize(script: &str) -> (Recognition, TaskSpec, usize) {
     let dir = std::env::temp_dir();
     let env = BTreeMap::new();
     let cmd = shell::parse(script, &dir, &env).commands.remove(0);
+    let __ws_91 = turborepo_trace_tasks::sources::Workspace::from_roots(&dir, Vec::<String>::new());
     let cx = RecognizeCx {
+        workspace: &__ws_91,
         repo_root: &dir,
         package_root: &dir,
         env: &env,
@@ -97,6 +100,7 @@ fn recognize(script: &str) -> (Recognition, TaskSpec, usize) {
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
+        fs: &Fsx,
     };
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);

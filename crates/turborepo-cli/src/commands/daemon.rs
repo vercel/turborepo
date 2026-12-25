@@ -11,7 +11,7 @@ use turborepo_repository_watcher::package_changes_watcher::PackageChangesWatcher
 use turborepo_style::{BOLD_GREEN, BOLD_RED, GREY, color};
 use turborepo_tracing::TurboSubscriber;
 
-use super::CommandBase;
+use super::RunCtx;
 use crate::cli::DaemonCommand;
 
 const DAEMON_NOT_RUNNING_MESSAGE: &str =
@@ -39,7 +39,7 @@ fn convert_turbo_json_path(
 /// Runs the daemon command.
 pub async fn daemon_client(
     command: &DaemonCommand,
-    base: &CommandBase,
+    base: &RunCtx,
     custom_turbo_json_path: Option<camino::Utf8PathBuf>,
 ) -> Result<(), DaemonError> {
     let custom_turbo_json_path = convert_turbo_json_path(custom_turbo_json_path.as_deref())?;
@@ -162,7 +162,7 @@ pub async fn daemon_client(
 
 #[tracing::instrument(skip(base, logging), fields(repo_root = %base.repo_root))]
 pub async fn daemon_server(
-    base: &CommandBase,
+    base: &RunCtx,
     idle_time: &String,
     turbo_json_path: Option<camino::Utf8PathBuf>,
     logging: &TurboSubscriber,

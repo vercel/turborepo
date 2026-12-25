@@ -57,7 +57,7 @@ pub use git_state::{GitState, LazyGitState};
 pub use ignore_snapshot::{IgnoreSnapshot, IgnoreWalk};
 pub use oid_hash::OidHash;
 pub use package_deps::FileHashMethod;
-pub use repo_index::{RepoGitIndex, walk_candidate_files};
+pub use repo_index::RepoGitIndex;
 pub use slowest_files::{SlowestFile, SlowestFiles};
 pub use worktree::WorktreeInfo;
 
@@ -100,8 +100,6 @@ pub enum Error {
     },
     #[error("Package traversal error: {0}")]
     Ignore(#[from] ignore::Error, #[backtrace] backtrace::Backtrace),
-    #[error("Invalid glob: {0}")]
-    Glob(#[source] Box<wax::BuildError>, backtrace::Backtrace),
     #[error("Invalid globwalk pattern: {0}")]
     Globwalk(#[from] globwalk::GlobError),
     #[error(transparent)]
@@ -137,12 +135,6 @@ fn walk_error_is_resource_exhaustion(e: &globwalk::WalkError) -> bool {
     // Fall back to checking the Display string.
     let msg = e.to_string();
     msg.contains("Too many open files") || msg.contains("os error 24")
-}
-
-impl From<wax::BuildError> for Error {
-    fn from(value: wax::BuildError) -> Self {
-        Error::Glob(Box::new(value), Backtrace::capture())
-    }
 }
 
 impl Error {
@@ -541,31 +533,6 @@ impl SCM {
         }
     }
 
-    /// Build the repo index without a package-count threshold.
-    ///
-    /// This is intended for early, speculative construction: we spawn it on a
-    /// background thread before the package graph is built so the git I/O
-    /// overlaps with package discovery. If the repo turns out to be small the
-    /// caller can simply ignore the result.
-    pub fn build_repo_index_eager(&self) -> Option<RepoGitIndex> {
-        match self {
-            SCM::Git(git) => match RepoGitIndex::new(git) {
-                Ok(index) => {
-                    debug!("repo git index built eagerly");
-                    Some(index)
-                }
-                Err(e) => {
-                    debug!(
-                        "failed to build repo git index eagerly: {}. Will hash per-package.",
-                        e,
-                    );
-                    None
-                }
-            },
-            SCM::Manual(_) => None,
-        }
-    }
-
     /// Build only the tracked portion of the repo index.
     ///
     /// This is intended for speculative startup work on the `turbo run` path.
@@ -581,34 +548,6 @@ impl SCM {
                 Err(e) => {
                     debug!(
                         "failed to build tracked repo git index eagerly: {}. Will hash \
-                         per-package.",
-                        e,
-                    );
-                    None
-                }
-            },
-            SCM::Manual(_) => None,
-        }
-    }
-
-    /// Build the full repo index (tracked + untracked) using parallel git
-    /// subprocesses for the tracked index, and a race between
-    /// `walk_candidate_files` and `git ls-files --others` for untracked
-    /// discovery. The race ensures optimal performance on both macOS
-    /// (where the walk wins) and Linux (where ls-files wins).
-    pub fn build_repo_index_from_subprocesses(
-        &self,
-        prefixes: &[RelativeUnixPathBuf],
-    ) -> Option<RepoGitIndex> {
-        match self {
-            SCM::Git(git) => match RepoGitIndex::new_from_subprocess_and_walk(git, prefixes) {
-                Ok(index) => {
-                    debug!("repo git index built from subprocess + walk race");
-                    Some(index)
-                }
-                Err(e) => {
-                    debug!(
-                        "failed to build repo git index from subprocesses: {}. Will hash \
                          per-package.",
                         e,
                     );

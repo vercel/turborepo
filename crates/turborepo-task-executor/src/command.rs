@@ -13,7 +13,7 @@ use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_process::Command;
 use turborepo_repository::{
     native_tasks::NativeCommandProgram,
-    package_graph::{PackageGraph, PackageName, PackageTaskContext},
+    package_graph::{PackageGraph, PackageName, PackageTaskContext, PackageTaskContextKind},
 };
 use turborepo_task_id::TaskId;
 use turborepo_types::{TaskArgs, TaskCommandOverride};
@@ -512,7 +512,11 @@ impl<'a> MicroFrontendProxyProvider<'a> {
                 directory: package_directory.to_string(),
             });
         }
-        if !context.is_package_json_scope() {
+        if !matches!(
+            context.kind(),
+            PackageTaskContextKind::Root | PackageTaskContextKind::Package
+        ) || !context.task_contract().is_package_json_scope()
+        {
             return Err(CommandProviderError::InvalidMfePackageContext {
                 package_name: context.package().clone(),
             });

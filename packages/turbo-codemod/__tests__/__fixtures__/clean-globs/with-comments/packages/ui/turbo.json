@@ -1,0 +1,11 @@
+{
+  /* Workspace ui comment */
+  "extends": ["//"],
+  "pipeline": {
+    // Task test comment
+    "test": {
+      "inputs": ["scripts/**.js"],
+      "outputs": ["scripts/**.mjs"]
+    }
+  }
+}

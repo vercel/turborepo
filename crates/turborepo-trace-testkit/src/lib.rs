@@ -44,6 +44,7 @@ mod rng;
 mod snapshot;
 /// The stub language: a trivial language for end-to-end tests of the tracer.
 pub mod stub;
+mod workspace;
 
 pub use checks::{
     Failure, check_comments_and_strings, check_deterministic, check_input, check_linear_time,
@@ -54,6 +55,7 @@ pub use insta as __insta;
 pub use rng::XorShift;
 pub use snapshot::{fixture_json, redact_base};
 pub use turborepo_trace_core::Language;
+pub use workspace::declared_workspace_dirs;
 
 /// How the inserted reference statement is escaped inside a [`Wrapper`].
 #[derive(Copy, Clone, Debug)]

@@ -11,7 +11,7 @@
 //!   `web` has no package-level dependency on `schema`).
 //!
 //! The core matching logic reuses
-//! `turborepo_engine::match_tasks_against_changed_files`
+//! `turborepo_task_graph::match_tasks_against_changed_files`
 //! and `crate::task_change_detector::affected_task_ids`, sharing code with
 //! `--affected` + `affectedUsingTaskInputs`.
 
@@ -27,13 +27,13 @@ use turborepo_scope::{
 };
 use turborepo_task_id::TaskId;
 
-use crate::{Engine, TaskNode, task_has_command};
+use crate::{TaskGraph, TaskNode, task_has_command};
 
 /// Resolves an `--affected` range to the set of task IDs that are affected
 /// (changed + dependents). Used by the builder to compute an intersection
 /// constraint when both `--affected` and `--filter` are active.
 pub fn resolve_affected_tasks(
-    engine: &Engine,
+    engine: &TaskGraph,
     affected_range: &(Option<String>, Option<String>),
     pkg_dep_graph: &PackageGraph,
     scm: &impl ChangedFilesDetector,
@@ -80,14 +80,14 @@ pub struct TaskFilterConstraints<'a> {
 /// `affected_constraint` is provided, the included tasks are intersected
 /// with it before excludes are applied.
 pub fn filter_engine_to_tasks(
-    engine: Engine,
+    engine: TaskGraph,
     selectors: &[TargetSelector],
     affected_constraint: Option<&HashSet<TaskId<'static>>>,
     pkg_dep_graph: &PackageGraph,
     scm: &impl ChangedFilesDetector,
     repo_root: &AbsoluteSystemPath,
     global_deps: &[String],
-) -> Result<Engine, crate::Error> {
+) -> Result<TaskGraph, crate::Error> {
     let always_include = HashSet::new();
     let excluded_entrypoints = HashSet::new();
     filter_engine_to_tasks_with_inclusions(
@@ -120,14 +120,14 @@ pub struct TaskSelectorContext<'a> {
 }
 
 pub fn filter_engine_to_tasks_with_inclusions(
-    engine: Engine,
+    engine: TaskGraph,
     selectors: &[TargetSelector],
     constraints: TaskFilterConstraints<'_>,
     pkg_dep_graph: &PackageGraph,
     scm: &impl ChangedFilesDetector,
     repo_root: &AbsoluteSystemPath,
     global_deps: &[String],
-) -> Result<Engine, crate::Error> {
+) -> Result<TaskGraph, crate::Error> {
     filter_engine_to_tasks_with_context(
         engine,
         selectors,
@@ -145,14 +145,14 @@ pub fn filter_engine_to_tasks_with_inclusions(
 }
 
 pub fn filter_engine_to_tasks_with_context(
-    engine: Engine,
+    engine: TaskGraph,
     selectors: &[TargetSelector],
     constraints: TaskFilterConstraints<'_>,
     pkg_dep_graph: &PackageGraph,
     scm: &impl ChangedFilesDetector,
     repo_root: &AbsoluteSystemPath,
     context: &TaskSelectorContext<'_>,
-) -> Result<Engine, crate::Error> {
+) -> Result<TaskGraph, crate::Error> {
     let (include, exclude): (Vec<_>, Vec<_>) = selectors.iter().partition(|s| !s.exclude);
 
     let mut included_tasks: HashSet<TaskId<'static>> = HashSet::new();
@@ -228,7 +228,7 @@ pub fn filter_engine_to_tasks_with_context(
 /// 1. Find the "base" task set from name/directory/git-range
 /// 2. Expand via `...` (dependencies/dependents) in the task graph
 fn resolve_selector_to_tasks(
-    engine: &Engine,
+    engine: &TaskGraph,
     selector: &TargetSelector,
     pkg_dep_graph: &PackageGraph,
     scm: &impl ChangedFilesDetector,
@@ -320,7 +320,7 @@ fn resolve_selector_to_tasks(
 /// entrypoints restrict this set in `resolve_selector_to_tasks`, after the
 /// traversal that starts from it.
 fn resolve_base_tasks(
-    engine: &Engine,
+    engine: &TaskGraph,
     selector: &TargetSelector,
     pkg_dep_graph: &PackageGraph,
     scm: &impl ChangedFilesDetector,
@@ -352,7 +352,7 @@ fn resolve_base_tasks(
 /// Matches tasks by package name pattern and/or directory.
 /// Returns None if the selector has no name/directory constraints.
 fn resolve_name_and_dir(
-    engine: &Engine,
+    engine: &TaskGraph,
     selector: &TargetSelector,
     pkg_dep_graph: &PackageGraph,
     repo_root: &AbsoluteSystemPath,
@@ -382,7 +382,7 @@ fn resolve_name_and_dir(
 /// Matches tasks by git range using task-level input matching.
 /// Returns None if the selector has no git range.
 fn resolve_git_range(
-    engine: &Engine,
+    engine: &TaskGraph,
     selector: &TargetSelector,
     pkg_dep_graph: &PackageGraph,
     scm: &impl ChangedFilesDetector,
@@ -425,7 +425,7 @@ fn resolve_git_range(
 /// Finds tasks in the named packages (or their task-graph dependencies)
 /// whose inputs match the changed files.
 fn resolve_match_dependencies(
-    engine: &Engine,
+    engine: &TaskGraph,
     selector: &TargetSelector,
     pkg_dep_graph: &PackageGraph,
     scm: &impl ChangedFilesDetector,
@@ -506,7 +506,7 @@ fn lockfile_contents(
 /// `with` siblings are unreachable and get dropped. This function closes that
 /// gap by expanding the retained set before pruning.
 pub fn expand_with_siblings(
-    engine: &Engine,
+    engine: &TaskGraph,
     tasks: HashSet<TaskId<'static>>,
 ) -> HashSet<TaskId<'static>> {
     let mut result = tasks;
@@ -546,7 +546,7 @@ pub fn expand_with_siblings(
 /// Compute the execution closure, alternating graph dependencies and edge-less
 /// `with` relationships until neither can introduce more tasks.
 fn expand_dependencies_and_with(
-    engine: &Engine,
+    engine: &TaskGraph,
     mut tasks: HashSet<TaskId<'static>>,
 ) -> HashSet<TaskId<'static>> {
     loop {
@@ -561,11 +561,11 @@ fn expand_dependencies_and_with(
 }
 
 pub fn retain_strict_task_graph(
-    engine: Engine,
+    engine: TaskGraph,
     pkg_dep_graph: &PackageGraph,
     selected: HashSet<TaskId<'static>>,
     orchestration: &HashMap<String, HashSet<TaskId<'static>>>,
-) -> Engine {
+) -> TaskGraph {
     let orchestration_tasks: HashSet<_> = orchestration
         .values()
         .flatten()
@@ -616,7 +616,7 @@ pub fn retain_strict_task_graph(
 }
 
 fn orchestration_reaches_command(
-    engine: &Engine,
+    engine: &TaskGraph,
     pkg_dep_graph: &PackageGraph,
     task_id: &TaskId<'static>,
     memo: &mut HashMap<TaskId<'static>, bool>,
@@ -642,7 +642,7 @@ fn orchestration_reaches_command(
 }
 
 fn collect_orchestration_branch(
-    engine: &Engine,
+    engine: &TaskGraph,
     pkg_dep_graph: &PackageGraph,
     task_id: &TaskId<'static>,
     reaches_command: &mut HashMap<TaskId<'static>, bool>,
@@ -687,36 +687,17 @@ mod tests {
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
     use turborepo_repository::{
         bootstrap::Registry,
-        discovery::{DiscoveryResponse, PackageDiscovery},
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
         package_manager::PackageManager,
+        test_support::StaticPackageDiscovery,
         toolchain::ToolchainId,
     };
     use turborepo_scope::{ChangedFilesDetector, GitRange, TargetSelector};
     use turborepo_task_id::TaskId;
     use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputs};
 
-    use crate::{Building, Engine};
-
-    struct MockDiscovery;
-
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-            Ok(DiscoveryResponse {
-                package_manager: PackageManager::Npm,
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-            self.discover_packages().await
-        }
-    }
+    use crate::{Building, TaskGraph};
 
     async fn make_pkg_graph(repo_root: &AbsoluteSystemPath, packages: &[&str]) -> PackageGraph {
         let mut pkgs = HashMap::new();
@@ -730,7 +711,7 @@ mod tests {
             pkgs.insert(path, pkg);
         }
         PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(pkgs))
             .build()
             .await
@@ -740,8 +721,8 @@ mod tests {
     fn make_engine(
         tasks: &[(TaskId<'static>, TaskDefinition)],
         edges: &[(TaskId<'static>, TaskId<'static>)],
-    ) -> Engine {
-        let mut engine: Engine<Building> = Engine::new();
+    ) -> TaskGraph {
+        let mut engine: TaskGraph<Building> = TaskGraph::new();
         for (task_id, def) in tasks {
             engine.get_index(task_id);
             engine.add_definition(task_id.clone(), def.clone());
@@ -826,7 +807,7 @@ mod tests {
         reason = "test helper passes through task inclusion constraints to the filter"
     )]
     fn filter_cargo_task_graph(
-        engine: Engine,
+        engine: TaskGraph,
         selectors: &[TargetSelector],
         pkg_graph: &PackageGraph,
         changed_files: &FixedChangedFiles,
@@ -834,7 +815,7 @@ mod tests {
         always_include: &HashSet<TaskId<'static>>,
         entrypoints: Option<&HashSet<TaskId<'static>>>,
         excluded_entrypoints: &HashSet<TaskId<'static>>,
-    ) -> Engine {
+    ) -> TaskGraph {
         super::filter_engine_to_tasks_with_inclusions(
             engine,
             selectors,
@@ -1054,7 +1035,7 @@ version = "0.1.0""#
         }
         root.join_component("js").create_dir_all().unwrap();
         let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["js", "package.json"]),
                 PackageJson {
@@ -1221,7 +1202,7 @@ version = "0.1.0""#
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let pkg_graph = PackageGraph::builder_optional(root, None)
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(HashMap::new()))
             .build()
             .await
@@ -1499,7 +1480,7 @@ version = "0.1.0""#
             .map(|f| AnchoredSystemPathBuf::from_raw(f).unwrap())
             .collect();
 
-        let affected = turborepo_engine::match_tasks_against_changed_files(
+        let affected = turborepo_task_graph::match_tasks_against_changed_files(
             &engine,
             &pkg_graph,
             &turborepo_types::TaskInputChanges::from_tracked(changed),
@@ -1797,7 +1778,7 @@ version = "0.1.0""#
 
     /// Include selector + affected constraint → only tasks matching both.
     ///
-    /// Engine: ui#build, app#build (app depends on ui).
+    /// TaskGraph: ui#build, app#build (app depends on ui).
     /// Selector: name=ui (selects ui#build, engine retains ui#build).
     /// Affected: {app#build} (only app is affected).
     /// Result: empty — ui#build is selected by filter but not affected.
@@ -1846,7 +1827,7 @@ version = "0.1.0""#
 
     /// Exclude selector + affected constraint → affected minus excluded.
     ///
-    /// Engine: ui#build, app#build, lib#build (no edges between them).
+    /// TaskGraph: ui#build, app#build, lib#build (no edges between them).
     /// Selector: exclude ui.
     /// Affected: {ui#build, app#build}.
     /// Result: {app#build} — ui is excluded, lib is not affected.
@@ -1908,7 +1889,7 @@ version = "0.1.0""#
 
     /// Empty selectors + affected constraint → only affected tasks survive.
     ///
-    /// Engine: ui#build, app#build, lib#build.
+    /// TaskGraph: ui#build, app#build, lib#build.
     /// Selectors: none.
     /// Affected: {app#build}.
     /// Result: {app#build} (plus ui#build as a transitive dep for execution).

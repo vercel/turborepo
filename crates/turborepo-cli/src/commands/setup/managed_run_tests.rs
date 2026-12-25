@@ -6,7 +6,7 @@ use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use super::*;
 use crate::commands::{
-    CommandBase,
+    RunCtx,
     managed::{self, ManagedTools},
 };
 
@@ -78,7 +78,7 @@ fn input(f: &Fixture, mode: &str) -> turborepo_run::RunBuilderInput {
     ])
     .unwrap();
     let root = turbopath::AbsoluteSystemPathBuf::try_from(f.owned.root()).unwrap();
-    let mut input = CommandBase::new(
+    let mut input = RunCtx::new(
         &args,
         root,
         "managed-fixture",

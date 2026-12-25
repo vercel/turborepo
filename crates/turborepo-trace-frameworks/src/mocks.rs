@@ -50,7 +50,10 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::eval::Value;
+use turborepo_trace_core::{
+    eval::Value,
+    fsx::{self, PathFsx},
+};
 pub use turborepo_trace_lang_js::mocks::MockScan;
 use turborepo_trace_lang_js::{
     extract::config::ConfigVal,
@@ -59,7 +62,6 @@ use turborepo_trace_lang_js::{
 
 use crate::{
     common::{MockCx, ModuleResolver, is_path_request},
-    fsx::{self, PathFsx},
     inputs::{LazyMock, MockHazard, Project, Replaced, TestInputs},
 };
 
@@ -702,7 +704,7 @@ pub fn mock_inputs(
         }
         let open = match (&c.request, c.api.role) {
             (_, MockRole::Registry) => None,
-            (_, MockRole::Automock) => Some((format!("{name}()"), c.line)),
+            (_, MockRole::Automock | MockRole::AutomockOff) => Some((format!("{name}()"), c.line)),
             (Some(r), MockRole::Replace | MockRole::ReplaceLate) => match c.arg {
                 MockArg::Factory => {
                     if replaces

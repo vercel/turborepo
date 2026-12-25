@@ -46,7 +46,7 @@
 
 use std::{cell::Cell, path::Path};
 
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::fsx;
 
 use crate::{
     registry::{CommandReport, Recognition, RecognizeCx},

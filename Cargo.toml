@@ -84,7 +84,6 @@ opt-level = "s"
 usage = { package = "usage-rs", version = "=6.5.0" }
 miette = { version = "7.5.0", features = ["fancy"] }
 
-turbo-trace = { path = "crates/turbo-trace" }
 turbo-updater = { path = "crates/turborepo-updater" }
 turbopath = { path = "crates/turborepo-paths" }
 turborepo-analytics = { path = "crates/turborepo-analytics" }
@@ -100,7 +99,7 @@ turborepo-ci = { path = "crates/turborepo-ci" }
 turborepo-config = { path = "crates/turborepo-config" }
 turborepo-daemon = { path = "crates/turborepo-daemon" }
 turborepo-download = { path = "crates/turborepo-download" }
-turborepo-engine = { path = "crates/turborepo-engine" }
+turborepo-task-graph = { path = "crates/turborepo-task-graph" }
 turborepo-env = { path = "crates/turborepo-env" }
 turborepo-errors = { path = "crates/turborepo-errors" }
 turborepo-fixed-map = { path = "crates/turborepo-fixed-map" }
@@ -283,6 +282,7 @@ serde_yaml_ng = "0.10.0"
 sha1 = "0.10.5"
 sha2 = "0.10.6"
 shell-words = "1.1.0"
+signal-hook-registry = "1.4.1"
 smallvec = { version = "1.15", features = ["const_generics", "union"] }
 
 temp-env = "0.3.6"

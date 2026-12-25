@@ -6,7 +6,7 @@ use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_api_client::APIAuth;
 use turborepo_cache::{CacheOpts, RemoteCacheOpts};
-use turborepo_config::{CONFIG_FILE, CacheDirResult, ConfigurationOptions};
+use turborepo_config::{CONFIG_FILE, CacheDirResult, ResolvedConfig};
 use turborepo_turbo_json::FutureFlags;
 use turborepo_types::{
     APIClientOpts, ContinueMode, DryRunMode, EnvMode, GraphOpts, LogOrder, LogPrefix,
@@ -109,27 +109,11 @@ pub enum RemoteCacheDisabledReason {
 pub enum Error {
     #[error("Expected `run` command.")]
     ExpectedRun,
-    #[error(transparent)]
-    ParseFloat(#[from] std::num::ParseFloatError),
-    #[error(
-        "Invalid percentage value for `--concurrency` flag. This should be a percentage of CPU \
-         cores, between 1% and 100%: {0}"
-    )]
-    InvalidConcurrencyPercentage(f64),
-    #[error(
-        "Invalid value for `--concurrency` flag. This should be a positive integer greater than \
-         or equal to 1: {0}"
-    )]
-    ConcurrencyOutOfBounds(String),
     #[error(
         "Cannot set `cache` config and other cache options (`force`, `remoteOnly`, \
          `remoteCacheReadOnly`) at the same time."
     )]
     OverlappingCacheOptions,
-    #[error("Invalid cacheMaxAge: {0}")]
-    CacheMaxAge(String),
-    #[error("Invalid cacheMaxSize: {0}")]
-    CacheMaxSize(String),
     #[error(transparent)]
     Path(#[from] turbopath::PathError),
     #[error(transparent)]
@@ -242,7 +226,7 @@ impl Opts {
     pub fn new(
         repo_root: &AbsoluteSystemPath,
         invocation: &RunInvocation,
-        config: ConfigurationOptions,
+        config: ResolvedConfig,
         ambient: Ambient,
     ) -> Result<Self, Error> {
         let api_client_opts = api_client_opts_from_config(&config);
@@ -301,7 +285,7 @@ impl Opts {
                 } else {
                     Some(RemoteCacheDisabledReason::NotLinked)
                 }
-            } else if config.enabled == Some(false) {
+            } else if !config.enabled() {
                 Some(RemoteCacheDisabledReason::InConfig)
             } else {
                 // Linked and enabled in config, but remote cache is still disabled.
@@ -432,7 +416,7 @@ fn default_log_file_path(repo_root: &AbsoluteSystemPath) -> AbsoluteSystemPathBu
 struct OptsInputs<'a> {
     repo_root: &'a AbsoluteSystemPath,
     invocation: &'a RunInvocation,
-    config: &'a ConfigurationOptions,
+    config: &'a ResolvedConfig,
     api_auth: &'a Option<APIAuth>,
     ambient: Ambient,
     /// Pre-computed cache directory result to avoid duplicate git process
@@ -482,36 +466,30 @@ impl RunOpts {
     }
 }
 
-impl<'a> From<OptsInputs<'a>> for RepoOpts {
-    fn from(inputs: OptsInputs<'a>) -> Self {
-        let root_turbo_json_path = inputs
-            .config
-            .root_turbo_json_path(inputs.repo_root)
-            .unwrap_or_else(|_| inputs.repo_root.join_component(CONFIG_FILE));
-        let allow_no_package_manager = inputs.config.allow_no_package_manager();
-        let allow_no_turbo_json = inputs.config.allow_no_turbo_json();
+/// The repository options the resolved configuration selects.
+pub fn repo_opts_from_config(repo_root: &AbsoluteSystemPath, config: &ResolvedConfig) -> RepoOpts {
+    let root_turbo_json_path = config
+        .root_turbo_json_path(repo_root)
+        .unwrap_or_else(|_| repo_root.join_component(CONFIG_FILE));
 
-        RepoOpts {
-            root_turbo_json_path,
-            allow_no_package_manager,
-            allow_no_turbo_json,
-        }
+    RepoOpts {
+        root_turbo_json_path,
+        allow_no_package_manager: config.allow_no_package_manager(),
+        allow_no_turbo_json: config.allow_no_turbo_json(),
     }
 }
 
-const DEFAULT_CONCURRENCY: u32 = 10;
+impl<'a> From<OptsInputs<'a>> for RepoOpts {
+    fn from(inputs: OptsInputs<'a>) -> Self {
+        repo_opts_from_config(inputs.repo_root, inputs.config)
+    }
+}
 
 impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
     type Error = self::Error;
 
     fn try_from(inputs: OptsInputs) -> Result<Self, Self::Error> {
-        let concurrency = inputs
-            .config
-            .concurrency
-            .as_deref()
-            .map(parse_concurrency)
-            .transpose()?
-            .unwrap_or(DEFAULT_CONCURRENCY);
+        let concurrency = inputs.config.concurrency()?;
 
         let graph = inputs.invocation.graph.as_deref().map(|file| match file {
             "" => GraphOpts::Stdout,
@@ -574,28 +552,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
     }
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "retain the existing run-option error type for invalid concurrency"
-)]
-fn parse_concurrency(concurrency_raw: &str) -> Result<u32, self::Error> {
-    if let Some(percent) = concurrency_raw.strip_suffix('%') {
-        let percent = percent.parse::<f64>()?;
-        return if percent > 0.0 && percent.is_finite() {
-            let num_cpus = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1);
-            Ok((num_cpus as f64 * percent / 100.0).max(1.0) as u32)
-        } else {
-            Err(Error::InvalidConcurrencyPercentage(percent))
-        };
-    }
-    match concurrency_raw.parse::<u32>() {
-        Ok(concurrency) if concurrency >= 1 => Ok(concurrency),
-        Ok(_) | Err(_) => Err(Error::ConcurrencyOutOfBounds(concurrency_raw.to_string())),
-    }
-}
-
 /// Create ScopeOpts from OptsInputs.
 ///
 /// This is a helper function since we can't implement `TryFrom` for a foreign
@@ -629,7 +585,8 @@ fn scope_opts_from_inputs(
     })
 }
 
-fn api_client_opts_from_config(config: &ConfigurationOptions) -> APIClientOpts {
+/// The API client options the resolved configuration selects.
+pub fn api_client_opts_from_config(config: &ResolvedConfig) -> APIClientOpts {
     let api_url = config.api_url().to_string();
     let timeout = config.timeout();
     let upload_timeout = config.upload_timeout();
@@ -705,7 +662,7 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
         if !is_linked {
             cache.remote.read = false;
             cache.remote.write = false;
-        } else if let Some(false) = inputs.config.enabled {
+        } else if !inputs.config.enabled() {
             // We're linked, but if the user has explicitly disabled remote cache
             cache.remote.read = false;
             cache.remote.write = false;
@@ -715,34 +672,15 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
             cache.remote.write = false;
         }
 
-        // Note that we don't currently use the team_id value here. In the future, we
-        // should probably verify that we only use the signature value when the
-        // configured team_id matches the final resolved team_id.
-        let unused_remote_cache_opts_team_id =
-            inputs.config.team_id().map(|team_id| team_id.to_string());
         let signature = inputs.config.signature();
         let enforce_signature_key_length = inputs.config.future_flags().longer_signature_key;
         let remote_cache_opts = Some(RemoteCacheOpts::new(
-            unused_remote_cache_opts_team_id,
             signature,
             enforce_signature_key_length,
         ));
 
-        let cache_max_age = inputs
-            .config
-            .cache_max_age()
-            .map(turborepo_cache::duration::parse_human_duration)
-            .transpose()
-            .map_err(|e| Error::CacheMaxAge(e.to_string()))?
-            .filter(|d| !d.is_zero());
-
-        let cache_max_size = inputs
-            .config
-            .cache_max_size()
-            .map(turborepo_cache::size::parse_human_size)
-            .transpose()
-            .map_err(|e| Error::CacheMaxSize(e.to_string()))?
-            .filter(|&s| s > 0);
+        let cache_max_age = inputs.config.cache_max_age()?;
+        let cache_max_size = inputs.config.cache_max_size()?;
 
         let cache_opts = CacheOpts {
             // Use pre-computed cache directory to avoid duplicate git process spawning
@@ -773,7 +711,7 @@ mod test {
     use test_case::test_case;
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_cache::{CacheActions, CacheConfig, CacheOpts};
-    use turborepo_config::{CONFIG_FILE, ConfigurationOptions, TurborepoConfigBuilder};
+    use turborepo_config::{CONFIG_FILE, ConfigLayer, ResolvedConfig, TurborepoConfigBuilder};
     use turborepo_task_id::TaskId;
     use turborepo_types::{
         ContinueMode, DryRunMode, EnvMode, LogOrder, LogPrefix, ResolvedLogOrder,
@@ -806,11 +744,11 @@ mod test {
             Credential::generic("sentinel".into()),
             Credential::saved_vercel("sentinel".into()),
         ] {
-            let config = ConfigurationOptions {
+            let config = ResolvedConfig::from(ConfigLayer {
                 token: Some(credential.clone()),
                 api_url: Some("https://custom.example".into()),
                 ..Default::default()
-            };
+            });
             let opts = Opts::new(
                 &repo_root,
                 &RunInvocation::default(),
@@ -832,12 +770,12 @@ mod test {
             Credential::generic("sentinel".into()),
             Credential::saved_vercel("sentinel".into()),
         ] {
-            let config = ConfigurationOptions {
+            let config = ResolvedConfig::from(ConfigLayer {
                 token: Some(credential.clone()),
                 team_id: Some("team-id".into()),
                 team_slug: Some("team-slug".into()),
                 ..Default::default()
-            };
+            });
             let opts = Opts::new(
                 &repo_root,
                 &RunInvocation::default(),
@@ -855,10 +793,10 @@ mod test {
 
         // A team without a token stays on the API client options but is not a
         // credential: `APIAuth` always carries a token.
-        let config = ConfigurationOptions {
+        let config = ResolvedConfig::from(ConfigLayer {
             team_id: Some("team-id".into()),
             ..Default::default()
-        };
+        });
         let opts = Opts::new(
             &repo_root,
             &RunInvocation::default(),
@@ -879,11 +817,11 @@ mod test {
         use turborepo_secret::Credential;
         let tempdir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let config = ConfigurationOptions {
+        let config = ResolvedConfig::from(ConfigLayer {
             token: Some(Credential::generic("sentinel".into())),
             team_id: Some("team-id".into()),
             ..Default::default()
-        };
+        });
         let opts = Opts::new(
             &repo_root,
             &RunInvocation::default(),
@@ -908,7 +846,7 @@ mod test {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            ConfigurationOptions::default(),
+            ResolvedConfig::default(),
             Ambient::default(),
         )
         .expect("resolve devtools options");
@@ -928,7 +866,7 @@ mod test {
         let requested = Opts::new(
             &repo_root,
             &invocation,
-            ConfigurationOptions::default(),
+            ResolvedConfig::default(),
             Ambient::default(),
         )
         .expect("resolve requested options");
@@ -1070,7 +1008,7 @@ mod test {
                 .affected
                 .map(|(base, head)| (Some(base), Some(head))),
         };
-        let config = ConfigurationOptions::default();
+        let config = ResolvedConfig::default();
         let root_turbo_json_path = config
             .root_turbo_json_path(&AbsoluteSystemPathBuf::default())
             .unwrap_or_else(|_| AbsoluteSystemPathBuf::default().join_component(CONFIG_FILE));
@@ -1126,7 +1064,7 @@ mod test {
                 log_file: Some(Some(configured.to_string())),
                 ..Default::default()
             },
-            ConfigurationOptions::default(),
+            ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap()
@@ -1289,7 +1227,7 @@ mod test {
             no_cache: test_opts.no_cache,
             ..Default::default()
         };
-        let config = ConfigurationOptions {
+        let config = ResolvedConfig::from(ConfigLayer {
             force: test_opts.force,
             remote_only: test_opts.remote_only,
             remote_cache_read_only: test_opts.remote_cache_read_only,
@@ -1298,7 +1236,7 @@ mod test {
             token: Some("token".into()),
             team_slug: Some("team".to_string()),
             ..Default::default()
-        };
+        });
 
         let cache_config = Opts::new(
             &AbsoluteSystemPathBuf::default(),
@@ -1353,7 +1291,7 @@ mod test {
             )?;
 
             let config = TurborepoConfigBuilder::new(&repo_root)
-                .with_override_config(ConfigurationOptions {
+                .with_override_config(ConfigLayer {
                     force: Some(true),
                     // Set token and team to simulate a logged in/linked user.
                     token: Some("token".into()),
@@ -1415,7 +1353,7 @@ mod test {
         let opts = Opts::new(
             &AbsoluteSystemPathBuf::default(),
             &invocation,
-            ConfigurationOptions::default(),
+            ResolvedConfig::default(),
             Ambient::default(),
         )?;
 
@@ -1486,10 +1424,10 @@ mod test {
         let unlinked_dpop = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            ConfigurationOptions {
+            ResolvedConfig::from(ConfigLayer {
                 vercel_dpop_login_detected: Some(true),
                 ..Default::default()
-            },
+            }),
             Ambient::default(),
         )
         .unwrap();
@@ -1501,11 +1439,11 @@ mod test {
         let linked_dpop = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            ConfigurationOptions {
+            ResolvedConfig::from(ConfigLayer {
                 team_id: Some("team_123".into()),
                 vercel_dpop_login_detected: Some(true),
                 ..Default::default()
-            },
+            }),
             Ambient::default(),
         )
         .unwrap();
@@ -1517,7 +1455,7 @@ mod test {
         let requested_dpop = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            ConfigurationOptions {
+            ResolvedConfig::from(ConfigLayer {
                 cache: Some(turborepo_cache::CacheConfig {
                     local: turborepo_cache::CacheActions::default(),
                     remote: turborepo_cache::CacheActions {
@@ -1527,7 +1465,7 @@ mod test {
                 }),
                 vercel_dpop_login_detected: Some(true),
                 ..Default::default()
-            },
+            }),
             Ambient::default(),
         )
         .unwrap();
@@ -1545,10 +1483,10 @@ mod test {
         let with_ambient_token = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            ConfigurationOptions {
+            ResolvedConfig::from(ConfigLayer {
                 token: Some("tok".into()),
                 ..Default::default()
-            },
+            }),
             Ambient {
                 has_turbo_token: true,
                 ci_vendor_constant: None,
@@ -1563,10 +1501,10 @@ mod test {
         let without_ambient_token = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            ConfigurationOptions {
+            ResolvedConfig::from(ConfigLayer {
                 token: Some("tok".into()),
                 ..Default::default()
-            },
+            }),
             Ambient::default(),
         )
         .unwrap();
@@ -1578,7 +1516,7 @@ mod test {
         let without_resolved_auth = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            ConfigurationOptions::default(),
+            ResolvedConfig::default(),
             Ambient {
                 has_turbo_token: true,
                 ci_vendor_constant: None,
@@ -1603,7 +1541,7 @@ mod test {
         let auto_default_prefix = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            ConfigurationOptions::default(),
+            ResolvedConfig::default(),
             gha,
         )
         .unwrap();
@@ -1623,7 +1561,7 @@ mod test {
                 log_prefix: LogPrefix::Task,
                 ..Default::default()
             },
-            ConfigurationOptions::default(),
+            ResolvedConfig::default(),
             gha,
         )
         .unwrap();
@@ -1640,10 +1578,10 @@ mod test {
         let explicit_stream = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            ConfigurationOptions {
+            ResolvedConfig::from(ConfigLayer {
                 log_order: Some(LogOrder::Stream),
                 ..Default::default()
-            },
+            }),
             gha,
         )
         .unwrap();
@@ -1656,10 +1594,10 @@ mod test {
         let explicit_grouped = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            ConfigurationOptions {
+            ResolvedConfig::from(ConfigLayer {
                 log_order: Some(LogOrder::Grouped),
                 ..Default::default()
-            },
+            }),
             gha,
         )
         .unwrap();
@@ -1675,7 +1613,7 @@ mod test {
                 json: true,
                 ..Default::default()
             },
-            ConfigurationOptions::default(),
+            ResolvedConfig::default(),
             gha,
         )
         .unwrap();
@@ -1697,7 +1635,7 @@ mod test {
         let other_ci = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            ConfigurationOptions::default(),
+            ResolvedConfig::default(),
             Ambient {
                 has_turbo_token: false,
                 ci_vendor_constant: Some("VERCEL"),
@@ -1714,7 +1652,7 @@ mod test {
         let no_ci = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            ConfigurationOptions::default(),
+            ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -1730,7 +1668,7 @@ mod test {
             Opts::new(
                 &repo_root,
                 &invocation,
-                ConfigurationOptions::default(),
+                ResolvedConfig::default(),
                 Ambient::default(),
             )
             .unwrap()
@@ -1793,7 +1731,7 @@ mod test {
                 log_file: Some(Some("run.json".to_string())),
                 ..Default::default()
             },
-            ConfigurationOptions::default(),
+            ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();

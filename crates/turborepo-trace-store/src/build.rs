@@ -56,9 +56,9 @@ use std::{
 use rayon::prelude::*;
 use turborepo_trace_core::{
     AnalyzeInput, DirCache, FileAnalysis, Language, PackageBoundary, Tracer, Uncertainty,
+    glob::Glob,
     timing::{Span, mark},
 };
-use turborepo_trace_graph::glob::Glob;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::{
@@ -1767,7 +1767,7 @@ pub(crate) fn seen_state(cx: &Cx, loc: &Path) -> Arc<Seen> {
             // link that comes to lead to another place where nothing is, is followed to
             // that place by a new trace. (A config's walk that listed the link's directory
             // used to leave a record of the link by accident, while it led nowhere:
-            // `turborepo_trace_frameworks::fsx`, `entries`.)
+            // `turborepo_trace_core::fsx`, `entries`.)
             for place in &seen.would_lead {
                 h.str(&rel_to(&cx.repo, &cx.repo, place));
             }
@@ -2306,12 +2306,12 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     // use.
     if walk_state.0.is_none() {
         let fs = Arc::clone(tracer.fs_arc());
-        let root = repo.clone();
+        let task_ws = task_graph.ws.clone();
         let _ = std::thread::Builder::new()
             .name("turbo-trace-binindex".into())
             .spawn(move || {
-                turborepo_trace_frameworks::fsx::with_fs(&fs, || {
-                    turborepo_trace_tasks::recognizers::bins::npm::prewarm_index(&root)
+                turborepo_trace_core::fsx::with_fs(&fs, || {
+                    turborepo_trace_tasks::recognizers::bins::npm::prewarm_index(&task_ws)
                 })
             });
     }

@@ -11,7 +11,7 @@ use std::{
 
 use serde_json::json;
 use turborepo_trace_frameworks::{
-    Framework,
+    Framework, Fsx,
     common::SimpleResolver,
     framework,
     nextjs::{
@@ -54,7 +54,7 @@ fn snap(name: &str, v: serde_json::Value, root: &Path) {
 /// relative to the importer (enough for these fixtures).
 fn graph(root: &Path) -> MemGraph {
     let mut files = Vec::new();
-    turborepo_trace_frameworks::fsx::walk_files(root, &mut |p| {
+    turborepo_trace_core::fsx::walk_files(root, &mut |p| {
         let e = p.extension().and_then(|e| e.to_str()).unwrap_or("");
         if matches!(e, "ts" | "tsx" | "js" | "mjs" | "css" | "json") {
             files.push(p.to_path_buf());
@@ -391,7 +391,7 @@ fn playwright_config_and_visits() {
     let root = fixture("next-app");
     let pw: &dyn Framework = framework("playwright").unwrap();
     assert_eq!(
-        pw.config_for(&root.join("e2e/home.spec.ts")),
+        pw.config_for(&root.join("e2e/home.spec.ts"), &Fsx),
         Some(root.join("playwright.config.ts"))
     );
     let (inputs, base) = playwright::load_config(&root.join("playwright.config.ts"));
@@ -413,6 +413,7 @@ fn playwright_config_and_visits() {
         &root.join("e2e/home.spec.ts"),
         b"",
         &SimpleResolver::default(),
+        &Fsx,
     );
     assert_eq!(
         ti.memberships[0].dir,
@@ -476,7 +477,7 @@ fn setup() -> Setup {
     let g = graph(&root);
     let specs = specs(&root);
     let mut files = Vec::new();
-    turborepo_trace_frameworks::fsx::walk_files(&root, &mut |p| {
+    turborepo_trace_core::fsx::walk_files(&root, &mut |p| {
         if p.extension().is_some_and(|e| e == "ts" || e == "tsx")
             && !p.to_string_lossy().contains("/e2e/")
         {

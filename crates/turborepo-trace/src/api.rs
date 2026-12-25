@@ -1,11 +1,14 @@
 //! The typed API of `turbo trace`: a request in, a report out.
 
-use std::{collections::BTreeMap, io::Write, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, fmt, io::Write, path::PathBuf, str::FromStr, sync::Arc};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use turbopath::AbsoluteSystemPath;
 use turborepo_scm::SCM;
-use turborepo_trace_graph::{ChangeList, ChangeSource, GivenChanges};
+use turborepo_trace_graph::{
+    Cause, ChangeList, ChangeSource, EntryResult, GivenChanges, GraphView, Verdict,
+};
+use turborepo_trace_store::Graph;
 
 use crate::{
     Error,
@@ -61,12 +64,12 @@ fn unsupported_config(repo: &Repo<'_>) -> Option<String> {
 /// Where the changes come from.
 #[derive(Clone, Debug)]
 pub enum Changes {
-    /// `SCM::changed_files` from `base` (resolved by turbo: default the GitHub
-    /// Actions base, else `main` or `master`; the merge base with HEAD, as
-    /// `turbo run --affected`) to `head` (default: the working tree,
-    /// uncommitted and untracked files included). A ref that starts with `-`
-    /// is refused ([`Error::InvalidRequest`]); any other SCM error selects
-    /// every test ([`Reason::AllTestsChanged`]).
+    /// `SCM::changed_files_with_status` from `base` (resolved by turbo: default
+    /// the GitHub Actions base, else `main` or `master`; the merge base
+    /// with HEAD, as `turbo run --affected`) to `head` (default: the
+    /// working tree, uncommitted and untracked files included). A ref that
+    /// starts with `-` is refused ([`Error::InvalidRequest`]); any other
+    /// SCM error selects every test ([`Reason::AllTestsChanged`]).
     Scm {
         /// `--base`.
         base: Option<String>,
@@ -78,15 +81,98 @@ pub enum Changes {
     Files(Vec<String>),
 }
 
+/// A test framework whose tests `turbo trace` lists by file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Framework {
+    /// Jest.
+    Jest,
+    /// Vitest.
+    Vitest,
+    /// The Node.js test runner (`node --test`).
+    NodeTest,
+    /// `go test`.
+    #[serde(rename = "gotest")]
+    GoTest,
+    /// `cargo test`.
+    CargoTest,
+    /// Every framework `turbo trace` supports (`--tests all`).
+    All,
+}
+
+impl Framework {
+    /// Every value `--tests` takes, in the order an error message lists them.
+    pub const ALL: &[Framework] = &[
+        Framework::Jest,
+        Framework::Vitest,
+        Framework::NodeTest,
+        Framework::GoTest,
+        Framework::CargoTest,
+        Framework::All,
+    ];
+
+    /// The id `--tests` and the graph's test records use (`jest`, `gotest`,
+    /// `all`, ...).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Jest => "jest",
+            Self::Vitest => "vitest",
+            Self::NodeTest => "node-test",
+            Self::GoTest => "gotest",
+            Self::CargoTest => "cargo-test",
+            Self::All => "all",
+        }
+    }
+
+    /// The concrete framework with this id, if `turbo trace` supports it
+    /// (`None` for `all`, and for a framework it does not cover, such as
+    /// `pytest`).
+    pub(crate) fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "jest" => Some(Self::Jest),
+            "vitest" => Some(Self::Vitest),
+            "node-test" => Some(Self::NodeTest),
+            "gotest" => Some(Self::GoTest),
+            "cargo-test" => Some(Self::CargoTest),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Framework {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Framework {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "all" {
+            return Ok(Self::All);
+        }
+        Self::from_id(value).ok_or_else(|| {
+            format!(
+                "unknown test framework {value:?} for --tests: use {}",
+                Self::ALL
+                    .iter()
+                    .map(|f| f.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+    }
+}
+
 /// `turbo trace affected`.
 #[derive(Clone, Debug)]
 pub struct AffectedRequest {
     /// The changes.
     pub changes: Changes,
-    /// `--tests`: frameworks (`jest`, `vitest`, `node-test`, `gotest`,
-    /// `cargo-test`, `all`).
-    /// Empty: `all`.
-    pub tests: Vec<String>,
+    /// `--tests`: the frameworks whose tests to select.
+    /// Empty: every framework ([`Framework::All`]).
+    pub tests: Vec<Framework>,
     /// `--strict`: every uncertainty selects, and no assumption is made.
     pub strict: bool,
     /// The output filter: package names (`--filter`, resolved by turbo).
@@ -183,20 +269,20 @@ pub struct AffectedTest {
     pub package: String,
     /// The turbo task that runs it (`<package>#<script>`), when one is known.
     pub task: Option<String>,
-    /// The test framework whose run takes the file as a test (`jest`,
-    /// `vitest`, `node-test`, `gotest`, `cargo-test`). A file that several
-    /// frameworks take (a root jest config whose patterns match the files
-    /// of a `node --test` script) is one item per framework, each with the
-    /// task of that framework's run: a consumer that starts one runner
+    /// The test framework whose run takes the file as a test. A file that
+    /// several frameworks take (a root jest config whose patterns match the
+    /// files of a `node --test` script) is one item per framework, each with
+    /// the task of that framework's run: a consumer that starts one runner
     /// filters by this field. `None` for a file no framework lists
-    /// ([`Reason::UnknownTest`], [`Reason::NotInGraph`]).
-    pub framework: Option<String>,
+    /// ([`Reason::UnknownTest`], [`Reason::NotInGraph`]), and never
+    /// [`Framework::All`].
+    pub framework: Option<Framework>,
     /// Why it is selected.
     pub reason: Reason,
 }
 
 /// Why a test is selected (modelled on turbo's `TaskChangeReason`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "__typename")]
 pub enum Reason {
     /// The test file itself changed.
@@ -246,6 +332,66 @@ pub enum Reason {
     },
 }
 
+impl Reason {
+    /// The reason `e` is selected, built from the [`Cause`] that seeded it.
+    pub(crate) fn from_cause(g: &Graph, e: &EntryResult) -> Self {
+        let entry = g.path(e.entry);
+        let site = || {
+            e.uncertain
+                .as_ref()
+                .map(|u| g.path(u.node).to_owned())
+                .filter(|p| p != entry)
+        };
+        if e.verdict == Verdict::Unknown {
+            return Self::Uncertain {
+                file_path: site().unwrap_or_default(),
+            };
+        }
+        let first_is_task = e
+            .witness
+            .first()
+            .is_some_and(|&n| turborepo_trace_store::tasks::is_pseudo_lang(g.lang(n)));
+        let from = |path: &str| {
+            if path == entry {
+                Self::TestChanged
+            } else if first_is_task {
+                Self::TaskChanged {
+                    file_path: path.to_owned(),
+                }
+            } else {
+                Self::FileChanged {
+                    file_path: path.to_owned(),
+                }
+            }
+        };
+        match (&e.cause, &e.uncertain) {
+            (Some(Cause::Package { package }), _) => {
+                let info = g.package_info(*package);
+                Self::PackageDependencyChanged {
+                    package_name: format!("{}@{}", info.name, info.version.as_str()),
+                }
+            }
+            (Some(Cause::Named { path, .. }), _) => Self::NameReferenced {
+                file_path: path.clone(),
+            },
+            (Some(Cause::Modified { path } | Cause::Deleted { path }), _) => from(path),
+            (Some(Cause::Probe { added, .. }), _) => from(added),
+            (Some(Cause::Membership { path, .. } | Cause::Scope { path, .. }), _) => from(path),
+            (None, Some(_)) => Self::Uncertain {
+                file_path: site().unwrap_or_default(),
+            },
+            (None, None) => Self::FileChanged {
+                file_path: e
+                    .witness
+                    .first()
+                    .map(|&n| g.path(n).to_owned())
+                    .filter(|p| p != entry)
+                    .unwrap_or_default(),
+            },
+        }
+    }
+}
+
 /// `Err(Error::Unsupported)` off Unix.
 pub fn supported() -> Result<(), Error> {
     if cfg!(unix) {
@@ -278,21 +424,6 @@ pub(crate) fn host_defaults() {
     turborepo_trace_store::set_machine_cache(Some(machine_cache_dir()));
 }
 
-/// The frameworks `--tests` takes: those whose tests `turbo trace` lists by
-/// file. (End-to-end specs selected by recorded visits, `playwright`, and the
-/// Python language, `pytest`, are not part of `turbo trace` yet.)
-pub const FRAMEWORKS: &[&str] = &["jest", "vitest", "node-test", "gotest", "cargo-test", "all"];
-
-fn check_tests(req: &AffectedRequest) -> Result<(), Error> {
-    match req.tests.iter().find(|t| !FRAMEWORKS.contains(&t.as_str())) {
-        Some(t) => Err(Error::InvalidRequest(format!(
-            "unknown test framework {t:?} for --tests: use {}",
-            FRAMEWORKS.join(", ")
-        ))),
-        None => Ok(()),
-    }
-}
-
 /// `--base` and `--head` as turbo takes refs: one that git would read as an
 /// option (`-...`) is refused.
 fn check_refs(req: &AffectedRequest) -> Result<(), Error> {
@@ -311,9 +442,9 @@ fn abs(repo: &Repo<'_>, p: &str) -> PathBuf {
 fn command(repo: &Repo<'_>, req: &AffectedRequest) -> AffectedCmd {
     AffectedCmd {
         tests: if req.tests.is_empty() {
-            vec!["all".to_owned()]
+            vec![Framework::All.as_str().to_owned()]
         } else {
-            req.tests.clone()
+            req.tests.iter().map(|f| f.as_str().to_owned()).collect()
         },
         strict: req.strict,
         ..repo_command(repo)
@@ -353,9 +484,9 @@ fn selection(mut cmd: AffectedCmd, cargo: Option<&cargo::TestPlan>) -> Result<Do
 }
 
 /// Points `cmd` at the changes from `base` (resolved by turbo's SCM layer)
-/// to `head`, or to the working tree: turbo's `SCM::changed_files` lists
-/// them (from the merge base to `head`, and from `head` to the working tree),
-/// with the status layer of [`ScmChanges`]. An error here, or later in the
+/// to `head`, or to the working tree: turbo's `SCM::changed_files_with_status`
+/// lists them (from the merge base to `head`, and from `head` to the working
+/// tree) with their status ([`ScmChanges`]). An error here, or later in the
 /// diff, selects every test. Returns the number of changed files.
 fn scm_changes(
     repo: &Repo<'_>,
@@ -369,9 +500,9 @@ fn scm_changes(
     Ok(changed)
 }
 
-/// The `SCM::changed_files` queries [`affected`] and [`explain`] make for
-/// `changes`, for `RunBuilder::prefetch_changed_files`: started while turbo
-/// builds its package graph, the git scans overlap the build, and the
+/// The `SCM::changed_files_with_status` queries [`affected`] and [`explain`]
+/// make for `changes`, for `RunBuilder::prefetch_changed_files`: started while
+/// turbo builds its package graph, the git scans overlap the build, and the
 /// command's own queries take their results. Empty for
 /// [`Changes::Files`].
 pub fn prefetch_requests(
@@ -390,7 +521,6 @@ pub fn prefetch_requests(
 #[tracing::instrument(skip_all)]
 pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests, Error> {
     supported()?;
-    check_tests(req)?;
     check_refs(req)?;
     host_defaults();
     if let Some(why) = unsupported_config(repo) {
@@ -472,8 +602,12 @@ fn report(
         tasks.sort_by(|a, b| a.id.cmp(&b.id));
     }
     let has_go_mod = crate::workflows::go_mod_dirs(repo.root.as_std_path());
-    let asked = |framework: &str| {
-        req.tests.is_empty() || req.tests.iter().any(|t| t == framework || t == "all")
+    let asked = |framework: Framework| {
+        req.tests.is_empty()
+            || req
+                .tests
+                .iter()
+                .any(|t| *t == framework || *t == Framework::All)
     };
     let kept = |package: &str| {
         req.packages
@@ -496,11 +630,11 @@ fn report(
             if !kept(&package) {
                 return;
             }
-            let task_of = |frameworks: &[String]| {
+            let task_of = |frameworks: &[Framework]| {
                 let covers = |l: &crate::selection::Launch| {
-                    (frameworks.is_empty() || frameworks.contains(&l.framework))
+                    (frameworks.is_empty() || frameworks.iter().any(|f| f.as_str() == l.framework))
                         && crate::workflows::launch_matches(&l.framework, &l.dir, path)
-                        && (l.framework != "gotest"
+                        && (l.framework != Framework::GoTest.as_str()
                             || crate::workflows::go_test_runs(&l.dir, path, &has_go_mod))
                 };
                 if dir == pkg.dir {
@@ -533,6 +667,9 @@ fn report(
                 return;
             }
             for framework in frameworks {
+                let Some(framework) = Framework::from_id(framework) else {
+                    continue;
+                };
                 // `--tests`: the items of the frameworks asked for.
                 if !asked(framework) {
                     continue;
@@ -540,8 +677,8 @@ fn report(
                 items.push(AffectedTest {
                     path: path.to_owned(),
                     package: package.clone(),
-                    task: task_of(std::slice::from_ref(framework)),
-                    framework: Some(framework.clone()),
+                    task: task_of(std::slice::from_ref(&framework)),
+                    framework: Some(framework),
                     reason: reason.clone(),
                 });
             }
@@ -561,7 +698,7 @@ fn report(
             }
             None => {
                 for s in &pkg.selected {
-                    push(&s.path, &s.frameworks, reason(&s.reason, s.via.as_deref()));
+                    push(&s.path, &s.frameworks, s.reason.clone());
                 }
                 // Files that look like tests and that the selection does not know: they
                 // always run (the selection document's `unknown`).
@@ -595,7 +732,11 @@ fn report(
         }
     }
     items.sort_by(|a, b| {
-        (&a.path, &a.framework, &a.package).cmp(&(&b.path, &b.framework, &b.package))
+        (&a.path, a.framework.map(Framework::as_str), &a.package).cmp(&(
+            &b.path,
+            b.framework.map(Framework::as_str),
+            &b.package,
+        ))
     });
     items.dedup_by(|a, b| a.path == b.path && a.framework == b.framework);
     uncovered.sort_by(|a, b| a.task.cmp(&b.task));
@@ -634,21 +775,6 @@ fn containing_package(packages: &Packages, path: &str) -> (String, String) {
     (".".to_owned(), "//".to_owned())
 }
 
-/// The selection document's class of a chain as a [`Reason`].
-pub(crate) fn reason(class: &str, via: Option<&str>) -> Reason {
-    let via = via.unwrap_or_default().to_owned();
-    match class {
-        "test-changed" => Reason::TestChanged,
-        "change" => Reason::FileChanged { file_path: via },
-        "dependency" => Reason::PackageDependencyChanged { package_name: via },
-        "name" => Reason::NameReferenced { file_path: via },
-        "task" => Reason::TaskChanged { file_path: via },
-        "not-in-graph" => Reason::NotInGraph,
-        // `uncertain`, `unknown`, and any class added later: the conservative reading.
-        _ => Reason::Uncertain { file_path: via },
-    }
-}
-
 /// `turbo trace affected --explain <test>...`: the readable reason for each
 /// named test (paths relative to [`Repo::cwd`]), as text.
 #[tracing::instrument(skip_all)]
@@ -659,7 +785,6 @@ pub fn explain(
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     supported()?;
-    check_tests(req)?;
     check_refs(req)?;
     host_defaults();
     if let Some(why) = unsupported_config(repo) {
@@ -733,7 +858,6 @@ pub struct WhyRequest {
 #[tracing::instrument(skip_all)]
 pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32, Error> {
     supported()?;
-    check_tests(&req.affected)?;
     check_refs(&req.affected)?;
     host_defaults();
     if let Some(why) = unsupported_config(repo) {
@@ -827,4 +951,32 @@ pub fn lint(repo: &Repo<'_>, req: &LintRequest, out: &mut dyn Write) -> Result<i
     };
     let code = crate::commands::finish(crate::lint::cmd_lint(cmd, out))?;
     Ok(i32::from(code.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framework_ids_match_the_graph_and_the_flag() {
+        let ids: Vec<&str> = Framework::ALL.iter().map(|f| f.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["jest", "vitest", "node-test", "gotest", "cargo-test", "all"]
+        );
+        for framework in Framework::ALL {
+            assert_eq!(framework.to_string(), framework.as_str());
+            assert_eq!(framework.as_str().parse::<Framework>().unwrap(), *framework);
+            assert_eq!(serde_json::to_value(framework).unwrap(), framework.as_str());
+        }
+        for framework in Framework::ALL.iter().filter(|f| **f != Framework::All) {
+            assert!(
+                turborepo_trace_store::fw::GRAPH_FRAMEWORKS
+                    .iter()
+                    .any(|(id, _)| *id == framework.as_str()),
+                "{framework} is not a graph framework"
+            );
+        }
+        assert!("pytest".parse::<Framework>().is_err());
+    }
 }

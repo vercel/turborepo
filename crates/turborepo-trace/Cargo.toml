@@ -62,6 +62,7 @@ serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
 # `affected --tests playwright`: the recorder stores the git blob id of each spec file.
 sha1 = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 # `lint`: the `[lint]` table of the configuration file (read by the test harness only).
 toml = { workspace = true, optional = true }
@@ -88,7 +89,6 @@ usage = { workspace = true }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]
-tempfile = { workspace = true }
 # The lint tests cover the baseline file and the configuration table.
 turborepo-trace = { path = ".", features = ["lint-harness"] }
 # The tests set debug switches.

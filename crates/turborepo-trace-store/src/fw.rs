@@ -24,7 +24,7 @@
 //! All of it lives in one group per file, with
 //! [`crate::shard::FRAMEWORK_LEVEL`] as its reference index. Adapters read the
 //! filesystem through the tracer's recording dir cache
-//! ([`turborepo_trace_frameworks::fsx::with_fs`]), so config discovery probes
+//! ([`turborepo_trace_core::fsx::with_fs`]), so config discovery probes
 //! and config reads are recorded too.
 //!
 //! Invalidation: the test's group lists its config files as config inputs
@@ -45,15 +45,15 @@ use std::{
 };
 
 use turborepo_trace_core::{
-    AnalyzedEdge, Edge, FileAnalysis, FileId, Phase, RefFlags, RefKind, Span, Target, Tracer,
-    Uncertainty,
+    AnalyzedEdge, Edge, FileAnalysis, FileId, Fsx, Phase, RefFlags, RefKind, Span, Target, Tracer,
+    Uncertainty, fsx,
     record::{self, Observations},
 };
 use turborepo_trace_frameworks::{
     DiscoveryMatcher, EdgeKind, Framework, FrameworkInputs, InputRole, ModuleResolver, Project,
     Target as FwTarget, TestInputs,
     common::is_path_request,
-    fsx, location,
+    location,
     mocks::{MockScan, mock_inputs},
 };
 
@@ -745,7 +745,7 @@ impl<'a> Fw<'a> {
             let fw = self.adapters[ai].0;
             // `config_for` looks at the test's parent directory only.
             let ((config, obs), log) = fsx::with_log(|| {
-                self.recorded(|| fw.config_for(&dir.join("__turbotrace_probe__")))
+                self.recorded(|| fw.config_for(&dir.join("__turbotrace_probe__"), &Fsx))
             });
             let levels = self.walk_levels(ai, self.key_of(&obs, &log, &[]));
             Arc::new((config, obs, levels))
@@ -811,7 +811,7 @@ impl<'a> Fw<'a> {
     /// load of a config, the walk that finds one). `obs`: what the cache
     /// recorded (the paths that were not there, the contents read); `log`:
     /// what the adapter asked of the file system
-    /// ([`turborepo_trace_frameworks::fsx::Log`]); `config_files` (sorted):
+    /// ([`turborepo_trace_core::fsx::Log`]); `config_files` (sorted):
     /// files whose contents the caller records itself.
     ///
     /// - A path that was asked about is in the set whatever the answer was, as
@@ -865,7 +865,8 @@ impl<'a> Fw<'a> {
         Arc::clone(crate::once::init_once(&cell, || {
             LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (fw, lang) = self.adapters[ai];
-            let ((mut inputs, obs), mut log) = fsx::with_log(|| self.recorded(|| fw.load(config)));
+            let ((mut inputs, obs), mut log) =
+                fsx::with_log(|| self.recorded(|| fw.load(config, &Fsx)));
             dedupe_project_identities(&mut inputs);
             let mut config_files: Vec<PathBuf> = inputs.config_file.iter().cloned().collect();
             for p in &inputs.projects {
@@ -1291,7 +1292,7 @@ impl<'a> Fw<'a> {
                             let res = Resolver::new(self, l.lang);
                             let (ti, o) = self.recorded(|| {
                                 let src = fsx::read(&*path).unwrap_or_default();
-                                l.fw.test_inputs(p, &path, &src, &res)
+                                l.fw.test_inputs(p, &path, &src, &res, &Fsx)
                             });
                             obs.extend(o);
                             st.reached.extend(res.reached.take());
@@ -1781,7 +1782,7 @@ impl<'a> Fw<'a> {
                 let res = Resolver::new(self, fw_lang);
                 let (ti, tobs) = self.recorded(|| {
                     let src = fsx::read(path).unwrap_or_default();
-                    fw.test_inputs_scanned(project, path, &src, &res, mocks.as_ref())
+                    fw.test_inputs_scanned(project, path, &src, &res, mocks.as_ref(), &Fsx)
                 });
                 obs.extend(tobs);
                 out.reached.extend(res.reached.take());

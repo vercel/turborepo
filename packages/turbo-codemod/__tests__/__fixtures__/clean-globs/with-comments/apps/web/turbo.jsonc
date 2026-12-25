@@ -1,0 +1,16 @@
+{
+  // Workspace web comment
+  "extends": ["//"],
+  "pipeline": {
+    // Workspace task comment
+    "dev": {
+      /* Workspace input comment */
+      "inputs": ["**md", "src/**/*.js"],
+      "outputs": [
+        // Keep output note
+        "!pre**",
+        "dist/**"
+      ]
+    }
+  }
+}

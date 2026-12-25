@@ -292,21 +292,10 @@ impl PathBindings {
     }
 }
 
-/// Functions whose first argument is a module specifier (a reference already).
+/// Functions whose first argument is a module specifier (a reference already):
+/// the test-runner mock APIs that take a module, and `createRequire`.
 fn module_fn(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"mock"
-            | b"doMock"
-            | b"unmock"
-            | b"dontMock"
-            | b"unstable_mockModule"
-            | b"requireActual"
-            | b"requireMock"
-            | b"importActual"
-            | b"importMock"
-            | b"createRequire"
-    )
+    crate::mocks::takes_module(name) || name == b"createRequire"
 }
 
 /// Decodes the escapes a path can contain. Any other escape (a newline, a
@@ -1828,6 +1817,11 @@ mod tests {
             shapes("jest.mock('./dep/a'); vi.mock('../x/y', f); jest.requireActual('./z/w');")
                 .is_empty()
         );
+        for api in crate::mocks::MOCK_APIS.iter().filter(|a| a.takes_module()) {
+            let src = format!("{}.{}('./dep/a');", api.object, api.method);
+            assert!(shapes(&src).is_empty(), "{src}");
+        }
+        assert!(shapes("createRequire('./setup.cjs');").is_empty());
         // Nor are module specifiers that are only resolved.
         assert!(
             shapes(

@@ -1001,6 +1001,18 @@ export interface BoundariesConfig {
    * These can include dependencies automatically injected by a framework or a testing library.
    */
   implicitDependencies?: Array<string>;
+  /**
+   * Rules for a package's dependencies.
+   *
+   * Restricts which packages this package can import.
+   */
+  dependencies?: Permissions;
+  /**
+   * Rules for a package's dependents.
+   *
+   * Restricts which packages can import this package.
+   */
+  dependents?: Permissions;
 }
 
 export interface RootBoundariesConfig extends BoundariesConfig {

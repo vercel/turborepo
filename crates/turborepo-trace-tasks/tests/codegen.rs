@@ -6,12 +6,15 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::{
     collections::BTreeMap,
     fmt::Write,
     path::{Path, PathBuf},
 };
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     Options, discover,
     registry::{Budget, RecognizeCx, registry},
@@ -54,7 +57,10 @@ fn family(name: &str) -> String {
         let parsed = shell::parse(line, &root, &env);
         let mut spec = TaskSpec::default();
         spec.uncertainties.extend(parsed.uncertainties.clone());
+        let __ws_56 =
+            turborepo_trace_tasks::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_56,
             repo_root: &root,
             package_root: &pkg.dir,
             env: &env,
@@ -62,6 +68,7 @@ fn family(name: &str) -> String {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         let mut recs = Vec::new();
         for c in &parsed.commands {
@@ -182,7 +189,7 @@ fn e2e_tasks() {
     let mut out = String::new();
     for name in ["e2e-js", "e2e-go", "e2e-python"] {
         let root = fixtures().join(name);
-        let ws = Workspace::discover(&root);
+        let ws = common::workspace(&root);
         let set = discover(&ws, &Options::default());
         // Only script and directive tasks: other task sources are not under test here.
         for t in set

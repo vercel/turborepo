@@ -36,8 +36,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use super::{
     config::{self, add_spec, as_str, entries, get, get_path, str_list, unknown},
@@ -1569,7 +1568,7 @@ impl Recognizer for Gqlgen {
 mod tests {
     use std::collections::BTreeMap;
 
-    use turborepo_trace_frameworks::fsx;
+    use turborepo_trace_core::{Fsx, fsx};
 
     use super::*;
     use crate::{
@@ -1698,7 +1697,9 @@ mod tests {
             .commands
             .remove(0);
         let budget = crate::registry::Budget::new();
+        let __ws_1699 = crate::sources::Workspace::from_roots(&dir, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1699,
             repo_root: &dir,
             package_root: &dir,
             env: &env,
@@ -1706,6 +1707,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &budget,
+            fs: &Fsx,
         };
         let mut out = TaskSpec::default();
         let rec = GoGenerate.recognize(&cmd, &cx, &mut out);
@@ -1750,7 +1752,9 @@ mod tests {
             .commands
             .remove(0);
         let budget = crate::registry::Budget::new();
+        let __ws_1751 = crate::sources::Workspace::from_roots(&dir, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_1751,
             repo_root: &dir,
             package_root: &dir,
             env: &env,
@@ -1758,6 +1762,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &budget,
+            fs: &Fsx,
         };
         let mut out = TaskSpec::default();
         OapiCodegen.recognize(&cmd, &cx, &mut out);

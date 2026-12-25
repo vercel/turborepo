@@ -1,17 +1,16 @@
-//! Shim run logic with trait-based dependency injection.
+//! Shim decision logic.
 //!
-//! This module contains the main entry point for the shim, refactored to use
-//! injected traits instead of direct `crate::` imports from `turborepo-cli`.
+//! This module contains the decision function for the shim. The CLI executes
+//! the returned [`Plan`].
 #![allow(clippy::disallowed_methods)]
 
-use std::{env, ffi::OsString, process, process::Stdio, time::Duration};
+use std::{env, ffi::OsString, process, process::Stdio};
 
 use dunce::canonicalize as fs_canonicalize;
 use miette::Diagnostic;
 use thiserror::Error;
-use tracing::{debug, warn};
-use turbo_updater::{UpdateCheckConfig, display_update_check};
-use turbopath::AbsoluteSystemPathBuf;
+use tracing::debug;
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_build_info::TurboState;
 use turborepo_dirs::ConfigDirs;
 use turborepo_repository::{
@@ -24,8 +23,9 @@ use turborepo_style::ColorConfig;
 use which::which;
 
 use crate::{
-    ChildSpawner, ConfigProvider, Handoff, ShimConfigurationOptions, TurboRunner,
+    Handoff,
     args::ShimArgs,
+    capabilities::Requirement,
     local_turbo_config::LocalTurboConfig,
     local_turbo_state::{LocalTurboState, turbo_version_has_shim},
 };
@@ -40,47 +40,6 @@ pub const INVOCATION_DIR_ENV_VAR: &str = "TURBO_INVOCATION_DIR";
 /// The `--cwd` the shim consumed before starting a local CLI at the
 /// repository root. Unset when no `--cwd` was given.
 pub const INVOCATION_CWD_ENV_VAR: &str = "TURBO_INVOCATION_CWD";
-
-/// Runtime container for injected shim dependencies.
-///
-/// This struct holds all the trait implementations needed by the shim to
-/// execute. By using trait objects, we avoid circular dependencies with
-/// `turborepo-cli`.
-///
-/// # Type Parameters
-///
-/// * `R` - Implementation of `TurboRunner` for running the CLI
-/// * `C` - Implementation of `ConfigProvider` for loading configuration
-/// * `S` - Implementation of `ChildSpawner` for spawning child processes
-pub struct ShimRuntime<R, C, S>
-where
-    R: TurboRunner,
-    C: ConfigProvider,
-    S: ChildSpawner,
-{
-    /// The turbo runner implementation
-    pub runner: R,
-    /// The config provider implementation
-    pub config_provider: C,
-    /// The child spawner implementation
-    pub child_spawner: S,
-}
-
-impl<R, C, S> ShimRuntime<R, C, S>
-where
-    R: TurboRunner,
-    C: ConfigProvider,
-    S: ChildSpawner,
-{
-    /// Create a new ShimRuntime with the given implementations.
-    pub fn new(runner: R, config_provider: C, child_spawner: S) -> Self {
-        Self {
-            runner,
-            config_provider,
-            child_spawner,
-        }
-    }
-}
 
 /// Errors that can occur during shim execution (excluding CLI errors).
 #[derive(Debug, Error, Diagnostic)]
@@ -126,84 +85,131 @@ pub enum Error {
     Path(#[from] turbopath::PathError),
 }
 
-/// Result type for shim execution that distinguishes between shim errors and
-/// CLI errors.
-///
-/// This allows the caller to handle CLI errors with their proper type,
-/// preserving the full miette Diagnostic chain (including related errors).
-pub enum ShimResult<E> {
-    /// Successful execution with exit code
-    Ok(i32),
-    /// Shim-level error (arg parsing, inference, process spawning, etc.)
-    ShimError(Error),
-    /// CLI-level error (from the TurboRunner)
-    CliError(E),
+/// Why the shim could not decide what to do with an invocation.
+#[derive(Debug)]
+pub enum PlanError<E> {
+    /// Shim-level error (argument parsing, inference, local path, managed
+    /// selection, etc.)
+    Shim(Error),
+    /// CLI-level error from the managed preflight
+    Cli(E),
 }
 
-/// Main entry point for the shim with injected dependencies and pre-parsed
-/// args.
-///
-/// This function handles the complete shim logic:
-/// 1. Sets up error reporting based on color configuration
-/// 2. Determines whether to run local or global turbo
-/// 3. Executes the appropriate turbo binary
-///
-/// # Arguments
-///
-/// * `runtime` - The runtime container with all injected dependencies
-/// * `args` - Pre-parsed shim arguments
-///
-/// # Returns
-///
-/// A `ShimResult` containing either the exit code, a shim error, or a CLI
-/// error.
-#[tracing::instrument(skip_all)]
-pub fn run_with_args<R, C, S>(
-    runtime: &ShimRuntime<R, C, S>,
-    args: ShimArgs,
-) -> ShimResult<R::Error>
-where
-    R: TurboRunner,
-    C: ConfigProvider,
-    S: ChildSpawner,
-{
-    let color_config = args.color_config();
+impl<E> From<Error> for PlanError<E> {
+    fn from(error: Error) -> Self {
+        Self::Shim(error)
+    }
+}
 
-    // Resolve the config-directory overrides once, before anything reads them,
-    // and install the resolved value process-wide instead of normalizing the
-    // environment in two places. Spawned CLIs get the same value through an
-    // explicit `Command::env`.
-    let config_dirs = ConfigDirs::resolve();
-    config_dirs.clone().install();
+/// The outcome of planning an invocation, before anything runs or hands off.
+pub type PlanResult<E> = Result<Plan, PlanError<E>>;
 
-    if color_config.should_strip_ansi() {
-        // Let's not crash just because we failed to set up the hook
-        let _ = miette::set_hook(Box::new(|_| {
-            Box::new(
-                miette::MietteHandlerOpts::new()
-                    .show_related_errors_as_nested()
-                    .color(false)
-                    .unicode(false)
-                    .build(),
-            )
-        }));
-    } else {
-        let _ = miette::set_hook(Box::new(|_| {
-            Box::new(
-                miette::MietteHandlerOpts::new()
-                    .show_related_errors_as_nested()
-                    .build(),
-            )
-        }));
+/// The process a [`Plan::HandOff`] starts in this invocation's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandOffKind {
+    /// A repository-local `turbo` binary.
+    LocalTurbo,
+    /// A `turbo` downloaded through the repository's package manager.
+    DownloadedTurbo,
+}
+
+impl HandOffKind {
+    /// Converts a failed hand-off into the shim's diagnostic for this kind.
+    pub fn process_error(self, source: std::io::Error) -> Error {
+        match self {
+            Self::LocalTurbo => Error::LocalTurboProcess(source),
+            Self::DownloadedTurbo => Error::DownloadedTurboProcess(source),
+        }
+    }
+}
+
+/// The update check the CLI should run before carrying out a plan.
+#[derive(Debug, Clone)]
+pub struct UpdateCheck {
+    /// Repository root whose configuration decides `noUpdateNotifier`.
+    pub repo_root: AbsoluteSystemPathBuf,
+    /// Custom root turbo.json path from the invocation, if any.
+    pub root_turbo_json: Option<AbsoluteSystemPathBuf>,
+    /// Version to compare with the latest release.
+    pub current_version: String,
+    /// Package manager used to infer the install command, if known.
+    pub package_manager: Option<PackageManager>,
+    /// Whether `--check-for-update` asked for an immediate check.
+    pub force_update_check: bool,
+}
+
+/// What the shim decided to do for an invocation.
+#[derive(Debug)]
+pub enum Plan {
+    /// Run this binary's CLI in-process.
+    RunHere {
+        /// Startup state passed to the in-process CLI.
+        handoff: Handoff,
+        /// Repository state inferred for this invocation, if any.
+        repo_state: Option<Box<RepoState>>,
+        /// UI configuration for the in-process CLI.
+        ui: ColorConfig,
+        /// Invocation directory to expose in `TURBO_INVOCATION_DIR` before
+        /// running, when this branch sets it.
+        invocation_dir: Option<AbsoluteSystemPathBuf>,
+        /// Update check to run before executing the plan, when one is due.
+        update_check: Option<UpdateCheck>,
+    },
+    /// Hand off to another `turbo` process.
+    HandOff {
+        /// The command to start in this invocation's place.
+        command: process::Command,
+        /// Which hand-off this is, for the spawn failure diagnostic.
+        kind: HandOffKind,
+        /// Update check to run before handing off, when one is due.
+        update_check: Option<UpdateCheck>,
+    },
+}
+
+impl Plan {
+    /// The update check the CLI should run before carrying out this plan.
+    pub fn update_check(&self) -> Option<&UpdateCheck> {
+        match self {
+            Self::RunHere { update_check, .. } | Self::HandOff { update_check, .. } => {
+                update_check.as_ref()
+            }
+        }
     }
 
+    fn with_update_check(mut self, update_check: Option<UpdateCheck>) -> Self {
+        match &mut self {
+            Self::RunHere {
+                update_check: slot, ..
+            }
+            | Self::HandOff {
+                update_check: slot, ..
+            } => {
+                *slot = update_check;
+            }
+        }
+        self
+    }
+}
+
+/// Decide what an invocation should do without running or handing off to it.
+///
+/// The returned [`Plan`] carries either the startup state for the in-process
+/// CLI or the command for another `turbo` process. The caller carries it out.
+#[tracing::instrument(skip_all)]
+pub fn plan<E>(
+    config_dirs: &ConfigDirs,
+    args: ShimArgs,
+    ui: ColorConfig,
+    is_global_command: bool,
+    managed_run_requirement: impl Fn(&AbsoluteSystemPath, ColorConfig) -> Result<Option<Requirement>, E>,
+) -> PlanResult<E> {
     debug!("Global turbo version: {}", TurboState::version());
 
     // If skip_infer is passed, we're probably running local turbo with
     // global turbo having handled the inference. We can run without any
     // concerns.
-    if runtime.runner.is_global_command() || args.skip_infer {
-        return run_cli(runtime, &config_dirs, None, None, color_config);
+    if is_global_command || args.skip_infer {
+        return Ok(plan_run_here(config_dirs, None, None, ui, None));
     }
 
     // If the TURBO_BINARY_PATH is set, we do inference but we do not use
@@ -212,13 +218,11 @@ where
     if is_turbo_binary_path_set() {
         let repo_state = {
             let _span = tracing::info_span!("repo_inference").entered();
-            match RepoState::infer_with_config(&args.cwd, args.root_turbo_json.as_deref()) {
-                Ok(state) => state,
-                Err(e) => return ShimResult::ShimError(e.into()),
-            }
+            RepoState::infer_with_config(&args.cwd, args.root_turbo_json.as_deref())
+                .map_err(Error::from)?
         };
         debug!("Repository Root: {}", repo_state.root);
-        return run_cli(runtime, &config_dirs, None, Some(repo_state), color_config);
+        return Ok(plan_run_here(config_dirs, None, Some(repo_state), ui, None));
     }
 
     let repo_result = {
@@ -228,100 +232,100 @@ where
     match repo_result {
         Ok(repo_state) => {
             debug!("Repository Root: {}", repo_state.root);
-            run_correct_turbo(runtime, &config_dirs, repo_state, args, color_config)
+            plan_correct_turbo(config_dirs, repo_state, args, ui, &managed_run_requirement)
         }
         Err(err @ turborepo_repository::inference::Error::NotFound(_)) => {
             // A missing repository can still run global turbo. Malformed repository
             // configuration must retain its inference error instead of falling back.
             debug!("Repository inference failed: {}", err);
             debug!("Running command as global turbo");
-            run_cli(runtime, &config_dirs, None, None, color_config)
+            Ok(plan_run_here(config_dirs, None, None, ui, None))
         }
-        Err(err) => ShimResult::ShimError(err.into()),
+        Err(err) => Err(Error::from(err).into()),
     }
 }
 
-/// Helper to run the CLI through the runtime's runner.
-///
-/// Builds the startup [`Handoff`] from the resolved config directories and the
-/// global-install warning, and passes it in-process instead of through the
-/// process environment.
-fn run_cli<R, C, S>(
-    runtime: &ShimRuntime<R, C, S>,
+/// Builds a `RunHere` plan with the resolved startup state.
+fn plan_run_here(
     config_dirs: &ConfigDirs,
     global_warning: Option<String>,
     repo_state: Option<RepoState>,
     ui: ColorConfig,
-) -> ShimResult<R::Error>
-where
-    R: TurboRunner,
-    C: ConfigProvider,
-    S: ChildSpawner,
-{
-    let handoff = Handoff::new(config_dirs.clone(), global_warning);
-    match runtime.runner.run(&handoff, repo_state, ui) {
-        Ok(code) => ShimResult::Ok(code),
-        Err(e) => ShimResult::CliError(e),
+    invocation_dir: Option<AbsoluteSystemPathBuf>,
+) -> Plan {
+    Plan::RunHere {
+        handoff: Handoff::new(config_dirs.clone(), global_warning),
+        repo_state: repo_state.map(Box::new),
+        ui,
+        invocation_dir,
+        update_check: None,
     }
 }
 
-/// Attempts to run correct turbo by finding nearest package.json,
-/// then finding local turbo installation. If the current binary is the
-/// local turbo installation, then we run current turbo. Otherwise we
-/// kick over to the local turbo installation.
-fn run_correct_turbo<R, C, S>(
-    runtime: &ShimRuntime<R, C, S>,
+/// Plans the choice of local or global turbo for a repository.
+///
+/// Finds the nearest package.json, then finds the local turbo installation. If
+/// the current binary is the local turbo installation, the plan runs this
+/// binary; otherwise it hands off to the local turbo installation.
+fn plan_correct_turbo<E>(
     config_dirs: &ConfigDirs,
     repo_state: RepoState,
     shim_args: ShimArgs,
     ui: ColorConfig,
-) -> ShimResult<R::Error>
-where
-    R: TurboRunner,
-    C: ConfigProvider,
-    S: ChildSpawner,
-{
-    let requirement = match runtime.runner.managed_run_requirement(&repo_state.root, ui) {
+    managed_run_requirement: &impl Fn(
+        &AbsoluteSystemPath,
+        ColorConfig,
+    ) -> Result<Option<Requirement>, E>,
+) -> PlanResult<E> {
+    let requirement = match managed_run_requirement(&repo_state.root, ui) {
         Ok(requirement) => requirement,
-        Err(error) => return ShimResult::CliError(error),
+        Err(error) => return Err(PlanError::Cli(error)),
     };
     if let Some(requirement) = requirement {
         // Managed mode never enters update checks or implicit CLI downloads.
         let local = match LocalTurboState::infer_managed(&repo_state.root) {
             Ok(local) => local,
-            Err(e) => return ShimResult::ShimError(Error::LocalTurboPath(e.to_string())),
+            Err(e) => return Err(Error::LocalTurboPath(e.to_string()).into()),
         };
         if let Some(local) = local {
             let capabilities = crate::capabilities::Capabilities::current(TurboState::version());
             if let Err(error) =
                 crate::managed_run::select(&requirement, &capabilities, Some(local.binary()))
             {
-                return ShimResult::ShimError(error.declared(local.version()).into());
+                return Err(Error::from(error.declared(local.version())).into());
             }
             // Revalidate after the peer query, immediately before dispatch.
-            match runtime.runner.managed_run_requirement(&repo_state.root, ui) {
+            match managed_run_requirement(&repo_state.root, ui) {
                 Ok(Some(current)) if current == requirement => {}
-                Err(error) => return ShimResult::CliError(error),
+                Err(error) => return Err(PlanError::Cli(error)),
                 _ => {
-                    return ShimResult::ShimError(Error::LocalTurboPath(
+                    return Err(Error::LocalTurboPath(
                         "managed root changed during CLI selection; run turbo setup".into(),
-                    ));
+                    )
+                    .into());
                 }
             }
             if local.local_is_self() {
-                unsafe {
-                    env::set_var(INVOCATION_DIR_ENV_VAR, shim_args.invocation_dir.as_path());
-                }
-                return run_cli(runtime, config_dirs, None, Some(repo_state), ui);
+                return Ok(plan_run_here(
+                    config_dirs,
+                    None,
+                    Some(repo_state),
+                    ui,
+                    Some(shim_args.invocation_dir.clone()),
+                ));
             }
-            return spawn_local_turbo(runtime, config_dirs, &repo_state, local, shim_args);
+            return plan_local_handoff(config_dirs, &repo_state, local, shim_args)
+                .map_err(PlanError::from);
         }
         // No installed pin: this CLI validated the selection and runs it.
         // An installed pin is never substituted.
-        unsafe {
-            env::set_var(INVOCATION_DIR_ENV_VAR, shim_args.invocation_dir.as_path());
-        }
-        return run_cli(runtime, config_dirs, None, Some(repo_state), ui);
+        return Ok(plan_run_here(
+            config_dirs,
+            None,
+            Some(repo_state),
+            ui,
+            Some(shim_args.invocation_dir.clone()),
+        ));
     }
     let package_manager = repo_state
         .javascript
@@ -329,45 +333,43 @@ where
         .and_then(|javascript| javascript.package_manager.as_ref().ok());
 
     if let Some(turbo_state) = LocalTurboState::infer(&repo_state.root) {
-        let config = runtime
-            .config_provider
-            .get_config(&repo_state.root, shim_args.root_turbo_json.as_ref());
-
-        try_check_for_updates(&shim_args, turbo_state.version(), &config, package_manager);
-
-        if turbo_state.local_is_self() {
-            unsafe {
-                env::set_var(INVOCATION_DIR_ENV_VAR, shim_args.invocation_dir.as_path());
-            }
+        let update_check = plan_update_check(
+            &shim_args,
+            turbo_state.version(),
+            package_manager,
+            &repo_state.root,
+        );
+        let planned = if turbo_state.local_is_self() {
             debug!("Currently running turbo is local turbo.");
-            run_cli(runtime, config_dirs, None, Some(repo_state), ui)
+            plan_run_here(
+                config_dirs,
+                None,
+                Some(repo_state),
+                ui,
+                Some(shim_args.invocation_dir.clone()),
+            )
         } else {
-            spawn_local_turbo(runtime, config_dirs, &repo_state, turbo_state, shim_args)
-        }
+            plan_local_handoff(config_dirs, &repo_state, turbo_state, shim_args)
+                .map_err(PlanError::from)?
+        };
+        Ok(planned.with_update_check(update_check))
     } else if let Some(local_config) = LocalTurboConfig::infer(&repo_state) {
         debug!(
             "Found configuration for turbo version {}",
             local_config.turbo_version()
         );
-        spawn_downloaded_turbo(
-            runtime,
+        plan_downloaded_handoff(
             config_dirs,
             &repo_state,
             local_config.turbo_version(),
             shim_args,
         )
+        .map_err(PlanError::from)
     } else {
         let version = TurboState::version();
-        let config = runtime
-            .config_provider
-            .get_config(&repo_state.root, shim_args.root_turbo_json.as_ref());
-        try_check_for_updates(&shim_args, version, &config, package_manager);
+        let update_check =
+            plan_update_check(&shim_args, version, package_manager, &repo_state.root);
 
-        // cli::run checks for this env var, rather than an arg, so that we can support
-        // calling old versions without passing unknown flags.
-        unsafe {
-            env::set_var(INVOCATION_DIR_ENV_VAR, shim_args.invocation_dir.as_path());
-        }
         debug!("Running command as global turbo");
 
         let should_warn_on_global = env::var(TURBO_GLOBAL_WARNING_DISABLED)
@@ -409,38 +411,47 @@ where
         } else {
             None
         };
-        run_cli(runtime, config_dirs, global_warning, Some(repo_state), ui)
+        Ok(plan_run_here(
+            config_dirs,
+            global_warning,
+            Some(repo_state),
+            ui,
+            Some(shim_args.invocation_dir.clone()),
+        )
+        .with_update_check(update_check))
     }
 }
 
-fn spawn_local_turbo<R, C, S>(
-    runtime: &ShimRuntime<R, C, S>,
+fn plan_update_check(
+    shim_args: &ShimArgs,
+    current_version: &str,
+    package_manager: Option<&PackageManager>,
+    repo_root: &AbsoluteSystemPath,
+) -> Option<UpdateCheck> {
+    shim_args.should_check_for_update().then(|| UpdateCheck {
+        repo_root: repo_root.to_owned(),
+        root_turbo_json: shim_args.root_turbo_json.clone(),
+        current_version: current_version.to_owned(),
+        package_manager: package_manager.cloned(),
+        force_update_check: shim_args.force_update_check,
+    })
+}
+
+fn plan_local_handoff(
     config_dirs: &ConfigDirs,
     repo_state: &RepoState,
     local_turbo_state: LocalTurboState,
     mut shim_args: ShimArgs,
-) -> ShimResult<R::Error>
-where
-    R: TurboRunner,
-    C: ConfigProvider,
-    S: ChildSpawner,
-{
-    let local_turbo_path = match fs_canonicalize(local_turbo_state.binary()) {
-        Ok(path) => path,
-        Err(_) => {
-            return ShimResult::ShimError(Error::LocalTurboPath(
-                local_turbo_state.binary().to_string_lossy().to_string(),
-            ));
-        }
-    };
+) -> Result<Plan, Error> {
+    let local_turbo_path = fs_canonicalize(local_turbo_state.binary()).map_err(|_| {
+        Error::LocalTurboPath(local_turbo_state.binary().to_string_lossy().to_string())
+    })?;
     debug!(
         "Running local turbo binary in {}\n",
         local_turbo_path.display()
     );
-    let cwd = match fs_canonicalize(&repo_state.root) {
-        Ok(path) => path,
-        Err(_) => return ShimResult::ShimError(Error::RepoRootPath(repo_state.root.clone())),
-    };
+    let cwd = fs_canonicalize(&repo_state.root)
+        .map_err(|_| Error::RepoRootPath(repo_state.root.clone()))?;
 
     let raw_args = modify_args_for_local(&mut shim_args, repo_state, local_turbo_state.version());
 
@@ -449,56 +460,58 @@ where
     let mut command = process::Command::new(local_turbo_path);
     command
         .args(&raw_args)
-        // rather than passing an argument that local turbo might not understand, set
-        // an environment variable that can be optionally used
-        .env(INVOCATION_DIR_ENV_VAR, shim_args.invocation_dir.as_path())
         .current_dir(cwd)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    // Never let an outer invocation's value leak into this handoff.
-    command.env_remove(INVOCATION_CWD_ENV_VAR);
-    if shim_args.cwd != shim_args.invocation_dir {
-        command.env(INVOCATION_CWD_ENV_VAR, shim_args.cwd.as_path());
-    }
+    apply_invocation_env(&mut command, &shim_args);
     apply_config_dirs(&mut command, config_dirs);
 
-    spawn_child_turbo(runtime, command, Error::LocalTurboProcess)
+    Ok(Plan::HandOff {
+        command,
+        kind: HandOffKind::LocalTurbo,
+        update_check: None,
+    })
 }
 
-fn spawn_downloaded_turbo<R, C, S>(
-    runtime: &ShimRuntime<R, C, S>,
+fn plan_downloaded_handoff(
     config_dirs: &ConfigDirs,
     repo_state: &RepoState,
     turbo_version: &str,
     mut shim_args: ShimArgs,
-) -> ShimResult<R::Error>
-where
-    R: TurboRunner,
-    C: ConfigProvider,
-    S: ChildSpawner,
-{
+) -> Result<Plan, Error> {
     let package_manager = package_manager_for_download(repo_state);
     let (executable, runner_args) = turbo_download_command(&package_manager, turbo_version);
     debug!("Running turbo@{turbo_version} via {executable}");
-    let command_path = match which(executable) {
-        Ok(path) => path,
-        Err(source) => {
-            return ShimResult::ShimError(Error::PackageManagerNotFound {
-                command: executable,
-                source,
-            });
-        }
-    };
+    let command_path = which(executable).map_err(|source| Error::PackageManagerNotFound {
+        command: executable,
+        source,
+    })?;
     let mut command = process::Command::new(command_path);
     command.args(runner_args);
-    if let Err(err) =
-        configure_downloaded_turbo(&mut command, repo_state, turbo_version, &mut shim_args)
-    {
-        return ShimResult::ShimError(err);
-    }
+    configure_downloaded_turbo(&mut command, repo_state, turbo_version, &mut shim_args)?;
     apply_config_dirs(&mut command, config_dirs);
 
-    spawn_child_turbo(runtime, command, Error::DownloadedTurboProcess)
+    Ok(Plan::HandOff {
+        command,
+        kind: HandOffKind::DownloadedTurbo,
+        update_check: None,
+    })
+}
+
+/// Exports this invocation's directory and consumed `--cwd` to a handed-off
+/// turbo.
+///
+/// TURBO_INVOCATION_DIR carries the directory the user invoked from, and
+/// TURBO_INVOCATION_CWD carries only this invocation's resolved `--cwd`. An
+/// outer invocation's value is cleared so it cannot leak into the child.
+fn apply_invocation_env(command: &mut process::Command, shim_args: &ShimArgs) {
+    // Use an environment variable rather than an argument old Turbo may not
+    // understand.
+    command.env(INVOCATION_DIR_ENV_VAR, shim_args.invocation_dir.as_path());
+    command.env_remove(INVOCATION_CWD_ENV_VAR);
+    if shim_args.cwd != shim_args.invocation_dir {
+        command.env(INVOCATION_CWD_ENV_VAR, shim_args.cwd.as_path());
+    }
 }
 
 /// Exports the resolved config-directory overrides to a spawned turbo through
@@ -555,14 +568,12 @@ fn configure_downloaded_turbo(
         .map_err(|_| Error::RepoRootPath(repo_state.root.clone()))?;
     let raw_args = modify_args_for_local(shim_args, repo_state, turbo_version);
 
-    // Use an environment variable rather than an argument old Turbo may not
-    // understand.
     command
         .args(&raw_args)
-        .env(INVOCATION_DIR_ENV_VAR, shim_args.invocation_dir.as_path())
         .current_dir(cwd)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    apply_invocation_env(command, shim_args);
     Ok(())
 }
 
@@ -610,40 +621,6 @@ fn modify_args_for_local(
     raw_args
 }
 
-fn spawn_child_turbo<R, C, S>(
-    runtime: &ShimRuntime<R, C, S>,
-    command: process::Command,
-    err: fn(std::io::Error) -> Error,
-) -> ShimResult<R::Error>
-where
-    R: TurboRunner,
-    C: ConfigProvider,
-    S: ChildSpawner,
-{
-    // On Unix, turbo's spawner returns only if the other turbo cannot start:
-    // this process became it, so signals, Ctrl+C, and the status are its own.
-    let exit_status = match runtime.child_spawner.hand_off(command) {
-        Ok(status) => status,
-        Err(e) => return ShimResult::ShimError(err(e)),
-    };
-    let exit_code = exit_status.code().unwrap_or_else(|| {
-        debug!("child turbo failed to report exit code");
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::ExitStatusExt;
-            let signal = exit_status.signal();
-            let core_dumped = exit_status.core_dumped();
-            debug!(
-                "child turbo caught signal {:?}. Core dumped? {}",
-                signal, core_dumped
-            );
-        }
-        2
-    });
-
-    ShimResult::Ok(exit_code)
-}
-
 /// Checks for `TURBO_BINARY_PATH` variable. If it is set,
 /// we do not try to find local turbo, we simply run the command as
 /// the current binary. This is due to legacy behavior of `TURBO_BINARY_PATH`
@@ -654,83 +631,26 @@ fn is_turbo_binary_path_set() -> bool {
     env::var("TURBO_BINARY_PATH").is_ok()
 }
 
-fn try_check_for_updates(
-    args: &ShimArgs,
-    current_version: &str,
-    config: &ShimConfigurationOptions,
-    package_manager: Option<&PackageManager>,
-) {
-    let package_manager = package_manager.unwrap_or(&PackageManager::Npm);
-
-    if args.should_check_for_update() {
-        let footer = "Follow @turborepo for updates: https://x.com/turborepo";
-
-        let interval = if args.force_update_check {
-            // force update check
-            Some(Duration::ZERO)
-        } else {
-            // use default (24 hours)
-            None
-        };
-        // check for updates
-        let _ = display_update_check(UpdateCheckConfig {
-            package_name: "turbo",
-            github_repo: "https://github.com/vercel/turborepo",
-            footer: Some(footer),
-            current_version,
-            // use default for timeout (800ms)
-            timeout: None,
-            interval,
-            package_manager,
-            config_no_update: config.no_update_notifier(),
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::process::ExitStatus;
-
     use turborepo_repository::inference::JavaScriptRoot;
 
     use super::*;
-    use crate::DefaultChildSpawner;
+
+    fn no_managed_run(
+        _: &AbsoluteSystemPath,
+        _: ColorConfig,
+    ) -> Result<Option<Requirement>, std::convert::Infallible> {
+        Ok(None)
+    }
 
     #[cfg(unix)]
     #[test]
     fn managed_dispatch_preserves_compatible_peers_and_never_downloads_or_substitutes_pins() {
         use std::os::unix::fs::PermissionsExt;
-        struct ManagedRunner;
-        impl TurboRunner for ManagedRunner {
-            type Error = std::io::Error;
-            fn managed_run_requirement(
-                &self,
-                _: &turbopath::AbsoluteSystemPath,
-                _: ColorConfig,
-            ) -> Result<Option<crate::capabilities::Requirement>, Self::Error> {
-                Ok(Some(crate::capabilities::Requirement::new(0, ["node"])))
-            }
-            fn run(
-                &self,
-                _: &crate::Handoff,
-                state: Option<RepoState>,
-                _: ColorConfig,
-            ) -> Result<i32, Self::Error> {
-                assert!(state.is_some());
-                Ok(7)
-            }
-        }
-        struct CheckedSpawner(std::path::PathBuf);
-        impl ChildSpawner for CheckedSpawner {
-            fn hand_off(&self, command: process::Command) -> std::io::Result<ExitStatus> {
-                assert_eq!(
-                    std::path::Path::new(command.get_program()).canonicalize()?,
-                    self.0.canonicalize()?
-                );
-                DefaultChildSpawner.hand_off(command)
-            }
-        }
-        for case in 0..4 {
+        let config_dirs = turborepo_dirs::ConfigDirs::default();
+        let ui = ColorConfig::new(true);
+        for case in 0..5 {
             let tmp = tempfile::tempdir().unwrap();
             let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
             root.join_component("package.json").create_with_contents(
@@ -753,7 +673,7 @@ mod tests {
                     .create_with_contents(br#"{"version":"2.0.0"}"#)
                     .unwrap();
                 if case != 1 {
-                    let schemas = if case == 3 { "[0]" } else { "[]" };
+                    let schemas = if case == 3 || case == 4 { "[0]" } else { "[]" };
                     let script = format!(
                         "#!/bin/sh\nif [ \"$1\" = '--__internal-managed-run-capabilities' ]; \
                          then\n  printf '%s\\n' \
@@ -774,30 +694,69 @@ mod tests {
                     }
                 }
             }
-            let runtime = ShimRuntime::new(
-                ManagedRunner,
-                MockConfigProvider,
-                CheckedSpawner(binary.as_std_path().to_owned()),
-            );
-            let state = RepoState::infer_with_config(&root, None).unwrap();
-            let result = run_correct_turbo(
-                &runtime,
-                &turborepo_dirs::ConfigDirs::default(),
-                state,
+            // Case 4 changes the requirement after the peer query. The second
+            // validation must catch it before dispatch.
+            let requirement_calls = std::cell::Cell::new(0);
+            let managed_run_requirement =
+                |_: &AbsoluteSystemPath,
+                 _: ColorConfig|
+                 -> Result<Option<Requirement>, std::io::Error> {
+                    requirement_calls.set(requirement_calls.get() + 1);
+                    let current = if case == 4 && requirement_calls.get() > 1 {
+                        None
+                    } else {
+                        Some(Requirement::new(0, ["node"]))
+                    };
+                    Ok(current)
+                };
+            let result = plan(
+                &config_dirs,
                 boundary_args(&root, None, None),
-                ColorConfig::new(true),
+                ui,
+                false,
+                managed_run_requirement,
             );
             match case {
-                0 => assert!(matches!(result, ShimResult::Ok(7))),
+                0 => {
+                    let Ok(Plan::RunHere {
+                        repo_state: Some(state),
+                        ..
+                    }) = result
+                    else {
+                        panic!("no installed pin must run the current CLI in-process");
+                    };
+                    assert_eq!(state.root, root);
+                }
                 1 => assert!(matches!(
                     result,
-                    ShimResult::ShimError(Error::LocalTurboPath(_))
+                    Err(PlanError::Shim(Error::LocalTurboPath(_)))
                 )),
-                2 => assert!(matches!(
-                    result,
-                    ShimResult::ShimError(Error::ManagedRun(_))
-                )),
-                _ => assert!(matches!(result, ShimResult::Ok(17))),
+                2 => assert!(matches!(result, Err(PlanError::Shim(Error::ManagedRun(_))))),
+                3 => {
+                    let Ok(Plan::HandOff {
+                        mut command, kind, ..
+                    }) = result
+                    else {
+                        panic!("compatible managed peer must be handed off");
+                    };
+                    assert_eq!(kind, HandOffKind::LocalTurbo);
+                    assert_eq!(
+                        std::path::Path::new(command.get_program())
+                            .canonicalize()
+                            .unwrap(),
+                        binary.as_std_path().canonicalize().unwrap()
+                    );
+                    let status = command.status().unwrap();
+                    assert_eq!(status.code(), Some(17));
+                }
+                _ => {
+                    assert!(matches!(
+                        result,
+                        Err(PlanError::Shim(Error::LocalTurboPath(ref message)))
+                            if message.contains("managed root changed")
+                    ));
+                    assert_eq!(requirement_calls.get(), 2);
+                }
             }
             assert_eq!(marker.exists(), case == 3);
         }
@@ -805,29 +764,7 @@ mod tests {
 
     #[test]
     fn local_handoff_carries_only_this_invocations_cwd() {
-        struct Unmanaged;
-        impl TurboRunner for Unmanaged {
-            type Error = std::io::Error;
-            fn run(
-                &self,
-                _: &crate::Handoff,
-                _: Option<RepoState>,
-                _: ColorConfig,
-            ) -> Result<i32, Self::Error> {
-                panic!("an installed local CLI must receive the handoff")
-            }
-        }
         type Envs = Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>;
-        struct Recording(std::sync::Mutex<Envs>);
-        impl ChildSpawner for Recording {
-            fn hand_off(&self, command: process::Command) -> std::io::Result<ExitStatus> {
-                *self.0.lock().unwrap() = command
-                    .get_envs()
-                    .map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned)))
-                    .collect();
-                Err(std::io::Error::other("recorded"))
-            }
-        }
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
         root.join_component("package.json")
@@ -857,17 +794,23 @@ mod tests {
                 Some(root.join_component("apps")),
             ),
         ] {
-            let runtime =
-                ShimRuntime::new(Unmanaged, MockConfigProvider, Recording(Default::default()));
             let args = boundary_args(&root, Some(&cwd), None);
-            let state = RepoState::infer_with_config(&root, None).unwrap();
-            let result =
-                run_correct_turbo(&runtime, &config_dirs, state, args, ColorConfig::new(true));
-            assert!(matches!(
-                result,
-                ShimResult::ShimError(Error::LocalTurboProcess(_))
-            ));
-            let envs = runtime.child_spawner.0.lock().unwrap().clone();
+            let planned = plan(
+                &config_dirs,
+                args,
+                ColorConfig::new(true),
+                false,
+                no_managed_run,
+            )
+            .expect("an installed local CLI must be handed off");
+            let Plan::HandOff { command, kind, .. } = planned else {
+                panic!("an installed local CLI must receive the handoff");
+            };
+            assert_eq!(kind, HandOffKind::LocalTurbo);
+            let envs: Envs = command
+                .get_envs()
+                .map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned)))
+                .collect();
             let expected = expected.map(|path| path.as_std_path().as_os_str().to_owned());
             assert!(
                 envs.contains(&(INVOCATION_CWD_ENV_VAR.into(), expected)),
@@ -890,88 +833,6 @@ mod tests {
             );
             assert_eq!(config_var("__TURBO_GLOBAL_WARNING"), None, "{envs:?}");
         }
-    }
-
-    // Mock implementations for testing
-    struct MockRunner;
-    impl TurboRunner for MockRunner {
-        type Error = std::io::Error;
-        fn is_global_command(&self) -> bool {
-            true
-        }
-        fn run(
-            &self,
-            _: &crate::Handoff,
-            repo_state: Option<RepoState>,
-            _ui: ColorConfig,
-        ) -> Result<i32, Self::Error> {
-            assert!(repo_state.is_none(), "global command must bypass inference");
-            Ok(0)
-        }
-    }
-
-    struct MockConfigProvider;
-    impl ConfigProvider for MockConfigProvider {
-        fn get_config(
-            &self,
-            _root: &turbopath::AbsoluteSystemPath,
-            _root_turbo_json: Option<&AbsoluteSystemPathBuf>,
-        ) -> ShimConfigurationOptions {
-            ShimConfigurationOptions::default()
-        }
-    }
-
-    struct InferenceRunner {
-        expected_root: Option<AbsoluteSystemPathBuf>,
-        calls: std::sync::atomic::AtomicUsize,
-    }
-
-    impl TurboRunner for InferenceRunner {
-        type Error = std::io::Error;
-
-        fn is_global_command(&self) -> bool {
-            false
-        }
-
-        fn run(
-            &self,
-            _: &crate::Handoff,
-            repo_state: Option<RepoState>,
-            _ui: ColorConfig,
-        ) -> Result<i32, Self::Error> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            match (&self.expected_root, repo_state) {
-                (Some(root), Some(state)) => {
-                    assert_eq!(&state.root, root);
-                    assert_eq!(state.mode, RepoMode::MultiPackage);
-                    assert!(state.javascript.is_none());
-                }
-                (None, None) => {}
-                _ => panic!("unexpected repository passed to CLI runner"),
-            }
-            Ok(0)
-        }
-    }
-
-    struct UnexpectedChildSpawner;
-
-    impl ChildSpawner for UnexpectedChildSpawner {
-        fn hand_off(&self, _command: process::Command) -> std::io::Result<ExitStatus> {
-            panic!("shim boundary tests must not spawn a child process")
-        }
-    }
-
-    fn inference_runtime(
-        expected_root: Option<AbsoluteSystemPathBuf>,
-    ) -> ShimRuntime<InferenceRunner, MockConfigProvider, UnexpectedChildSpawner> {
-        ShimRuntime::new(
-            InferenceRunner {
-                expected_root,
-                calls: std::sync::atomic::AtomicUsize::new(0),
-            },
-            MockConfigProvider,
-            UnexpectedChildSpawner,
-        )
     }
 
     /// The startup arguments of `turbo run build --no-update-notifier`, in the
@@ -1044,18 +905,24 @@ mod tests {
             .unwrap();
         assert!(!root.join_component("package.json").exists());
 
-        let runtime = inference_runtime(Some(root.clone()));
-        assert!(matches!(
-            run_with_args(&runtime, boundary_args(&root, None, None)),
-            ShimResult::Ok(0)
-        ));
-        assert_eq!(
-            runtime
-                .runner
-                .calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        let planned = plan(
+            &turborepo_dirs::ConfigDirs::default(),
+            boundary_args(&root, None, None),
+            ColorConfig::new(true),
+            false,
+            no_managed_run,
+        )
+        .unwrap();
+        let Plan::RunHere {
+            repo_state: Some(state),
+            ..
+        } = planned
+        else {
+            panic!("a native workspace root must run the CLI in-process");
+        };
+        assert_eq!(state.root, root);
+        assert_eq!(state.mode, RepoMode::MultiPackage);
+        assert!(state.javascript.is_none());
     }
 
     #[test]
@@ -1078,33 +945,43 @@ mod tests {
         assert_eq!(args.cwd, root);
         assert_eq!(args.root_turbo_json.as_ref(), Some(&config));
 
-        let runtime = inference_runtime(Some(root));
-        assert!(matches!(run_with_args(&runtime, args), ShimResult::Ok(0)));
-        assert_eq!(
-            runtime
-                .runner
-                .calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        let planned = plan(
+            &turborepo_dirs::ConfigDirs::default(),
+            args,
+            ColorConfig::new(true),
+            false,
+            no_managed_run,
+        )
+        .unwrap();
+        let Plan::RunHere {
+            repo_state: Some(state),
+            ..
+        } = planned
+        else {
+            panic!("a config path beside the cwd must infer the repository root");
+        };
+        assert_eq!(state.root, root);
     }
 
     #[test]
     fn missing_repository_falls_back_to_cli() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let runtime = inference_runtime(None);
+        let planned = plan(
+            &turborepo_dirs::ConfigDirs::default(),
+            boundary_args(&root, None, None),
+            ColorConfig::new(true),
+            false,
+            no_managed_run,
+        )
+        .unwrap();
         assert!(matches!(
-            run_with_args(&runtime, boundary_args(&root, None, None)),
-            ShimResult::Ok(0)
+            planned,
+            Plan::RunHere {
+                repo_state: None,
+                ..
+            }
         ));
-        assert_eq!(
-            runtime
-                .runner
-                .calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
     }
 
     #[test_case::test_case("turbo.json", b"{", b"[workspace]\nmembers = []\n", None ; "malformed config")]
@@ -1124,10 +1001,15 @@ mod tests {
         root.join_component("Cargo.toml")
             .create_with_contents(manifest)
             .unwrap();
-        let runtime = inference_runtime(None);
         let config = root_turbo_json.map(|name| root.join_component(name));
-        match run_with_args(&runtime, boundary_args(&root, None, config.as_ref())) {
-            ShimResult::ShimError(Error::Inference(err)) => {
+        match plan(
+            &turborepo_dirs::ConfigDirs::default(),
+            boundary_args(&root, None, config.as_ref()),
+            ColorConfig::new(true),
+            false,
+            no_managed_run,
+        ) {
+            Err(PlanError::Shim(Error::Inference(err))) => {
                 assert!(!matches!(
                     err,
                     turborepo_repository::inference::Error::NotFound(_)
@@ -1135,13 +1017,6 @@ mod tests {
             }
             _ => panic!("malformed inference must preserve its error"),
         }
-        assert_eq!(
-            runtime
-                .runner
-                .calls
-                .load(std::sync::atomic::Ordering::SeqCst),
-            0
-        );
     }
 
     #[test]
@@ -1261,17 +1136,82 @@ mod tests {
                 key == INVOCATION_DIR_ENV_VAR
                     && value == Some(invocation_dir.as_std_path().as_os_str())
             }));
+            assert!(command.get_envs().any(|(key, value)| {
+                key == INVOCATION_CWD_ENV_VAR && value == Some(root.as_std_path().as_os_str())
+            }));
         }
         Ok(())
     }
 
     #[test]
-    fn test_global_command_runtime_creation_and_routing() {
-        let runtime = ShimRuntime::new(MockRunner, MockConfigProvider, DefaultChildSpawner);
-        let mut args = boundary_args(&AbsoluteSystemPathBuf::cwd().unwrap(), None, None);
+    fn downloaded_handoff_carries_only_this_invocations_cwd()
+    -> Result<(), Box<dyn std::error::Error>> {
+        type Envs = Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>;
+        let tmpdir = tempfile::tempdir()?;
+        let root = AbsoluteSystemPathBuf::try_from(tmpdir.path())?;
+        let repo = RepoState {
+            root: root.clone(),
+            mode: RepoMode::SinglePackage,
+            javascript: Some(JavaScriptRoot {
+                package_json: Default::default(),
+                package_manager: Ok(PackageManager::Bun),
+            }),
+        };
+        for (cwd, expected) in [
+            (root.clone(), None),
+            (
+                root.join_component("apps"),
+                Some(root.join_component("apps")),
+            ),
+        ] {
+            let mut args = boundary_args(&root, Some(&cwd), None);
+            let (executable, runner_args) = turbo_download_command(&PackageManager::Bun, "2.0.3");
+            let mut command = process::Command::new(executable);
+            command.args(runner_args);
+            configure_downloaded_turbo(&mut command, &repo, "2.0.3", &mut args)?;
+            let envs: Envs = command
+                .get_envs()
+                .map(|(key, value)| (key.to_owned(), value.map(ToOwned::to_owned)))
+                .collect();
+            let expected = expected.map(|path| path.as_std_path().as_os_str().to_owned());
+            assert!(
+                envs.contains(&(INVOCATION_CWD_ENV_VAR.into(), expected)),
+                "{envs:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn global_command_plan_runs_the_in_process_cli() {
+        let cwd = AbsoluteSystemPathBuf::cwd().unwrap();
+        let mut args = boundary_args(&cwd, None, None);
         args.remaining_turbo_args = vec!["--help".into()];
         assert!(RepoState::infer(&args.cwd).is_ok());
-        assert!(matches!(run_with_args(&runtime, args), ShimResult::Ok(0)));
+        let ui = ColorConfig::new(true);
+        let planned = plan(
+            &turborepo_dirs::ConfigDirs::default(),
+            args,
+            ui,
+            true,
+            no_managed_run,
+        )
+        .unwrap();
+        let Plan::RunHere {
+            handoff,
+            repo_state,
+            ui: planned_ui,
+            invocation_dir,
+            update_check,
+        } = planned
+        else {
+            panic!("a global command must run the in-process CLI");
+        };
+        assert!(repo_state.is_none());
+        assert!(invocation_dir.is_none());
+        assert!(handoff.global_warning().is_none());
+        assert_eq!(planned_ui.should_strip_ansi(), ui.should_strip_ansi());
+        assert!(update_check.is_none());
     }
 
     #[test]
@@ -1283,46 +1223,14 @@ mod tests {
         assert!(!is_turbo_binary_path_set());
     }
 
-    struct WarningRunner {
-        warning: std::sync::Mutex<Option<String>>,
-    }
-
-    impl TurboRunner for WarningRunner {
-        type Error = std::io::Error;
-        fn run(
-            &self,
-            handoff: &crate::Handoff,
-            _: Option<RepoState>,
-            _: ColorConfig,
-        ) -> Result<i32, Self::Error> {
-            *self.warning.lock().unwrap() = handoff.global_warning().map(str::to_owned);
-            Ok(0)
-        }
-    }
-
-    fn warning_runtime() -> ShimRuntime<WarningRunner, MockConfigProvider, UnexpectedChildSpawner> {
-        ShimRuntime::new(
-            WarningRunner {
-                warning: std::sync::Mutex::new(None),
-            },
-            MockConfigProvider,
-            UnexpectedChildSpawner,
-        )
-    }
-
     #[test]
     fn handoff_carries_global_warning_to_the_in_process_cli() {
-        let runtime = warning_runtime();
-        let result = run_cli(
-            &runtime,
-            &turborepo_dirs::ConfigDirs::default(),
+        let handoff = Handoff::new(
+            turborepo_dirs::ConfigDirs::default(),
             Some("no locally installed `turbo`".to_owned()),
-            None,
-            ColorConfig::new(true),
         );
-        assert!(matches!(result, ShimResult::Ok(0)));
         assert_eq!(
-            runtime.runner.warning.lock().unwrap().as_deref(),
+            handoff.global_warning(),
             Some("no locally installed `turbo`")
         );
     }
@@ -1347,18 +1255,54 @@ mod tests {
             .create_with_contents(b"{}")
             .unwrap();
 
-        let runtime = warning_runtime();
-        assert!(matches!(
-            run_with_args(&runtime, boundary_args(&root, None, None)),
-            ShimResult::Ok(0)
-        ));
-        let warning = runtime
-            .runner
-            .warning
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("global-install warning must reach the in-process CLI");
+        let planned = plan(
+            &turborepo_dirs::ConfigDirs::default(),
+            boundary_args(&root, None, None),
+            ColorConfig::new(true),
+            false,
+            no_managed_run,
+        )
+        .expect("a repository without local turbo must run the global CLI");
+        let Plan::RunHere { handoff, .. } = &planned else {
+            panic!("global fallback must run the in-process CLI");
+        };
+        let warning = handoff
+            .global_warning()
+            .expect("global-install warning must be planned");
         assert!(warning.contains("2.9.0"), "{warning}");
+    }
+
+    #[test]
+    fn global_fallback_plans_update_check_before_running_or_handing_off() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("package.json")
+            .create_with_contents(
+                br#"{"name":"fixture","packageManager":"pnpm@10.0.0","devDependencies":{"turbo":"2.9.0"}}"#,
+            )
+            .unwrap();
+        root.join_component("turbo.json")
+            .create_with_contents(b"{}")
+            .unwrap();
+        let mut args = boundary_args(&root, None, None);
+        args.remaining_turbo_args = vec!["run".into(), "build".into()];
+        args.force_update_check = true;
+
+        let planned = plan(
+            &turborepo_dirs::ConfigDirs::default(),
+            args,
+            ColorConfig::new(true),
+            false,
+            no_managed_run,
+        )
+        .expect("a repository without local turbo must run the global CLI");
+        let update = planned
+            .update_check()
+            .expect("an eligible invocation must plan its update check");
+        assert_eq!(update.repo_root, root);
+        assert_eq!(update.current_version, TurboState::version());
+        assert_eq!(update.package_manager, Some(PackageManager::Pnpm9));
+        assert!(update.force_update_check);
+        assert!(update.root_turbo_json.is_none());
     }
 }

@@ -282,6 +282,48 @@ fn jest_tests_and_inputs() {
     assert_eq!(lines(&o), ["test/new.test.js"]);
 }
 
+/// A path without a status is root-relative whether `--changed` or a plain
+/// `--changed-from` line names it: a leading `./` is not part of the path.
+#[test]
+fn plain_changed_from_paths_normalize_like_changed() {
+    let d = jest_repo();
+    let r = d.path();
+    write(r, "notes.txt", "notes\n");
+    write(r, "plain.txt", "./notes.txt\n");
+    let o = ok(
+        r,
+        &[
+            "affected",
+            "--tests",
+            "jest",
+            "--changed-from",
+            "plain.txt",
+            "--format",
+            "json",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+    assert_eq!(v["changes"][0]["path"], "notes.txt");
+    assert_eq!(
+        v["changes"][0]["kind"], "added",
+        "a path with no node in the graph may be new"
+    );
+    let o = ok(
+        r,
+        &[
+            "affected",
+            "--tests",
+            "jest",
+            "--changed",
+            "notes.txt",
+            "--format",
+            "json",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+    assert_eq!(v["changes"][0]["kind"], "added");
+}
+
 #[test]
 fn config_edits_invalidate_framework_inputs() {
     let d = jest_repo();

@@ -3,8 +3,8 @@
 //! The command is gated by `TURBO_EXPERIMENTAL_TRACE`, read here, directly
 //! from the environment. Without it, `turbo trace ...` is parsed as `turbo run
 //! trace ...` (`Args::new`), as before the command existed, so a task named
-//! `trace` still runs. It is not a configuration key, not in `TURBO_MAPPING`
-//! and not a task-hash input.
+//! `trace` still runs. It is not a configuration key, not a configuration
+//! environment variable, and not a task-hash input.
 #![allow(clippy::disallowed_methods)]
 
 use std::{env, io::Write, time::Instant};
@@ -14,13 +14,13 @@ use turbopath::AbsoluteSystemPathBuf;
 use turborepo_run::builder::RunBuilder;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_trace::{
-    AffectedRequest, AffectedTest, AffectedTests, Changes, LintRequest, Packages, Repo,
+    AffectedRequest, AffectedTest, AffectedTests, Changes, Framework, LintRequest, Packages, Repo,
     UncoveredTask, WhyRequest, transport,
 };
 
 use crate::{
     cli::{self, Args, TraceAffectedArgs, TraceCommand, TraceWhyArgs},
-    commands::{CommandBase, exec},
+    commands::{RunCtx, exec},
 };
 
 /// The environment variable that enables `turbo trace`.
@@ -143,7 +143,7 @@ fn affected_request(
     packages: Option<Vec<String>>,
     scm_base: Option<&str>,
     scm_head: Option<&str>,
-) -> AffectedRequest {
+) -> Result<AffectedRequest, turborepo_trace::Error> {
     let changes = if args.changed.is_empty() {
         Changes::Scm {
             base: args.base.clone().or_else(|| scm_base.map(str::to_owned)),
@@ -152,17 +152,27 @@ fn affected_request(
     } else {
         Changes::Files(args.changed.clone())
     };
-    AffectedRequest {
+    let tests = args
+        .tests
+        .iter()
+        .map(|t| t.parse::<Framework>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(turborepo_trace::Error::InvalidRequest)?;
+    Ok(AffectedRequest {
         changes,
-        tests: args.tests.clone(),
+        tests,
         strict: args.strict,
         packages,
-    }
+    })
 }
 
 /// The request of `turbo trace why`: its changes are read as those of
 /// `affected` (`--base`, `--head`, `--changed`, the same configuration).
-fn why_request(args: &TraceWhyArgs, scm_base: Option<&str>, scm_head: Option<&str>) -> WhyRequest {
+fn why_request(
+    args: &TraceWhyArgs,
+    scm_base: Option<&str>,
+    scm_head: Option<&str>,
+) -> Result<WhyRequest, turborepo_trace::Error> {
     let changes = TraceAffectedArgs {
         base: args.base.clone(),
         head: args.head.clone(),
@@ -171,20 +181,20 @@ fn why_request(args: &TraceWhyArgs, scm_base: Option<&str>, scm_head: Option<&st
         strict: args.strict,
         ..Default::default()
     };
-    WhyRequest {
+    Ok(WhyRequest {
         test: args.test.clone(),
         file: args.file.clone(),
-        affected: affected_request(&changes, None, scm_base, scm_head),
+        affected: affected_request(&changes, None, scm_base, scm_head)?,
         summary: args.summary,
         top: args.top,
         json: args.json,
-    }
+    })
 }
 
 /// Runs `turbo trace <command>` after the gate. With `affected --exit-code`
 /// every error becomes exit code 2 (turbo's `--exit-code` contract).
 pub async fn run(
-    base: CommandBase,
+    base: RunCtx,
     args: &Args,
     telemetry: CommandEventBuilder,
     command: Option<TraceCommand>,
@@ -206,7 +216,7 @@ pub async fn run(
 }
 
 async fn run_inner(
-    base: CommandBase,
+    base: RunCtx,
     args: &Args,
     telemetry: CommandEventBuilder,
     command: Option<TraceCommand>,
@@ -233,11 +243,11 @@ async fn run_inner(
     let prefetch = match &command {
         TraceCommand::Affected(args) => turborepo_trace::prefetch_requests(
             &base.repo_root,
-            &affected_request(args, None, scm_base.as_deref(), scm_head.as_deref()).changes,
+            &affected_request(args, None, scm_base.as_deref(), scm_head.as_deref())?.changes,
         ),
         TraceCommand::Why(args) if args.file.is_none() => turborepo_trace::prefetch_requests(
             &base.repo_root,
-            &why_request(args, scm_base.as_deref(), scm_head.as_deref())
+            &why_request(args, scm_base.as_deref(), scm_head.as_deref())?
                 .affected
                 .changes,
         ),
@@ -297,7 +307,7 @@ async fn run_inner(
     let cache = cache_handle.async_cache();
     let transport = match &command {
         TraceCommand::Affected(args) => {
-            Some(affected_request(args, None, scm_base.as_deref(), scm_head.as_deref()).changes)
+            Some(affected_request(args, None, scm_base.as_deref(), scm_head.as_deref())?.changes)
         }
         _ => None,
     };
@@ -327,7 +337,7 @@ async fn run_inner(
                     filtered_packages,
                     scm_base.as_deref(),
                     scm_head.as_deref(),
-                );
+                )?;
                 if !args.explain.is_empty() {
                     turborepo_trace::explain(&repo, &request, &args.explain, &mut out)?;
                     out.flush().map_err(turborepo_trace::Error::Io)?;
@@ -350,7 +360,7 @@ async fn run_inner(
             TraceCommand::Why(args) => {
                 let code = turborepo_trace::why(
                     &repo,
-                    &why_request(&args, scm_base.as_deref(), scm_head.as_deref()),
+                    &why_request(&args, scm_base.as_deref(), scm_head.as_deref())?,
                     &mut out,
                 )?;
                 out.flush().map_err(turborepo_trace::Error::Io)?;
@@ -395,8 +405,9 @@ mod tests {
     #[test]
     fn affected_request_takes_resolved_refs_and_flags_override() {
         let args = TraceAffectedArgs::default();
-        let Changes::Scm { base, head } =
-            affected_request(&args, None, Some("main"), Some("HEAD")).changes
+        let Changes::Scm { base, head } = affected_request(&args, None, Some("main"), Some("HEAD"))
+            .unwrap()
+            .changes
         else {
             panic!("expected the repository refs to select by SCM changes");
         };
@@ -408,13 +419,34 @@ mod tests {
             head: Some("feature".into()),
             ..Default::default()
         };
-        let Changes::Scm { base, head } =
-            affected_request(&args, None, Some("main"), Some("HEAD")).changes
+        let Changes::Scm { base, head } = affected_request(&args, None, Some("main"), Some("HEAD"))
+            .unwrap()
+            .changes
         else {
             panic!("expected the flags to select by SCM changes");
         };
         assert_eq!(base.as_deref(), Some("origin/main"));
         assert_eq!(head.as_deref(), Some("feature"));
+    }
+
+    #[test]
+    fn affected_request_parses_frameworks() {
+        let args = TraceAffectedArgs {
+            tests: vec!["jest".into(), "all".into()],
+            ..Default::default()
+        };
+        let request = affected_request(&args, None, None, None).unwrap();
+        assert_eq!(request.tests, [Framework::Jest, Framework::All]);
+
+        let args = TraceAffectedArgs {
+            tests: vec!["pytest".into()],
+            ..Default::default()
+        };
+        let error = affected_request(&args, None, None, None).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown test framework"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -457,7 +489,7 @@ mod tests {
                     path: "packages/a/a.test.ts".into(),
                     package: "a".into(),
                     task: Some("a#test".into()),
-                    framework: Some("vitest".into()),
+                    framework: Some(Framework::Vitest),
                     reason: Reason::TestChanged,
                 },
                 AffectedTest {

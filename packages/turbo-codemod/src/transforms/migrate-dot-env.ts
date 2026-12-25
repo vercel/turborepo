@@ -1,115 +1,114 @@
-import path from "node:path";
-import fs from "fs-extra";
-import type { PackageJson } from "@turbo/utils/types";
-import {
-  getTurboConfigs,
-  forEachTaskDef,
-  resolveTurboConfigPath
-} from "@turbo/utils/get-turbo-configs";
-import type { SchemaV1 } from "@turbo/types";
-import type { Transformer, TransformerArgs } from "../types";
-import { getTransformerHelpers } from "../utils/get-transformer-helpers";
-import type { TransformerResults } from "../runner";
-import { loadTurboJson } from "../utils/load-turbo-json";
+import type { TurboJsonEdit } from "@turbo/utils/turbo-json";
+import { defineTurboJsonTransform } from "../runner";
 
 // transformer details
 const TRANSFORMER = "migrate-dot-env";
 const DESCRIPTION = 'Migrate the "dotEnv" entries to "inputs" in `turbo.json`';
 const INTRODUCED_IN = "2.0.0-canary.0";
 
-function migrateConfig(configV1: SchemaV1) {
-  if ("globalDotEnv" in configV1) {
-    if (configV1.globalDotEnv) {
-      configV1.globalDependencies = configV1.globalDependencies ?? [];
-      for (const dotEnvPath of configV1.globalDotEnv) {
-        configV1.globalDependencies.push(dotEnvPath);
-      }
-    }
-    delete configV1.globalDotEnv;
-  }
-
-  forEachTaskDef(configV1, ([_, taskDef]) => {
-    if ("dotEnv" in taskDef) {
-      if (taskDef.dotEnv) {
-        taskDef.inputs = taskDef.inputs ?? ["$TURBO_DEFAULT$"];
-        for (const dotEnvPath of taskDef.dotEnv) {
-          taskDef.inputs.push(dotEnvPath);
-        }
-      }
-      delete taskDef.dotEnv;
-    }
-  });
-
-  return configV1;
+interface LegacyTaskConfig {
+  dotEnv?: unknown;
+  inputs?: unknown;
 }
 
-export function transformer({
-  root,
-  options
-}: TransformerArgs): TransformerResults {
-  const { log, runner } = getTransformerHelpers({
-    transformer: TRANSFORMER,
-    rootPath: root,
-    options
-  });
-
-  // If `turbo` key is detected in package.json, require user to run the other codemod first.
-  const packageJsonPath = path.join(root, "package.json");
-  // package.json should always exist, but if it doesn't, it would be a silly place to blow up this codemod
-  let packageJSON = {};
-
-  try {
-    packageJSON = fs.readJsonSync(packageJsonPath) as PackageJson;
-  } catch (e) {
-    // readJSONSync probably failed because the file doesn't exist
-  }
-
-  if ("turbo" in packageJSON) {
-    return runner.abortTransform({
-      reason:
-        '"turbo" key detected in package.json. Run `npx @turbo/codemod transform create-turbo-config` first'
-    });
-  }
-
-  log.info("Moving entries in `dotEnv` key in task config to `inputs`");
-  const { configPath: turboConfigPath, error: resolveError } =
-    resolveTurboConfigPath(root);
-  if (resolveError) {
-    return runner.abortTransform({ reason: resolveError });
-  }
-  if (!turboConfigPath) {
-    return runner.abortTransform({
-      reason: `No turbo.json or turbo.jsonc found at ${root}. Is the path correct?`
-    });
-  }
-
-  const turboJson = loadTurboJson<SchemaV1>(turboConfigPath);
-  runner.modifyFile({
-    filePath: turboConfigPath,
-    after: migrateConfig(turboJson)
-  });
-
-  // find and migrate any workspace configs
-  const workspaceConfigs = getTurboConfigs(root);
-  for (const workspaceConfig of workspaceConfigs) {
-    const { config, turboConfigPath: filePath } = workspaceConfig;
-    if ("pipeline" in config || "tasks" in config) {
-      runner.modifyFile({
-        filePath,
-        after: migrateConfig(config)
-      });
-    }
-  }
-
-  return runner.finish();
+interface LegacyDotEnvConfig {
+  globalDependencies?: unknown;
+  globalDotEnv?: unknown;
+  pipeline?: Record<string, LegacyTaskConfig>;
+  tasks?: Record<string, LegacyTaskConfig>;
 }
 
-const transformerMeta: Transformer = {
+function dotEnvValues(
+  value: unknown,
+  path: string
+): Array<unknown> | undefined {
+  if (!value) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${path} must be an array`);
+  }
+  return value;
+}
+
+function appendValues(
+  edits: Array<TurboJsonEdit>,
+  path: Array<string>,
+  existing: unknown,
+  values: Array<unknown>,
+  seed: Array<unknown>
+): void {
+  if (existing === undefined || existing === null) {
+    edits.push({ kind: "set", path, value: [...seed, ...values] });
+    return;
+  }
+  if (!Array.isArray(existing)) {
+    throw new TypeError(`${path.join(".")} must be an array`);
+  }
+  for (const [index, value] of values.entries()) {
+    edits.push({
+      kind: "set",
+      path: [...path, existing.length + index],
+      value
+    });
+  }
+}
+
+const transformerMeta = defineTurboJsonTransform<LegacyDotEnvConfig>({
   name: TRANSFORMER,
   description: DESCRIPTION,
   introducedIn: INTRODUCED_IN,
-  transformer
-};
+  info: "Moving entries in `dotEnv` key in task config to `inputs`",
+  edits: ({ file }) => {
+    const config = file.value;
+    const edits: Array<TurboJsonEdit> = [];
+
+    if (Object.hasOwn(config, "globalDotEnv")) {
+      const globalDotEnv = dotEnvValues(config.globalDotEnv, "globalDotEnv");
+      if (globalDotEnv) {
+        appendValues(
+          edits,
+          ["globalDependencies"],
+          config.globalDependencies,
+          globalDotEnv,
+          []
+        );
+      }
+      edits.push({ kind: "delete", path: ["globalDotEnv"] });
+    }
+
+    const tasksKey = "pipeline" in config ? "pipeline" : "tasks";
+    const tasks = config[tasksKey];
+    if (tasks) {
+      for (const [taskName, taskDef] of Object.entries(tasks)) {
+        if (!Object.hasOwn(taskDef, "dotEnv")) {
+          continue;
+        }
+        const dotEnv = dotEnvValues(
+          taskDef.dotEnv,
+          `${tasksKey}.${taskName}.dotEnv`
+        );
+        if (dotEnv) {
+          appendValues(
+            edits,
+            [tasksKey, taskName, "inputs"],
+            taskDef.inputs,
+            dotEnv,
+            ["$TURBO_DEFAULT$"]
+          );
+        }
+        edits.push({
+          kind: "delete",
+          path: [tasksKey, taskName, "dotEnv"]
+        });
+      }
+    }
+
+    return edits;
+  }
+});
+
+export const transformer = transformerMeta.transformer;
 
 // eslint-disable-next-line import/no-default-export -- transforms require default export
 export default transformerMeta;

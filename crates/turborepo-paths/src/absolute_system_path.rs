@@ -14,7 +14,6 @@ use std::{
 use camino::{Utf8Component, Utf8Components, Utf8Path, Utf8PathBuf};
 use fs_err as fs;
 use path_clean::PathClean;
-use wax::CandidatePath;
 
 use crate::{
     AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, PathError, RelativeUnixPath,
@@ -564,12 +563,6 @@ impl AbsoluteSystemPath {
             return false;
         };
         parent == self
-    }
-}
-
-impl<'a> From<&'a AbsoluteSystemPath> for CandidatePath<'a> {
-    fn from(value: &'a AbsoluteSystemPath) -> Self {
-        CandidatePath::from(value.0.as_std_path())
     }
 }
 

@@ -105,6 +105,96 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+catalogs:
+  default:
+    '@arethetypeswrong/cli':
+      specifier: 0.18.2
+      version: 0.18.2
+    '@eslint/core':
+      specifier: 1.1.0
+      version: 1.1.0
+    '@inquirer/prompts':
+      specifier: 7.10.1
+      version: 7.10.1
+    '@jest/globals':
+      specifier: 30.3.0
+      version: 30.3.0
+    '@types/fs-extra':
+      specifier: 9.0.13
+      version: 9.0.13
+    '@types/gradient-string':
+      specifier: 1.1.2
+      version: 1.1.2
+    '@types/js-yaml':
+      specifier: 4.0.5
+      version: 4.0.5
+    '@types/node':
+      specifier: 20.11.30
+      version: 20.11.30
+    '@types/semver':
+      specifier: 7.5.8
+      version: 7.5.8
+    brace-expansion:
+      specifier: 5.0.12
+      version: 5.0.12
+    commander:
+      specifier: 11.1.0
+      version: 11.1.0
+    eslint:
+      specifier: 10.2.0
+      version: 10.2.0
+    execa:
+      specifier: 5.1.1
+      version: 5.1.1
+    fast-glob:
+      specifier: 3.2.12
+      version: 3.2.12
+    fs-extra:
+      specifier: 11.1.1
+      version: 11.1.1
+    gradient-string:
+      specifier: 2.0.1
+      version: 2.0.1
+    jest:
+      specifier: 30.3.0
+      version: 30.3.0
+    js-yaml:
+      specifier: 4.3.2
+      version: 4.3.2
+    json5:
+      specifier: 2.2.3
+      version: 2.2.3
+    jsonc-parser:
+      specifier: 3.3.1
+      version: 3.3.1
+    ora:
+      specifier: 4.1.1
+      version: 4.1.1
+    picocolors:
+      specifier: 1.0.1
+      version: 1.0.1
+    semver:
+      specifier: 7.7.3
+      version: 7.7.3
+    tar:
+      specifier: 7.5.18
+      version: 7.5.18
+    tsdown:
+      specifier: 0.12.0
+      version: 0.12.0
+    tsx:
+      specifier: 4.22.4
+      version: 4.22.4
+    typescript:
+      specifier: npm:@typescript/typescript6@^6.0.2
+      version: 6.0.2
+    typescript-7:
+      specifier: npm:typescript@7.1.2
+      version: 7.1.2
+    update-check:
+      specifier: 1.5.4
+      version: 1.5.4
+
 overrides:
   cross-spawn: 7.1.2
   esbuild: 0.28.1
@@ -216,10 +306,10 @@ importers:
         version: 11.11.4(@types/react@19.2.13)(immer@11.1.3)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
       shiki:
         specifier: ^3.22.0
-        version: 3.22.0
+        version: 3.23.0
       tailwind-merge:
         specifier: ^3.4.0
-        version: 3.4.0
+        version: 3.5.0
       vscode-jsonrpc:
         specifier: ^8.2.1
         version: 8.2.1
@@ -259,7 +349,7 @@ importers:
         version: 4.0.4
       postcss:
         specifier: ^8.5.10
-        version: 8.5.19
+        version: 8.5.33
       tailwindcss:
         specifier: ^4.1.17
         version: 4.1.18
@@ -325,29 +415,29 @@ importers:
   packages/create-turbo:
     dependencies:
       '@inquirer/prompts':
-        specifier: ^7.10.1
-        version: 7.10.1(@types/node@18.17.4)
+        specifier: 'catalog:'
+        version: 7.10.1(@types/node@20.11.30)
       commander:
-        specifier: 11.0.0
-        version: 11.0.0
+        specifier: 'catalog:'
+        version: 11.1.0
       fs-extra:
-        specifier: 11.1.1
+        specifier: 'catalog:'
         version: 11.1.1
       jsonc-parser:
-        specifier: 3.3.1
+        specifier: 'catalog:'
         version: 3.3.1
       picocolors:
-        specifier: 1.0.1
+        specifier: 'catalog:'
         version: 1.0.1
       semver:
-        specifier: 7.7.3
+        specifier: 'catalog:'
         version: 7.7.3
       update-check:
-        specifier: 1.5.4
+        specifier: 'catalog:'
         version: 1.5.4
     devDependencies:
       '@jest/globals':
-        specifier: 30.3.0
+        specifier: 'catalog:'
         version: 30.3.0(supports-color@8.1.1)
       '@turbo/telemetry':
         specifier: workspace:*
@@ -365,25 +455,25 @@ importers:
         specifier: workspace:*
         version: link:../turbo-workspaces
       '@types/fs-extra':
-        specifier: 9.0.13
+        specifier: 'catalog:'
         version: 9.0.13
       '@types/node':
-        specifier: 18.17.4
-        version: 18.17.4
+        specifier: 'catalog:'
+        version: 20.11.30
       '@types/semver':
-        specifier: 7.3.12
-        version: 7.3.12
+        specifier: 'catalog:'
+        version: 7.5.8
       jest:
-        specifier: 30.3.0
-        version: 30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+        specifier: 'catalog:'
+        version: 30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       tsdown:
-        specifier: 0.12.0
+        specifier: 'catalog:'
         version: 0.12.0(@typescript/native-preview@7.0.0-dev.20260523.1)(@typescript/typescript6@6.0.2)(oxc-resolver@11.19.1(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2))(supports-color@8.1.1)
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
       typescript-7:
-        specifier: npm:typescript@7.1.2
+        specifier: 'catalog:'
         version: typescript@7.1.2
 
   packages/eslint-config-turbo:
@@ -396,25 +486,25 @@ importers:
         version: 2.8.3
     devDependencies:
       '@arethetypeswrong/cli':
-        specifier: 0.18.2
+        specifier: 'catalog:'
         version: 0.18.2
       '@eslint/core':
-        specifier: ^1.1.0
+        specifier: 'catalog:'
         version: 1.1.0
       '@turbo/tsconfig':
         specifier: workspace:*
         version: link:../tsconfig
       '@types/node':
-        specifier: 20.11.30
+        specifier: 'catalog:'
         version: 20.11.30
       bunchee:
         specifier: 6.9.4
         version: 6.9.4(@typescript/typescript6@6.0.2)
       eslint:
-        specifier: 10.2.0
+        specifier: 'catalog:'
         version: 10.2.0(jiti@2.7.0)
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
 
   packages/eslint-plugin-turbo:
@@ -423,17 +513,17 @@ importers:
         specifier: 16.0.3
         version: 16.0.3
       jsonc-parser:
-        specifier: 3.3.1
+        specifier: 'catalog:'
         version: 3.3.1
       turbo:
         specifier: '>2.0.0'
         version: 2.8.3
     devDependencies:
       '@eslint/core':
-        specifier: ^1.1.0
+        specifier: 'catalog:'
         version: 1.1.0
       '@jest/globals':
-        specifier: 30.3.0
+        specifier: 'catalog:'
         version: 30.3.0(supports-color@8.1.1)
       '@turbo/test-utils':
         specifier: workspace:*
@@ -451,25 +541,25 @@ importers:
         specifier: 1.0.8
         version: 1.0.8
       '@types/node':
-        specifier: 18.17.4
-        version: 18.17.4
+        specifier: 'catalog:'
+        version: 20.11.30
       eslint:
-        specifier: 10.2.0
+        specifier: 'catalog:'
         version: 10.2.0(jiti@2.7.0)
       jest:
-        specifier: 30.3.0
-        version: 30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+        specifier: 'catalog:'
+        version: 30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       json5:
-        specifier: 2.2.3
+        specifier: 'catalog:'
         version: 2.2.3
       tsdown:
-        specifier: 0.12.0
+        specifier: 'catalog:'
         version: 0.12.0(@typescript/native-preview@7.0.0-dev.20260523.1)(@typescript/typescript6@6.0.2)(oxc-resolver@11.19.1(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2))(supports-color@8.1.1)
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
       typescript-7:
-        specifier: npm:typescript@7.1.2
+        specifier: 'catalog:'
         version: typescript@7.1.2
 
   packages/tsconfig: {}
@@ -477,14 +567,14 @@ importers:
   packages/turbo-codemod:
     dependencies:
       '@inquirer/prompts':
-        specifier: ^7.10.1
-        version: 7.10.1(@types/node@18.17.4)
+        specifier: 'catalog:'
+        version: 7.10.1(@types/node@20.11.30)
       brace-expansion:
-        specifier: 5.0.12
+        specifier: 'catalog:'
         version: 5.0.12
       commander:
-        specifier: 9.5.0
-        version: 9.5.0
+        specifier: 'catalog:'
+        version: 11.1.0
       diff:
         specifier: 5.2.2
         version: 5.2.2
@@ -492,35 +582,35 @@ importers:
         specifier: 4.1.0
         version: 4.1.0
       fs-extra:
-        specifier: 10.1.0
-        version: 10.1.0
+        specifier: 'catalog:'
+        version: 11.1.1
       gradient-string:
-        specifier: 2.0.1
+        specifier: 'catalog:'
         version: 2.0.1
       is-git-clean:
         specifier: 1.1.0
         version: 1.1.0
       jsonc-parser:
-        specifier: 3.3.1
+        specifier: 'catalog:'
         version: 3.3.1
       ora:
-        specifier: 4.1.1
+        specifier: 'catalog:'
         version: 4.1.1
       picocolors:
-        specifier: 1.0.1
+        specifier: 'catalog:'
         version: 1.0.1
       semver:
-        specifier: 7.5.2
-        version: 7.5.2
+        specifier: 'catalog:'
+        version: 7.7.3
       update-check:
-        specifier: 1.5.4
+        specifier: 'catalog:'
         version: 1.5.4
       yaml:
         specifier: 2.8.3
         version: 2.8.3
     devDependencies:
       '@jest/globals':
-        specifier: 30.3.0
+        specifier: 'catalog:'
         version: 30.3.0(supports-color@8.1.1)
       '@turbo/test-utils':
         specifier: workspace:*
@@ -541,17 +631,17 @@ importers:
         specifier: 5.0.2
         version: 5.0.2
       '@types/fs-extra':
-        specifier: 9.0.13
+        specifier: 'catalog:'
         version: 9.0.13
       '@types/gradient-string':
-        specifier: 1.1.2
+        specifier: 'catalog:'
         version: 1.1.2
       '@types/node':
-        specifier: 18.17.4
-        version: 18.17.4
+        specifier: 'catalog:'
+        version: 20.11.30
       '@types/semver':
-        specifier: 7.3.12
-        version: 7.3.12
+        specifier: 'catalog:'
+        version: 7.5.8
       '@types/uuid':
         specifier: 9.0.0
         version: 9.0.0
@@ -559,35 +649,35 @@ importers:
         specifier: 4.2.2
         version: 4.2.2
       jest:
-        specifier: 30.3.0
-        version: 30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+        specifier: 'catalog:'
+        version: 30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       tsdown:
-        specifier: 0.12.0
+        specifier: 'catalog:'
         version: 0.12.0(@typescript/native-preview@7.0.0-dev.20260523.1)(@typescript/typescript6@6.0.2)(oxc-resolver@11.19.1(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2))(supports-color@8.1.1)
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
       typescript-7:
-        specifier: npm:typescript@7.1.2
+        specifier: 'catalog:'
         version: typescript@7.1.2
 
   packages/turbo-gen:
     dependencies:
       '@inquirer/prompts':
-        specifier: ^7.10.1
-        version: 7.10.1(@types/node@18.17.4)
+        specifier: 'catalog:'
+        version: 7.10.1(@types/node@20.11.30)
       esbuild:
         specifier: 0.28.1
         version: 0.28.1
       jsonc-parser:
-        specifier: 3.3.1
+        specifier: 'catalog:'
         version: 3.3.1
     devDependencies:
       '@arethetypeswrong/cli':
-        specifier: 0.18.2
+        specifier: 'catalog:'
         version: 0.18.2
       '@jest/globals':
-        specifier: 30.3.0
+        specifier: 'catalog:'
         version: 30.3.0(supports-color@8.1.1)
       '@turbo/test-utils':
         specifier: workspace:*
@@ -602,52 +692,52 @@ importers:
         specifier: workspace:*
         version: link:../turbo-workspaces
       '@types/fs-extra':
-        specifier: 9.0.13
+        specifier: 'catalog:'
         version: 9.0.13
       '@types/node':
-        specifier: 18.17.4
-        version: 18.17.4
+        specifier: 'catalog:'
+        version: 20.11.30
       '@types/validate-npm-package-name':
         specifier: 4.0.0
         version: 4.0.0
       brace-expansion:
-        specifier: 5.0.12
+        specifier: 'catalog:'
         version: 5.0.12
       commander:
-        specifier: 10.0.0
-        version: 10.0.0
+        specifier: 'catalog:'
+        version: 11.1.0
       fs-extra:
-        specifier: 10.1.0
-        version: 10.1.0
+        specifier: 'catalog:'
+        version: 11.1.1
       handlebars:
         specifier: 4.7.10
         version: 4.7.10
       jest:
-        specifier: 30.3.0
-        version: 30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+        specifier: 'catalog:'
+        version: 30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       minimatch:
         specifier: 9.0.7
         version: 9.0.7
       node-plop:
         specifier: 0.32.3
-        version: 0.32.3(@types/node@18.17.4)
+        version: 0.32.3(@types/node@20.11.30)
       picocolors:
-        specifier: 1.0.1
+        specifier: 'catalog:'
         version: 1.0.1
       proxy-agent:
         specifier: 8.0.2
         version: 8.0.2(supports-color@8.1.1)
       tsdown:
-        specifier: 0.12.0
+        specifier: 'catalog:'
         version: 0.12.0(@typescript/native-preview@7.0.0-dev.20260523.1)(@typescript/typescript6@6.0.2)(oxc-resolver@11.19.1(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2))(supports-color@8.1.1)
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
       typescript-7:
-        specifier: npm:typescript@7.1.2
+        specifier: 'catalog:'
         version: typescript@7.1.2
       update-check:
-        specifier: 1.5.4
+        specifier: 'catalog:'
         version: 1.5.4
       validate-npm-package-name:
         specifier: 5.0.0
@@ -656,11 +746,11 @@ importers:
   packages/turbo-ignore:
     dependencies:
       jsonc-parser:
-        specifier: 3.3.1
+        specifier: 'catalog:'
         version: 3.3.1
     devDependencies:
       '@jest/globals':
-        specifier: 30.3.0
+        specifier: 'catalog:'
         version: 30.3.0(supports-color@8.1.1)
       '@turbo/telemetry':
         specifier: workspace:*
@@ -678,56 +768,56 @@ importers:
         specifier: workspace:*
         version: link:../turbo-utils
       '@types/node':
-        specifier: 18.17.4
-        version: 18.17.4
+        specifier: 'catalog:'
+        version: 20.11.30
       commander:
-        specifier: 11.0.0
-        version: 11.0.0
+        specifier: 'catalog:'
+        version: 11.1.0
       jest:
-        specifier: 30.3.0
-        version: 30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+        specifier: 'catalog:'
+        version: 30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       tsdown:
-        specifier: 0.12.0
+        specifier: 'catalog:'
         version: 0.12.0(@typescript/native-preview@7.0.0-dev.20260523.1)(@typescript/typescript6@6.0.2)(oxc-resolver@11.19.1(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2))(supports-color@8.1.1)
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
       typescript-7:
-        specifier: npm:typescript@7.1.2
+        specifier: 'catalog:'
         version: typescript@7.1.2
 
   packages/turbo-releaser:
     dependencies:
       commander:
-        specifier: 11.0.0
-        version: 11.0.0
+        specifier: 'catalog:'
+        version: 11.1.0
       semver:
-        specifier: 7.5.2
-        version: 7.5.2
+        specifier: 'catalog:'
+        version: 7.7.3
       tar:
-        specifier: 8.0.2
-        version: 8.0.2
+        specifier: 'catalog:'
+        version: 7.5.18
     devDependencies:
       '@turbo/tsconfig':
         specifier: workspace:*
         version: link:../tsconfig
       '@types/node':
-        specifier: 20.11.30
+        specifier: 'catalog:'
         version: 20.11.30
       '@types/semver':
-        specifier: 7.3.12
-        version: 7.3.12
+        specifier: 'catalog:'
+        version: 7.5.8
       tsdown:
-        specifier: 0.12.0
+        specifier: 'catalog:'
         version: 0.12.0(@typescript/native-preview@7.0.0-dev.20260523.1)(@typescript/typescript6@6.0.2)(oxc-resolver@11.19.1(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2))(supports-color@8.1.1)
       tsx:
-        specifier: 4.21.0
-        version: 4.21.0
+        specifier: 'catalog:'
+        version: 4.22.4
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
       typescript-7:
-        specifier: npm:typescript@7.1.2
+        specifier: 'catalog:'
         version: typescript@7.1.2
 
   packages/turbo-repository:
@@ -736,28 +826,28 @@ importers:
         specifier: 3.8.6
         version: 3.8.6(@emnapi/core@1.9.2)(@emnapi/runtime@1.9.2)(@types/node@22.15.3)
       execa:
-        specifier: 8.0.1
-        version: 8.0.1
+        specifier: 'catalog:'
+        version: 5.1.1
       fs-extra:
-        specifier: 11.1.1
+        specifier: 'catalog:'
         version: 11.1.1
       prettier:
         specifier: 3.3.3
         version: 3.3.3
       tsx:
-        specifier: 4.21.0
-        version: 4.21.0
+        specifier: 'catalog:'
+        version: 4.22.4
 
   packages/turbo-telemetry:
     dependencies:
       commander:
         specifier: ^11.0.0
-        version: 11.0.0
+        version: 11.1.0
       got:
         specifier: 11.8.6
         version: 11.8.6
       picocolors:
-        specifier: 1.0.1
+        specifier: 'catalog:'
         version: 1.0.1
       zod:
         specifier: 4.6.7
@@ -776,60 +866,60 @@ importers:
         specifier: workspace:*
         version: link:../turbo-utils
       '@types/node':
-        specifier: 20.11.30
+        specifier: 'catalog:'
         version: 20.11.30
       dirs-next:
         specifier: 0.0.1-canary.1
         version: 0.0.1-canary.1
       tsx:
-        specifier: 4.21.0
-        version: 4.21.0
+        specifier: 'catalog:'
+        version: 4.22.4
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
       typescript-7:
-        specifier: npm:typescript@7.1.2
+        specifier: 'catalog:'
         version: typescript@7.1.2
 
   packages/turbo-test-utils:
     dependencies:
       fs-extra:
-        specifier: 11.1.1
+        specifier: 'catalog:'
         version: 11.1.1
       js-yaml:
-        specifier: 4.3.2
+        specifier: 'catalog:'
         version: 4.3.2
       json5:
-        specifier: 2.2.3
+        specifier: 'catalog:'
         version: 2.2.3
       ts-jest:
         specifier: 29.4.11
-        version: 29.4.11(@babel/core@7.29.7(supports-color@8.1.1))(@jest/transform@30.3.0(supports-color@8.1.1))(@jest/types@30.3.0)(@typescript/typescript6@6.0.2)(babel-jest@30.3.0(@babel/core@7.29.7(supports-color@8.1.1))(supports-color@8.1.1))(jest-util@30.3.0)(jest@30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2)))
+        version: 29.4.11(@babel/core@7.29.7(supports-color@8.1.1))(@jest/transform@30.3.0(supports-color@8.1.1))(@jest/types@30.3.0)(@typescript/typescript6@6.0.2)(babel-jest@30.3.0(@babel/core@7.29.7(supports-color@8.1.1))(supports-color@8.1.1))(jest-util@30.3.0)(jest@30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2)))
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
       typescript-7:
-        specifier: npm:typescript@7.1.2
+        specifier: 'catalog:'
         version: typescript@7.1.2
     devDependencies:
       '@jest/globals':
-        specifier: 30.3.0
+        specifier: 'catalog:'
         version: 30.3.0(supports-color@8.1.1)
       '@turbo/tsconfig':
         specifier: workspace:*
         version: link:../tsconfig
       '@types/fs-extra':
-        specifier: 9.0.13
+        specifier: 'catalog:'
         version: 9.0.13
       '@types/js-yaml':
-        specifier: 4.0.5
+        specifier: 'catalog:'
         version: 4.0.5
       '@types/node':
-        specifier: 18.17.4
-        version: 18.17.4
+        specifier: 'catalog:'
+        version: 20.11.30
       jest:
-        specifier: 30.3.0
-        version: 30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+        specifier: 'catalog:'
+        version: 30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       jest-mock:
         specifier: 30.2.0
         version: 30.2.0
@@ -837,41 +927,41 @@ importers:
   packages/turbo-types:
     devDependencies:
       '@arethetypeswrong/cli':
-        specifier: 0.18.2
+        specifier: 'catalog:'
         version: 0.18.2
       '@turbo/tsconfig':
         specifier: workspace:*
         version: link:../tsconfig
       '@types/node':
-        specifier: 20.11.30
+        specifier: 'catalog:'
         version: 20.11.30
       ts-json-schema-generator:
         specifier: 2.5.0
         version: 2.5.0
       tsx:
-        specifier: 4.21.0
-        version: 4.21.0
+        specifier: 'catalog:'
+        version: 4.22.4
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
       typescript-7:
-        specifier: npm:typescript@7.1.2
+        specifier: 'catalog:'
         version: typescript@7.1.2
 
   packages/turbo-utils:
     dependencies:
       jsonc-parser:
-        specifier: 3.3.1
+        specifier: 'catalog:'
         version: 3.3.1
       undici:
         specifier: ^6.29.1
         version: 6.29.1
     devDependencies:
       '@arethetypeswrong/cli':
-        specifier: 0.18.2
+        specifier: 'catalog:'
         version: 0.18.2
       '@jest/globals':
-        specifier: 30.3.0
+        specifier: 'catalog:'
         version: 30.3.0(supports-color@8.1.1)
       '@manypkg/find-root':
         specifier: 1.1.0
@@ -889,61 +979,61 @@ importers:
         specifier: 1.4.5
         version: 1.4.5
       '@types/fs-extra':
-        specifier: 9.0.13
+        specifier: 'catalog:'
         version: 9.0.13
       '@types/gradient-string':
-        specifier: 1.1.2
+        specifier: 'catalog:'
         version: 1.1.2
       '@types/js-yaml':
-        specifier: 4.0.5
+        specifier: 'catalog:'
         version: 4.0.5
       '@types/node':
-        specifier: 18.17.4
-        version: 18.17.4
+        specifier: 'catalog:'
+        version: 20.11.30
       async-retry:
         specifier: 1.3.3
         version: 1.3.3
       execa:
-        specifier: 5.1.1
+        specifier: 'catalog:'
         version: 5.1.1
       fast-glob:
-        specifier: 3.2.12
+        specifier: 'catalog:'
         version: 3.2.12
       fs-extra:
-        specifier: 11.1.1
+        specifier: 'catalog:'
         version: 11.1.1
       gradient-string:
-        specifier: 2.0.1
+        specifier: 'catalog:'
         version: 2.0.1
       jest:
-        specifier: 30.3.0
-        version: 30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+        specifier: 'catalog:'
+        version: 30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       js-yaml:
-        specifier: 4.3.2
+        specifier: 'catalog:'
         version: 4.3.2
       ora:
-        specifier: 4.1.1
+        specifier: 'catalog:'
         version: 4.1.1
       picocolors:
-        specifier: 1.0.1
+        specifier: 'catalog:'
         version: 1.0.1
       tar:
-        specifier: 7.5.18
+        specifier: 'catalog:'
         version: 7.5.18
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
       typescript-7:
-        specifier: npm:typescript@7.1.2
+        specifier: 'catalog:'
         version: typescript@7.1.2
       update-check:
-        specifier: 1.5.4
+        specifier: 'catalog:'
         version: 1.5.4
 
   packages/turbo-vsc:
     dependencies:
       brace-expansion:
-        specifier: 5.0.12
+        specifier: 'catalog:'
         version: 5.0.12
       vscode-languageclient:
         specifier: 9.0.1
@@ -953,8 +1043,8 @@ importers:
         specifier: workspace:*
         version: link:../tsconfig
       '@types/node':
-        specifier: 20.10.8
-        version: 20.10.8
+        specifier: 'catalog:'
+        version: 20.11.30
       '@types/vscode':
         specifier: 1.84.2
         version: 1.84.2
@@ -965,50 +1055,50 @@ importers:
         specifier: 0.28.1
         version: 0.28.1
       tsx:
-        specifier: 4.22.4
+        specifier: 'catalog:'
         version: 4.22.4
 
   packages/turbo-workspaces:
     dependencies:
       '@inquirer/prompts':
-        specifier: ^7.10.1
-        version: 7.10.1(@types/node@18.17.4)
+        specifier: 'catalog:'
+        version: 7.10.1(@types/node@20.11.30)
       commander:
-        specifier: 10.0.0
-        version: 10.0.0
+        specifier: 'catalog:'
+        version: 11.1.0
       execa:
-        specifier: 5.1.1
+        specifier: 'catalog:'
         version: 5.1.1
       fast-glob:
-        specifier: 3.2.12
+        specifier: 'catalog:'
         version: 3.2.12
       fs-extra:
-        specifier: 10.1.0
-        version: 10.1.0
+        specifier: 'catalog:'
+        version: 11.1.1
       gradient-string:
-        specifier: 2.0.1
+        specifier: 'catalog:'
         version: 2.0.1
       js-yaml:
-        specifier: 4.3.2
+        specifier: 'catalog:'
         version: 4.3.2
       jsonc-parser:
-        specifier: 3.3.1
+        specifier: 'catalog:'
         version: 3.3.1
       ora:
-        specifier: 4.1.1
+        specifier: 'catalog:'
         version: 4.1.1
       picocolors:
-        specifier: 1.0.1
+        specifier: 'catalog:'
         version: 1.0.1
       semver:
-        specifier: 7.6.2
-        version: 7.6.2
+        specifier: 'catalog:'
+        version: 7.7.3
       update-check:
-        specifier: 1.5.4
+        specifier: 'catalog:'
         version: 1.5.4
     devDependencies:
       '@jest/globals':
-        specifier: 30.3.0
+        specifier: 'catalog:'
         version: 30.3.0(supports-color@8.1.1)
       '@turbo/test-utils':
         specifier: workspace:*
@@ -1020,31 +1110,31 @@ importers:
         specifier: workspace:*
         version: link:../turbo-utils
       '@types/fs-extra':
-        specifier: 9.0.13
+        specifier: 'catalog:'
         version: 9.0.13
       '@types/gradient-string':
-        specifier: 1.1.2
+        specifier: 'catalog:'
         version: 1.1.2
       '@types/js-yaml':
-        specifier: 4.0.5
+        specifier: 'catalog:'
         version: 4.0.5
       '@types/node':
-        specifier: 18.17.4
-        version: 18.17.4
+        specifier: 'catalog:'
+        version: 20.11.30
       '@types/semver':
-        specifier: 7.5.8
+        specifier: 'catalog:'
         version: 7.5.8
       jest:
-        specifier: 30.3.0
-        version: 30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+        specifier: 'catalog:'
+        version: 30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       tsdown:
-        specifier: 0.12.0
+        specifier: 'catalog:'
         version: 0.12.0(@typescript/native-preview@7.0.0-dev.20260523.1)(@typescript/typescript6@6.0.2)(oxc-resolver@11.19.1(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2))(supports-color@8.1.1)
       typescript:
-        specifier: npm:@typescript/typescript6@^6.0.2
+        specifier: 'catalog:'
         version: '@typescript/typescript6@6.0.2'
       typescript-7:
-        specifier: npm:typescript@7.1.2
+        specifier: 'catalog:'
         version: typescript@7.1.2
 
 packages:
@@ -5190,26 +5280,17 @@ packages:
   '@shikijs/engine-javascript@3.19.0':
     resolution: {integrity: sha512-ZfWJNm2VMhKkQIKT9qXbs76RRcT0SF/CAvEz0+RkpUDAoDaCx0uFdCGzSRiD9gSlhm6AHkjdieOBJMaO2eC1rQ==}
 
-  '@shikijs/engine-javascript@3.22.0':
-    resolution: {integrity: sha512-jdKhfgW9CRtj3Tor0L7+yPwdG3CgP7W+ZEqSsojrMzCjD1e0IxIbwUMDDpYlVBlC08TACg4puwFGkZfLS+56Tw==}
-
   '@shikijs/engine-javascript@3.23.0':
     resolution: {integrity: sha512-aHt9eiGFobmWR5uqJUViySI1bHMqrAgamWE1TYSUoftkAeCCAiGawPMwM+VCadylQtF4V3VNOZ5LmfItH5f3yA==}
 
   '@shikijs/engine-oniguruma@3.19.0':
     resolution: {integrity: sha512-1hRxtYIJfJSZeM5ivbUXv9hcJP3PWRo5prG/V2sWwiubUKTa+7P62d2qxCW8jiVFX4pgRHhnHNp+qeR7Xl+6kg==}
 
-  '@shikijs/engine-oniguruma@3.22.0':
-    resolution: {integrity: sha512-DyXsOG0vGtNtl7ygvabHd7Mt5EY8gCNqR9Y7Lpbbd/PbJvgWrqaKzH1JW6H6qFkuUa8aCxoiYVv8/YfFljiQxA==}
-
   '@shikijs/engine-oniguruma@3.23.0':
     resolution: {integrity: sha512-1nWINwKXxKKLqPibT5f4pAFLej9oZzQTsby8942OTlsJzOBZ0MWKiwzMsd+jhzu8YPCHAswGnnN1YtQfirL35g==}
 
   '@shikijs/langs@3.19.0':
     resolution: {integrity: sha512-dBMFzzg1QiXqCVQ5ONc0z2ebyoi5BKz+MtfByLm0o5/nbUu3Iz8uaTCa5uzGiscQKm7lVShfZHU1+OG3t5hgwg==}
-
-  '@shikijs/langs@3.22.0':
-    resolution: {integrity: sha512-x/42TfhWmp6H00T6uwVrdTJGKgNdFbrEdhaDwSR5fd5zhQ1Q46bHq9EO61SCEWJR0HY7z2HNDMaBZp8JRmKiIA==}
 
   '@shikijs/langs@3.23.0':
     resolution: {integrity: sha512-2Ep4W3Re5aB1/62RSYQInK9mM3HsLeB91cHqznAJMuylqjzNVAVCMnNWRHFtcNHXsoNRayP9z1qj4Sq3nMqYXg==}
@@ -5222,9 +5303,6 @@ packages:
 
   '@shikijs/themes@3.19.0':
     resolution: {integrity: sha512-H36qw+oh91Y0s6OlFfdSuQ0Ld+5CgB/VE6gNPK+Hk4VRbVG/XQgkjnt4KzfnnoO6tZPtKJKHPjwebOCfjd6F8A==}
-
-  '@shikijs/themes@3.22.0':
-    resolution: {integrity: sha512-o+tlOKqsr6FE4+mYJG08tfCFDS+3CG20HbldXeVoyP+cYSUxDhrFf3GPjE60U55iOkkjbpY2uC3It/eeja35/g==}
 
   '@shikijs/themes@3.23.0':
     resolution: {integrity: sha512-5qySYa1ZgAT18HR/ypENL9cUSGOeI2x+4IvYJu4JgVJdizn6kG4ia5Q1jDEOi7gTbN4RbuYtmHh0W3eccOrjMA==}
@@ -5810,12 +5888,6 @@ packages:
   '@types/node@12.20.55':
     resolution: {integrity: sha512-J8xLz7q2OFulZ2cyGTLE1TbbZcjpno7FaN6zdJNrgAdrJ+DZzh/uFR6YrTb4C+nXakvud8Q4+rbhoIWlYQbUFQ==}
 
-  '@types/node@18.17.4':
-    resolution: {integrity: sha512-ATL4WLgr7/W40+Sp1WnNTSKbgVn6Pvhc/2RHAdt8fl6NsQyp4oPCi2eKcGOvA494bwf1K/W6nGgZ9TwDqvpjdw==}
-
-  '@types/node@20.10.8':
-    resolution: {integrity: sha512-f8nQs3cLxbAFc00vEU59yf9UyGUftkPaLGfvbVOIDdx2i1b8epBqj2aNGyP19fiyXWvlmZ7qC1XLjAzw/OKIeA==}
-
   '@types/node@20.11.30':
     resolution: {integrity: sha512-dHM6ZxwlmuZaRmUPfv1p+KrdD1Dci04FbdEm/9wEMouFqxYoFl5aMkt0VMAUtYRQDyYvD41WJLukhq/ha3YuTw==}
 
@@ -5853,9 +5925,6 @@ packages:
 
   '@types/sarif@2.1.7':
     resolution: {integrity: sha512-kRz0VEkJqWLf1LLVN4pT1cg1Z9wAuvI6L97V3m2f5B76Tg8d413ddvLBPTEHAZJlnn4XSvu0FkZtViCQGVyrXQ==}
-
-  '@types/semver@7.3.12':
-    resolution: {integrity: sha512-WwA1MW0++RfXmCr12xeYOOC5baSC9mSb0ZqCquFzKhcoF4TvHu5MKOuXsncgZcpVFhB1pXd5hZmM0ryAoCp12A==}
 
   '@types/semver@7.5.8':
     resolution: {integrity: sha512-I8EUhyrgfLrcTkzV3TSsGyl1tSuPrEDzr0yd5m90UgNxQkyDXULk3b6MlQqTCpZpNtWe1K0hzclnZkTcLBe2UQ==}
@@ -6908,17 +6977,9 @@ packages:
   comma-separated-tokens@2.0.3:
     resolution: {integrity: sha512-Fu4hJdvzeylCfQPp9SGWidpzrMs7tTrlu6Vb8XGaRGck8QSNZJJp538Wrb60Lax4fPwR64ViY468OIUTbRlGZg==}
 
-  commander@10.0.0:
-    resolution: {integrity: sha512-zS5PnTI22FIRM6ylNW8G4Ap0IEOyk62fhLSD0+uHRT9McRCLGpkVNvao4bjimpK/GShynyQkFFxHhwMcETmduA==}
-    engines: {node: '>=14'}
-
   commander@10.0.1:
     resolution: {integrity: sha512-y4Mg2tXshplEbSGzx7amzPwKKOCGuoSRP/CjEdwwk0FOGlUbq6lKuoyDZTNZkmxHdJtp54hdfY/JUrdL7Xfdug==}
     engines: {node: '>=14'}
-
-  commander@11.0.0:
-    resolution: {integrity: sha512-9HMlXtt/BNoYr8ooyjjNRdIilOTkVJXB+GhxMTtOKwk0R4j4lS4NpjuqmRxroBfnfTSHQIHQB7wryHhXarNjmQ==}
-    engines: {node: '>=16'}
 
   commander@11.1.0:
     resolution: {integrity: sha512-yPVavfyCcRhmorC7rWlkHn15b4wDVgVmBA7kV4QVBsF7kv/9TKJAbAXVTxvTnwP8HHKjRCJDClKbciiYS7p0DQ==}
@@ -6939,10 +7000,6 @@ packages:
   commander@8.3.0:
     resolution: {integrity: sha512-OkTL9umf+He2DZkUq8f8J9of7yL6RJKI24dVITBmNfZBmri9zYZQrKkuXiKhyfPSu8tUhnVBB1iKXevvnlR4Ww==}
     engines: {node: '>= 12'}
-
-  commander@9.5.0:
-    resolution: {integrity: sha512-KRs7WVDKg86PWiuAqhDrAQnTXZKraVcCc6vFdL14qrZ/DcWwuRo7VoiYXalXO7S5GKpqYiVEwCbgFDfxNHKJBQ==}
-    engines: {node: ^12.20.0 || >=14}
 
   commondir@1.0.1:
     resolution: {integrity: sha512-W9pAhw0ja1Edb5GVdIF1mjZw/ASI0AlShXM83UUGe2DVr5TdAPEA1OA8m/g8zWp9x6On7gqufY+FatDbC3MDQg==}
@@ -7307,6 +7364,7 @@ packages:
   dts-resolver@2.1.3:
     resolution: {integrity: sha512-bihc7jPC90VrosXNzK0LTE2cuLP6jr0Ro8jk+kMugHReJVLIpHz/xadeq3MhuwyO4TD4OA3L1Q8pBBFRc08Tsw==}
     engines: {node: '>=20.19.0'}
+    deprecated: 'Deprecated: oxc-resolver now has a built-in .d.ts resolver. Use ResolverFactory#resolveDtsSync from oxc-resolver >= 11.25.0 instead. See https://github.com/sxzz/dts-resolver#migration'
     peerDependencies:
       oxc-resolver: '>=11.0.0'
     peerDependenciesMeta:
@@ -7542,10 +7600,6 @@ packages:
     resolution: {integrity: sha512-8uSpZZocAZRBAPIEINJj3Lo9HyGitllczc27Eh5YYojjMFMn8yHMDMaUHE2Jqfq05D/wucwI4JGURyXt1vchyg==}
     engines: {node: '>=10'}
 
-  execa@8.0.1:
-    resolution: {integrity: sha512-VyhnebXciFV2DESc+p6B+y0LjSm0krU4OgJN44qFAhBY0TJ+1V61tYD2+wHusZ6F9n5K+vl8k0sTy7PEfV4qpg==}
-    engines: {node: '>=16.17'}
-
   exit-x@0.2.2:
     resolution: {integrity: sha512-+I6B/IkJc1o/2tiURyz/ivu/O0nKNEArIUB5O7zBrlDVJr22SCLH3xTeEry428LvFhRzIA1g8izguxJ/gbNcVQ==}
     engines: {node: '>= 0.8.0'}
@@ -7675,10 +7729,6 @@ packages:
 
   fs-constants@1.0.0:
     resolution: {integrity: sha512-y6OAwoSIf7FyjMIv94u+b5rdheZEjzR63GTyZJm5qh4Bi+2YgwLCcI/fPFZkL5PSixOt6ZNKm+w+Hfp/Bciwow==}
-
-  fs-extra@10.1.0:
-    resolution: {integrity: sha512-oRXApq54ETRj4eMiFzGnHWGy+zo5raudjuxN0b8H7s/RU2oW0Wvsx9O0ACRN/kRq9E8Vu/ReskGB5o3ji+FzHQ==}
-    engines: {node: '>=12'}
 
   fs-extra@11.1.1:
     resolution: {integrity: sha512-MGIE4HOvQCeUCzmlHs0vXpih4ysz4wg9qiSAu6cd42lVwPbTM1TjV7RusoyQqMmk/95gdQZX72u+YW+c3eEpFQ==}
@@ -7837,10 +7887,6 @@ packages:
     resolution: {integrity: sha512-ts6Wi+2j3jQjqi70w5AlN8DFnkSwC+MqmxEzdEALB2qXZYV3X/b1CTfgPLGJNMeAWxdPfU8FO1ms3NUfaHCPYg==}
     engines: {node: '>=10'}
 
-  get-stream@8.0.1:
-    resolution: {integrity: sha512-VaUJspBffn/LMCJVoMvSAdmscJyS1auj5Zulnn5UoYcY531UWmdwhRWkcGKnGU93m5HSXP9LP2usOryrBtQowA==}
-    engines: {node: '>=16'}
-
   get-tsconfig@4.13.6:
     resolution: {integrity: sha512-shZT/QMiSHc/YBLxxOkMtgSid5HFoauqCE3/exfsEcwg1WkeqjG+V40yBbBrsD+jW2HDXcs28xOfcbm2jI8Ddw==}
 
@@ -7879,6 +7925,7 @@ packages:
   glob@13.0.6:
     resolution: {integrity: sha512-Wjlyrolmm8uDpm/ogGyXZXb1Z+Ca2B8NbJwqBVg0axK9GbBeoS7yGV6vjXnYdGm6X53iehEuxxbyiKp8QmN4Vw==}
     engines: {node: 18 || 20 || >=22}
+    deprecated: Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me
 
   glob@7.2.3:
     resolution: {integrity: sha512-nFR0zLpU2YCaRxwoCJvL6UvCH2JFyFVIvwTLsIf21AuHlMskA1hhTdk+LlYJtOlYt9v6dvszD2BGRqBL+iQK9Q==}
@@ -8038,10 +8085,6 @@ packages:
   human-signals@2.1.0:
     resolution: {integrity: sha512-B4FFZ6q/T2jhhksgkbEW3HBvWIfDW85snkQgawt07S7J5QXTk6BkNV+0yAeZrM5QpMAdYlocGoljn0sJ/WQkFw==}
     engines: {node: '>=10.17.0'}
-
-  human-signals@5.0.0:
-    resolution: {integrity: sha512-AXcZb6vzzrFAUE61HnN4mpLqd/cSIwNQjtNWR0euPm6y0iqx3G4gOXaIDdtdDwZmhwe82LA6+zinmW4UBWVePQ==}
-    engines: {node: '>=16.17.0'}
 
   husky@8.0.3:
     resolution: {integrity: sha512-+dQSyqPh4x1hlO1swXBiNb2HzTDN1I2IGLQx1GrBuiqFJfoMrnZWwVmatvSiO+Iz8fBUnf+lekwNo4c2LlXItg==}
@@ -8220,10 +8263,6 @@ packages:
   is-stream@2.0.1:
     resolution: {integrity: sha512-hFoiJiTl63nn+kstHGBtewWSKnQLpyb155KHheA1l39uvtO9nWIop1p3udqPcUd/xbF1VLMO4n7OI6p7RbngDg==}
     engines: {node: '>=8'}
-
-  is-stream@3.0.0:
-    resolution: {integrity: sha512-LnQR4bZ9IADDRSkvpqMGvt/tEJWclzklNgSw48V5EAaAeDd6qGvN8ei6k5p0tvxSR171VmGyHuTiAOfxAbr8kA==}
-    engines: {node: ^12.20.0 || ^14.13.1 || >=16.0.0}
 
   is-unicode-supported@0.1.0:
     resolution: {integrity: sha512-knxG2q4UC3u8stRGyAVJCOdxFmv5DZiRcdlIaAQXAbSfJya+OhopNotLQrstBhququ4ZpuKbDc/8S6mgXgPFPw==}
@@ -8749,6 +8788,7 @@ packages:
   marked-terminal@7.3.0:
     resolution: {integrity: sha512-t4rBvPsHc57uE/2nJOLmMbZCQ4tgAccAED3ngXQqW6g+TxA488JzJ+FK3lQkzBQOI1mRV/r/Kq+1ZlJ4D0owQw==}
     engines: {node: '>=16.0.0'}
+    deprecated: Contains a bug, please upgrade to 7.3.1
     peerDependencies:
       marked: '>=1 <16'
 
@@ -9035,10 +9075,6 @@ packages:
     resolution: {integrity: sha512-OqbOk5oEQeAZ8WXWydlu9HJjz9WVdEIvamMCcXmuqUYjTknH/sqsWvhQ3vgwKFRR1HpjvNBKQ37nbJgYzGqGcg==}
     engines: {node: '>=6'}
 
-  mimic-fn@4.0.0:
-    resolution: {integrity: sha512-vqiC06CuhBTUdZH+RYl8sFrL096vA45Ok5ISO6sE/Mr1jRbGH4Csnhi8f3wKVl7x8mO4Au7Ir9D3Oyv1VYMFJw==}
-    engines: {node: '>=12'}
-
   mimic-function@5.0.1:
     resolution: {integrity: sha512-VP79XUPxV2CigYP3jWwAUFSku2aKqBH7uTAapFWCBqutsbmDo96KY5o8uh6U+/YSIn5OxJnXp73beVkpqMIGhA==}
     engines: {node: '>=18'}
@@ -9225,10 +9261,6 @@ packages:
     resolution: {integrity: sha512-S48WzZW777zhNIrn7gxOlISNAqi9ZC/uQFnRdbeIHhZhCA6UqpkOT8T1G7BvfdgP4Er8gF4sUbaS0i7QvIfCWw==}
     engines: {node: '>=8'}
 
-  npm-run-path@5.3.0:
-    resolution: {integrity: sha512-ppwTtiJZq0O/ai0z7yfudtBpWIoxM8yE6nHi1X47eFR2EWORqfbu6CnPlNsjeN683eT0qG6H/Pyf9fCcvjnnnQ==}
-    engines: {node: ^12.20.0 || ^14.13.1 || >=16.0.0}
-
   npm-to-yarn@3.0.1:
     resolution: {integrity: sha512-tt6PvKu4WyzPwWUzy/hvPFqn+uwXO0K1ZHka8az3NnrhWJDmSqI8ncWq0fkL0k/lmmi5tAC11FXwXuh0rFbt1A==}
     engines: {node: ^12.22.0 || ^14.17.0 || >=16.0.0}
@@ -9259,10 +9291,6 @@ packages:
   onetime@5.1.2:
     resolution: {integrity: sha512-kbpaSSGJTWdAY5KPVeMOKXSrPtr8C8C7wodJbcsd51jRnmD+GZu8Y0VoU6Dm5Z4vWr0Ig/1NKuWRKf7j5aaYSg==}
     engines: {node: '>=6'}
-
-  onetime@6.0.0:
-    resolution: {integrity: sha512-1FlR+gjXK7X+AsAHso35MnyN5KqGwJRi/31ft6x0M194ht7S+rWAvd7PHss9xSKMzE0asv1pyIHaJYq+BbacAQ==}
-    engines: {node: '>=12'}
 
   onetime@7.0.0:
     resolution: {integrity: sha512-VXJjc87FScF88uafS3JllDgvAm+c/Slfz06lorj2uAY34rlUu0Nt+v8wreiImcrgAjjIHp1rXpTDlLOGw29WwQ==}
@@ -9428,10 +9456,6 @@ packages:
     resolution: {integrity: sha512-ojmeN0qd+y0jszEtoY48r0Peq5dwMEkIlCOu6Q5f41lfkswXuKtYrhgoTpLnyIcHm24Uhqx+5Tqm2InSwLhE6Q==}
     engines: {node: '>=8'}
 
-  path-key@4.0.0:
-    resolution: {integrity: sha512-haREypq7xkM7ErfgIyA0z+Bj4AGKlMSdlQE2jvJo6huWD1EdkKYV+G/T4nq0YEF2vgTT8kqMFKo1uHn950r4SQ==}
-    engines: {node: '>=12'}
-
   path-parse@1.0.7:
     resolution: {integrity: sha512-LDJzPVEEEPR+y48z93A0Ed0yXb8pAByGWo/k5YYdYgpY2/2EsOsksJrq7lOHxryrVOn1ejG6oAp8ahvOIQD8sw==}
 
@@ -9517,10 +9541,6 @@ packages:
   postcss-selector-parser@7.1.1:
     resolution: {integrity: sha512-orRsuYpJVw8LdAwqqLykBj9ecS5/cRHlI5+nvTo8LcCKmzDmqVORXtOIYEEQuL9D4BxtA1lm5isAqzQZCoQ6Eg==}
     engines: {node: '>=4'}
-
-  postcss@8.5.19:
-    resolution: {integrity: sha512-Mz8SaolMd8nB+G13WkORcxQKHZ/NE4xXevtkJHVuG+guo9/wYKlIMTKAqGdEmYOXR2ijPjTYNHssizdaVSUNdQ==}
-    engines: {node: ^10 || ^12 || >=14}
 
   postcss@8.5.23:
     resolution: {integrity: sha512-g50586zr4bZmwFiTlflMu8E0bDTb5I5gertgwAKmsdUlTQIhZtunzUlD1WSzwcVWPoAVpsrA6vlfCD7oXvRwgg==}
@@ -10009,11 +10029,6 @@ packages:
     engines: {node: '>=10'}
     hasBin: true
 
-  semver@7.6.2:
-    resolution: {integrity: sha512-FNAIBWCx9qcRhoHcgcJ0gvU7SN1lYU2ZXuSfl04bSC5OpvDHFyJCjdNHomPXxjQlCBU67YW64PzY7/VIEH7F2w==}
-    engines: {node: '>=10'}
-    hasBin: true
-
   semver@7.7.3:
     resolution: {integrity: sha512-SdsKMrI9TdgjdweUSR9MweHA4EJ8YxHn8DFaDisvhVlUOe4BF1tLD7GAj0lIqWVl+dPb/rExr0Btby5loQm20Q==}
     engines: {node: '>=10'}
@@ -10048,9 +10063,6 @@ packages:
 
   shiki@3.19.0:
     resolution: {integrity: sha512-77VJr3OR/VUZzPiStyRhADmO2jApMM0V2b1qf0RpfWya8Zr1PeZev5AEpPGAAKWdiYUtcZGBE4F5QvJml1PvWA==}
-
-  shiki@3.22.0:
-    resolution: {integrity: sha512-LBnhsoYEe0Eou4e1VgJACes+O6S6QC0w71fCSp5Oya79inkwkm15gQ1UF6VtQ8j/taMDh79hAB49WUk8ALQW3g==}
 
   shiki@3.23.0:
     resolution: {integrity: sha512-55Dj73uq9ZXL5zyeRPzHQsK7Nbyt6Y10k5s7OjuFZGMhpp4r/rsLBH0o/0fstIzX1Lep9VxefWljK/SKCzygIA==}
@@ -10237,10 +10249,6 @@ packages:
     resolution: {integrity: sha512-BrpvfNAE3dcvq7ll3xVumzjKjZQ5tI1sEUIKr3Uoks0XUl45St3FlatVqef9prk4jRDzhW6WZg+3bk93y6pLjA==}
     engines: {node: '>=6'}
 
-  strip-final-newline@3.0.0:
-    resolution: {integrity: sha512-dOESqjYr96iWYylGObzd39EuNTa5VJxyvVAEm5Jnh7KGo75V43Hk1odPQkNDyXNmUR6k+gEiDVXnjB8HJ3crXw==}
-    engines: {node: '>=12'}
-
   strip-json-comments@2.0.1:
     resolution: {integrity: sha512-4gB8na07fecVVkOI6Rs4e7T6NOTki5EmL7TUduTs6bu3EdnSycntVJ4re8kgZA+wx9IueI2Y11bfbgwtzuE0KQ==}
     engines: {node: '>=0.10.0'}
@@ -10313,9 +10321,6 @@ packages:
     resolution: {integrity: sha512-9kY+CygyYM6j02t5YFHbNz2FN5QmYGv9zAjVp4lCDjlCw7amdckXlEt/bjMhUIfj4ThGRE4gCUH5+yGnNuPo5A==}
     engines: {node: '>=10.0.0'}
 
-  tailwind-merge@3.4.0:
-    resolution: {integrity: sha512-uSaO4gnW+b3Y2aWoWfFpX62vn2sR3skfhbjsEnaBI81WD1wBLlHZe5sWf0AqjksNdYTbGBEd0UasQMT3SNV15g==}
-
   tailwind-merge@3.5.0:
     resolution: {integrity: sha512-I8K9wewnVDkL1NTGoqWmVEIlUcB9gFriAEkXkfCjX5ib8ezGxtR3xD7iZIxrfArjEsH7F1CHD4RFUtxefdqV/A==}
 
@@ -10336,10 +10341,6 @@ packages:
   tar@7.5.18:
     resolution: {integrity: sha512-PwA+nJl+AzsS9hRqtNRRq8/kTdNPoOLEPXpz9WBaErNm4+TFedJyQFJLITWdsmIBnwNS/TwXf1NV5Ak1KITc8g==}
     engines: {node: '>=18'}
-
-  tar@8.0.2:
-    resolution: {integrity: sha512-1keL/dBVXwzliTinVjILeV/qZ2K3NNVFpg4JM1h3REOUJFamSLZmzVbCJXS6mF91//NwSaCbQ0gqmNwzE+ExCA==}
-    engines: {node: '>=22'}
 
   terminal-link@4.0.0:
     resolution: {integrity: sha512-lk+vH+MccxNqgVqSnkMVKx4VLJfnLjDBGzH16JVZjKE2DoxP57s6/vt6JmXV5I3jBcfGrxNrYtC+mPtU7WJztA==}
@@ -10544,6 +10545,7 @@ packages:
 
   tw-animate-css@1.4.0:
     resolution: {integrity: sha512-7bziOlRqH0hJx80h/3mbicLW7o8qLsH5+RaLR2t+OHM3D0JlWGODQKQ4cxbK7WlvmUxpcj6Kgu6EKqjrGFe3QQ==}
+    deprecated: Versions prior to 1.5.0 are no longer maintained. Please update to version 1.5.0+
 
   twitch-video-element@0.1.6:
     resolution: {integrity: sha512-X7l8gy+DEFKJ/EztUwaVnAYwQN9fUJxPkOVJj2sE62sGvGU4DNLyvmOsmVulM+8Plc5dMg6hYIMNRAPaH+39Uw==}
@@ -11908,15 +11910,15 @@ snapshots:
 
   '@inquirer/ansi@2.0.7': {}
 
-  '@inquirer/checkbox@4.3.2(@types/node@18.17.4)':
+  '@inquirer/checkbox@4.3.2(@types/node@20.11.30)':
     dependencies:
       '@inquirer/ansi': 1.0.2
-      '@inquirer/core': 10.3.2(@types/node@18.17.4)
+      '@inquirer/core': 10.3.2(@types/node@20.11.30)
       '@inquirer/figures': 1.0.15
-      '@inquirer/type': 3.0.10(@types/node@18.17.4)
+      '@inquirer/type': 3.0.10(@types/node@20.11.30)
       yoctocolors-cjs: 2.1.3
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/checkbox@5.2.3(@types/node@22.15.3)':
     dependencies:
@@ -11927,12 +11929,12 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/confirm@5.1.21(@types/node@18.17.4)':
+  '@inquirer/confirm@5.1.21(@types/node@20.11.30)':
     dependencies:
-      '@inquirer/core': 10.3.2(@types/node@18.17.4)
-      '@inquirer/type': 3.0.10(@types/node@18.17.4)
+      '@inquirer/core': 10.3.2(@types/node@20.11.30)
+      '@inquirer/type': 3.0.10(@types/node@20.11.30)
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/confirm@6.3.0(@types/node@22.15.3)':
     dependencies:
@@ -11941,18 +11943,18 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/core@10.3.2(@types/node@18.17.4)':
+  '@inquirer/core@10.3.2(@types/node@20.11.30)':
     dependencies:
       '@inquirer/ansi': 1.0.2
       '@inquirer/figures': 1.0.15
-      '@inquirer/type': 3.0.10(@types/node@18.17.4)
+      '@inquirer/type': 3.0.10(@types/node@20.11.30)
       cli-width: 4.1.0
       mute-stream: 2.0.0
       signal-exit: 4.1.0
       wrap-ansi: 6.2.0
       yoctocolors-cjs: 2.1.3
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/core@12.0.1(@types/node@22.15.3)':
     dependencies:
@@ -11966,13 +11968,13 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/editor@4.2.23(@types/node@18.17.4)':
+  '@inquirer/editor@4.2.23(@types/node@20.11.30)':
     dependencies:
-      '@inquirer/core': 10.3.2(@types/node@18.17.4)
-      '@inquirer/external-editor': 1.0.3(@types/node@18.17.4)
-      '@inquirer/type': 3.0.10(@types/node@18.17.4)
+      '@inquirer/core': 10.3.2(@types/node@20.11.30)
+      '@inquirer/external-editor': 1.0.3(@types/node@20.11.30)
+      '@inquirer/type': 3.0.10(@types/node@20.11.30)
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/editor@5.3.1(@types/node@22.15.3)':
     dependencies:
@@ -11982,13 +11984,13 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/expand@4.0.23(@types/node@18.17.4)':
+  '@inquirer/expand@4.0.23(@types/node@20.11.30)':
     dependencies:
-      '@inquirer/core': 10.3.2(@types/node@18.17.4)
-      '@inquirer/type': 3.0.10(@types/node@18.17.4)
+      '@inquirer/core': 10.3.2(@types/node@20.11.30)
+      '@inquirer/type': 3.0.10(@types/node@20.11.30)
       yoctocolors-cjs: 2.1.3
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/expand@5.1.3(@types/node@22.15.3)':
     dependencies:
@@ -11997,12 +11999,12 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/external-editor@1.0.3(@types/node@18.17.4)':
+  '@inquirer/external-editor@1.0.3(@types/node@20.11.30)':
     dependencies:
       chardet: 2.1.1
       iconv-lite: 0.7.2
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/external-editor@3.0.4(@types/node@22.15.3)':
     dependencies:
@@ -12015,12 +12017,12 @@ snapshots:
 
   '@inquirer/figures@2.0.8': {}
 
-  '@inquirer/input@4.3.1(@types/node@18.17.4)':
+  '@inquirer/input@4.3.1(@types/node@20.11.30)':
     dependencies:
-      '@inquirer/core': 10.3.2(@types/node@18.17.4)
-      '@inquirer/type': 3.0.10(@types/node@18.17.4)
+      '@inquirer/core': 10.3.2(@types/node@20.11.30)
+      '@inquirer/type': 3.0.10(@types/node@20.11.30)
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/input@5.1.4(@types/node@22.15.3)':
     dependencies:
@@ -12029,12 +12031,12 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/number@3.0.23(@types/node@18.17.4)':
+  '@inquirer/number@3.0.23(@types/node@20.11.30)':
     dependencies:
-      '@inquirer/core': 10.3.2(@types/node@18.17.4)
-      '@inquirer/type': 3.0.10(@types/node@18.17.4)
+      '@inquirer/core': 10.3.2(@types/node@20.11.30)
+      '@inquirer/type': 3.0.10(@types/node@20.11.30)
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/number@4.2.1(@types/node@22.15.3)':
     dependencies:
@@ -12043,13 +12045,13 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/password@4.0.23(@types/node@18.17.4)':
+  '@inquirer/password@4.0.23(@types/node@20.11.30)':
     dependencies:
       '@inquirer/ansi': 1.0.2
-      '@inquirer/core': 10.3.2(@types/node@18.17.4)
-      '@inquirer/type': 3.0.10(@types/node@18.17.4)
+      '@inquirer/core': 10.3.2(@types/node@20.11.30)
+      '@inquirer/type': 3.0.10(@types/node@20.11.30)
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/password@5.2.0(@types/node@22.15.3)':
     dependencies:
@@ -12059,20 +12061,20 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/prompts@7.10.1(@types/node@18.17.4)':
+  '@inquirer/prompts@7.10.1(@types/node@20.11.30)':
     dependencies:
-      '@inquirer/checkbox': 4.3.2(@types/node@18.17.4)
-      '@inquirer/confirm': 5.1.21(@types/node@18.17.4)
-      '@inquirer/editor': 4.2.23(@types/node@18.17.4)
-      '@inquirer/expand': 4.0.23(@types/node@18.17.4)
-      '@inquirer/input': 4.3.1(@types/node@18.17.4)
-      '@inquirer/number': 3.0.23(@types/node@18.17.4)
-      '@inquirer/password': 4.0.23(@types/node@18.17.4)
-      '@inquirer/rawlist': 4.1.11(@types/node@18.17.4)
-      '@inquirer/search': 3.2.2(@types/node@18.17.4)
-      '@inquirer/select': 4.4.2(@types/node@18.17.4)
+      '@inquirer/checkbox': 4.3.2(@types/node@20.11.30)
+      '@inquirer/confirm': 5.1.21(@types/node@20.11.30)
+      '@inquirer/editor': 4.2.23(@types/node@20.11.30)
+      '@inquirer/expand': 4.0.23(@types/node@20.11.30)
+      '@inquirer/input': 4.3.1(@types/node@20.11.30)
+      '@inquirer/number': 3.0.23(@types/node@20.11.30)
+      '@inquirer/password': 4.0.23(@types/node@20.11.30)
+      '@inquirer/rawlist': 4.1.11(@types/node@20.11.30)
+      '@inquirer/search': 3.2.2(@types/node@20.11.30)
+      '@inquirer/select': 4.4.2(@types/node@20.11.30)
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/prompts@8.7.0(@types/node@22.15.3)':
     dependencies:
@@ -12089,13 +12091,13 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/rawlist@4.1.11(@types/node@18.17.4)':
+  '@inquirer/rawlist@4.1.11(@types/node@20.11.30)':
     dependencies:
-      '@inquirer/core': 10.3.2(@types/node@18.17.4)
-      '@inquirer/type': 3.0.10(@types/node@18.17.4)
+      '@inquirer/core': 10.3.2(@types/node@20.11.30)
+      '@inquirer/type': 3.0.10(@types/node@20.11.30)
       yoctocolors-cjs: 2.1.3
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/rawlist@5.3.3(@types/node@22.15.3)':
     dependencies:
@@ -12104,14 +12106,14 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/search@3.2.2(@types/node@18.17.4)':
+  '@inquirer/search@3.2.2(@types/node@20.11.30)':
     dependencies:
-      '@inquirer/core': 10.3.2(@types/node@18.17.4)
+      '@inquirer/core': 10.3.2(@types/node@20.11.30)
       '@inquirer/figures': 1.0.15
-      '@inquirer/type': 3.0.10(@types/node@18.17.4)
+      '@inquirer/type': 3.0.10(@types/node@20.11.30)
       yoctocolors-cjs: 2.1.3
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/search@4.3.1(@types/node@22.15.3)':
     dependencies:
@@ -12121,15 +12123,15 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/select@4.4.2(@types/node@18.17.4)':
+  '@inquirer/select@4.4.2(@types/node@20.11.30)':
     dependencies:
       '@inquirer/ansi': 1.0.2
-      '@inquirer/core': 10.3.2(@types/node@18.17.4)
+      '@inquirer/core': 10.3.2(@types/node@20.11.30)
       '@inquirer/figures': 1.0.15
-      '@inquirer/type': 3.0.10(@types/node@18.17.4)
+      '@inquirer/type': 3.0.10(@types/node@20.11.30)
       yoctocolors-cjs: 2.1.3
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/select@5.2.3(@types/node@22.15.3)':
     dependencies:
@@ -12140,9 +12142,9 @@ snapshots:
     optionalDependencies:
       '@types/node': 22.15.3
 
-  '@inquirer/type@3.0.10(@types/node@18.17.4)':
+  '@inquirer/type@3.0.10(@types/node@20.11.30)':
     optionalDependencies:
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
 
   '@inquirer/type@4.1.0(@types/node@22.15.3)':
     optionalDependencies:
@@ -12182,7 +12184,7 @@ snapshots:
       jest-util: 30.3.0
       slash: 3.0.0
 
-  '@jest/core@30.3.0(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))':
+  '@jest/core@30.3.0(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))':
     dependencies:
       '@jest/console': 30.3.0
       '@jest/pattern': 30.0.1
@@ -12197,7 +12199,7 @@ snapshots:
       exit-x: 0.2.2
       graceful-fs: 4.2.11
       jest-changed-files: 30.3.0
-      jest-config: 30.3.0(@types/node@24.10.11)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+      jest-config: 30.3.0(@types/node@24.10.11)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       jest-haste-map: 30.3.0
       jest-message-util: 30.3.0
       jest-regex-util: 30.0.1
@@ -15267,12 +15269,6 @@ snapshots:
       '@shikijs/vscode-textmate': 10.0.2
       oniguruma-to-es: 4.3.5
 
-  '@shikijs/engine-javascript@3.22.0':
-    dependencies:
-      '@shikijs/types': 3.22.0
-      '@shikijs/vscode-textmate': 10.0.2
-      oniguruma-to-es: 4.3.5
-
   '@shikijs/engine-javascript@3.23.0':
     dependencies:
       '@shikijs/types': 3.23.0
@@ -15284,11 +15280,6 @@ snapshots:
       '@shikijs/types': 3.19.0
       '@shikijs/vscode-textmate': 10.0.2
 
-  '@shikijs/engine-oniguruma@3.22.0':
-    dependencies:
-      '@shikijs/types': 3.22.0
-      '@shikijs/vscode-textmate': 10.0.2
-
   '@shikijs/engine-oniguruma@3.23.0':
     dependencies:
       '@shikijs/types': 3.23.0
@@ -15297,10 +15288,6 @@ snapshots:
   '@shikijs/langs@3.19.0':
     dependencies:
       '@shikijs/types': 3.19.0
-
-  '@shikijs/langs@3.22.0':
-    dependencies:
-      '@shikijs/types': 3.22.0
 
   '@shikijs/langs@3.23.0':
     dependencies:
@@ -15327,10 +15314,6 @@ snapshots:
   '@shikijs/themes@3.19.0':
     dependencies:
       '@shikijs/types': 3.19.0
-
-  '@shikijs/themes@3.22.0':
-    dependencies:
-      '@shikijs/types': 3.22.0
 
   '@shikijs/themes@3.23.0':
     dependencies:
@@ -15950,12 +15933,6 @@ snapshots:
 
   '@types/node@12.20.55': {}
 
-  '@types/node@18.17.4': {}
-
-  '@types/node@20.10.8':
-    dependencies:
-      undici-types: 5.26.5
-
   '@types/node@20.11.30':
     dependencies:
       undici-types: 5.26.5
@@ -15993,8 +15970,6 @@ snapshots:
   '@types/retry@0.12.5': {}
 
   '@types/sarif@2.1.7': {}
-
-  '@types/semver@7.3.12': {}
 
   '@types/semver@7.5.8': {}
 
@@ -17004,11 +16979,7 @@ snapshots:
 
   comma-separated-tokens@2.0.3: {}
 
-  commander@10.0.0: {}
-
   commander@10.0.1: {}
-
-  commander@11.0.0: {}
 
   commander@11.1.0: {}
 
@@ -17019,8 +16990,6 @@ snapshots:
   commander@7.2.0: {}
 
   commander@8.3.0: {}
-
-  commander@9.5.0: {}
 
   commondir@1.0.1: {}
 
@@ -17680,18 +17649,6 @@ snapshots:
       signal-exit: 3.0.7
       strip-final-newline: 2.0.0
 
-  execa@8.0.1:
-    dependencies:
-      cross-spawn: 7.1.2
-      get-stream: 8.0.1
-      human-signals: 5.0.0
-      is-stream: 3.0.0
-      merge-stream: 2.0.0
-      npm-run-path: 5.3.0
-      onetime: 6.0.0
-      signal-exit: 4.1.0
-      strip-final-newline: 3.0.0
-
   exit-x@0.2.2: {}
 
   expand-template@2.0.3:
@@ -17832,12 +17789,6 @@ snapshots:
 
   fs-constants@1.0.0:
     optional: true
-
-  fs-extra@10.1.0:
-    dependencies:
-      graceful-fs: 4.2.11
-      jsonfile: 6.2.0
-      universalify: 2.0.1
 
   fs-extra@11.1.1:
     dependencies:
@@ -18029,8 +17980,6 @@ snapshots:
       pump: 3.0.3
 
   get-stream@6.0.1: {}
-
-  get-stream@8.0.1: {}
 
   get-tsconfig@4.13.6:
     dependencies:
@@ -18383,8 +18332,6 @@ snapshots:
 
   human-signals@2.1.0: {}
 
-  human-signals@5.0.0: {}
-
   husky@8.0.3: {}
 
   iconv-lite@0.6.3:
@@ -18434,9 +18381,9 @@ snapshots:
 
   inline-style-parser@0.2.7: {}
 
-  inquirer@9.3.8(@types/node@18.17.4):
+  inquirer@9.3.8(@types/node@20.11.30):
     dependencies:
-      '@inquirer/external-editor': 1.0.3(@types/node@18.17.4)
+      '@inquirer/external-editor': 1.0.3(@types/node@20.11.30)
       '@inquirer/figures': 1.0.15
       ansi-escapes: 4.3.2
       cli-width: 4.1.0
@@ -18525,8 +18472,6 @@ snapshots:
   is-stream@1.1.0: {}
 
   is-stream@2.0.1: {}
-
-  is-stream@3.0.0: {}
 
   is-unicode-supported@0.1.0: {}
 
@@ -18627,15 +18572,15 @@ snapshots:
       - babel-plugin-macros
       - supports-color
 
-  jest-cli@30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2)):
+  jest-cli@30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2)):
     dependencies:
-      '@jest/core': 30.3.0(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+      '@jest/core': 30.3.0(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       '@jest/test-result': 30.3.0
       '@jest/types': 30.3.0
       chalk: 4.1.2
       exit-x: 0.2.2
       import-local: 3.2.0
-      jest-config: 30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+      jest-config: 30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       jest-util: 30.3.0
       jest-validate: 30.3.0
       yargs: 17.7.2
@@ -18646,7 +18591,7 @@ snapshots:
       - supports-color
       - ts-node
 
-  jest-config@30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2)):
+  jest-config@30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2)):
     dependencies:
       '@babel/core': 7.29.7
       '@jest/get-type': 30.1.0
@@ -18672,13 +18617,13 @@ snapshots:
       slash: 3.0.0
       strip-json-comments: 3.1.1
     optionalDependencies:
-      '@types/node': 18.17.4
-      ts-node: 10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2)
+      '@types/node': 20.11.30
+      ts-node: 10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2)
     transitivePeerDependencies:
       - babel-plugin-macros
       - supports-color
 
-  jest-config@30.3.0(@types/node@24.10.11)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2)):
+  jest-config@30.3.0(@types/node@24.10.11)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2)):
     dependencies:
       '@babel/core': 7.29.7
       '@jest/get-type': 30.1.0
@@ -18705,7 +18650,7 @@ snapshots:
       strip-json-comments: 3.1.1
     optionalDependencies:
       '@types/node': 24.10.11
-      ts-node: 10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2)
+      ts-node: 10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2)
     transitivePeerDependencies:
       - babel-plugin-macros
       - supports-color
@@ -18966,12 +18911,12 @@ snapshots:
       merge-stream: 2.0.0
       supports-color: 8.1.1
 
-  jest@30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2)):
+  jest@30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2)):
     dependencies:
-      '@jest/core': 30.3.0(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+      '@jest/core': 30.3.0(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       '@jest/types': 30.3.0
       import-local: 3.2.0
-      jest-cli: 30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+      jest-cli: 30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
     transitivePeerDependencies:
       - '@types/node'
       - babel-plugin-macros
@@ -19875,8 +19820,6 @@ snapshots:
 
   mimic-fn@2.1.0: {}
 
-  mimic-fn@4.0.0: {}
-
   mimic-function@5.0.1: {}
 
   mimic-response@1.0.1: {}
@@ -20010,14 +19953,14 @@ snapshots:
 
   node-int64@0.4.0: {}
 
-  node-plop@0.32.3(@types/node@18.17.4):
+  node-plop@0.32.3(@types/node@20.11.30):
     dependencies:
       '@types/inquirer': 9.0.9
       '@types/picomatch': 4.0.2
       change-case: 5.4.4
       dlv: 1.1.3
       handlebars: 4.7.10
-      inquirer: 9.3.8(@types/node@18.17.4)
+      inquirer: 9.3.8(@types/node@20.11.30)
       isbinaryfile: 5.0.7
       resolve: 1.22.11
       tinyglobby: 0.2.15
@@ -20050,10 +19993,6 @@ snapshots:
     dependencies:
       path-key: 3.1.1
 
-  npm-run-path@5.3.0:
-    dependencies:
-      path-key: 4.0.0
-
   npm-to-yarn@3.0.1: {}
 
   nth-check@2.1.1:
@@ -20079,10 +20018,6 @@ snapshots:
   onetime@5.1.2:
     dependencies:
       mimic-fn: 2.1.0
-
-  onetime@6.0.0:
-    dependencies:
-      mimic-fn: 4.0.0
 
   onetime@7.0.0:
     dependencies:
@@ -20324,8 +20259,6 @@ snapshots:
 
   path-key@3.1.1: {}
 
-  path-key@4.0.0: {}
-
   path-parse@1.0.7: {}
 
   path-scurry@1.11.1:
@@ -20389,12 +20322,6 @@ snapshots:
     dependencies:
       cssesc: 3.0.0
       util-deprecate: 1.0.2
-
-  postcss@8.5.19:
-    dependencies:
-      nanoid: 3.3.20
-      picocolors: 1.1.1
-      source-map-js: 1.2.3
 
   postcss@8.5.23:
     dependencies:
@@ -21116,8 +21043,6 @@ snapshots:
     dependencies:
       lru-cache: 6.0.0
 
-  semver@7.6.2: {}
-
   semver@7.7.3: {}
 
   semver@7.8.4: {}
@@ -21172,17 +21097,6 @@ snapshots:
       '@shikijs/langs': 3.19.0
       '@shikijs/themes': 3.19.0
       '@shikijs/types': 3.19.0
-      '@shikijs/vscode-textmate': 10.0.2
-      '@types/hast': 3.0.4
-
-  shiki@3.22.0:
-    dependencies:
-      '@shikijs/core': 3.22.0
-      '@shikijs/engine-javascript': 3.22.0
-      '@shikijs/engine-oniguruma': 3.22.0
-      '@shikijs/langs': 3.22.0
-      '@shikijs/themes': 3.22.0
-      '@shikijs/types': 3.22.0
       '@shikijs/vscode-textmate': 10.0.2
       '@types/hast': 3.0.4
 
@@ -21402,8 +21316,6 @@ snapshots:
 
   strip-final-newline@2.0.0: {}
 
-  strip-final-newline@3.0.0: {}
-
   strip-json-comments@2.0.1: {}
 
   strip-json-comments@3.1.1: {}
@@ -21470,8 +21382,6 @@ snapshots:
       string-width: 4.2.3
       strip-ansi: 6.0.1
 
-  tailwind-merge@3.4.0: {}
-
   tailwind-merge@3.5.0: {}
 
   tailwindcss@4.1.18: {}
@@ -21502,8 +21412,6 @@ snapshots:
       minipass: 7.1.3
       minizlib: 3.1.0
       yallist: 5.0.0
-
-  tar@8.0.2: {}
 
   terminal-link@4.0.0:
     dependencies:
@@ -21576,12 +21484,12 @@ snapshots:
 
   ts-dedent@2.3.0: {}
 
-  ts-jest@29.4.11(@babel/core@7.29.7(supports-color@8.1.1))(@jest/transform@30.3.0(supports-color@8.1.1))(@jest/types@30.3.0)(@typescript/typescript6@6.0.2)(babel-jest@30.3.0(@babel/core@7.29.7(supports-color@8.1.1))(supports-color@8.1.1))(jest-util@30.3.0)(jest@30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))):
+  ts-jest@29.4.11(@babel/core@7.29.7(supports-color@8.1.1))(@jest/transform@30.3.0(supports-color@8.1.1))(@jest/types@30.3.0)(@typescript/typescript6@6.0.2)(babel-jest@30.3.0(@babel/core@7.29.7(supports-color@8.1.1))(supports-color@8.1.1))(jest-util@30.3.0)(jest@30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))):
     dependencies:
       bs-logger: 0.2.6
       fast-json-stable-stringify: 2.1.0
       handlebars: 4.7.10
-      jest: 30.3.0(@types/node@18.17.4)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2))
+      jest: 30.3.0(@types/node@20.11.30)(ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2))
       json5: 2.2.3
       lodash.memoize: 4.1.2
       make-error: 1.3.6
@@ -21611,14 +21519,14 @@ snapshots:
       '@ts-morph/common': 0.28.1
       code-block-writer: 13.0.3
 
-  ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@18.17.4)(@typescript/typescript6@6.0.2):
+  ts-node@10.9.2(@swc/core@1.15.11(@swc/helpers@0.5.23))(@types/node@20.11.30)(@typescript/typescript6@6.0.2):
     dependencies:
       '@cspotcode/source-map-support': 0.8.1
       '@tsconfig/node10': 1.0.12
       '@tsconfig/node12': 1.0.11
       '@tsconfig/node14': 1.0.3
       '@tsconfig/node16': 1.0.4
-      '@types/node': 18.17.4
+      '@types/node': 20.11.30
       acorn: 8.17.0
       acorn-walk: 8.3.5
       arg: 4.1.3

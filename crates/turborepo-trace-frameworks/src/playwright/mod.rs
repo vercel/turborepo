@@ -24,13 +24,12 @@ use std::{
     sync::Arc,
 };
 
-use turborepo_trace_core::{UncertaintyKind, eval::Value};
+use turborepo_trace_core::{Fsx, UncertaintyKind, eval::Value, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use crate::{
     Framework,
     common::{Item, ModuleResolver, Reader},
-    fsx,
     inputs::{
         FrameworkInputs, FrameworkUncertainty, GlobalInputs, InputRef, InputRole, MembershipSpec,
         Project, TestDiscovery, TestInputs, TestPattern,
@@ -99,12 +98,12 @@ impl Framework for Playwright {
         CONFIG_NAMES
     }
 
-    fn is_config_file(&self, path: &Path) -> bool {
+    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
         let n = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         CONFIG_NAMES.contains(&n)
     }
 
-    fn discover(&self, root: &Path) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut visit = |d: &Path| {
             if let Some(c) = fsx::first_existing(d, CONFIG_NAMES) {
@@ -119,7 +118,7 @@ impl Framework for Playwright {
         out
     }
 
-    fn config_for(&self, test: &Path) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
         let mut d = test.parent();
         while let Some(dir) = d {
             if let Some(c) = fsx::first_existing(dir, CONFIG_NAMES) {
@@ -130,7 +129,7 @@ impl Framework for Playwright {
         None
     }
 
-    fn load(&self, config: &Path) -> FrameworkInputs {
+    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
         load_config(config).0
     }
 
@@ -140,6 +139,7 @@ impl Framework for Playwright {
         test: &Path,
         _src: &[u8],
         _resolver: &dyn ModuleResolver,
+        _fs: &Fsx,
     ) -> TestInputs {
         let name = test.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let dir = test.parent().unwrap_or(Path::new("/"));

@@ -2,13 +2,13 @@
 //!
 //! Both the package resolver and the task-level filter matcher evaluate a
 //! selector through [`PackageMatcher`], so each pattern and directory glob is
-//! compiled once with one error policy.
+//! validated and matched with one policy.
 
-use std::{collections::HashSet, path::Path};
+use std::collections::HashSet;
 
+use globwalk::{Matcher, PatternSet};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
-use wax::{Glob, Program};
 
 use crate::{
     filter::ResolutionError,
@@ -24,16 +24,16 @@ struct PackageNameMatcher {
 
 struct DirectoryMatcher {
     parent_dir: AnchoredSystemPathBuf,
-    glob: Glob<'static>,
+    matcher: Matcher,
 }
 
 impl DirectoryMatcher {
     fn matches_root(&self) -> bool {
-        self.glob.matched(&Path::new(".").into()).is_some()
+        self.matcher.is_match(".")
     }
 
     fn matches_path(&self, path: &AnchoredSystemPath) -> bool {
-        self.glob.is_match(path.as_path())
+        self.matcher.is_match(path)
     }
 }
 
@@ -57,15 +57,20 @@ impl<'a> PackageMatcher<'a> {
             .as_ref()
             .map(|parent_dir| {
                 let parent_dir_unix = parent_dir.to_unix();
-                let glob = Glob::new(parent_dir_unix.as_str()).map_err(|err| {
+                let matcher = PatternSet::new(&[parent_dir_unix.as_str()], &[] as &[&str])
+                    .exact_matcher()
+                    .map_err(|err| ResolutionError::InvalidDirectoryGlob {
+                        glob: parent_dir_unix.as_str().to_string(),
+                        err: Box::new(err),
+                    })?;
+                let base = globwalk::literal_prefix(parent_dir_unix.as_str()).map_err(|err| {
                     ResolutionError::InvalidDirectoryGlob {
                         glob: parent_dir_unix.as_str().to_string(),
                         err: Box::new(err),
                     }
                 })?;
-                let (base, _) = glob.clone().partition();
-                // wax takes a unix-like glob, but partition will return a system path.
-                // Keep leading `.` and `..` components while rejecting absolute paths.
+                // The prefix is a system path; keep leading `.` and `..` components
+                // while rejecting absolute paths.
                 let base = base.to_str().ok_or_else(|| {
                     ResolutionError::InvalidSelector(InvalidSelectorError::InvalidAnchoredPath(
                         base.to_string_lossy().into_owned(),
@@ -83,7 +88,7 @@ impl<'a> PackageMatcher<'a> {
                 }
                 Ok(DirectoryMatcher {
                     parent_dir: parent_dir.clone(),
-                    glob: glob.into_owned(),
+                    matcher,
                 })
             })
             .transpose()?;

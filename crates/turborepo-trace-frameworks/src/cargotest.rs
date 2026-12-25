@@ -28,14 +28,16 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{Platform, Specifier, TraceOptions, UncertaintyKind};
+use turborepo_trace_core::{
+    Fsx, Platform, Specifier, TraceOptions, UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 use turborepo_trace_lang_rust::{
     CargoProject, CrateIdentity, Package, build_script_inputs, manifest::TargetKind,
 };
 
 use crate::{
-    Framework, ModuleResolver, fsx,
-    fsx::PathFsx,
+    Framework, ModuleResolver,
     inputs::{
         FrameworkInputs, FrameworkUncertainty, GlobalInputs, InputRef, InputRole, MembershipSpec,
         PackageRef, Project, ResolutionOverrides, SnapshotPolicy, Target, TestDiscovery,
@@ -285,11 +287,11 @@ impl Framework for CargoTest {
         &["Cargo.toml"]
     }
 
-    fn is_config_file(&self, path: &Path) -> bool {
+    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
         path.file_name().is_some_and(|n| n == "Cargo.toml") && is_package_manifest(path)
     }
 
-    fn discover(&self, root: &Path) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut visit = |d: &Path| {
             if d.components()
@@ -310,7 +312,7 @@ impl Framework for CargoTest {
         out
     }
 
-    fn config_for(&self, test: &Path) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
         let mut d = test.parent();
         while let Some(dir) = d {
             let m = dir.join("Cargo.toml");
@@ -322,7 +324,7 @@ impl Framework for CargoTest {
         None
     }
 
-    fn load(&self, config: &Path) -> FrameworkInputs {
+    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
         let mut fi = FrameworkInputs {
             framework: self.id(),
             config_file: Some(config.to_path_buf()),
@@ -410,6 +412,7 @@ impl Framework for CargoTest {
         test: &Path,
         _src: &[u8],
         _resolver: &dyn ModuleResolver,
+        _fs: &Fsx,
     ) -> TestInputs {
         let mut out = TestInputs {
             test: test.to_path_buf(),

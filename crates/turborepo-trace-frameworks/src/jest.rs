@@ -37,7 +37,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{
+    Fsx, UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{ConfigObj, ConfigVal, FunctionShape},
@@ -49,8 +52,6 @@ use crate::{
         Item, ModuleResolver, Reader, common_test_inputs, config_values, drop_runner_files,
         module_target, replace_root_dir,
     },
-    fsx,
-    fsx::PathFsx,
     inputs::{
         Alias, AliasMatcher, DiscoveryChoice, FrameworkInputs, FrameworkUncertainty, GlobalInputs,
         InputRef, InputRole, MembershipSpec, MockPolicy, Project, ResolutionOverrides,
@@ -172,12 +173,12 @@ impl Framework for Jest {
         CONFIG_NAMES
     }
 
-    fn is_config_file(&self, path: &Path) -> bool {
+    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         CONFIG_NAMES.contains(&name) || (name == "package.json" && package_json_has_jest(path))
     }
 
-    fn discover(&self, root: &Path) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut visit = |d: &Path| {
             if let Some(c) = config_in_dir(d) {
@@ -192,7 +193,7 @@ impl Framework for Jest {
         out
     }
 
-    fn config_for(&self, test: &Path) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
         let mut d = test.parent();
         while let Some(dir) = d {
             if let Some(c) = config_in_dir(dir) {
@@ -203,7 +204,7 @@ impl Framework for Jest {
         None
     }
 
-    fn load(&self, config: &Path) -> FrameworkInputs {
+    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
         load_config(config)
     }
 
@@ -213,8 +214,9 @@ impl Framework for Jest {
         test: &Path,
         src: &[u8],
         resolver: &dyn ModuleResolver,
+        fs: &Fsx,
     ) -> TestInputs {
-        self.test_inputs_scanned(project, test, src, resolver, None)
+        self.test_inputs_scanned(project, test, src, resolver, None, fs)
     }
 
     fn test_inputs_scanned(
@@ -224,6 +226,7 @@ impl Framework for Jest {
         src: &[u8],
         resolver: &dyn ModuleResolver,
         mocks: Option<&crate::mocks::MockScan>,
+        _fs: &Fsx,
     ) -> TestInputs {
         let dialect = Dialect::from_path(test);
         let scanned = scan::scan(src, dialect, &["jest"], "jest-environment");

@@ -15,8 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use super::Target;
 use crate::{
@@ -347,7 +346,7 @@ fn env_name(v: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_frameworks::fsx;
+    use turborepo_trace_core::fsx;
 
     use super::{schema_files, *};
     use crate::spec::TaskSpec;

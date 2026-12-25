@@ -422,13 +422,25 @@ pub struct Bound {
     pub exhausted: bool,
 }
 
+/// How far to follow file reads across modules.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Reads {
+    /// Only bind module loads.
+    Off,
+    /// Direct uses of an exported function parameter with locally evaluated
+    /// arguments.
+    Direct,
+    /// Follow arbitrary expressions, including directory reads.
+    All,
+}
+
 /// Which sinks to bind.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Select {
     /// Module loads (`require`, `import()`, workers, child processes).
     pub loads: bool,
     /// File and directory reads.
-    pub reads: bool,
+    pub reads: Reads,
 }
 
 impl Select {
@@ -439,7 +451,8 @@ impl Select {
             | RefKind::Import
             | RefKind::Worker
             | RefKind::ChildProcess => self.loads,
-            _ => self.reads,
+            RefKind::FsRead => self.reads != Reads::Off,
+            _ => self.reads == Reads::All,
         }
     }
 }
@@ -724,7 +737,7 @@ fn fragment(p: Prov) -> Alt {
 /// Module loads only.
 const LOADS: Select = Select {
     loads: true,
-    reads: false,
+    reads: Reads::Off,
 };
 
 /// The payload of the unknown that stands for "a module relative to the working
@@ -892,7 +905,8 @@ impl Binder<'_> {
             if !select.takes(s.kind) {
                 continue;
             }
-            if self.sink(file, s) {
+            let direct = s.kind == RefKind::FsRead && select.reads == Reads::Direct;
+            if self.sink(file, s, direct) {
                 closed_sinks.push(s.at);
             }
         }
@@ -937,7 +951,7 @@ impl Binder<'_> {
     }
 
     /// Binds one sink; `true` when it is closed.
-    fn sink(&mut self, file: u32, s: &Sink) -> bool {
+    fn sink(&mut self, file: u32, s: &Sink, direct: bool) -> bool {
         // An unknown of the file itself among the alternatives keeps the site's record
         // whatever the callers pass: every entry that reaches the file is selected on
         // every change, so what the callers pass adds nothing and is not evaluated.
@@ -955,8 +969,18 @@ impl Binder<'_> {
             depth: 0,
             home: false,
         };
-        let mut vals = self.eval(file, &s.value, here, 0);
-        if self.only_strings(file, s, here) {
+        let mut vals = if direct {
+            let X::Param { func, index } = s.value else {
+                return false;
+            };
+            if !s.open || index == RECEIVER {
+                return false;
+            }
+            (*self.hole(file, func, index, &[], here, true)).clone()
+        } else {
+            self.eval(file, &s.value, here, 0)
+        };
+        if !direct && self.only_strings(file, s, here) {
             // A container or a function never reaches the site: the test around it
             // lets strings through and nothing else. An unknown stays (it can be one).
             vals.retain(|a| matches!(a.v, Val::Js(_)));
@@ -1150,6 +1174,33 @@ impl Binder<'_> {
             // Out of budget: the values are incomplete. Keep the callee's record.
             return false;
         }
+        // Keep the name-based fallback if any code caller has an unknown
+        // argument. Still retain known paths and environment reads on their
+        // suppliers: neither requires guessing from the text of the reader.
+        if direct {
+            let mut exact = false;
+            let mut partial = home;
+            for d in &deps {
+                if matches!(d.value, DepValue::Path(_)) {
+                    exact = true;
+                } else if self.w.is_code(d.file) {
+                    partial = true;
+                }
+            }
+            if partial || !exact {
+                self.out.deps.extend(deps.into_iter().filter(|d| {
+                    matches!(
+                        d.value,
+                        DepValue::Path(_)
+                            | DepValue::Open {
+                                origin: Origin::Env,
+                                ..
+                            }
+                    )
+                }));
+                return false;
+            }
+        }
         self.out.deps.extend(deps);
         if home {
             return false;
@@ -1276,7 +1327,7 @@ impl Binder<'_> {
             X::Const(j) => self.js_alts(file, j, here, &mut out),
             X::Void => {}
             X::Param { func, index } => {
-                let vals = self.hole(file, *func, *index, &[], here);
+                let vals = self.hole(file, *func, *index, &[], here, false);
                 for a in vals.iter() {
                     push(&mut out, a.clone());
                 }
@@ -1648,7 +1699,7 @@ impl Binder<'_> {
         let mut out = Vals::new();
         match (x, step) {
             (X::Param { func, index }, _) => {
-                return (*self.hole(file, *func, *index, path, here)).clone();
+                return (*self.hole(file, *func, *index, path, here, false)).clone();
             }
             (X::Alts(xs), _) => {
                 for a in xs {
@@ -2631,6 +2682,13 @@ impl Binder<'_> {
                         add(&mut out, Use::Opaque(g));
                     }
                     for (ci, c) in gf.calls.iter().enumerate() {
+                        // `ns[key](arg)` can call any export. Keep the opaque
+                        // user as well: a possible call is not an exhaustive one.
+                        if matches!(&c.callee, X::Import {module,name} if module == &i.spec && name == "*.*")
+                        {
+                            add(&mut out, Use::Opaque(g));
+                            add(&mut out, Use::Call(g, ci));
+                        }
                         match calls_import(&c.callee, &i.spec, name) {
                             Some(true) => add(&mut out, Use::Call(g, ci)),
                             // `f.call(...)`, `f.bind(...)`, a method of the export.
@@ -2684,7 +2742,15 @@ impl Binder<'_> {
 
     /// What the callers pass as parameter `index` of the function `func` of
     /// `file`.
-    fn hole(&mut self, file: u32, func: u32, index: u32, path: &[Step], here: Prov) -> Rc<Vals> {
+    fn hole(
+        &mut self,
+        file: u32,
+        func: u32,
+        index: u32,
+        path: &[Step],
+        here: Prov,
+        direct: bool,
+    ) -> Rc<Vals> {
         let key = (file, func, index);
         // A call being evaluated through its return summary: its own arguments.
         if let Some(pos) = self
@@ -2721,7 +2787,7 @@ impl Binder<'_> {
             return vals;
         }
         let memo = (file, func, index, path.to_vec());
-        if let Some(v) = self.holes.get(&memo) {
+        if !direct && let Some(v) = self.holes.get(&memo) {
             return v.clone();
         }
         let home = |line: u32| Alt {
@@ -2747,6 +2813,9 @@ impl Binder<'_> {
         let Some(f) = facts.func(func) else {
             return Rc::new(vec![home(0)]);
         };
+        if direct && (!matches!(f.source, Source::Named { .. }) || f.rest.is_some()) {
+            return Rc::new(vec![home(f.line)]);
+        }
         self.busy.push(key);
         // The callers are other activations: the frames of calls being evaluated
         // through their return summary do not apply to them.
@@ -2781,6 +2850,18 @@ impl Binder<'_> {
                             Use::Call(g, ci) => {
                                 let Some(gf) = self.facts(*g) else { continue };
                                 let Some(c) = gf.calls.get(*ci) else { continue };
+                                // A complex caller keeps the original site, but must not
+                                // hide a known argument supplied by a different caller.
+                                if direct
+                                    && (c.rest.is_some()
+                                        || !matches!(
+                                            c.args.get(index as usize),
+                                            Some(X::Const(_) | X::Void) | None
+                                        ))
+                                {
+                                    push(&mut out, home(f.line));
+                                    continue;
+                                }
                                 let p = Prov {
                                     file: *g,
                                     line: c.line,
@@ -2829,7 +2910,7 @@ impl Binder<'_> {
         self.frames = frames;
         let out = Rc::new(out);
         // A value computed while a caller's hole was still open may be incomplete.
-        if self.steps > 0 && (self.busy.is_empty() || !out.iter().any(|a| a.p.home)) {
+        if !direct && self.steps > 0 && (self.busy.is_empty() || !out.iter().any(|a| a.p.home)) {
             self.holes.insert(memo, out.clone());
         }
         out

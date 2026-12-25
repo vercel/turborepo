@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+
 use crate::check_json_output;
 
 #[test]
@@ -173,6 +175,224 @@ fn test_boundaries_circular() -> Result<(), anyhow::Error> {
     );
 
     Ok(())
+}
+
+fn setup_boundaries_command_repo(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir.join("packages/web")).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0","workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root","workspaces":["packages/*"]},"packages/web":{"name":"web"},"node_modules/web":{"resolved":"packages/web","link":true}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("turbo.json"),
+        r#"{"$schema":"https://turbo.build/schema.json"}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("packages/web/package.json"), r#"{"name":"web"}"#).unwrap();
+    std::fs::write(
+        dir.join("packages/web/index.ts"),
+        "export const value = 1;\n",
+    )
+    .unwrap();
+}
+
+fn setup_boundaries_violation_repo(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir.join("apps/web")).unwrap();
+    std::fs::create_dir_all(dir.join("packages/unsafe-pkg")).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0","workspaces":["apps/*","packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("turbo.json"),
+        r#"{"boundaries":{"tags":{"web":{"dependencies":{"deny":["unsafe"]}}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("apps/web/package.json"),
+        r#"{"name":"web","dependencies":{"unsafe-pkg":"*"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("apps/web/turbo.json"), r#"{"tags":["web"]}"#).unwrap();
+    std::fs::write(
+        dir.join("apps/web/index.ts"),
+        "import { value } from \"unsafe-pkg\";\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("packages/unsafe-pkg/package.json"),
+        r#"{"name":"unsafe-pkg"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("packages/unsafe-pkg/turbo.json"),
+        r#"{"tags":["unsafe"]}"#,
+    )
+    .unwrap();
+}
+
+fn run_boundaries(
+    dir: &std::path::Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut command = crate::common::turbo_command(dir);
+    command.args(["--skip-infer", "boundaries"]).args(args);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("run turbo boundaries")
+}
+
+#[test]
+fn boundaries_command_reports_clean_repository() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_boundaries_command_repo(tempdir.path());
+
+    let output = run_boundaries(tempdir.path(), &[], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("no issues found"),
+        "expected clean output, got: {stdout}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+}
+
+#[test]
+fn boundaries_command_preserves_filter_flag() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_boundaries_command_repo(tempdir.path());
+
+    let output = run_boundaries(tempdir.path(), &["--filter", "web"], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("no issues found"),
+        "expected clean output, got: {stdout}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+}
+
+#[test]
+fn boundaries_command_reports_missing_package_json() {
+    let tempdir = tempfile::tempdir().unwrap();
+    std::fs::write(tempdir.path().join("turbo.json"), "{}").unwrap();
+
+    let output = run_boundaries(tempdir.path(), &[], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+    assert!(
+        stderr.contains("Unable to read package.json"),
+        "expected package discovery diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn boundaries_command_reports_tag_violation() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_boundaries_violation_repo(tempdir.path());
+
+    let output = run_boundaries(tempdir.path(), &["--filter", "web"], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("no issues found") && stdout.contains("issue"),
+        "expected boundary issues, got: {stdout}"
+    );
+    assert!(
+        stderr.contains("found with tag listed in denylist"),
+        "expected tag violation diagnostic, got: {stderr}"
+    );
+}
+
+#[test]
+fn boundaries_command_preserves_ignore_flag() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_boundaries_command_repo(tempdir.path());
+    std::fs::write(
+        tempdir.path().join("packages/web/index.ts"),
+        "import { missing } from \"missing-pkg\";\n",
+    )
+    .unwrap();
+
+    let output = run_boundaries(tempdir.path(), &["--ignore=all"], &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("patching"),
+        "expected ignore patch output, got: {stdout}"
+    );
+    let source = std::fs::read_to_string(tempdir.path().join("packages/web/index.ts")).unwrap();
+    assert!(
+        source.starts_with(
+            "// @boundaries-ignore automatically added by `turbo boundaries --ignore=all`"
+        ),
+        "expected ignore comment in file, got: {source}"
+    );
+}
+
+#[test]
+fn boundaries_command_returns_before_running_on_invalid_concurrency() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_boundaries_command_repo(tempdir.path());
+
+    let output = run_boundaries(tempdir.path(), &[], &[("TURBO_CONCURRENCY", "invalid")]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+    assert!(
+        stderr.contains("Invalid value for"),
+        "expected run option error, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Unable to read package.json"),
+        "command ran after context failed: {stderr}"
+    );
 }
 
 #[test]

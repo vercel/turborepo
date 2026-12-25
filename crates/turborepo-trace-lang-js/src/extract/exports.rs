@@ -172,24 +172,6 @@ pub struct Shape<'s> {
     pub side_effect_free: bool,
 }
 
-/// Mock-like calls of jest (`jest.x`) and vitest (`vi.x`) whose first argument
-/// is a module.
-const MOCK_FNS: &[&str] = &[
-    "mock",
-    "doMock",
-    "setMock",
-    "unmock",
-    "dontMock",
-    "deepUnmock",
-    "unstable_mockModule",
-    "requireActual",
-    "requireMock",
-    "importActual",
-    "importMock",
-    "createMockFromModule",
-    "genMockFromModule",
-];
-
 /// Built-in constructors a side-effect-free class may extend.
 const SAFE_BASES: &[&str] = &[
     "Error",
@@ -789,7 +771,7 @@ impl<'s> Scanner<'s> {
                 let w = self.text(i);
                 if w == b"exports" {
                     self.shape.exports_open = true;
-                } else if w == b"jest" || w == b"vi" || w == b"vitest" {
+                } else if crate::mocks::is_object(w) {
                     if self.kind(i + 1) == TokKind::Dot {
                         self.mock_call(i);
                     } else if self.kind(i + 1) == TokKind::LBracket {
@@ -892,7 +874,7 @@ impl<'s> Scanner<'s> {
             self.shape.uses_all = true;
             return;
         };
-        if !MOCK_FNS.contains(&method) {
+        if !crate::mocks::takes_module(method.as_bytes()) {
             self.shape.uses_all = true;
             return;
         }
@@ -930,7 +912,7 @@ impl<'s> Scanner<'s> {
         let Some(f) = self.ident_str(i + 2) else {
             return;
         };
-        if !MOCK_FNS.contains(&f) || self.kind(i + 3) != TokKind::LParen {
+        if !crate::mocks::takes_module(f.as_bytes()) || self.kind(i + 3) != TokKind::LParen {
             return;
         }
         let a = i + 4;

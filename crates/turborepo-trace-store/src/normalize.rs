@@ -1166,7 +1166,7 @@ pub(crate) const PRESENCE: [(&str, Expand); 3] = [
 /// A link that leads to something says so too (a link to a file, to a
 /// directory): what it leads to answers "is it a file" like the file would, and
 /// a lookup that asks where a path really is (a config's `realpathSync`,
-/// [`turborepo_trace_frameworks::fsx::realpath`]) gets another answer when a
+/// [`turborepo_trace_core::fsx::realpath`]) gets another answer when a
 /// directory or a file on the way comes to be a link. Where such a link leads
 /// is the link's own record (a link that was crossed is a place seen).
 pub(crate) fn presence(

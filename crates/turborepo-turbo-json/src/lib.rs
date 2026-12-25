@@ -19,7 +19,7 @@ use std::{collections::HashSet, sync::Arc};
 use turbopath::{AbsoluteSystemPath, RelativeUnixPath};
 use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
-use turborepo_task_id::{TaskId, TaskName};
+use turborepo_task_id::TaskName;
 use turborepo_types::EnvMode;
 use turborepo_unescape::UnescapedString;
 
@@ -40,23 +40,20 @@ pub use boundaries::{BoundariesConfig, Permissions, Rule, RulesMap};
 pub use error::{Error, InvalidEnvPrefixError, ParseError, UnnecessaryPackageTaskSyntaxError};
 pub use future_flags::FutureFlags;
 pub use loader::{
-    CONFIG_FILE, CONFIG_FILE_JSONC, LoaderError, NoOpUpdater, TASK_ACCESS_CONFIG_PATH,
-    TurboJsonLoader, TurboJsonPath, TurboJsonReader, TurboJsonUpdater, load_from_path,
+    CONFIG_FILE, CONFIG_FILE_JSONC, LoaderError, TASK_ACCESS_CONFIG_PATH, TurboJsonLoader,
+    TurboJsonPath, TurboJsonReader, TurboJsonUpdater, load_from_path,
 };
 pub use parser::{BiomeParseError, parse_turbo_json};
-pub use processed::{
-    ProcessedCommand, ProcessedDependsOn, ProcessedEnv, ProcessedInputs, ProcessedOutputs,
-    ProcessedPassThroughEnv, ProcessedTags, ProcessedTaskDefinition, ProcessedWith,
-    duplicate_startup_error,
-};
+pub use processed::{Inheritable, ProcessedCommand, ProcessedInputs, duplicate_startup_error};
 pub use raw::{
     HasConfigBeyondExtends, Pipeline, RawExperimentalObservability, RawObservabilityOtel,
     RawObservabilityOtelMetrics, RawPackageTurboJson, RawRemoteCacheOptions, RawRootTurboJson,
-    RawTaskDefinition, RawTurboJson, RootConfig,
+    RawTaskDefinition, RawTurboJson, RootConfig, TaskConfig,
 };
 pub use resolver::{
     AmbiguousExtends, ChainError, ChainLoader, ConfigResolver, CyclicExtends,
-    MissingTurboJsonExtends, resolve_extends,
+    MissingTurboJsonExtends, TaskKeys, TaskLookup, resolve_extends, task_definition,
+    task_is_excluded,
 };
 pub use setup::{
     AdditionalTool, AdditionalToolSource, ArtifactFormat, ArtifactPlatform, BUILTIN_REGISTRY,
@@ -106,13 +103,11 @@ impl TryFrom<RawTurboJson> for TurboJson {
             return Err(Error::PipelineField { span, text });
         }
 
-        // `futureFlags` and `setup` keys are only allowed in root turbo.json
-        let is_workspace_config = raw_turbo.extends.is_some();
-        if is_workspace_config && let Some(future_flags) = raw_turbo.future_flags {
-            let (span, text) = future_flags.span_and_text("turbo.json");
-            return Err(Error::FutureFlagsInPackage { span, text });
-        }
-        if is_workspace_config && let Some(setup) = raw_turbo.setup {
+        // `setup` is only allowed in root turbo.json. `futureFlags` is
+        // rejected by the package parser before reaching this conversion.
+        if raw_turbo.extends.is_some()
+            && let Some(setup) = raw_turbo.setup
+        {
             let (span, text) = setup.span_and_text("turbo.json");
             return Err(Error::SetupInPackage { span, text });
         }
@@ -287,26 +282,6 @@ impl TurboJson {
         Ok(Some(turbo_json))
     }
 
-    /// Get a task definition from this TurboJson by task ID or task name
-    pub fn task(
-        &self,
-        task_id: &TaskId,
-        task_name: &TaskName,
-    ) -> Result<Option<ProcessedTaskDefinition>, Error> {
-        match self.tasks.get(&task_id.as_task_name()) {
-            Some(entry) => {
-                ProcessedTaskDefinition::from_raw(entry.value.clone(), &self.future_flags).map(Some)
-            }
-            None => self
-                .tasks
-                .get(task_name)
-                .map(|entry| {
-                    ProcessedTaskDefinition::from_raw(entry.value.clone(), &self.future_flags)
-                })
-                .transpose(),
-        }
-    }
-
     /// Check if this TurboJson has any root tasks (tasks prefixed with //#)
     pub fn has_root_tasks(&self) -> bool {
         self.tasks
@@ -377,70 +352,9 @@ fn gather_env_vars(
     Ok(())
 }
 
-// ============================================================================
-// Extension traits for creating TaskDefinition-related types from processed
-// types. These are defined here to allow the types to be defined in other
-// crates without circular dependencies.
-// ============================================================================
-
-/// Extension trait for creating TaskInputs from ProcessedInputs.
-/// This is defined here rather than on the type itself to allow TaskInputs
-/// to live in turborepo-types without depending on turbo_json types.
-pub trait TaskInputsFromProcessed {
-    /// Creates TaskInputs from ProcessedInputs with resolved paths
-    fn from_processed(
-        inputs: ProcessedInputs,
-        turbo_root_path: &RelativeUnixPath,
-    ) -> Result<turborepo_types::TaskInputs, Error>;
-}
-
-impl TaskInputsFromProcessed for turborepo_types::TaskInputs {
-    fn from_processed(
-        inputs: ProcessedInputs,
-        turbo_root_path: &RelativeUnixPath,
-    ) -> Result<turborepo_types::TaskInputs, Error> {
-        if inputs.legacy_startup && inputs.structured_startup {
-            return Err(duplicate_startup_error(None));
-        }
-
-        // Resolve all globs with the turbo_root path
-        // Absolute path validation was already done during glob parsing
-        let globs = inputs.resolve(turbo_root_path);
-        let default = inputs.default;
-        let jit_globs = inputs.resolve_jit(turbo_root_path);
-        let jit_default = inputs.jit_default;
-        let dependency_outputs =
-            inputs
-                .dependency_outputs
-                .map(|input| turborepo_types::DependencyOutputsInput {
-                    from: input.from.map(|from| {
-                        from.into_iter()
-                            .map(|entry| entry.into_inner().into())
-                            .collect()
-                    }),
-                    globs: input
-                        .globs
-                        .iter()
-                        .map(|glob| glob.resolve(turbo_root_path))
-                        .collect(),
-                });
-        let eager = default || !globs.is_empty() || (!jit_default && jit_globs.is_empty());
-
-        Ok(turborepo_types::TaskInputs {
-            globs,
-            derived_globs: Vec::new(),
-            default,
-            jit_globs,
-            jit_default,
-            dependency_outputs,
-            eager,
-        })
-    }
-}
-
-/// Creates TaskOutputs from ProcessedOutputs with resolved paths
+/// Creates TaskOutputs from parsed output globs with resolved paths
 pub fn task_outputs_from_processed(
-    outputs: ProcessedOutputs,
+    outputs: Vec<Glob>,
     turbo_root_path: &RelativeUnixPath,
 ) -> Result<turborepo_types::TaskOutputs, Error> {
     let mut inclusions = Vec::new();
@@ -448,7 +362,10 @@ pub fn task_outputs_from_processed(
 
     // Resolve all globs with the turbo_root path
     // Absolute path validation was already done during glob parsing
-    let resolved = outputs.resolve(turbo_root_path);
+    let resolved = outputs
+        .iter()
+        .map(|glob| glob.resolve(turbo_root_path))
+        .collect::<Vec<_>>();
 
     for glob_str in resolved {
         if let Some(stripped_glob) = glob_str.strip_prefix('!') {
@@ -679,34 +596,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_future_flags_not_allowed_in_workspace() {
-        let json = r#"{
-            "extends": ["//"],
-            "tasks": {
-                "build": {}
-            },
-            "futureFlags": {
-                "experimentalSetup": true
-            }
-        }"#;
-
-        let (deserialized, _) = deserialize_from_json_str(
-            json,
-            JsonParserOptions::default().with_allow_comments(),
-            "turbo.json",
-        );
-        let raw_turbo_json: RawTurboJson = deserialized.unwrap();
-
-        // Try to convert to TurboJson - this should fail
-        let turbo_json_result = TurboJson::try_from(raw_turbo_json);
-        assert!(turbo_json_result.is_err());
-
-        let error = turbo_json_result.unwrap_err();
-        let error_str = error.to_string();
-        assert!(
-            error_str.contains("The \"futureFlags\" key can only be used in the root turbo.json")
-        );
+    #[test_case(r#"{"globalEnv":["$SECRET"]}"#, "globalEnv" ; "globalEnv")]
+    #[test_case(r#"{"globalPassThroughEnv":["$SECRET"]}"#, "globalPassThroughEnv" ; "globalPassThroughEnv")]
+    #[test_case(r#"{"futureFlags":{"globalConfiguration":true},"global":{"env":["$SECRET"]}}"#, "globalEnv" ; "global env block")]
+    #[test_case(r#"{"futureFlags":{"globalConfiguration":true},"global":{"passThroughEnv":["$SECRET"]}}"#, "globalPassThroughEnv" ; "global passThroughEnv block")]
+    fn test_global_env_lists_reject_pipeline_delimiter(json: &str, expected_key: &str) {
+        let raw: RawTurboJson = RawRootTurboJson::parse(json, "turbo.json")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let err = TurboJson::try_from(raw).unwrap_err();
+        let Error::InvalidEnvPrefix(err) = err else {
+            panic!("expected InvalidEnvPrefix, got: {err:?}");
+        };
+        assert_eq!(err.key, expected_key);
+        assert_eq!(err.value, "$SECRET");
+        assert!(err.span.is_some());
+        assert_eq!(err.text.name(), "turbo.json");
     }
 
     #[test]
@@ -1012,14 +918,11 @@ mod tests {
     ) -> Result<()> {
         let raw_task_outputs: Vec<UnescapedString> = serde_json::from_str(task_outputs_str)?;
         let turbo_root = RelativeUnixPath::new("../..")?;
-        let processed_outputs = ProcessedOutputs {
-            globs: raw_task_outputs
-                .into_iter()
-                .map(|glob| Glob::parse_output(Spanned::new(glob)))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| anyhow::anyhow!("{}", e))?,
-            extends: false,
-        };
+        let processed_outputs = raw_task_outputs
+            .into_iter()
+            .map(|glob| Glob::parse_output(Spanned::new(glob)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
         let task_outputs = task_outputs_from_processed(processed_outputs, turbo_root)
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         assert_eq!(task_outputs, expected_task_outputs);

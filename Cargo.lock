@@ -1437,16 +1437,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "914a755b7c2d4af2bdcff7ce1739e2db9a1b81a9b07123d8015786ae03c0980d"
 
 [[package]]
-name = "ctrlc"
-version = "3.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "672465ae37dc1bc6380a6547a8883d5dd397b0f1faaad4f265726cc7042a5345"
-dependencies = [
- "nix 0.28.0",
- "windows-sys 0.52.0",
-]
-
-[[package]]
 name = "darling"
 version = "0.20.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7897,7 +7887,6 @@ dependencies = [
  "tempfile",
  "test-case",
  "thiserror 2.0.18",
- "wax",
  "windows-sys 0.59.0",
 ]
 
@@ -8009,14 +7998,13 @@ dependencies = [
  "oxc_allocator",
  "oxc_ast",
  "oxc_parser",
+ "oxc_resolver 11.24.3",
  "oxc_span",
- "oxc_syntax",
  "rayon",
  "tempfile",
  "test-case",
  "thiserror 2.0.18",
  "tracing",
- "turbo-trace",
  "turbopath",
  "turborepo-errors",
  "turborepo-lockfiles",
@@ -8026,8 +8014,9 @@ dependencies = [
  "turborepo-scm",
  "turborepo-stdio",
  "turborepo-style",
+ "turborepo-trace-core",
+ "turborepo-trace-lang-js",
  "turborepo-turbo-json",
- "unrs_resolver",
 ]
 
 [[package]]
@@ -8144,7 +8133,6 @@ dependencies = [
  "turborepo-devtools",
  "turborepo-dirs",
  "turborepo-download",
- "turborepo-engine",
  "turborepo-gitignore",
  "turborepo-http",
  "turborepo-json-rewrite",
@@ -8169,6 +8157,7 @@ dependencies = [
  "turborepo-signals",
  "turborepo-stdio",
  "turborepo-style",
+ "turborepo-task-graph",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-tool-install",
@@ -8309,40 +8298,6 @@ dependencies = [
  "tokio-rustls",
  "turborepo-http",
  "url",
-]
-
-[[package]]
-name = "turborepo-engine"
-version = "0.1.0"
-dependencies = [
- "convert_case 0.6.0",
- "futures",
- "insta",
- "itertools 0.14.0",
- "layout-rs",
- "miette",
- "petgraph 0.8.3",
- "pretty_assertions",
- "rand 0.9.3",
- "serde_json",
- "tempfile",
- "test-case",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "turbopath",
- "turborepo-config",
- "turborepo-env",
- "turborepo-errors",
- "turborepo-graph-utils",
- "turborepo-lockfiles",
- "turborepo-repository",
- "turborepo-stdio",
- "turborepo-task-id",
- "turborepo-turbo-json",
- "turborepo-types",
- "wax",
- "which",
 ]
 
 [[package]]
@@ -8539,6 +8494,7 @@ name = "turborepo-lsp"
 version = "0.1.0"
 dependencies = [
  "crop",
+ "globwalk",
  "go-parse-duration",
  "humantime",
  "itertools 0.14.0",
@@ -8557,7 +8513,6 @@ dependencies = [
  "turborepo-repository",
  "turborepo-stdio",
  "usage-rs",
- "wax",
 ]
 
 [[package]]
@@ -8584,7 +8539,6 @@ dependencies = [
  "rayon",
  "serde_json",
  "tempfile",
- "test-case",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -8594,7 +8548,6 @@ dependencies = [
  "turborepo-repository",
  "turborepo-task-id",
  "turborepo-turbo-json",
- "turborepo-unescape",
 ]
 
 [[package]]
@@ -8677,7 +8630,6 @@ name = "turborepo-process"
 version = "0.1.0"
 dependencies = [
  "console 0.16.2",
- "ctrlc",
  "futures",
  "itertools 0.14.0",
  "libc",
@@ -8690,6 +8642,7 @@ dependencies = [
  "tracing",
  "tracing-test",
  "turbopath",
+ "turborepo-signals",
  "turborepo-stdio",
  "turborepo-task-id",
  "windows-sys 0.59.0",
@@ -8723,15 +8676,14 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-config",
- "turborepo-engine",
  "turborepo-errors",
  "turborepo-lockfiles",
- "turborepo-microfrontends-config",
  "turborepo-repository",
  "turborepo-scm",
  "turborepo-setup",
  "turborepo-stdio",
  "turborepo-style",
+ "turborepo-task-graph",
  "turborepo-telemetry",
  "turborepo-turbo-json",
 ]
@@ -8744,16 +8696,21 @@ dependencies = [
  "async-graphql-axum",
  "axum",
  "camino",
+ "globwalk",
  "itertools 0.14.0",
  "miette",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_estree",
+ "oxc_parser",
+ "oxc_resolver 11.24.3",
+ "oxc_span",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
- "turbo-trace",
  "turbopath",
- "turborepo-engine",
  "turborepo-errors",
  "turborepo-lockfiles",
  "turborepo-microfrontends-config",
@@ -8764,7 +8721,10 @@ dependencies = [
  "turborepo-signals",
  "turborepo-stdio",
  "turborepo-style",
+ "turborepo-task-graph",
  "turborepo-task-id",
+ "turborepo-trace-core",
+ "turborepo-trace-lang-js",
  "turborepo-turbo-json",
  "turborepo-types",
  "webbrowser",
@@ -8775,11 +8735,18 @@ name = "turborepo-query-api"
 version = "0.1.0"
 dependencies = [
  "miette",
+ "serde_json",
  "thiserror 2.0.18",
  "turbopath",
+ "turborepo-boundaries",
+ "turborepo-env",
  "turborepo-repository",
  "turborepo-run-context",
+ "turborepo-scm",
+ "turborepo-scope",
  "turborepo-signals",
+ "turborepo-task-graph",
+ "turborepo-task-hash",
  "turborepo-types",
 ]
 
@@ -8830,10 +8797,10 @@ dependencies = [
  "turborepo-lockfiles",
  "turborepo-package-manager",
  "turborepo-rayon-compat",
+ "turborepo-repository",
  "turborepo-task-id",
  "turborepo-turbo-json",
  "turborepo-types",
- "wax",
  "which",
  "xxhash-rust",
 ]
@@ -8855,7 +8822,6 @@ dependencies = [
  "turbopath",
  "turborepo-config",
  "turborepo-filewatch",
- "turborepo-microfrontends-config",
  "turborepo-repository",
  "turborepo-scm",
  "turborepo-turbo-json",
@@ -8879,7 +8845,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "shared_child",
  "temp-env",
  "tempfile",
  "test-case",
@@ -8896,7 +8861,6 @@ dependencies = [
  "turborepo-ci",
  "turborepo-config",
  "turborepo-dirs",
- "turborepo-engine",
  "turborepo-env",
  "turborepo-errors",
  "turborepo-hash",
@@ -8921,6 +8885,7 @@ dependencies = [
  "turborepo-task-access",
  "turborepo-task-executor",
  "turborepo-task-filter",
+ "turborepo-task-graph",
  "turborepo-task-hash",
  "turborepo-task-id",
  "turborepo-telemetry",
@@ -8937,6 +8902,7 @@ dependencies = [
 name = "turborepo-run-cache"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "globwalk",
  "itertools 0.14.0",
  "serde_json",
@@ -8954,7 +8920,6 @@ dependencies = [
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-types",
- "turborepo-ui",
 ]
 
 [[package]]
@@ -8962,7 +8927,6 @@ name = "turborepo-run-context"
 version = "0.1.0"
 dependencies = [
  "turbopath",
- "turborepo-microfrontends-config",
  "turborepo-repository",
  "turborepo-scm",
  "turborepo-style",
@@ -9045,7 +9009,6 @@ dependencies = [
  "turborepo-hash",
  "turborepo-log",
  "turborepo-stdio",
- "wax",
  "which",
 ]
 
@@ -9053,6 +9016,7 @@ dependencies = [
 name = "turborepo-scope"
 version = "0.1.0"
 dependencies = [
+ "globwalk",
  "miette",
  "path-clean",
  "pretty_assertions",
@@ -9068,7 +9032,6 @@ dependencies = [
  "turborepo-repository",
  "turborepo-scm",
  "turborepo-types",
- "wax",
 ]
 
 [[package]]
@@ -9158,7 +9121,6 @@ dependencies = [
  "test-case",
  "thiserror 2.0.18",
  "tracing",
- "turbo-updater",
  "turbopath",
  "turborepo-build-info",
  "turborepo-dirs",
@@ -9175,6 +9137,8 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "libc",
+ "serial_test",
+ "signal-hook-registry",
  "thiserror 2.0.18",
  "tokio",
 ]
@@ -9224,6 +9188,7 @@ dependencies = [
  "chrono",
  "convert_case 0.6.0",
  "futures",
+ "globwalk",
  "insta",
  "itertools 0.14.0",
  "miette",
@@ -9238,7 +9203,6 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-cache",
- "turborepo-engine",
  "turborepo-env",
  "turborepo-errors",
  "turborepo-hash",
@@ -9253,11 +9217,11 @@ dependencies = [
  "turborepo-run-summary",
  "turborepo-scm",
  "turborepo-style",
+ "turborepo-task-graph",
  "turborepo-task-hash",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-types",
- "wax",
  "which",
 ]
 
@@ -9269,14 +9233,48 @@ dependencies = [
  "tokio",
  "tracing",
  "turbopath",
- "turborepo-engine",
  "turborepo-errors",
  "turborepo-repository",
  "turborepo-scm",
  "turborepo-scope",
+ "turborepo-task-graph",
  "turborepo-task-id",
  "turborepo-types",
  "wax",
+]
+
+[[package]]
+name = "turborepo-task-graph"
+version = "0.1.0"
+dependencies = [
+ "convert_case 0.6.0",
+ "futures",
+ "globwalk",
+ "insta",
+ "itertools 0.14.0",
+ "layout-rs",
+ "miette",
+ "petgraph 0.8.3",
+ "pretty_assertions",
+ "rand 0.9.3",
+ "serde_json",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "turbopath",
+ "turborepo-config",
+ "turborepo-env",
+ "turborepo-errors",
+ "turborepo-graph-utils",
+ "turborepo-lockfiles",
+ "turborepo-repository",
+ "turborepo-stdio",
+ "turborepo-task-id",
+ "turborepo-turbo-json",
+ "turborepo-types",
+ "which",
 ]
 
 [[package]]
@@ -9298,12 +9296,12 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-cache",
- "turborepo-engine",
  "turborepo-env",
  "turborepo-frameworks",
  "turborepo-hash",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-task-graph",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-types",
@@ -9432,6 +9430,7 @@ dependencies = [
  "fixedbitset 0.5.7",
  "memchr",
  "rayon",
+ "regex",
  "serde",
  "serde_json",
  "smallvec",
@@ -9710,19 +9709,13 @@ dependencies = [
  "turborepo-errors",
  "turborepo-secret",
  "turborepo-task-id",
- "wax",
 ]
 
 [[package]]
 name = "turborepo-ui"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "console 0.16.2",
- "tempfile",
- "thiserror 2.0.18",
- "tracing",
- "turbopath",
  "turborepo-log",
  "turborepo-stdio",
  "turborepo-style",
@@ -9781,7 +9774,6 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-config",
- "turborepo-engine",
  "turborepo-filewatch",
  "turborepo-log",
  "turborepo-query-api",
@@ -9794,6 +9786,7 @@ dependencies = [
  "turborepo-signals",
  "turborepo-style",
  "turborepo-task-filter",
+ "turborepo-task-graph",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-tracing",

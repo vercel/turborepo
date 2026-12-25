@@ -3,7 +3,7 @@
 //! `turbo trace` reads `turbo.json` itself (`turborepo-trace-tasks`,
 //! `sources/turbo.rs`) to know which task's outputs a test may read. Its
 //! `dependsOn` and `outputs` must cover what turbo resolves for every task
-//! (`Engine::task_definition`, as `turbo run --dry=json` prints it under
+//! (`TaskGraph::task_definition`, as `turbo run --dry=json` prints it under
 //! `resolvedTaskDefinition`), on every integration fixture turbo can plan:
 //! equal where one definition of the root `turbo.json` applies, and a superset
 //! where a package `turbo.json` or a root `<package>#<task>` adds to it (the
@@ -25,7 +25,7 @@ use std::{
 
 use turborepo_trace_tasks::{
     Options, TaskRef, analyze_package,
-    sources::{SourceCx, TaskSource, Workspace, turbo::Turbo},
+    sources::{Fsx, SourceCx, TaskSource, Workspace, turbo::Turbo},
 };
 
 use crate::common::{run_turbo_with_env, setup};
@@ -175,6 +175,57 @@ fn turbo_side(
     planned.then_some(out)
 }
 
+/// The JavaScript workspace members of `root`, through Turborepo's workspace
+/// globs.
+fn js_workspace_members(root: &Path) -> Vec<String> {
+    use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_repository::{
+        bootstrap::javascript::JavaScriptWorkspace,
+        package_json::PackageJson,
+        package_manager::{PackageManager, PackageManagerFallback},
+        repo_files::RepoFiles,
+    };
+
+    let Ok(abs) = AbsoluteSystemPathBuf::try_from(root) else {
+        return Vec::new();
+    };
+    let Ok(package_json) = PackageJson::load(&abs.join_component("package.json")) else {
+        return Vec::new();
+    };
+    let repo_files = RepoFiles::new();
+    let resolved = JavaScriptWorkspace::resolve(
+        &abs,
+        &package_json,
+        &repo_files,
+        PackageManagerFallback::DetectOrNpm,
+    )
+    .ok();
+    let globs = resolved
+        .as_ref()
+        .and_then(|r| r.workspace_globs().cloned())
+        .or_else(|| {
+            root.join("pnpm-workspace.yaml").is_file().then(|| {
+                PackageManager::Pnpm
+                    .get_workspace_globs(&abs, &repo_files)
+                    .ok()
+            })?
+        });
+    let Some(globs) = globs else {
+        return Vec::new();
+    };
+    let Ok(files) = globs.get_package_jsons(&abs) else {
+        return Vec::new();
+    };
+    files
+        .filter_map(|p| {
+            let dir = p.parent()?;
+            let rel = dir.as_std_path().strip_prefix(root).ok()?;
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            (!rel.is_empty()).then_some(rel)
+        })
+        .collect()
+}
+
 /// The trace's packages: the `package.json` workspaces, and the directories
 /// with a `Cargo.toml`, a `pyproject.toml` or a `go.mod` (the graph's crates,
 /// Python projects and Go modules).
@@ -206,8 +257,7 @@ fn trace_workspace(root: &Path) -> Workspace {
             }
         }
     }
-    let js = Workspace::discover(root);
-    let mut rels: Vec<String> = js.packages.iter().map(|p| p.rel.clone()).collect();
+    let mut rels = js_workspace_members(root);
     walk(root, root, &mut rels);
     Workspace::from_roots(root, rels)
 }
@@ -233,6 +283,7 @@ fn trace_side(
         let cx = SourceCx {
             workspace: ws,
             package: pkg,
+            fs: &Fsx,
         };
         for t in analyze_package(ws, pkg, &Options::default()) {
             tasks.insert(
