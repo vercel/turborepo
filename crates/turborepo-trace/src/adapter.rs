@@ -314,10 +314,11 @@ fn change_list(files: Vec<ChangedFile>) -> ChangeList {
     let mut changes = Vec::new();
     let mut links = BTreeSet::new();
     for f in files {
+        let path = f.path.to_unix().to_string();
         if f.is_symlink_at_base {
-            links.insert(f.path.to_string());
+            links.insert(path.clone());
         }
-        changes.push(Change::new(trace_kind(f.status), f.path.as_str()));
+        changes.push(Change::new(trace_kind(f.status), &path));
     }
     changes.sort();
     changes.dedup();
