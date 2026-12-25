@@ -259,8 +259,14 @@ function trailingLineEnd(text: string, offset: number): number {
     index += 1;
   }
   if (text.startsWith("//", index)) {
-    const newline = text.indexOf("\n", index);
-    return newline === -1 ? text.length : newline + 1;
+    let end = index + 2;
+    while (end < text.length && text[end] !== "\n" && text[end] !== "\r") {
+      end += 1;
+    }
+    if (end === text.length) {
+      return end;
+    }
+    return end + (text[end] === "\r" && text[end + 1] === "\n" ? 2 : 1);
   }
   if (text.startsWith("/*", index)) {
     const commentEnd = text.indexOf("*/", index + 2);
