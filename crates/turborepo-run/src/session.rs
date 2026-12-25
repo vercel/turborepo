@@ -223,6 +223,26 @@ pub(crate) fn validate_observability_config(opts: &Opts) -> Result<(), Error> {
 /// The API client policy shared by the full session and the cache-only handle:
 /// full sessions also create a client for linked analytics, while cache-only
 /// callers only need one when the remote cache is in use.
+fn needs_api_client(opts: &Opts, api_auth: &Option<APIAuth>, linked_analytics: bool) -> bool {
+    let linked = api_auth.as_ref().is_some_and(APIAuth::is_linked);
+    let remote = opts.cache_opts.cache.remote.should_use() && api_auth.is_some();
+    remote || (linked_analytics && linked)
+}
+
+/// Starts the native-certificate client warmup before repository discovery so
+/// a later client selection does not fall back to bundled roots while system
+/// roots are still loading.
+pub(crate) fn warm_http_client(
+    opts: &Opts,
+    api_auth: &Option<APIAuth>,
+    http_client: &SharedHttpClient,
+    linked_analytics: bool,
+) {
+    if needs_api_client(opts, api_auth, linked_analytics) {
+        http_client.activate();
+    }
+}
+
 async fn resolve_api_client(
     opts: &Opts,
     api_auth: &Option<APIAuth>,
@@ -230,9 +250,7 @@ async fn resolve_api_client(
     version: &'static str,
     linked_analytics: bool,
 ) -> Result<Option<APIClient>, Error> {
-    let linked = api_auth.as_ref().is_some_and(APIAuth::is_linked);
-    let remote = opts.cache_opts.cache.remote.should_use() && api_auth.is_some();
-    if !(remote || (linked_analytics && linked)) {
+    if !needs_api_client(opts, api_auth, linked_analytics) {
         return Ok(None);
     }
 

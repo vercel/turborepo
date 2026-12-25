@@ -939,6 +939,8 @@ impl RunBuilder {
         // language server and the `turbo daemon` commands.
         run_telemetry.track_daemon_init(DaemonInitStatus::Disabled);
 
+        session::warm_http_client(&self.opts, &self.api_auth, &self.http_client, true);
+
         // --parallel removes inter-package dependencies from the graph after
         // construction, so a graph shared with other runs cannot be reused for
         // it. A shared graph that still carries inventory-only scopes has no
