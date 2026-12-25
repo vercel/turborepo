@@ -96,10 +96,20 @@ fn main() -> Result<()> {
     std::panic::set_hook(Box::new(turborepo_cli::panic_handler));
 
     let query_server: Arc<dyn turborepo_cli::QueryServer> = Arc::new(TurboQueryServer);
-    let exit_code = turborepo_cli::main(Some(query_server), invocation).unwrap_or_else(|err| {
-        turborepo_stdio::stderrln!("{:?}", Report::new(err));
-        1
-    });
+    let worker = std::thread::Builder::new()
+        .name("turbo".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
+            let invocation = Invocation::scan(&args);
+            turborepo_cli::main(Some(query_server), invocation).unwrap_or_else(|err| {
+                turborepo_stdio::stderrln!("{:?}", Report::new(err));
+                1
+            })
+        })
+        .expect("spawn turbo worker");
+    let exit_code = worker
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 
     turborepo_cli::finish_heap_profile();
     turborepo_cli::process_exit::exit(exit_code)
