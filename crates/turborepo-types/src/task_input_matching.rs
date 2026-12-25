@@ -31,13 +31,12 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use globwalk::PackageInput;
+use globwalk::{Matcher, PackageInput, PatternSet};
 use turbopath::{AnchoredSystemPathBuf, RelativeUnixPathBuf};
-use wax::Program;
 
 use crate::{EffectiveTaskInputs, TaskInputs, TaskOutputs};
 
-type CompiledGlob = Arc<wax::Glob<'static>>;
+type CompiledGlob = Arc<Matcher>;
 
 /// Shares compiled globs between tasks.
 ///
@@ -221,9 +220,9 @@ fn compile_globs_with_cache(
     })
 }
 
-fn compile_glob(raw: &str, resolved: &str) -> Result<wax::Glob<'static>, InvalidTaskInputGlob> {
-    wax::Glob::new(resolved)
-        .map(wax::Glob::into_owned)
+fn compile_glob(raw: &str, resolved: &str) -> Result<Matcher, InvalidTaskInputGlob> {
+    PatternSet::new(&[resolved], &[] as &[&str])
+        .exact_matcher()
         .map_err(|error| InvalidTaskInputGlob {
             glob: raw.to_string(),
             error: Box::new(error),
@@ -270,7 +269,7 @@ impl ModeGlobs {
                     if let Some(tree) = globwalk::directory_inclusion_tree(&resolved) {
                         mode.walked.push(cache.compile(raw, &tree)?);
                     }
-                    if glob.variance().is_invariant() {
+                    if glob.is_invariant() {
                         mode.stat_inclusions.push(glob);
                     } else {
                         mode.walked.push(glob);
@@ -339,7 +338,7 @@ impl ModeGlobs {
             if let Some(directory) = globwalk::directory_inclusion_tree(resolved) {
                 mode.walked.push(cache.compile(glob_str, &directory)?);
             }
-            let read_with_stat = glob.variance().is_invariant() || (default && input.is_literal());
+            let read_with_stat = glob.is_invariant() || (default && input.is_literal());
             if read_with_stat {
                 mode.stat_inclusions.push(glob);
             } else {
@@ -932,6 +931,52 @@ mod tests {
                 ..Default::default()
             },
             true,
+        );
+    }
+
+    /// Task matching compiles input globs through the same shared policy as
+    /// the walker, so a repeated globstar is normalized instead of failing.
+    #[test]
+    fn repeated_globstars_follow_the_shared_pattern_policy() {
+        let inputs = explicit(&["src/**/**"]);
+        assert_match(
+            "packages/lib-a/src/index.ts",
+            "packages/lib-a",
+            &inputs,
+            true,
+        );
+        assert_match(
+            "packages/lib-b/src/index.ts",
+            "packages/lib-a",
+            &inputs,
+            false,
+        );
+        assert!(
+            compile_globs(
+                &TaskInputs {
+                    globs: vec!["**/**".to_string()],
+                    ..Default::default()
+                },
+                "packages/lib-a"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn literal_inputs_follow_the_platform_case_rules() {
+        let inputs = explicit(&["src/Index.ts"]);
+        let compiled = compile_globs(&inputs, "packages/lib-a").unwrap();
+        let lowercase_matches = file_matches_compiled_inputs(
+            "packages/lib-a/src/index.ts",
+            "packages/lib-a",
+            "packages/lib-a/",
+            &compiled,
+        );
+        assert_eq!(
+            lowercase_matches,
+            cfg!(windows),
+            "literal paths match case-insensitively through the platform rule"
         );
     }
 

@@ -300,7 +300,8 @@ impl GlobValidationCache {
         if let Some(error) = lock_or_recover(&self.0).get(expression) {
             return error.clone();
         }
-        let error = wax::Glob::new(expression)
+        let error = globwalk::PatternSet::new(&[expression], &[] as &[&str])
+            .exact_matcher()
             .err()
             .map(|error| error.to_string());
         let mut cache = lock_or_recover(&self.0);
@@ -1846,7 +1847,8 @@ mod tests {
     fn glob_validation_cache_matches_building_the_glob() {
         let cache = GlobValidationCache::default();
         for expression in ["dist/**", "src/**/*.{ts,tsx}", "**/[", "a/**b", "{a,b"] {
-            let expected = wax::Glob::new(expression)
+            let expected = globwalk::PatternSet::new(&[expression], &[] as &[&str])
+                .exact_matcher()
                 .err()
                 .map(|error| error.to_string());
             // The first call builds the glob and the second reuses the result.

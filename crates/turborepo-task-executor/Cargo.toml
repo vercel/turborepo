@@ -34,6 +34,7 @@ turborepo-process = { workspace = true }
 
 # Walking the task graph and hashing its tasks
 convert_case = "0.6.0"
+globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 itertools = { workspace = true }
 petgraph = { workspace = true }
 rayon = "1.7.0"
@@ -42,7 +43,6 @@ turborepo-rayon-compat = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-task-graph = { workspace = true }
 turborepo-task-hash = { workspace = true }
-wax = { workspace = true }
 
 # Repository state the visitor reads
 turborepo-run-context = { workspace = true }

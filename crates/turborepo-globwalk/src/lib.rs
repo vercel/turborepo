@@ -532,6 +532,14 @@ fn needs_path_cleaning(s: &str) -> bool {
     false
 }
 
+/// The literal path prefix of `pattern` after [`fix_glob_pattern`], the path
+/// up to the first token that can match more than one path.
+pub fn literal_prefix(pattern: &str) -> Result<PathBuf, WalkError> {
+    let fixed = fix_glob_pattern(pattern);
+    let glob = glob_with_contextual_error(fixed.as_ref())?;
+    Ok(glob.partition().0)
+}
+
 /// Returns true if the pattern contains glob metacharacters (*, ?, [, {).
 /// Literal file paths return false.
 pub fn is_glob_pattern(pattern: &str) -> bool {
@@ -760,6 +768,7 @@ fn normalize_matcher_pattern(pattern: &str) -> Cow<'_, str> {
 pub struct Matcher {
     include: Vec<MatcherPattern>,
     exclude: Vec<MatcherPattern>,
+    single_inclusion_invariant: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -775,6 +784,8 @@ impl Matcher {
         include_literal: IncludeLiteral,
     ) -> Result<Self, WalkError> {
         let mut include_patterns = Vec::with_capacity(include.len() * 2);
+        let mut single_inclusion_invariant = include.len() == 1;
+        let mut tree_widened = false;
         for pattern in include {
             // `PatternSet::new` has already fixed the stored pattern once; the
             // walker fixes it again in `preprocess_paths_and_globs`, so a
@@ -785,13 +796,17 @@ impl Matcher {
                 IncludeLiteral::Tree => normalize_matcher_pattern(&fixed),
                 IncludeLiteral::Path => Cow::Borrowed(pattern.as_str()),
             };
-            include_patterns.push(MatcherPattern::compile(&normalized)?);
+            let compiled = MatcherPattern::compile(&normalized)?;
+            single_inclusion_invariant &= compiled.is_invariant();
+            include_patterns.push(compiled);
             if matches!(include_literal, IncludeLiteral::Tree)
                 && let Some(tree) = directory_inclusion_tree(&normalized)
             {
+                tree_widened = true;
                 include_patterns.push(MatcherPattern::compile(&tree)?);
             }
         }
+        let single_inclusion_invariant = single_inclusion_invariant && !tree_widened;
 
         let mut exclude_patterns = Vec::with_capacity(exclude.len() * 2);
         for pattern in exclude {
@@ -808,7 +823,16 @@ impl Matcher {
         Ok(Self {
             include: include_patterns,
             exclude: exclude_patterns,
+            single_inclusion_invariant,
         })
+    }
+
+    /// Whether the set has exactly one inclusion, and that inclusion names a
+    /// single path that the walker reads with one `stat` instead of walking.
+    /// Only [`PatternSet::exact_matcher`] keeps a literal inclusion from being
+    /// widened to its directory tree, so the path stays a single path.
+    pub fn is_invariant(&self) -> bool {
+        self.single_inclusion_invariant
     }
 
     /// Whether the set excludes `path`, regardless of its inclusions.
@@ -848,6 +872,13 @@ impl MatcherPattern {
             });
         }
         glob_with_contextual_error(pattern).map(Self::Glob)
+    }
+
+    fn is_invariant(&self) -> bool {
+        match self {
+            Self::Glob(glob) => glob.variance().is_invariant(),
+            Self::Tree(_) | Self::Segment { .. } => false,
+        }
     }
 
     fn is_match(&self, path: &str) -> bool {
@@ -5423,6 +5454,53 @@ mod pattern_set_test {
             .expect("walk rewrites the stored pattern");
         assert!(walked.contains(&root.join_components(&["src", "generated", "x.ts"])));
         assert!(matcher.is_match("src/generated/x.ts"));
+    }
+
+    #[test]
+    fn exact_matcher_reports_a_single_invariant_inclusion() {
+        let literal = PatternSet::new(&["pkg/src/index.ts"], &[] as &[&str])
+            .exact_matcher()
+            .unwrap();
+        assert!(literal.is_invariant());
+        assert!(literal.is_match("pkg/src/index.ts"));
+        assert!(!literal.is_match("pkg/src/index.tsx"));
+
+        let glob = PatternSet::new(&["pkg/src/**"], &[] as &[&str])
+            .exact_matcher()
+            .unwrap();
+        assert!(!glob.is_invariant());
+
+        let tree = PatternSet::new(&["pkg/src/index.ts"], &[] as &[&str])
+            .matcher()
+            .unwrap();
+        assert!(
+            !tree.is_invariant(),
+            "a walker-shaped matcher widens a literal to its tree"
+        );
+    }
+
+    #[test]
+    fn literal_prefix_stops_before_the_first_wildcard() {
+        assert_eq!(
+            crate::literal_prefix("packages/*")
+                .unwrap()
+                .to_slash_lossy(),
+            "packages"
+        );
+        assert_eq!(
+            crate::literal_prefix("packages/**/**")
+                .unwrap()
+                .to_slash_lossy(),
+            "packages"
+        );
+        assert_eq!(
+            crate::literal_prefix("dist").unwrap().to_slash_lossy(),
+            "dist"
+        );
+        assert!(matches!(
+            crate::literal_prefix("packages/{["),
+            Err(WalkError::BadPattern(_, _))
+        ));
     }
 
     #[test]

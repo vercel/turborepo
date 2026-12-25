@@ -22,6 +22,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
+globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 turbopath = { workspace = true }
 turborepo-config = { path = "../turborepo-config" }
 turborepo-env = { workspace = true }
@@ -32,7 +33,6 @@ turborepo-stdio = { workspace = true }
 turborepo-task-id = { path = "../turborepo-task-id" }
 turborepo-turbo-json = { path = "../turborepo-turbo-json" }
 turborepo-types = { workspace = true }
-wax = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]

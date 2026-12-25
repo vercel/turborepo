@@ -12,7 +12,6 @@ use turborepo_turbo_json::{
     TurboJson,
 };
 use turborepo_types::{TaskArgs, TaskCommandOverride, TaskDefinition};
-use wax::Program;
 
 use super::{EngineBuilder, inheritance::resolve_extends};
 use crate::{
@@ -797,10 +796,12 @@ fn validate_forbidden_outputs(
             .forbidden_output_prefixes
             .iter()
             .find(|environment| {
-                wax::Glob::new(normalized).is_ok_and(|glob| {
-                    let probe = format!("{environment}/__turbo_venv_probe__");
-                    glob.is_match(environment.as_str()) || glob.is_match(probe.as_str())
-                })
+                globwalk::PatternSet::new(&[normalized], &[] as &[&str])
+                    .exact_matcher()
+                    .is_ok_and(|matcher| {
+                        let probe = format!("{environment}/__turbo_venv_probe__");
+                        matcher.is_match(environment.as_str()) || matcher.is_match(probe.as_str())
+                    })
             })
         else {
             continue;
@@ -1093,7 +1094,7 @@ mod derived_io_tests {
             forbidden_output_prefixes: vec!["../../.venv".to_string()],
             ..Default::default()
         };
-        for output in ["../../.venv/**", "../../**"] {
+        for output in ["../../.venv/**", "../../**", "../../.venv/**/**"] {
             let mut task = TaskDefinition::default();
             task.outputs.inclusions.push(output.to_string());
             assert!(validate_forbidden_outputs(&task_id, &task, &derived).is_err());
