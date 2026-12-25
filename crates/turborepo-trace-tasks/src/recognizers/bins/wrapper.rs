@@ -30,7 +30,7 @@ use std::{
     sync::OnceLock,
 };
 
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::fsx;
 
 use crate::{
     recognizers::{run::package_name, util::resolve_js_file},

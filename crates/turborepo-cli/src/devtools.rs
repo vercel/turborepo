@@ -25,7 +25,7 @@ use turborepo_turbo_json::{RootConfig, TurboJsonLoader, TurboJsonReader};
 use crate::{
     Args,
     cli::resolve_configuration_from_args_and_root,
-    commands::{CommandBase, managed},
+    commands::{ConfigCtx, managed},
     env::Env,
 };
 
@@ -56,10 +56,10 @@ impl ProperTaskGraphBuilder {
     /// Selects managed tools for turbo's own probes before the first build,
     /// like `turbo run`. Invalid configuration is left to that build.
     pub fn activate_managed(&mut self) -> Result<(), turborepo_run::Error> {
-        let Ok((opts, root_config)) = self.resolve_opts() else {
+        let Ok((ctx, _opts)) = self.resolve_ctx() else {
             return Ok(());
         };
-        let managed = managed::select_for_discovery(&self.base(opts, root_config))?;
+        let managed = managed::select_for_discovery(&ctx)?;
         self.managed = managed.map(|tools| tools.snapshot().fingerprint().to_owned());
         Ok(())
     }
@@ -67,12 +67,8 @@ impl ProperTaskGraphBuilder {
     /// Reselects managed tools for every build like a new command, so drift
     /// fails with `turbo setup` guidance instead of probing other tools. A
     /// different selection still asks for a restart, matching `turbo watch`.
-    fn reselect_managed(
-        &self,
-        opts: &Opts,
-        root_config: Option<&RootConfig>,
-    ) -> Result<ProbeEnv, TaskGraphError> {
-        let current = managed::select_for_discovery(&self.base(opts.clone(), root_config.cloned()))
+    fn reselect_managed(&self, ctx: &ConfigCtx) -> Result<ProbeEnv, TaskGraphError> {
+        let current = managed::select_for_discovery(ctx)
             .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
         if current.as_ref().map(|tools| tools.snapshot().fingerprint()) != self.managed.as_deref() {
             return Err(TaskGraphError::BuildError(
@@ -87,18 +83,7 @@ impl ProperTaskGraphBuilder {
         }
     }
 
-    fn base(&self, opts: Opts, root_config: Option<RootConfig>) -> CommandBase {
-        CommandBase::from_opts(
-            opts,
-            self.repo_root.clone(),
-            crate::get_version(),
-            ColorConfig::new(true),
-            self.env.clone(),
-        )
-        .with_root_config(root_config)
-    }
-
-    fn resolve_opts(&self) -> Result<(Opts, Option<RootConfig>), TaskGraphError> {
+    fn resolve_ctx(&self) -> Result<(ConfigCtx, Opts), TaskGraphError> {
         let (config, root_config) =
             resolve_configuration_from_args_and_root(&self.repo_root, &self.args, &self.env)
                 .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
@@ -111,10 +96,18 @@ impl ProperTaskGraphBuilder {
                 root_turbo_json_path, self.repo_root
             )));
         }
+        let ctx = ConfigCtx::from_config(
+            self.repo_root.clone(),
+            crate::get_version(),
+            ColorConfig::new(true),
+            &self.env,
+            &config,
+            root_config.as_ref(),
+        );
         let invocation = self.args.run_invocation();
         let opts = Opts::new(&self.repo_root, &invocation, config, self.env.ambient())
             .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
-        Ok((opts, root_config))
+        Ok((ctx, opts))
     }
 
     /// Build the package graph for the repository
@@ -283,10 +276,11 @@ impl ProperTaskGraphBuilder {
     }
 
     async fn build_graph_data(&self) -> Result<GraphData, TaskGraphError> {
-        let (opts, root_config) = self.resolve_opts()?;
-        let probe_env = self.reselect_managed(&opts, root_config.as_ref())?;
+        let (ctx, opts) = self.resolve_ctx()?;
+        let probe_env = self.reselect_managed(&ctx)?;
         let pkg_graph = self.build_package_graph(&opts, probe_env).await?;
         let package_graph = package_graph_to_data(&pkg_graph);
+        let root_config = ctx.root_config().cloned();
         let task_graph = self.build_engine_task_graph(&pkg_graph, &opts, root_config)?;
         Ok(GraphData {
             package_graph,
@@ -501,10 +495,10 @@ mod tests {
         builder.build_graphs().await.expect("build from turbo.json");
         assert!(
             builder
-                .resolve_opts()
+                .resolve_ctx()
                 .expect("resolve turbo.json")
                 .0
-                .repo_opts
+                .repo_opts()
                 .root_turbo_json_path
                 .ends_with("turbo.json")
         );
@@ -522,10 +516,10 @@ mod tests {
             .expect("build from turbo.jsonc");
         assert!(
             builder
-                .resolve_opts()
+                .resolve_ctx()
                 .expect("resolve turbo.jsonc")
                 .0
-                .repo_opts
+                .repo_opts()
                 .root_turbo_json_path
                 .ends_with("turbo.jsonc")
         );
@@ -562,10 +556,10 @@ mod tests {
             .expect("refresh still uses custom config");
         assert_eq!(
             builder
-                .resolve_opts()
+                .resolve_ctx()
                 .expect("resolve custom config")
                 .0
-                .repo_opts
+                .repo_opts()
                 .root_turbo_json_path,
             custom_config
         );

@@ -57,8 +57,7 @@ use std::{
     },
 };
 
-use turborepo_trace_core::{Observations, UncertaintyKind};
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{Observations, UncertaintyKind, fsx};
 
 use self::{
     eval::{Exp, Glob, Issue, Origin, Var, Vars, has_unknown, pattern_match, subst_stem},

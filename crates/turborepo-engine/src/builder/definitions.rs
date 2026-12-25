@@ -8,8 +8,8 @@ use turborepo_repository::{
 };
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{
-    ConfigResolver, HasConfigBeyondExtends, ProcessedCommand, ProcessedTaskDefinition,
-    RawTaskDefinition, TurboJson,
+    ConfigResolver, HasConfigBeyondExtends, ProcessedCommand, RawTaskDefinition, TaskConfig,
+    TurboJson,
 };
 use turborepo_types::{TaskArgs, TaskCommandOverride, TaskDefinition};
 use wax::Program;
@@ -392,7 +392,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 .map(|context| (context.task_contract(), authored_task)),
         );
 
-        let mut processed_task_definition = ProcessedTaskDefinition::from_iter(
+        let mut processed_task_definition = TaskConfig::from_iter(
             chain_definitions
                 .into_iter()
                 .map(|(definition, _)| definition),
@@ -579,7 +579,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         turbo_json_loader: &L,
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
-    ) -> Result<Vec<ProcessedTaskDefinition>, BuilderError> {
+    ) -> Result<Vec<TaskConfig>, BuilderError> {
         let package_name = PackageName::from(task_id.package());
         let turbo_json_chain = self.turbo_json_chain(turbo_json_loader, &package_name)?;
         let registered_task = self
@@ -618,15 +618,14 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         is_single: bool,
         should_validate_engine: bool,
         registered_task: bool,
-    ) -> Result<Vec<(ProcessedTaskDefinition, bool)>, BuilderError> {
+    ) -> Result<Vec<(TaskConfig, bool)>, BuilderError> {
         let mut task_definitions = Vec::new();
 
         // Walk from most to least specific so an inheritance reset also
         // skips overridden definitions within the same file.
         for (index, config) in turbo_json_chain.into_iter().enumerate().rev() {
             for (raw, scoped) in keys.matches(config, true).rev() {
-                let definition =
-                    ProcessedTaskDefinition::from_raw(raw.clone(), &config.future_flags)?;
+                let definition = TaskConfig::from_raw(raw.clone(), &config.future_flags)?;
                 let reset = raw
                     .extends
                     .as_ref()

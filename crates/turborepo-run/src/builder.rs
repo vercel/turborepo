@@ -24,7 +24,6 @@ use turborepo_process::ProcessManager;
 #[cfg(test)]
 use turborepo_repository::{bootstrap::Registry, change_mapper::PackageInclusionReason};
 use turborepo_repository::{
-    discovery::{CachingPackageDiscovery, LocalPackageDiscovery},
     package_graph::{LazyPlan, PackageGraph, PackageName},
     package_json,
     repo_files::RepoFiles,
@@ -84,7 +83,7 @@ struct RepoDiscovery {
     /// the watcher coordinator's async future size.
     workspace: Box<Workspace>,
     task_access_enabled: bool,
-    lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
+    lazy_plan: Option<LazyPlan>,
     scm_state_prefetch: Option<ScmStatePrefetch>,
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
     repo_index: PendingRepoIndex,
@@ -101,7 +100,7 @@ fn resolved_single_package(requested: bool, graph: &PackageGraph) -> bool {
 
 struct ExecutionContextInput<'a> {
     pkg_dep_graph: Arc<PackageGraph>,
-    lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
+    lazy_plan: Option<LazyPlan>,
     scm: &'a SCM,
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
@@ -1980,8 +1979,8 @@ mod origins_match_tests {
     use turbopath::AnchoredSystemPathBuf;
     use turborepo_engine::Building;
     use turborepo_repository::{
-        discovery::PackageDiscovery, package_graph::PackageGraph, package_json::PackageJson,
-        package_manager::PackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        test_support::StaticPackageDiscovery,
     };
 
     use super::*;
@@ -1989,31 +1988,6 @@ mod origins_match_tests {
 
     fn parsed<S: AsRef<str>>(patterns: &[S]) -> Vec<TargetSelector> {
         parse_target_selectors(patterns).unwrap()
-    }
-
-    struct MockDiscovery;
-
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            Ok(turborepo_repository::discovery::DiscoveryResponse {
-                package_manager: PackageManager::Npm,
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            self.discover_packages().await
-        }
     }
 
     fn package_graph_with_dependencies(
@@ -2048,7 +2022,7 @@ mod origins_match_tests {
             .unwrap();
         rt.block_on(
             PackageGraph::builder(root, Default::default())
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
                 .with_package_jsons(Some(package_jsons))
                 .build(),
         )
@@ -2284,7 +2258,7 @@ mod origins_match_tests {
 
         let js_package_path = repo_root.join_components(&["packages", "web", "package.json"]);
         PackageGraph::builder_optional(repo_root, Some(PackageJson::default()))
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(HashMap::from([(
                 js_package_path,
                 PackageJson {

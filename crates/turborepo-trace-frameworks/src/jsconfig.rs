@@ -19,7 +19,10 @@ use std::{
     rc::Rc,
 };
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{
+    UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{
@@ -28,7 +31,7 @@ use turborepo_trace_lang_js::{
     },
 };
 
-use crate::{fsx, fsx::PathFsx, inputs::FrameworkUncertainty};
+use crate::inputs::FrameworkUncertainty;
 
 /// Extensions tried for local helper requests.
 const HELPER_EXTS: &[&str] = &["js", "cjs", "mjs", "ts", "cts", "mts", "json"];

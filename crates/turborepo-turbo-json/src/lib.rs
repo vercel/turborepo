@@ -44,15 +44,11 @@ pub use loader::{
     TurboJsonPath, TurboJsonReader, TurboJsonUpdater, load_from_path,
 };
 pub use parser::{BiomeParseError, parse_turbo_json};
-pub use processed::{
-    ProcessedCommand, ProcessedDependsOn, ProcessedEnv, ProcessedInputs, ProcessedOutputs,
-    ProcessedPassThroughEnv, ProcessedTags, ProcessedTaskDefinition, ProcessedWith,
-    duplicate_startup_error,
-};
+pub use processed::{Inheritable, ProcessedCommand, ProcessedInputs, duplicate_startup_error};
 pub use raw::{
     HasConfigBeyondExtends, Pipeline, RawExperimentalObservability, RawObservabilityOtel,
     RawObservabilityOtelMetrics, RawPackageTurboJson, RawRemoteCacheOptions, RawRootTurboJson,
-    RawTaskDefinition, RawTurboJson, RootConfig,
+    RawTaskDefinition, RawTurboJson, RootConfig, TaskConfig,
 };
 pub use resolver::{
     AmbiguousExtends, ChainError, ChainLoader, ConfigResolver, CyclicExtends,
@@ -292,17 +288,13 @@ impl TurboJson {
         &self,
         task_id: &TaskId,
         task_name: &TaskName,
-    ) -> Result<Option<ProcessedTaskDefinition>, Error> {
+    ) -> Result<Option<TaskConfig>, Error> {
         match self.tasks.get(&task_id.as_task_name()) {
-            Some(entry) => {
-                ProcessedTaskDefinition::from_raw(entry.value.clone(), &self.future_flags).map(Some)
-            }
+            Some(entry) => TaskConfig::from_raw(entry.value.clone(), &self.future_flags).map(Some),
             None => self
                 .tasks
                 .get(task_name)
-                .map(|entry| {
-                    ProcessedTaskDefinition::from_raw(entry.value.clone(), &self.future_flags)
-                })
+                .map(|entry| TaskConfig::from_raw(entry.value.clone(), &self.future_flags))
                 .transpose(),
         }
     }
@@ -438,9 +430,9 @@ impl TaskInputsFromProcessed for turborepo_types::TaskInputs {
     }
 }
 
-/// Creates TaskOutputs from ProcessedOutputs with resolved paths
+/// Creates TaskOutputs from parsed output globs with resolved paths
 pub fn task_outputs_from_processed(
-    outputs: ProcessedOutputs,
+    outputs: Vec<Glob>,
     turbo_root_path: &RelativeUnixPath,
 ) -> Result<turborepo_types::TaskOutputs, Error> {
     let mut inclusions = Vec::new();
@@ -448,7 +440,10 @@ pub fn task_outputs_from_processed(
 
     // Resolve all globs with the turbo_root path
     // Absolute path validation was already done during glob parsing
-    let resolved = outputs.resolve(turbo_root_path);
+    let resolved = outputs
+        .iter()
+        .map(|glob| glob.resolve(turbo_root_path))
+        .collect::<Vec<_>>();
 
     for glob_str in resolved {
         if let Some(stripped_glob) = glob_str.strip_prefix('!') {
@@ -1012,14 +1007,11 @@ mod tests {
     ) -> Result<()> {
         let raw_task_outputs: Vec<UnescapedString> = serde_json::from_str(task_outputs_str)?;
         let turbo_root = RelativeUnixPath::new("../..")?;
-        let processed_outputs = ProcessedOutputs {
-            globs: raw_task_outputs
-                .into_iter()
-                .map(|glob| Glob::parse_output(Spanned::new(glob)))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| anyhow::anyhow!("{}", e))?,
-            extends: false,
-        };
+        let processed_outputs = raw_task_outputs
+            .into_iter()
+            .map(|glob| Glob::parse_output(Spanned::new(glob)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
         let task_outputs = task_outputs_from_processed(processed_outputs, turbo_root)
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         assert_eq!(task_outputs, expected_task_outputs);

@@ -17,7 +17,6 @@ use turborepo_errors::Spanned;
 use turborepo_repository::{
     bootstrap::{EcosystemDescriptor, Registry, ecosystem_descriptors},
     change_mapper::PackageInclusionReason,
-    discovery::{CachingPackageDiscovery, LocalPackageDiscovery},
     package_graph::{LazyPlan, PackageGraph, PackageName, TaskEntrypointPreference},
     repo_files::RepoFiles,
     toolchain::ToolchainId,
@@ -266,7 +265,7 @@ struct PassEngineContext<'a> {
 
 struct SettleInput<'a> {
     pkg_dep_graph: Arc<PackageGraph>,
-    lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
+    lazy_plan: Option<LazyPlan>,
     turbo_json_loader: &'a TurboJsonLoader,
     root_turbo_json: &'a TurboJson,
     env_at_execution_start: &'a EnvironmentVariableMap,
@@ -283,7 +282,7 @@ pub(crate) struct TaskPlanningInput<'a> {
     pub(crate) add_all_tasks: bool,
     pub(crate) should_validate_engine: bool,
     pub(crate) pkg_dep_graph: Arc<PackageGraph>,
-    pub(crate) lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
+    pub(crate) lazy_plan: Option<LazyPlan>,
     pub(crate) turbo_json_loader: &'a TurboJsonLoader,
     pub(crate) root_turbo_json: &'a TurboJson,
     pub(crate) env_at_execution_start: &'a EnvironmentVariableMap,
@@ -1252,7 +1251,7 @@ impl<'a> TaskPlanner<'a> {
 
     /// Owners demanded by engine construction that the plan has not loaded.
     fn newly_demanded_owners(
-        lazy_plan: Option<&LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
+        lazy_plan: Option<&LazyPlan>,
         demands: &HashSet<ToolchainId>,
     ) -> HashSet<ToolchainId> {
         match lazy_plan {

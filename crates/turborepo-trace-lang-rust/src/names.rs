@@ -289,6 +289,62 @@ const TEST_MARKERS: &[&[u8]] = &[
     b"proptest!",
 ];
 
+/// A change confined to the body of a final, top-level `#[cfg(test)] mod`.
+/// Compare the exact production bytes, not just tokens: doc comments, macro
+/// inputs and line numbers outside the module can all be observable.
+pub fn only_test_module_changed(before: &str, after: &str) -> bool {
+    fn prefix(text: &str) -> Option<&str> {
+        if !text.contains("#[cfg(test)]") || !text.trim_end().ends_with('}') {
+            return None;
+        }
+        let src = text.as_bytes();
+        let (mut tokens, mut issues) = (Vec::new(), Vec::new());
+        tokenize(src, &mut tokens, &mut issues);
+        if !issues.is_empty() {
+            return None;
+        }
+        let mut stack = Vec::new();
+        let mut last_open = None;
+        for (i, t) in tokens.iter().enumerate() {
+            match t.kind {
+                TokKind::Punct(b'(') => stack.push(b')'),
+                TokKind::Punct(b'[') => stack.push(b']'),
+                TokKind::Punct(b'{') => {
+                    if stack.is_empty() {
+                        last_open = Some(i);
+                    }
+                    stack.push(b'}');
+                }
+                TokKind::Punct(b @ (b')' | b']' | b'}')) => {
+                    if stack.pop()? != b {
+                        return None;
+                    }
+                    if stack.is_empty() && i + 1 != tokens.len() {
+                        last_open = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let open = last_open?;
+        // Seven tokens for `#[cfg(test)]`, then `mod` and the module name.
+        let attr = open.checked_sub(7 + 2)?;
+        if !stack.is_empty()
+            || !tokens[open - 2].is_ident(src, "mod")
+            || tokens[open - 1].kind != TokKind::Ident
+            || text
+                .get(tokens[attr].start as usize..tokens[open - 2].start as usize)?
+                .trim_end()
+                != "#[cfg(test)]"
+            || (attr > 0 && !matches!(tokens[attr - 1].kind, TokKind::Punct(b';' | b'}')))
+        {
+            return None;
+        }
+        text.get(..tokens[open].end as usize)
+    }
+    prefix(after).is_some_and(|head| prefix(before) == Some(head))
+}
+
 /// Whether the Rust file `src` has tests in it: a `#[test]` of any harness, or
 /// code that is only compiled for tests.
 pub fn has_tests(src: &[u8]) -> bool {
@@ -2527,6 +2583,29 @@ fn root() {
 }
 "#;
         assert_eq!(anchored(src), [".."]);
+    }
+
+    #[test]
+    fn only_an_isolated_trailing_test_module_can_be_ignored_by_dependents() {
+        let src = "pub fn f() {}\n#[cfg(test)] mod checks { fn case() { old() } }";
+        assert!(only_test_module_changed(
+            src,
+            &src.replace("old()", "new()")
+        ));
+        for source in [
+            format!("proc! {{ {src} }}"),
+            format!("{src}\npub fn later() {{}}"),
+            format!("const TEXT: &str = r#\"{src}\"#;"),
+            src.replace("#[cfg(test)]", "#[cfg(any(test, unix))]"),
+            src.replace("#[cfg(test)]", "#[instrument]\n#[cfg(test)]"),
+            src.replace("old()", "old(]"),
+        ] {
+            assert!(
+                !only_test_module_changed(&source, &source.replace("old", "new")),
+                "{source}"
+            );
+        }
+        assert!(!only_test_module_changed(src, &src.replace("fn f", "fn g")));
     }
 
     #[test]
