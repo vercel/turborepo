@@ -933,7 +933,7 @@ impl Pattern {
         };
         Pattern {
             any_file: glob.ends_with('*'),
-            glob: Glob::new(&glob),
+            glob: Glob::new_lenient(&literal_glob(&glob)),
             exact,
         }
     }
@@ -945,8 +945,21 @@ impl Pattern {
         if self.any_file && !ext_allowed {
             return false;
         }
-        self.glob.matches(path.as_bytes())
+        self.glob.matches(path)
     }
+}
+
+/// TypeScript reads `[`, `]`, `{`, `}` and `\` literally in `include` and
+/// `exclude` patterns; escape them so the shared glob matcher does too.
+fn literal_glob(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    for c in pattern.chars() {
+        if matches!(c, '[' | ']' | '{' | '}' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl Owner {
@@ -1164,5 +1177,19 @@ mod tests {
         let o = owner(r#"{"files":["a.ts"]}"#, false);
         assert!(covers(&o, "/p/a.ts"));
         assert!(!covers(&o, "/p/b.ts"));
+    }
+
+    #[test]
+    fn tsconfig_patterns_read_brackets_and_braces_literally() {
+        let o = owner(r#"{"include":["src/app/[lang]/**/*.ts"]}"#, false);
+        assert!(covers(&o, "/p/src/app/[lang]/page.ts"));
+        assert!(!covers(&o, "/p/src/app/l/page.ts"));
+
+        let o = owner(
+            r#"{"include":["**/*.ts"],"exclude":["src/{gen,out}/**"]}"#,
+            false,
+        );
+        assert!(covers(&o, "/p/src/gen/x.ts"));
+        assert!(!covers(&o, "/p/src/{gen,out}/x.ts"));
     }
 }

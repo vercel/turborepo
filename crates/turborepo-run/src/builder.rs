@@ -17,8 +17,6 @@ use turborepo_analytics::{AnalyticsHandle, start_analytics};
 use turborepo_api_client::{APIAuth, APIClient, CacheClient, SharedHttpClient};
 use turborepo_build_info::TurboState;
 use turborepo_cache::AsyncCache;
-#[cfg(test)]
-use turborepo_engine::Engine;
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_process::ProcessManager;
 #[cfg(test)]
@@ -38,6 +36,8 @@ use turborepo_scope::{GitRange, TargetSelector, filter::ResolutionError, parse_t
 use turborepo_secret::Credential;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
+#[cfg(test)]
+use turborepo_task_graph::TaskGraph;
 #[cfg(test)]
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_telemetry::events::{
@@ -745,6 +745,7 @@ impl RunBuilder {
                         to_commit,
                         include_uncommitted,
                         merge_base,
+                        with_status: false,
                     }
                 },
             )
@@ -1977,11 +1978,11 @@ mod origins_match_tests {
     use std::sync::{Arc, Mutex};
 
     use turbopath::AnchoredSystemPathBuf;
-    use turborepo_engine::Building;
     use turborepo_repository::{
         package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
         test_support::StaticPackageDiscovery,
     };
+    use turborepo_task_graph::Building;
 
     use super::*;
     use crate::opts::{Ambient, RunInvocation};
@@ -2119,7 +2120,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2385,7 +2386,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2438,7 +2439,7 @@ mod origins_match_tests {
         definitions: &[(TaskId<'static>, TaskDefinition)],
         edges: &[(TaskId<'static>, TaskId<'static>)],
     ) -> RunEngine {
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         for (task_id, definition) in definitions {
             engine.get_index(task_id);
             engine.add_definition(task_id.clone(), definition.clone());
@@ -2474,7 +2475,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2538,7 +2539,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2581,7 +2582,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2685,7 +2686,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2704,7 +2705,7 @@ mod origins_match_tests {
 
         let app_build = TaskId::new("app", "build").into_owned();
         let lib_build = TaskId::new("lib", "build").into_owned();
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         let app_index = engine.get_index(&app_build);
         let lib_index = engine.get_index(&lib_build);
         engine.add_definition(

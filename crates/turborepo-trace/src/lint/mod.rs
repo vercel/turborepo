@@ -42,9 +42,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 pub(crate) use patterns::above_root_note;
+use turborepo_trace_core::glob::Glob;
 use turborepo_trace_graph::{
     AffectedOptions, BoundedSites, Engine, FloorOrder, FloorReport, LoadReach, NodeSet, Patched,
-    Policy, floor::FloorAssumptions, glob::Glob,
+    Policy, floor::FloorAssumptions,
 };
 use turborepo_trace_store::Graph;
 

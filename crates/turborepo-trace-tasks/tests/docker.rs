@@ -14,6 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     Options, TaskSet, discover,
     sources::{
@@ -197,6 +198,7 @@ fn run_coverage() {
         let cx = turborepo_trace_tasks::sources::SourceCx {
             workspace: &ws,
             package: p,
+            fs: &Fsx,
         };
         files.extend(cx.find_files(8, &docker::is_dockerfile_name));
     }

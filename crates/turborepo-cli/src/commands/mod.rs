@@ -10,7 +10,7 @@ use turborepo_types::{APIClientOpts, RepoOpts, UIMode};
 use crate::{
     Args,
     cli::{self, resolve_configuration_from_args_and_root},
-    config::{ConfigurationOptions, Error as ConfigError, resolve_turbo_config_path},
+    config::{Error as ConfigError, ResolvedConfig, resolve_turbo_config_path},
     env::Env,
 };
 
@@ -85,7 +85,7 @@ impl ConfigCtx {
         version: &'static str,
         color_config: ColorConfig,
         env: &Env,
-        config: &ConfigurationOptions,
+        config: &ResolvedConfig,
         root_config: Option<&RootConfig>,
     ) -> Self {
         Self {
@@ -198,7 +198,7 @@ impl RunCtx {
         version: &'static str,
         color_config: ColorConfig,
         env: &Env,
-        config: &ConfigurationOptions,
+        config: &ResolvedConfig,
         root_config: Option<&RootConfig>,
     ) -> Result<Self, cli::Error> {
         let invocation = args.run_invocation();

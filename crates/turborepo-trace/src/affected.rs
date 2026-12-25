@@ -9,16 +9,16 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+use turborepo_trace_core::glob::{Glob, is_glob};
 use turborepo_trace_graph::{
     AffectedOptions, Change, ChangeKind, ChangeSet, EdgeFilter, Engine, EngineOptions, GraphView,
     NodeId, NodeSet, Policy, RefFlags, Verdict,
-    glob::{Glob, is_glob},
 };
 use turborepo_trace_store::Graph;
 
 use crate::{
     ExitCode,
-    graph::{GraphLoc, open_report},
+    graph::{GraphLoc, OpenGraph, OpenedGraph, open_graph},
     lockdiff::{self, Git},
 };
 
@@ -958,10 +958,14 @@ fn affected(
                 })
             })
             .flatten();
-        let opened = open_report(&cmd.loc, cmd.no_refresh, cmd.stats);
+        let opened = open_graph(OpenGraph {
+            loc: &cmd.loc,
+            no_refresh: cmd.no_refresh,
+            stats: cmd.stats,
+        });
         turborepo_trace_core::timing::mark("affected: refresh + load");
         let tracked = diff.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
-        opened.map(|(g, r)| (g, r, tracked))
+        opened.map(|OpenedGraph { graph, report }| (graph, report, tracked))
     })?;
     // A path given without a status can't say "added": an existing path the graph
     // has no node for may be new. Only as an addition does it match the
