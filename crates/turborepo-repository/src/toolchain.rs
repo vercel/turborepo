@@ -58,7 +58,7 @@ use turborepo_lockfiles::Lockfile;
 use crate::{
     bootstrap::javascript::ResolvedJavaScript,
     change_knowledge::ChangeObservation,
-    discovery::{self, PackageDiscovery},
+    discovery::{self, CachingPackageDiscovery, PackageDiscovery},
     external_resolution::ExternalResolutionDomain,
     package_graph::dep_splitter::classify_manifests,
     package_json::{FileSystemPackageJsonLoader, PackageJson, PackageJsonLoader},
@@ -962,8 +962,8 @@ pub(crate) fn directory_source_globs(directory: &str) -> [String; 4] {
 /// are found, the contributor owns *what a JavaScript package is*: it either
 /// loads and parses discovered manifests or accepts typed pre-parsed manifests,
 /// then attaches the same JavaScript package contract to both paths.
-pub struct JavaScriptContributor<P> {
-    discovery: P,
+pub struct JavaScriptContributor {
+    discovery: CachingPackageDiscovery,
     repo_root: AbsoluteSystemPathBuf,
     known_package_manager: Option<PackageManager>,
     resolved_javascript: Option<ResolvedJavaScript>,
@@ -995,9 +995,9 @@ pub struct JavaScriptContributor<P> {
 
 type LockfileRead = Result<Box<dyn Lockfile>, crate::package_manager::Error>;
 
-impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
+impl JavaScriptContributor {
     pub fn new(
-        discovery: P,
+        discovery: CachingPackageDiscovery,
         repo_root: AbsoluteSystemPathBuf,
         known_package_manager: Option<PackageManager>,
         root_package_json: Option<PackageJson>,
@@ -1488,7 +1488,7 @@ pub(crate) fn package_manager_command(
     (package_manager_binary.as_os_str().to_owned(), Vec::new())
 }
 
-impl<P: PackageDiscovery + Send + Sync> RepositoryContributor for JavaScriptContributor<P> {
+impl RepositoryContributor for JavaScriptContributor {
     fn id(&self) -> ToolchainId {
         ToolchainId::JAVASCRIPT
     }
@@ -1568,24 +1568,10 @@ impl<P: PackageDiscovery + Send + Sync> RepositoryContributor for JavaScriptCont
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relationships::{DependencyKind, RelationshipTarget};
-
-    #[derive(Clone)]
-    struct StubDiscovery(discovery::DiscoveryResponse);
-
-    impl PackageDiscovery for StubDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-            Ok(self.0.clone())
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-            self.discover_packages().await
-        }
-    }
+    use crate::{
+        relationships::{DependencyKind, RelationshipTarget},
+        test_support::StaticPackageDiscovery,
+    };
 
     #[test]
     fn test_toolchain_id_is_open() {
@@ -1696,10 +1682,12 @@ mod tests {
             .create_with_contents(r#"{"name":"app"}"#)
             .unwrap();
         let toolchain = JavaScriptContributor::new(
-            StubDiscovery(discovery::DiscoveryResponse {
-                workspaces: vec![discovery::WorkspaceData::new(package_json, None).unwrap()],
-                package_manager: PackageManager::Pnpm6,
-            }),
+            CachingPackageDiscovery::new(StaticPackageDiscovery::from(
+                discovery::DiscoveryResponse {
+                    workspaces: vec![discovery::WorkspaceData::new(package_json, None).unwrap()],
+                    package_manager: PackageManager::Pnpm6,
+                },
+            )),
             repo_root.clone(),
             None,
             None,
@@ -1741,13 +1729,15 @@ mod tests {
             .create_with_contents(r#"{"name":"lib","version":"1.0.0"}"#)
             .unwrap();
         let toolchain = JavaScriptContributor::new(
-            StubDiscovery(discovery::DiscoveryResponse {
-                workspaces: vec![
-                    discovery::WorkspaceData::new(app_json, None).unwrap(),
-                    discovery::WorkspaceData::new(lib_json, None).unwrap(),
-                ],
-                package_manager: PackageManager::Pnpm6,
-            }),
+            CachingPackageDiscovery::new(StaticPackageDiscovery::from(
+                discovery::DiscoveryResponse {
+                    workspaces: vec![
+                        discovery::WorkspaceData::new(app_json, None).unwrap(),
+                        discovery::WorkspaceData::new(lib_json, None).unwrap(),
+                    ],
+                    package_manager: PackageManager::Pnpm6,
+                },
+            )),
             repo_root.clone(),
             None,
             None,

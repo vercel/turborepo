@@ -427,6 +427,77 @@ fn explain_names_the_string_and_the_read() {
 }
 
 #[test]
+fn unused_exports_do_not_supply_paths_to_computed_reads() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(r, "package.json", r#"{"name":"example","version":"1.0.0"}"#);
+    write(r, "jest.config.js", "module.exports = {};\n");
+    write(r, "data/input.txt", "ok");
+    write(r, "other/2", "ok");
+    write(
+        r,
+        "src/a.js",
+        "export function file() { return 'data/input.txt'; }\n",
+    );
+    write(
+        r,
+        "src/b.js",
+        "export function other() { return 'other/2'; }\n",
+    );
+    write(
+        r,
+        "src/index.js",
+        "export * from './a'; export * from './b';\n",
+    );
+    write(
+        r,
+        "src/read.js",
+        "import fs from 'node:fs'; export function read(p) { return fs.readFileSync(p, 'utf8'); \
+         }\n",
+    );
+    for (case, import, arg) in [
+        ("actual", "{file}", "file()"),
+        ("unused", "{other}", "other()"),
+        (
+            "also",
+            "{other}",
+            "other().replace('other/2', 'data/input.txt')",
+        ),
+        ("dynamic", "* as api", "api[process.env.KEY]()"),
+    ] {
+        write(
+            r,
+            &format!("{case}.test.js"),
+            &format!(
+                "import {import} from './src/index'; import {{read}} from './src/read'; \
+                 test('ok', () => expect(read({arg})).toBe('ok'));\n"
+            ),
+        );
+    }
+    let change = ["--changed", "data/input.txt"];
+    assert_eq!(
+        affected(r, &change),
+        ["actual.test.js", "also.test.js", "dynamic.test.js"]
+    );
+    // A statement that runs at load time can supply the path even if no
+    // importer uses the exports. Refresh must put the fourth test back.
+    write(
+        r,
+        "src/a.js",
+        "export function file() { return 'data/input.txt'; }\nglobalThis.input = file();\n",
+    );
+    assert_eq!(
+        affected(r, &change),
+        [
+            "actual.test.js",
+            "also.test.js",
+            "dynamic.test.js",
+            "unused.test.js"
+        ]
+    );
+}
+
+#[test]
 fn strict_keeps_the_reads_open() {
     let d = repo();
     let r = d.path();
