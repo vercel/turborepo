@@ -700,14 +700,15 @@ async fn dispatch_command(
             .await
         }
         Command::Boundaries { ignore, reason, .. } => {
-            let event = CommandEventBuilder::new("boundaries").with_parent(root_telemetry);
-            let ignore = *ignore;
-            let reason = reason.clone();
-
-            event.track_call();
-            let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-
-            Ok(boundaries::run(base, event, ignore, reason).await?)
+            dispatch(
+                boundaries::Boundaries {
+                    ignore: *ignore,
+                    reason: reason.clone(),
+                },
+                root_telemetry,
+                || run_ctx(cli_args, repo_root, version, color_config, env, resolved),
+            )
+            .await
         }
         Command::Trace { command } => {
             let event = CommandEventBuilder::new("trace").with_parent(root_telemetry);
