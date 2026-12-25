@@ -43,12 +43,21 @@ const PACKAGE_VALIDATIONS: &[TurboJSONValidation] = &[
 ///   etc.
 /// - Package turbo.json: Must have `extends`, cannot use package task syntax
 #[derive(Clone)]
-pub struct Validator {}
+pub struct Validator {
+    validate: bool,
+}
 
 impl Validator {
     /// Creates a new validator instance
     pub fn new() -> Self {
-        Self {}
+        Self { validate: true }
+    }
+
+    /// Skips validation for callers that only inspect task existence or
+    /// listing.
+    pub fn without_validation(mut self) -> Self {
+        self.validate = false;
+        self
     }
 
     /// Builder method to configure the validator with future flags
@@ -83,6 +92,9 @@ impl Validator {
         package_name: &PackageName,
         turbo_json: &TurboJson,
     ) -> Vec<Error> {
+        if !self.validate {
+            return Vec::new();
+        }
         // Check if this is the root turbo.json based on its path.
         // This can happen when a workspace includes "." as a package. In that
         // case, the root turbo.json would be loaded for that package but should

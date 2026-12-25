@@ -184,6 +184,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
     pub fn do_not_validate_engine(mut self) -> Self {
         self.should_validate_engine = false;
+        self.validator = self.validator.without_validation();
         self
     }
 

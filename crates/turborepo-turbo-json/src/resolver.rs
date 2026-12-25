@@ -186,7 +186,7 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
             return Ok(chain);
         }
 
-        let chain = self.build_chain(package_name)?;
+        let chain = self.build_chain(package_name, true)?;
         self.chains
             .borrow_mut()
             .insert(package_name.clone(), chain.clone());
@@ -206,7 +206,7 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
             .and_then(|graph| graph.package_selectors(&package));
         let keys = TaskKeys::new(task_id, selectors);
         let check_base = !task_name.is_package_task() || workspace.as_str() == task_id.package();
-        for (config_package, config) in self.chain_with_packages(workspace)?.into_iter().rev() {
+        for (config_package, config) in self.build_chain(workspace, false)?.into_iter().rev() {
             let check_base = check_base || matches!(config_package, PackageName::Root);
             if let Some(definition) = keys.matches(config, check_base).next_back() {
                 return Ok(if is_exclusion(definition) {
@@ -278,6 +278,7 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
     fn build_chain(
         &self,
         package_name: &PackageName,
+        validate: bool,
     ) -> Result<Vec<(PackageName, &'a TurboJson)>, ChainError<L::Error>> {
         let mut configs: HashMap<PackageName, &'a TurboJson> = HashMap::new();
         let mut extends_by_package: HashMap<PackageName, Vec<PackageName>> = HashMap::new();
@@ -361,9 +362,11 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
                 continue;
             };
 
-            let errors = self.validator.validate_turbo_json(package_name, turbo_json);
-            if !errors.is_empty() {
-                return Err(ChainError::Validation { errors });
+            if validate {
+                let errors = self.validator.validate_turbo_json(package_name, turbo_json);
+                if !errors.is_empty() {
+                    return Err(ChainError::Validation { errors });
+                }
             }
             visited.insert(package_name.clone());
 
