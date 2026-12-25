@@ -565,7 +565,7 @@ pub struct GoTest;
 /// A command that starts `go test`.
 enum GoLaunch {
     /// Written as `go test [-C <dir>] <arguments>`.
-    Test(Command),
+    Test(Vec<crate::spec::Word>),
     /// `gotestsum --raw-command -- <program>`: the tests are started by a
     /// program of the repository's own.
     Raw,
@@ -602,11 +602,10 @@ fn go_launch_of(cmd: &Command, raw: bool) -> Option<GoLaunch> {
     use crate::spec::Word;
     let lit = |words: &[&str]| words.iter().map(|w| Word::lit(*w)).collect::<Vec<_>>();
     let rebuilt = |chdir: &[Word], rest: Vec<Word>| {
-        let mut c = cmd.clone();
-        c.argv = lit(&["go", "test"]);
-        c.argv.extend(chdir.iter().cloned());
-        c.argv.extend(rest);
-        c
+        let mut argv = lit(&["go", "test"]);
+        argv.extend(chdir.iter().cloned());
+        argv.extend(rest);
+        argv
     };
     let argv = &cmd.argv;
     let (chdir, words): (&[Word], &[Word]) = match cmd.program_name()? {
@@ -649,10 +648,7 @@ fn go_launch_of(cmd: &Command, raw: bool) -> Option<GoLaunch> {
         }
         let sub = cmd.shifted(argv.len() - args.map_or(0, <[Word]>::len));
         return match (sub.program_name(), go_launch_of(&sub, true)) {
-            (Some("go"), Some(GoLaunch::Test(mut c))) => {
-                c.text.clone_from(&cmd.text);
-                Some(GoLaunch::Test(c))
-            }
+            (Some("go"), Some(launch @ GoLaunch::Test(_))) => Some(launch),
             _ => Some(GoLaunch::Raw),
         };
     }
@@ -698,7 +694,10 @@ impl Recognizer for GoTest {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("system", "go");
         let cmd = match go_launch(cmd) {
-            Some(GoLaunch::Test(c)) => c,
+            Some(GoLaunch::Test(argv)) => Command {
+                argv,
+                ..cmd.clone()
+            },
             Some(GoLaunch::Raw) | None => {
                 // Which tests start is up to the program: the task runs whole.
                 let why = "`gotestsum --raw-command` starts tests with a program of its own";
@@ -713,9 +712,8 @@ impl Recognizer for GoTest {
             .iter()
             .position(|w| is_test_binary_args(w))
             .unwrap_or(words.len());
-        let sub = cmd.shifted(0);
         let args = Args::new(
-            &sub,
+            &cmd,
             1,
             &[
                 "-run",

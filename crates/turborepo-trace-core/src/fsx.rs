@@ -542,13 +542,10 @@ fn crossed(links: &[(PathBuf, PathBuf)]) {
 /// tree; the path through a link is none, and what a store knows of it does not
 /// move when the real directory gets an entry.)
 fn listed_behind(fsx: &Fsx, dir: &Path) {
-    match fsx.cache_for(dir) {
-        Ok(cache) => {
-            let real = cache.canonicalize(dir);
-            crossed(&real.links);
-            listed(&real.path, "*");
-        }
-        Err(HostPath) => {}
+    if let Ok(cache) = fsx.cache_for(dir) {
+        let real = cache.canonicalize(dir);
+        crossed(&real.links);
+        listed(&real.path, "*");
     }
 }
 
