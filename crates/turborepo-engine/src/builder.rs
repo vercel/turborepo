@@ -184,7 +184,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
     pub fn do_not_validate_engine(mut self) -> Self {
         self.should_validate_engine = false;
-        self.validator = self.validator.without_validation();
         self
     }
 
@@ -299,7 +298,11 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             .with_package_graph(package_graph);
 
             // Collect tasks from root and its extends chain
-            let root_tasks = task_resolver.task_names(&PackageName::Root, &HashSet::new())?;
+            let root_tasks = if self.should_validate_engine {
+                task_resolver.task_names(&PackageName::Root, &HashSet::new())?
+            } else {
+                task_resolver.task_names_unvalidated(&PackageName::Root, &HashSet::new())?
+            };
             tasks_set.extend(root_tasks);
 
             // Collect tasks from each workspace and its extends chain.
@@ -322,7 +325,11 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     } else {
                         HashSet::new()
                     };
-                let workspace_tasks = task_resolver.task_names(workspace, &implicit_tasks)?;
+                let workspace_tasks = if self.should_validate_engine {
+                    task_resolver.task_names(workspace, &implicit_tasks)?
+                } else {
+                    task_resolver.task_names_unvalidated(workspace, &implicit_tasks)?
+                };
                 tasks_set.extend(workspace_tasks);
             }
 

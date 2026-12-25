@@ -206,7 +206,7 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
             .and_then(|graph| graph.package_selectors(&package));
         let keys = TaskKeys::new(task_id, selectors);
         let check_base = !task_name.is_package_task() || workspace.as_str() == task_id.package();
-        for (config_package, config) in self.build_chain(workspace, false)?.into_iter().rev() {
+        for (config_package, config) in self.chain_with_packages(workspace)?.into_iter().rev() {
             let check_base = check_base || matches!(config_package, PackageName::Root);
             if let Some(definition) = keys.matches(config, check_base).next_back() {
                 return Ok(if is_exclusion(definition) {
@@ -227,9 +227,28 @@ impl<'a, 'g, L: ChainLoader<'a>> ConfigResolver<'a, 'g, L> {
         package_name: &PackageName,
         implicit_tasks: &HashSet<TaskName<'static>>,
     ) -> Result<HashSet<TaskName<'static>>, ChainError<L::Error>> {
+        self.task_names_with_validation(package_name, implicit_tasks, true)
+    }
+
+    /// Lists tasks without validating the configuration chain for callers
+    /// that explicitly skip engine validation.
+    pub fn task_names_unvalidated(
+        &self,
+        package_name: &PackageName,
+        implicit_tasks: &HashSet<TaskName<'static>>,
+    ) -> Result<HashSet<TaskName<'static>>, ChainError<L::Error>> {
+        self.task_names_with_validation(package_name, implicit_tasks, false)
+    }
+
+    fn task_names_with_validation(
+        &self,
+        package_name: &PackageName,
+        implicit_tasks: &HashSet<TaskName<'static>>,
+        validate: bool,
+    ) -> Result<HashSet<TaskName<'static>>, ChainError<L::Error>> {
         let mut tasks: HashSet<TaskName<'static>> = implicit_tasks.clone();
         let mut defined: HashSet<TaskName<'static>> = implicit_tasks.clone();
-        for (config_package, config) in self.chain_with_packages(package_name)? {
+        for (config_package, config) in self.build_chain(package_name, validate)? {
             let is_requested = &config_package == package_name;
             for (task_name, entry) in config.tasks.iter() {
                 let definition = entry.as_inner();
