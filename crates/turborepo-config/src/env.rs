@@ -166,8 +166,8 @@ impl ResolvedConfigurationOptions for EnvVars<'_> {
         let daemon = env.bool("TURBO_DAEMON")?;
         let env_mode = env.parse::<EnvMode>("TURBO_ENV_MODE", "loose or strict")?;
         let cache_dir = env.string("TURBO_CACHE_DIR")?.map(Into::into);
-        let cache_max_age = env.string("TURBO_CACHE_MAX_AGE")?;
-        let cache_max_size = env.string("TURBO_CACHE_MAX_SIZE")?;
+        let cache_max_age = env.non_empty_string("TURBO_CACHE_MAX_AGE")?;
+        let cache_max_size = env.non_empty_string("TURBO_CACHE_MAX_SIZE")?;
         let root_turbo_json_path = env
             .non_empty("TURBO_ROOT_TURBO_JSON")?
             .map(AbsoluteSystemPathBuf::from_cwd)
