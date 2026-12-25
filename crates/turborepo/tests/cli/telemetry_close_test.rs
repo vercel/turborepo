@@ -334,6 +334,90 @@ fn telemetry_closes_when_a_command_returns_early() {
 }
 
 #[test]
+fn telemetry_closes_when_devtools_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("turbo.json"), "{}").unwrap();
+    let run = run_with_telemetry(
+        dir.path(),
+        &["devtools", "--no-open"],
+        &[("TURBO_LOG_ORDER", "sideways")],
+    );
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("Invalid value for TURBO_LOG_ORDER"),
+        "expected configuration error, got: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stdout.contains("Turborepo Devtools"),
+        "command ran after context failed: {}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "devtools"), "{}", run.stdout);
+}
+
+#[test]
+fn telemetry_closes_after_devtools_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("turbo.json"), "{}").unwrap();
+    let run = run_with_telemetry(
+        dir.path(),
+        &["devtools", "--no-open"],
+        &[("TURBO_CONCURRENCY", "invalid")],
+    );
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stdout.contains("Turborepo Devtools"),
+        "expected the command to run, got: {}",
+        run.stdout
+    );
+    assert!(
+        run.stderr.contains("Devtools error"),
+        "expected devtools error, got: {}",
+        run.stderr
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "devtools"), "{}", run.stdout);
+}
+
+#[test]
 fn telemetry_closes_after_daemon_returns_early() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("turbo.json"), "{}").unwrap();

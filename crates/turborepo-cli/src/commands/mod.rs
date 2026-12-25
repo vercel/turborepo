@@ -56,6 +56,8 @@ pub struct ConfigCtx {
     /// The root configuration loaded while resolving settings. `None` when the
     /// command is constructed from options without reading configuration.
     root_config: Option<RootConfig>,
+    /// The root `turbo.json` path when configuration explicitly selected it.
+    configured_root_turbo_json_path: Option<AbsoluteSystemPathBuf>,
 }
 
 impl ConfigCtx {
@@ -98,6 +100,7 @@ impl ConfigCtx {
             env: env.clone(),
             version,
             root_config: root_config.cloned(),
+            configured_root_turbo_json_path: config.configured_root_turbo_json_path().cloned(),
         }
     }
 
@@ -119,6 +122,10 @@ impl ConfigCtx {
 
     pub fn root_config(&self) -> Option<&RootConfig> {
         self.root_config.as_ref()
+    }
+
+    pub fn configured_root_turbo_json_path(&self) -> Option<&AbsoluteSystemPathBuf> {
+        self.configured_root_turbo_json_path.as_ref()
     }
 
     pub fn with_root_config(mut self, root_config: Option<RootConfig>) -> Self {
@@ -336,6 +343,53 @@ mod tests {
         assert_eq!(
             clean.opts.run_opts.output.log_order,
             ResolvedLogOrder::Stream
+        );
+    }
+
+    #[test]
+    fn config_ctx_exposes_only_an_explicit_root_turbo_json_path() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let default_config = repo_root.join_component("turbo.json");
+        default_config.create_with_contents("{}").unwrap();
+        let custom_config = repo_root.join_component("custom.json");
+        custom_config.create_with_contents("{}").unwrap();
+        let env = Env::default();
+
+        let default_args = Args::parse_args(
+            ["turbo", "devtools"]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+        )
+        .expect("parse devtools args");
+        let default_ctx = ConfigCtx::new(
+            &default_args,
+            repo_root.clone(),
+            "test",
+            ColorConfig::new(false),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(default_ctx.configured_root_turbo_json_path(), None);
+
+        let custom_args = Args::parse_args(vec![
+            OsString::from("turbo"),
+            OsString::from(format!("--root-turbo-json={}", custom_config.as_str())),
+            OsString::from("devtools"),
+        ])
+        .expect("parse devtools args with root turbo json");
+        let custom_ctx = ConfigCtx::new(
+            &custom_args,
+            repo_root,
+            "test",
+            ColorConfig::new(false),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            custom_ctx.configured_root_turbo_json_path(),
+            Some(&custom_config)
         );
     }
 
