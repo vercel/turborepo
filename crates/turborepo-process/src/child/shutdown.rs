@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-#[cfg(unix)]
 use tracing::debug;
 
 use super::{ChildCommand, ChildHandle, handle::StopTarget};
@@ -59,78 +58,34 @@ impl ShutdownStyle {
         command_rx: &mut mpsc::UnboundedReceiver<ChildCommand>,
     ) -> ChildExit {
         match self {
-            #[allow(unused)]
             ShutdownStyle::Graceful(timeout) => {
-                // try ro run the command for the given timeout
-                #[cfg(unix)]
-                {
-                    let Some(pid) = child.pid() else {
-                        return ChildExit::Interrupted;
-                    };
+                child.interrupt_process_scope();
+                debug!("waiting for child {:?}", child.pid());
 
-                    child.interrupt_process_scope();
-                    debug!("waiting for child {}", pid);
+                let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+                let mut command_rx_open = true;
 
-                    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
-                    let mut command_rx_open = true;
-
-                    let exit = loop {
-                        if let Some(exit) = child
-                            .next_stop(
-                                StopTarget::Child,
-                                command_rx,
-                                &mut command_rx_open,
-                                deadline,
-                            )
-                            .await
-                        {
-                            break exit;
-                        }
-                    };
-
-                    if exit == ChildExit::Interrupted {
-                        child.interrupt_scope_survivors();
-                        child
-                            .wait_for_process_scope_exit(deadline, command_rx, &mut command_rx_open)
-                            .await
-                    } else {
-                        exit
+                let exit = loop {
+                    if let Some(exit) = child
+                        .next_stop(
+                            StopTarget::Child,
+                            command_rx,
+                            &mut command_rx_open,
+                            deadline,
+                        )
+                        .await
+                    {
+                        break exit;
                     }
-                }
+                };
 
-                #[cfg(windows)]
-                {
-                    // For ConPTY children, write a Ctrl-C keystroke to the
-                    // pseudoconsole input so the attached process tree gets a
-                    // CTRL_C_EVENT. Children sharing turbo's real console
-                    // receive console Ctrl-C events directly instead, so
-                    // graceful shutdown waits for that external event when no
-                    // timeout is provided.
-                    child.send_graceful_interrupt();
-                    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
-                    let mut command_rx_open = true;
-
-                    let exit = loop {
-                        if let Some(exit) = child
-                            .next_stop(
-                                StopTarget::Child,
-                                command_rx,
-                                &mut command_rx_open,
-                                deadline,
-                            )
-                            .await
-                        {
-                            break exit;
-                        }
-                    };
-
-                    if exit == ChildExit::Interrupted {
-                        child
-                            .wait_for_job_exit(deadline, command_rx, &mut command_rx_open)
-                            .await
-                    } else {
-                        exit
-                    }
+                if exit == ChildExit::Interrupted {
+                    child.interrupt_scope_survivors();
+                    child
+                        .wait_for_process_scope_exit(deadline, command_rx, &mut command_rx_open)
+                        .await
+                } else {
+                    exit
                 }
             }
             ShutdownStyle::Kill => match child.kill().await {

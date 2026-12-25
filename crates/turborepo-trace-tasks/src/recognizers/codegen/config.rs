@@ -19,8 +19,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 use turborepo_trace_lang_js::extract::config::{ConfigObj, ConfigVal};
 
 pub use crate::scanners::refs::{add_spec, spec_refs};
@@ -505,7 +504,7 @@ pub fn dir_of(p: &Path) -> PathBuf {
 mod tests {
     use std::path::Path;
 
-    use turborepo_trace_frameworks::fsx;
+    use turborepo_trace_core::fsx;
 
     use super::{expand_glob_limited, *};
     use crate::spec::TaskSpec;

@@ -22,8 +22,10 @@ use std::{
 };
 
 use serde_yaml_ng::Value;
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx::{self, PathFsx};
+use turborepo_trace_core::{
+    UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 
 use super::dockerfile::{BuildVars, VarValue};
 use crate::{

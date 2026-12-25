@@ -8,11 +8,11 @@ Add new transformers using the [plopjs](https://github.com/plopjs/plop) template
 pnpm add-transformer
 ```
 
-Add each new transformer to the `TRANSFORMS` list in [`load-transformers.ts`](../utils/load-transformers.ts) so it is surfaced to the `transform` CLI command and used by the `migrate` CLI command when appropriate.
+Add each new transformer to the `TRANSFORMS` list in [`load-transformers.ts`](../utils/load-transformers.ts) so it is surfaced to the `transform` CLI command and used by the `migrate` CLI command when appropriate. Do not add new transformers to `v1/`: it holds the existing Turborepo 1.x transformers and loads only when a migration starts below 2.0.0.
 
 ## How it works
 
-Transformers are statically imported and listed in `TRANSFORMS` in [`load-transformers.ts`](../utils/load-transformers.ts). A transform that cannot be loaded fails the build.
+Current transformers are statically imported and listed in `TRANSFORMS` in [`load-transformers.ts`](../utils/load-transformers.ts). The 1.x transformers in `v1/` are loaded on demand only for migrations starting below 2.0.0. A transform that cannot be loaded fails the build.
 
 All new transformers must contain a default export that matches the [`Transformer`](../types.ts) type:
 

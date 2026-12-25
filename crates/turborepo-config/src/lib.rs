@@ -27,7 +27,7 @@ mod file;
 mod override_env;
 mod turbo_json;
 
-use std::{collections::HashMap, ffi::OsString, io};
+use std::{collections::HashMap, ffi::OsString, io, time::Duration};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use env::EnvVars;
@@ -137,6 +137,7 @@ pub const DEFAULT_LOGIN_URL: &str = "https://vercel.com";
 pub const DEFAULT_TIMEOUT: u64 = 30;
 pub const DEFAULT_UPLOAD_TIMEOUT: u64 = 60;
 pub const DEFAULT_TUI_SCROLLBACK_LENGTH: u64 = 2048;
+pub const DEFAULT_CONCURRENCY: u32 = 10;
 
 /// Result of resolving the cache directory, including worktree sharing status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,25 +212,34 @@ pub enum Error {
     // ============================================================
     #[error("{0} is not UTF8.")]
     Encoding(String),
-    #[error("TURBO_SIGNATURE should be either 1 or 0.")]
-    InvalidSignature,
-    #[error("TURBO_REMOTE_CACHE_TIMEOUT: Error parsing timeout.")]
-    InvalidRemoteCacheTimeout(#[source] std::num::ParseIntError),
-    #[error("TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT: Error parsing timeout.")]
-    InvalidUploadTimeout(#[source] std::num::ParseIntError),
-    #[error("TURBO_PREFLIGHT should be either 1 or 0.")]
-    InvalidPreflight,
-    #[error("TURBO_LOG_ORDER should be one of: {0}")]
-    InvalidLogOrder(String),
-    #[error(
-        "TURBO_TUI_SCROLLBACK_LENGTH: Invalid value. Use a number for how many lines to keep in \
-         scrollback."
-    )]
-    InvalidTuiScrollbackLength(#[source] std::num::ParseIntError),
-    #[error("TURBO_SSO_LOGIN_CALLBACK_PORT: Invalid value. Use a number for the callback port.")]
-    InvalidSsoLoginCallbackPort(#[source] std::num::ParseIntError),
+    #[error("Invalid value for {name}: `{value}`. Expected {expected}.")]
+    InvalidEnvVar {
+        name: &'static str,
+        value: String,
+        expected: &'static str,
+    },
     #[error("Invalid experimentalOtel configuration: {message}")]
     InvalidExperimentalOtelConfig { message: String },
+
+    // ============================================================
+    // Setting value parsing errors
+    // ============================================================
+    #[error(transparent)]
+    ParseFloat(#[from] std::num::ParseFloatError),
+    #[error(
+        "Invalid percentage value for `--concurrency` flag. This should be a percentage of CPU \
+         cores, between 1% and 100%: {0}"
+    )]
+    InvalidConcurrencyPercentage(f64),
+    #[error(
+        "Invalid value for `--concurrency` flag. This should be a positive integer greater than \
+         or equal to 1: {0}"
+    )]
+    ConcurrencyOutOfBounds(String),
+    #[error("Invalid cacheMaxAge: {0}")]
+    CacheMaxAge(String),
+    #[error("Invalid cacheMaxSize: {0}")]
+    CacheMaxSize(String),
 
     // ============================================================
     // Turbo.json loading errors (specific to loader, not in turbo_json crate)
@@ -582,12 +592,30 @@ impl ConfigurationOptions {
             .unwrap_or_else(|| Utf8Path::new(Self::DEFAULT_CACHE_DIR))
     }
 
-    pub fn cache_max_age(&self) -> Option<&str> {
-        self.cache_max_age.as_deref()
+    pub fn cache_max_age(&self) -> Result<Option<Duration>, Error> {
+        self.cache_max_age
+            .as_deref()
+            .map(turborepo_cache::duration::parse_human_duration)
+            .transpose()
+            .map_err(|error| Error::CacheMaxAge(error.to_string()))
+            .map(|duration| duration.filter(|duration| !duration.is_zero()))
     }
 
-    pub fn cache_max_size(&self) -> Option<&str> {
-        self.cache_max_size.as_deref()
+    pub fn cache_max_size(&self) -> Result<Option<u64>, Error> {
+        self.cache_max_size
+            .as_deref()
+            .map(turborepo_cache::size::parse_human_size)
+            .transpose()
+            .map_err(|error| Error::CacheMaxSize(error.to_string()))
+            .map(|size| size.filter(|&size| size > 0))
+    }
+
+    pub fn concurrency(&self) -> Result<u32, Error> {
+        self.concurrency
+            .as_deref()
+            .map(parse_concurrency)
+            .transpose()
+            .map(|concurrency| concurrency.unwrap_or(DEFAULT_CONCURRENCY))
     }
 
     /// Resolves the cache directory, taking Git worktrees into account.
@@ -750,6 +778,24 @@ fn non_empty_str(s: Option<&str>) -> Option<&str> {
     s.filter(|s| !s.is_empty())
 }
 
+fn parse_concurrency(concurrency_raw: &str) -> Result<u32, Error> {
+    if let Some(percent) = concurrency_raw.strip_suffix('%') {
+        let percent = percent.parse::<f64>()?;
+        return if percent > 0.0 && percent.is_finite() {
+            let num_cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+            Ok((num_cpus as f64 * percent / 100.0).max(1.0) as u32)
+        } else {
+            Err(Error::InvalidConcurrencyPercentage(percent))
+        };
+    }
+    match concurrency_raw.parse::<u32>() {
+        Ok(concurrency) if concurrency >= 1 => Ok(concurrency),
+        Ok(_) | Err(_) => Err(Error::ConcurrencyOutOfBounds(concurrency_raw.to_string())),
+    }
+}
+
 pub(crate) trait ResolvedConfigurationOptions {
     fn get_configuration_options(
         &self,
@@ -885,7 +931,7 @@ impl TurborepoConfigBuilder {
         };
         let local_config = ConfigFile::local_config(&self.repo_root);
         let env_vars = environment;
-        let env_var_config = EnvVars::new(&env_vars)?;
+        let env_var_config = EnvVars::new(&env_vars);
         let override_env_var_config = OverrideEnvVars::new(&env_vars)?;
 
         let sources: [(ConfigurationSource, Box<dyn ResolvedConfigurationOptions>); 5] = [
@@ -946,7 +992,7 @@ pub fn resolve_turbo_config_path(
 
 #[cfg(test)]
 mod test {
-    use std::{collections::HashMap, ffi::OsString};
+    use std::{collections::HashMap, ffi::OsString, time::Duration};
 
     use tempfile::TempDir;
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
@@ -1095,6 +1141,35 @@ mod test {
 
         let config = builder.build().unwrap();
         assert_eq!(config.log_order(), LogOrder::Stream);
+    }
+
+    #[test]
+    fn test_environment_timeout_precedence_and_empty_inheritance() {
+        let tmp_dir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents(r#"{"remoteCache":{"timeout":123}}"#)
+            .unwrap();
+
+        let build_with_timeout = |timeout: Option<&str>| {
+            let mut env: HashMap<OsString, OsString> = HashMap::new();
+            if let Some(timeout) = timeout {
+                env.insert("turbo_remote_cache_timeout".into(), timeout.into());
+            }
+            TurborepoConfigBuilder {
+                repo_root: repo_root.clone(),
+                override_config: ConfigurationOptions::default(),
+                global_config_path: None,
+                environment: Some(env),
+            }
+            .build()
+            .unwrap()
+        };
+
+        assert_eq!(build_with_timeout(None).timeout(), 123);
+        assert_eq!(build_with_timeout(Some("")).timeout(), 123);
+        assert_eq!(build_with_timeout(Some("45")).timeout(), 45);
     }
 
     #[test]
@@ -2097,6 +2172,227 @@ mod test {
         assert_eq!(
             &"local:rx"[labels[0].offset()..labels[0].offset() + labels[0].len()],
             "rx"
+        );
+    }
+
+    fn configured(
+        concurrency: Option<&str>,
+        cache_max_age: Option<&str>,
+        cache_max_size: Option<&str>,
+    ) -> ConfigurationOptions {
+        ConfigurationOptions {
+            concurrency: concurrency.map(str::to_owned),
+            cache_max_age: cache_max_age.map(str::to_owned),
+            cache_max_size: cache_max_size.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn setting_value_parsers_accept_valid_values() {
+        let defaults = ConfigurationOptions::default();
+        assert_eq!(defaults.concurrency().unwrap(), crate::DEFAULT_CONCURRENCY);
+        assert_eq!(defaults.cache_max_age().unwrap(), None);
+        assert_eq!(defaults.cache_max_size().unwrap(), None);
+
+        let fixed = configured(Some("3"), Some("7d"), Some("10GB"));
+        assert_eq!(fixed.concurrency().unwrap(), 3);
+        assert_eq!(
+            fixed.cache_max_age().unwrap(),
+            Some(Duration::from_secs(7 * 86_400))
+        );
+        assert_eq!(
+            fixed.cache_max_size().unwrap(),
+            Some(10 * 1024 * 1024 * 1024)
+        );
+
+        let num_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let percent = configured(Some("50%"), None, None);
+        assert_eq!(
+            percent.concurrency().unwrap(),
+            (num_cpus as f64 * 50.0 / 100.0).max(1.0) as u32
+        );
+
+        let disabled = configured(Some("1"), Some("0"), Some("0"));
+        assert_eq!(disabled.cache_max_age().unwrap(), None);
+        assert_eq!(disabled.cache_max_size().unwrap(), None);
+    }
+
+    #[test]
+    fn setting_value_parsers_report_invalid_values() {
+        for (value, expected) in [
+            (
+                "0",
+                "Invalid value for `--concurrency` flag. This should be a positive integer \
+                 greater than or equal to 1: 0",
+            ),
+            (
+                "sideways",
+                "Invalid value for `--concurrency` flag. This should be a positive integer \
+                 greater than or equal to 1: sideways",
+            ),
+            (
+                "0%",
+                "Invalid percentage value for `--concurrency` flag. This should be a percentage \
+                 of CPU cores, between 1% and 100%: 0",
+            ),
+        ] {
+            let config = configured(Some(value), None, None);
+            assert_eq!(config.concurrency().unwrap_err().to_string(), expected);
+        }
+        let error = configured(Some("nope%"), None, None)
+            .concurrency()
+            .unwrap_err();
+        assert!(matches!(error, crate::Error::ParseFloat(_)), "{error:?}");
+
+        let error = configured(None, Some("7x"), None)
+            .cache_max_age()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid cacheMaxAge: invalid duration \"7x\": unknown unit 'x', expected s, m, h, d, \
+             or w"
+        );
+
+        let error = configured(None, None, Some("10PB"))
+            .cache_max_size()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid cacheMaxSize: invalid size \"10PB\": unknown unit 'PB', expected B, KB, MB, \
+             GB, or TB"
+        );
+    }
+
+    #[test]
+    fn invalid_setting_values_are_reported_when_read_not_during_resolution() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents(r#"{"concurrency":"0","cacheMaxAge":"7x","cacheMaxSize":"10PB"}"#)
+            .unwrap();
+        let inputs = crate::ConfigurationFileInputs {
+            global_config_path: tmp.path().join("global-config.json").try_into().unwrap(),
+            global_auth_path: tmp.path().join("global-auth.json").try_into().unwrap(),
+            legacy_auth_path: None,
+        };
+
+        let config = TurborepoConfigBuilder::new(&repo_root)
+            .build_with_inputs(HashMap::new(), inputs)
+            .unwrap();
+        assert_eq!(config.concurrency.as_deref(), Some("0"));
+        assert_eq!(config.cache_max_age.as_deref(), Some("7x"));
+        assert_eq!(config.cache_max_size.as_deref(), Some("10PB"));
+        assert!(config.concurrency().is_err());
+        assert!(config.cache_max_age().is_err());
+        assert!(config.cache_max_size().is_err());
+    }
+
+    #[test]
+    fn setting_value_parsers_observe_configuration_precedence() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents(r#"{"concurrency":"1","cacheMaxAge":"7d","cacheMaxSize":"1GB"}"#)
+            .unwrap();
+        let inputs = crate::ConfigurationFileInputs {
+            global_config_path: tmp.path().join("global-config.json").try_into().unwrap(),
+            global_auth_path: tmp.path().join("global-auth.json").try_into().unwrap(),
+            legacy_auth_path: None,
+        };
+        inputs
+            .global_config_path
+            .create_with_contents(r#"{"concurrency":"2","cacheMaxAge":"24h","cacheMaxSize":"2GB"}"#)
+            .unwrap();
+        let local_config = repo_root.join_components(&[".turbo", "config.json"]);
+        local_config.ensure_dir().unwrap();
+        local_config
+            .create_with_contents(r#"{"concurrency":"3","cacheMaxAge":"12h","cacheMaxSize":"3GB"}"#)
+            .unwrap();
+
+        let from_local = TurborepoConfigBuilder::new(&repo_root)
+            .build_with_inputs(HashMap::new(), inputs.clone())
+            .unwrap();
+        assert_eq!(from_local.concurrency().unwrap(), 3);
+        assert_eq!(
+            from_local.cache_max_age().unwrap(),
+            Some(Duration::from_secs(12 * 3_600))
+        );
+        assert_eq!(
+            from_local.cache_max_size().unwrap(),
+            Some(3 * 1024 * 1024 * 1024)
+        );
+
+        let env = HashMap::from([
+            (OsString::from("TURBO_CONCURRENCY"), OsString::from("4")),
+            (OsString::from("TURBO_CACHE_MAX_AGE"), OsString::from("6h")),
+            (
+                OsString::from("TURBO_CACHE_MAX_SIZE"),
+                OsString::from("4GB"),
+            ),
+        ]);
+        let from_env = TurborepoConfigBuilder::new(&repo_root)
+            .build_with_inputs(env.clone(), inputs.clone())
+            .unwrap();
+        assert_eq!(from_env.concurrency().unwrap(), 4);
+        assert_eq!(
+            from_env.cache_max_age().unwrap(),
+            Some(Duration::from_secs(6 * 3_600))
+        );
+        assert_eq!(
+            from_env.cache_max_size().unwrap(),
+            Some(4 * 1024 * 1024 * 1024)
+        );
+
+        let from_cli = TurborepoConfigBuilder::new(&repo_root)
+            .with_override_config(configured(Some("5"), Some("3h"), Some("5GB")))
+            .build_with_inputs(env, inputs)
+            .unwrap();
+        assert_eq!(from_cli.concurrency().unwrap(), 5);
+        assert_eq!(
+            from_cli.cache_max_age().unwrap(),
+            Some(Duration::from_secs(3 * 3_600))
+        );
+        assert_eq!(
+            from_cli.cache_max_size().unwrap(),
+            Some(5 * 1024 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn empty_cache_limit_env_settings_inherit_lower_priority_values() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents(r#"{"concurrency":"3","cacheMaxAge":"7d","cacheMaxSize":"10GB"}"#)
+            .unwrap();
+        let env = HashMap::from([
+            (OsString::from("TURBO_CONCURRENCY"), OsString::from("")),
+            (OsString::from("TURBO_CACHE_MAX_AGE"), OsString::from("")),
+            (OsString::from("TURBO_CACHE_MAX_SIZE"), OsString::from("")),
+        ]);
+        let inputs = crate::ConfigurationFileInputs {
+            global_config_path: tmp.path().join("global-config.json").try_into().unwrap(),
+            global_auth_path: tmp.path().join("global-auth.json").try_into().unwrap(),
+            legacy_auth_path: None,
+        };
+
+        let config = TurborepoConfigBuilder::new(&repo_root)
+            .build_with_inputs(env, inputs)
+            .unwrap();
+        assert_eq!(config.concurrency().unwrap(), 3);
+        assert_eq!(
+            config.cache_max_age().unwrap(),
+            Some(Duration::from_secs(7 * 86_400))
+        );
+        assert_eq!(
+            config.cache_max_size().unwrap(),
+            Some(10 * 1024 * 1024 * 1024)
         );
     }
 }

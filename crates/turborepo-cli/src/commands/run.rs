@@ -10,7 +10,7 @@ use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
 use turborepo_types::{OutputPlan, StructuredOutput};
 
-use crate::commands::{CommandBase, managed};
+use crate::commands::{RunCtx, managed};
 
 #[derive(Debug, PartialEq, Eq)]
 enum RunOutcome<T> {
@@ -48,7 +48,7 @@ where
 
 #[tracing::instrument(skip_all)]
 pub async fn run(
-    base: CommandBase,
+    base: RunCtx,
     telemetry: CommandEventBuilder,
     http_client: SharedHttpClient,
     query_server: Option<Arc<dyn QueryServer>>,

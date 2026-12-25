@@ -670,7 +670,7 @@ impl Ctx<'_> {
                 // No hash in the trace (webpack): first-party files are read, library files
                 // count by path (their versions change through the lockfile).
                 None if !f.path.contains("node_modules/") => {
-                    match crate::fsx::read(self.build.project.join(&f.path)) {
+                    match turborepo_trace_core::fsx::read(self.build.project.join(&f.path)) {
                         Ok(b) => hash_hex(&b),
                         Err(_) => "missing".to_string(),
                     }
@@ -806,7 +806,7 @@ fn strip_keys(v: &Value, skip: &[&str]) -> Value {
 fn app_dir(build: &NextBuild) -> Option<String> {
     let mut dir = build.project.as_path();
     loop {
-        if crate::fsx::exists(&dir.join(".git")) {
+        if turborepo_trace_core::fsx::exists(&dir.join(".git")) {
             let rel = build.project.strip_prefix(dir).ok()?;
             let rel = rel.to_string_lossy().replace('\\', "/");
             return Some(if rel.is_empty() { ".".to_string() } else { rel });
@@ -835,16 +835,16 @@ fn public_files(build: &NextBuild) -> (BTreeMap<String, String>, bool) {
             return;
         };
         let rel = rel.to_string_lossy().replace('\\', "/");
-        if let Ok(bytes) = crate::fsx::read(p) {
+        if let Ok(bytes) = turborepo_trace_core::fsx::read(p) {
             out.insert(rel, hash_hex(&bytes));
         }
     };
-    let complete = crate::fsx::walk_files(&dir, &mut visit);
+    let complete = turborepo_trace_core::fsx::walk_files(&dir, &mut visit);
     if !complete {
-        crate::fsx::walk_files_dedup(
+        turborepo_trace_core::fsx::walk_files_dedup(
             &dir,
             &mut |_| false,
-            &mut |_| Some(crate::fsx::RouteFilter::rank_only(0)),
+            &mut |_| Some(turborepo_trace_core::fsx::RouteFilter::rank_only(0)),
             &mut visit,
         );
     }

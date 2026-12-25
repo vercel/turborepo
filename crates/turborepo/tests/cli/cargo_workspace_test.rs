@@ -1551,6 +1551,33 @@ fn test_filter_hint_when_cargo_disabled() {
 }
 
 #[test]
+fn test_tag_filter_hint_when_cargo_disabled() {
+    let tempdir = cargo_tempdir();
+    setup_cargo_monorepo(tempdir.path());
+
+    fs::write(
+        tempdir.path().join("turbo.json"),
+        r#"{ "tasks": { "build": { "dependsOn": ["^build"] } } }"#,
+    )
+    .unwrap();
+
+    let output = run_turbo(
+        tempdir.path(),
+        &["build", "--filter=tag:ci", "--filter=app", "--dry=json"],
+    );
+    assert!(!output.status.success(), "tag filter miss must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("No package found with name 'app'"),
+        "expected filter miss: {stderr}"
+    );
+    assert!(
+        stderr.contains("experimentalCargoWorkspaces"),
+        "expected the opt-in hint: {stderr}"
+    );
+}
+
+#[test]
 fn test_task_filter_hint_when_cargo_disabled() {
     let tempdir = cargo_tempdir();
     setup_cargo_monorepo(tempdir.path());

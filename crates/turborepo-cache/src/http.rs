@@ -2749,7 +2749,7 @@ mod test {
             cache: Default::default(),
             workers: 0,
             remote_cache_opts: Some(crate::RemoteCacheOpts::new(
-                None, true, // signature enabled
+                true, // signature enabled
                 true, // enforce key length
             )),
             cache_max_age: None,
@@ -2792,7 +2792,7 @@ mod test {
             cache: Default::default(),
             workers: 0,
             remote_cache_opts: Some(crate::RemoteCacheOpts::new(
-                None, true,  // signature enabled
+                true,  // signature enabled
                 false, // enforcement OFF (no future flag)
             )),
             cache_max_age: None,
@@ -2829,7 +2829,7 @@ mod test {
             cache: Default::default(),
             workers: 0,
             remote_cache_opts: Some(crate::RemoteCacheOpts::new(
-                None, true, // signature enabled
+                true, // signature enabled
                 true, // enforce key length
             )),
             cache_max_age: None,
@@ -2864,7 +2864,7 @@ mod test {
             cache: Default::default(),
             workers: 0,
             remote_cache_opts: Some(crate::RemoteCacheOpts::new(
-                None, true, // signature enabled
+                true, // signature enabled
                 true, // enforce key length
             )),
             cache_max_age: None,
@@ -2895,7 +2895,7 @@ mod test {
                 cache_dir: ".turbo/cache".into(),
                 cache: Default::default(),
                 workers: 0,
-                remote_cache_opts: Some(crate::RemoteCacheOpts::new(None, true, true)),
+                remote_cache_opts: Some(crate::RemoteCacheOpts::new(true, true)),
                 cache_max_age: None,
                 cache_max_size: None,
             },

@@ -1934,7 +1934,11 @@ mod test {
                             Some("consumer".to_string()),
                             root.join_components(&["packages", "consumer", "package.json"]),
                         )
-                        .with_native_relationships(consumer_relationships),
+                        .with_native_relationships(consumer_relationships)
+                        .with_task_contract(
+                            turborepo_repository::task_contracts::ScopeTaskContract::empty()
+                                .with_package_json_scope(),
+                        ),
                     ],
                     vec![WorkspaceRoot::new("test-consumer", root.clone())],
                 ),

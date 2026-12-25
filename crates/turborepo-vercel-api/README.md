@@ -10,7 +10,7 @@ Type definitions for the Vercel API. Shared between the API client (`turborepo-a
 turborepo-vercel-api
     └── API types
         ├── User, Team, Membership
-        ├── CachingStatus, ArtifactResponse
+        ├── CachingStatus
         ├── VerificationResponse (SSO)
         ├── telemetry/ - Telemetry event types
         └── token/ - Token metadata types

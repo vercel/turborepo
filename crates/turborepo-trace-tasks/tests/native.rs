@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::fsx;
 use turborepo_trace_tasks::{
     Options, TaskSet, discover,
     sources::Workspace,

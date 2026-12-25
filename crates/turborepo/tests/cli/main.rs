@@ -47,6 +47,7 @@ mod final_hash_contract;
 mod find_correct_turbo_test;
 mod find_turbo_test;
 mod framework_inference_test;
+mod generate_foreground_test;
 mod gitignored_inputs_test;
 mod global_command_test;
 mod global_deps_test;

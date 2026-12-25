@@ -24,8 +24,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use super::eval::{
     Exp, Glob, Issue, Origin, Var, Vars, find_top, has_unknown, pattern_match, subst_stem, words,

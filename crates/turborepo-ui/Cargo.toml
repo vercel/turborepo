@@ -7,20 +7,13 @@ license = "MIT"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [package.metadata]
-concept = "How a run's output reaches the screen and the log files, from the stream sink and per-resource colors."
-
-[dev-dependencies]
-anyhow = { workspace = true }
-tempfile = { workspace = true }
+concept = "How a run's output is rendered as a stream, from the terminal sink and per-resource colors."
 
 [lints]
 workspace = true
 
 [dependencies]
 console = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
-turbopath = { workspace = true }
 turborepo-log = { workspace = true }
 turborepo-stdio = { workspace = true }
 turborepo-style = { workspace = true }

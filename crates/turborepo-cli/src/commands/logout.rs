@@ -1,10 +1,10 @@
 use turborepo_auth::{LogoutOptions, logout as auth_logout};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
-use crate::{cli::Error, commands::CommandBase};
+use crate::{cli::Error, commands::ConfigCtx};
 
 pub async fn logout(
-    base: &mut CommandBase,
+    base: &ConfigCtx,
     invalidate: bool,
     _telemetry: CommandEventBuilder,
 ) -> Result<(), Error> {

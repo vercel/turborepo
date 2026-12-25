@@ -142,6 +142,9 @@ pub struct ScopeTaskContract {
     environment: Option<TaskEnvironmentRequirement>,
     /// Ecosystem provenance when the observation came from a known producer.
     toolchain: Option<ToolchainId>,
+    /// Whether this scope is a JavaScript package defined by an authoritative
+    /// `package.json` manifest.
+    package_json: bool,
     /// The `command` map key this scope's tasks resolve, if any.
     ///
     /// A key is a canonical toolchain id, stored as a string so a new
@@ -165,6 +168,7 @@ impl ScopeTaskContract {
             defaults: TaskDefaults::default(),
             environment: None,
             toolchain: Some(ToolchainId::JAVASCRIPT),
+            package_json: true,
             command_map_key: Some(ToolchainId::JAVASCRIPT.into_command_map_key()),
             entrypoint_domain: None,
             prune_package_mode: Some(PrunePackageMode::NativeDomain(
@@ -185,6 +189,7 @@ impl ScopeTaskContract {
             defaults: TaskDefaults::default(),
             environment: None,
             toolchain: None,
+            package_json: false,
             command_map_key: None,
             entrypoint_domain: None,
             prune_package_mode: None,
@@ -211,6 +216,7 @@ impl ScopeTaskContract {
             defaults: TaskDefaults::default(),
             environment,
             toolchain: Some(toolchain),
+            package_json: false,
             command_map_key: None,
             entrypoint_domain: None,
             prune_package_mode: Some(PrunePackageMode::NativeCopy),
@@ -241,6 +247,7 @@ impl ScopeTaskContract {
             defaults: TaskDefaults::default(),
             environment,
             toolchain: Some(toolchain),
+            package_json: false,
             command_map_key: None,
             entrypoint_domain: None,
             prune_package_mode: Some(PrunePackageMode::NativeCopy),
@@ -303,6 +310,27 @@ impl ScopeTaskContract {
 
     pub fn toolchain(&self) -> Option<&ToolchainId> {
         self.toolchain.as_ref()
+    }
+
+    /// Whether this scope is a JavaScript package defined by a `package.json`
+    /// manifest. Contributor provenance does not decide this: the scope's
+    /// contract does.
+    pub fn is_package_json_scope(&self) -> bool {
+        self.package_json
+    }
+
+    /// Declares this scope's authoritative definition as a `package.json`
+    /// manifest without changing its toolchain provenance.
+    pub fn with_package_json_scope(mut self) -> Self {
+        self.package_json = true;
+        self
+    }
+
+    /// Clears the package.json-scope declaration when the scope is an
+    /// execution-only aggregate rather than a real package.
+    pub(crate) fn without_package_json_scope(mut self) -> Self {
+        self.package_json = false;
+        self
     }
 
     /// Declares the `command` map key this scope's tasks resolve.
@@ -464,10 +492,42 @@ mod tests {
         assert_eq!(contract.defaults().cache, None);
         assert!(contract.env_vars().is_empty());
         assert_eq!(contract.toolchain(), Some(&ToolchainId::JAVASCRIPT));
+        assert!(contract.is_package_json_scope());
         assert_eq!(contract.command_map_key(), Some("javascript"));
         assert_eq!(
             contract.command_map_argv(&[("javascript".into(), vec!["node".into()])]),
             Some(vec!["node".into()])
+        );
+    }
+
+    #[test]
+    fn package_json_scope_is_declared_on_the_contract_not_provenance() {
+        let custom_toolchain = ToolchainId::new("custom");
+        let custom = ScopeTaskContract::derived(
+            custom_toolchain.clone(),
+            None,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+        .with_package_json_scope();
+        assert!(custom.is_package_json_scope());
+        assert_eq!(custom.toolchain(), Some(&custom_toolchain));
+        assert!(
+            !ScopeTaskContract::derived(custom_toolchain, None, BTreeMap::new(), BTreeMap::new())
+                .is_package_json_scope()
+        );
+        assert!(!ScopeTaskContract::empty().is_package_json_scope());
+        assert!(
+            !ScopeTaskContract::dynamic(
+                ToolchainId::RUST,
+                None,
+                Arc::new(StubTaskContract {
+                    tag: "rust",
+                    participation: DependencySourceInputs::Unknown,
+                    exclusions: Vec::new(),
+                }),
+            )
+            .is_package_json_scope()
         );
     }
 

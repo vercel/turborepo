@@ -22,9 +22,9 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
-use turborepo_trace_core::DirCache;
+use turborepo_trace_core::{DirCache, fsx};
 use turborepo_trace_frameworks::{
-    FrameworkInputs, fsx,
+    FrameworkInputs,
     location::{self, Culprit, DiscoverySpec, ProjectSpec, Tree, Verdict},
 };
 use turborepo_trace_graph::{GraphView, NodeId};

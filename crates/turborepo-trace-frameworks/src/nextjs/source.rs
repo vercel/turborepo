@@ -182,7 +182,7 @@ fn is_route_file(f: &JsFile) -> bool {
     SEGMENT_FILES.contains(&stem)
         || f.path.parent().is_some_and(|p| {
             // A `pages` directory of the repository, not one the checkout lives below.
-            crate::fsx::local(p)
+            turborepo_trace_core::fsx::local(p)
                 .components()
                 .any(|c| c.as_os_str() == "pages")
         })

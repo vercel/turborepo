@@ -18,8 +18,8 @@
 
 use std::{collections::HashSet, path::Path};
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::{Framework, FrameworkInputs, Target as FwTarget, fsx};
+use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_frameworks::{Framework, FrameworkInputs, Target as FwTarget};
 
 use crate::{
     recognizers::{

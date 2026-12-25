@@ -14,7 +14,7 @@ use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{
     cli::{self, AffectedArgs, QuerySubcommand},
-    commands::{CommandBase, ls},
+    commands::{RunCtx, ls},
 };
 
 #[derive(Debug, Diagnostic, Error)]
@@ -161,7 +161,7 @@ fn affected_query_input(
 }
 
 pub async fn run(
-    base: CommandBase,
+    base: RunCtx,
     telemetry: CommandEventBuilder,
     subcommand: Option<QuerySubcommand>,
     query: Option<String>,

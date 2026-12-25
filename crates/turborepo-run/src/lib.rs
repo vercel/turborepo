@@ -30,7 +30,6 @@ use std::{
 };
 
 use chrono::{DateTime, Local};
-use shared_child::SharedChild;
 use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, instrument};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
@@ -1108,7 +1107,7 @@ fn spawn_pty_resize_listener(
 
 // Graph visualizer helper types and functions
 
-/// Implementation of `ChildSpawner` for graph visualizer using `SharedChild`.
+/// Implementation of `ChildSpawner` for graph visualizer using `SpawnedChild`.
 struct SharedChildSpawner;
 
 impl turborepo_engine::ChildSpawner for SharedChildSpawner {
@@ -1119,8 +1118,8 @@ impl turborepo_engine::ChildSpawner for SharedChildSpawner {
     }
 }
 
-/// Wrapper around `Arc<SharedChild>` to implement `ChildProcess` trait.
-struct SharedChildWrapper(Arc<SharedChild>);
+/// Wrapper around `SpawnedChild` to implement `ChildProcess` trait.
+struct SharedChildWrapper(turborepo_process::SpawnedChild);
 
 impl turborepo_engine::ChildProcess for SharedChildWrapper {
     fn take_stdin(&self) -> Option<Box<dyn Write + Send>> {
@@ -1427,7 +1426,7 @@ impl turborepo_query_api::QueryRun for Run {
             self.execution.filter_selectors.clone(),
         )
         .with_affected_range(Some((base, head)));
-        builder::RunBuilder::calculate_filtered_packages(
+        plan::calculate_filtered_packages(
             self.repo_root(),
             &self.execution.opts,
             &selection,
@@ -1445,7 +1444,7 @@ impl turborepo_query_api::QueryRun for Run {
         base: Option<&str>,
         head: Option<&str>,
     ) -> Result<turborepo_types::TaskInputChanges, turborepo_query_api::AffectedPackagesError> {
-        match builder::changed_files_for_affected_range(self.scm(), self.repo_root(), base, head)
+        match plan::changed_files_for_affected_range(self.scm(), self.repo_root(), base, head)
             .map_err(|e| turborepo_query_api::AffectedPackagesError::Other(Box::new(e)))?
         {
             Ok(files) => Ok(files),
