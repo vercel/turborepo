@@ -39,6 +39,12 @@ pub(crate) mod telemetry;
 pub(crate) mod trace;
 pub(crate) mod unlink;
 
+/// The repository root shared by commands that do not resolve configuration.
+#[derive(Debug, Clone)]
+pub struct RepoCtx {
+    pub repo_root: AbsoluteSystemPathBuf,
+}
+
 /// The repository and resolved configuration shared by commands that do not
 /// resolve the options of `turbo run`.
 #[derive(Debug, Clone)]

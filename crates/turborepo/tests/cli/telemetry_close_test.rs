@@ -132,6 +132,22 @@ fn has_command_ui_mode(run: &TelemetryRun, command: &str, mode: &str) -> bool {
     })
 }
 
+fn command_event<'a>(
+    run: &'a TelemetryRun,
+    command: &str,
+    key: &str,
+    value: &str,
+) -> Option<&'a Value> {
+    run.events.iter().find(|event| {
+        let Some(body) = event.get("command") else {
+            return false;
+        };
+        body.get("command").and_then(Value::as_str) == Some(command)
+            && body.get("key").and_then(Value::as_str) == Some(key)
+            && body.get("value").and_then(Value::as_str) == Some(value)
+    })
+}
+
 #[test]
 fn telemetry_closes_after_a_successful_command() {
     let dir = tempfile::tempdir().unwrap();
@@ -549,6 +565,102 @@ fn telemetry_closes_after_docs_fails() {
         run.stdout
     );
     assert!(has_command_call(&run, "docs"), "{}", run.stdout);
+}
+
+#[cfg(unix)]
+fn write_generate_npx(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = dir.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let npx = bin.join("npx");
+    fs::write(&npx, "#!/bin/sh\nprintf 'generator stdout\\n'\nexit 0\n").unwrap();
+    fs::set_permissions(&npx, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+#[cfg(unix)]
+#[test]
+fn telemetry_closes_after_generate_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    let bin = write_generate_npx(dir.path());
+    let path = setup::prepend_to_path(&bin);
+    let run = run_with_telemetry(
+        dir.path(),
+        &["--skip-infer", "generate", "--tag", "1.2.3"],
+        &[("PATH", &path)],
+    );
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(run.stdout.contains("generator stdout"), "{}", run.stdout);
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    let call = command_event(&run, "generate", "command", "called").expect("command call");
+    let tag = command_event(&run, "generate", "tag", "1.2.3").expect("generator tag");
+    let option = command_event(&run, "generate", "option", "run").expect("generator option");
+    assert_eq!(tag["command"]["parent_id"], call["command"]["id"]);
+    assert_eq!(option["command"]["parent_id"], call["command"]["id"]);
+}
+
+#[test]
+fn telemetry_closes_after_generate_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    let empty_bin = dir.path().join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    let run = run_with_telemetry(
+        dir.path(),
+        &["--skip-infer", "generate", "--tag", "1.2.3"],
+        &[("PATH", empty_bin.to_str().unwrap())],
+    );
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains("Unable to run generate - missing requirements (npx)"),
+        "expected missing package manager error, got: {}",
+        run.stderr
+    );
+    assert!(!run.stdout.contains("generator stdout"), "{}", run.stdout);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "generate"), "{}", run.stdout);
 }
 
 #[cfg(all(
