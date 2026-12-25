@@ -35,15 +35,11 @@ fn excluded_link(
 }
 
 fn exclusion_matcher(excludes: &[PackageInput]) -> Result<Option<Matcher>, Error> {
-    let patterns: Vec<&str> = excludes
-        .iter()
-        .filter(|input| !input.escapes_repo_root())
-        .map(PackageInput::as_str)
-        .collect();
+    let patterns: Vec<&str> = excludes.iter().map(PackageInput::as_str).collect();
     if patterns.is_empty() {
         return Ok(None);
     }
-    let matcher = PatternSet::new(&[] as &[&str], &patterns).matcher()?;
+    let matcher = PatternSet::new(&[] as &[&str], &patterns).exact_matcher()?;
     Ok(Some(matcher))
 }
 
@@ -2166,18 +2162,22 @@ mod tests {
         Ok(())
     }
 
-    /// Patterns that escape the repository root cannot match a repo-relative
-    /// path. The shared matcher rewrites a leading `../**` to `**` for its
-    /// walker reading, so repo-relative exclusion selection filters them out
-    /// rather than excluding everything.
+    /// Exclusion selection keeps paths that escape the repository root so an
+    /// exact input and its exclusion compare in the same package-relative
+    /// space. The exact matcher compiles `../outside.txt` without the walker's
+    /// normalization, while a local pattern still widens a bare directory and
+    /// normalizes repeated globstars.
     #[test]
-    fn exclusion_matcher_ignores_patterns_that_escape_the_repository_root() -> Result<(), Error> {
+    fn exclusion_matcher_preserves_external_paths_and_local_policy() -> Result<(), Error> {
         let resolve = |raw: &str| PackageInput::resolve("packages/app", raw);
-        let escaping = [resolve("!../../../**")?];
-        assert!(
-            exclusion_matcher(&escaping)?.is_none(),
-            "an exclusion escaping the repository root selects nothing"
-        );
+        let external = [resolve("!../../../outside.txt")?];
+        let matcher = exclusion_matcher(&external)?.expect("external exclusion compiles");
+        assert!(matcher.is_excluded("../outside.txt"));
+        assert!(!matcher.is_excluded("packages/app/outside.txt"));
+
+        let external_tree = [resolve("!../../../**")?];
+        let matcher = exclusion_matcher(&external_tree)?.expect("external tree compiles");
+        assert!(!matcher.is_excluded("packages/app/src/index.ts"));
 
         let local = [resolve("!src/**/**/skip.ts")?, resolve("!dist")?];
         let matcher = exclusion_matcher(&local)?.expect("in-repo exclusions compile");
@@ -2186,6 +2186,55 @@ mod tests {
         assert!(!matcher.is_excluded("packages/app/src/not-skip.ts"));
         assert!(matcher.is_excluded("packages/app/dist/bundle.js"));
         assert!(!matcher.is_excluded("packages/app/dist-other/bundle.js"));
+        Ok(())
+    }
+
+    /// Regression: an exact input outside the repository still respects its
+    /// exclusion in both the git and manual hashers.
+    #[test]
+    fn exact_selection_excludes_external_file() -> Result<(), Error> {
+        let (_tmp, parent) = tmp_dir();
+        parent
+            .join_component("outside.txt")
+            .create_with_contents("outside bytes")?;
+        let repo_root = parent.join_component("repo");
+        let pkg_dir = repo_root.join_components(&["packages", "app"]);
+        pkg_dir.create_dir_all()?;
+        pkg_dir
+            .join_component("package.json")
+            .create_with_contents("{}")?;
+        setup_repository(&repo_root);
+        commit_all(&repo_root);
+
+        let package_path = AnchoredSystemPathBuf::from_raw(
+            ["packages", "app"].join(std::path::MAIN_SEPARATOR_STR),
+        )?;
+        let git = SCM::new(&repo_root);
+        let manual = SCM::Manual(crate::FileHashMode::ContentOnly);
+        for (label, scm) in [("git", &git), ("manual", &manual)] {
+            let included = scm.get_explicit_input_file_hashes(
+                &repo_root,
+                &package_path,
+                &["../../../outside.txt"],
+                None,
+            )?;
+            assert_eq!(
+                included.len(),
+                1,
+                "{label}: the literal external include is hashed"
+            );
+
+            let excluded = scm.get_explicit_input_file_hashes(
+                &repo_root,
+                &package_path,
+                &["../../../outside.txt", "!../../../outside.txt"],
+                None,
+            )?;
+            assert!(
+                excluded.is_empty(),
+                "{label}: the excluded external file must not be hashed, got {excluded:?}"
+            );
+        }
         Ok(())
     }
 
