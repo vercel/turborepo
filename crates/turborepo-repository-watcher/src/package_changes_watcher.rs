@@ -309,6 +309,7 @@ impl PackageHashBaseline {
         hashes: &'a GitHashes,
         package_paths: &'a HashSet<AnchoredSystemPathBuf>,
         watch_spec: &'a WatchSpec,
+        protected_config: Option<&'a AnchoredSystemPathBuf>,
     ) -> impl Iterator<Item = AnchoredSystemPathBuf> + 'a {
         let added_or_modified = hashes
             .iter()
@@ -328,11 +329,12 @@ impl PackageHashBaseline {
                     .any(|ancestor| package_paths.contains(ancestor));
                 // Direct events under build byproducts are dropped before they
                 // reach this point; recovered paths must follow the same rule.
+                let protected = protected_config.is_some_and(|config| config == &path);
                 let byproduct = watch_spec
                     .ignore_prefixes
                     .iter()
                     .any(|prefix| path_is_under_prefix(&path, prefix));
-                (!nested && !byproduct).then_some(path)
+                (!nested && (!byproduct || protected)).then_some(path)
             })
     }
 }
@@ -789,10 +791,15 @@ impl Subscriber {
             .is_some_and(|t| t.future_flags.watch_using_task_inputs)
             && let Some(previous) = previous.filter(|b| b.path == package_path)
         {
+            let protected_config = self
+                .custom_turbo_json_path
+                .as_ref()
+                .and_then(|path| self.repo_root.anchor(path).ok());
             changed_files.extend(previous.changed_paths(
                 &hash,
                 &repo_state.package_paths,
                 watch_spec,
+                protected_config.as_ref(),
             ));
         }
         package_file_hashes.insert(
@@ -836,6 +843,10 @@ impl Subscriber {
         repo_state: &RepoState,
         package_file_hashes: &mut HashMap<PackageName, PackageHashBaseline>,
     ) -> RescanDiff {
+        let protected_config = self
+            .custom_turbo_json_path
+            .as_ref()
+            .and_then(|path| self.repo_root.anchor(path).ok());
         // Config events bypass ignore rules, but default hashes do not include
         // untracked, ignored configs. Preserve the conservative fallback when
         // their changes cannot be recovered from the package baselines.
@@ -894,7 +905,12 @@ impl Subscriber {
                 ));
                 continue;
             };
-            for path in baseline.changed_paths(&hashes, &repo_state.package_paths, &watch_spec) {
+            for path in baseline.changed_paths(
+                &hashes,
+                &repo_state.package_paths,
+                &watch_spec,
+                protected_config.as_ref(),
+            ) {
                 trie.insert(self.repo_root.resolve(&path).to_string(), ());
             }
             fresh.push((
@@ -912,18 +928,18 @@ impl Subscriber {
         RescanDiff::Files(Box::new(trie))
     }
 
-    /// Reinitialize repo state, refresh hash baselines, then announce
-    /// rediscovery. Baselines are refreshed before the full rerun starts so
-    /// later ordinary events do not recover changes rediscovery already
-    /// acknowledged.
+    /// Reinitialize repo state and announce rediscovery before refreshing
+    /// baselines. Announcing first lets persistent writers stop before hashing,
+    /// while the new baselines are still installed before this subscriber
+    /// resumes processing ordinary events.
     async fn rediscover_and_reinit(
         &self,
     ) -> Option<(RepoState, HashMap<PackageName, PackageHashBaseline>)> {
         let repo_state = self.initialize_repo_state().await?;
-        let baselines = self.hash_baseline(&repo_state.pkg_dep_graph).await;
         let _ = self
             .package_change_events_tx
             .send(PackageChangeEvent::Rediscover);
+        let baselines = self.hash_baseline(&repo_state.pkg_dep_graph).await;
         Some((repo_state, baselines))
     }
 
