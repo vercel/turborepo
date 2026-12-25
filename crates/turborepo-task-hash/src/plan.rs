@@ -11,10 +11,10 @@ use std::{
     sync::Arc,
 };
 
-use turborepo_engine::{Built, Engine, TaskDefinitionInfo, TaskNode};
 use turborepo_hash::FileHashes;
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_scm::{OidHash, SCM};
+use turborepo_task_graph::{Built, TaskDefinitionInfo, TaskGraph, TaskNode};
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{
     EventBuilder, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
@@ -98,7 +98,7 @@ impl<'a> HashPlan<'a> {
     /// the deferred tasks instead of hashing them, and records no order.
     pub fn compute<T>(
         &self,
-        engine: &Engine<Built, T>,
+        engine: &TaskGraph<Built, T>,
         telemetry: &GenericEventBuilder,
         dry: bool,
     ) -> Result<ComputedHashes, Error>
@@ -236,7 +236,7 @@ impl<'a> HashPlan<'a> {
     pub fn resolve<T>(
         &self,
         computed: &mut ComputedHashes,
-        engine: &Engine<Built, T>,
+        engine: &TaskGraph<Built, T>,
         task_id: &TaskId<'static>,
         telemetry: &GenericEventBuilder,
         dependency_output_hashes: DependencyOutputHashes,
@@ -298,7 +298,7 @@ impl<'a> HashPlan<'a> {
 
     fn hash_ready_task<T>(
         &self,
-        engine: &Engine<Built, T>,
+        engine: &TaskGraph<Built, T>,
         telemetry: &GenericEventBuilder,
         task_id: &TaskId<'static>,
     ) -> Result<PrecomputedTask, Error>
@@ -340,7 +340,7 @@ impl<'a> HashPlan<'a> {
     fn unblock_waiting_tasks<T>(
         &self,
         computed: &mut ComputedHashes,
-        engine: &Engine<Built, T>,
+        engine: &TaskGraph<Built, T>,
         telemetry: &GenericEventBuilder,
     ) -> Result<(), Error>
     where
