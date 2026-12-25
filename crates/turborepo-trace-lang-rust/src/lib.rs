@@ -154,7 +154,9 @@ pub const ASSET_RULES: AssetRules = AssetRules {
 /// Version 11 scopes path bindings and recognizes fresh temporary directories.
 /// Version 12 decodes Rust unicode escapes in `#[path]` and does not treat an
 /// undecodable attribute as absent.
-const FACTS_VERSION: u32 = 12;
+/// Version 13 distinguishes path comparisons and repeated parent lookups from
+/// steps that can move a path higher.
+const FACTS_VERSION: u32 = 13;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).
