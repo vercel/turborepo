@@ -29,11 +29,9 @@ use std::{
     sync::{Arc, OnceLock, atomic::AtomicBool},
 };
 
-use chrono::{DateTime, Local};
 use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, instrument};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-use turborepo_api_client::APIAuth;
 
 #[derive(Clone)]
 pub struct RunBuilderInput {
@@ -50,32 +48,22 @@ pub struct RunBuilderInput {
 
 use turborepo_ci::Vendor;
 pub use turborepo_env::EnvironmentVariableMap;
-use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_process::ProcessManager;
 use turborepo_query_api::{QueryTaskHash, QueryTaskId, TaskHashError};
-use turborepo_repository::{
-    package_graph::{PackageGraph, PackageName, PackageNode},
-    repo_files::RepoFiles,
-};
+use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageNode};
 pub use turborepo_run_cache::RunCache;
 use turborepo_run_context::Workspace;
-use turborepo_run_summary::{
-    GlobalEnvVarSummary, GlobalHashSummary, ObservabilityHandle, RunTracker, ScmStatePrefetch,
-    SummaryConfig,
-};
+use turborepo_run_summary::{GlobalEnvVarSummary, GlobalHashSummary, RunTracker, SummaryConfig};
 use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_scope::Selection;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
-use turborepo_task_access::TaskAccess;
 use turborepo_task_executor::{ExecConfig, Visitor};
 use turborepo_task_graph::{Built, TaskGraph};
 use turborepo_task_hash::{
-    GlobalConfig, GlobalHashes, GlobalInputs, HashPlan, PackageInputsHashes, PrecomputedTask,
-    TaskHasher, collect_global_file_hash_inputs, compute_external_deps_hashes,
-    deferred_task_hash_message, get_internal_deps_hash, global_hash::GLOBAL_CACHE_KEY,
+    GlobalHashes, GlobalInputs, HashPlan, PackageInputsHashes, PrecomputedTask, TaskHasher,
+    deferred_task_hash_message,
 };
-use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_tui::{self as tui, TuiSender};
 use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
 use turborepo_types::{TaskDefinition, UIMode};
@@ -753,14 +741,14 @@ impl Run {
             .filter(|_| self.services.processes.use_pty())
             .map(TuiSender::subscribe_pane_size);
 
+        let Some(task_access) = self.plan.task_access.as_ref() else {
+            unreachable!("runs are built with a session cache");
+        };
         let mut visitor = Visitor::new(
             self.plan.workspace.as_ref(),
             self.session.run_cache().clone(),
             run_tracker,
-            self.plan
-                .task_access
-                .as_ref()
-                .expect("runs are built with a session cache"),
+            task_access,
             exec,
             summary_config(run_opts),
             hash_config(run_opts),

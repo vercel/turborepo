@@ -25,16 +25,14 @@ use turborepo_style::ColorConfig;
 use turborepo_task_access::TaskAccess;
 use turborepo_task_graph::{Built, TaskGraph};
 use turborepo_task_hash::{
-    GlobalConfig, GlobalHashes, GlobalInputs, PackageInputsHashes, collect_global_file_hash_inputs,
+    GlobalConfig, GlobalInputs, PackageInputsHashes, collect_global_file_hash_inputs,
     compute_external_deps_hashes, get_internal_deps_hash, global_hash::GLOBAL_CACHE_KEY,
 };
 use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
 use turborepo_types::TaskDefinition;
 
-use crate::{
-    Error, ManagedRun, PendingRepoIndex, RunHashInputs, hash_config, opts::Opts, query_task_id,
-};
+use crate::{Error, ManagedRun, PendingRepoIndex, RunHashInputs, opts::Opts};
 
 /// The final task graph and everything planned around it.
 pub struct TaskPlan {
@@ -138,10 +136,6 @@ impl TaskPlan {
             }
         }
         Ok(tasks)
-    }
-
-    pub(crate) fn task_access(&self) -> Option<&TaskAccess> {
-        self.task_access.as_ref()
     }
 }
 
