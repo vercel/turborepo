@@ -1,9 +1,7 @@
 //! Regression tests for the git index → file hashing pipeline.
 //!
-//! These tests capture the exact behavior of the current libgit2-based
-//! implementation (RepoGitIndex using git_ls_tree_repo_root_sorted +
-//! git_status_repo_root). When we replace the backend with gix-index,
-//! every test here must continue to pass with identical results.
+//! These tests capture the exact behavior of the gix-index-backed RepoGitIndex
+//! and compare it against the per-package git fallback.
 //!
 //! Test categories:
 //! - Equivalence: full pipeline produces correct hashes for various repo states
@@ -12,7 +10,7 @@
 
 use turbopath::{AnchoredSystemPathBuf, RelativeUnixPathBuf};
 
-use crate::{Error, GitHashes, RepoGitIndex, SCM, test_utils, walk_candidate_files};
+use crate::{Error, GitHashes, RepoGitIndex, SCM, test_utils};
 
 fn path(s: &str) -> RelativeUnixPathBuf {
     RelativeUnixPathBuf::new(s).unwrap()
@@ -76,73 +74,8 @@ impl TestRepo {
 
     fn build_repo_index(&self) -> RepoGitIndex {
         self.scm()
-            .build_repo_index_eager()
+            .build_repo_index(16)
             .expect("failed to build repo index")
-    }
-
-    fn build_subprocess_index(&self, prefixes: &[&str]) -> RepoGitIndex {
-        let prefix_paths: Vec<_> = prefixes.iter().map(|p| path(p)).collect();
-        self.scm()
-            .build_repo_index_from_subprocesses(&prefix_paths)
-            .expect("failed to build subprocess repo index")
-    }
-
-    /// Build index using subprocess ls-tree + diff-index for tracked state,
-    /// and the walk_candidate_files approach for untracked discovery.
-    fn build_walk_arm_index(&self, prefixes: &[&str]) -> RepoGitIndex {
-        let scm = self.scm();
-        let git = match &scm {
-            SCM::Git(g) => g,
-            _ => panic!("expected Git SCM"),
-        };
-        let prefix_paths: Vec<_> = prefixes.iter().map(|p| path(p)).collect();
-
-        let ls_tree = git.git_ls_tree_repo_root_sorted().expect("ls-tree failed");
-        let mut status = git.git_diff_index_repo_root().expect("diff-index failed");
-        let candidates = walk_candidate_files(self.root.as_std_path(), Some(&prefix_paths))
-            .expect("walk failed");
-        let untracked = candidates
-            .into_iter()
-            .filter(|p| {
-                let s = p.as_str();
-                ls_tree
-                    .binary_search_by(|(k, _)| k.as_str().cmp(s))
-                    .is_err()
-                    && status.binary_search_by(|e| e.path.as_str().cmp(s)).is_err()
-            })
-            .collect::<Vec<_>>();
-        for p in untracked {
-            status.push(crate::status::RepoStatusEntry {
-                path: p,
-                is_delete: false,
-                is_untracked: true,
-            });
-        }
-        status.sort_by(|a, b| a.path.cmp(&b.path));
-        RepoGitIndex::new_for_testing(ls_tree, status)
-    }
-
-    /// Build index using subprocess ls-tree + diff-index for tracked state,
-    /// and git ls-files --others for untracked discovery.
-    fn build_ls_files_arm_index(&self) -> RepoGitIndex {
-        let scm = self.scm();
-        let git = match &scm {
-            SCM::Git(g) => g,
-            _ => panic!("expected Git SCM"),
-        };
-
-        let ls_tree = git.git_ls_tree_repo_root_sorted().expect("ls-tree failed");
-        let mut status = git.git_diff_index_repo_root().expect("diff-index failed");
-        let untracked = git.git_ls_files_untracked().expect("ls-files failed");
-        for p in untracked {
-            status.push(crate::status::RepoStatusEntry {
-                path: p,
-                is_delete: false,
-                is_untracked: true,
-            });
-        }
-        status.sort_by(|a, b| a.path.cmp(&b.path));
-        RepoGitIndex::new_for_testing(ls_tree, status)
     }
 
     fn build_scoped_repo_index(&self, prefixes: &[&str]) -> RepoGitIndex {
@@ -1054,9 +987,9 @@ fn test_index_equivalence_no_commits_graceful() {
 
     let scm = SCM::new(&root);
 
-    // build_repo_index_eager should handle no-commit repos gracefully
+    // build_repo_index should handle no-commit repos gracefully
     // (either return None or return a valid index)
-    let index = scm.build_repo_index_eager();
+    let index = scm.build_repo_index(16);
 
     // Whether it returns Some or None, it should not panic.
     // If it returns Some, the hashes should be reasonable.
@@ -1108,78 +1041,6 @@ fn test_index_equivalence_many_packages_mixed_state() {
         assert_eq!(
             index_hashes, no_index_hashes,
             "{}: mixed state equivalence failed",
-            pkg
-        );
-    }
-}
-
-// Category 8: Subprocess index equivalence tests
-//
-// These tests verify that build_repo_index_from_subprocesses produces
-// identical per-package hashes as the gix-index path, across all the
-// edge cases from Category 7.
-
-#[test]
-fn test_subprocess_index_matches_gix_clean_repo() {
-    let repo = TestRepo::new();
-
-    repo.create_file("pkg-a/src/index.ts", "a");
-    repo.create_file("pkg-a/package.json", "{}");
-    repo.create_file("pkg-b/src/index.ts", "b");
-    repo.create_file("pkg-b/package.json", "{}");
-    repo.create_file("package.json", "{}");
-    repo.commit_all();
-
-    let gix_index = repo.build_repo_index();
-    let sub_index = repo.build_subprocess_index(&["pkg-a", "pkg-b"]);
-
-    for pkg in &["pkg-a", "pkg-b"] {
-        let gix_h = repo.get_hashes_with_index(pkg, &gix_index);
-        let sub_h = repo.get_hashes_with_index(pkg, &sub_index);
-        let no_h = repo.get_hashes_no_index(pkg);
-        assert_eq!(gix_h, sub_h, "{}: subprocess must match gix", pkg);
-        assert_eq!(gix_h, no_h, "{}: both must match no-index", pkg);
-    }
-}
-
-#[test]
-fn test_subprocess_index_comprehensive_mixed_state() {
-    let repo = TestRepo::new();
-
-    repo.create_gitignore(".gitignore", "*.log\n");
-    for i in 1..=6 {
-        repo.create_file(&format!("pkg-{}/src/index.ts", i), &format!("pkg {}", i));
-        repo.create_file(&format!("pkg-{}/package.json", i), "{}");
-    }
-    repo.create_file("package.json", "{}");
-    repo.commit_all();
-
-    // pkg-1: clean
-    // pkg-2: unstaged modification
-    repo.create_file("pkg-2/src/index.ts", "modified");
-    // pkg-3: staged modification
-    repo.create_file("pkg-3/src/index.ts", "staged");
-    repo.stage_file("pkg-3/src/index.ts");
-    // pkg-4: untracked + gitignored
-    repo.create_file("pkg-4/src/new.ts", "new");
-    repo.create_file("pkg-4/debug.log", "log");
-    // pkg-5: deleted
-    repo.delete_file("pkg-5/src/index.ts");
-    // pkg-6: staged new + untracked
-    repo.create_file("pkg-6/src/staged-new.ts", "staged new");
-    repo.stage_file("pkg-6/src/staged-new.ts");
-    repo.create_file("pkg-6/src/untracked.ts", "untracked");
-
-    let sub_index =
-        repo.build_subprocess_index(&["pkg-1", "pkg-2", "pkg-3", "pkg-4", "pkg-5", "pkg-6"]);
-
-    for i in 1..=6 {
-        let pkg = format!("pkg-{}", i);
-        let sub_h = repo.get_hashes_with_index(&pkg, &sub_index);
-        let no_h = repo.get_hashes_no_index(&pkg);
-        assert_eq!(
-            sub_h, no_h,
-            "{}: subprocess comprehensive equivalence failed",
             pkg
         );
     }
@@ -1456,64 +1317,4 @@ fn test_oidc_token_rotation_invalidates_ordinary_env_filenames() {
         rotated,
         oidc_hashes_across_scm_paths(&repo, "apps/web", &filenames, false),
     );
-}
-
-// Category 7: Race arm equivalence tests
-//
-// The race spawns both `walk_candidate_files` and `git ls-files --others`
-// for untracked discovery, using whichever finishes first. These tests
-// verify each arm independently produces correct results, so the race
-// winner is always correct regardless of which arm wins.
-
-#[test]
-fn test_walk_arm_matches_no_index_comprehensive() {
-    let repo = TestRepo::new();
-
-    repo.create_gitignore(".gitignore", "*.log\n");
-    for i in 1..=6 {
-        repo.create_file(&format!("pkg-{}/src/index.ts", i), &format!("pkg {}", i));
-        repo.create_file(&format!("pkg-{}/package.json", i), "{}");
-    }
-    repo.create_file("package.json", "{}");
-    repo.commit_all();
-
-    // pkg-1: clean
-    // pkg-2: unstaged modification
-    repo.create_file("pkg-2/src/index.ts", "modified");
-    // pkg-3: staged modification
-    repo.create_file("pkg-3/src/index.ts", "staged");
-    repo.stage_file("pkg-3/src/index.ts");
-    // pkg-4: untracked + gitignored
-    repo.create_file("pkg-4/src/new.ts", "new");
-    repo.create_file("pkg-4/debug.log", "log");
-    // pkg-5: deleted
-    repo.delete_file("pkg-5/src/index.ts");
-    // pkg-6: staged new + untracked
-    repo.create_file("pkg-6/src/staged-new.ts", "staged new");
-    repo.stage_file("pkg-6/src/staged-new.ts");
-    repo.create_file("pkg-6/src/untracked.ts", "untracked");
-
-    let all_prefixes: Vec<&str> = (1..=6)
-        .map(|i| match i {
-            1 => "pkg-1",
-            2 => "pkg-2",
-            3 => "pkg-3",
-            4 => "pkg-4",
-            5 => "pkg-5",
-            6 => "pkg-6",
-            _ => unreachable!(),
-        })
-        .collect();
-    let walk_index = repo.build_walk_arm_index(&all_prefixes);
-    let ls_files_index = repo.build_ls_files_arm_index();
-
-    for i in 1..=6 {
-        let pkg = format!("pkg-{}", i);
-        let walk_h = repo.get_hashes_with_index(&pkg, &walk_index);
-        let ls_h = repo.get_hashes_with_index(&pkg, &ls_files_index);
-        let no_h = repo.get_hashes_no_index(&pkg);
-        assert_eq!(walk_h, no_h, "{}: walk arm comprehensive", pkg);
-        assert_eq!(ls_h, no_h, "{}: ls-files arm comprehensive", pkg);
-        assert_eq!(walk_h, ls_h, "{}: both arms must agree", pkg);
-    }
 }

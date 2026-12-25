@@ -37,9 +37,9 @@ fn args<'a>(first: &[&'a str], change: &[&'a str], last: &[&'a str]) -> Vec<&'a 
     [first, &["--tests", "jest"], change, last].concat()
 }
 
-/// What the selection lists for `change`: each test with the `__typename` of
-/// its reason in `turbo trace affected --json`.
-fn selected(root: &Path, change: &[&str]) -> Vec<(String, &'static str)> {
+/// What the selection lists for `change`: each test and its reason, in the same
+/// shape as `turbo trace affected --json`.
+fn selected(root: &Path, change: &[&str]) -> Vec<(String, Value)> {
     let (_, out) = run(
         root,
         &args(&["affected", "--format", "selection"], change, &[]),
@@ -48,22 +48,16 @@ fn selected(root: &Path, change: &[&str]) -> Vec<(String, &'static str)> {
     let mut items = Vec::new();
     for p in doc["packages"].as_array().unwrap() {
         for s in p["selected"].as_array().unwrap() {
-            let kind = match s["reason"].as_str().unwrap() {
-                "test-changed" => "TestChanged",
-                "change" => "FileChanged",
-                "dependency" => "PackageDependencyChanged",
-                "name" => "NameReferenced",
-                "task" => "TaskChanged",
-                "not-in-graph" => "NotInGraph",
-                _ => "Uncertain",
-            };
-            items.push((s["path"].as_str().unwrap().to_owned(), kind));
+            items.push((s["path"].as_str().unwrap().to_owned(), s["reason"].clone()));
         }
         for u in p["unknown"].as_array().unwrap() {
-            items.push((u.as_str().unwrap().to_owned(), "UnknownTest"));
+            items.push((
+                u.as_str().unwrap().to_owned(),
+                serde_json::json!({ "__typename": "UnknownTest" }),
+            ));
         }
     }
-    items.sort();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
     items
 }
 
@@ -321,6 +315,7 @@ fn every_selected_test_is_explained_with_the_reason_of_the_selection() {
                 &["--changed", "services/a/package.json"],
                 &["--changed", "packages/reader/index.js", "docs/guide.md"],
                 &["--changed", "docs/guide.md", "--strict"],
+                &["--changed", "docs/guide.md", "--on-uncertain", "unknown"],
             ],
         ),
         (
@@ -338,18 +333,21 @@ fn every_selected_test_is_explained_with_the_reason_of_the_selection() {
     let mut kinds = std::collections::BTreeSet::new();
     for (root, changes) in cases {
         for change in *changes {
-            for (test, kind) in selected(root, change) {
+            for (test, reason) in selected(root, change) {
                 let v = why(root, change, &test);
                 assert_eq!(v["selected"], true, "{change:?} {test}: {v}");
-                assert_eq!(v["reason"]["__typename"], kind, "{change:?} {test}: {v}");
+                assert_eq!(v["reason"], reason, "{change:?} {test}: {v}");
                 let first = &v["witnesses"][0];
-                if !matches!(kind, "UnknownTest" | "NotInGraph") {
+                if !matches!(
+                    reason["__typename"].as_str(),
+                    Some("UnknownTest" | "NotInGraph")
+                ) {
                     assert_eq!(first["reason"], v["reason"], "{change:?} {test}: {v}");
                     let chain = first["chain"].as_array().unwrap();
                     assert_eq!(chain.last().unwrap()["file"], test.as_str(), "{v}");
                     assert!(!first["link"].as_str().unwrap().is_empty(), "{v}");
                 }
-                kinds.insert(kind);
+                kinds.insert(reason["__typename"].as_str().unwrap().to_owned());
             }
         }
     }
@@ -548,8 +546,8 @@ fn two_witnesses_are_both_listed() {
     assert_eq!(found, ["bounded load", "name reference"], "{v}");
     // The first is the selection's own.
     let listed = selected(r, &change);
-    let kind = listed.iter().find(|s| s.0 == B).unwrap().1;
-    assert_eq!(v["witnesses"][0]["reason"]["__typename"], kind, "{v}");
+    let reason = &listed.iter().find(|s| s.0 == B).unwrap().1;
+    assert_eq!(&v["witnesses"][0]["reason"], reason, "{v}");
     let text = why_text(r, &change, B);
     assert!(
         text.contains("selected through 2 independent witnesses"),

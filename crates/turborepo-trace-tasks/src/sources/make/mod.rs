@@ -1183,6 +1183,8 @@ pub fn rel_of(root: &Path, p: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_trace_core::Fsx;
+
     use super::*;
 
     fn an(src: &str) -> Analysis {
@@ -1352,6 +1354,7 @@ mod tests {
         let cx = crate::sources::SourceCx {
             workspace: &ws,
             package: &ws.packages[0],
+            fs: &Fsx,
         };
         let (files, incomplete) = cx.find_files_capped(4, &|n| n == "Makefile");
         let _ = std::fs::remove_dir_all(&root);

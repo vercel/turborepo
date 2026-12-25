@@ -56,6 +56,7 @@ pub mod specs;
 use std::{collections::BTreeMap, path::PathBuf, str::FromStr};
 
 use serde::Serialize;
+use turborepo_trace_core::Fsx;
 
 pub use crate::spec::{Command, TaskRef};
 use crate::{
@@ -236,6 +237,7 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
     let cx = SourceCx {
         workspace: ws,
         package: pkg,
+        fs: &Fsx,
     };
     // Merge contributions by id: definitions first, then augmentations.
     let mut defs: BTreeMap<TaskId, (Vec<&'static str>, Vec<sources::DiscoveredTask>)> =
@@ -345,6 +347,7 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                             scripts: &scripts,
                             depth: 0,
                             budget: &Budget::default(),
+                            fs: &Fsx,
                         };
                         let before = (spec.parts.len(), footprint(&spec));
                         let rep = reg.recognize(cmd, &rcx, &mut spec);
