@@ -17,8 +17,14 @@ use crate::commands::{
 
 fn write_stub(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let stub = tempfile::Builder::new()
+        .prefix(name)
+        .tempfile_in(dir)
+        .unwrap()
+        .into_temp_path();
+    fs::write(&stub, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    stub.persist(&path).unwrap();
     path
 }
 

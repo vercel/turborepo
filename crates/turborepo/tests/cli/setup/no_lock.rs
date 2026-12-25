@@ -200,7 +200,7 @@ fn production_exec_uses_the_clone_local_selection_and_drift_runs_nothing() {
     let package = f
         .root()
         .join("node_modules/@turbo")
-        .join(turborepo_shim::TurboState::scoped_platform_package_dir());
+        .join(turborepo_build_info::TurboState::scoped_platform_package_dir());
     fs::create_dir_all(package.join("bin")).unwrap();
     let version = include_str!("../../../../../version.txt")
         .lines()

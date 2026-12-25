@@ -191,6 +191,23 @@ fn dynamic_calls_and_load_time_reads_still_select_the_test() {
 }
 
 #[test]
+fn a_comparison_before_an_export_does_not_hide_its_consumers() {
+    let d = repo(&[
+        ("src/b.ts", "export const first = 1 < 2, b = 3 > 2;"),
+        (
+            "test/b.test.ts",
+            "import { b } from '../src'; test('b', () => expect(b).toBe(true));",
+        ),
+    ]);
+    write(
+        d.path(),
+        "src/b.ts",
+        "export const first = 1 < 2, b = 1 > 2;",
+    );
+    assert_eq!(affected(d.path()), ["test/b.test.ts"]);
+}
+
+#[test]
 fn unused_reexported_file_is_skipped() {
     let d = repo(&[]);
     let r = d.path();
@@ -421,6 +438,43 @@ fn used_names_select() {
     assert_eq!(affected(r), ["test/a.test.ts"]);
     let e = explain(r, "test/a.test.ts");
     assert!(e.contains("src/a.ts") && e.contains("src/index.ts"), "{e}");
+}
+
+#[test]
+fn namespace_reads_follow_the_imported_binding_not_a_shadow() {
+    let d = repo(&[
+        (
+            "test/shadow.test.ts",
+            "import * as api from '../src'; function local(api: { b: number }) { return api.b; } \
+             test('a', () => expect(api.a()).toBe(local({ b: 1 })));",
+        ),
+        (
+            "test/literal.test.ts",
+            "import * as api from '../src'; test('a', () => expect(api['a']()).toBe(1));",
+        ),
+        (
+            "test/escaped.test.ts",
+            r"import * as api from '../src'; test('b', () => expect(api.\u0062).toBe(2));",
+        ),
+        (
+            "test/inherited-dot.test.ts",
+            "import * as api from '../src'; test('b', () => expect(api.valueOf().b).toBe(2));",
+        ),
+        (
+            "test/inherited-bracket.test.ts",
+            "import * as api from '../src'; test('b', () => expect(api['valueOf']().b).toBe(2));",
+        ),
+    ]);
+    write(d.path(), "src/b.ts", "export const b = 3;");
+    assert_eq!(
+        affected(d.path()),
+        [
+            "test/b.test.ts",
+            "test/escaped.test.ts",
+            "test/inherited-bracket.test.ts",
+            "test/inherited-dot.test.ts"
+        ]
+    );
 }
 
 #[test]

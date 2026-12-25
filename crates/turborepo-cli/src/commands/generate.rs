@@ -8,7 +8,12 @@ use thiserror::Error;
 use tracing::debug;
 use turbopath::AbsoluteSystemPath;
 use turborepo_process::spawn_child;
-use turborepo_repository::{package_json::PackageJson, package_manager::PackageManager};
+use turborepo_repository::{
+    bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
+    package_json::PackageJson,
+    package_manager::PackageManager,
+    repo_files::RepoFiles,
+};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use which::which;
 
@@ -36,14 +41,15 @@ struct PackageManagerCommand {
 
 fn package_manager_for_generate(repo_root: &AbsoluteSystemPath) -> PackageManager {
     let package_json_path = repo_root.join_component("package.json");
-    let detected = PackageJson::load(&package_json_path)
-        .ok()
-        .and_then(|package_json| {
-            PackageManager::read_or_detect_package_manager(&package_json, repo_root).ok()
-        })
-        .or_else(|| PackageManager::detect_package_manager(repo_root).ok());
-
-    detected.unwrap_or(PackageManager::Npm)
+    let package_json = PackageJson::load(&package_json_path).unwrap_or_default();
+    JavaScriptWorkspace::resolve(
+        repo_root,
+        &package_json,
+        &RepoFiles::new(),
+        PackageManagerFallback::DetectOrNpm,
+    )
+    .map(|resolved| resolved.into_package_manager())
+    .unwrap_or(PackageManager::Npm)
 }
 
 fn turbo_gen_command(package_manager: &PackageManager, tag: &str) -> PackageManagerCommand {

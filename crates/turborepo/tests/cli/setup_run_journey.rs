@@ -28,8 +28,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::json;
 use sha2::{Digest, Sha256, Sha512};
+use turborepo_build_info::TurboState;
 use turborepo_setup::test_support::LoopbackServer;
-use turborepo_shim::TurboState;
 
 use crate::common;
 
