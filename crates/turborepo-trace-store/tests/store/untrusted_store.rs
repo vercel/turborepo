@@ -59,6 +59,7 @@ fn repo() -> (tempfile::TempDir, PathBuf) {
 fn opts(root: &Path) -> GraphOptions {
     GraphOptions {
         root: root.to_path_buf(),
+        members: crate::support::members(root),
         threads: 2,
         ..Default::default()
     }

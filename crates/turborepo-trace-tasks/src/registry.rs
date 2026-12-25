@@ -159,6 +159,9 @@ pub enum Recognition {
 
 /// What a recognizer sees besides the command.
 pub struct RecognizeCx<'a> {
+    /// The workspace the task belongs to (every package of the build's
+    /// repository, with the names and dependencies of their manifests).
+    pub workspace: &'a crate::sources::Workspace,
     /// Repository root (absolute).
     pub repo_root: &'a Path,
     /// Root of the package the task belongs to (absolute; the `package.json`,
@@ -961,7 +964,9 @@ mod tests {
                 .commands
                 .remove(0);
             let budget = Budget::new();
+            let __ws_963 = crate::sources::Workspace::from_roots(&dir, Vec::<String>::new());
             let cx = RecognizeCx {
+                workspace: &__ws_963,
                 repo_root: &dir,
                 package_root: &dir,
                 env: &env,
@@ -1014,7 +1019,9 @@ mod tests {
         cache.confine(&repo, []);
         let env = BTreeMap::new();
         let budget = Budget::new();
+        let workspace = crate::sources::Workspace::from_roots(&repo, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &workspace,
             repo_root: &repo,
             package_root: &repo,
             env: &env,

@@ -59,6 +59,7 @@ fn installed_client_links_its_opaque_node() {
     let langs: Vec<Arc<dyn Language>> = vec![Arc::new(turborepo_trace_lang_js::JsLanguage)];
     let opts = GraphOptions {
         root: r.clone(),
+        members: crate::support::members(&r),
         out: Some(out.clone()),
         externals: Externals::Opaque,
         threads: 2,

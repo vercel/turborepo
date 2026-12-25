@@ -64,16 +64,16 @@ pub enum Found {
 /// `node_modules/.bin/x` program written as a path.
 ///
 /// A pure function of the filesystem and `(name, explicit, cwd, repo root,
-/// package root)`: memoized per shared dir cache ([`super::RecMemo`], which
-/// replays the lookups it recorded), since every command of every task asks
-/// again.
+/// package root, workspace membership)`: memoized per shared dir cache
+/// ([`super::RecMemo`], which replays the lookups it recorded), since every
+/// command of every task asks again.
 pub fn find_installed(
     name: &str,
     explicit: Option<&Path>,
     cmd: &Command,
     cx: &RecognizeCx<'_>,
 ) -> Option<Found> {
-    type Key = (String, Option<PathBuf>, PathBuf, PathBuf, PathBuf);
+    type Key = (String, Option<PathBuf>, PathBuf, PathBuf, PathBuf, u128);
     static M: OnceLock<super::RecMemo<Key, Option<Found>>> = OnceLock::new();
     M.get_or_init(super::RecMemo::new).get_or(
         (
@@ -82,6 +82,7 @@ pub fn find_installed(
             cmd.cwd.clone(),
             cx.repo_root.to_path_buf(),
             cx.package_root.to_path_buf(),
+            cx.workspace.membership_key(),
         ),
         || find_installed_uncached(name, explicit, cmd, cx),
     )
@@ -387,12 +388,11 @@ struct BinIndex {
 }
 
 impl BinIndex {
-    fn build(root: &Path) -> BinIndex {
+    fn build(ws: &Workspace) -> BinIndex {
         // Built once per shared cache and repo; what it reads is not attributed to the
         // task that happens to build it (the matching manifest is re-read per
         // lookup instead).
         let frame = turborepo_trace_core::record::start();
-        let ws = Workspace::discover(root);
         let mut idx = BinIndex::default();
         for p in &ws.packages {
             let Some(m) = read_json(&p.dir.join("package.json")) else {
@@ -413,26 +413,27 @@ impl BinIndex {
 
 /// The workspace bin index of `root`, memoized per dir cache
 /// ([`super::link_cache`]).
-fn index(root: &Path) -> Arc<BinIndex> {
+fn index(ws: &Workspace) -> Arc<BinIndex> {
     static M: OnceLock<Memo<Arc<BinIndex>>> = OnceLock::new();
     M.get_or_init(Memo::new)
-        .get_or(root, || Arc::new(BinIndex::build(root)))
+        .get_or(ws.root.as_path(), ws.membership_key(), || {
+            Arc::new(BinIndex::build(ws))
+        })
         .0
 }
 
-/// Builds the workspace bin index of `root` for the active shared dir cache
-/// ahead of the first lookup (perf: the index discovers the whole workspace,
-/// and every task resolving a binary waits for it). A no-op when it is already
-/// built; observations are unaffected (the index is built outside any task's
-/// recording, see [`BinIndex::build`]).
-pub fn prewarm_index(root: &Path) {
-    let _ = index(root);
+/// Builds the workspace bin index of `ws` for the active shared dir cache
+/// ahead of the first lookup (perf: every task resolving a binary waits for
+/// it). A no-op when it is already built; observations are unaffected (the
+/// index is built outside any task's recording, see [`BinIndex::build`]).
+pub fn prewarm_index(ws: &Workspace) {
+    let _ = index(ws);
 }
 
 /// Step 2: a workspace package's `bin`. With several candidates, the one the
 /// task package depends on wins.
 fn workspace_bin(name: &str, cx: &RecognizeCx<'_>) -> Option<Found> {
-    let idx = index(cx.repo_root);
+    let idx = index(cx.workspace);
     let cands = idx.by_name.get(name)?;
     let deps = manifest_deps(cx);
     let pick = cands
@@ -492,6 +493,78 @@ mod tests {
         let p = Path::new("/r/node_modules/@scope/tool/cli.js");
         assert_eq!(package_of_path(p).as_deref(), Some("@scope/tool"));
         assert_eq!(package_of_path(Path::new("/r/packages/x/cli.js")), None);
+    }
+
+    #[test]
+    fn bin_index_is_keyed_by_workspace_membership() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(root.join("packages/tool")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"root"}"#).unwrap();
+        std::fs::write(
+            root.join("packages/tool/package.json"),
+            r#"{"name":"tool","bin":{"acme-gen":"cli.js"}}"#,
+        )
+        .unwrap();
+        let full = Workspace::from_roots(&root, ["packages/tool"]);
+        let empty = Workspace::from_roots(&root, Vec::<String>::new());
+        assert!(index(&full).by_name.contains_key("acme-gen"));
+        assert!(!index(&empty).by_name.contains_key("acme-gen"));
+        assert!(index(&full).by_name.contains_key("acme-gen"));
+    }
+
+    #[test]
+    fn find_installed_is_keyed_by_workspace_membership() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir_all(root.join("packages/app")).unwrap();
+        std::fs::create_dir_all(root.join("packages/tool")).unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"root"}"#).unwrap();
+        std::fs::write(root.join("packages/app/package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            root.join("packages/tool/package.json"),
+            r#"{"name":"tool","bin":{"acme-gen":"cli.js"}}"#,
+        )
+        .unwrap();
+        let app = root.join("packages/app");
+        let empty = Workspace::from_roots(&root, ["packages/app"]);
+        let full = Workspace::from_roots(&root, ["packages/app", "packages/tool"]);
+        let env = BTreeMap::new();
+        let cmd = crate::shell::parse("acme-gen", &app, &env)
+            .commands
+            .remove(0);
+        let budget = crate::registry::Budget::new();
+        let fs = turborepo_trace_core::Fsx;
+        let mut cx = RecognizeCx {
+            workspace: &empty,
+            repo_root: &root,
+            package_root: &app,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &budget,
+            fs: &fs,
+        };
+        let cache = Arc::new(turborepo_trace_core::DirCache::new());
+        let (empty_first, full_second, empty_third) = fsx::with_fs(&cache, || {
+            let empty_first = find_installed("acme-gen", None, &cmd, &cx);
+            cx.workspace = &full;
+            let full_second = find_installed("acme-gen", None, &cmd, &cx);
+            cx.workspace = &empty;
+            let empty_third = find_installed("acme-gen", None, &cmd, &cx);
+            (empty_first, full_second, empty_third)
+        });
+        assert_eq!(empty_first, None);
+        assert_eq!(
+            full_second,
+            Some(Found::FirstParty {
+                file: root.join("packages/tool/cli.js"),
+                pkg_dir: root.join("packages/tool"),
+                via: "workspace bin",
+            })
+        );
+        assert_eq!(empty_third, None);
     }
 
     #[test]

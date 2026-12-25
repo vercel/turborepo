@@ -40,6 +40,7 @@ fn langs() -> Vec<Arc<dyn Language>> {
 fn rebuild(root: &Path, out: &Path) -> BuildReport {
     let opts = GraphOptions {
         root: root.to_path_buf(),
+        members: crate::support::members(root),
         out: Some(out.to_path_buf()),
         threads: 2,
         ..Default::default()
