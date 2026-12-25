@@ -4,7 +4,7 @@ use std::env;
 
 use tracing::debug;
 use turborepo_repository::{
-    inference::RepoState, package_manager::PackageManager, repo_files::RepoFiles,
+    inference::RepoState, package_manager::JsPackageManager, repo_files::RepoFiles,
 };
 
 const TURBO_DOWNLOAD_LOCAL_ENABLED: &str = "TURBO_DOWNLOAD_LOCAL_ENABLED";
@@ -60,12 +60,14 @@ impl LocalTurboConfig {
         // This isn't the most efficient, but since we'll be hitting network to download
         // the correct binary the unnecessary file reads aren't costly relative to the
         // download.
-        PackageManager::supported_managers().iter().find_map(|pm| {
-            let lockfile = pm
-                .read_lockfile(&repo_state.root, &javascript.package_json, &repo_files)
-                .ok()?;
-            lockfile.turbo_version()
-        })
+        JsPackageManager::supported_managers()
+            .iter()
+            .find_map(|pm| {
+                let lockfile = pm
+                    .read_lockfile(&repo_state.root, &javascript.package_json, &repo_files)
+                    .ok()?;
+                lockfile.turbo_version()
+            })
     }
 }
 
@@ -90,7 +92,7 @@ mod test {
             mode: RepoMode::MultiPackage,
             javascript: Some(JavaScriptRoot {
                 package_json: PackageJson::default(),
-                package_manager: Ok(PackageManager::Npm),
+                package_manager: Ok(JsPackageManager::npm()),
             }),
         };
         let lockfile = root.join_component("package-lock.json");

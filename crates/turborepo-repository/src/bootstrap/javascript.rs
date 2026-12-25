@@ -7,7 +7,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 pub use crate::package_manager::PackageManagerFallback;
 use crate::{
     package_json::{self, PackageJson},
-    package_manager::{self, PackageManager, javascript::JsPackageManager, pnpm},
+    package_manager::{self, JsPackageManager, pnpm},
     repo_files::RepoFiles,
     workspaces::WorkspaceGlobs,
 };
@@ -16,8 +16,7 @@ use crate::{
 /// once.
 #[derive(Debug, Clone)]
 pub struct ResolvedJavaScript {
-    package_manager: PackageManager,
-    js_package_manager: JsPackageManager,
+    package_manager: JsPackageManager,
     declared_version: Option<String>,
     globs: Result<WorkspaceGlobs, std::sync::Arc<package_manager::Error>>,
     pnpm: Option<pnpm::PnpmWorkspaceFile>,
@@ -25,18 +24,13 @@ pub struct ResolvedJavaScript {
 
 impl ResolvedJavaScript {
     /// The package manager resolved for this workspace.
-    pub fn package_manager(&self) -> &PackageManager {
+    pub fn package_manager(&self) -> &JsPackageManager {
         &self.package_manager
     }
 
     /// Consume the resolution, returning the package manager.
-    pub fn into_package_manager(self) -> PackageManager {
+    pub fn into_package_manager(self) -> JsPackageManager {
         self.package_manager
-    }
-
-    /// The composed value: binary family, lockfile format, workspace source.
-    pub fn js_package_manager(&self) -> JsPackageManager {
-        self.js_package_manager
     }
 
     /// The declaration version retained for display, when the declaration
@@ -74,7 +68,7 @@ impl ResolvedJavaScript {
 #[derive(Debug)]
 pub struct JavaScriptRoot {
     pub package_json: PackageJson,
-    pub package_manager: Result<PackageManager, package_manager::Error>,
+    pub package_manager: Result<JsPackageManager, package_manager::Error>,
 }
 
 /// A construction-scoped root observation; probing never enumerates
@@ -99,18 +93,16 @@ impl JavaScriptWorkspace {
         fallback: PackageManagerFallback,
     ) -> Result<ResolvedJavaScript, package_manager::Error> {
         let (package_manager, declared_version) =
-            PackageManager::resolve_package_manager(dir, package_json, fallback)?
+            JsPackageManager::resolve_package_manager(dir, package_json, fallback)?
                 .into_manager_and_version();
         let declared_version = declared_version.map(str::to_owned);
-        let js_package_manager = JsPackageManager::from(&package_manager);
-        let read = js_package_manager.workspace_source().read(dir, repo_files);
+        let read = package_manager.workspace_source().read(dir, repo_files);
         let pnpm = read.pnpm;
         let globs = package_manager
             .workspace_globs_from_configured(read.globs)
             .map_err(std::sync::Arc::new);
         Ok(ResolvedJavaScript {
             package_manager,
-            js_package_manager,
             declared_version,
             globs,
             pnpm,
@@ -213,7 +205,7 @@ impl JavaScriptBootstrap {
             PackageManagerFallback::InvalidDeclaration,
         );
         let (package_manager, resolved) = match resolution {
-            Ok(resolved) => (Ok(resolved.package_manager().clone()), Some(resolved)),
+            Ok(resolved) => (Ok(*resolved.package_manager()), Some(resolved)),
             Err(error) => (Err(error), None),
         };
         Ok(JavaScriptWorkspace {
@@ -282,7 +274,7 @@ mod tests {
             let resolved = resolved.unwrap();
             assert_eq!(
                 resolved.package_manager(),
-                &PackageManager::Npm,
+                &JsPackageManager::npm(),
                 "{policy:?}"
             );
             assert_eq!(resolved.declared_version(), None);
@@ -324,7 +316,7 @@ mod tests {
             let (_dir, resolved) = resolve_fixture(missing, &pnpm_lock, policy);
             assert_eq!(
                 resolved.unwrap().package_manager(),
-                &PackageManager::Pnpm,
+                &JsPackageManager::pnpm(),
                 "{policy:?}"
             );
         }
@@ -343,7 +335,10 @@ mod tests {
             Error::MissingPackageManager
         ));
         let (_dir, resolved) = resolve_fixture(missing, &[], PackageManagerFallback::DetectOrNpm);
-        assert_eq!(resolved.unwrap().package_manager(), &PackageManager::Npm);
+        assert_eq!(
+            resolved.unwrap().package_manager(),
+            &JsPackageManager::npm()
+        );
 
         // An invalid devEngines declaration is a definitive error under the
         // declaration policy, not a lockfile guess.
@@ -366,10 +361,10 @@ mod tests {
         let (_dir, resolved) =
             resolve_fixture(declared, &pnpm_lock, PackageManagerFallback::DetectOrNpm);
         let resolved = resolved.unwrap();
-        assert_eq!(resolved.package_manager(), &PackageManager::Pnpm9);
+        assert_eq!(resolved.package_manager(), &JsPackageManager::pnpm9());
         assert_eq!(resolved.declared_version(), Some("9.12.3"));
         assert_eq!(resolved.package_manager_display(), "pnpm@9.12.3");
-        assert_eq!(resolved.js_package_manager().family().name(), "pnpm");
+        assert_eq!(resolved.package_manager().family().name(), "pnpm");
     }
 
     fn repository_root() -> AbsoluteSystemPathBuf {
