@@ -137,7 +137,8 @@ fn run_with_telemetry(app_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Te
     let proxy = TcpListener::bind("127.0.0.1:0").expect("bind telemetry proxy");
     proxy.set_nonblocking(true).expect("nonblocking proxy");
     let proxy_url = format!("http://{}", proxy.local_addr().expect("proxy address"));
-    let mut command = turbo_command(app_dir);
+    let app_dir = app_dir.canonicalize().expect("canonical app directory");
+    let mut command = turbo_command(&app_dir);
     command
         .env("HOME", config.path())
         .env("XDG_CONFIG_HOME", config.path())
