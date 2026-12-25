@@ -426,10 +426,10 @@ impl Workspace {
                             (e == "**" || e.ends_with("/**")) && crate::glob::matches(e, &probe)
                         })
                     };
-                    let include_glob = crate::glob::GlobMatcher::new(pat);
+                    let include_glob = crate::glob::Glob::new_lenient(pat);
                     let exclude_globs: Vec<_> = exclude
                         .iter()
-                        .map(|e| crate::glob::GlobMatcher::new(e))
+                        .map(|e| crate::glob::Glob::new_lenient(e))
                         .collect();
                     let mut filter = |d: &Path| {
                         let Ok(rel) = d.strip_prefix(root) else {

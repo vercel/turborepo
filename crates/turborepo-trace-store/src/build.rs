@@ -56,9 +56,9 @@ use std::{
 use rayon::prelude::*;
 use turborepo_trace_core::{
     AnalyzeInput, DirCache, FileAnalysis, Language, PackageBoundary, Tracer, Uncertainty,
+    glob::Glob,
     timing::{Span, mark},
 };
-use turborepo_trace_graph::glob::Glob;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::{
