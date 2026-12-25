@@ -314,10 +314,12 @@ fn change_list(files: Vec<ChangedFile>) -> ChangeList {
     let mut changes = Vec::new();
     let mut links = BTreeSet::new();
     for f in files {
+        // SCM returns native paths. Graph keys and Git tree paths use `/`.
+        let path = f.path.to_unix().into_inner();
         if f.is_symlink_at_base {
-            links.insert(f.path.to_string());
+            links.insert(path.clone());
         }
-        changes.push(Change::new(trace_kind(f.status), f.path.as_str()));
+        changes.push(Change::new(trace_kind(f.status), path));
     }
     changes.sort();
     changes.dedup();
@@ -393,6 +395,18 @@ mod tests {
         smallfiles::SmallFiles,
         workspace::{DeclaredMembers, WorkspaceMembers},
     };
+
+    #[test]
+    fn nested_scm_changes_and_base_links_use_graph_paths() {
+        let path = Path::new("src").join("link");
+        let list = super::change_list(vec![super::ChangedFile {
+            path: turbopath::AnchoredSystemPathBuf::try_from(path.as_path()).unwrap(),
+            status: super::ChangedFileStatus::Deleted,
+            is_symlink_at_base: true,
+        }]);
+        assert_eq!(list.changes[0].path, "src/link");
+        assert_eq!(list.links_at_base, ["src/link"]);
+    }
 
     /// The repositories of the fixture corpora: directories whose
     /// `package.json` declares workspaces, or that have a
