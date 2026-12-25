@@ -255,17 +255,8 @@ pub(crate) fn cli_overrides_from_args(args: &Args) -> Result<ConfigLayer, Config
     Ok(layer)
 }
 
-pub(crate) fn resolve_configuration_from_args(
-    repo_root: &AbsoluteSystemPath,
-    args: &Args,
-    env: &crate::Env,
-) -> Result<ResolvedConfig, ConfigError> {
-    resolve_configuration_from_args_and_root(repo_root, args, env).map(|(config, _)| config)
-}
-
-/// Like [`resolve_configuration_from_args`], but also returns the root
-/// configuration loaded while resolving settings, so the command state can
-/// share it without re-reading the file.
+/// Returns the root configuration loaded while resolving settings, so the
+/// command state can share it without re-reading the file.
 pub(crate) fn resolve_configuration_from_args_and_root(
     repo_root: &AbsoluteSystemPath,
     args: &Args,

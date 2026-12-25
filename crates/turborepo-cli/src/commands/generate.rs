@@ -4,6 +4,7 @@ use std::{
 };
 
 use semver::Version;
+use serde::Serialize;
 use thiserror::Error;
 use tracing::debug;
 use turbopath::AbsoluteSystemPath;
@@ -12,6 +13,7 @@ use turborepo_repository::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
     package_json::PackageJson,
     package_manager::{Family, JsPackageManager},
+    repo_description::RepoDescription,
     repo_files::RepoFiles,
 };
 use turborepo_telemetry::events::command::CommandEventBuilder;
@@ -39,17 +41,71 @@ struct PackageManagerCommand {
     args: Vec<String>,
 }
 
-fn package_manager_for_generate(repo_root: &AbsoluteSystemPath) -> JsPackageManager {
+struct GenerateRepository {
+    package_manager: JsPackageManager,
+    description: Option<RepoDescription>,
+}
+
+#[derive(Serialize)]
+struct GeneratePayload<'a, T: Serialize> {
+    #[serde(flatten)]
+    args: &'a T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repo_description: Option<&'a RepoDescription>,
+}
+
+fn repository_for_generate(repo_root: &AbsoluteSystemPath) -> GenerateRepository {
     let package_json_path = repo_root.join_component("package.json");
-    let package_json = PackageJson::load(&package_json_path).unwrap_or_default();
-    JavaScriptWorkspace::resolve(
+    let (package_json, can_describe) = match PackageJson::load(&package_json_path) {
+        Ok(package_json) => (package_json, true),
+        Err(error) => {
+            debug!("Unable to read root package.json for @turbo/gen: {error}");
+            (PackageJson::default(), false)
+        }
+    };
+    let repo_files = RepoFiles::new();
+    match JavaScriptWorkspace::resolve(
         repo_root,
         &package_json,
-        &RepoFiles::new(),
+        &repo_files,
         PackageManagerFallback::DetectOrNpm,
-    )
-    .map(|resolved| resolved.into_package_manager())
-    .unwrap_or(JsPackageManager::npm())
+    ) {
+        Ok(resolved) => {
+            let package_manager = *resolved.package_manager();
+            let description = if can_describe {
+                match RepoDescription::from_resolved(repo_root, &resolved) {
+                    Ok(description) => Some(description),
+                    Err(error) => {
+                        debug!("Unable to describe repository for @turbo/gen: {error}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            GenerateRepository {
+                package_manager,
+                description,
+            }
+        }
+        Err(error) => {
+            debug!("Unable to resolve repository package manager for @turbo/gen: {error}");
+            GenerateRepository {
+                package_manager: JsPackageManager::npm(),
+                description: None,
+            }
+        }
+    }
+}
+
+fn serialize_payload<T: Serialize>(
+    args: &T,
+    description: Option<&RepoDescription>,
+) -> Result<String, Error> {
+    Ok(serde_json::to_string(&GeneratePayload {
+        args,
+        repo_description: description,
+    })?)
 }
 
 fn turbo_gen_command(package_manager: &JsPackageManager, tag: &str) -> PackageManagerCommand {
@@ -76,13 +132,12 @@ fn allow_pnpm_esbuild(package_manager_command: &mut PackageManagerCommand, versi
 }
 
 fn call_turbo_gen(
-    repo_root: &AbsoluteSystemPath,
     command: &str,
     tag: &String,
     raw_args: &str,
+    package_manager: &JsPackageManager,
 ) -> Result<i32, Error> {
-    let package_manager = package_manager_for_generate(repo_root);
-    let mut package_manager_command = turbo_gen_command(&package_manager, tag);
+    let mut package_manager_command = turbo_gen_command(package_manager, tag);
 
     debug!(
         "Running @turbo/gen@{} with package manager `{}` command `{}` and args {:?}",
@@ -139,16 +194,17 @@ pub fn run(
     telemetry: CommandEventBuilder,
 ) -> Result<i32, Error> {
     telemetry.track_generator_tag(tag);
+    let repository = repository_for_generate(repo_root);
     // check if a subcommand was passed
     if let Some(GenerateCommand::Workspace(workspace_args)) = command {
-        let raw_args = serde_json::to_string(&workspace_args)?;
+        let raw_args = serialize_payload(workspace_args, repository.description.as_ref())?;
         telemetry.track_generator_option("workspace");
-        call_turbo_gen(repo_root, "workspace", tag, &raw_args)
+        call_turbo_gen("workspace", tag, &raw_args, &repository.package_manager)
     } else {
         // if no subcommand was passed, run the generate command as default
-        let raw_args = serde_json::to_string(&args)?;
+        let raw_args = serialize_payload(args, repository.description.as_ref())?;
         telemetry.track_generator_option("run");
-        call_turbo_gen(repo_root, "run", tag, &raw_args)
+        call_turbo_gen("run", tag, &raw_args, &repository.package_manager)
     }
 }
 
@@ -265,9 +321,75 @@ mod tests {
         let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
 
         assert_eq!(
-            package_manager_for_generate(&repo_root),
+            repository_for_generate(&repo_root).package_manager,
             JsPackageManager::pnpm9()
         );
+    }
+
+    #[test]
+    fn serializes_generate_arguments_with_repo_description() {
+        let tempdir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tempdir.path().join("package.json"),
+            r#"{"packageManager":"pnpm@9.12.3"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tempdir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(tempdir.path().join("packages/app")).unwrap();
+        std::fs::write(
+            tempdir.path().join("packages/app/package.json"),
+            r#"{"name":"app"}"#,
+        )
+        .unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let repository = repository_for_generate(&repo_root);
+        let description = repository.description.expect("repository description");
+        let args = crate::cli::GenerateWorkspaceArgs {
+            name: Some("new-package".to_string()),
+            ..Default::default()
+        };
+
+        let raw = serialize_payload(&args, Some(&description)).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(payload["name"], "new-package");
+        assert_eq!(payload["repo_description"]["root"], repo_root.to_string());
+        assert_eq!(
+            payload["repo_description"]["packageManager"]["name"],
+            "pnpm"
+        );
+        assert_eq!(
+            payload["repo_description"]["globs"],
+            serde_json::json!(["packages/*"])
+        );
+        assert_eq!(
+            payload["repo_description"]["packages"],
+            serde_json::json!([{"name": "app", "path": "packages/app"}])
+        );
+    }
+
+    #[test]
+    fn omits_repo_description_when_none_is_available() {
+        let args = GeneratorCustomArgs::default();
+        let payload: serde_json::Value =
+            serde_json::from_str(&serialize_payload(&args, None).unwrap()).unwrap();
+        assert!(payload.get("repo_description").is_none());
+    }
+
+    #[test]
+    fn skips_description_when_root_package_json_cannot_be_parsed() {
+        let tempdir = tempfile::tempdir().unwrap();
+        std::fs::write(tempdir.path().join("package.json"), "not json").unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+
+        let repository = repository_for_generate(&repo_root);
+
+        assert_eq!(repository.package_manager, JsPackageManager::npm());
+        assert!(repository.description.is_none());
     }
 
     #[test]

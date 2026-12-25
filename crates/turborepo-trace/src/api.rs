@@ -13,9 +13,9 @@ use turborepo_trace_store::Graph;
 use crate::{
     Error,
     adapter::{Packages, ScmChanges, members, package_name},
-    affected::{AffectedCmd, AffectedFormat},
+    affected::{ProductInput, ProductMode, ProductOutput},
     graph::GraphLoc,
-    selection::{Document, Mode, Run},
+    selection::{Document, Run},
 };
 
 /// What turbo knows about the repository (from its `Run`, which the caller
@@ -439,65 +439,91 @@ fn abs(repo: &Repo<'_>, p: &str) -> PathBuf {
     turborepo_trace_core::fs::normalize(&repo.cwd.as_std_path().join(p))
 }
 
-fn command(repo: &Repo<'_>, req: &AffectedRequest) -> AffectedCmd {
-    AffectedCmd {
-        tests: if req.tests.is_empty() {
-            vec![Framework::All.as_str().to_owned()]
-        } else {
-            req.tests.iter().map(|f| f.as_str().to_owned()).collect()
-        },
-        strict: req.strict,
-        ..repo_command(repo)
+fn request_tests(req: &AffectedRequest) -> Vec<String> {
+    if req.tests.is_empty() {
+        vec![Framework::All.as_str().to_owned()]
+    } else {
+        req.tests.iter().map(|f| f.as_str().to_owned()).collect()
     }
 }
 
-fn repo_command(repo: &Repo<'_>) -> AffectedCmd {
-    AffectedCmd {
+/// The changes from `base` (resolved by turbo's SCM layer) to `head`, or to
+/// the working tree: turbo's `SCM::changed_files_with_status` lists them (from
+/// the merge base to `head`, and from `head` to the working tree) with their
+/// status ([`ScmChanges`]). An error here, or later in the diff, selects every
+/// test. Returns the number of changed files.
+fn scm_source(
+    repo: &Repo<'_>,
+    base: Option<&str>,
+    head: Option<&str>,
+) -> Result<(Arc<dyn ChangeSource>, usize), String> {
+    let source = ScmChanges::new(repo.root, repo.scm, base, head);
+    let changed = source.changes()?.changes.len();
+    Ok((Arc::new(source), changed))
+}
+
+pub(crate) enum ChangeInput {
+    Files(Vec<String>),
+    Source(Arc<dyn ChangeSource>),
+}
+
+fn change_input(repo: &Repo<'_>, changes: &Changes) -> Result<ChangeInput, String> {
+    match changes {
+        Changes::Files(files) => Ok(ChangeInput::Files(
+            files
+                .iter()
+                .map(|f| abs(repo, f).to_string_lossy().into_owned())
+                .collect(),
+        )),
+        Changes::Scm { base, head } => Ok(ChangeInput::Source(
+            scm_source(repo, base.as_deref(), head.as_deref())?.0,
+        )),
+    }
+}
+
+fn product_input<'a>(
+    repo: &Repo<'_>,
+    changes: ChangeInput,
+    tests: Vec<String>,
+    strict: bool,
+    mode: ProductMode,
+    cargo: Option<&'a cargo::TestPlan>,
+) -> ProductInput<'a> {
+    let (changed, change_source) = match changes {
+        ChangeInput::Files(files) => (files, None),
+        ChangeInput::Source(source) => (Vec::new(), Some(source)),
+    };
+    ProductInput {
         loc: GraphLoc {
             root: Some(repo.root.as_std_path().to_path_buf()),
             graph: None,
             members: members(repo.packages),
         },
         cache_dirs: vec![repo.cache_dir.as_std_path().to_path_buf()],
-        ..AffectedCmd::default()
+        changed,
+        change_source,
+        tests,
+        strict,
+        mode,
+        cargo,
     }
 }
 
-/// The selection document of `cmd` (`--format selection --mode enforce`).
-/// The document is handed over in process, not written and parsed again.
-fn selection(mut cmd: AffectedCmd, cargo: Option<&cargo::TestPlan>) -> Result<Document, Error> {
-    cmd.format = AffectedFormat::Selection;
-    cmd.mode = Some(Mode::Enforce);
-    let sink = crate::affected::SelectionSink::default();
-    let host = crate::affected::Host {
-        sink: Some(sink.clone()),
-        cargo,
-    };
-    let mut out = std::io::sink();
-    crate::commands::finish(crate::affected::cmd_affected_for(
-        cmd,
-        &mut out,
-        Some(&host),
-    ))?;
-    let doc = sink.lock().unwrap_or_else(|e| e.into_inner()).take();
-    doc.ok_or_else(|| Error::Failed("the selection produced no document".to_owned()))
-}
-
-/// Points `cmd` at the changes from `base` (resolved by turbo's SCM layer)
-/// to `head`, or to the working tree: turbo's `SCM::changed_files_with_status`
-/// lists them (from the merge base to `head`, and from `head` to the working
-/// tree) with their status ([`ScmChanges`]). An error here, or later in the
-/// diff, selects every test. Returns the number of changed files.
-fn scm_changes(
+/// The selection document of a product run (`--format selection --mode
+/// enforce`), returned by the stages, never handed over in process.
+pub(crate) fn run_selection(
     repo: &Repo<'_>,
-    cmd: &mut AffectedCmd,
-    base: Option<&str>,
-    head: Option<&str>,
-) -> Result<usize, String> {
-    let source = ScmChanges::new(repo.root, repo.scm, base, head);
-    let changed = source.changes()?.changes.len();
-    cmd.change_source = Some(Arc::new(source));
-    Ok(changed)
+    changes: ChangeInput,
+    tests: Vec<String>,
+    strict: bool,
+    cargo: Option<&cargo::TestPlan>,
+) -> anyhow::Result<Document> {
+    let input = product_input(repo, changes, tests, strict, ProductMode::Selection, cargo);
+    let mut out = std::io::sink();
+    match crate::affected::product(input, &mut out)? {
+        ProductOutput::Selection(doc) => Ok(*doc),
+        ProductOutput::ExitCode(_) => anyhow::bail!("a selection run returned no document"),
+    }
 }
 
 /// The `SCM::changed_files_with_status` queries [`affected`] and [`explain`]
@@ -526,27 +552,23 @@ pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests,
     if let Some(why) = unsupported_config(repo) {
         return everything(repo, req, &why);
     }
-    let mut cmd = command(repo, req);
-    match &req.changes {
-        Changes::Files(files) => {
-            cmd.changed = files
-                .iter()
-                .map(|f| abs(repo, f).to_string_lossy().into_owned())
-                .collect();
-        }
-        Changes::Scm { base, head } => {
-            if let Err(e) = scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()) {
-                return everything(repo, req, &format!("the changes cannot be read: {e}"));
+    let tests = request_tests(req);
+    let changes = match change_input(repo, &req.changes) {
+        Ok(changes) => changes,
+        Err(e) => return everything(repo, req, &format!("the changes cannot be read: {e}")),
+    };
+    let doc =
+        match crate::commands::finish_anyhow(run_selection(repo, changes, tests, req.strict, None))
+        {
+            Ok(doc) => doc,
+            Err(e)
+                if e.downcast_ref::<crate::affected::DiffUnreadable>()
+                    .is_some() =>
+            {
+                return everything(repo, req, &format!("{e:#}"));
             }
-        }
-    }
-    let doc = selection(cmd, None)?;
-    if doc.run == Run::All && doc.packages.is_empty() {
-        if doc.reason.code == "diff-unreadable" {
-            return everything(repo, req, &doc.reason.detail);
-        }
-        return Err(Error::Failed(doc.reason.detail));
-    }
+            Err(e) => return Err(Error::Failed(format!("{e:#}"))),
+        };
     let all = (doc.run == Run::All).then_some(doc.reason.detail.as_str());
     Ok(report(repo, req, &doc, all))
 }
@@ -560,19 +582,17 @@ fn everything(
     req: &AffectedRequest,
     description: &str,
 ) -> Result<AffectedTests, Error> {
-    let mut cmd = command(repo, req);
-    cmd.change_source = Some(Arc::new(GivenChanges {
+    let changes = ChangeInput::Source(Arc::new(GivenChanges {
         base: None,
         list: ChangeList::default(),
     }) as Arc<dyn ChangeSource>);
-    let doc = selection(cmd, None)?;
-    if doc.run == Run::All && doc.packages.is_empty() {
-        return Err(Error::Failed(format!(
-            "{description}; the tests cannot be listed either: {}",
-            doc.reason.detail
-        )));
+    let tests = request_tests(req);
+    match crate::commands::finish_anyhow(run_selection(repo, changes, tests, req.strict, None)) {
+        Ok(doc) => Ok(report(repo, req, &doc, Some(description))),
+        Err(e) => Err(Error::Failed(format!(
+            "{description}; the tests cannot be listed either: {e:#}"
+        ))),
     }
-    Ok(report(repo, req, &doc, Some(description)))
 }
 
 /// The items of a selection document; with `all`, every known test, for that
@@ -790,41 +810,31 @@ pub fn explain(
     if let Some(why) = unsupported_config(repo) {
         return Err(Error::Failed(format!("{why} (every test is selected)")));
     }
-    let mut cmd = command(repo, req);
-    cmd.explain = tests
+    let changes = explained_changes(repo, &req.changes)?;
+    let explain = tests
         .iter()
         .map(|t| abs(repo, t).to_string_lossy().into_owned())
         .collect();
-    explained_changes(repo, &mut cmd, &req.changes)?;
-    let host = crate::affected::Host::default();
-    crate::commands::finish(crate::affected::cmd_affected_for(cmd, out, Some(&host)))?;
+    let input = product_input(
+        repo,
+        changes,
+        request_tests(req),
+        req.strict,
+        ProductMode::Explain(explain),
+        None,
+    );
+    crate::commands::finish_anyhow(crate::affected::product(input, out)).map_err(Error::from)?;
     Ok(())
 }
 
-/// Points `cmd` at `changes`, for a command that explains a selection: when
-/// they cannot be read, every test is selected and there is nothing to
-/// explain.
-fn explained_changes(
-    repo: &Repo<'_>,
-    cmd: &mut AffectedCmd,
-    changes: &Changes,
-) -> Result<(), Error> {
-    match changes {
-        Changes::Files(files) => {
-            cmd.changed = files
-                .iter()
-                .map(|f| abs(repo, f).to_string_lossy().into_owned())
-                .collect();
-            Ok(())
-        }
-        Changes::Scm { base, head } => scm_changes(repo, cmd, base.as_deref(), head.as_deref())
-            .map(|_| ())
-            .map_err(|e| {
-                Error::Failed(format!(
-                    "the changes cannot be read: {e} (every test is selected)"
-                ))
-            }),
-    }
+/// The change input of a command that explains a selection: when it cannot be
+/// read, every test is selected and there is nothing to explain.
+fn explained_changes(repo: &Repo<'_>, changes: &Changes) -> Result<ChangeInput, Error> {
+    change_input(repo, changes).map_err(|e| {
+        Error::Failed(format!(
+            "the changes cannot be read: {e} (every test is selected)"
+        ))
+    })
 }
 
 /// `turbo trace why`.
@@ -870,8 +880,8 @@ pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32
         ));
     }
     let run = |changes: &Changes, out: &mut dyn Write| -> Result<i32, Error> {
-        let mut cmd = command(repo, &req.affected);
-        cmd.why = Some(crate::witness::WhyOpts {
+        let changes = explained_changes(repo, changes)?;
+        let why = crate::witness::WhyOpts {
             test: req
                 .test
                 .as_ref()
@@ -879,12 +889,22 @@ pub fn why(repo: &Repo<'_>, req: &WhyRequest, out: &mut dyn Write) -> Result<i32
             summary: req.summary,
             json: req.json,
             top: req.top,
-        });
-        explained_changes(repo, &mut cmd, changes)?;
-        let host = crate::affected::Host::default();
-        let code =
-            crate::commands::finish(crate::affected::cmd_affected_for(cmd, out, Some(&host)))?;
-        Ok(i32::from(code.0))
+        };
+        let input = product_input(
+            repo,
+            changes,
+            request_tests(&req.affected),
+            req.affected.strict,
+            ProductMode::Why(why),
+            None,
+        );
+        match crate::commands::finish_anyhow(crate::affected::product(input, out)) {
+            Ok(ProductOutput::ExitCode(code)) => Ok(i32::from(code.0)),
+            Ok(ProductOutput::Selection(_)) => Err(Error::Failed(
+                "why returned a selection document".to_owned(),
+            )),
+            Err(e) => Err(Error::from(e)),
+        }
     };
     let given = &req.affected.changes;
     let Some(file) = &req.file else {

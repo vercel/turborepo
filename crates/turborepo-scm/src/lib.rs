@@ -398,7 +398,44 @@ pub enum SCM {
     Manual(FileHashMode),
 }
 
+/// The repository policy for constructing an [`SCM`] handle.
+#[derive(Debug, Clone)]
+pub struct ScmOptions {
+    /// Pre-resolved git root from worktree detection, when available.
+    pub git_root: Option<AbsoluteSystemPathBuf>,
+    pub file_hash_mode: FileHashMode,
+    pub github_actions_remote_base_ref_fallback: bool,
+}
+
+impl ScmOptions {
+    pub fn new(file_hash_mode: FileHashMode) -> Self {
+        Self {
+            git_root: None,
+            file_hash_mode,
+            github_actions_remote_base_ref_fallback: false,
+        }
+    }
+}
+
+impl Default for ScmOptions {
+    fn default() -> Self {
+        Self::new(FileHashMode::ContentOnly)
+    }
+}
+
 impl SCM {
+    /// Construct the one SCM handle for a repository using its resolved policy.
+    pub fn from_options(repo_root: &AbsoluteSystemPath, options: ScmOptions) -> SCM {
+        let scm = match options.git_root {
+            Some(git_root) => SCM::new_with_git_root(repo_root, git_root),
+            None => SCM::new(repo_root),
+        };
+        scm.with_file_hash_mode(options.file_hash_mode)
+            .with_github_actions_remote_base_ref_fallback(
+                options.github_actions_remote_base_ref_fallback,
+            )
+    }
+
     #[tracing::instrument]
     pub fn new(path_in_repo: &AbsoluteSystemPath) -> SCM {
         GitRepo::find(path_in_repo)
