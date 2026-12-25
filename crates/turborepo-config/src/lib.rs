@@ -142,21 +142,25 @@ fn merge_sourced_nested<T: Merge>(
     }
 }
 
-// Declare every setting once. The layer type holds a source's optional
-// contribution; the resolved type records each value beside the source that
-// supplied it. Destructuring both types keeps a new setting from being merged
-// without a strategy or losing its source.
-macro_rules! configuration_fields {
+// Expand the settings table into the layer type, the resolved type, and the
+// source accessors. A row may also declare a CLI flag mapping and telemetry
+// rule, which this expansion ignores and the CLI's expansion consumes.
+macro_rules! define_configuration_fields {
     (
-        $(
-            $(#[$meta:meta])*
-            $field:ident: $ty:ty => $source:ident,
-        )+
-        ; nested:
-        $(
-            $(#[$nested_meta:meta])*
-            $nested:ident: $nested_ty:ty => $nested_source:ident,
-        )*
+        rows {
+            $(
+                $(#[$meta:meta])*
+                $field:ident: $ty:ty => $source:ident
+                $(cli($ctx:ident, $cli_field:ident, $flag:literal, $rule:ident, $telemetry:ident))?
+                ;
+            )+
+        }
+        nested {
+            $(
+                $(#[$nested_meta:meta])*
+                $nested:ident: $nested_ty:ty => $nested_source:ident;
+            )*
+        }
     ) => {
         /// One source's contribution to the configuration. Every field is
         /// optional, so layers combine by precedence for each setting.
@@ -487,57 +491,74 @@ impl From<turborepo_turbo_json::LoaderError> for Error {
     }
 }
 
-configuration_fields! {
-    api_url: String => api_url_source,
-    login_url: String => login_url_source,
-    /// corresponds to env var TURBO_TEAM
-    team_slug: String => team_slug_source,
-    /// corresponds to env var TURBO_TEAMID
-    team_id: String => team_id_source,
-    /// corresponds to env var TURBO_TOKEN
-    token: Credential => token_source,
-    signature: bool => signature_source,
-    preflight: bool => preflight_source,
-    timeout: u64 => timeout_source,
-    upload_timeout: u64 => upload_timeout_source,
-    enabled: bool => enabled_source,
-    ui: UIMode => ui_source,
-    allow_no_package_manager: bool => allow_no_package_manager_source,
-    daemon: bool => daemon_source,
-    env_mode: EnvMode => env_mode_source,
-    scm_base: String => scm_base_source,
-    scm_head: String => scm_head_source,
-    cache_dir: Utf8PathBuf => cache_dir_source,
-    cache_max_age: String => cache_max_age_source,
-    cache_max_size: String => cache_max_size_source,
-    root_turbo_json_path: AbsoluteSystemPathBuf => root_turbo_json_path_source,
-    force: bool => force_source,
-    log_order: LogOrder => log_order_source,
-    cache: CacheConfig => cache_source,
-    remote_only: bool => remote_only_source,
-    remote_cache_read_only: bool => remote_cache_read_only_source,
-    run_summary: bool => run_summary_source,
-    allow_no_turbo_json: bool => allow_no_turbo_json_source,
-    tui_scrollback_length: u64 => tui_scrollback_length_source,
-    concurrency: String => concurrency_source,
-    no_update_notifier: bool => no_update_notifier_source,
-    /// Whether turbo should maintain its managed guidance block in `AGENTS.md`.
-    agent_guidance: bool => agent_guidance_source,
-    sso_login_callback_port: u16 => sso_login_callback_port_source,
-    future_flags: FutureFlags => future_flags_source,
-    /// Structured log file destination, configured via `logFile` in
-    /// turbo.json or `TURBO_LOG_FILE` env var.
-    log_file: LogFileConfig => log_file_source,
-    /// True when no Turborepo or legacy Vercel auth token was found, the
-    /// resolved API URL is Vercel, and Vercel CLI has a device-bound DPoP
-    /// login.
-    vercel_dpop_login_detected: bool => vercel_dpop_login_detected_source,
-    ; nested:
-    /// Deep-merged so that setting a single OTEL env var does not shadow the
-    /// entire observability block from turbo.json. See
-    /// `ExperimentalOtelOptions::merge` for credential-locking semantics.
-    experimental_observability: ExperimentalObservabilityOptions => experimental_observability_source,
+// The one declaration of every setting. Each crate that represents a setting
+// expands this table with its own callback: `turborepo-config` derives the
+// layers and sources, and the CLI derives the flag overrides and telemetry.
+//
+// A row's `cli` group names the CLI context, the CLI field, the flag spelling
+// used in telemetry, the mapping rule, and the telemetry rule. The CLI defines
+// the rules it expands in its `cli::configuration` module.
+#[macro_export]
+macro_rules! configuration_settings {
+    ($callback:ident) => {
+        $callback! {
+            rows {
+                api_url: String => api_url_source cli(root, api, "api", clone, usage);
+                login_url: String => login_url_source cli(root, login, "login", clone, usage);
+                /// corresponds to env var TURBO_TEAM
+                team_slug: String => team_slug_source cli(root, team, "team", clone, usage);
+                /// corresponds to env var TURBO_TEAMID
+                team_id: String => team_id_source;
+                /// corresponds to env var TURBO_TOKEN
+                token: Credential => token_source cli(root, token, "token", token, usage);
+                signature: bool => signature_source;
+                preflight: bool => preflight_source cli(root, preflight, "preflight", switch, usage);
+                timeout: u64 => timeout_source cli(root, remote_cache_timeout, "remote-cache-timeout", copy, value);
+                upload_timeout: u64 => upload_timeout_source;
+                enabled: bool => enabled_source;
+                ui: UIMode => ui_source cli(root, ui, "ui", copy, none);
+                allow_no_package_manager: bool => allow_no_package_manager_source cli(root, dangerously_disable_package_manager_check, "dangerously-disable-package-manager-check", switch, none);
+                daemon: bool => daemon_source;
+                env_mode: EnvMode => env_mode_source cli(execution, env_mode, "env-mode", execution_copy, value);
+                scm_base: String => scm_base_source;
+                scm_head: String => scm_head_source;
+                cache_dir: Utf8PathBuf => cache_dir_source;
+                cache_max_age: String => cache_max_age_source;
+                cache_max_size: String => cache_max_size_source;
+                root_turbo_json_path: AbsoluteSystemPathBuf => root_turbo_json_path_source;
+                force: bool => force_source cli(run, force, "force", run_switch, usage);
+                log_order: LogOrder => log_order_source cli(execution, log_order, "log-order", execution_copy, value);
+                cache: CacheConfig => cache_source;
+                remote_only: bool => remote_only_source cli(run, remote_only, "remote-only", run_switch, usage);
+                remote_cache_read_only: bool => remote_cache_read_only_source cli(run, remote_cache_read_only, "remote-cache-read-only", run_switch, usage);
+                run_summary: bool => run_summary_source cli(run, summarize, "summarize", run_switch, usage);
+                allow_no_turbo_json: bool => allow_no_turbo_json_source cli(root, allow_no_turbo_json, "experimental-allow-no-turbo-json", switch, none);
+                tui_scrollback_length: u64 => tui_scrollback_length_source;
+                concurrency: String => concurrency_source cli(execution, concurrency, "concurrency", execution_clone, value);
+                no_update_notifier: bool => no_update_notifier_source cli(root, no_update_notifier, "no-update-notifier", switch, usage);
+                /// Whether turbo should maintain its managed guidance block in `AGENTS.md`.
+                agent_guidance: bool => agent_guidance_source;
+                sso_login_callback_port: u16 => sso_login_callback_port_source;
+                future_flags: FutureFlags => future_flags_source;
+                /// Structured log file destination, configured via `logFile` in
+                /// turbo.json or `TURBO_LOG_FILE` env var.
+                log_file: LogFileConfig => log_file_source;
+                /// True when no Turborepo or legacy Vercel auth token was found, the
+                /// resolved API URL is Vercel, and Vercel CLI has a device-bound DPoP
+                /// login.
+                vercel_dpop_login_detected: bool => vercel_dpop_login_detected_source;
+            }
+            nested {
+                /// Deep-merged so that setting a single OTEL env var does not shadow the
+                /// entire observability block from turbo.json. See
+                /// `ExperimentalOtelOptions::merge` for credential-locking semantics.
+                experimental_observability: ExperimentalObservabilityOptions => experimental_observability_source;
+            }
+        }
+    };
 }
+
+configuration_settings!(define_configuration_fields);
 
 #[derive(Default)]
 pub struct TurborepoConfigBuilder {

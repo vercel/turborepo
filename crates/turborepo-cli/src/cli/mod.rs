@@ -982,6 +982,8 @@ async fn dispatch_command(
             }
 
             run_args.track(&event);
+            cli_args.track_run_config_flags(&event);
+            cli_args.track_execution_config_flags(&event);
             let verbosity: u8 = cli_args.verbosity.into();
             let exit_code = run::run(
                 base,
@@ -1045,6 +1047,7 @@ async fn dispatch_command(
             event.track_call();
             let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
             event.track_ui_mode(base.ui_mode());
+            cli_args.track_execution_config_flags(&event);
 
             if execution_args.tasks.is_empty() {
                 print_potential_tasks(error::potential_tasks(&base, event).await?, color_config);
