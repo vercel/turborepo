@@ -1171,4 +1171,31 @@ setting explanation */ }"#
             r#"{ "items": [ 2] }"#
         );
     }
+    #[test]
+    fn formatting_detects_indentation_in_cr_only_documents() {
+        assert_str_eq!(
+            set(
+                "{\r    \"tasks\": {}\r}",
+                vec![key("tasks"), key("build")],
+                "{}"
+            ),
+            "{\r    \"tasks\": {\r        \"build\": {}\r    }\r}"
+        );
+        assert_str_eq!(
+            set(
+                "{\r\t\"tasks\": {}\r}",
+                vec![key("tasks"), key("build")],
+                "{}"
+            ),
+            "{\r\t\"tasks\": {\r\t\t\"build\": {}\r\t}\r}"
+        );
+        assert_str_eq!(
+            set(
+                "{\r    \"tasks\": {\r        \"build\": {}\r    }\r}",
+                vec![key("tasks"), key("build"), key("outputs")],
+                "[\"dist/**\"]"
+            ),
+            "{\r    \"tasks\": {\r        \"build\": {\r            \"outputs\": [\r                \"dist/**\"\r            ]\r        }\r    }\r}"
+        );
+    }
 }

@@ -98,8 +98,7 @@ pub(crate) fn with_formatting(
 }
 
 fn first_indent(text: &str) -> Option<&str> {
-    for line in text.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
+    for line in text.split(['\n', '\r']) {
         let indent_len = line
             .bytes()
             .take_while(|byte| *byte == b' ' || *byte == b'\t')

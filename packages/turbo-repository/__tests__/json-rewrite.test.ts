@@ -100,4 +100,12 @@ describe("editTurboJson", () => {
       `{ "tasks":{}}`
     );
   });
+  it("keeps CR-only indentation when adding a property", () => {
+    assert.equal(
+      editTurboJson('{\r\t"tasks": {}\r}', [
+        { kind: "set", path: ["tasks", "build"], valueJson: "{}" }
+      ]),
+      '{\r\t"tasks": {\r\t\t"build": {}\r\t}\r}'
+    );
+  });
 });
