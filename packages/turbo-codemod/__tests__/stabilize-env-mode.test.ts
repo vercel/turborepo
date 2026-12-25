@@ -3,7 +3,7 @@ import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect } from "@jest/globals";
 import stabilizeEnvMode, {
   transformer
-} from "../src/transforms/stabilize-env-mode";
+} from "../src/transforms/v1/stabilize-env-mode";
 
 describe("stabilize-env-mode", () => {
   const { useFixture } = setupTestFixtures({
