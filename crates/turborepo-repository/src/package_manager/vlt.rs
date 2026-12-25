@@ -188,6 +188,21 @@ pub fn get_configured_workspaces(
     repo_root: &AbsoluteSystemPath,
     repo_files: &RepoFiles,
 ) -> Result<Option<ConfiguredWorkspaces>, Error> {
+    get_configured_workspaces_with_pnpm(repo_root, repo_files).map(|(workspaces, _)| workspaces)
+}
+
+/// Reads vlt's workspace declaration, retaining the parsed pnpm workspace file
+/// when vlt falls back to `pnpm-workspace.yaml`.
+pub(crate) fn get_configured_workspaces_with_pnpm(
+    repo_root: &AbsoluteSystemPath,
+    _repo_files: &RepoFiles,
+) -> Result<
+    (
+        Option<ConfiguredWorkspaces>,
+        Option<pnpm::PnpmWorkspaceFile>,
+    ),
+    Error,
+> {
     let workspaces = |file: &'static str| -> Result<Option<serde_json::Value>, Error> {
         let Some(contents) = read(repo_root, file)? else {
             return Ok(None);
@@ -209,10 +224,13 @@ pub fn get_configured_workspaces(
                 ));
             }
         };
-        return Ok(Some(ConfiguredWorkspaces {
-            globs,
-            source: file,
-        }));
+        return Ok((
+            Some(ConfiguredWorkspaces {
+                globs,
+                source: file,
+            }),
+            None,
+        ));
     }
 
     let file = "package.json";
@@ -228,20 +246,24 @@ pub fn get_configured_workspaces(
                 ));
             }
         };
-        return Ok(Some(ConfiguredWorkspaces {
-            globs,
-            source: file,
-        }));
+        return Ok((
+            Some(ConfiguredWorkspaces {
+                globs,
+                source: file,
+            }),
+            None,
+        ));
     }
 
-    Ok(
-        pnpm::get_configured_workspace_globs(repo_root, repo_files).map(|globs| {
-            ConfiguredWorkspaces {
-                globs,
-                source: pnpm::WORKSPACE_CONFIGURATION_PATH,
-            }
-        }),
-    )
+    let pnpm_file = pnpm::read_workspace_file(repo_root, pnpm::WORKSPACE_CONFIGURATION_PATH);
+    let workspaces = pnpm_file
+        .as_ref()
+        .and_then(pnpm::PnpmWorkspaceFile::packages)
+        .map(|globs| ConfiguredWorkspaces {
+            globs,
+            source: pnpm::WORKSPACE_CONFIGURATION_PATH,
+        });
+    Ok((workspaces, pnpm_file))
 }
 
 /// The catalogs of `vlt.json`: `catalog` is what a bare `catalog:` reads,

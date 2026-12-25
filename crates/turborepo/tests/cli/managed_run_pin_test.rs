@@ -15,7 +15,7 @@ use std::{
     process::Command,
 };
 
-use turborepo_shim::TurboState;
+use turborepo_build_info::TurboState;
 
 const CONFIG: &str = r#"{"futureFlags":{"experimentalSetup":true},"agentGuidance":false,
     "noUpdateNotifier":true,"tasks":{"build":{"cache":false},"trace":{"cache":false}},

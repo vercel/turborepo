@@ -1987,21 +1987,31 @@ impl Module {
     /// there are none. `texts`: keep the statements' tokens (needed for
     /// [`diff`], not for [`Module::taint`]).
     pub fn read(path: &str, src: &str, texts: bool) -> Result<Module, &'static str> {
+        Self::read_with_record(path, src, texts, |_, _| {})
+    }
+
+    fn read_with_record(
+        path: &str,
+        src: &str,
+        texts: bool,
+        record: impl FnOnce(&oxc_parser::ParserReturn<'_>, &oxc_semantic::Semantic<'_>),
+    ) -> Result<Module, &'static str> {
         let st = SourceType::from_path(path).map_err(|_| "not a JS or TS file")?;
         let alloc = Allocator::default();
         let ret = Parser::new(&alloc, src, st).parse();
         if ret.fatal_error || !ret.diagnostics.is_empty() || ret.is_flow_language {
             return Err("parse errors");
         }
-        let program = ret.program;
+        let program = &ret.program;
         let sem = SemanticBuilder::new()
             .with_check_syntax_error(true)
             .with_build_nodes(true)
-            .build(&program);
-        if !sem.diagnostics.is_empty() {
+            .build(program);
+        if !sem.diagnostics.is_empty() || import_redeclared(sem.semantic.scoping()) {
             return Err("parse errors");
         }
         let semantic = sem.semantic;
+        record(&ret, &semantic);
         let scoping = semantic.scoping();
         for name in scoping.root_unresolved_references().keys() {
             let n = name.as_str();
@@ -2012,11 +2022,8 @@ impl Module {
                 return Err("test-runner mocks");
             }
         }
-        if import_redeclared(scoping) {
-            return Err("parse errors");
-        }
         let mut scan = Scan::default();
-        scan.visit_program(&program);
+        scan.visit_program(program);
         // Code handed to `eval` reads and writes the bindings of the module by name.
         if scan.eval {
             return Err("a call of `eval`");

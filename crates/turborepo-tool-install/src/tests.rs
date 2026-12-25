@@ -24,11 +24,21 @@ fn tool(id: &str) -> Tool {
     }
 }
 
+fn write_script(path: &Path, script: &str) -> Result<(), Error> {
+    let stub = tempfile::Builder::new()
+        .prefix("tool")
+        .tempfile_in(path.parent().unwrap())?
+        .into_temp_path();
+    fs::write(&stub, script)?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+    stub.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 fn populate(tool: &Tool, root: &Path) -> Result<(), Error> {
     fs::create_dir(root.join("bin"))?;
     let script = "#!/bin/sh\necho \"$GOTOOLCHAIN|$CARGO_HOME|$*\"\n";
-    fs::write(root.join("bin/tool"), script)?;
-    fs::set_permissions(root.join("bin/tool"), fs::Permissions::from_mode(0o755))?;
+    write_script(&root.join("bin/tool"), script)?;
     fs::write(root.join("resource"), &tool.id)?;
     symlink("tool", root.join("bin/alias"))?;
     Ok(())
@@ -681,8 +691,7 @@ fn host_tools_skip_store_trees_wire_managed_launchers_and_fail_closed_if_removed
     let repo = repo();
     let host_dir = tempfile::tempdir().unwrap();
     let host_node = host_dir.path().join("node");
-    fs::write(&host_node, "#!/bin/sh\necho host-node \"$@\"\n").unwrap();
-    fs::set_permissions(&host_node, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&host_node, "#!/bin/sh\necho host-node \"$@\"\n").unwrap();
     let host_node_str = host_node.to_str().unwrap().to_owned();
 
     let node = Tool {

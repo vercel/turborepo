@@ -18,7 +18,7 @@ Uses trait-based dependency injection (`TurboRunner`) to avoid circular dependen
 
 Key components:
 - `ShimArgs` - Parsed arguments needed for shim decisions
-- `TurboState` - Tracks which turbo binary should execute
+- `LocalTurboState` - Finds the repository's local turbo installation
 - `run()` - Main entry point for shim logic
 
 ## Notes

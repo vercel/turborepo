@@ -920,13 +920,13 @@ fn removed_config_and_locks_fail_before_probes_writes_or_handoff() {
     write(root, "turbo.lock", r#"{"schemaVersion":0,"tools":{}}"#);
     let local = root
         .join("node_modules")
-        .join(turborepo_shim::TurboState::scoped_platform_package_scope())
-        .join(turborepo_shim::TurboState::scoped_platform_package_dir());
+        .join(turborepo_build_info::TurboState::scoped_platform_package_scope())
+        .join(turborepo_build_info::TurboState::scoped_platform_package_dir());
     fs::create_dir_all(local.join("bin")).unwrap();
     fs::write(local.join("package.json"), r#"{"version":"9.9.9"}"#).unwrap();
     let local_bin = local
         .join("bin")
-        .join(turborepo_shim::TurboState::binary_name());
+        .join(turborepo_build_info::TurboState::binary_name());
     fs::write(
         &local_bin,
         format!(

@@ -498,6 +498,51 @@ mod test {
     }
 
     #[test]
+    fn profile_file_defaults_when_the_flag_has_no_value() {
+        let default_profile = parsed(
+            &GlobalFlags {
+                profile: Some(String::new()),
+                ..Default::default()
+            },
+            &["run", "build"],
+        )
+        .unwrap();
+        let (file, include_args) = default_profile.profile_file_and_include_args().unwrap();
+        assert!(
+            file.starts_with("profile."),
+            "expected default profile filename, got: {file}"
+        );
+        assert!(include_args);
+
+        let default_anon = parsed(
+            &GlobalFlags {
+                anon_profile: Some(String::new()),
+                ..Default::default()
+            },
+            &["run", "build"],
+        )
+        .unwrap();
+        let (file, include_args) = default_anon.profile_file_and_include_args().unwrap();
+        assert!(
+            file.starts_with("profile."),
+            "expected default profile filename, got: {file}"
+        );
+        assert!(!include_args);
+
+        let custom = parsed(
+            &GlobalFlags {
+                profile: Some("custom.json".to_string()),
+                ..Default::default()
+            },
+            &["run", "build"],
+        )
+        .unwrap();
+        let (file, include_args) = custom.profile_file_and_include_args().unwrap();
+        assert_eq!(file, "custom.json");
+        assert!(include_args);
+    }
+
+    #[test]
     fn the_flags_start_up_answers_are_not_passed_on_and_the_rest_are() {
         let args = parsed(
             &GlobalFlags::default(),

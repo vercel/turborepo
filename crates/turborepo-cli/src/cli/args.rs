@@ -1796,26 +1796,6 @@ impl RunArgs {
         }
     }
 
-    pub fn profile_file_and_include_args(&self) -> Option<(String, bool)> {
-        let resolve = |file: &str| -> String {
-            if file.is_empty() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |duration| duration.as_millis());
-                format!("profile.{now}")
-            } else {
-                file.to_string()
-            }
-        };
-
-        match (self.profile.as_deref(), self.anon_profile.as_deref()) {
-            (Some(file), None) => Some((resolve(file), true)),
-            (None, Some(file)) => Some((resolve(file), false)),
-            (Some(_), Some(_)) => unreachable!(),
-            (None, None) => None,
-        }
-    }
-
     pub fn remote_cache_read_only(&self) -> Option<bool> {
         let remote_cache_read_only = self.remote_cache_read_only?;
         Some(remote_cache_read_only.unwrap_or(true))

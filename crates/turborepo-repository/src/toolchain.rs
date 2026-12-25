@@ -56,6 +56,7 @@ use turborepo_errors::Spanned;
 use turborepo_lockfiles::Lockfile;
 
 use crate::{
+    bootstrap::javascript::ResolvedJavaScript,
     change_knowledge::ChangeObservation,
     discovery::{self, PackageDiscovery},
     external_resolution::ExternalResolutionDomain,
@@ -939,6 +940,7 @@ pub struct JavaScriptContributor<P> {
     discovery: P,
     repo_root: AbsoluteSystemPathBuf,
     known_package_manager: Option<PackageManager>,
+    resolved_javascript: Option<ResolvedJavaScript>,
     package_json_loader: Arc<dyn PackageJsonLoader>,
     root_package_json: Option<PackageJson>,
     /// Whether discovery reads the lockfile and computes each package's
@@ -978,6 +980,7 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             discovery,
             repo_root,
             known_package_manager,
+            resolved_javascript: None,
             package_json_loader: Arc::new(FileSystemPackageJsonLoader),
             root_package_json,
             resolve_external_dependencies: true,
@@ -1013,6 +1016,11 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
 
     pub(crate) fn with_repo_files(mut self, repo_files: crate::repo_files::RepoFiles) -> Self {
         self.repo_files = repo_files;
+        self
+    }
+
+    pub(crate) fn with_resolved_javascript(mut self, resolved: Option<ResolvedJavaScript>) -> Self {
+        self.resolved_javascript = resolved;
         self
     }
 
@@ -1079,10 +1087,20 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         let root_package_json = self.root_package_json.clone()?;
         let repo_root = self.repo_root.clone();
         let repo_files = self.repo_files.clone();
+        let globs = self
+            .resolved_javascript
+            .as_ref()
+            .and_then(ResolvedJavaScript::workspace_globs)
+            .cloned();
         std::thread::Builder::new()
             .name("javascript-lockfile".to_string())
             .spawn(move || {
-                package_manager.read_lockfile(&repo_root, &root_package_json, &repo_files)
+                package_manager.read_lockfile_with_globs(
+                    &repo_root,
+                    &root_package_json,
+                    &repo_files,
+                    globs.as_ref(),
+                )
             })
             .ok()
     }
@@ -1109,7 +1127,16 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
             }),
             None => {
                 let root_package_json = self.root_package_json.as_ref()?;
-                package_manager.read_lockfile(&self.repo_root, root_package_json, &self.repo_files)
+                let globs = self
+                    .resolved_javascript
+                    .as_ref()
+                    .and_then(ResolvedJavaScript::workspace_globs);
+                package_manager.read_lockfile_with_globs(
+                    &self.repo_root,
+                    root_package_json,
+                    &self.repo_files,
+                    globs,
+                )
             }
         };
         match read {
@@ -1180,9 +1207,19 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         let package_manager = package_manager
             .clone()
             .with_resolved_nub_lockfile(&self.repo_root);
-        let link_workspace_packages =
-            package_manager.link_workspace_packages(&self.repo_root, &self.repo_files);
-        let catalogs = package_manager.read_catalogs(&self.repo_root, &self.repo_files);
+        let (link_workspace_packages, catalogs) = match &self.resolved_javascript {
+            Some(resolved) => {
+                let settings = resolved.pnpm_settings();
+                (
+                    package_manager.link_workspace_packages_resolved(&self.repo_root, settings),
+                    package_manager.read_catalogs_resolved(&self.repo_root, settings),
+                )
+            }
+            None => (
+                package_manager.link_workspace_packages(&self.repo_root, &self.repo_files),
+                package_manager.read_catalogs(&self.repo_root, &self.repo_files),
+            ),
+        };
         let relative_paths: Vec<AnchoredSystemPathBuf> = manifests
             .iter()
             .map(|(manifest_path, _, _)| {
