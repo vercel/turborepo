@@ -27,9 +27,9 @@ use turborepo_turbo_json::{ConfigResolver, FutureFlags, Validator};
 use turborepo_types::TaskDefinition;
 
 use crate::{
-    BuilderError, Building, Built, Engine, MissingPackageFromTaskError,
-    MissingRootTaskInTurboJsonError, MissingTaskError, TaskNode, TurboJsonLoader,
-    loader::ChainLoaderAdapter, validate_task_name,
+    BuilderError, Building, Built, MissingPackageFromTaskError, MissingRootTaskInTurboJsonError,
+    MissingTaskError, TaskGraph, TaskNode, TurboJsonLoader, loader::ChainLoaderAdapter,
+    validate_task_name,
 };
 
 mod definitions;
@@ -41,7 +41,7 @@ mod definitions;
 /// [`EngineBuilder::build_with_unloaded_demands`] returns them as
 /// orchestration state.
 struct BuiltWithDemands {
-    engine: Engine<crate::Built, TaskDefinition>,
+    engine: TaskGraph<crate::Built, TaskDefinition>,
     owners: HashSet<ToolchainId>,
     unloaded: Vec<(Spanned<TaskId<'static>>, ToolchainId)>,
 }
@@ -219,7 +219,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     /// read — so each consultation is surfaced as a missing task definition,
     /// the standard diagnostic for a task whose definition cannot be found,
     /// in dev and release builds alike.
-    pub fn build(self) -> Result<Engine<crate::Built, TaskDefinition>, BuilderError> {
+    pub fn build(self) -> Result<TaskGraph<crate::Built, TaskDefinition>, BuilderError> {
         let BuiltWithDemands {
             engine,
             owners: _,
@@ -263,7 +263,13 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     /// construction — never from scanning namespaces outside the query.
     pub fn build_with_unloaded_demands(
         self,
-    ) -> Result<(Engine<crate::Built, TaskDefinition>, HashSet<ToolchainId>), BuilderError> {
+    ) -> Result<
+        (
+            TaskGraph<crate::Built, TaskDefinition>,
+            HashSet<ToolchainId>,
+        ),
+        BuilderError,
+    > {
         let BuiltWithDemands {
             engine,
             owners,
@@ -490,7 +496,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
         let traversal_span = tracing::info_span!("engine_traversal").entered();
         let mut visited = HashSet::new();
-        let mut engine: Engine<Building, TaskDefinition> = Engine::default();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::default();
         // Entry points are a floor for the final task count; doubling covers
         // dependency tasks in the common case so the maps allocate once.
         engine.reserve(traversal_queue.len() * 2);
@@ -797,7 +803,7 @@ fn resolve_task_references(graph: &PackageGraph, tasks: &mut Vec<Spanned<TaskNam
 }
 
 fn resolve_dependency_outputs_inputs(
-    engine: &mut Engine<Built, TaskDefinition>,
+    engine: &mut TaskGraph<Built, TaskDefinition>,
     graph: &PackageGraph,
 ) -> Result<(), BuilderError> {
     let mut updates = Vec::new();
@@ -893,7 +899,7 @@ fn resolve_dependency_outputs_inputs(
 }
 
 fn selector_allows_empty_match(
-    engine: &Engine<Built, TaskDefinition>,
+    engine: &TaskGraph<Built, TaskDefinition>,
     task_id: &TaskId,
     task_definition: &TaskDefinition,
     selector: &str,
@@ -923,7 +929,7 @@ fn has_configured_dependencies(task_definition: &TaskDefinition) -> bool {
 
 fn validate_dependency_outputs_globs(
     selected_tasks: &[TaskId<'static>],
-    engine: &Engine<Built, TaskDefinition>,
+    engine: &TaskGraph<Built, TaskDefinition>,
     requested_globs: &[String],
 ) -> Result<(), BuilderError> {
     for requested_glob in requested_globs {

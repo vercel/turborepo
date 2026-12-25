@@ -33,7 +33,8 @@ use turborepo_turbo_json::{
 use turborepo_types::{OutputLogsMode, TaskDefinition};
 
 use crate::{
-    BuilderError, Built, CyclicExtends, Engine, EngineBuilder, TaskNode, loader::ChainLoaderAdapter,
+    BuilderError, Built, CyclicExtends, EngineBuilder, TaskGraph, TaskNode,
+    loader::ChainLoaderAdapter,
 };
 
 /// Test implementation of TurboJsonLoader that returns pre-configured
@@ -176,7 +177,7 @@ fn mock_aggregate_package_graph(repo_root: &AbsoluteSystemPathBuf) -> PackageGra
         .unwrap()
 }
 
-type StubIOEngineResult = Engine<Built, TaskDefinition>;
+type StubIOEngineResult = TaskGraph<Built, TaskDefinition>;
 
 struct StubIOContributor {
     repo_root: AbsoluteSystemPathBuf,
@@ -542,7 +543,7 @@ macro_rules! deps {
     }
 
 fn all_dependencies(
-    engine: &crate::Engine<Built, TaskDefinition>,
+    engine: &crate::TaskGraph<Built, TaskDefinition>,
 ) -> HashMap<TaskId<'static>, HashSet<TaskNode>> {
     engine
         .task_lookup()
@@ -555,7 +556,7 @@ fn all_dependencies(
 }
 
 fn task_definition<'a>(
-    engine: &'a crate::Engine<Built, TaskDefinition>,
+    engine: &'a crate::TaskGraph<Built, TaskDefinition>,
     task_id: &'static str,
 ) -> &'a TaskDefinition {
     engine
