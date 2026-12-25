@@ -34,19 +34,21 @@ use turborepo_run_summary::{
 use turborepo_scm::OidHash;
 use turborepo_task_graph::{ExecuteError, ExecutionOptions, Message, TaskError};
 use turborepo_task_hash::{
-    DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig, HashPlan,
-    PackageInputsHashes, PrecomputedTask, TaskHasher,
+    ComputedHashes, DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig,
+    HashPlan, PackageInputsHashes, PrecomputedTask, TaskHasher,
 };
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
 };
-use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix};
+use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix, StopExecution};
 
 use crate::{
     ExecConfig, InternalError as TaskInternalError, TaskAccessProvider, TaskErrorCollector,
     TaskGraph, TaskWarningCollector,
 };
+
+type TaskJoinHandle = tokio::task::JoinHandle<Result<(), TaskInternalError>>;
 
 // This holds the whole world
 pub struct Visitor<'a, A> {
@@ -406,6 +408,216 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         }
     }
 
+    fn dispatch_task(
+        &self,
+        message: Message<TaskId<'static>, Result<(), StopExecution>>,
+        engine: &TaskGraph,
+        task_hashes: &mut ComputedHashes,
+        factory: &ExecContextFactory<'_, A>,
+        telemetry: &GenericEventBuilder,
+        tasks: &mut FuturesUnordered<TaskJoinHandle>,
+    ) -> Result<(), Error> {
+        let parent = Span::current();
+        let span = tracing::debug_span!(parent: &parent, "queue_task", task = %message.info);
+        let _enter = span.enter();
+        let Message { info, callback } = message;
+        let package_name = PackageName::from(info.package());
+
+        let Some(package_context) = self.repo.pkg_dep_graph.package_task_context(&package_name)
+        else {
+            return Err(Error::MissingPackage {
+                package_name: package_name.clone(),
+                task_id: info.clone(),
+            });
+        };
+        if let Some(error) = recursive_root_script(&info, &package_context) {
+            let package_task_event =
+                PackageTaskEventBuilder::new(info.package(), info.task()).with_parent(telemetry);
+            package_task_event.track_error(TrackedErrors::RecursiveError);
+            return Err(Error::RecursiveTurbo(Box::new(error)));
+        }
+
+        let task_definition = engine
+            .task_definition(&info)
+            .ok_or(Error::MissingDefinition)?;
+
+        // Move pre-computed hash and env out of the plan — each task is
+        // dispatched exactly once, so taking avoids cloning the env map.
+        let precomputed_task = task_hashes.take(&info).ok_or(Error::MissingDefinition)?;
+
+        let (task_hash, execution_env) = match precomputed_task {
+            PrecomputedTask::Ready(facts) => (facts.hash, facts.env),
+            PrecomputedTask::Deferred => {
+                if self.dry {
+                    (
+                        turborepo_task_hash::deferred_task_hash_message(&task_definition.inputs)
+                            .to_string(),
+                        EnvironmentVariableMap::default(),
+                    )
+                } else {
+                    let dependency_output_hashes = self.dependency_output_hashes(engine, &info)?;
+                    let facts = self.hash_plan.resolve(
+                        task_hashes,
+                        engine,
+                        &info,
+                        telemetry,
+                        dependency_output_hashes,
+                    )?;
+                    (facts.hash, facts.env)
+                }
+            }
+        };
+
+        debug!("task {} hash is {}", info, task_hash);
+
+        let task_cache = {
+            let _span = tracing::info_span!("task_cache_new").entered();
+            self.run_cache.task_cache(TaskCacheContext {
+                task_definition,
+                package_context: &package_context,
+                task_id: info.clone(),
+                hash: &task_hash,
+            })?
+        };
+
+        // Drop to avoid holding the span across an await
+
+        drop(_enter);
+
+        // here is where we do the logic split
+        match self.dry {
+            true => {
+                let dry_run_exec_context = factory.dry_run_exec_context(info.clone(), task_cache);
+                let task_hash_tracker = self.hash_plan.hasher().task_hash_tracker();
+                let tracker_task_id = info.clone();
+                let tracker = self.run_tracker.track_task(info.into_owned());
+                tasks.push(tokio::spawn(async move {
+                    dry_run_exec_context
+                        .execute_dry_run(tracker)
+                        .await
+                        .map(|record| {
+                            task_hash_tracker.record_cache(
+                                tracker_task_id,
+                                record.hit,
+                                record.expanded_outputs,
+                            )
+                        })
+                }));
+            }
+            false => {
+                let takes_input = task_definition.interactive || task_definition.persistent;
+
+                let package_task_event = PackageTaskEventBuilder::new(info.package(), info.task())
+                    .with_parent(telemetry);
+                let execution_telemetry = package_task_event.child();
+
+                let exec_context = {
+                    let _span = tracing::info_span!("exec_context_new").entered();
+                    factory.exec_context(
+                        info.clone(),
+                        task_hash,
+                        task_cache,
+                        execution_env,
+                        takes_input,
+                        self.task_access.clone(),
+                    )?
+                };
+                let Some(mut exec_context) = exec_context else {
+                    return Ok(());
+                };
+
+                let task_id_str = info.to_string();
+                let task_prefix = self.prefix(&info);
+                // The display label always includes the task name for
+                // CI group markers, even when log_prefix is None.
+                let display_label = if self.exec.single_package {
+                    info.task().to_string()
+                } else {
+                    format!("{}:{}", info.package(), info.task())
+                };
+                let task_handle = self
+                    .grouping_layer
+                    .task_with_label(&task_id_str, display_label);
+                self.grouping_layer
+                    .logger()
+                    .register_task(&task_id_str, &task_prefix);
+                let parent_span = Span::current();
+                let with_tasks = task_definition
+                    .with
+                    .iter()
+                    .flatten()
+                    .map(|task| {
+                        task.task_id()
+                            .unwrap_or_else(|| TaskId::new(info.package(), task.task()))
+                            .into_owned()
+                    })
+                    .collect::<Vec<_>>();
+                let manager = self.manager.clone();
+                let task_hash_tracker = self.hash_plan.hasher().task_hash_tracker();
+                let tracker_task_id = info.clone();
+
+                if self.is_watch && task_definition.persistent {
+                    // In watch mode, persistent tasks are "fire-and-forget":
+                    // signal success to the engine immediately so dependent
+                    // tasks can proceed, then run the executor in a detached
+                    // background task. The child process stays tracked by
+                    // the ProcessManager for later stop_tasks() calls.
+                    let _ = callback.send(Ok(()));
+                    // Use a no-op tracker for the detached task. The real
+                    // tracker (from run_tracker.track_task) must NOT be
+                    // passed to the spawn — its sender clone would keep
+                    // ExecutionTracker::finish() blocked forever since
+                    // the persistent process never exits. This caused
+                    // Run::run() to never return, preventing the watch
+                    // loop from processing file-change events.
+                    let bg_tracker = TaskTracker::noop(info.into_owned());
+                    let (bg_callback, _) = tokio::sync::oneshot::channel();
+                    tokio::spawn(async move {
+                        let result = exec_context
+                            .execute(
+                                parent_span.id(),
+                                bg_tracker,
+                                task_handle,
+                                bg_callback,
+                                &execution_telemetry,
+                            )
+                            .await;
+                        manager.stop_tasks(&with_tasks).await;
+                        result.map(|record| {
+                            task_hash_tracker.record_cache(
+                                tracker_task_id,
+                                record.hit,
+                                record.expanded_outputs,
+                            )
+                        })
+                    });
+                } else {
+                    let tracker = self.run_tracker.track_task(info.into_owned());
+                    tasks.push(tokio::spawn(async move {
+                        let result = exec_context
+                            .execute(
+                                parent_span.id(),
+                                tracker,
+                                task_handle,
+                                callback,
+                                &execution_telemetry,
+                            )
+                            .await;
+                        manager.stop_tasks(&with_tasks).await;
+                        result.map(|record| {
+                            task_hash_tracker.record_cache(
+                                tracker_task_id,
+                                record.hit,
+                                record.expanded_outputs,
+                            )
+                        })
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[tracing::instrument(skip_all)]
     pub async fn visit(
         &self,
@@ -431,7 +643,6 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         };
         let mut tasks = FuturesUnordered::new();
         let errors = TaskErrorCollector::default();
-        let span = Span::current();
 
         let factory = ExecContextFactory::new(self, errors.clone(), self.manager.clone(), &engine)?;
 
@@ -473,236 +684,16 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
             let Some(message) = message else {
                 break;
             };
-            let span = tracing::debug_span!(parent: &span, "queue_task", task = %message.info);
-            let _enter = span.enter();
-            let Message { info, callback } = message;
-            let package_name = PackageName::from(info.package());
-
-            let Some(package_context) = self.repo.pkg_dep_graph.package_task_context(&package_name)
-            else {
-                dispatch_error = Some(Error::MissingPackage {
-                    package_name: package_name.clone(),
-                    task_id: info.clone(),
-                });
+            if let Err(err) = self.dispatch_task(
+                message,
+                &engine,
+                &mut task_hashes,
+                &factory,
+                telemetry,
+                &mut tasks,
+            ) {
+                dispatch_error = Some(err);
                 break;
-            };
-            if let Some(error) = recursive_root_script(&info, &package_context) {
-                let package_task_event = PackageTaskEventBuilder::new(info.package(), info.task())
-                    .with_parent(telemetry);
-                package_task_event.track_error(TrackedErrors::RecursiveError);
-                dispatch_error = Some(Error::RecursiveTurbo(Box::new(error)));
-                break;
-            }
-
-            let Some(task_definition) = engine.task_definition(&info) else {
-                dispatch_error = Some(Error::MissingDefinition);
-                break;
-            };
-
-            // Move pre-computed hash and env out of the plan — each task is
-            // dispatched exactly once, so taking avoids cloning the env map.
-            let Some(precomputed_task) = task_hashes.take(&info) else {
-                dispatch_error = Some(Error::MissingDefinition);
-                break;
-            };
-
-            let (task_hash, execution_env) = match precomputed_task {
-                PrecomputedTask::Ready(facts) => (facts.hash, facts.env),
-                PrecomputedTask::Deferred => {
-                    if self.dry {
-                        (
-                            turborepo_task_hash::deferred_task_hash_message(
-                                &task_definition.inputs,
-                            )
-                            .to_string(),
-                            EnvironmentVariableMap::default(),
-                        )
-                    } else {
-                        let dependency_output_hashes =
-                            match self.dependency_output_hashes(&engine, &info) {
-                                Ok(hashes) => hashes,
-                                Err(err) => {
-                                    dispatch_error = Some(err);
-                                    break;
-                                }
-                            };
-                        match self.hash_plan.resolve(
-                            &mut task_hashes,
-                            &engine,
-                            &info,
-                            telemetry,
-                            dependency_output_hashes,
-                        ) {
-                            Ok(facts) => (facts.hash, facts.env),
-                            Err(err) => {
-                                dispatch_error = Some(Error::TaskHash(err));
-                                break;
-                            }
-                        }
-                    }
-                }
-            };
-
-            debug!("task {} hash is {}", info, task_hash);
-
-            let task_cache = {
-                let _span = tracing::info_span!("task_cache_new").entered();
-                match self.run_cache.task_cache(TaskCacheContext {
-                    task_definition,
-                    package_context: &package_context,
-                    task_id: info.clone(),
-                    hash: &task_hash,
-                }) {
-                    Ok(task_cache) => task_cache,
-                    Err(err) => {
-                        dispatch_error = Some(Error::RunCache(err));
-                        break;
-                    }
-                }
-            };
-
-            // Drop to avoid holding the span across an await
-
-            drop(_enter);
-
-            // here is where we do the logic split
-            match self.dry {
-                true => {
-                    let dry_run_exec_context =
-                        factory.dry_run_exec_context(info.clone(), task_cache);
-                    let task_hash_tracker = self.hash_plan.hasher().task_hash_tracker();
-                    let tracker_task_id = info.clone();
-                    let tracker = self.run_tracker.track_task(info.into_owned());
-                    tasks.push(tokio::spawn(async move {
-                        dry_run_exec_context
-                            .execute_dry_run(tracker)
-                            .await
-                            .map(|record| {
-                                task_hash_tracker.record_cache(
-                                    tracker_task_id,
-                                    record.hit,
-                                    record.expanded_outputs,
-                                )
-                            })
-                    }));
-                }
-                false => {
-                    let takes_input = task_definition.interactive || task_definition.persistent;
-
-                    let package_task_event =
-                        PackageTaskEventBuilder::new(info.package(), info.task())
-                            .with_parent(telemetry);
-                    let execution_telemetry = package_task_event.child();
-
-                    let exec_context = {
-                        let _span = tracing::info_span!("exec_context_new").entered();
-                        match factory.exec_context(
-                            info.clone(),
-                            task_hash,
-                            task_cache,
-                            execution_env,
-                            takes_input,
-                            self.task_access.clone(),
-                        ) {
-                            Ok(ctx) => ctx,
-                            Err(e) => {
-                                dispatch_error = Some(e);
-                                break;
-                            }
-                        }
-                    };
-                    let Some(mut exec_context) = exec_context else {
-                        continue;
-                    };
-
-                    let task_id_str = info.to_string();
-                    let task_prefix = self.prefix(&info);
-                    // The display label always includes the task name for
-                    // CI group markers, even when log_prefix is None.
-                    let display_label = if self.exec.single_package {
-                        info.task().to_string()
-                    } else {
-                        format!("{}:{}", info.package(), info.task())
-                    };
-                    let task_handle = self
-                        .grouping_layer
-                        .task_with_label(&task_id_str, display_label);
-                    self.grouping_layer
-                        .logger()
-                        .register_task(&task_id_str, &task_prefix);
-                    let parent_span = Span::current();
-                    let with_tasks = task_definition
-                        .with
-                        .iter()
-                        .flatten()
-                        .map(|task| {
-                            task.task_id()
-                                .unwrap_or_else(|| TaskId::new(info.package(), task.task()))
-                                .into_owned()
-                        })
-                        .collect::<Vec<_>>();
-                    let manager = self.manager.clone();
-                    let task_hash_tracker = self.hash_plan.hasher().task_hash_tracker();
-                    let tracker_task_id = info.clone();
-
-                    if self.is_watch && task_definition.persistent {
-                        // In watch mode, persistent tasks are "fire-and-forget":
-                        // signal success to the engine immediately so dependent
-                        // tasks can proceed, then run the executor in a detached
-                        // background task. The child process stays tracked by
-                        // the ProcessManager for later stop_tasks() calls.
-                        let _ = callback.send(Ok(()));
-                        // Use a no-op tracker for the detached task. The real
-                        // tracker (from run_tracker.track_task) must NOT be
-                        // passed to the spawn — its sender clone would keep
-                        // ExecutionTracker::finish() blocked forever since
-                        // the persistent process never exits. This caused
-                        // Run::run() to never return, preventing the watch
-                        // loop from processing file-change events.
-                        let bg_tracker = TaskTracker::noop(info.into_owned());
-                        let (bg_callback, _) = tokio::sync::oneshot::channel();
-                        tokio::spawn(async move {
-                            let result = exec_context
-                                .execute(
-                                    parent_span.id(),
-                                    bg_tracker,
-                                    task_handle,
-                                    bg_callback,
-                                    &execution_telemetry,
-                                )
-                                .await;
-                            manager.stop_tasks(&with_tasks).await;
-                            result.map(|record| {
-                                task_hash_tracker.record_cache(
-                                    tracker_task_id,
-                                    record.hit,
-                                    record.expanded_outputs,
-                                )
-                            })
-                        });
-                    } else {
-                        let tracker = self.run_tracker.track_task(info.into_owned());
-                        tasks.push(tokio::spawn(async move {
-                            let result = exec_context
-                                .execute(
-                                    parent_span.id(),
-                                    tracker,
-                                    task_handle,
-                                    callback,
-                                    &execution_telemetry,
-                                )
-                                .await;
-                            manager.stop_tasks(&with_tasks).await;
-                            result.map(|record| {
-                                task_hash_tracker.record_cache(
-                                    tracker_task_id,
-                                    record.hit,
-                                    record.expanded_outputs,
-                                )
-                            })
-                        }));
-                    }
-                }
             }
         }
 
