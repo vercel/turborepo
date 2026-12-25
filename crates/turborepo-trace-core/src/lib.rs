@@ -7,10 +7,9 @@
 //!   reasons;
 //! - the compiled-in plugin traits [`Language`] and [`Resolver`] ([`lang`]);
 //! - shared infrastructure: the concurrent [`PathInterner`], the read-once
-//!   [`DirCache`] ([`fs`]), file access through [`fsx`], `--ignore` globs
-//!   ([`glob`]), path globs ([`path_glob`]), graph-mode observation recording
-//!   ([`record`]) and memoized lookups that replay their observations
-//!   ([`memo`]);
+//!   [`DirCache`] ([`fs`]), file access through [`fsx`], path globs ([`glob`]),
+//!   graph-mode observation recording ([`record`]) and memoized lookups that
+//!   replay their observations ([`memo`]);
 //! - shared language building blocks: the target [`Platform`] ([`platform`]),
 //!   package boundaries ([`boundary`]) and the API-table format ([`api`]);
 //! - [`Tracer`] and graph mode ([`Tracer::analyze`]: per-file analysis without
@@ -62,7 +61,6 @@ pub mod names;
 mod options;
 pub mod os;
 pub mod output;
-pub mod path_glob;
 pub mod platform;
 pub mod record;
 pub mod resolve_path;

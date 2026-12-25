@@ -27,8 +27,8 @@
 //! output of a task or task part covers stays plain: its bytes follow the
 //! producer's inputs.
 
+use turborepo_trace_core::glob::{expand_braces, is_glob, split_static_prefix};
 use turborepo_trace_graph::{Adjacency, EdgeAttr, NodeId, RefFlags, RefKind};
-use turborepo_trace_tasks::glob::{expand_braces, is_glob, split_static_prefix};
 
 use super::Graph;
 
