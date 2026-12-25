@@ -10,6 +10,7 @@ use turborepo_trace_core::lexkit::{EscapeRules, decode};
 use turborepo_trace_lang_js::{
     Dialect,
     lexer::{Lexer, TokKind, Token},
+    mocks::{self, MockRole},
 };
 
 /// What a runner call does with its module argument.
@@ -54,17 +55,12 @@ pub struct Scanned {
 }
 
 fn classify(object: &str, method: &str) -> Option<CallKind> {
-    Some(match (object, method) {
-        ("jest", "mock" | "doMock" | "setMock" | "unstable_mockModule") => CallKind::Mock,
-        ("jest", "requireMock") => CallKind::RequireMock,
-        ("jest", "requireActual" | "createMockFromModule" | "genMockFromModule") => {
-            CallKind::RequireActual
-        }
-        ("jest", "enableAutomock") => CallKind::EnableAutomock,
-        ("vi", "mock" | "doMock") => CallKind::Mock,
-        ("vi", "importMock") => CallKind::RequireMock,
-        ("vi", "importActual") => CallKind::RequireActual,
-        _ => return None,
+    Some(match mocks::find_api(object, method)?.role {
+        MockRole::Replace | MockRole::ReplaceLate => CallKind::Mock,
+        MockRole::Actual => CallKind::RequireActual,
+        MockRole::MockOf => CallKind::RequireMock,
+        MockRole::Automock => CallKind::EnableAutomock,
+        MockRole::Unmock | MockRole::AutomockOff | MockRole::Registry => return None,
     })
 }
 
@@ -370,5 +366,38 @@ jest.unstable_mockModule('esm-thing', () => ({}));
             environment_pragma(b"const a = 1; // @jest-environment x", "jest-environment"),
             None
         );
+    }
+
+    #[test]
+    fn classify_reads_the_shared_table() {
+        for api in mocks::MOCK_APIS.iter() {
+            let want = match api.role {
+                MockRole::Replace | MockRole::ReplaceLate => Some(CallKind::Mock),
+                MockRole::Actual => Some(CallKind::RequireActual),
+                MockRole::MockOf => Some(CallKind::RequireMock),
+                MockRole::Automock => Some(CallKind::EnableAutomock),
+                MockRole::Unmock | MockRole::AutomockOff | MockRole::Registry => None,
+            };
+            assert_eq!(
+                classify(api.object, api.method),
+                want,
+                "{}.{}",
+                api.object,
+                api.method
+            );
+        }
+    }
+
+    #[test]
+    fn the_vitest_alias_and_automock_off() {
+        let src = b"vitest.mock('./a');\nvitest.importActual('./b');\nvitest.doUnmock('./c');\n";
+        let s = scan(src, Dialect::TS, &["vitest"], "vitest-environment");
+        assert_eq!(s.calls.len(), 2);
+        assert_eq!(s.calls[0].kind, CallKind::Mock);
+        assert_eq!(s.calls[1].kind, CallKind::RequireActual);
+        let src = b"jest.disableAutomock();\njest.enableAutomock();\n";
+        let s = scan(src, Dialect::TS, &["jest"], "jest-environment");
+        assert_eq!(s.calls.len(), 1);
+        assert_eq!(s.calls[0].kind, CallKind::EnableAutomock);
     }
 }
