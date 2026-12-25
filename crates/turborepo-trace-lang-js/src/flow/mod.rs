@@ -397,7 +397,7 @@ fn parse_on_stack<T: Send>(text: &str, parse: impl FnOnce(&str) -> Option<T> + S
 /// levels, bound the depth of every tree the parser can build. (Bounding each
 /// level alone is not enough: 250 levels of 1,500 curried arrows are
 /// 375,000 nested functions, which overflowed the analysis thread's stack.)
-fn shallow_enough(src: &[u8], dialect: Dialect) -> bool {
+pub(crate) fn shallow_enough(src: &[u8], dialect: Dialect) -> bool {
     let mut lx = Lexer::new(src, dialect);
     // Per open bracket: tokens since the last separator, and whether it is the head
     // of an `if (...)`-like statement (its `)` does not end a value).

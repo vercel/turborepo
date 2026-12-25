@@ -134,7 +134,7 @@ use turborepo_trace_graph::{
     AffectedOptions, AffectedReport, Cause, Change, ChangeKind, ChangeSet, Engine, EntryResult,
     GraphView, NodeId, NodeSet, RefFlags, RefKind, UncertainSite, UncertaintyKind, Verdict,
 };
-use turborepo_trace_lang_js::{Dialect, extract::exports::scan_shape};
+use turborepo_trace_lang_js::extract::exports::Shape;
 use turborepo_trace_store::Graph;
 
 use crate::lockdiff::Git;
@@ -571,9 +571,7 @@ impl Direct {
 /// Names an ES module asks of another module at link time: named imports and
 /// named re-exports. A namespace import and a `require` of the whole module
 /// ask for no name.
-fn link_asks(
-    s: &turborepo_trace_lang_js::extract::exports::Shape<'_>,
-) -> BTreeSet<(String, String)> {
+fn link_asks(s: &Shape<'_>) -> BTreeSet<(String, String)> {
     use turborepo_trace_lang_js::extract::exports::{Names, ReExportKind};
     let mut out = BTreeSet::new();
     if !s.uses_all {
@@ -598,13 +596,16 @@ fn link_asks(
     out
 }
 
+fn shape<'s>(path: &str, src: &'s str) -> Shape<'s> {
+    turborepo_trace_lang_js::extract::exports::scan_shape(path, src)
+        .map(|(shape, _)| shape)
+        .unwrap_or_default()
+}
+
 /// Whether two revisions of one module still link the same way. `false` when
 /// the export set or the names asked of other modules differ, or when either
 /// side does not fully describe them.
-fn linkage_same(
-    base: &turborepo_trace_lang_js::extract::exports::Shape<'_>,
-    head: &turborepo_trace_lang_js::extract::exports::Shape<'_>,
-) -> bool {
+fn linkage_same(base: &Shape<'_>, head: &Shape<'_>) -> bool {
     if !base.understood
         || !head.understood
         || base.exports_open
@@ -646,8 +647,7 @@ fn closure_links(
         .zip(files)
         .map(|(src, f)| {
             let path = g.path(*f);
-            src.as_deref()
-                .map(|s| scan_shape(s.as_bytes(), Dialect::from_path(Path::new(path))))
+            src.as_deref().map(|s| shape(path, s))
         })
         .collect();
     for (i, shape) in shapes.iter().enumerate() {
@@ -709,7 +709,7 @@ fn closure_links(
         let Some(head) = &shapes[i] else {
             return false;
         };
-        let old_shape = scan_shape(old.as_bytes(), Dialect::from_path(Path::new(path)));
+        let old_shape = shape(path, &old);
         if !linkage_same(&old_shape, head) {
             return false;
         }
@@ -748,11 +748,7 @@ fn load_changed(
                     // and ESM linking still resolves: a renamed export or a new
                     // named import breaks the load even when the specifier list
                     // is unchanged.
-                    let dialect = Dialect::from_path(Path::new(path));
-                    let (b, h) = (
-                        scan_shape(old.as_bytes(), dialect),
-                        scan_shape(new.as_bytes(), dialect),
-                    );
+                    let (b, h) = (shape(path, &old), shape(path, &new));
                     b.understood
                         && h.understood
                         && b.side_effect_free
@@ -1577,18 +1573,16 @@ mod tests {
 
     #[test]
     fn a_renamed_export_is_not_the_same_link() {
-        let dialect = Dialect::from_path(Path::new("helper.mjs"));
-        let base = scan_shape(
-            b"export function routes() { return 1; }\nexport function extra() { return 2; }\n",
-            dialect,
+        let shape = |text| shape("helper.mjs", text);
+        let base = shape(
+            "export function routes() { return 1; }\nexport function extra() { return 2; }\n",
         );
-        let head = scan_shape(
-            b"export function routes() { return 1; }\nexport function other() { return 2; }\n",
-            dialect,
+        let head = shape(
+            "export function routes() { return 1; }\nexport function other() { return 2; }\n",
         );
         assert!(!linkage_same(&base, &head));
         assert!(linkage_same(&base, &base));
-        let open = scan_shape(b"module.exports = { routes() { return 1; } };\n", dialect);
+        let open = shape("module.exports = { routes() { return 1; } };\n");
         assert!(!linkage_same(&open, &open));
     }
 }

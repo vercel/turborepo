@@ -1987,12 +1987,22 @@ impl Module {
     /// there are none. `texts`: keep the statements' tokens (needed for
     /// [`diff`], not for [`Module::taint`]).
     pub fn read(path: &str, src: &str, texts: bool) -> Result<Module, &'static str> {
+        Self::read_with_record(path, src, texts, |_| {})
+    }
+
+    fn read_with_record(
+        path: &str,
+        src: &str,
+        texts: bool,
+        record: impl FnOnce(&oxc_syntax::module_record::ModuleRecord<'_>),
+    ) -> Result<Module, &'static str> {
         let st = SourceType::from_path(path).map_err(|_| "not a JS or TS file")?;
         let alloc = Allocator::default();
         let ret = Parser::new(&alloc, src, st).parse();
         if ret.fatal_error || !ret.diagnostics.is_empty() || ret.is_flow_language {
             return Err("parse errors");
         }
+        record(&ret.module_record);
         let program = ret.program;
         let sem = SemanticBuilder::new()
             .with_check_syntax_error(true)

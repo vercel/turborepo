@@ -119,6 +119,23 @@ fn explain(root: &Path, entry: &str) -> String {
 }
 
 #[test]
+fn a_comparison_before_an_export_does_not_hide_its_consumers() {
+    let d = repo(&[
+        ("src/b.ts", "export const first = 1 < 2, b = 3 > 2;"),
+        (
+            "test/b.test.ts",
+            "import { b } from '../src'; test('b', () => expect(b).toBe(true));",
+        ),
+    ]);
+    write(
+        d.path(),
+        "src/b.ts",
+        "export const first = 1 < 2, b = 1 > 2;",
+    );
+    assert_eq!(affected(d.path()), ["test/b.test.ts"]);
+}
+
+#[test]
 fn unused_reexported_file_is_skipped() {
     let d = repo(&[]);
     let r = d.path();
