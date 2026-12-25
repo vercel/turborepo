@@ -178,8 +178,8 @@ function deleteValue(text: string, edit: DeleteEdit): string {
   const commaAfter = commaAt(text, afterChild);
   const end =
     commaAfter === undefined
-      ? afterChild + lineEndingLength(text, afterChild)
-      : commaAfter + 1 + lineEndingLength(text, commaAfter + 1);
+      ? trailingLineEnd(text, afterChild)
+      : trailingLineEnd(text, commaAfter + 1);
 
   const edits: Array<Edit> = [
     { offset: start, length: end - start, content: "" }
@@ -239,12 +239,38 @@ function commaAt(text: string, offset: number): number | undefined {
     : undefined;
 }
 
-/** Length of the line ending that starts at `offset`, zero when there is none. */
-function lineEndingLength(text: string, offset: number): number {
-  if (text.startsWith("\r\n", offset)) {
-    return 2;
+/**
+ * End of the line that holds the deleted key, including a trailing comment on
+ * that line, when no other token shares the line. Returns `offset` when the
+ * line continues with another token.
+ */
+function trailingLineEnd(text: string, offset: number): number {
+  let index = offset;
+  while (text[index] === " " || text[index] === "\t") {
+    index += 1;
   }
-  return text.startsWith("\n", offset) ? 1 : 0;
+  if (text.startsWith("//", index)) {
+    const newline = text.indexOf("\n", index);
+    return newline === -1 ? text.length : newline + 1;
+  }
+  if (text.startsWith("/*", index)) {
+    const commentEnd = text.indexOf("*/", index + 2);
+    if (commentEnd === -1) {
+      return offset;
+    }
+    let after = commentEnd + 2;
+    while (text[after] === " " || text[after] === "\t") {
+      after += 1;
+    }
+    if (text.startsWith("\r\n", after)) {
+      return after + 2;
+    }
+    return text[after] === "\n" ? after + 1 : after;
+  }
+  if (text.startsWith("\r\n", index)) {
+    return index + 2;
+  }
+  return text[index] === "\n" ? index + 1 : offset;
 }
 
 interface Located {

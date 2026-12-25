@@ -219,6 +219,44 @@ describe("editTurboJson", () => {
 }`);
   });
 
+  it("deletes a key with its trailing line comment", () => {
+    const config = read(`{
+  "tasks": {},
+  "experimentalUI": true // removed UI flag
+}`);
+
+    expect(
+      editTurboJson(config, [{ kind: "delete", path: ["experimentalUI"] }])
+    ).toBe(`{
+  "tasks": {}
+}`);
+  });
+
+  it("deletes a middle key with a trailing comment after its comma", () => {
+    const config = read(`{
+  "outputMode": "new-only", // removed output mode
+  "tasks": {}
+}`);
+
+    expect(editTurboJson(config, [{ kind: "delete", path: ["outputMode"] }]))
+      .toBe(`{
+  "tasks": {}
+}`);
+  });
+
+  it("deletes a key with its trailing block comment", () => {
+    const config = read(`{
+  "tasks": {},
+  "experimentalUI": true /* removed UI flag */
+}`);
+
+    expect(
+      editTurboJson(config, [{ kind: "delete", path: ["experimentalUI"] }])
+    ).toBe(`{
+  "tasks": {}
+}`);
+  });
+
   it("deletes a middle key without joining the lines around it", () => {
     const config = read(`{
   "cache": false,
