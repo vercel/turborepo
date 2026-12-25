@@ -16,7 +16,7 @@ use turborepo_repository::{
     },
 };
 use turborepo_scope::{
-    GitChangeDetector, GitRange,
+    GitChangeDetector, GitRange, Selection,
     filter::{FilterResolver, ResolutionError},
     parse_target_selectors,
 };
@@ -129,7 +129,11 @@ fn cargo_scopes_are_selected_by_authoritative_manifest_identity() {
     let resolver =
         FilterResolver::new_with_change_detector(&graph, &root, None, ChangedCrate("lib-a"));
     let (selected, _) = resolver
-        .resolve(&None, &parse_target_selectors(["lib-a"]).unwrap())
+        .resolve(&Selection::new(
+            parse_target_selectors(["lib-a"]).unwrap(),
+            None,
+            None,
+        ))
         .unwrap();
     assert_eq!(
         selected
@@ -148,7 +152,11 @@ fn cargo_production_edges_affect_dependents_without_a_task_cycle() {
     let resolver =
         FilterResolver::new_with_change_detector(&graph, &root, None, ChangedCrate("lib-a"));
     let (affected, _) = resolver
-        .resolve(&Some((Some("HEAD".to_string()), None)), &[])
+        .resolve(&Selection::new(
+            Vec::new(),
+            Some((Some("HEAD".to_string()), None)),
+            None,
+        ))
         .unwrap();
     let names = affected
         .into_keys()

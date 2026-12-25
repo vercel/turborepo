@@ -25,7 +25,7 @@ use turborepo_repository::{
     },
 };
 use turborepo_scope::{
-    GitChangeDetector, GitRange,
+    GitChangeDetector, GitRange, Selection,
     filter::{FilterResolver, PackageInference, ResolutionError},
     parse_target_selectors,
 };
@@ -230,7 +230,11 @@ fn filter_by_name_selects_only_the_go_module() {
     let resolver = filter_resolver(&graph, &root, HeadChanges(Vec::new()));
 
     let (selected, _mode) = resolver
-        .resolve(&None, &parse_target_selectors(["lib"]).unwrap())
+        .resolve(&Selection::new(
+            parse_target_selectors(["lib"]).unwrap(),
+            None,
+            None,
+        ))
         .unwrap();
 
     assert_eq!(
@@ -247,7 +251,11 @@ fn filter_by_directory_selects_colocated_scopes() {
     let resolver = filter_resolver(&graph, &root, HeadChanges(Vec::new()));
 
     let (selected, _mode) = resolver
-        .resolve(&None, &parse_target_selectors(["./packages/lib"]).unwrap())
+        .resolve(&Selection::new(
+            parse_target_selectors(["./packages/lib"]).unwrap(),
+            None,
+            None,
+        ))
         .unwrap();
 
     assert_eq!(
@@ -268,7 +276,9 @@ fn colocated_cwd_inference_selects_javascript_and_go_scopes() {
     let resolver =
         FilterResolver::new_with_change_detector(&graph, &root, inference, HeadChanges(Vec::new()));
 
-    let (selected, _mode) = resolver.resolve(&None, &[]).unwrap();
+    let (selected, _mode) = resolver
+        .resolve(&Selection::new(Vec::new(), None, None))
+        .unwrap();
 
     assert_eq!(
         names(selected),
@@ -286,7 +296,11 @@ fn affected_go_modules_include_native_dependents() {
     let resolver = filter_resolver(&graph, &root, HeadChanges(vec!["lib"]));
 
     let (affected, _mode) = resolver
-        .resolve(&Some((Some("HEAD".to_string()), None)), &[])
+        .resolve(&Selection::new(
+            Vec::new(),
+            Some((Some("HEAD".to_string()), None)),
+            None,
+        ))
         .unwrap();
 
     let affected = names(affected);
@@ -312,7 +326,11 @@ fn affected_go_modules_do_not_cross_independent_modules() {
     let resolver = filter_resolver(&graph, &root, HeadChanges(vec!["independent"]));
 
     let (affected, _mode) = resolver
-        .resolve(&Some((Some("HEAD".to_string()), None)), &[])
+        .resolve(&Selection::new(
+            Vec::new(),
+            Some((Some("HEAD".to_string()), None)),
+            None,
+        ))
         .unwrap();
 
     let affected = names(affected);
