@@ -127,3 +127,41 @@ fn test_validation_invalid_dependency_query_bypasses_error() {
     let json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     insta::assert_json_snapshot!("validation_invalid_dep_query", json["data"]);
 }
+
+#[test]
+fn test_query_task_dependencies_keep_package_edges() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(
+        tempdir.path(),
+        "task_dependencies/topological",
+        "npm@10.5.0",
+        false,
+    )
+    .unwrap();
+
+    let output = run_turbo(
+        tempdir.path(),
+        &[
+            "query",
+            r#"query { package(name: "my-app") { tasks { items { fullName directDependencies { items { fullName } } } } } }"#,
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "query failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let tasks = json["data"]["package"]["tasks"]["items"]
+        .as_array()
+        .unwrap();
+    let build = tasks
+        .iter()
+        .find(|task| task["fullName"] == "my-app#build")
+        .unwrap();
+    assert_eq!(
+        build["directDependencies"]["items"],
+        serde_json::json!([{"fullName": "util#build"}])
+    );
+}

@@ -1003,7 +1003,6 @@ struct PackageGraphAssembler {
 
 struct PackageGraphAssembly {
     workspace_graph: Graph<PackageNode, DependencyKind>,
-    root_node_index: NodeIndex,
     root_workspace_index: NodeIndex,
     node_lookup: HashMap<PackageNode, NodeIndex>,
 }
@@ -1123,7 +1122,6 @@ impl PackageGraphAssembler {
     fn finish(self) -> PackageGraphAssembly {
         PackageGraphAssembly {
             workspace_graph: self.workspace_graph,
-            root_node_index: self.root_node_index,
             root_workspace_index: self.root_workspace_index,
             node_lookup: self.node_lookup,
         }
@@ -1623,7 +1621,6 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
         )?);
         let PackageGraphAssembly {
             workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
         } = assembler.finish();
@@ -1720,7 +1717,6 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
 
         Ok(PackageGraph {
             graph: workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
             javascript: JavaScriptFacts {
@@ -2057,7 +2053,6 @@ impl BuildState<'_, ResolvedLockfile> {
         }
         let PackageGraphAssembly {
             workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
         } = assembler.finish();
@@ -2150,7 +2145,6 @@ impl BuildState<'_, ResolvedLockfile> {
 
         Ok(PackageGraph {
             graph: workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
             javascript: JavaScriptFacts {
