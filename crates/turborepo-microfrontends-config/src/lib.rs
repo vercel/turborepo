@@ -799,7 +799,7 @@ mod test {
         }))
         .unwrap();
         let graph = PackageGraph::builder(&root, root_package_json)
-            .with_package_manager(PackageManager::Npm)
+            .with_package_manager(JsPackageManager::npm())
             .build()
             .await
             .unwrap();
