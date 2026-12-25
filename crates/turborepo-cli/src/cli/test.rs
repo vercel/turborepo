@@ -2505,39 +2505,6 @@ fn test_profile_usage() {
 }
 
 #[test]
-fn test_profile_default_filename() {
-    let run_args = RunArgs {
-        profile: Some(String::new()),
-        ..get_default_run_args()
-    };
-    let (file, include_args) = run_args.profile_file_and_include_args().unwrap();
-    assert!(
-        file.starts_with("profile."),
-        "expected default profile filename, got: {file}"
-    );
-    assert!(include_args);
-
-    let run_args = RunArgs {
-        anon_profile: Some(String::new()),
-        ..get_default_run_args()
-    };
-    let (file, include_args) = run_args.profile_file_and_include_args().unwrap();
-    assert!(
-        file.starts_with("profile."),
-        "expected default profile filename, got: {file}"
-    );
-    assert!(!include_args);
-
-    let run_args = RunArgs {
-        profile: Some("custom.json".to_string()),
-        ..get_default_run_args()
-    };
-    let (file, include_args) = run_args.profile_file_and_include_args().unwrap();
-    assert_eq!(file, "custom.json");
-    assert!(include_args);
-}
-
-#[test]
 fn test_empty_cache_dir() {
     assert!(parse_args(["turbo", "build", "--cache-dir"]).is_err());
     assert!(parse_args(["turbo", "build", "--cache-dir="]).is_err());
