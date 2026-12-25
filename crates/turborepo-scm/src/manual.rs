@@ -235,16 +235,27 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         } => include_default_files || inputs.is_empty(),
         InputSelection::Exact => false,
     };
+    let effective_attrs_root = git_root.unwrap_or(turbo_root);
+    if !include_default_files {
+        let spec = if include_configs {
+            crate::input_selection::InputSpec::inputs_only(turbo_root, package_path, inputs)?
+        } else {
+            crate::input_selection::InputSpec::exact(turbo_root, package_path, inputs)?
+        };
+        let view = crate::source_view::DirectoryWalkView::new(turbo_root, git_root);
+        let policy = crate::input_selection::HashPolicy::with_attrs(
+            turbo_root,
+            effective_attrs_root,
+            cached_attrs,
+            None,
+        );
+        let files = crate::input_selection::select(&spec, &view)?;
+        return crate::input_selection::hash(&files, &view, &policy);
+    }
     let full_package_path = turbo_root.resolve(package_path);
     let package_unix_path = package_path.to_unix();
     let mut hashes = GitHashes::new();
-    let exact_exclusions = if include_configs {
-        None
-    } else {
-        crate::package_deps::exact_input_exclusions(package_unix_path.as_str(), inputs)?
-    };
 
-    let effective_attrs_root = git_root.unwrap_or(turbo_root);
     let git_metadata_path = effective_attrs_root.join_component(".git");
     let mut owned_attrs = None;
     let attrs = crate::crlf::resolve_or_load(cached_attrs, effective_attrs_root, &mut owned_attrs);
@@ -290,13 +301,6 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
             globwalk::Settings::default().follow_links_within_base(),
         )?;
         for file_path in &files {
-            if let Some(exact_exclusions) = exact_exclusions.as_ref() {
-                let repo_relative =
-                    AnchoredSystemPathBuf::relative_path_between(turbo_root, file_path);
-                if exact_exclusions.is_excluded(&repo_relative) {
-                    continue;
-                }
-            }
             let relative_path =
                 AnchoredSystemPathBuf::relative_path_between(&full_package_path, file_path)
                     .to_unix();
@@ -379,12 +383,6 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         }
 
         let path = AbsoluteSystemPath::from_std_path(dirent.path())?;
-        if let Some(exact_exclusions) = exact_exclusions.as_ref() {
-            let repo_relative = AnchoredSystemPathBuf::relative_path_between(turbo_root, path);
-            if exact_exclusions.is_excluded(&repo_relative) {
-                continue;
-            }
-        }
         let relative_path = full_package_path.anchor(path)?;
         let relative_path = relative_path.to_unix();
 

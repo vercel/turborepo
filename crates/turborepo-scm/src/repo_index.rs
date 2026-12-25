@@ -1,5 +1,5 @@
 use tracing::{debug, trace};
-use turbopath::RelativeUnixPathBuf;
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPathBuf};
 
 use crate::{
     Error, GitHashes, GitRepo, IgnoreSnapshot, OidHash,
@@ -16,6 +16,7 @@ use crate::{
 /// `partition_point` (binary search) for range queries. This gives O(log n)
 /// lookup cost with good cache locality on contiguous memory.
 pub struct RepoGitIndex {
+    root: AbsoluteSystemPathBuf,
     ls_tree_hashes: SortedGitHashes,
     /// Sorted by path so per-package filtering can use binary-search range
     /// queries instead of linear scans.
@@ -43,6 +44,10 @@ pub struct RepoGitIndex {
 }
 
 impl RepoGitIndex {
+    pub(crate) fn root(&self) -> &AbsoluteSystemPath {
+        &self.root
+    }
+
     #[tracing::instrument(skip(git))]
     pub(crate) fn new(git: &GitRepo) -> Result<Self, Error> {
         let mut index = Self::new_tracked(git)?;
@@ -287,6 +292,7 @@ impl RepoGitIndex {
         );
 
         Ok(Self {
+            root: git.root().to_owned(),
             ls_tree_hashes,
             status_entries,
             unsupported_paths,
@@ -1361,6 +1367,7 @@ mod tests {
             .collect();
         status_entries.sort_by(|a, b| a.path.cmp(&b.path));
         RepoGitIndex {
+            root: AbsoluteSystemPathBuf::try_from(std::env::temp_dir()).unwrap(),
             ls_tree_hashes,
             status_entries,
             unsupported_paths: Vec::new(),
