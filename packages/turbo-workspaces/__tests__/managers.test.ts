@@ -261,6 +261,37 @@ describe("managers", () => {
       expect(updatedPackageJson?.packageManager).toBeUndefined();
       expect(updatedPackageJson?.devEngines?.packageManager).toBeUndefined();
     });
+
+    it("wraps aube node_modules removal failures in ConvertError", async () => {
+      const root = makeWorkspace({
+        "package.json": {
+          name: "aube-project",
+          packageManager: "aube@0.1.0",
+          workspaces: ["packages/*"]
+        },
+        "packages/app/package.json": { name: "app" }
+      });
+      const project = await getWorkspaceDetails({ root });
+      const rm = jest
+        .spyOn(fs, "rm")
+        .mockRejectedValueOnce(new Error("node_modules removal failed"));
+
+      try {
+        await expect(
+          MANAGERS.aube.remove({
+            project,
+            to: { name: "npm", version: "10.0.0" },
+            logger: new Logger({ interactive: false, dry: false }),
+            options: { interactive: false, dry: false }
+          })
+        ).rejects.toMatchObject({
+          name: "ConvertError",
+          type: "error_removing_node_modules"
+        });
+      } finally {
+        rm.mockRestore();
+      }
+    });
   });
 
   describe("read", () => {
@@ -420,6 +451,37 @@ describe("managers", () => {
         }
       }
     );
+  });
+
+  describe("convertLock from bun to pnpm", () => {
+    beforeEach(() => {
+      jest.clearAllMocks();
+    });
+
+    it("preserves an existing yarn.lock during a dry run", async () => {
+      jest.mocked(execa).mockResolvedValue({ stdout: "" } as never);
+      const root = makeWorkspace({
+        "package.json": {
+          name: "bun-project",
+          packageManager: "bun@1.2.0",
+          workspaces: ["packages/*"]
+        },
+        "bun.lock": "",
+        "yarn.lock": "# yarn lockfile v1\n"
+      });
+      const project = await getWorkspaceDetails({ root });
+
+      await MANAGERS.pnpm.convertLock({
+        project,
+        to: { name: "pnpm", version: "9.0.0" },
+        logger: new Logger({ interactive: false }),
+        options: { interactive: false, dry: true }
+      });
+
+      expect(execa).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(root, "bun.lock"))).toEqual(true);
+      expect(fs.existsSync(path.join(root, "yarn.lock"))).toEqual(true);
+    });
   });
 
   describe("convertLock from bun to yarn", () => {

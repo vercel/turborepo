@@ -3,11 +3,6 @@ import type { Logger } from "./logger";
 
 export type PackageManager = PackageManagerFamily;
 
-export interface Manager {
-  name: PackageManager;
-  lock: string;
-}
-
 export interface RequestedPackageManagerDetails {
   name: PackageManager;
   version?: string;
