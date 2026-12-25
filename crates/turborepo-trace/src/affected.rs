@@ -1077,6 +1077,8 @@ fn affected(
                 g.node_count(),
                 g.tests(Some("cargo-test")),
             );
+            #[cfg(feature = "rust")]
+            plan.feature_inputs(&root, git.as_ref(), &g, &changes, &mut patch);
             plan.apply(&g, &inventory, &mut patch)
         })
         .transpose()?;
@@ -1089,7 +1091,7 @@ fn affected(
             &g,
             &changes,
             git.as_ref(),
-            host.and_then(|h| h.cargo),
+            cargo_entries.is_some(),
             &mut patch,
         )
     };
