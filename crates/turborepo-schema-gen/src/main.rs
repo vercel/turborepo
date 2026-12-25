@@ -27,6 +27,8 @@ use turborepo_turbo_json::{
 use turborepo_types::{EnvMode, OutputLogsMode, UIMode};
 use usage::{Cli as UsageCli, Subcommands};
 
+pub mod typescript;
+
 /// Generate JSON Schema and TypeScript types for turbo.json
 #[derive(UsageCli, Debug)]
 #[usage(name = "turbo-schema-gen")]
