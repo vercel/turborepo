@@ -3,14 +3,14 @@ use std::{collections::HashMap, ffi::OsString};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_turbo_json::RootConfig;
 
-use super::{ConfigurationFileInputs, ConfigurationOptions, Error, TurborepoConfigBuilder};
+use super::{ConfigLayer, ConfigurationFileInputs, Error, ResolvedConfig, TurborepoConfigBuilder};
 
 pub fn resolve_configuration_with_overrides(
     repo_root: &AbsoluteSystemPath,
-    overrides: ConfigurationOptions,
+    overrides: ConfigLayer,
     environment: HashMap<OsString, OsString>,
     file_inputs: ConfigurationFileInputs,
-) -> Result<ConfigurationOptions, Error> {
+) -> Result<ResolvedConfig, Error> {
     resolve_configuration_with_overrides_and_root(repo_root, overrides, environment, file_inputs)
         .map(|(config, _)| config)
 }
@@ -21,10 +21,10 @@ pub fn resolve_configuration_with_overrides(
 /// without re-reading the file.
 pub fn resolve_configuration_with_overrides_and_root(
     repo_root: &AbsoluteSystemPath,
-    overrides: ConfigurationOptions,
+    overrides: ConfigLayer,
     environment: HashMap<OsString, OsString>,
     file_inputs: ConfigurationFileInputs,
-) -> Result<(ConfigurationOptions, Option<RootConfig>), Error> {
+) -> Result<(ResolvedConfig, Option<RootConfig>), Error> {
     TurborepoConfigBuilder::new(repo_root)
         .with_override_config(overrides)
         .build_with_inputs_and_root(environment, file_inputs)
@@ -35,10 +35,10 @@ pub fn resolve_configuration_for_shim(
     root_turbo_json_path: Option<&AbsoluteSystemPathBuf>,
     environment: HashMap<OsString, OsString>,
     file_inputs: ConfigurationFileInputs,
-) -> Result<ConfigurationOptions, Error> {
+) -> Result<ResolvedConfig, Error> {
     resolve_configuration_with_overrides(
         repo_root,
-        ConfigurationOptions {
+        ConfigLayer {
             root_turbo_json_path: root_turbo_json_path.cloned(),
             ..Default::default()
         },
@@ -59,7 +59,7 @@ mod tests {
         ConfigurationFileInputs, resolve_configuration_for_shim,
         resolve_configuration_with_overrides, resolve_configuration_with_overrides_and_root,
     };
-    use crate::config::{CONFIG_FILE, ConfigurationOptions};
+    use crate::config::{CONFIG_FILE, ConfigLayer, ResolvedConfig};
 
     fn file_inputs(temp_dir: &TempDir) -> ConfigurationFileInputs {
         ConfigurationFileInputs {
@@ -88,9 +88,9 @@ mod tests {
 
     fn resolve_with_inputs(
         temp_dir: &TempDir,
-        overrides: ConfigurationOptions,
+        overrides: ConfigLayer,
         environment: HashMap<OsString, OsString>,
-    ) -> ConfigurationOptions {
+    ) -> ResolvedConfig {
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         resolve_configuration_with_overrides(
             &repo_root,
@@ -131,7 +131,7 @@ mod tests {
 
         let merged = resolve_configuration_with_overrides(
             &repo_root,
-            ConfigurationOptions {
+            ConfigLayer {
                 no_update_notifier: Some(true),
                 ..Default::default()
             },
@@ -161,13 +161,17 @@ mod tests {
 
         let config = resolve_configuration_with_overrides(
             &repo_root,
-            ConfigurationOptions::default(),
+            ConfigLayer::default(),
             environment,
             file_inputs(&tmp_dir),
         )
         .unwrap();
 
-        assert_eq!(config.concurrency.as_deref(), Some("3"));
+        assert_eq!(config.configured_concurrency(), Some("3"));
+        assert_eq!(
+            config.concurrency_source(),
+            Some(ConfigurationSource::Environment)
+        );
     }
 
     #[test]
@@ -182,7 +186,7 @@ mod tests {
 
         let merged = resolve_configuration_with_overrides(
             &repo_root,
-            ConfigurationOptions {
+            ConfigLayer {
                 log_order: Some(LogOrder::Stream),
                 ..Default::default()
             },
@@ -206,7 +210,7 @@ mod tests {
 
         let merged = resolve_configuration_with_overrides(
             &repo_root,
-            ConfigurationOptions {
+            ConfigLayer {
                 force: Some(false),
                 ..Default::default()
             },
@@ -216,6 +220,7 @@ mod tests {
         .unwrap();
 
         assert!(!merged.force());
+        assert_eq!(merged.force_source(), Some(ConfigurationSource::Cli));
     }
 
     fn write_layered_config(temp_dir: &TempDir) {
@@ -246,12 +251,24 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         write_layered_config(&temp_dir);
 
-        let config = resolve_with_inputs(&temp_dir, ConfigurationOptions::default(), environment());
+        let config = resolve_with_inputs(&temp_dir, ConfigLayer::default(), environment());
 
         assert_eq!(config.api_url(), "https://local.example");
+        assert_eq!(
+            config.api_url_source(),
+            Some(ConfigurationSource::LocalConfig)
+        );
         assert_eq!(config.team_slug(), Some("local"));
         assert_eq!(config.timeout(), 30);
-        assert_eq!(config.concurrency.as_deref(), Some("3"));
+        assert_eq!(
+            config.timeout_source(),
+            Some(ConfigurationSource::LocalConfig)
+        );
+        assert_eq!(config.configured_concurrency(), Some("3"));
+        assert_eq!(
+            config.concurrency_source(),
+            Some(ConfigurationSource::LocalConfig)
+        );
     }
 
     #[test]
@@ -270,11 +287,8 @@ mod tests {
             ("TURBO_CONCURRENCY", "4"),
         ]);
 
-        let from_environment = resolve_with_inputs(
-            &temp_dir,
-            ConfigurationOptions::default(),
-            environment.clone(),
-        );
+        let from_environment =
+            resolve_with_inputs(&temp_dir, ConfigLayer::default(), environment.clone());
         assert_eq!(from_environment.api_url(), "https://env.example");
         assert_eq!(
             from_environment.api_url_source(),
@@ -282,14 +296,14 @@ mod tests {
         );
         assert_eq!(from_environment.team_slug(), Some("env-team"));
         assert_eq!(from_environment.timeout(), 40);
-        assert_eq!(from_environment.daemon, Some(false));
+        assert_eq!(from_environment.configured_daemon(), Some(false));
         assert_eq!(from_environment.env_mode(), EnvMode::Strict);
         assert_eq!(from_environment.scm_base(), Some("env-base"));
         assert_eq!(from_environment.scm_head(), Some("env-head"));
         assert_eq!(from_environment.cache_dir().as_str(), "env-cache");
-        assert_eq!(from_environment.concurrency.as_deref(), Some("4"));
+        assert_eq!(from_environment.configured_concurrency(), Some("4"));
 
-        let cli_overrides = ConfigurationOptions {
+        let cli_overrides = ConfigLayer {
             api_url: Some("https://cli.example".to_string()),
             team_slug: Some("cli-team".to_string()),
             timeout: Some(50),
@@ -307,12 +321,12 @@ mod tests {
         assert_eq!(from_cli.api_url_source(), Some(ConfigurationSource::Cli));
         assert_eq!(from_cli.team_slug(), Some("cli-team"));
         assert_eq!(from_cli.timeout(), 50);
-        assert_eq!(from_cli.daemon, Some(true));
+        assert_eq!(from_cli.configured_daemon(), Some(true));
         assert_eq!(from_cli.env_mode(), EnvMode::Loose);
         assert_eq!(from_cli.scm_base(), Some("cli-base"));
         assert_eq!(from_cli.scm_head(), Some("cli-head"));
         assert_eq!(from_cli.cache_dir().as_str(), "cli-cache");
-        assert_eq!(from_cli.concurrency.as_deref(), Some("5"));
+        assert_eq!(from_cli.configured_concurrency(), Some("5"));
     }
 
     #[test]
@@ -326,7 +340,7 @@ mod tests {
 
         let (config, root) = resolve_configuration_with_overrides_and_root(
             &repo_root,
-            ConfigurationOptions {
+            ConfigLayer {
                 root_turbo_json_path: Some(custom.clone()),
                 ..Default::default()
             },
@@ -335,7 +349,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(config.concurrency.as_deref(), Some("2"));
+        assert_eq!(config.configured_concurrency(), Some("2"));
         let root = root.expect("expected a root config");
         assert_eq!(root.path, custom);
     }
@@ -353,13 +367,13 @@ mod tests {
 
         let (config, root) = resolve_configuration_with_overrides_and_root(
             &repo_root,
-            ConfigurationOptions::default(),
+            ConfigLayer::default(),
             environment,
             file_inputs(&tmp_dir),
         )
         .unwrap();
 
-        assert_eq!(config.concurrency.as_deref(), Some("3"));
+        assert_eq!(config.configured_concurrency(), Some("3"));
         let root = root.expect("expected a root config");
         assert_eq!(root.path, custom);
     }
@@ -371,14 +385,14 @@ mod tests {
 
         let (config, root) = resolve_configuration_with_overrides_and_root(
             &repo_root,
-            ConfigurationOptions::default(),
+            ConfigLayer::default(),
             environment(),
             file_inputs(&tmp_dir),
         )
         .unwrap();
 
         assert!(root.is_none());
-        assert_eq!(config.concurrency, None);
+        assert_eq!(config.configured_concurrency(), None);
     }
 
     #[test]
@@ -395,18 +409,15 @@ mod tests {
             .unwrap();
         let environment = environment_with(&[("TURBO_ROOT_TURBO_JSON", alternate_config.as_str())]);
 
-        let from_environment = resolve_with_inputs(
-            &temp_dir,
-            ConfigurationOptions::default(),
-            environment.clone(),
-        );
-        assert_eq!(from_environment.concurrency.as_deref(), Some("2"));
+        let from_environment =
+            resolve_with_inputs(&temp_dir, ConfigLayer::default(), environment.clone());
+        assert_eq!(from_environment.configured_concurrency(), Some("2"));
 
-        let cli_overrides = ConfigurationOptions {
+        let cli_overrides = ConfigLayer {
             root_turbo_json_path: Some(root_config),
             ..Default::default()
         };
         let from_cli = resolve_with_inputs(&temp_dir, cli_overrides, environment);
-        assert_eq!(from_cli.concurrency.as_deref(), Some("1"));
+        assert_eq!(from_cli.configured_concurrency(), Some("1"));
     }
 }

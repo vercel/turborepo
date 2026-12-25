@@ -395,6 +395,18 @@ mod tests {
         workspace::{DeclaredMembers, WorkspaceMembers},
     };
 
+    #[test]
+    fn nested_scm_changes_and_base_links_use_graph_paths() {
+        let path = Path::new("src").join("link");
+        let list = super::change_list(vec![super::ChangedFile {
+            path: turbopath::AnchoredSystemPathBuf::try_from(path.as_path()).unwrap(),
+            status: super::ChangedFileStatus::Deleted,
+            is_symlink_at_base: true,
+        }]);
+        assert_eq!(list.changes[0].path, "src/link");
+        assert_eq!(list.links_at_base, ["src/link"]);
+    }
+
     /// The repositories of the fixture corpora: directories whose
     /// `package.json` declares workspaces, or that have a
     /// `pnpm-workspace.yaml`.

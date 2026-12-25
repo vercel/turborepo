@@ -1121,7 +1121,7 @@ impl<'a> TaskPlanner<'a> {
                 Vec::new()
             };
             let (built_engine, demands) = self.build_pass_engine(
-                &mut pkg_dep_graph,
+                &pkg_dep_graph,
                 &pass,
                 &all_pkgs,
                 &filtered_pkgs,
@@ -1191,62 +1191,29 @@ impl<'a> TaskPlanner<'a> {
         }
     }
 
-    /// Builds one settlement pass's engine, rebuilding it without package
-    /// dependencies for `--parallel`, and returns the owners it demanded.
+    /// Builds one settlement pass's engine and returns the owners it demanded.
     fn build_pass_engine(
         &self,
-        pkg_dep_graph: &mut Arc<PackageGraph>,
+        pkg_dep_graph: &PackageGraph,
         pass: &PassEngineContext<'_>,
         all_pkgs: &[PackageName],
         filtered_pkgs: &HashMap<PackageName, PackageInclusionReason>,
         entrypoint_exclusions: &HashSet<TaskId<'static>>,
     ) -> Result<(RunEngine, HashSet<ToolchainId>), Error> {
-        let needs_all_packages = pass.needs_all_packages;
-        let engine_pkgs: Box<dyn Iterator<Item = &PackageName>> = if needs_all_packages {
+        let engine_pkgs: Box<dyn Iterator<Item = &PackageName>> = if pass.needs_all_packages {
             Box::new(all_pkgs.iter())
         } else {
             Box::new(filtered_pkgs.keys())
         };
 
-        let (mut engine, mut demands) = self.build_engine(
+        self.build_engine(
             pkg_dep_graph,
             pass.root_turbo_json,
             engine_pkgs,
             entrypoint_exclusions,
             pass.engine_loader,
             pass.env_at_execution_start,
-        )?;
-
-        // --parallel removes inter-package dependencies from the package
-        // graph, requiring a fresh engine build. Affected filtering runs
-        // once afterward rather than on both engines to avoid a
-        // redundant SCM query.
-        if self.opts.run_opts.parallel {
-            // A --parallel run never reuses a shared package graph (watch
-            // graph sharing opts out for parallel), so this Arc is uniquely
-            // owned here.
-            let Some(graph) = Arc::get_mut(pkg_dep_graph) else {
-                unreachable!("--parallel runs never reuse a shared package graph");
-            };
-            graph.remove_package_dependencies();
-            let engine_pkgs: Box<dyn Iterator<Item = &PackageName>> = if needs_all_packages {
-                Box::new(all_pkgs.iter())
-            } else {
-                Box::new(filtered_pkgs.keys())
-            };
-            let (rebuilt_engine, rebuilt_demands) = self.build_engine(
-                pkg_dep_graph,
-                pass.root_turbo_json,
-                engine_pkgs,
-                entrypoint_exclusions,
-                pass.engine_loader,
-                pass.env_at_execution_start,
-            )?;
-            engine = rebuilt_engine;
-            demands.extend(rebuilt_demands);
-        }
-
-        Ok((engine, demands))
+        )
     }
 
     /// Owners demanded by engine construction that the plan has not loaded.
@@ -1543,6 +1510,10 @@ impl<'a> TaskPlanner<'a> {
 
         if self.add_all_tasks {
             builder = builder.add_all_tasks();
+        }
+
+        if self.opts.run_opts.parallel {
+            builder = builder.ignore_package_dependencies();
         }
 
         if !self.should_validate_engine {

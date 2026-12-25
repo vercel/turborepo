@@ -8,12 +8,12 @@ use turborepo_turbo_json::{
 };
 
 use crate::{
-    ConfigurationOptions, Error, ExperimentalObservabilityOptions, ExperimentalOtelMetricsOptions,
+    ConfigLayer, Error, ExperimentalObservabilityOptions, ExperimentalOtelMetricsOptions,
     ExperimentalOtelOptions, ExperimentalOtelProtocol, ExperimentalOtelRunAttributesOptions,
-    ExperimentalOtelTaskAttributesOptions,
+    ExperimentalOtelTaskAttributesOptions, ResolvedConfig,
 };
 
-impl From<&RawRemoteCacheOptions> for ConfigurationOptions {
+impl From<&RawRemoteCacheOptions> for ConfigLayer {
     fn from(remote_cache_opts: &RawRemoteCacheOptions) -> Self {
         Self {
             api_url: remote_cache_opts
@@ -49,11 +49,11 @@ impl From<&RawRemoteCacheOptions> for ConfigurationOptions {
 /// small fields settings read rather than the whole value (for example the
 /// task pipeline). The root is already flattened by [`RootConfig::load`],
 /// so the `global` key has been resolved into the top-level fields.
-fn turbo_json_to_config_options(turbo_json: &RawTurboJson) -> Result<ConfigurationOptions, Error> {
+fn turbo_json_to_config_layer(turbo_json: &RawTurboJson) -> Result<ConfigLayer, Error> {
     let mut opts = if let Some(remote_cache_options) = &turbo_json.remote_cache {
         remote_cache_options.into()
     } else {
-        ConfigurationOptions::default()
+        ConfigLayer::default()
     };
 
     let cache_dir = if let Some(cache_dir) = &turbo_json.cache_dir {
@@ -133,7 +133,7 @@ fn turbo_json_to_config_options(turbo_json: &RawTurboJson) -> Result<Configurati
 /// is read.
 pub(crate) fn load_root_config(
     repo_root: &AbsoluteSystemPath,
-    existing_config: &ConfigurationOptions,
+    existing_config: &ResolvedConfig,
 ) -> Result<Option<RootConfig>, Error> {
     let turbo_json_path = existing_config.root_turbo_json_path(repo_root)?;
     match RootConfig::read(repo_root, &turbo_json_path) {
@@ -146,12 +146,12 @@ pub(crate) fn load_root_config(
 
 /// Derives configuration options from a previously loaded root config,
 /// falling back to defaults when no root config is present.
-pub(crate) fn configuration_options_from_root(
+pub(crate) fn configuration_layer_from_root(
     root: Option<&RootConfig>,
-) -> Result<ConfigurationOptions, Error> {
+) -> Result<ConfigLayer, Error> {
     match root {
-        Some(root) => turbo_json_to_config_options(&root.raw),
-        None => turbo_json_to_config_options(&RawTurboJson::default()),
+        Some(root) => turbo_json_to_config_layer(&root.raw),
+        None => turbo_json_to_config_layer(&RawTurboJson::default()),
     }
 }
 
@@ -218,14 +218,16 @@ mod test {
     use super::*;
     use crate::CONFIG_FILE;
 
+    fn resolved(turbo_json: &RawTurboJson) -> ResolvedConfig {
+        turbo_json_to_config_layer(turbo_json).unwrap().into()
+    }
+
     #[test]
     fn test_reads_from_default() {
         let tmpdir = tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::new(tmpdir.path().to_str().unwrap()).unwrap();
 
-        let existing_config = ConfigurationOptions {
-            ..Default::default()
-        };
+        let existing_config = ResolvedConfig::default();
         repo_root
             .join_component(CONFIG_FILE)
             .create_with_contents(
@@ -237,9 +239,9 @@ mod test {
             .unwrap();
 
         let root = load_root_config(repo_root, &existing_config).unwrap();
-        let config = configuration_options_from_root(root.as_ref()).unwrap();
+        let config: ResolvedConfig = configuration_layer_from_root(root.as_ref()).unwrap().into();
         // The raw field is populated from turbo.json
-        assert_eq!(config.daemon, Some(false));
+        assert_eq!(config.configured_daemon(), Some(false));
         // But the getter always returns None since daemon is deprecated for turbo run
         assert_eq!(config.daemon(), None);
     }
@@ -255,10 +257,11 @@ mod test {
             "/my/repo"
         })
         .unwrap();
-        let existing_config = ConfigurationOptions {
+        let existing_config: ResolvedConfig = ConfigLayer {
             root_turbo_json_path: Some(root_turbo_json_path.to_owned()),
             ..Default::default()
-        };
+        }
+        .into();
         root_turbo_json_path
             .create_with_contents(
                 serde_json::to_string_pretty(&json!({
@@ -269,9 +272,9 @@ mod test {
             .unwrap();
 
         let root = load_root_config(repo_root, &existing_config).unwrap();
-        let config = configuration_options_from_root(root.as_ref()).unwrap();
+        let config: ResolvedConfig = configuration_layer_from_root(root.as_ref()).unwrap().into();
         // The raw field is populated from the custom turbo.json path
-        assert_eq!(config.daemon, Some(false));
+        assert_eq!(config.configured_daemon(), Some(false));
         // But the getter always returns None since daemon is deprecated for turbo run
         assert_eq!(config.daemon(), None);
     }
@@ -281,11 +284,11 @@ mod test {
         let tmpdir = tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::new(tmpdir.path().to_str().unwrap()).unwrap();
 
-        let root = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap();
+        let root = load_root_config(repo_root, &ResolvedConfig::default()).unwrap();
         assert!(root.is_none());
 
         // A missing root falls back to defaults rather than erroring.
-        let config = configuration_options_from_root(root.as_ref()).unwrap();
+        let config = configuration_layer_from_root(root.as_ref()).unwrap();
         assert_eq!(config.daemon, None);
     }
 
@@ -296,13 +299,13 @@ mod test {
         let path = repo_root.join_component(CONFIG_FILE);
         path.create_with_contents(r#"{"daemon": false}"#).unwrap();
 
-        let root = load_root_config(repo_root, &ConfigurationOptions::default())
+        let root = load_root_config(repo_root, &ResolvedConfig::default())
             .unwrap()
             .expect("expected a root config");
         assert_eq!(root.path, path);
 
         // Deriving options from the loaded value reuses the parse.
-        let config = configuration_options_from_root(Some(&root)).unwrap();
+        let config = configuration_layer_from_root(Some(&root)).unwrap();
         assert_eq!(config.daemon, Some(false));
     }
 
@@ -315,7 +318,7 @@ mod test {
             .create_with_contents("{ not valid json")
             .unwrap();
 
-        let err = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap_err();
+        let err = load_root_config(repo_root, &ResolvedConfig::default()).unwrap_err();
         assert!(
             err.to_string().contains("Failed to parse turbo.json"),
             "unexpected error: {err}"
@@ -331,7 +334,7 @@ mod test {
         // config::Error::Io rather than being rewritten into a parse error.
         std::fs::write(path.as_std_path(), [0xFF, 0xFE, 0x80]).unwrap();
 
-        let err = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap_err();
+        let err = load_root_config(repo_root, &ResolvedConfig::default()).unwrap_err();
         assert!(matches!(err, Error::Io(_)), "unexpected error: {err:?}");
     }
 
@@ -343,7 +346,7 @@ mod test {
         let padding = " ".repeat(MAX_CONFIG_FILE_BYTES as usize + 1);
         std::fs::write(path.as_std_path(), format!("{{{padding}}}")).unwrap();
 
-        let err = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap_err();
+        let err = load_root_config(repo_root, &ResolvedConfig::default()).unwrap_err();
         assert!(matches!(err, Error::Io(_)), "unexpected error: {err:?}");
     }
 
@@ -356,11 +359,11 @@ mod test {
             .create_with_contents(r#"{"concurrency": "4"}"#)
             .unwrap();
 
-        let root = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap();
+        let root = load_root_config(repo_root, &ResolvedConfig::default()).unwrap();
         // Deriving twice from the same loaded root yields identical options and
         // never touches the file again.
-        let first = configuration_options_from_root(root.as_ref()).unwrap();
-        let second = configuration_options_from_root(root.as_ref()).unwrap();
+        let first = configuration_layer_from_root(root.as_ref()).unwrap();
+        let second = configuration_layer_from_root(root.as_ref()).unwrap();
         assert_eq!(first.concurrency, second.concurrency);
         assert_eq!(first.concurrency.as_deref(), Some("4"));
     }
@@ -393,7 +396,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
         assert!(config.enabled());
         assert_eq!(config.timeout(), timeout);
         assert_eq!(config.upload_timeout(), upload_timeout);
@@ -425,7 +428,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
         assert_eq!(config.allow_no_package_manager(), expected);
     }
 
@@ -441,7 +444,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
 
         assert!(config.no_update_notifier());
     }
@@ -452,7 +455,7 @@ mod test {
             .unwrap()
             .try_into()
             .unwrap();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
 
         assert!(!config.agent_guidance());
     }
@@ -472,8 +475,8 @@ mod test {
             .create_with_contents(contents)
             .unwrap();
 
-        let root = load_root_config(repo_root, &ConfigurationOptions::default()).unwrap();
-        let config = configuration_options_from_root(root.as_ref()).unwrap();
+        let root = load_root_config(repo_root, &ResolvedConfig::default()).unwrap();
+        let config: ResolvedConfig = configuration_layer_from_root(root.as_ref()).unwrap().into();
         assert!(!config.agent_guidance());
     }
 
@@ -497,7 +500,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
         // Should be None because future flag is disabled
         assert_eq!(config.experimental_observability(), None);
     }
@@ -531,7 +534,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
         let observability_config = config.experimental_observability();
         assert!(observability_config.is_some());
         let otel_config = observability_config.unwrap().otel.as_ref().unwrap();
@@ -565,7 +568,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
         // Should be None because future flag is not set (defaults to false)
         assert_eq!(config.experimental_observability(), None);
     }
@@ -598,7 +601,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
         let observability_config = config.experimental_observability();
         assert!(observability_config.is_some());
         let otel_config = observability_config.unwrap().otel.as_ref().unwrap();
@@ -670,7 +673,7 @@ mod test {
                 .try_into()
                 .unwrap();
 
-        let config = turbo_json_to_config_options(&reparsed).unwrap();
+        let config = resolved(&reparsed);
         let otel = config
             .experimental_observability()
             .and_then(|obs| obs.otel.as_ref())
@@ -695,7 +698,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
         assert_eq!(
             config.cache_max_age().unwrap(),
             Some(std::time::Duration::from_secs(7 * 86_400))
@@ -721,7 +724,7 @@ mod test {
         .unwrap();
         // `RootConfig::load` flattens the `global` key; mirror that here.
         turbo_json.resolve_global_config();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
         assert_eq!(
             config.cache_max_age().unwrap(),
             Some(std::time::Duration::from_secs(24 * 3_600))
@@ -737,7 +740,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
         assert_eq!(config.cache_max_age().unwrap(), None);
     }
 
@@ -753,7 +756,7 @@ mod test {
         .unwrap()
         .try_into()
         .unwrap();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
         assert_eq!(
             config.cache_max_size().unwrap(),
             Some(10 * 1024 * 1024 * 1024)
@@ -779,7 +782,7 @@ mod test {
         .unwrap();
         // `RootConfig::load` flattens the `global` key; mirror that here.
         turbo_json.resolve_global_config();
-        let config = turbo_json_to_config_options(&turbo_json).unwrap();
+        let config = resolved(&turbo_json);
         assert_eq!(
             config.cache_max_size().unwrap(),
             Some(5 * 1024 * 1024 * 1024)
