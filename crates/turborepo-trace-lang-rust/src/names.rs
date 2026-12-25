@@ -867,7 +867,7 @@ impl<'a> Scan<'a> {
                         {
                             out.cwd.push((i, self.line(t.start)))
                         }
-                        "parent" if called => out.steps.push((i, 1)),
+                        "parent" if called && !self.repeated_parent(i) => out.steps.push((i, 1)),
                         "pop" if called && !self.pops_a_collection(i) => out.steps.push((i, 1)),
                         "ancestors" if called => out.steps.push((i, MAX_UPS)),
                         "ParentDir" => out.steps.push((i, 1)),
@@ -905,7 +905,15 @@ impl<'a> Scan<'a> {
                         out.cwd.push((i, self.line(t.start)));
                     }
                     // A string that is only compared builds no path: `".." => …`.
-                    if value.len() <= MAX_STRING && !self.compared(i) {
+                    let text_test = group.is_some_and(|g| {
+                        g.open >= 2
+                            && self.punct(g.open - 2, b'.')
+                            && self.only_argument(i, g.open)
+                            && self
+                                .ident(g.open - 1)
+                                .is_some_and(|name| TEXT_TESTS.contains(&name))
+                    });
+                    if value.len() <= MAX_STRING && !self.compared(i) && !text_test {
                         let steps: u32 = words(&value).map(ups_of).sum();
                         if steps > 0 {
                             out.steps.push((i, steps));
@@ -954,6 +962,78 @@ impl<'a> Scan<'a> {
             || (i > 0 && self.punct(i - 1, b'|'))
             || equals(i + 1)
             || (i > 1 && equals(i - 2))
+    }
+
+    /// `p.parent()` borrows `p`. Reading the same parent twice in one
+    /// iteration over `&paths` cannot move the item two directories up.
+    /// Only recognize a plain shared iteration binding. Stop at a scope
+    /// boundary or a possible rebinding; chained calls still count separately.
+    fn repeated_parent(&self, i: usize) -> bool {
+        // `field: p.parent()` has a bare receiver; `obj.p` and `mod::p` do not.
+        let bare = |k: usize| {
+            k > 0
+                && !self.punct(k - 1, b'.')
+                && !(k > 1 && self.punct(k - 1, b':') && self.punct(k - 2, b':'))
+        };
+        if i < 3 || !self.punct(i - 1, b'.') || !bare(i - 2) {
+            return false;
+        }
+        let Some(item) = self.ident(i - 2) else {
+            return false;
+        };
+        let mut previous = false;
+        let mut binding = false;
+        let mut closed = 0;
+        // Bound the lookback just as for collection pops. Missing a repeat
+        // only widens the directory.
+        for k in (i.saturating_sub(256)..i - 2).rev() {
+            if self.punct(k, b'}') {
+                closed += 1;
+            }
+            if closed > 0 {
+                // A closed group may be a destructuring pattern, not a block.
+                if self.ident(k) == Some(item) {
+                    return false;
+                }
+                if self.punct(k, b'{') {
+                    closed -= 1;
+                }
+                continue;
+            }
+            if self.punct(k, b'!')
+                || self.punct(k, b'|')
+                || matches!(self.ident(k), Some("fn" | "for" | "match"))
+            {
+                return false;
+            }
+            if self.punct(k, b'{')
+                && k >= 5
+                && self.ident(k - 5) == Some("for")
+                && self.ident(k - 4) == Some(item)
+                && self.ident(k - 3) == Some("in")
+                && self.punct(k - 2, b'&')
+                && self.ident(k - 1).is_some()
+            {
+                return previous;
+            }
+            if self.punct(k, b'=') {
+                binding = true;
+            }
+            if self.punct(k, b';') {
+                binding = false;
+            }
+            if self.ident(k) == Some(item) {
+                if binding || self.declared(k) {
+                    return false;
+                }
+                previous |= bare(k)
+                    && self.punct(k + 1, b'.')
+                    && self.ident(k + 2) == Some("parent")
+                    && self.punct(k + 3, b'(')
+                    && self.punct(k + 4, b')');
+            }
+        }
+        false
     }
 
     /// Whether the `.pop()` at token `i` is called on a name that the code
@@ -2317,6 +2397,48 @@ fn f() {
 }
 "#;
         assert_eq!(shapes(src), ["fixtures/pnpm8.yaml", "data/input.txt"]);
+    }
+
+    #[test]
+    fn testing_a_prefix_does_not_climb() {
+        let src = r#"fn read(s: &str) {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/cases");
+            if s.starts_with("../") { inspect(root); }
+        }"#;
+        assert_eq!(anchored(src), ["../data/cases"]);
+        assert_eq!(
+            names(br#"fn f() { x.contains("../".to_owned() + tail); }"#, false).ups,
+            1
+        );
+    }
+
+    #[test]
+    fn repeated_parent_of_a_shared_item_is_one_step() {
+        let src = r#"fn read() {
+            let paths = list(Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/cases"));
+            for p in &paths {
+                let dir = p.parent().unwrap();
+                inspect(dir);
+                let first = Input { dir };
+                compare(first, Input { dir: p.parent().unwrap() });
+            }
+        }"#;
+        assert_eq!(anchored(src), ["../data"]);
+        for step in [
+            "let p = dir;",
+            "let (p, _) = (dir, 1);",
+            "let Input { dir: p } = Input { dir };",
+            "let p = p.parent().unwrap();",
+            "inspect(p.parent().unwrap().parent());",
+        ] {
+            let changed = src.replace("inspect(dir);", step);
+            assert!(
+                anchored(&changed)
+                    .iter()
+                    .any(|dir| matches!(dir.as_str(), ".." | "../..")),
+                "{step}"
+            );
+        }
     }
 
     #[test]

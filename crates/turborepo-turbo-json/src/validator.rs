@@ -42,6 +42,7 @@ const PACKAGE_VALIDATIONS: &[TurboJSONValidation] = &[
 /// - Root turbo.json: Cannot have task-level `extends`, can have `globalEnv`,
 ///   etc.
 /// - Package turbo.json: Must have `extends`, cannot use package task syntax
+#[derive(Clone)]
 pub struct Validator {}
 
 impl Validator {

@@ -30,7 +30,6 @@ use std::{
 };
 
 use chrono::{DateTime, Local};
-use shared_child::SharedChild;
 use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, instrument};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
@@ -1108,7 +1107,7 @@ fn spawn_pty_resize_listener(
 
 // Graph visualizer helper types and functions
 
-/// Implementation of `ChildSpawner` for graph visualizer using `SharedChild`.
+/// Implementation of `ChildSpawner` for graph visualizer using `SpawnedChild`.
 struct SharedChildSpawner;
 
 impl turborepo_engine::ChildSpawner for SharedChildSpawner {
@@ -1119,8 +1118,8 @@ impl turborepo_engine::ChildSpawner for SharedChildSpawner {
     }
 }
 
-/// Wrapper around `Arc<SharedChild>` to implement `ChildProcess` trait.
-struct SharedChildWrapper(Arc<SharedChild>);
+/// Wrapper around `SpawnedChild` to implement `ChildProcess` trait.
+struct SharedChildWrapper(turborepo_process::SpawnedChild);
 
 impl turborepo_engine::ChildProcess for SharedChildWrapper {
     fn take_stdin(&self) -> Option<Box<dyn Write + Send>> {

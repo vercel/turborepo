@@ -1437,16 +1437,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "914a755b7c2d4af2bdcff7ce1739e2db9a1b81a9b07123d8015786ae03c0980d"
 
 [[package]]
-name = "ctrlc"
-version = "3.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "672465ae37dc1bc6380a6547a8883d5dd397b0f1faaad4f265726cc7042a5345"
-dependencies = [
- "nix 0.28.0",
- "windows-sys 0.52.0",
-]
-
-[[package]]
 name = "darling"
 version = "0.20.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8677,7 +8667,6 @@ name = "turborepo-process"
 version = "0.1.0"
 dependencies = [
  "console 0.16.2",
- "ctrlc",
  "futures",
  "itertools 0.14.0",
  "libc",
@@ -8690,6 +8679,7 @@ dependencies = [
  "tracing",
  "tracing-test",
  "turbopath",
+ "turborepo-signals",
  "turborepo-stdio",
  "turborepo-task-id",
  "windows-sys 0.59.0",
@@ -8879,7 +8869,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "shared_child",
  "temp-env",
  "tempfile",
  "test-case",
@@ -8937,6 +8926,7 @@ dependencies = [
 name = "turborepo-run-cache"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "globwalk",
  "itertools 0.14.0",
  "serde_json",
@@ -8954,7 +8944,6 @@ dependencies = [
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-types",
- "turborepo-ui",
 ]
 
 [[package]]
@@ -9175,6 +9164,8 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "libc",
+ "serial_test",
+ "signal-hook-registry",
  "thiserror 2.0.18",
  "tokio",
 ]
@@ -9418,6 +9409,7 @@ dependencies = [
  "turborepo-trace-lockfile",
  "turborepo-trace-store",
  "turborepo-trace-tasks",
+ "turborepo-trace-testkit",
  "usage-rs",
  "xxhash-rust",
 ]
@@ -9467,6 +9459,7 @@ dependencies = [
  "turborepo-trace-lang-js",
  "turborepo-trace-lang-rust",
  "turborepo-trace-lockfile",
+ "turborepo-trace-testkit",
  "xxhash-rust",
 ]
 
@@ -9548,6 +9541,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "turborepo-trace-testkit",
 ]
 
 [[package]]
@@ -9578,6 +9572,7 @@ dependencies = [
  "turborepo-trace-lang-rust",
  "turborepo-trace-lockfile",
  "turborepo-trace-tasks",
+ "turborepo-trace-testkit",
  "xxhash-rust",
  "zstd",
 ]
@@ -9598,6 +9593,7 @@ dependencies = [
  "turborepo-trace-frameworks",
  "turborepo-trace-lang-js",
  "turborepo-trace-tasks",
+ "turborepo-trace-testkit",
  "xxhash-rust",
 ]
 
@@ -9712,12 +9708,7 @@ dependencies = [
 name = "turborepo-ui"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "console 0.16.2",
- "tempfile",
- "thiserror 2.0.18",
- "tracing",
- "turbopath",
  "turborepo-log",
  "turborepo-stdio",
  "turborepo-style",

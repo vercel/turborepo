@@ -3,14 +3,8 @@
 //! This package contains a number of strategies for discovering various things
 //! about a workspace. These traits come with a basic implementation and some
 //! adaptors that can be used to compose them together.
-//!
-//! This powers various intents such as 'query the daemon for this data, or
-//! fallback to local discovery if the daemon is not available'. Eventually,
-//! these strategies will implement some sort of monad-style composition so that
-//! we can track areas of run that are performing sub-optimally.
 
 use futures::StreamExt;
-use tokio::time::error::Elapsed;
 use tracing::Instrument;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 
@@ -424,80 +418,12 @@ impl PackageDiscovery for LocalPackageDiscovery {
     }
 }
 
-/// Attempts to run the `primary` strategy for an amount of time
-/// specified by `timeout` before falling back to `fallback`
-pub struct FallbackPackageDiscovery<P: PackageDiscovery + Send + Sync, F> {
-    primary: P,
-    fallback: F,
-    timeout: std::time::Duration,
-}
-
-impl<P: PackageDiscovery + Send + Sync, F: PackageDiscovery + Send + Sync>
-    FallbackPackageDiscovery<P, F>
-{
-    pub fn new(primary: P, fallback: F, timeout: std::time::Duration) -> Self {
-        Self {
-            primary,
-            fallback,
-            timeout,
-        }
-    }
-}
-
 impl<T: PackageDiscovery> PackageDiscoveryBuilder for T {
     type Output = T;
     type Error = std::convert::Infallible;
 
     fn build(self) -> Result<Self::Output, Self::Error> {
         Ok(self)
-    }
-}
-
-impl<A: PackageDiscovery + Send + Sync, B: PackageDiscovery + Send + Sync> PackageDiscovery
-    for FallbackPackageDiscovery<A, B>
-{
-    async fn discover_packages(&self) -> Result<DiscoveryResponse, Error> {
-        tracing::debug!("discovering packages using fallback strategy");
-
-        tracing::debug!("attempting primary strategy");
-        match tokio::time::timeout(self.timeout, self.primary.discover_packages()).await {
-            Ok(Ok(packages)) => Ok(packages),
-            Ok(Err(err1)) => {
-                tracing::debug!("primary strategy failed, attempting fallback strategy");
-                match self.fallback.discover_packages().await {
-                    Ok(packages) => Ok(packages),
-                    // if the backup is unavailable, return the original error
-                    Err(Error::Unavailable) => Err(err1),
-                    Err(err2) => Err(err2),
-                }
-            }
-            Err(_) => {
-                tracing::debug!("primary strategy timed out, attempting fallback strategy");
-                self.fallback.discover_packages().await
-            }
-        }
-    }
-
-    async fn discover_packages_blocking(&self) -> Result<DiscoveryResponse, Error> {
-        tracing::debug!("discovering packages using fallback strategy");
-
-        tracing::debug!("attempting primary strategy");
-        match tokio::time::timeout(self.timeout, self.primary.discover_packages_blocking()).await {
-            Ok(Ok(packages)) => Ok(packages),
-            Ok(Err(err1)) => {
-                tracing::debug!("primary strategy failed, attempting fallback strategy");
-                match self.fallback.discover_packages_blocking().await {
-                    Ok(packages) => Ok(packages),
-                    // if the backup is unavailable, return the original error
-                    Err(Error::Unavailable) => Err(err1),
-                    Err(err2) => Err(err2),
-                }
-            }
-            Err(Elapsed { .. }) => {
-                tracing::debug!("primary strategy timed out, attempting fallback strategy");
-                self.fallback.discover_packages_blocking().await
-            }
-        }
     }
 }
 
@@ -631,98 +557,6 @@ mod local_tests {
                 .to_string()
                 .contains("Found both turbo.json and turbo.jsonc")
         );
-    }
-}
-
-#[cfg(test)]
-mod fallback_tests {
-    use std::{
-        sync::atomic::{AtomicUsize, Ordering},
-        time::Duration,
-    };
-
-    use tokio::runtime::Runtime;
-
-    use super::*;
-
-    struct MockDiscovery {
-        should_fail: bool,
-        calls: AtomicUsize,
-    }
-
-    impl MockDiscovery {
-        fn new(should_fail: bool) -> Self {
-            Self {
-                should_fail,
-                calls: Default::default(),
-            }
-        }
-    }
-
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(&self) -> Result<DiscoveryResponse, Error> {
-            if self.should_fail {
-                Err(Error::Failed(Box::new(std::io::Error::other("mock error"))))
-            } else {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                // Simulate successful package discovery
-                Ok(DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
-                    workspaces: vec![],
-                })
-            }
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<crate::discovery::DiscoveryResponse, crate::discovery::Error> {
-            self.discover_packages().await
-        }
-    }
-
-    #[test]
-    fn test_fallback_on_primary_failure() {
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            let primary = MockDiscovery::new(true);
-            let fallback = MockDiscovery::new(false);
-
-            let mut discovery =
-                FallbackPackageDiscovery::new(primary, fallback, Duration::from_secs(5));
-
-            // Invoke the method under test
-            let result = discovery.discover_packages().await;
-
-            // Assert that the fallback was used and successful
-            assert!(result.is_ok());
-
-            // Assert that the fallback was used
-            assert_eq!(*discovery.primary.calls.get_mut(), 0);
-            assert_eq!(*discovery.fallback.calls.get_mut(), 1);
-        });
-    }
-
-    #[test]
-    fn test_fallback_on_primary_timeout() {
-        let rt = Runtime::new().unwrap();
-        rt.block_on(async {
-            let primary = MockDiscovery::new(false);
-            let fallback = MockDiscovery::new(false);
-
-            let mut discovery =
-                FallbackPackageDiscovery::new(primary, fallback, Duration::from_millis(1));
-
-            // Invoke the method under test
-            let result = discovery.discover_packages().await;
-
-            // Assert that the fallback was used and successful
-            assert!(result.is_ok());
-
-            // Assert that the fallback was used
-            assert_eq!(*discovery.primary.calls.get_mut(), 0);
-            assert_eq!(*discovery.fallback.calls.get_mut(), 1);
-        });
     }
 }
 

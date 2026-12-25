@@ -25,7 +25,6 @@ miette = { workspace = true }
 rayon = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json"] }
 serde = { workspace = true, features = ["derive"] }
-shared_child = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
 tracing = { workspace = true }

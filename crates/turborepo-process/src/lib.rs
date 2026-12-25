@@ -36,35 +36,30 @@ use turborepo_task_id::TaskId;
 
 pub use self::child::{Child, ChildExit, ChildStdin};
 
+/// A child process that owns this process's terminal while it runs.
+pub struct SpawnedChild {
+    child: Arc<shared_child::SharedChild>,
+    _foreground: turborepo_signals::ForegroundChild,
+}
+
+impl std::ops::Deref for SpawnedChild {
+    type Target = shared_child::SharedChild;
+
+    fn deref(&self) -> &Self::Target {
+        &self.child
+    }
+}
+
 /// Spawns a child in a way where SIGINT is correctly forwarded to the child.
-pub fn spawn_child(
-    mut command: std::process::Command,
-) -> io::Result<Arc<shared_child::SharedChild>> {
+pub fn spawn_child(mut command: std::process::Command) -> io::Result<SpawnedChild> {
+    let mut foreground = turborepo_signals::foreground_child()?;
     let shared_child = Arc::new(shared_child::SharedChild::spawn(&mut command)?);
+    foreground.set_child(shared_child.id())?;
 
-    #[cfg(not(target_os = "windows"))]
-    let handler_shared_child = shared_child.clone();
-
-    ctrlc::set_handler(move || {
-        // On Windows the child shares our console, so the OS delivers the
-        // CTRL_C_EVENT to it directly and it can run its own graceful
-        // shutdown. Killing the child here would race ahead of that
-        // shutdown and terminate it immediately, so this handler only
-        // swallows the event to keep this process alive long enough to
-        // collect the child's exit status.
-
-        // on unix, we should send a SIGTERM to the child
-        // so that go can gracefully shut down process groups
-        // SAFETY: we could pull in the nix crate to handle this
-        // 'safely' but nix::sys::signal::kill just calls libc::kill
-        #[cfg(not(target_os = "windows"))]
-        unsafe {
-            libc::kill(handler_shared_child.id() as i32, libc::SIGTERM);
-        }
+    Ok(SpawnedChild {
+        child: shared_child,
+        _foreground: foreground,
     })
-    .map_err(io::Error::other)?;
-
-    Ok(shared_child)
 }
 
 /// Hands this process off to `command` (`turbo exec`'s program, or the turbo
@@ -104,7 +99,7 @@ pub fn spawn_contained_child(mut command: std::process::Command) -> io::Result<C
 
     // The child shares our console, which delivers Ctrl+C to it directly.
     // Swallow the event so this process stays alive to report its status.
-    ctrlc::set_handler(|| {}).map_err(io::Error::other)?;
+    let mut foreground = turborepo_signals::foreground_child()?;
     let job = job_object::JobObject::new()
         .map_err(|err| debug!("failed to create a job object: {err}"))
         .ok();
@@ -112,6 +107,7 @@ pub fn spawn_contained_child(mut command: std::process::Command) -> io::Result<C
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     }
     let mut child = command.spawn()?;
+    foreground.set_child(child.id())?;
     let job = match job {
         Some(job) => match job.assign_suspended_process(child.as_raw_handle()) {
             Ok(joined) => joined.then_some(job),
@@ -124,7 +120,11 @@ pub fn spawn_contained_child(mut command: std::process::Command) -> io::Result<C
         },
         None => None,
     };
-    Ok(ContainedChild { child, job })
+    Ok(ContainedChild {
+        child,
+        job,
+        _foreground: foreground,
+    })
 }
 
 /// A program started by [`spawn_contained_child`].
@@ -132,6 +132,7 @@ pub fn spawn_contained_child(mut command: std::process::Command) -> io::Result<C
 pub struct ContainedChild {
     child: std::process::Child,
     job: Option<job_object::JobObject>,
+    _foreground: turborepo_signals::ForegroundChild,
 }
 
 #[cfg(windows)]
