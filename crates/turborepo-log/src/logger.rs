@@ -4,6 +4,7 @@ use std::{
 };
 
 use crate::{
+    TaskEvent,
     event::{Level, LogEvent, OutputChannel, Source, Value},
     sink::LogSink,
 };
@@ -62,6 +63,29 @@ impl Logger {
         for sink in &self.sinks {
             sink.task_output(task, channel, bytes);
         }
+    }
+
+    /// Dispatch a task lifecycle event to all registered sinks.
+    pub fn task_event(&self, event: &TaskEvent) {
+        for sink in &self.sinks {
+            sink.task_event(event);
+        }
+    }
+
+    /// Offer a task's stdin handle to the sinks.
+    ///
+    /// The first sink that takes the handle keeps it. Returns the handle when
+    /// no sink wanted it, so the caller holds it for the life of the task.
+    pub fn offer_stdin(
+        &self,
+        task: &str,
+        stdin: Box<dyn std::io::Write + Send>,
+    ) -> Option<Box<dyn std::io::Write + Send>> {
+        let mut stdin = stdin;
+        for sink in &self.sinks {
+            stdin = sink.offer_stdin(task, stdin)?;
+        }
+        Some(stdin)
     }
 
     /// Notify all sinks that a grouped task flush is starting.
@@ -348,10 +372,13 @@ pub fn error(source: Source, message: impl Into<String>) -> LogEventBuilder<'sta
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     use super::*;
-    use crate::{Subsystem, sinks::collector::CollectorSink};
+    use crate::{CacheResult, OutputLogs, Subsystem, TaskResult, sinks::collector::CollectorSink};
 
     #[test]
     fn logger_dispatches_to_sinks() {
@@ -554,5 +581,146 @@ mod tests {
         let logger = Logger::new(vec![]);
         let debug = format!("{logger:?}");
         assert!(debug.contains("sinks: 0"));
+    }
+
+    /// A sink that records task events and leaves `offer_stdin` to the
+    /// trait's default.
+    struct EventsOnly {
+        seen: Mutex<Vec<TaskEvent>>,
+    }
+
+    impl EventsOnly {
+        fn new() -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl LogSink for EventsOnly {
+        fn emit(&self, _event: &LogEvent) {}
+
+        fn task_event(&self, event: &TaskEvent) {
+            self.seen.lock().unwrap().push(event.clone());
+        }
+    }
+
+    /// Records whether the handle it was offered was dropped.
+    struct TrackedStdin {
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl std::io::Write for TrackedStdin {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for TrackedStdin {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn task_events_reach_every_sink_in_order() {
+        let first = Arc::new(EventsOnly::new());
+        let second = Arc::new(EventsOnly::new());
+        let logger = Logger::new(vec![Box::new(first.clone()), Box::new(second.clone())]);
+
+        let events = [
+            TaskEvent::Planned {
+                tasks: vec!["web#build".to_string()],
+            },
+            TaskEvent::Started {
+                task: "web#build".to_string(),
+                output_logs: OutputLogs::Full,
+            },
+            TaskEvent::CacheStatus {
+                task: "web#build".to_string(),
+                status: "cache miss, executing abc123".to_string(),
+                result: CacheResult::Miss,
+                output_logs: OutputLogs::Full,
+            },
+            TaskEvent::Finished {
+                task: "web#build".to_string(),
+                result: TaskResult::Success,
+            },
+        ];
+        for event in &events {
+            logger.task_event(event);
+        }
+
+        assert_eq!(*first.seen.lock().unwrap(), events);
+        assert_eq!(*second.seen.lock().unwrap(), events);
+    }
+
+    /// A sink that does not implement `offer_stdin` leaves the handle to the
+    /// caller. Dropping it would close an interactive task's input (#12393).
+    #[test]
+    fn offer_stdin_returns_the_handle_when_no_sink_wants_it() {
+        let logger = Logger::new(vec![Box::new(EventsOnly::new())]);
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let returned = logger.offer_stdin(
+            "web#dev",
+            Box::new(TrackedStdin {
+                dropped: dropped.clone(),
+            }),
+        );
+
+        assert!(returned.is_some(), "no sink took the handle");
+        assert!(!dropped.load(Ordering::SeqCst), "returned handle is alive");
+    }
+    #[test]
+    fn offer_stdin_stops_at_the_first_sink_that_takes_it() {
+        struct TakesStdin {
+            offered: AtomicUsize,
+        }
+
+        impl LogSink for TakesStdin {
+            fn emit(&self, _event: &LogEvent) {}
+
+            fn offer_stdin(
+                &self,
+                _task: &str,
+                _stdin: Box<dyn std::io::Write + Send>,
+            ) -> Option<Box<dyn std::io::Write + Send>> {
+                self.offered.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+        }
+
+        let taker = Arc::new(TakesStdin {
+            offered: AtomicUsize::new(0),
+        });
+        let later = Arc::new(TakesStdin {
+            offered: AtomicUsize::new(0),
+        });
+        let logger = Logger::new(vec![
+            Box::new(EventsOnly::new()),
+            Box::new(taker.clone()),
+            Box::new(later.clone()),
+        ]);
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let returned = logger.offer_stdin(
+            "web#dev",
+            Box::new(TrackedStdin {
+                dropped: dropped.clone(),
+            }),
+        );
+
+        assert!(returned.is_none(), "the taking sink kept the handle");
+        assert_eq!(taker.offered.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            later.offered.load(Ordering::SeqCst),
+            0,
+            "sinks after the taker never see the handle"
+        );
     }
 }

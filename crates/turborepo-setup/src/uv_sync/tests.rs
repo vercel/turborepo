@@ -1,8 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
-use std::os::unix::fs::PermissionsExt;
-
 use super::*;
+use crate::test_store::write_executable_script;
 
 const LOCK: &str = "version = 1\n";
 
@@ -22,12 +21,10 @@ impl Fixture {
     fn mock(&self, body: &str) {
         let uv = self.temp.path().join("uv");
         let record = self.temp.path().join("args");
-        fs::write(
+        write_executable_script(
             &uv,
-            format!("#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n", record.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&uv, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho \"$*\" >> '{}'\n{body}\n", record.display()),
+        );
     }
     fn root(&self) -> std::path::PathBuf {
         self.temp.path().join("repo")

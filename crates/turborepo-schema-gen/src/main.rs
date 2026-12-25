@@ -1126,6 +1126,13 @@ fn generate_setup_policy_interfaces() -> String {
   /** Setup policy for the Go toolchain. Requires `futureFlags.experimentalGoWorkspaces`. */
   go?: ToolchainSetupPolicy;
 
+  /**
+   * The registries that `turbo setup` asks where an additional tool comes
+   * from, in order. Without it, only `"aqua"` is asked. Leave `"aqua"` out to
+   * block it.
+   */
+  registries?: SetupRegistry[];
+
   /** Tools that no built-in adapter manages, keyed by tool ID. */
   additionalTools?: Record<string, AdditionalTool>;
 
@@ -1170,12 +1177,50 @@ export interface SetupMirrors {
   rust?: string;
 }
 
-export interface AdditionalTool {
+/**
+ * A registry that `turbo setup` asks where an additional tool comes from.
+ * `"aqua"` is the registry built into `turbo`. An object is a registry file
+ * in the repository.
+ */
+export type SetupRegistry = "aqua" | SetupRegistryDeclaration;
+
+export interface SetupRegistryDeclaration {
+  /**
+   * The name that `from` and `turbo.lock` use for this registry: a lowercase
+   * letter, then lowercase letters, digits, `-`, or `_`. It cannot be `aqua`.
+   */
+  name: string;
+
+  /**
+   * The registry file, as a path relative to the repository root that ends in
+   * `.yaml` or `.yml`.
+   */
+  path: string;
+}
+
+/**
+ * A tool that `turbo setup` installs. A string is the exact version of a tool
+ * that a registry knows by its tool ID.
+ */
+export type AdditionalTool = string | AdditionalToolDeclaration;
+
+export interface AdditionalToolDeclaration {
   /** The exact version of the tool. Ranges and channels are not allowed. */
   version: string;
 
-  /** Artifacts keyed by platform. Platforms without an artifact are unsupported. */
-  artifacts: Partial<Record<ArtifactPlatform, AdditionalToolArtifact>>;
+  /**
+   * The registry entry that provides the downloads, as a registry from
+   * `setup.registries`, `:`, and a package ID, such as `aqua:jj-vcs/jj`.
+   * Without `from` and `artifacts`, the registries are asked for the tool ID
+   * in order. Not allowed with `artifacts`.
+   */
+  from?: string;
+
+  /**
+   * Artifacts keyed by platform. Platforms without an artifact are
+   * unsupported. Not allowed with `from`.
+   */
+  artifacts?: Partial<Record<ArtifactPlatform, AdditionalToolArtifact>>;
 }
 
 export interface AdditionalToolArtifact {
@@ -1250,10 +1295,10 @@ fn write_output(content: &str, path: Option<&PathBuf>) -> Result<(), Box<dyn std
                 fs::create_dir_all(parent)?;
             }
             fs::write(path, content)?;
-            eprintln!("Wrote output to {}", path.display());
+            turborepo_stdio::stderrln!("Wrote output to {}", path.display());
         }
         None => {
-            std::io::stdout().write_all(content.as_bytes())?;
+            turborepo_stdio::stdout().write_all(content.as_bytes())?;
         }
     }
     Ok(())
@@ -1269,12 +1314,12 @@ fn verify_schema(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>> {
     let generated_value: serde_json::Value = serde_json::from_str(&generated)?;
 
     if existing_value == generated_value {
-        eprintln!("Schema verification passed: {}", path.display());
+        turborepo_stdio::stderrln!("Schema verification passed: {}", path.display());
         Ok(true)
     } else {
-        eprintln!("Schema verification FAILED: {}", path.display());
-        eprintln!("Generated schema differs from existing file.");
-        eprintln!(
+        turborepo_stdio::stderrln!("Schema verification FAILED: {}", path.display());
+        turborepo_stdio::stderrln!("Generated schema differs from existing file.");
+        turborepo_stdio::stderrln!(
             "Run `turbo-schema-gen schema -o {}` to update.",
             path.display()
         );
@@ -1289,12 +1334,12 @@ fn verify_typescript(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>>
 
     // Simple string comparison (could be smarter about whitespace)
     if existing.trim() == generated.trim() {
-        eprintln!("TypeScript verification passed: {}", path.display());
+        turborepo_stdio::stderrln!("TypeScript verification passed: {}", path.display());
         Ok(true)
     } else {
-        eprintln!("TypeScript verification FAILED: {}", path.display());
-        eprintln!("Generated types differ from existing file.");
-        eprintln!(
+        turborepo_stdio::stderrln!("TypeScript verification FAILED: {}", path.display());
+        turborepo_stdio::stderrln!("Generated types differ from existing file.");
+        turborepo_stdio::stderrln!(
             "Run `turbo-schema-gen typescript -o {}` to update.",
             path.display()
         );
@@ -1347,10 +1392,14 @@ mod cli_tests {
         let tools = &schema["definitions"]["ToolPolicy"]["enum"];
         assert_eq!(tools, &serde_json::json!(["managed", "skip"]));
         assert!(super::generate_typescript().contains("export interface ToolchainSetupPolicy {"));
-        let tool = &schema["definitions"]["AdditionalTool"];
+        let tool = &schema["definitions"]["AdditionalTool"]["anyOf"];
         assert_eq!(
-            tool["required"],
-            serde_json::json!(["artifacts", "version"])
+            tool[1]["$ref"], "#/definitions/AdditionalToolDeclaration",
+            "{tool}"
+        );
+        assert_eq!(
+            schema["definitions"]["AdditionalToolDeclaration"]["required"],
+            serde_json::json!(["version"])
         );
         assert_eq!(
             schema["definitions"]["AdditionalToolArtifact"]["required"],
@@ -1360,6 +1409,20 @@ mod cli_tests {
             super::generate_typescript()
                 .contains("additionalTools?: Record<string, AdditionalTool>;")
         );
+        let registry = &schema["definitions"]["SetupRegistry"]["anyOf"];
+        assert_eq!(
+            registry[1]["$ref"], "#/definitions/SetupRegistryDeclaration",
+            "{registry}"
+        );
+        assert_eq!(
+            schema["definitions"]["BuiltinRegistry"]["enum"],
+            serde_json::json!(["aqua"])
+        );
+        assert_eq!(
+            schema["definitions"]["SetupRegistryDeclaration"]["required"],
+            serde_json::json!(["name", "path"])
+        );
+        assert!(super::generate_typescript().contains("registries?: SetupRegistry[];"));
         assert!(super::generate_root_schema_interface().contains("setup?: SetupPolicy;"));
         assert!(!super::generate_workspace_schema_interface().contains("setup?"));
     }

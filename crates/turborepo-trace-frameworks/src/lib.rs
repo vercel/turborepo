@@ -9,8 +9,9 @@
 //! store and `affected` can treat them like any other edge, probe or
 //! membership.
 //!
-//! Adapters are compiled in, like languages ([`frameworks`]): [`jest::Jest`]
-//! and [`vitest::Vitest`].
+//! Adapters are compiled in, like languages ([`frameworks`]): [`jest::Jest`],
+//! [`vitest::Vitest`] and [`nodetest::NodeTest`] (the Node.js test runner,
+//! whose "config" is the `package.json` script that starts it).
 //!
 //! # Shape
 //!
@@ -45,7 +46,8 @@
 //!
 //! # File access
 //!
-//! Every adapter reads the filesystem through [`fsx`]. Inside [`fsx::with_fs`]
+//! Every adapter reads the filesystem through [`turborepo_trace_core::fsx`].
+//! Inside [`turborepo_trace_core::fsx::with_fs`]
 //! that is the tracer's shared dir cache, so the probes of config discovery
 //! (`jest.config.*` next to and above tests, `conftest.py` candidates, helper
 //! extension probing) and config reads are recorded like resolver probes.
@@ -56,9 +58,9 @@
 #[cfg(feature = "rust")]
 pub mod cargotest;
 pub mod common;
-pub mod fsx;
 #[cfg(feature = "go")]
 pub mod gotest;
+#[cfg(feature = "python")]
 pub mod iniconf;
 pub mod inputs;
 pub mod jest;
@@ -66,6 +68,7 @@ pub mod jsconfig;
 pub mod location;
 pub mod mocks;
 pub mod nextjs;
+pub mod nodetest;
 pub mod pattern;
 pub mod playwright;
 #[cfg(feature = "python")]
@@ -154,6 +157,7 @@ pub fn frameworks() -> &'static [&'static dyn Framework] {
     &[
         &jest::Jest,
         &vitest::Vitest,
+        &nodetest::NodeTest,
         #[cfg(feature = "rust")]
         &cargotest::CargoTest,
         #[cfg(feature = "go")]

@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 const STACK_SIZE: usize = 8 * 1024 * 1024;
 
 fn main() {

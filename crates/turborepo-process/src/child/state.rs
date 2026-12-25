@@ -5,6 +5,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, trace};
 
 use super::{ChildExit, ChildHandle, ShutdownStyle};
+use crate::PtySize;
 
 /// The structure that holds logic regarding interacting with the underlying
 /// child process
@@ -16,49 +17,49 @@ pub(super) struct ChildStateManager {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct ChildCommandChannel(pub(super) mpsc::Sender<ChildCommand>);
+pub(super) struct ChildCommandChannel(pub(super) mpsc::UnboundedSender<ChildCommand>);
 
 impl ChildCommandChannel {
-    pub(super) fn new() -> (Self, mpsc::Receiver<ChildCommand>) {
-        let (tx, rx) = mpsc::channel(1);
+    pub(super) fn new() -> (Self, mpsc::UnboundedReceiver<ChildCommand>) {
+        let (tx, rx) = mpsc::unbounded_channel();
         (ChildCommandChannel(tx), rx)
     }
 
-    pub async fn shutdown(
+    pub fn shutdown(
         &self,
         shutdown_style: ShutdownStyle,
     ) -> Result<(), mpsc::error::SendError<ChildCommand>> {
-        self.0.send(ChildCommand::Shutdown(shutdown_style)).await
+        self.0.send(ChildCommand::Shutdown(shutdown_style))
     }
 
-    pub async fn kill(&self) -> Result<(), mpsc::error::SendError<ChildCommand>> {
-        self.0.send(ChildCommand::Kill).await
+    pub fn kill(&self) -> Result<(), mpsc::error::SendError<ChildCommand>> {
+        self.0.send(ChildCommand::Kill)
+    }
+
+    pub fn resize(&self, size: PtySize) -> Result<(), mpsc::error::SendError<ChildCommand>> {
+        self.0.send(ChildCommand::Resize(size))
     }
 }
 
 pub(super) enum ChildCommand {
     Shutdown(ShutdownStyle),
     Kill,
+    Resize(PtySize),
 }
 
 impl ChildStateManager {
-    pub(super) async fn handle_child_command(
+    pub(super) async fn handle_shutdown(
         &self,
-        command: Option<ChildCommand>,
-        command_rx: &mut mpsc::Receiver<ChildCommand>,
+        shutdown_style: ShutdownStyle,
+        command_rx: &mut mpsc::UnboundedReceiver<ChildCommand>,
         child: &mut ChildHandle,
         controller: Option<Box<dyn PtyController + Send>>,
     ) {
-        let exit = match command.unwrap_or(ChildCommand::Shutdown(self.shutdown_style)) {
-            ChildCommand::Shutdown(shutdown_style) => {
-                debug!("stopping child process");
-                shutdown_style.process(child, command_rx).await
-            }
-            ChildCommand::Kill => {
-                debug!("killing child process");
-                ShutdownStyle::Kill.process(child, command_rx).await
-            }
-        };
+        match shutdown_style {
+            ShutdownStyle::Graceful(_) => debug!("stopping child process"),
+            ShutdownStyle::Kill => debug!("killing child process"),
+        }
+        let exit = shutdown_style.process(child, command_rx).await;
         // ignore the send error, failure means the channel is dropped
         trace!("sending child exit after shutdown");
         self.exit_tx.send(Some(exit)).ok();

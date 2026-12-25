@@ -41,13 +41,15 @@
 
 use crate::{
     NodeId,
-    audit::TASK_LANG,
     change::{Cause, ChangeSet},
     engine::Engine,
     set::NodeSet,
     view::GraphView,
     vocab::{EdgeFilter, RefFlags},
 };
+
+/// Language id of build-task nodes in the composed graph.
+pub const TASK_LANG: &str = "task";
 
 /// The traversal filter of task mode over `base`.
 pub fn filter(base: EdgeFilter) -> EdgeFilter {

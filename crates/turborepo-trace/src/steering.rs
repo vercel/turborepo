@@ -22,11 +22,8 @@
 //!   `.github/scripts/x.mjs`). A config input (a file whose contents a
 //!   resolution read) always names the file. Whole-package memberships and
 //!   scopes of application directories never count;
-//! - **tasks are terminal**: a task that references the file directly (its
-//!   definition, as a `gha:<workflow>#<job>` task and its workflow file, or a
-//!   declared input) or runs an affected file is reported when it is an entry,
-//!   and nothing flows on from it. Membership hubs are never entered, so a
-//!   task's whole-directory input does not see the file.
+//! - A task reading the file explicitly propagates to its dependents and
+//!   consumers of its outputs. Whole-directory membership hubs stay excluded.
 //!
 //! When every change is a steering file, the uncertainty floor
 //! (`--on-uncertain`) applies only to entries that reach an open uncertainty
@@ -211,6 +208,7 @@ pub fn workflow_seed_plan(
 ) -> SeedPlan {
     let mut plan = default_seed_plan(g, engine, st, change);
     plan.seeds.retain(|(n, _)| !g.is_task(*n));
+    plan.follow = Follow::FILES;
     plan
 }
 
@@ -286,7 +284,10 @@ pub fn default_seed_plan(
     });
     SeedPlan {
         seeds,
-        follow: Follow::FILES,
+        follow: Follow {
+            through_tasks: true,
+            ..Follow::FILES
+        },
     }
 }
 

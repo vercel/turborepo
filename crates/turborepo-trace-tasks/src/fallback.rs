@@ -113,7 +113,7 @@ pub(crate) fn settle(ws: &Workspace, pkg: &Package, lines: &[String], spec: &mut
         .entries
         .iter()
         .filter(|e| e.lang == EntryLang::Auto)
-        .filter_map(|e| turborepo_trace_frameworks::fsx::read_to_string(&e.path).ok())
+        .filter_map(|e| turborepo_trace_core::fsx::read_to_string(&e.path).ok())
         .filter(|s| s.len() <= MAX_SCRIPT)
         .collect();
     let root = ws.root.to_string_lossy();

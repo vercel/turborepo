@@ -177,9 +177,11 @@ impl Lockfile for NpmLockfile {
             return Err(Error::MissingWorkspace(workspace_path.to_string()));
         }
 
+        // AllDependencies will return a key to avoid choosing the incorrect transitive
+        // dep. Any other name is a package name, which must not match the key of a
+        // workspace whose directory has the same name.
+        let lockfile_key = name.contains("node_modules/").then(|| name.to_string());
         let possible_keys = [
-            // AllDependencies will return a key to avoid choosing the incorrect transitive dep
-            name.to_string(),
             // If we didn't find the entry just using name, then this is an initial call to
             // ResolvePackage based on information coming from internal packages'
             // package.json First we check if the workspace uses a nested version of
@@ -188,8 +190,9 @@ impl Lockfile for NpmLockfile {
             // Next we check for a top level version of the package
             format!("node_modules/{name}"),
         ];
-        possible_keys
+        lockfile_key
             .into_iter()
+            .chain(possible_keys)
             .filter_map(|key| {
                 self.packages.get(&key).map(|pkg| {
                     let version = pkg.version.clone().unwrap_or_default();
@@ -345,6 +348,18 @@ impl Lockfile for NpmLockfile {
         }
     }
 
+    fn artifact_identity(&self, package: &Package) -> Option<String> {
+        let entry = self.packages.get(&package.key)?;
+        let resolved = entry.resolved.as_deref().unwrap_or_default();
+        let integrity = entry.integrity.as_deref().unwrap_or_default();
+        if resolved.is_empty() && integrity.is_empty() {
+            return None;
+        }
+        // Opaque and length-prefixed: `resolved` is a URL that can itself contain
+        // any separator, and no pair may read back as a different pair.
+        Some(format!("{}:{resolved}{integrity}", resolved.len()))
+    }
+
     fn format_version(&self) -> Option<String> {
         Some(self.lockfile_version.to_string())
     }
@@ -444,6 +459,12 @@ impl NpmLockfile {
             // transitive closure, another workspace genuinely needs that
             // version — don't replace it.
             if requested.contains(hoisted_key.as_str()) {
+                continue;
+            }
+
+            // A link here belongs to a retained workspace, which its dependents
+            // resolve through this slot.
+            if pruned.get(&hoisted_key).is_some_and(|entry| entry.link) {
                 continue;
             }
 
@@ -779,6 +800,40 @@ impl NpmPackage {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn artifact_identity_tracks_the_tarball_and_its_integrity() {
+        let artifact = |resolved: &str, integrity: &str| {
+            let mut entry = serde_json::json!({"version": "1.0.0"});
+            if !resolved.is_empty() {
+                entry["resolved"] = resolved.into();
+            }
+            if !integrity.is_empty() {
+                entry["integrity"] = integrity.into();
+            }
+            let json = serde_json::json!({
+                "lockfileVersion": 3,
+                "packages": {"": {}, "node_modules/foo": entry}
+            });
+            let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+            let package = Package {
+                key: "node_modules/foo".into(),
+                version: "1.0.0".into(),
+            };
+            lockfile.artifact_identity(&package)
+        };
+
+        let tarball = "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz";
+        let original = artifact(tarball, "sha512-first");
+        assert!(original.is_some());
+        assert_eq!(original, artifact(tarball, "sha512-first"));
+        assert_ne!(original, artifact(tarball, "sha512-second"));
+        assert_ne!(
+            original,
+            artifact("https://example.com/foo-1.0.0.tgz", "sha512-first")
+        );
+        assert_eq!(artifact("", ""), None);
+    }
 
     #[test_case::test_case(serde_json::json!({"encoding": {"optional": true}}), false; "optional peer")]
     #[test_case::test_case(serde_json::json!({"encoding": {"optional": false}}), true; "required peer")]
@@ -1667,6 +1722,89 @@ mod test {
         assert!(
             !reparsed.packages.contains_key("packages/pruned-lib"),
             "pruned workspace entry was retained"
+        );
+    }
+
+    // A retained workspace can share its name with a registry package that
+    // another workspace nests. The hoisted slot then holds the workspace link,
+    // which rehoisting must not replace with the registry package.
+    #[test]
+    fn test_subgraph_rehoist_keeps_workspace_link() {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"workspaces": ["apps/*", "packages/*"]},
+                "apps/web": {
+                    "version": "1.0.0",
+                    "dependencies": {"bar": "*", "is-odd": "^1.0.0"}
+                },
+                "apps/web/node_modules/is-odd": {"version": "1.0.0"},
+                "packages/bar": {
+                    "version": "1.0.0",
+                    "dependencies": {"is-odd": "^9.0.0"}
+                },
+                "packages/is-odd": {"version": "9.0.0"},
+                "node_modules/bar": {"resolved": "packages/bar", "link": true},
+                "node_modules/is-odd": {"resolved": "packages/is-odd", "link": true},
+                "node_modules/web": {"resolved": "apps/web", "link": true}
+            }
+        });
+        let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let pruned = lockfile
+            .subgraph(
+                &[
+                    "apps/web".into(),
+                    "packages/bar".into(),
+                    "packages/is-odd".into(),
+                ],
+                &["apps/web/node_modules/is-odd".into()],
+            )
+            .unwrap();
+        let pruned = NpmLockfile::load(&pruned.encode().unwrap()).unwrap();
+
+        let link = &pruned.packages["node_modules/is-odd"];
+        assert!(link.link);
+        assert_eq!(link.resolved.as_deref(), Some("packages/is-odd"));
+        assert_eq!(
+            pruned.packages["apps/web/node_modules/is-odd"]
+                .version
+                .as_deref(),
+            Some("1.0.0")
+        );
+    }
+
+    // Workspaces are keyed by directory, so a top-level directory can share its
+    // name with a registry package that another workspace depends on.
+    #[test]
+    fn test_resolve_package_ignores_workspace_directory_with_same_name() {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"workspaces": ["web", "is-odd"]},
+                "web": {"version": "1.0.0", "dependencies": {"is-odd": "^3.0.0"}},
+                "is-odd": {"name": "@acme/is-odd", "version": "1.0.0"},
+                "node_modules/@acme/is-odd": {"resolved": "is-odd", "link": true},
+                "node_modules/web": {"resolved": "web", "link": true},
+                "node_modules/is-odd": {"version": "3.0.0"}
+            }
+        });
+        let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+        let expected = Some(Package {
+            key: "node_modules/is-odd".into(),
+            version: "3.0.0".into(),
+        });
+
+        assert_eq!(
+            lockfile.resolve_package("web", "is-odd", "^3.0.0").unwrap(),
+            expected
+        );
+        // Transitive dependencies are passed as lockfile keys.
+        assert_eq!(
+            lockfile
+                .resolve_package("web", "node_modules/is-odd", "3.0.0")
+                .unwrap(),
+            expected
         );
     }
 

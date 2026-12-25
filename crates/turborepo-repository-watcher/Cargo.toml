@@ -1,0 +1,33 @@
+[package]
+name = "turborepo-repository-watcher"
+version = "0.1.0"
+edition = { workspace = true }
+license = "MIT"
+description = "Repository state derived from file events for Turborepo"
+
+[package.metadata]
+concept = "Repository state derived from file events: changed packages, file hashes, and changed outputs."
+
+[lints]
+workspace = true
+
+[dependencies]
+futures = { workspace = true }
+globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
+notify = { workspace = true }
+radix_trie = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full", "time"] }
+tracing = { workspace = true }
+turbopath = { workspace = true }
+turborepo-config = { workspace = true }
+turborepo-filewatch = { path = "../turborepo-filewatch" }
+turborepo-repository = { workspace = true }
+turborepo-scm = { workspace = true }
+turborepo-turbo-json = { workspace = true }
+
+[dev-dependencies]
+ignore = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-test = { workspace = true }

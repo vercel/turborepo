@@ -247,8 +247,14 @@ impl FileSystem for CachedFs {
             )
         })?;
         Ok(match redirect_missing_bases(&self.fs, path, &text) {
-            Some(t) => t,
-            None => text,
+            Ok(Some(t)) => t,
+            Ok(None) => text,
+            // The rewrite stopped. oxc reports the config as unreadable; the
+            // tracer records that as a recoverable parse failure instead of
+            // spending unbounded time on the text.
+            Err(detail) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, detail));
+            }
         })
     }
 
@@ -320,7 +326,8 @@ pub const MISSING_BASE: &str = "/__turbotrace__/missing-tsconfig-base.json";
 
 /// Rewrites the `extends` entries of the tsconfig text `text` (at `path`) that
 /// name a package which is installed nowhere above the config: each becomes
-/// [`MISSING_BASE`]. `None` when nothing changes.
+/// [`MISSING_BASE`]. `Ok(None)` when nothing changes. `Err` when the rewrite
+/// budget is exceeded: a recoverable diagnostic, not a partial rewrite.
 ///
 /// Without this, one missing base (`"extends":
 /// "@tsconfig/node24/tsconfig.json"` in a checkout without `node_modules`)
@@ -336,32 +343,79 @@ pub const MISSING_BASE: &str = "/__turbotrace__/missing-tsconfig-base.json";
 /// Relative, absolute and `#import` bases are left alone (a missing one is a
 /// real error), and so is a bare specifier that names the package the config
 /// lies in (a self-reference: the nearest `package.json` has it as its name).
-pub fn redirect_missing_bases(fs: &DirCache, path: &Path, text: &str) -> Option<String> {
-    let dir = path.parent()?;
-    let spans = extends_strings(text)?;
-    let mut out: Option<String> = None;
-    // Back to front, so earlier spans stay valid.
-    for (start, end) in spans.into_iter().rev() {
-        let spec = &text[start + 1..end - 1];
-        if spec.is_empty() || spec.starts_with(['.', '/', '#']) || spec.contains('\\') {
-            continue;
-        }
-        let mut parts = spec.split('/');
-        let name = match (parts.next(), spec.starts_with('@')) {
-            (Some(scope), true) => match parts.next() {
-                Some(n) => format!("{scope}/{n}"),
-                None => continue,
-            },
-            (Some(n), false) => n.to_owned(),
-            (None, _) => continue,
-        };
-        if package_reachable(fs, dir, &name) {
-            continue;
-        }
-        let t = out.get_or_insert_with(|| text.to_owned());
-        t.replace_range(start + 1..end - 1, MISSING_BASE);
+///
+/// One forward pass: unchanged segments and replacements are appended to a new
+/// buffer. `Err` is a recoverable diagnostic when the text or the number of
+/// `extends` entries exceeds the budget (the caller must not keep rewriting).
+pub fn redirect_missing_bases(
+    fs: &DirCache,
+    path: &Path,
+    text: &str,
+) -> Result<Option<String>, &'static str> {
+    if text.len() > REDIRECT_BUDGET {
+        return Err("tsconfig rewrite exceeded the byte budget");
     }
-    out
+    let Some(dir) = path.parent() else {
+        return Ok(None);
+    };
+    let Some(spans) = extends_strings(text) else {
+        return Ok(None);
+    };
+    if spans.len() > REDIRECT_MAX_SPANS {
+        return Err("tsconfig rewrite exceeded the extends budget");
+    }
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    let mut changed = false;
+    let mut work = text.len();
+    for (start, end) in spans {
+        work = work.saturating_add(end.saturating_sub(start));
+        if work > REDIRECT_BUDGET {
+            return Err("tsconfig rewrite exceeded the byte budget");
+        }
+        if start < cursor || end > text.len() || start + 1 >= end {
+            continue;
+        }
+        let spec = &text[start + 1..end - 1];
+        if !missing_package_base(fs, dir, spec) {
+            continue;
+        }
+        if out.is_empty() {
+            out.reserve(text.len());
+        }
+        out.push_str(&text[cursor..start + 1]);
+        out.push_str(MISSING_BASE);
+        cursor = end - 1;
+        changed = true;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    out.push_str(&text[cursor..]);
+    Ok(Some(out))
+}
+
+/// Bytes of config text, plus the spans visited, a rewrite will scan.
+const REDIRECT_BUDGET: usize = 1 << 20;
+/// `extends` entries one config may name before the rewrite stops.
+const REDIRECT_MAX_SPANS: usize = 256;
+
+/// Whether `spec` is a bare package specifier that is installed nowhere above
+/// `dir` (and is not the package `dir` itself).
+fn missing_package_base(fs: &DirCache, dir: &Path, spec: &str) -> bool {
+    if spec.is_empty() || spec.starts_with(['.', '/', '#']) || spec.contains('\\') {
+        return false;
+    }
+    let mut parts = spec.split('/');
+    let name = match (parts.next(), spec.starts_with('@')) {
+        (Some(scope), true) => match parts.next() {
+            Some(n) => format!("{scope}/{n}"),
+            None => return false,
+        },
+        (Some(n), false) => n.to_owned(),
+        (None, _) => return false,
+    };
+    !package_reachable(fs, dir, &name)
 }
 
 /// Whether package `name` is installed in a `node_modules` at or above `dir`,
@@ -509,19 +563,18 @@ mod tests {
         let cache = DirCache::new();
         let at = r.join("app/tsconfig.json");
         let redirect = |text: &str| redirect_missing_bases(&cache, &at, text);
+        let rewritten = |text: &str| redirect(text).unwrap().unwrap();
         // A package that is installed nowhere: redirected, the rest of the text
         // untouched.
         assert_eq!(
-            redirect("{ // c\n \"extends\": \"@tsconfig/node24/tsconfig.json\", \"x\": 1 }")
-                .unwrap(),
+            rewritten("{ // c\n \"extends\": \"@tsconfig/node24/tsconfig.json\", \"x\": 1 }"),
             format!("{{ // c\n \"extends\": \"{MISSING_BASE}\", \"x\": 1 }}")
         );
         // Arrays: only the missing entries.
         assert_eq!(
-            redirect(
+            rewritten(
                 "{\"extends\": [\"./base.json\", \"missing-pkg\", \"@installed/base/x.json\"]}"
-            )
-            .unwrap(),
+            ),
             format!(
                 "{{\"extends\": [\"./base.json\", \"{MISSING_BASE}\", \
                  \"@installed/base/x.json\"]}}"
@@ -538,17 +591,19 @@ mod tests {
         ] {
             assert_eq!(
                 redirect(&format!("{{\"extends\": \"{keep}\"}}")),
-                None,
+                Ok(None),
                 "{keep}"
             );
         }
         // Only the top-level key counts, and strings that merely contain it don't.
         assert_eq!(
             redirect("{\"compilerOptions\": {\"extends\": \"missing-pkg\"}, \"a\": \"extends\"}"),
-            None
+            Ok(None)
         );
-        assert_eq!(redirect("{}"), None);
-        assert_eq!(redirect("not json \"extends"), None);
+        assert_eq!(redirect("{}"), Ok(None));
+        assert_eq!(redirect("not json \"extends"), Ok(None));
+        let huge = "x".repeat(REDIRECT_BUDGET + 1);
+        assert!(redirect(&huge).is_err());
 
         // Through the filesystem adapter, oxc sees the redirected text and the empty
         // base.

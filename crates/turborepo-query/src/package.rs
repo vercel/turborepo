@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeSet, HashMap},
-    fmt,
-    sync::Arc,
-};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use async_graphql::Object;
 use itertools::Itertools;
@@ -28,7 +24,7 @@ impl fmt::Debug for Package {
 
 impl Package {
     pub fn new(run: Arc<dyn QueryRun>, name: PackageName) -> Result<Self, Error> {
-        run.repo_context()
+        run.workspace()
             .pkg_dep_graph()
             .package_view(&name)
             .ok_or_else(|| Error::PackageNotFound(name.clone()))?;
@@ -37,7 +33,7 @@ impl Package {
     }
 
     pub fn for_task(run: Arc<dyn QueryRun>, name: PackageName) -> Result<Self, Error> {
-        run.repo_context()
+        run.workspace()
             .pkg_dep_graph()
             .package_task_context(&name)
             .ok_or_else(|| Error::PackageNotFound(name.clone()))?;
@@ -84,31 +80,29 @@ impl Package {
             .count()
     }
 
-    pub fn get_tasks(&self) -> HashMap<String, Spanned<String>> {
+    /// The script of a single task. Clones that one script rather than the
+    /// workspace's whole script table, so representing many tasks stays cheap.
+    pub fn get_script(&self, task: &str) -> Option<Spanned<String>> {
         self.run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
-            .package_task_context(&self.name)
-            .map(|context| {
-                context
-                    .native_tasks()
-                    .tasks()
-                    .iter()
-                    .filter_map(|task| {
-                        task.script()
-                            .cloned()
-                            .map(|script| (task.name().to_string(), script))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+            .package_task_context(&self.name)?
+            .native_tasks()
+            .get(task)?
+            .script()
+            .cloned()
     }
 
     pub fn get_task_names(&self) -> BTreeSet<String> {
         // Resolved graph entries include scriptless configured tasks. Keep
         // native scripts too, even when they are not configured in the graph.
-        self.get_tasks()
-            .into_keys()
+        self.run
+            .workspace()
+            .pkg_dep_graph()
+            .package_task_context(&self.name)
+            .map(|context| context.native_tasks().script_names())
+            .unwrap_or_default()
+            .into_iter()
             .chain(
                 self.run
                     .task_ids_for_package(self.name.as_str())
@@ -120,7 +114,7 @@ impl Package {
 
     pub fn direct_dependents_count(&self) -> usize {
         self.run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .immediate_ancestors(&PackageNode::Workspace(self.name.clone()))
             .map_or(0, |packages| self.count_nodes(packages))
@@ -128,7 +122,7 @@ impl Package {
 
     pub fn direct_dependencies_count(&self) -> usize {
         self.run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .immediate_dependencies(&PackageNode::Workspace(self.name.clone()))
             .map_or(0, |packages| self.count_nodes(packages))
@@ -136,7 +130,7 @@ impl Package {
 
     pub fn indirect_dependents_count(&self) -> usize {
         let node: PackageNode = PackageNode::Workspace(self.name.clone());
-        let graph = self.run.repo_context().pkg_dep_graph();
+        let graph = self.run.workspace().pkg_dep_graph();
         let immediate = graph.immediate_ancestors(&node);
         self.count_nodes(graph.ancestors(&node).into_iter().filter(|package| {
             immediate
@@ -147,7 +141,7 @@ impl Package {
 
     pub fn indirect_dependencies_count(&self) -> usize {
         let node: PackageNode = PackageNode::Workspace(self.name.clone());
-        let graph = self.run.repo_context().pkg_dep_graph();
+        let graph = self.run.workspace().pkg_dep_graph();
         let immediate = graph.immediate_dependencies(&node);
         self.count_nodes(graph.dependencies(&node).into_iter().filter(|package| {
             immediate
@@ -159,7 +153,7 @@ impl Package {
     pub fn all_dependents_count(&self) -> usize {
         self.count_nodes(
             self.run
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .ancestors(&PackageNode::Workspace(self.name.clone())),
         )
@@ -168,7 +162,7 @@ impl Package {
     pub fn all_dependencies_count(&self) -> usize {
         self.count_nodes(
             self.run
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .dependencies(&PackageNode::Workspace(self.name.clone())),
         )
@@ -191,7 +185,7 @@ impl Package {
     async fn path(&self) -> Result<String, Error> {
         Ok(self
             .run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .package_task_context(&self.name)
             .ok_or_else(|| Error::PackageNotFound(self.name.clone()))?
@@ -205,7 +199,7 @@ impl Package {
         let node: PackageNode = PackageNode::Workspace(self.name.clone());
         Ok(self.collect_nodes(
             self.run
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .immediate_ancestors(&node)
                 .into_iter()
@@ -218,7 +212,7 @@ impl Package {
         let node: PackageNode = PackageNode::Workspace(self.name.clone());
         Ok(self.collect_nodes(
             self.run
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .immediate_dependencies(&node)
                 .into_iter()
@@ -228,12 +222,12 @@ impl Package {
 
     async fn all_dependents(&self) -> Result<Array<Package>, Error> {
         let node: PackageNode = PackageNode::Workspace(self.name.clone());
-        Ok(self.collect_nodes(self.run.repo_context().pkg_dep_graph().ancestors(&node)))
+        Ok(self.collect_nodes(self.run.workspace().pkg_dep_graph().ancestors(&node)))
     }
 
     async fn all_dependencies(&self) -> Result<Array<Package>, Error> {
         let node: PackageNode = PackageNode::Workspace(self.name.clone());
-        Ok(self.collect_nodes(self.run.repo_context().pkg_dep_graph().dependencies(&node)))
+        Ok(self.collect_nodes(self.run.workspace().pkg_dep_graph().dependencies(&node)))
     }
 
     /// The downstream packages that depend on this package, indirectly
@@ -241,14 +235,14 @@ impl Package {
         let node: PackageNode = PackageNode::Workspace(self.name.clone());
         let immediate_dependents = self
             .run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .immediate_ancestors(&node)
             .ok_or_else(|| Error::PackageNotFound(self.name.clone()))?;
 
         Ok(self.collect_nodes(
             self.run
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .ancestors(&node)
                 .into_iter()
@@ -261,14 +255,14 @@ impl Package {
         let node: PackageNode = PackageNode::Workspace(self.name.clone());
         let immediate_dependencies = self
             .run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .immediate_dependencies(&node)
             .ok_or_else(|| Error::PackageNotFound(self.name.clone()))?;
 
         Ok(self.collect_nodes(
             self.run
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .dependencies(&node)
                 .into_iter()
@@ -277,13 +271,12 @@ impl Package {
     }
 
     async fn tasks(&self, filter: Option<TaskPredicate>) -> Array<RepositoryTask> {
-        let scripts = self.get_tasks();
         self.get_task_names()
             .into_iter()
             .map(|name| RepositoryTask {
-                script: scripts.get(&name).cloned(),
                 name,
                 package: self.clone(),
+                path_ids: None,
             })
             .filter(|task| {
                 filter

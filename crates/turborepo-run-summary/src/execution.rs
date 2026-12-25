@@ -4,8 +4,8 @@ use chrono::{DateTime, Local};
 use serde::Serialize;
 use tokio::sync::mpsc;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
+use turborepo_style::{BOLD, BOLD_GREEN, BOLD_RED, ColorConfig, color};
 use turborepo_task_id::TaskId;
-use turborepo_ui::{BOLD, BOLD_GREEN, BOLD_RED, ColorConfig, MAGENTA, color};
 
 use crate::{TurboDuration, task::TaskExecutionSummary};
 
@@ -79,10 +79,7 @@ impl<'a> ExecutionSummary<'a> {
         failed_tasks: Vec<&T>,
     ) {
         let maybe_full_turbo = if self.cached == self.attempted && self.attempted > 0 {
-            match std::env::var("TERM_PROGRAM").as_deref() {
-                Ok("Apple_Terminal") => color!(ui, MAGENTA, ">>> FULL TURBO").to_string(),
-                _ => ui.rainbow(">>> FULL TURBO").to_string(),
-            }
+            ui.rainbow(">>> FULL TURBO").to_string()
         } else {
             String::new()
         };

@@ -1,6 +1,6 @@
 import { input, select } from "@inquirer/prompts";
 import picocolors from "picocolors";
-import { getAvailablePackageManagers } from "@turbo/utils";
+import { getAvailablePackageManagers } from "@turbo/utils/managers";
 import type { PackageManager } from "../../types";
 import { Logger } from "../../logger";
 import { directoryInfo } from "../../utils";
@@ -83,6 +83,7 @@ export async function convertCommand(
         { pm: "pnpm", label: "pnpm" },
         { pm: "yarn", label: "yarn" },
         { pm: "bun", label: "bun" },
+        { pm: "vlt", label: "vlt" },
         { pm: "nub", label: "nub" }
       ].map(({ pm, label }) => ({
         name: label,

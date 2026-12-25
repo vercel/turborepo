@@ -29,13 +29,13 @@ fn package_inputs_hashes(
 
 fn task_hasher_for_inputs<'a>(
     repo_root: &'a AbsoluteSystemPathBuf,
-    run_opts: &'a TestRunOpts,
+    config: HashConfig,
     env: &'a EnvironmentVariableMap,
     package_inputs: PackageInputsHashes,
-) -> TaskHasher<'a, TestRunOpts> {
+) -> TaskHasher<'a> {
     TaskHasher::new(
         package_inputs,
-        run_opts,
+        config,
         env,
         &crate::global_hash::TEST_GLOBAL_HASHES,
         repo_root,
@@ -50,13 +50,10 @@ fn eager_task_hash(
     task_id: &TaskId<'static>,
     definition: &TaskDefinition,
 ) -> String {
-    let run_opts = TestRunOpts {
-        single_package: true,
-    };
     let env = EnvironmentVariableMap::default();
     let hasher = task_hasher_for_inputs(
         repo_root,
-        &run_opts,
+        test_hash_config(true),
         &env,
         package_inputs_hashes(repo_root, graph, task_id, definition),
     );
@@ -65,12 +62,12 @@ fn eager_task_hash(
         .calculate_task_hash(
             task_id,
             definition,
-            EnvMode::Strict,
             &graph.package_task_context(&package).unwrap(),
             &[],
             PackageTaskEventBuilder::new(task_id.package(), task_id.task()),
         )
         .unwrap()
+        .hash
 }
 
 fn deferred_task_hash(
@@ -79,13 +76,10 @@ fn deferred_task_hash(
     task_id: &TaskId<'static>,
     definition: &TaskDefinition,
 ) -> String {
-    let run_opts = TestRunOpts {
-        single_package: true,
-    };
     let env = EnvironmentVariableMap::default();
     let hasher = task_hasher_for_inputs(
         repo_root,
-        &run_opts,
+        test_hash_config(true),
         &env,
         package_inputs_hashes(repo_root, graph, task_id, definition),
     );
@@ -95,7 +89,6 @@ fn deferred_task_hash(
             TaskHashRequest {
                 task_id,
                 task_definition: definition,
-                task_env_mode: EnvMode::Strict,
                 package_context: &graph.package_task_context(&package).unwrap(),
                 dependency_set: &[],
                 telemetry: PackageTaskEventBuilder::new(task_id.package(), task_id.task()),
@@ -109,6 +102,7 @@ fn deferred_task_hash(
             },
         )
         .unwrap()
+        .hash
 }
 
 fn write_app_file(repo_root: &AbsoluteSystemPathBuf, path: &str, contents: &str) {

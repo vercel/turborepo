@@ -1,6 +1,10 @@
 //! The format-neutral lockfile model and its query API.
 
-use std::{collections::BTreeMap, fmt, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
 use bitflags::bitflags;
 use fixedbitset::FixedBitSet;
@@ -252,9 +256,9 @@ pub struct Lockfile {
     packages: Vec<LockedPackage>,
     importers: Vec<Importer>,
     meta: LockfileMeta,
-    /// Yarn descriptors (`name@range`) → package id, for resolving manifest
-    /// ranges.
-    descriptors: BTreeMap<String, String>,
+    /// Yarn descriptors (`name@range`) → package id. The id is shared across
+    /// every descriptor that names the same resolution.
+    descriptors: BTreeMap<String, Arc<str>>,
     graph: Graph,
 }
 
@@ -326,38 +330,12 @@ impl Lockfile {
         meta: LockfileMeta,
     ) -> Self {
         for p in &mut packages {
-            normalize_edges(&mut p.dependencies);
             p.platform.os.sort();
             p.platform.cpu.sort();
             p.platform.libc.sort();
         }
-        packages.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| cmp_package(a, b)));
-        packages.dedup_by(|later, first| {
-            if later.id != first.id {
-                return false;
-            }
-            // Same id seen twice (yarn classic merges): union edges and flags.
-            first.dependencies.append(&mut later.dependencies);
-            normalize_edges(&mut first.dependencies);
-            first.flags &= later.flags;
-            true
-        });
-        for i in &mut importers {
-            i.path = normalize_importer_path(&i.path);
-            normalize_edges(&mut i.dependencies);
-        }
-        importers.sort_by(|a, b| a.path.cmp(&b.path));
-        importers.dedup_by(|later, first| {
-            if later.path != first.path {
-                return false;
-            }
-            first.dependencies.append(&mut later.dependencies);
-            normalize_edges(&mut first.dependencies);
-            if first.name.is_none() {
-                first.name = later.name.take();
-            }
-            true
-        });
+        merge_same_id(&mut packages);
+        merge_same_importer(&mut importers);
         let mut lock = Self {
             format,
             version: version.into(),
@@ -371,7 +349,7 @@ impl Lockfile {
         lock
     }
 
-    pub(crate) fn set_descriptors(&mut self, descriptors: BTreeMap<String, String>) {
+    pub(crate) fn set_descriptors(&mut self, descriptors: BTreeMap<String, Arc<str>>) {
         self.descriptors = descriptors;
     }
 
@@ -728,6 +706,62 @@ fn cmp_package(a: &LockedPackage, b: &LockedPackage) -> std::cmp::Ordering {
     ))
 }
 
+/// Unions every run of the same package id, then normalizes that group's edges
+/// once. Normalizing after each duplicate is quadratic in the group size.
+fn merge_same_id(packages: &mut Vec<LockedPackage>) {
+    if packages.is_empty() {
+        return;
+    }
+    packages.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| cmp_package(a, b)));
+    let mut w = 0;
+    for r in 1..packages.len() {
+        if packages[r].id == packages[w].id {
+            let later_flags = packages[r].flags;
+            let later = std::mem::take(&mut packages[r].dependencies);
+            packages[w].dependencies.extend(later);
+            packages[w].flags &= later_flags;
+        } else {
+            normalize_edges(&mut packages[w].dependencies);
+            w += 1;
+            if w != r {
+                packages.swap(w, r);
+            }
+        }
+    }
+    normalize_edges(&mut packages[w].dependencies);
+    packages.truncate(w + 1);
+}
+
+/// Same as [`merge_same_id`] for importer paths.
+fn merge_same_importer(importers: &mut Vec<Importer>) {
+    for i in importers.iter_mut() {
+        i.path = normalize_importer_path(&i.path);
+    }
+    if importers.is_empty() {
+        return;
+    }
+    importers.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut w = 0;
+    for r in 1..importers.len() {
+        if importers[r].path == importers[w].path {
+            let later_name = importers[r].name.take();
+            let later = std::mem::take(&mut importers[r].dependencies);
+            importers[w].dependencies.extend(later);
+            if importers[w].name.is_none() {
+                importers[w].name = later_name;
+            }
+        } else {
+            normalize_edges(&mut importers[w].dependencies);
+            w += 1;
+            if w != r {
+                importers.swap(w, r);
+            }
+        }
+    }
+    normalize_edges(&mut importers[w].dependencies);
+    importers.truncate(w + 1);
+}
+
 pub(crate) fn normalize_edges(edges: &mut Vec<DepEdge>) {
     edges.sort();
     edges.dedup_by(|a, b| a.name == b.name && a.kind == b.kind && a.target == b.target);
@@ -796,5 +830,45 @@ mod tests {
             "packages/x"
         );
         assert_eq!(join_importer_path(".", "../outside"), "../outside");
+    }
+
+    #[test]
+    fn duplicate_ids_union_edges_once() {
+        let mut pkgs = Vec::new();
+        for i in 0..32 {
+            let mut p = LockedPackage::new("same", "same", "1.0.0");
+            p.dependencies.push(DepEdge {
+                name: format!("d{i}"),
+                kind: DepKind::Prod,
+                target: Target::Unresolved(format!("{i}")),
+                specifier: None,
+            });
+            pkgs.push(p);
+        }
+        let mut importers = Vec::new();
+        for i in 0..8 {
+            importers.push(Importer {
+                path: ".".into(),
+                name: (i == 3).then(|| "root".into()),
+                dependencies: vec![DepEdge {
+                    name: format!("i{i}"),
+                    kind: DepKind::Dev,
+                    target: Target::Unresolved("x".into()),
+                    specifier: None,
+                }],
+            });
+        }
+        let lock = Lockfile::from_parts(
+            LockfileFormat::Npm,
+            "3",
+            pkgs,
+            importers,
+            LockfileMeta::default(),
+        );
+        assert_eq!(lock.packages().len(), 1);
+        assert_eq!(lock.packages()[0].dependencies.len(), 32);
+        assert_eq!(lock.importers().len(), 1);
+        assert_eq!(lock.importers()[0].dependencies.len(), 8);
+        assert_eq!(lock.importers()[0].name.as_deref(), Some("root"));
     }
 }

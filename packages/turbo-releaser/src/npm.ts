@@ -4,9 +4,9 @@ import { readFile } from "node:fs/promises";
 import { setTimeout } from "node:timers/promises";
 
 const PROVENANCE_ERROR = /TLOG_CREATE_ENTRY_ERROR|error creating tlog entry/;
-const NOT_FOUND_ERROR = /\bcode E404\b/;
-const NPM_OUTPUT_BUFFER_BYTES = 50 * 1024 * 1024;
-const NPM_REGISTRY = "https://registry.npmjs.org";
+export const NOT_FOUND_ERROR = /\bcode E404\b/;
+export const NPM_OUTPUT_BUFFER_BYTES = 50 * 1024 * 1024;
+export const NPM_REGISTRY = "https://registry.npmjs.org";
 const SUPPORTED_INTEGRITY_ALGORITHMS = ["sha512", "sha384", "sha256"] as const;
 
 interface SpawnResult {
@@ -16,12 +16,17 @@ interface SpawnResult {
   error?: Error;
 }
 
+export type NpmSpawn = (
+  command: string,
+  args: Array<string>,
+  options: { encoding: "utf8"; maxBuffer: number }
+) => SpawnResult;
+
+export const spawnNpm: NpmSpawn = (command, args, options) =>
+  spawnSync(command, args, options);
+
 interface PublishDependencies {
-  spawn: (
-    command: string,
-    args: Array<string>,
-    options: { encoding: "utf8"; maxBuffer: number }
-  ) => SpawnResult;
+  spawn: NpmSpawn;
   wait: (milliseconds: number) => Promise<unknown>;
 }
 
@@ -30,7 +35,7 @@ type RegistryPackage =
   | { status: "published"; integrity: string; tagVersion: string };
 
 const defaultDependencies: PublishDependencies = {
-  spawn: (command, args, options) => spawnSync(command, args, options),
+  spawn: spawnNpm,
   wait: setTimeout
 };
 

@@ -4,16 +4,18 @@ use camino::Utf8PathBuf;
 use insta::assert_snapshot;
 use itertools::Itertools;
 use pretty_assertions::assert_eq;
-use turborepo_run_opts::{ExecutionSelector, RunSelector};
-use turborepo_types::{ContinueMode, DryRunMode, LogOrder, LogPrefix, OutputLogsMode};
+use turborepo_run::opts::RunInvocation;
+use turborepo_types::{ContinueMode, DryRunMode, EnvMode, LogOrder, LogPrefix, OutputLogsMode};
 
-use crate::cli::{
-    ContinueModeArg, DryRunModeArg, EnvModeArg, ExecutionArgs, GenerateCommand,
-    GeneratorCustomArgs, GraphOutput, LogOrderArg, LogPrefixArg, NonEmptyPath, OutputLogsModeArg,
-    PrintEnv, RunArgs, should_maintain_agent_guidance,
+use crate::{
+    cli::{
+        ExecutionArgs, GenerateCommand, GeneratorCustomArgs, GraphOutput, NonEmptyPath, PrintEnv,
+        RunArgs, should_maintain_agent_guidance,
+    },
+    invocation::Invocation,
 };
 
-fn parse_args<I, S>(args: I) -> Result<Args, String>
+fn parse_args<I, S>(args: I) -> Result<Args, super::ParseError>
 where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
@@ -38,24 +40,63 @@ fn get_subcommand(name: &str) -> &'static usage::Command<'static> {
 }
 
 #[test]
-fn selectors_convert_run_command_arguments() {
+fn log_order_flag_is_case_insensitive_and_rejects_unknown_values() {
+    let args = parse_args(["turbo", "run", "build", "--log-order", "StReAm"]).unwrap();
+    assert_eq!(
+        args.execution_args().unwrap().log_order,
+        Some(LogOrder::Stream)
+    );
+    assert_matches!(
+        parse_args(["turbo", "run", "build", "--log-order", "sideways"]),
+        Err(err) if err.to_string().contains("invalid log order: sideways")
+    );
+}
+
+#[test]
+fn ui_flag_accepts_every_shared_ui_mode() {
+    let args = parse_args([
+        "turbo",
+        "--ui",
+        "stream-with-experimental-timestamps",
+        "run",
+        "build",
+    ])
+    .unwrap();
+    assert_eq!(args.ui, Some(turborepo_types::UIMode::StreamWithTimestamps));
+}
+
+#[test]
+fn default_run_invocation_matches_default_arguments() {
+    let args = Args {
+        command: Some(Command::Run {
+            run_args: RunArgs::default(),
+            execution_args: ExecutionArgs::default(),
+        }),
+        ..Default::default()
+    };
+
+    assert_eq!(args.run_invocation(), RunInvocation::default());
+}
+
+#[test]
+fn run_invocation_converts_run_command_arguments() {
     let run_args = RunArgs {
         graph: Some(GraphOutput("graph.svg".into())),
         parallel: true,
         profile: Some("profile.json".into()),
-        dry_run: Some(DryRunModeArg::Json),
+        dry_run: Some(DryRunMode::Json),
         no_cache: true,
         cache_workers: 20,
         ..Default::default()
     };
     let execution_args = ExecutionArgs {
-        output_logs: Some(OutputLogsModeArg::ErrorsOnly),
-        log_prefix: LogPrefixArg::None,
+        output_logs: Some(OutputLogsMode::ErrorsOnly),
+        log_prefix: LogPrefix::None,
         json: true,
         log_file: Some(Some("turbo.log".into())),
         tasks: vec!["build".into()],
         framework_inference: Some(false),
-        continue_execution: ContinueModeArg::Always,
+        continue_execution: ContinueMode::Always,
         pass_through_args: vec!["--watch".into()],
         only: true,
         single_package: true,
@@ -74,79 +115,70 @@ fn selectors_convert_run_command_arguments() {
     };
 
     assert_eq!(
-        args.selectors(),
-        (
-            RunSelector {
-                graph: Some("graph.svg".into()),
-                parallel: true,
-                profile: Some("profile.json".into()),
-                dry_run: Some(DryRunMode::Json),
-                no_cache: true,
-                cache_workers: 20,
-            },
-            ExecutionSelector {
-                output_logs: Some(OutputLogsMode::ErrorsOnly),
-                log_prefix: LogPrefix::None,
-                json: true,
-                log_file: Some(Some("turbo.log".into())),
-                tasks: vec!["build".into()],
-                framework_inference: Some(false),
-                continue_execution: ContinueMode::Always,
-                pass_through_args: vec!["--watch".into()],
-                only: true,
-                single_package: true,
-                affected: true,
-                global_deps: vec![".env".into()],
-                pkg_inference_root: Some("apps/web".into()),
-                filter: vec!["web".into()],
-            },
-        )
+        args.run_invocation(),
+        RunInvocation {
+            graph: Some("graph.svg".into()),
+            parallel: true,
+            dry_run: Some(DryRunMode::Json),
+            no_cache: true,
+            cache_workers: 20,
+            output_logs: Some(OutputLogsMode::ErrorsOnly),
+            log_prefix: LogPrefix::None,
+            json: true,
+            log_file: Some(Some("turbo.log".into())),
+            tasks: vec!["build".into()],
+            framework_inference: Some(false),
+            continue_execution: ContinueMode::Always,
+            pass_through_args: vec!["--watch".into()],
+            only: true,
+            single_package: true,
+            affected: true,
+            global_deps: vec![".env".into()],
+            pkg_inference_root: Some("apps/web".into()),
+            filter: vec!["web".into()],
+        }
     );
 }
 
 #[test]
-fn selectors_normalize_watch_command() {
+fn run_invocation_normalizes_watch_command() {
     let args = parse_args(["turbo", "watch", "build", "--filter", "web"]).unwrap();
 
     assert_eq!(
-        args.selectors(),
-        (
-            RunSelector::default(),
-            ExecutionSelector {
-                tasks: vec!["build".into()],
-                framework_inference: Some(true),
-                filter: vec!["web".into()],
-                ..Default::default()
-            }
-        )
+        args.run_invocation(),
+        RunInvocation {
+            tasks: vec!["build".into()],
+            framework_inference: Some(true),
+            filter: vec!["web".into()],
+            ..Default::default()
+        }
     );
 }
 
 #[test_case::test_case(&["turbo", "ls", "--affected", "--filter", "web"] ; "ls")]
 #[test_case::test_case(&["turbo", "boundaries", "--filter", "web"] ; "boundaries")]
 #[test_case::test_case(&["turbo", "query", "ls", "--affected", "--filter", "web"] ; "query ls")]
-fn selectors_normalize_non_execution_commands(argv: &[&str]) {
+fn run_invocation_normalizes_non_execution_commands(argv: &[&str]) {
     let args = parse_args(argv).unwrap();
-    let (run_selector, execution_selector) = args.selectors();
+    let invocation = args.run_invocation();
 
-    assert_eq!(run_selector, RunSelector::default());
-    assert_eq!(execution_selector.filter, ["web"]);
+    assert_eq!(invocation.filter, ["web"]);
     assert_eq!(
-        execution_selector.affected,
+        invocation.affected,
         !matches!(args.command, Some(Command::Boundaries { .. }))
     );
     assert_eq!(
-        execution_selector,
-        ExecutionSelector {
+        invocation,
+        RunInvocation {
             filter: vec!["web".into()],
-            affected: execution_selector.affected,
+            affected: invocation.affected,
             ..Default::default()
         }
     );
 }
 
 #[test]
-fn selectors_preserve_root_single_package_for_other_commands() {
+fn run_invocation_preserves_root_single_package_for_other_commands() {
     let args = Args {
         single_package: true,
         command: Some(Command::Bin),
@@ -154,14 +186,11 @@ fn selectors_preserve_root_single_package_for_other_commands() {
     };
 
     assert_eq!(
-        args.selectors(),
-        (
-            RunSelector::default(),
-            ExecutionSelector {
-                single_package: true,
-                ..Default::default()
-            }
-        )
+        args.run_invocation(),
+        RunInvocation {
+            single_package: true,
+            ..Default::default()
+        }
     );
 }
 
@@ -169,7 +198,7 @@ fn selectors_preserve_root_single_package_for_other_commands() {
 #[test_case::test_case(&["turbo", "query", r#"{ package(name: "//") { tasks { length } } }"#] ; "graphql")]
 #[test_case::test_case(&["turbo", "query", "ls"] ; "ls")]
 #[test_case::test_case(&["turbo", "query"] ; "server")]
-fn query_selectors_preserve_inferred_and_explicit_repository_mode(argv: &[&str]) {
+fn query_invocation_preserves_inferred_and_explicit_repository_mode(argv: &[&str]) {
     use turborepo_repository::inference::{RepoMode, RepoState};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -192,7 +221,7 @@ fn query_selectors_preserve_inferred_and_explicit_repository_mode(argv: &[&str])
         super::set_run_flags(&mut command, &repo_state, &mut args).unwrap();
         args.command = Some(command);
 
-        assert_eq!(args.selectors().1.single_package, expected);
+        assert_eq!(args.run_invocation().single_package, expected);
     }
 }
 
@@ -307,7 +336,7 @@ fn config_accepts_run_configuration_flags_before_command() {
     assert_eq!(args.command, Some(Command::Config));
     let execution_args = args.execution_args().unwrap();
     assert_eq!(execution_args.concurrency.as_deref(), Some("5"));
-    assert_eq!(execution_args.env_mode, Some(EnvModeArg::Loose));
+    assert_eq!(execution_args.env_mode, Some(EnvMode::Loose));
     assert_eq!(
         execution_args
             .cache_dir
@@ -354,7 +383,9 @@ fn verbose_is_setup_only_and_points_other_commands_at_verbosity() {
     ] {
         let error = parse_args(words.iter().copied()).unwrap_err();
         assert!(
-            error.contains("The --verbose flag is not supported. Please use --verbosity instead."),
+            error
+                .to_string()
+                .contains("The --verbose flag is not supported. Please use --verbosity instead."),
             "{words:?}: {error}"
         );
     }
@@ -379,10 +410,7 @@ fn setup_parser_keeps_controls_separate_from_tasks() {
         let args = parse_args(["turbo", "--verbosity=2", "setup", flag, "--cwd", "repo"]).unwrap();
         assert!(matches!(args.command, Some(Command::Setup { .. })));
         assert!(args.run_args().is_none() && args.execution_args().is_none());
-        assert_eq!(
-            args.selectors(),
-            (RunSelector::default(), ExecutionSelector::default())
-        );
+        assert_eq!(args.run_invocation(), RunInvocation::default());
         assert_eq!(
             super::configuration::cli_overrides_from_args(&args)
                 .unwrap()
@@ -421,7 +449,10 @@ fn setup_explicit_conflicts_are_order_independent() {
     ] {
         for flags in [[a, b], [b, a]] {
             let error = parse_args(["turbo", "setup", flags[0], flags[1]]).unwrap_err();
-            assert!(error.contains("cannot be used"), "{flags:?}: {error}");
+            assert!(
+                error.to_string().contains("cannot be used"),
+                "{flags:?}: {error}"
+            );
         }
     }
 }
@@ -450,30 +481,6 @@ fn setup_rejects_tasks_selectors_subcommands_and_exec_syntax() {
         );
     }
     assert!(parse_args(["turbo", "run", "build", "--update-lock"]).is_err());
-}
-
-#[test]
-fn setup_global_classification_uses_the_command_grammar() {
-    for (words, expected) in [
-        (vec!["setup"], true),
-        (vec!["setup", "--help"], true),
-        (vec!["setup", "--unknown"], true),
-        (vec!["--cwd", "repo", "setup", "--offline"], true),
-        (vec!["--token", "setup", "setup"], true),
-        (vec!["--root-turbo-json=setup", "setup"], true),
-        (vec!["run", "setup"], false),
-        (vec!["build", "--", "setup"], false),
-        (vec!["--token", "setup", "run", "build"], false),
-        (vec!["--cwd", "setup", "bin"], false),
-        (vec!["--root-turbo-json", "setup", "bin"], false),
-    ] {
-        let words: Vec<_> = ["turbo"]
-            .into_iter()
-            .chain(words)
-            .map(OsString::from)
-            .collect();
-        assert_eq!(Args::is_setup_command(&words), expected, "{words:?}");
-    }
 }
 
 fn exec(command: &[&str]) -> Option<Command> {
@@ -623,7 +630,7 @@ fn exec_rejects_missing_programs_and_turbo_controls() {
         ),
     ] {
         let error = parse_args(["turbo", "exec"].into_iter().chain(tail.clone())).unwrap_err();
-        assert!(error.contains(expected), "{tail:?}: {error}");
+        assert!(error.to_string().contains(expected), "{tail:?}: {error}");
     }
     for tail in [
         // No setup, installation, or lock controls.
@@ -685,7 +692,7 @@ fn exec_is_a_command_distinct_from_tasks_and_aliases() {
         .into_iter()
         .map(OsString::from)
         .collect();
-    assert!(!Args::is_setup_command(&words));
+    assert!(!Invocation::scan(&words).is_global_command());
 }
 
 #[test]
@@ -788,7 +795,7 @@ fn trace_is_hidden_from_top_level_help() {
 
 #[test]
 fn trace_parses_its_subcommands() {
-    use crate::cli::{TraceAffectedArgs, TraceCommand};
+    use crate::cli::{TraceAffectedArgs, TraceCommand, TraceWhyArgs};
 
     let trace = |words: &[&str]| {
         parse_args(["turbo", "trace"].iter().chain(words))
@@ -838,10 +845,12 @@ fn trace_parses_its_subcommands() {
     assert_eq!(
         trace(&["why", "a.test.ts", "src/a.ts"]).unwrap(),
         Some(Command::Trace {
-            command: Some(TraceCommand::Why {
-                test: "a.test.ts".into(),
-                file: "src/a.ts".into(),
-            }),
+            command: Some(TraceCommand::Why(TraceWhyArgs {
+                test: Some("a.test.ts".into()),
+                file: Some("src/a.ts".into()),
+                top: 20,
+                ..Default::default()
+            })),
         })
     );
     assert_eq!(
@@ -854,14 +863,38 @@ fn trace_parses_its_subcommands() {
     assert!(trace(&["affected", "--changed", "a.ts", "--base", "main"]).is_err());
     assert!(trace(&["affected", "--explain", "a.test.ts", "--json"]).is_err());
     assert!(trace(&["affected", "--explain", "a.test.ts", "--exit-code"]).is_err());
-    assert!(trace(&["why", "a.test.ts"]).is_err());
+    // `why` takes the changes as `affected` does, or one file, or neither.
+    assert_eq!(
+        trace(&["why", "a.test.ts", "--base", "main", "--json"]).unwrap(),
+        Some(Command::Trace {
+            command: Some(TraceCommand::Why(TraceWhyArgs {
+                test: Some("a.test.ts".into()),
+                base: Some("main".into()),
+                json: true,
+                top: 20,
+                ..Default::default()
+            })),
+        })
+    );
+    assert_eq!(
+        trace(&["why", "--summary", "--changed", "a.ts", "--top", "5"]).unwrap(),
+        Some(Command::Trace {
+            command: Some(TraceCommand::Why(TraceWhyArgs {
+                changed: vec!["a.ts".into()],
+                summary: true,
+                top: 5,
+                ..Default::default()
+            })),
+        })
+    );
+    assert!(trace(&["why", "a.test.ts", "--changed", "a.ts", "--base", "main"]).is_err());
 }
 
 #[test]
 fn trace_filter_selects_output_packages() {
     let args = parse_args(["turbo", "trace", "affected", "-F", "web..."]).unwrap();
-    let (_, execution) = args.selectors();
-    assert_eq!(execution.filter, vec!["web...".to_string()]);
+    let invocation = args.run_invocation();
+    assert_eq!(invocation.filter, vec!["web...".to_string()]);
 }
 
 #[test]
@@ -1006,7 +1039,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                env_mode: Some(EnvModeArg::Strict),
+                env_mode: Some(EnvMode::Strict),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1021,7 +1054,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                env_mode: Some(EnvModeArg::Loose),
+                env_mode: Some(EnvMode::Loose),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1036,7 +1069,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                env_mode: Some(EnvModeArg::Strict),
+                env_mode: Some(EnvMode::Strict),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1112,7 +1145,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                continue_execution: ContinueModeArg::Always,
+                continue_execution: ContinueMode::Always,
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1127,7 +1160,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                continue_execution: ContinueModeArg::Always,
+                continue_execution: ContinueMode::Always,
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1142,7 +1175,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                continue_execution: ContinueModeArg::DependenciesSuccessful,
+                continue_execution: ContinueMode::DependenciesSuccessful,
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1160,7 +1193,7 @@ use crate::cli::{Args, Command};
                 ..get_default_execution_args()
             },
             run_args: RunArgs {
-                dry_run: Some(DryRunModeArg::Text),
+                dry_run: Some(DryRunMode::Text),
                 ..get_default_run_args()
             }
         }),
@@ -1177,7 +1210,7 @@ use crate::cli::{Args, Command};
                 ..get_default_execution_args()
             },
             run_args: RunArgs {
-                dry_run: Some(DryRunModeArg::Json),
+                dry_run: Some(DryRunMode::Json),
                 ..get_default_run_args()
             }
         }),
@@ -1398,7 +1431,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                output_logs: Some(OutputLogsModeArg::Full),
+                output_logs: Some(OutputLogsMode::Full),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1413,7 +1446,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                output_logs: Some(OutputLogsModeArg::None),
+                output_logs: Some(OutputLogsMode::None),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1428,7 +1461,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                output_logs: Some(OutputLogsModeArg::HashOnly),
+                output_logs: Some(OutputLogsMode::HashOnly),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1443,7 +1476,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                log_order: Some(LogOrderArg::Stream),
+                log_order: Some(LogOrder::Stream),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1458,7 +1491,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                log_order: Some(LogOrderArg::Grouped),
+                log_order: Some(LogOrder::Grouped),
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1473,7 +1506,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                log_prefix: LogPrefixArg::Auto,
+                log_prefix: LogPrefix::Auto,
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1488,7 +1521,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                 tasks: vec!["build".to_string()],
-                log_prefix: LogPrefixArg::None,
+                log_prefix: LogPrefix::None,
                 ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1503,7 +1536,7 @@ use crate::cli::{Args, Command};
         command: Some(Command::Run {
             execution_args: ExecutionArgs {
                  tasks: vec!["build".to_string()],
-                 log_prefix: LogPrefixArg::Task,
+                 log_prefix: LogPrefix::Task,
                  ..get_default_execution_args()
             },
             run_args: get_default_run_args()
@@ -1765,7 +1798,7 @@ fn test_parse_watch(args: &[&str], expected: Args) {
 fn test_parse_run_failures(args: &[&str], expected: &str) {
     assert_matches!(
         parse_args(args),
-        Err(err) if err.contains(expected)
+        Err(err) if err.to_string().contains(expected)
     );
 }
 
@@ -2472,39 +2505,6 @@ fn test_profile_usage() {
 }
 
 #[test]
-fn test_profile_default_filename() {
-    let run_args = RunArgs {
-        profile: Some(String::new()),
-        ..get_default_run_args()
-    };
-    let (file, include_args) = run_args.profile_file_and_include_args().unwrap();
-    assert!(
-        file.starts_with("profile."),
-        "expected default profile filename, got: {file}"
-    );
-    assert!(include_args);
-
-    let run_args = RunArgs {
-        anon_profile: Some(String::new()),
-        ..get_default_run_args()
-    };
-    let (file, include_args) = run_args.profile_file_and_include_args().unwrap();
-    assert!(
-        file.starts_with("profile."),
-        "expected default profile filename, got: {file}"
-    );
-    assert!(!include_args);
-
-    let run_args = RunArgs {
-        profile: Some("custom.json".to_string()),
-        ..get_default_run_args()
-    };
-    let (file, include_args) = run_args.profile_file_and_include_args().unwrap();
-    assert_eq!(file, "custom.json");
-    assert!(include_args);
-}
-
-#[test]
 fn test_empty_cache_dir() {
     assert!(parse_args(["turbo", "build", "--cache-dir"]).is_err());
     assert!(parse_args(["turbo", "build", "--cache-dir="]).is_err());
@@ -2620,6 +2620,16 @@ fn test_single_package_removal(test: SinglePackageTestCase) {
 }
 
 #[test]
+fn a_program_named_config_has_no_configuration_question() {
+    // `exec -a config turbo` hands one word: the program name. The trailing
+    // `config` question needs a word before it, and start-up must answer that
+    // rather than indexing past the end of the line.
+    let normalized = Args::normalized_words(vec![OsString::from("config")]);
+    assert!(!normalized.trailing_config);
+    assert_eq!(normalized.words, [OsString::from("config")]);
+}
+
+#[test]
 fn test_set_single_package() {
     let inferred_run = Args::parse_args(
         ["turbo", "--single-package", "build"]
@@ -2679,7 +2689,7 @@ fn test_set_single_package() {
 fn test_no_run_args_outside_of_run(args: &[&str]) {
     let os_args = args.iter().map(|s| OsString::from(*s)).collect();
     let err = Args::parse_args(os_args).unwrap_err();
-    assert_snapshot!(args.join("-").as_str(), err);
+    assert_snapshot!(args.join("-").as_str(), err.to_string());
 }
 
 #[test_case::test_case(&["turbo", "--filter=foo", "run", "build"], false; "execution args")]
@@ -2693,7 +2703,7 @@ fn test_no_run_args_before_run(args: &[&str], is_okay: bool) {
         cli.unwrap();
     } else {
         let err = cli.unwrap_err();
-        assert_snapshot!(args.join("-").as_str(), err);
+        assert_snapshot!(args.join("-").as_str(), err.to_string());
     }
 }
 
@@ -2706,7 +2716,7 @@ fn test_no_run_args_before_boundaries(args: &[&str], is_okay: bool) {
         cli.unwrap();
     } else {
         let err = cli.unwrap_err();
-        assert_snapshot!(args.join("-").as_str(), err);
+        assert_snapshot!(args.join("-").as_str(), err.to_string());
     }
 }
 
@@ -2722,7 +2732,7 @@ fn test_boundaries(args: &[&str], is_okay: bool) {
         cli.unwrap();
     } else {
         let err = cli.unwrap_err();
-        assert_snapshot!(args.join("-").as_str(), err);
+        assert_snapshot!(args.join("-").as_str(), err.to_string());
     }
 }
 
@@ -2893,4 +2903,349 @@ fn test_query_schema_still_works() {
             schema: true,
         })
     );
+}
+
+#[test]
+fn duplicate_flag_diagnostic_renders_only_the_duplicated_flag_names() {
+    let argv: Vec<OsString> = [
+        "turbo",
+        "run",
+        "build",
+        "--token=inline-token-value",
+        "--experimental-otel-header",
+        "authorization=Bearer header-token-value",
+        "--concurrency",
+        "first-concurrency-value",
+        "--concurrency=second-concurrency-value",
+        "--",
+        "--forwarded-token-value",
+        "--concurrency=forwarded-concurrency-value",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+
+    let error = super::args::duplicate_argument(&argv, "--concurrency")
+        .expect("argv repeats --concurrency");
+    let rendered = format!("{:?}", miette::Report::new(error));
+
+    assert!(
+        rendered.contains("--concurrency --concurrency"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("--concurrency --concurrency --concurrency"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("first flag declared here"), "{rendered}");
+    assert!(
+        rendered.contains("but second flag declared here"),
+        "{rendered}"
+    );
+    for value in [
+        "inline-token-value",
+        "header-token-value",
+        "first-concurrency-value",
+        "second-concurrency-value",
+        "forwarded-token-value",
+        "forwarded-concurrency-value",
+    ] {
+        assert!(!rendered.contains(value), "{value} leaked into {rendered}");
+    }
+}
+
+#[test]
+fn parse_failures_are_typed_and_keep_their_messages() {
+    assert_eq!(
+        parse_args(["turbo", "--concurrency=1", "--concurrency=2", "build"]).unwrap_err(),
+        super::ParseError::DuplicateFlag {
+            flag: "--concurrency".into()
+        }
+    );
+    assert_eq!(
+        parse_args(["turbo", "build", "--preflight=true"]).unwrap_err(),
+        super::ParseError::UnexpectedSwitchValue {
+            switch: "--preflight".into()
+        }
+    );
+    assert_eq!(
+        parse_args(["turbo", "setup", "--plan=true"]).unwrap_err(),
+        super::ParseError::UnexpectedSwitchValue {
+            switch: "--plan".into()
+        }
+    );
+    assert_eq!(
+        parse_args(["turbo", "build", "--verbose"]).unwrap_err(),
+        super::ParseError::VerboseOutsideSetup
+    );
+    assert_eq!(
+        parse_args(["turbo", "exec", "--", ""]).unwrap_err(),
+        super::ParseError::ExecRequiresCommand
+    );
+    assert_matches!(
+        parse_args(["turbo", "build", "--bad-flag"]).unwrap_err(),
+        super::ParseError::Usage(message) if message.contains("unexpected argument '--bad-flag' found")
+    );
+}
+
+#[test]
+fn every_flag_that_collects_values_may_be_given_twice() {
+    let mut checked = 0;
+    super::flag_names::each_flag(&mut |path, flag| {
+        if !flag.repeatable && !flag.flag.variadic {
+            return;
+        }
+        for long in flag.flag.longs {
+            let switch = format!("--{long}");
+            let words = ["turbo"].into_iter().chain(path.iter().copied()).chain([
+                switch.as_str(),
+                "a=b",
+                switch.as_str(),
+                "b=c",
+            ]);
+            assert!(
+                parse_args(words).is_ok(),
+                "turbo {path:?}: {switch} refused a second time"
+            );
+            checked += 1;
+        }
+    });
+    assert!(checked >= 8, "the walk found {checked} list flags");
+}
+
+const NPM_WRAPPER: &str = include_str!("../../../../packages/turbo/bin/turbo");
+
+fn npm_wrapper_flag_set(name: &str) -> std::collections::BTreeSet<String> {
+    let marker = format!("const {name} = new Set([");
+    let (_, after) = NPM_WRAPPER
+        .split_once(&marker)
+        .unwrap_or_else(|| panic!("the npm wrapper does not declare {name}"));
+    let body = after
+        .split_once("]);")
+        .unwrap_or_else(|| panic!("the npm wrapper does not close {name}"))
+        .0;
+    body.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_string)
+        .collect()
+}
+
+#[derive(Default)]
+struct WrapperFlagCategories {
+    switches: std::collections::BTreeSet<String>,
+    value: std::collections::BTreeSet<String>,
+    optional_value: std::collections::BTreeSet<String>,
+}
+
+impl WrapperFlagCategories {
+    fn from_flags(flags: impl IntoIterator<Item = usage::spec::FlagMeta<'static>>) -> Self {
+        let mut categories = Self::default();
+        for meta in flags {
+            let flag = meta.flag;
+            if flag.takes_value && !flag.require_equals {
+                let set = if flag.value_optional {
+                    &mut categories.optional_value
+                } else {
+                    &mut categories.value
+                };
+                set.extend(flag.longs.iter().map(|long| format!("--{long}")));
+                set.extend(
+                    flag.shorts
+                        .iter()
+                        .map(|short| format!("-{}", char::from(*short))),
+                );
+            } else {
+                categories
+                    .switches
+                    .extend(flag.longs.iter().map(|long| format!("--{long}")));
+            }
+        }
+        categories
+    }
+}
+
+#[test]
+fn the_npm_wrapper_reads_its_flag_sets_from_the_same_grammar() {
+    use usage::spec::CommandArgs;
+
+    let global = WrapperFlagCategories::from_flags(super::flag_names::root().flags.iter().copied());
+    assert_eq!(
+        npm_wrapper_flag_set("GLOBAL_VALUE_FLAGS"),
+        global.value,
+        "GLOBAL_VALUE_FLAGS drifted from the root grammar"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("GLOBAL_OPTIONAL_VALUE_FLAGS"),
+        global.optional_value,
+        "GLOBAL_OPTIONAL_VALUE_FLAGS drifted from the root grammar"
+    );
+    assert!(
+        npm_wrapper_flag_set("GLOBAL_VALUE_FLAGS")
+            .is_disjoint(&npm_wrapper_flag_set("GLOBAL_OPTIONAL_VALUE_FLAGS"))
+    );
+
+    let run_flags: Vec<_> = [RunArgs::META, ExecutionArgs::META]
+        .iter()
+        .flat_map(|meta| meta.flags.iter().copied())
+        .collect();
+    let mut run = WrapperFlagCategories::from_flags(run_flags.iter().copied());
+    // Native parsing strips `--single-package` before identifying a command, so
+    // the wrapper must not treat a bare `--single-package` as selecting `run`.
+    assert!(
+        run.switches.remove("--single-package"),
+        "`--single-package` is no longer a run switch; revisit the npm wrapper's omission"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("RUN_BOOL_FLAGS"),
+        run.switches,
+        "RUN_BOOL_FLAGS drifted from the run grammar"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("RUN_VALUE_FLAGS"),
+        run.value,
+        "RUN_VALUE_FLAGS drifted from the run grammar"
+    );
+    assert_eq!(
+        npm_wrapper_flag_set("RUN_OPTIONAL_VALUE_FLAGS"),
+        run.optional_value,
+        "RUN_OPTIONAL_VALUE_FLAGS drifted from the run grammar"
+    );
+}
+
+#[test]
+fn a_switch_refuses_a_value_wherever_it_is_declared() {
+    for words in [
+        vec!["turbo", "--color=true", "build"],
+        vec!["turbo", "--no-color=false", "build"],
+        vec!["turbo", "--preflight=true", "build"],
+        vec!["turbo", "--skip-infer=true", "build"],
+        vec!["turbo", "--no-update-notifier=false", "build"],
+        vec!["turbo", "setup", "--plan=true"],
+        vec!["turbo", "setup", "--verbose=true"],
+    ] {
+        assert!(
+            matches!(
+                parse_args(words.iter().copied()).unwrap_err(),
+                super::ParseError::UnexpectedSwitchValue { .. }
+            ),
+            "{words:?}"
+        );
+    }
+    // A flag that reads a value keeps reading it.
+    for words in [
+        vec!["turbo", "run", "build", "--force=false"],
+        vec!["turbo", "run", "build", "--framework-inference=false"],
+        vec!["turbo", "setup", "--plan"],
+    ] {
+        assert!(parse_args(words.iter().copied()).is_ok(), "{words:?}");
+    }
+}
+
+#[test]
+fn the_config_word_asks_for_configuration_only_when_the_run_configures() {
+    for words in [
+        vec!["turbo", "--cache=local:w", "config"],
+        vec!["turbo", "--cache-dir=.turbo", "config"],
+        vec!["turbo", "--concurrency=5", "config"],
+        vec!["turbo", "--daemon", "config"],
+        vec!["turbo", "--env-mode=loose", "config"],
+        vec!["turbo", "--force", "config"],
+        vec!["turbo", "--log-order=stream", "config"],
+        vec!["turbo", "--no-daemon", "config"],
+        vec!["turbo", "--remote-cache-read-only", "config"],
+        vec!["turbo", "--remote-only", "config"],
+        vec!["turbo", "--summarize", "config"],
+    ] {
+        assert_eq!(
+            parse_args(words.iter().copied()).unwrap().command,
+            Some(Command::Config),
+            "{words:?}"
+        );
+    }
+    // A run flag that selects tasks leaves `config` the task name it is.
+    for words in [
+        vec!["turbo", "build", "config"],
+        vec!["turbo", "build", "--filter", "web", "config"],
+        vec!["turbo", "build", "--dry=json", "config"],
+        vec!["turbo", "build", "--parallel", "config"],
+    ] {
+        assert!(
+            matches!(
+                parse_args(words.iter().copied()).unwrap().command,
+                Some(Command::Run { execution_args: ExecutionArgs { ref tasks, .. }, .. })
+                    if tasks == &["build", "config"]
+            ),
+            "{words:?}"
+        );
+    }
+}
+
+#[test]
+fn a_forwarded_switch_keeps_its_value() {
+    for (words, forwarded) in [
+        (vec!["test", "--", "--color=always"], vec!["--color=always"]),
+        (vec!["test", "--", "--color=true"], vec!["--color=true"]),
+        (
+            vec!["run", "test", "--", "--skip-infer=true"],
+            vec!["--skip-infer=true"],
+        ),
+        (
+            vec!["test", "--", "--parallel", "--no-daemon=true"],
+            vec!["--parallel", "--no-daemon=true"],
+        ),
+    ] {
+        let args = parse_args(["turbo"].into_iter().chain(words.iter().copied())).unwrap();
+        let execution_args = args.execution_args().expect("run arguments");
+        assert_eq!(execution_args.pass_through_args, forwarded, "{words:?}");
+    }
+}
+
+#[test]
+fn run_ctx_reuses_the_first_resolved_configuration() {
+    use tempfile::TempDir;
+    use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_style::ColorConfig;
+
+    use super::run_ctx;
+    use crate::Env;
+
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("turbo.json"), r#"{"tasks":{"build":{}}}"#).unwrap();
+    std::fs::create_dir_all(tmp.path().join(".turbo")).unwrap();
+    let local_config = tmp.path().join(".turbo").join("config.json");
+    std::fs::write(&local_config, r#"{"concurrency":"1"}"#).unwrap();
+
+    let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+    let args = parse_args(["turbo", "run", "build"]).unwrap();
+    let env = Env::default();
+    let mut resolved = None;
+    let expected_root = repo_root.join_component("turbo.json");
+
+    let first = run_ctx(
+        &args,
+        repo_root.clone(),
+        "test",
+        ColorConfig::new(false),
+        &env,
+        &mut resolved,
+    )
+    .unwrap();
+    assert_eq!(first.opts.run_opts.concurrency, 1);
+    assert_eq!(first.root_config().unwrap().path, expected_root);
+
+    std::fs::write(&local_config, r#"{"concurrency":"2"}"#).unwrap();
+    std::fs::write(tmp.path().join("turbo.json"), "{").unwrap();
+
+    let second = run_ctx(
+        &args,
+        repo_root,
+        "test",
+        ColorConfig::new(false),
+        &env,
+        &mut resolved,
+    )
+    .unwrap();
+    assert_eq!(second.opts.run_opts.concurrency, 1);
+    assert_eq!(second.root_config().unwrap().path, expected_root);
 }

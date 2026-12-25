@@ -1,5 +1,6 @@
 //! Capability-based selection only. Root metadata and run dispatch are
 //! consumers.
+#![allow(clippy::disallowed_methods)]
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
@@ -311,9 +312,17 @@ fn probe(binary: &Path, timeout: Duration) -> Result<Capabilities, &'static str>
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let child = command
-        .spawn()
-        .map_err(|_| "capability query could not start")?;
+    let mut attempts = 0u32;
+    let child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(10 * u64::from(attempts)));
+            }
+            Err(_) => return Err("capability query could not start"),
+        }
+    };
     let mut query = Query { child };
     let mut stdout = query.child.stdout.take().ok_or("missing stdout pipe")?;
     let mut stderr = query.child.stderr.take().ok_or("missing stderr pipe")?;

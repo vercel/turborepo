@@ -1,4 +1,6 @@
 // Native test peer. Synthetic reports are not capabilities of the turbo CLI.
+#![allow(clippy::disallowed_methods)]
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--fixture-sleep"] {
@@ -47,22 +49,22 @@ fn main() {
                         }
                     }
                     if fixture == "background" {
-                        print!(
+                        turborepo_stdio::stdout!(
                             "{{\"abiVersion\":1,\"cliVersion\":\"synthetic-peer\",\"\
                              managedRunSchemas\":[0]}}"
                         );
                     }
                 }
-                "stderr" => eprintln!("unexpected peer warning"),
+                "stderr" => turborepo_stdio::stderrln!("unexpected peer warning"),
                 "nonzero" => std::process::exit(7),
-                "oversize" => print!("{}", "x".repeat(8192)),
+                "oversize" => turborepo_stdio::stdout!("{}", "x".repeat(8192)),
                 "environment" => {
                     let clean = std::env::var("TURBO_BINARY_PATH").is_err()
                         && std::env::var("TURBO_DOWNLOAD_LOCAL_ENABLED").as_deref() == Ok("0")
                         && std::env::var("DO_NOT_TRACK").as_deref() == Ok("1")
                         && std::env::var("TURBO_NO_UPDATE_NOTIFIER").as_deref() == Ok("1");
                     if clean {
-                        print!(
+                        turborepo_stdio::stdout!(
                             "{{\"abiVersion\":1,\"cliVersion\":\"synthetic-peer\",\"\
                              managedRunSchemas\":[0]}}"
                         );
@@ -70,10 +72,10 @@ fn main() {
                         std::process::exit(9);
                     }
                 }
-                _ => print!("{fixture}"),
+                _ => turborepo_stdio::stdout!("{fixture}"),
             }
             return;
         }
     }
-    println!("{}", args.join(" "));
+    turborepo_stdio::stdoutln!("{}", args.join(" "));
 }

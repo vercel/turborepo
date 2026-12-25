@@ -1,6 +1,9 @@
 {
   "name": "lockfile-tests",
   "private": true,
+  "scripts": {
+    "test": "tsx --test check-lockfiles.test.ts"
+  },
   "devDependencies": {
     "tsx": "4.21.0"
   }

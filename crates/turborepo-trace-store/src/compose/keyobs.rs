@@ -71,6 +71,7 @@ impl Graph {
             .map(|s| {
                 let a = s.get();
                 let root = a.package.root.as_str();
+                let walkups_ok = crate::normalize::walkups_ok(root, a.probes.as_slice());
                 let mut scratch = Vec::new();
                 a.key_groups
                     .iter()
@@ -90,6 +91,9 @@ impl Graph {
                         }
                         for p in g.probes.iter() {
                             scratch.clear();
+                            if !walkups_ok {
+                                continue;
+                            }
                             expand_probe(&a.probes[p.to_native() as usize], &mut scratch);
                             for rel in &scratch {
                                 let Some(p) = join_repo(root, rel) else {

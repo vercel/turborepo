@@ -11,7 +11,7 @@
 //! — only task graph cycles (e.g. from topological `^` dependencies through a
 //! package cycle) prevent execution.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use itertools::Itertools;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf};
@@ -23,13 +23,13 @@ use turborepo_repository::{
     toolchain::{TaskIOEnvironment, ToolchainId},
 };
 use turborepo_task_id::{TaskId, TaskName};
-use turborepo_turbo_json::{FutureFlags, TurboJson, Validator};
+use turborepo_turbo_json::{ConfigResolver, FutureFlags, Validator};
 use turborepo_types::TaskDefinition;
 
 use crate::{
     BuilderError, Building, Built, Engine, MissingPackageFromTaskError,
     MissingRootTaskInTurboJsonError, MissingTaskError, TaskNode, TurboJsonLoader,
-    validate_task_name,
+    loader::ChainLoaderAdapter, validate_task_name,
 };
 
 mod definitions;
@@ -296,8 +296,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             let mut tasks_set = HashSet::new();
 
             // Collect tasks from root and its extends chain
-            let root_tasks =
-                TaskInheritanceResolver::new(turbo_json_loader).resolve(&PackageName::Root)?;
+            let root_tasks = TaskInheritanceResolver::new(turbo_json_loader)
+                .with_graph(package_graph)
+                .resolve(&PackageName::Root)?;
             tasks_set.extend(root_tasks);
 
             // Collect tasks from each workspace and its extends chain.
@@ -321,12 +322,20 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                         HashSet::new()
                     };
                 let workspace_tasks = TaskInheritanceResolver::new(turbo_json_loader)
+                    .with_graph(package_graph)
                     .with_implicit_tasks(implicit_tasks)
                     .resolve(workspace)?;
                 tasks_set.extend(workspace_tasks);
             }
 
-            tasks_set.into_iter().map(Spanned::new).collect()
+            tasks_set
+                .into_iter()
+                .flat_map(|task| {
+                    task.resolve_packages(&|name| package_graph.resolve_package_selector(name))
+                })
+                .unique()
+                .map(Spanned::new)
+                .collect()
         } else {
             self.tasks.clone()
         };
@@ -480,7 +489,11 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // Entry points are a floor for the final task count; doubling covers
         // dependency tasks in the common case so the maps allocate once.
         engine.reserve(traversal_queue.len() * 2);
-        let mut turbo_json_chain_cache: HashMap<PackageName, Vec<&TurboJson>> = HashMap::new();
+        let config_chains = ConfigResolver::new(
+            ChainLoaderAdapter(turbo_json_loader),
+            self.validator.clone(),
+        )
+        .with_package_graph(package_graph);
         let mut task_def_memo: HashMap<definitions::TaskDefMemoKey, TaskDefinition> =
             HashMap::new();
 
@@ -569,13 +582,19 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 )));
             }
 
-            let task_definition = self.task_definition_cached(
-                turbo_json_loader,
+            let mut task_definition = self.task_definition_cached(
+                &config_chains,
                 &task_id,
                 &task_id.as_non_workspace_task_name(),
-                &mut turbo_json_chain_cache,
                 &mut task_def_memo,
             )?;
+
+            // Expand authored references once. Traversal, lazy loading and
+            // downstream consumers all use the same concrete graph IDs.
+            resolve_task_references(package_graph, &mut task_definition.task_dependencies);
+            if let Some(with) = &mut task_definition.with {
+                resolve_task_references(package_graph, with);
+            }
 
             visited.insert(task_id.as_inner().clone());
 
@@ -704,7 +723,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // execution. See #2559.
         graph::validate_graph(engine.task_graph_mut())?;
 
-        let engine = engine.seal();
+        let mut engine = engine.seal();
         let owners: HashSet<ToolchainId> =
             unloaded.iter().map(|(_, owner)| owner.clone()).collect();
         // Task edges into inventory-only scopes are intentionally absent until
@@ -712,7 +731,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // once the graph is complete; the run builder rebuilds after satisfying
         // these demands.
         if owners.is_empty() {
-            validate_dependency_outputs_inputs(&engine)?;
+            resolve_dependency_outputs_inputs(&mut engine, package_graph)?;
         }
         Ok(BuiltWithDemands {
             engine,
@@ -757,9 +776,26 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     }
 }
 
-fn validate_dependency_outputs_inputs(
-    engine: &Engine<Built, TaskDefinition>,
+fn resolve_task_references(graph: &PackageGraph, tasks: &mut Vec<Spanned<TaskName<'static>>>) {
+    if !tasks.iter().any(|task| task.is_package_task()) {
+        return;
+    }
+    *tasks = std::mem::take(tasks)
+        .into_iter()
+        .flat_map(|task| {
+            let (name, span) = task.split();
+            name.resolve_packages(&|selector| graph.resolve_package_selector(selector))
+                .map(move |resolved| span.to(resolved))
+        })
+        .unique_by(|task| task.as_inner().clone())
+        .collect();
+}
+
+fn resolve_dependency_outputs_inputs(
+    engine: &mut Engine<Built, TaskDefinition>,
+    graph: &PackageGraph,
 ) -> Result<(), BuilderError> {
+    let mut updates = Vec::new();
     for task_id in engine.task_ids() {
         let Some(task_definition) = engine.task_definition(task_id) else {
             continue;
@@ -769,10 +805,29 @@ fn validate_dependency_outputs_inputs(
         };
 
         let selected = if let Some(from) = dependency_outputs.from.as_ref() {
-            let mut selected = Vec::new();
-            for selector in from {
-                let matches = engine.dependency_output_producers_for_selector(task_id, selector);
-                if matches.is_empty()
+            let dependencies = engine.transitive_task_dependencies(task_id);
+            let mut selected = BTreeSet::new();
+            let mut resolved = Vec::new();
+            for selector in from.iter().unique() {
+                // One authored selector needs one match across all toolchains,
+                // not a dependency on every package sharing the name.
+                let mut matched = false;
+                for candidate in TaskName::from(selector.as_str())
+                    .resolve_packages(&|name| graph.resolve_package_selector(name))
+                {
+                    let candidate = candidate.to_string();
+                    let matches = engine.matching_dependency_output_producers(
+                        task_id,
+                        [candidate.as_str()],
+                        &dependencies,
+                    );
+                    matched |= !matches.is_empty();
+                    if !matches.is_empty() || !selector.contains('#') {
+                        resolved.push(candidate);
+                    }
+                    selected.extend(matches);
+                }
+                if !matched
                     && !selector_allows_empty_match(engine, task_id, task_definition, selector)
                 {
                     return Err(structured_input_error(format!(
@@ -781,11 +836,11 @@ fn validate_dependency_outputs_inputs(
                          dependsOn or remove it from dependencyOutputs.from."
                     )));
                 }
-                selected.extend(matches);
             }
-            selected.sort();
-            selected.dedup();
-            selected
+            if &resolved != from {
+                updates.push((task_id.clone(), resolved));
+            }
+            selected.into_iter().collect()
         } else {
             let selected = engine.dependency_output_producers(task_id, None);
             if selected.is_empty() && !has_configured_dependencies(task_definition) {
@@ -820,6 +875,15 @@ fn validate_dependency_outputs_inputs(
         }
     }
 
+    // Runtime hashing reads concrete selectors from the finished definitions.
+    for (task_id, resolved) in updates {
+        if let Some(inputs) = engine
+            .task_definition_mut(&task_id)
+            .and_then(|def| def.inputs.dependency_outputs.as_mut())
+        {
+            inputs.from = Some(resolved);
+        }
+    }
     Ok(())
 }
 

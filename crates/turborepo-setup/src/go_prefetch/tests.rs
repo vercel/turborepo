@@ -79,21 +79,16 @@ impl Fixture {
             ("repo/go.sum", "example.com/y v1.0.0 h1:committed=\n"),
             ("repo/member/go.mod", "module example.com/member\ngo 1.22\n"),
             ("repo/member/go.sum", "example.com/x v1.0.0 h1:committed=\n"),
-            FAKE_GO,
             ("bin/scenario", scenario),
         ] {
-            // cmd.exe reads batch files with CRLF line endings.
-            let contents = match path.ends_with(".cmd") {
-                true => contents.replace('\n', "\r\n"),
-                false => contents.to_owned(),
-            };
             fs::write(temp.path().join(path), contents).unwrap();
         }
         #[cfg(unix)]
+        crate::test_store::write_executable_script(&temp.path().join(FAKE_GO.0), FAKE_GO.1);
+        #[cfg(windows)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let go = temp.path().join(FAKE_GO.0);
-            fs::set_permissions(&go, fs::Permissions::from_mode(0o755)).unwrap();
+            // cmd.exe reads batch files with CRLF line endings.
+            fs::write(temp.path().join(FAKE_GO.0), FAKE_GO.1.replace('\n', "\r\n")).unwrap();
         }
         Self { temp }
     }

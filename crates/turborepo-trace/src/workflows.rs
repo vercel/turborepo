@@ -64,6 +64,7 @@ use std::{
     path::Path,
 };
 
+use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
 use turborepo_trace_graph::{
     AffectedReport, Cause, Change, ChangeKind, Engine, EntryResult, GraphView, NodeId, NodeSet,
     PackageId, PackageVersion, RefKind, Verdict,
@@ -88,9 +89,12 @@ pub struct Effects {
     /// Tests the changed jobs (and changed test-launching scripts) run: the
     /// test, the job or script task that runs it, and the changed file.
     pub tests: BTreeMap<NodeId, (NodeId, String)>,
-    /// Entries that reach a dropped file through file-to-file edges: the chain
-    /// from the file to the entry, both inclusive.
-    pub readers: BTreeMap<NodeId, Vec<NodeId>>,
+    /// Files that reach a dropped file through file-to-file edges, each mapped
+    /// to its predecessor on the way back from the file (a dropped file
+    /// maps to itself). A witness is walked from this map only for an entry
+    /// that is asked for ([`Effects::apply`]), so a linear import chain
+    /// costs one entry per file rather than a whole path per file.
+    pub readers: BTreeMap<NodeId, NodeId>,
     /// Readable notes for `--format json` and `--stats`.
     pub notes: Vec<String>,
 }
@@ -113,6 +117,34 @@ fn under(dir: &str, path: &str) -> bool {
         || path
             .strip_prefix(dir)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether the test at `path` is one the launch `(framework, dir)` of a run
+/// record starts: a test at or below the directory. For the Node.js test
+/// runner the record holds the glob of the files the run names
+/// (`turborepo_trace_tasks::recognizers::nodetest`), from the repository root
+/// on, and the test is one the glob matches.
+pub(crate) fn launch_matches(framework: &str, dir: &str, path: &str) -> bool {
+    if framework == turborepo_trace_frameworks::nodetest::ID {
+        return LaunchGlob::new(dir).matches(path);
+    }
+    under(dir, path)
+}
+
+/// The compiled glob of a Node.js test runner launch ([`launch_matches`]).
+pub(crate) struct LaunchGlob(turborepo_trace_frameworks::pattern::CompiledPattern);
+
+impl LaunchGlob {
+    pub(crate) fn new(glob: &str) -> Self {
+        let glob = glob.strip_prefix("./").unwrap_or(glob);
+        LaunchGlob(turborepo_trace_frameworks::pattern::CompiledPattern::new(
+            &turborepo_trace_frameworks::TestPattern::Glob(glob.to_owned()),
+        ))
+    }
+
+    pub(crate) fn matches(&self, path: &str) -> bool {
+        self.0.matches(path)
+    }
 }
 
 /// Resolves the `runs` records of task nodes to tests.
@@ -381,6 +413,88 @@ impl<'g> Runs<'g> {
         out
     }
 
+    /// The directories (from the repository root) that the tasks before the
+    /// package script at `n` write their outputs to, each with its task: the
+    /// tasks it depends on (turbo's `dependsOn`, transitively) and its `pre`
+    /// script. A runner that searches a directory for test files after them
+    /// finds what they built there. Directories that the Node.js test runner
+    /// never enters (a name that starts with a dot, `node_modules`) are left
+    /// out.
+    pub(crate) fn outputs_before(&self, n: NodeId) -> Vec<(String, String)> {
+        let Some(rec) = self.recs.get(&n) else {
+            return Vec::new();
+        };
+        let mut todo: Vec<NodeId> = rec
+            .deps
+            .iter()
+            .filter_map(|d| self.g.node_by_path(d.as_str()))
+            .collect();
+        if let Some((dir, name)) = rec
+            .id
+            .as_str()
+            .strip_prefix("task:")
+            .and_then(|r| r.rsplit_once('#'))
+        {
+            todo.extend(self.g.node_by_path(&format!("task:{dir}#pre{name}")));
+        }
+        let mut seen: BTreeSet<NodeId> = BTreeSet::from([n]);
+        let mut out = Vec::new();
+        while let Some(t) = todo.pop() {
+            if !seen.insert(t) || seen.len() > 512 {
+                continue;
+            }
+            let Some(rec) = self.recs.get(&t) else {
+                continue;
+            };
+            todo.extend(
+                rec.deps
+                    .iter()
+                    .filter_map(|d| self.g.node_by_path(d.as_str())),
+            );
+            let Some((dir, _)) = rec
+                .id
+                .as_str()
+                .strip_prefix("task:")
+                .and_then(|r| r.rsplit_once('#'))
+            else {
+                continue;
+            };
+            for o in rec.outputs.iter() {
+                let path = o.path.as_str();
+                if o.package.is_some() || path.starts_with('/') {
+                    continue;
+                }
+                let (prefix, _) = turborepo_trace_tasks::glob::split_static_prefix(
+                    o.pattern.as_ref().map_or("", |p| p.as_str()),
+                );
+                let mut parts: Vec<&str> = Vec::new();
+                for part in dir
+                    .split('/')
+                    .chain(path.split('/'))
+                    .chain(prefix.split('/'))
+                {
+                    match part {
+                        "" | "." => {}
+                        ".." => {
+                            parts.pop();
+                        }
+                        part => parts.push(part),
+                    }
+                }
+                if parts
+                    .iter()
+                    .any(|part| part.starts_with('.') || *part == "node_modules")
+                {
+                    continue;
+                }
+                out.push((rec.id.as_str().to_owned(), parts.join("/")));
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Whether the task at `n` launches tests itself: one of its own commands
     /// is a test runner or a test launch that can't be mapped.
     fn launches(&self, n: NodeId) -> bool {
@@ -410,7 +524,12 @@ impl<'g> Runs<'g> {
                 .tests
                 .entry(fw.clone())
                 .or_insert_with(|| g.tests(Some(fw)));
-            out.extend(all.iter().copied().filter(|&n| under(dir, g.path(n))));
+            if fw == turborepo_trace_frameworks::nodetest::ID {
+                let glob = LaunchGlob::new(dir);
+                out.extend(all.iter().copied().filter(|&n| glob.matches(g.path(n))));
+            } else {
+                out.extend(all.iter().copied().filter(|&n| under(dir, g.path(n))));
+            }
         }
         out
     }
@@ -448,7 +567,10 @@ pub fn effects(
             .iter()
             .any(|c| def::is_workflow_file(&c.path) || def::is_action_file(&c.path))
     {
-        let read_new = |p: &str| std::fs::read_to_string(root.join(p)).ok();
+        // A workflow or a local action is small configuration; a committed link
+        // to a host stream is refused rather than read to the end.
+        let read_new =
+            |p: &str| read_regular_file_bounded(root.join(p), MAX_CONFIG_FILE_BYTES).ok();
         let read_old = |p: &str| match changed.get(p) {
             Some(ChangeKind::Added) => None,
             Some(_) => git.and_then(|g| g.show(p)),
@@ -500,7 +622,10 @@ pub fn effects(
                 let differs = match (&old, git) {
                     // No base revision: every job defined by a changed file.
                     (_, None) => touched(d).is_some(),
-                    (Some(o), Some(_)) => o.get(job).map(|x| &x.value) != Some(&d.value),
+                    (Some(o), Some(_)) => match o.get(job) {
+                        None => true,
+                        Some(x) => x.incomplete || d.incomplete || x.value != d.value,
+                    },
                     (None, Some(_)) => true,
                 };
                 if differs {
@@ -622,44 +747,30 @@ pub fn effects(
     // Entries that read a dropped file through explicit references (file-to-file
     // edges).
     if !fx.drop.is_empty() {
-        // node → predecessor on the way from a dropped file (itself for the file).
-        let mut reach: HashMap<u32, u32> = HashMap::new();
-        let mut queue: std::collections::VecDeque<u32> = Default::default();
+        let reach = &mut fx.readers;
+        let mut queue: std::collections::VecDeque<NodeId> = Default::default();
         for c in changes.iter().filter(|c| fx.drop.contains(&c.path)) {
             if let Some(n) = g.node_by_path(&c.path)
                 && !is_pseudo(g, n)
-                && !reach.contains_key(&n.0)
+                && !reach.contains_key(&n)
             {
-                reach.insert(n.0, n.0);
-                queue.push_back(n.0);
+                reach.insert(n, n);
+                queue.push_back(n);
             }
         }
         while let Some(n) = queue.pop_front() {
-            let (preds, attrs) = rev.neighbors(NodeId(n));
+            let (preds, attrs) = rev.neighbors(n);
             for (&p, attr) in preds.iter().zip(attrs) {
                 let pn = NodeId(p);
                 if matches!(attr.kind(), RefKind::FsReadDir | RefKind::Manifest) {
                     continue;
                 }
-                if is_pseudo(g, pn) || g.is_external(pn) || reach.contains_key(&p) {
+                if is_pseudo(g, pn) || g.is_external(pn) || reach.contains_key(&pn) {
                     continue;
                 }
-                reach.insert(p, n);
-                queue.push_back(p);
+                reach.insert(pn, n);
+                queue.push_back(pn);
             }
-        }
-        for &n in reach.keys() {
-            let mut chain = vec![NodeId(n)];
-            let mut at = n;
-            while let Some(&prev) = reach.get(&at) {
-                if prev == at {
-                    break;
-                }
-                chain.push(NodeId(prev));
-                at = prev;
-            }
-            chain.reverse();
-            fx.readers.insert(NodeId(n), chain);
         }
     }
 
@@ -847,7 +958,7 @@ pub fn script_effects(
                 let frameworks = g.test_frameworks(t);
                 launches.iter().any(|(fw, d)| {
                     frameworks.contains(&fw.as_str())
-                        && under(d, path)
+                        && launch_matches(fw, d, path)
                         && (fw != "gotest" || go_test_runs(d, path, &has_go_mod))
                 })
             };
@@ -910,11 +1021,23 @@ impl Effects {
         for (&t, (j, path)) in &self.tests {
             add(t, vec![*j, t], path);
         }
-        for (&n, chain) in &self.readers {
-            if let Some(first) = chain.first() {
-                let path = g.path(*first).to_owned();
-                add(n, chain.clone(), &path);
+        for &n in self.readers.keys() {
+            if !entries.contains(n) {
+                continue;
             }
+            // The path back from the dropped file, then the other way round.
+            let mut chain = vec![n];
+            let mut at = n;
+            while let Some(&prev) = self.readers.get(&at) {
+                if prev == at {
+                    break;
+                }
+                chain.push(prev);
+                at = prev;
+            }
+            chain.reverse();
+            let path = g.path(chain[0]).to_owned();
+            add(n, chain, &path);
         }
         report
             .entries

@@ -19,6 +19,10 @@ export function shutdownDaemon({ project }: { project: Project }) {
       if (project.packageManager === "npm") {
         command = `npm exec -c 'turbo daemon stop'`;
       }
+      if (project.packageManager === "vlt") {
+        // vlt reads flags as its own until a `--`
+        command = `vlt exec-local -- turbo daemon stop`;
+      }
 
       exec(command, execOpts);
     }

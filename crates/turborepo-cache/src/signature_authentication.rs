@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{env, io::Read};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -9,6 +11,8 @@ use thiserror::Error;
 type HmacSha256 = Hmac<Sha256>;
 
 pub const MIN_SIGNATURE_KEY_LENGTH: usize = 32;
+/// The variable a run takes its artifact signing key from.
+pub(crate) const SIGNATURE_KEY_ENV_VAR: &str = "TURBO_REMOTE_CACHE_SIGNATURE_KEY";
 const SIGNATURE_MESSAGE_PREFIX: &[u8] = b"artifact-signature:v2";
 
 #[derive(Debug, Error)]
@@ -40,15 +44,26 @@ pub enum SignatureError {
 #[derive(Debug)]
 pub struct ArtifactSignatureAuthenticator {
     pub(crate) team_id: Vec<u8>,
-    // An override for testing purposes (to avoid env var race conditions)
-    pub(crate) secret_key_override: Option<Vec<u8>>,
+    // Read once, when the remote store is built. `None` when the environment
+    // sets no key, which signing reports at the artifact rather than at build.
+    secret_key: Option<Vec<u8>>,
 }
 
 impl ArtifactSignatureAuthenticator {
-    pub fn new(team_id: Vec<u8>, secret_key_override: Option<Vec<u8>>) -> Self {
+    /// Reads the signing key once, so every artifact a run signs or verifies
+    /// uses the key the run started with, and the length check made when the
+    /// store was built applies to that same key.
+    pub fn from_env(team_id: Vec<u8>) -> Self {
+        Self::new(
+            team_id,
+            env::var_os(SIGNATURE_KEY_ENV_VAR).map(OsStringBytes::into_raw_vec),
+        )
+    }
+
+    pub fn new(team_id: Vec<u8>, secret_key: Option<Vec<u8>>) -> Self {
         Self {
             team_id,
-            secret_key_override,
+            secret_key,
         }
     }
 
@@ -65,18 +80,13 @@ impl ArtifactSignatureAuthenticator {
         Ok(())
     }
 
-    // Gets secret key from either secret key override or environment variable.
     // HMAC_SHA256 has no key length limit, although it's generally recommended
     // to keep key length under 64 bytes since anything longer is hashed using
     // SHA-256.
-    fn secret_key(&self) -> Result<Vec<u8>, SignatureError> {
-        if let Some(secret_key) = &self.secret_key_override {
-            return Ok(secret_key.to_vec());
-        }
-
-        Ok(env::var_os("TURBO_REMOTE_CACHE_SIGNATURE_KEY")
-            .ok_or(SignatureError::NoSignatureSecretKey)?
-            .into_raw_vec())
+    fn secret_key(&self) -> Result<&[u8], SignatureError> {
+        self.secret_key
+            .as_deref()
+            .ok_or(SignatureError::NoSignatureSecretKey)
     }
 
     /// Writes every field that precedes the artifact body. The body is the
@@ -88,7 +98,7 @@ impl ArtifactSignatureAuthenticator {
         hash: &[u8],
         body_len: u64,
     ) -> Result<HmacSha256, SignatureError> {
-        let mut mac = HmacSha256::new_from_slice(&self.secret_key()?)?;
+        let mut mac = HmacSha256::new_from_slice(self.secret_key()?)?;
         update_message_field(&mut mac, SIGNATURE_MESSAGE_PREFIX);
         update_message_field(&mut mac, hash);
         update_message_field(&mut mac, &self.team_id);
@@ -149,6 +159,7 @@ impl ArtifactSignatureAuthenticator {
         tag.verify(expected_tag)
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub fn generate_tag_bytes(
         &self,
@@ -171,6 +182,7 @@ impl ArtifactSignatureAuthenticator {
         Ok(BASE64_STANDARD.encode(hmac_output.into_bytes()))
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub fn validate(
         &self,
@@ -357,10 +369,10 @@ mod tests {
 
     #[test]
     fn test_streaming_tag_matches_in_memory_tag() -> Result<()> {
-        let signature = ArtifactSignatureAuthenticator {
-            team_id: b"team-stream".to_vec(),
-            secret_key_override: Some(b"streaming-secret-key-that-is-long-enough".to_vec()),
-        };
+        let signature = ArtifactSignatureAuthenticator::new(
+            b"team-stream".to_vec(),
+            Some(b"streaming-secret-key-that-is-long-enough".to_vec()),
+        );
 
         // A body larger than the reader's internal chunk size, with bytes
         // that do not repeat so chunk boundaries cannot mask ordering bugs.
@@ -407,10 +419,8 @@ mod tests {
 
     #[test]
     fn test_streaming_tag_empty_body_matches_in_memory() -> Result<()> {
-        let signature = ArtifactSignatureAuthenticator {
-            team_id: b"team".to_vec(),
-            secret_key_override: Some(b"key".to_vec()),
-        };
+        let signature =
+            ArtifactSignatureAuthenticator::new(b"team".to_vec(), Some(b"key".to_vec()));
         let expected = signature.generate_tag(b"hash", b"")?;
         assert_eq!(
             signature.generate_tag_reader(b"hash", &b""[..], 0)?,
@@ -422,10 +432,8 @@ mod tests {
 
     fn test_signature(test_case: TestCase) -> Result<()> {
         let secret_key = test_case.secret_key.as_bytes().to_vec();
-        let signature = ArtifactSignatureAuthenticator {
-            team_id: test_case.team_id.to_vec(),
-            secret_key_override: Some(secret_key),
-        };
+        let signature =
+            ArtifactSignatureAuthenticator::new(test_case.team_id.to_vec(), Some(secret_key));
 
         let hash = test_case.artifact_hash;
         let artifact_body = &test_case.artifact_body;
@@ -438,10 +446,10 @@ mod tests {
         assert!(!signature.validate(hash, artifact_body, &bad_tag)?);
 
         // Use a different key and confirm the original tag is no longer valid
-        let different_signature = ArtifactSignatureAuthenticator {
-            team_id: test_case.team_id.to_vec(),
-            secret_key_override: Some(b"some other key".to_vec()),
-        };
+        let different_signature = ArtifactSignatureAuthenticator::new(
+            test_case.team_id.to_vec(),
+            Some(b"some other key".to_vec()),
+        );
 
         assert!(!different_signature.validate_tag(hash, artifact_body, tag.as_ref())?);
 
@@ -455,10 +463,10 @@ mod tests {
 
     #[test]
     fn test_key_too_short_rejected() {
-        let auth = ArtifactSignatureAuthenticator {
-            team_id: b"team".to_vec(),
-            secret_key_override: Some(b"only31bytes_padded_to_31_bytes!".to_vec()),
-        };
+        let auth = ArtifactSignatureAuthenticator::new(
+            b"team".to_vec(),
+            Some(b"only31bytes_padded_to_31_bytes!".to_vec()),
+        );
         assert_eq!(auth.secret_key().unwrap().len(), 31);
 
         let err = auth.validate_key_length().unwrap_err();
@@ -477,22 +485,20 @@ mod tests {
 
     #[test]
     fn test_key_exactly_32_bytes_accepted() {
-        let auth = ArtifactSignatureAuthenticator {
-            team_id: b"team".to_vec(),
-            secret_key_override: Some(b"exactly_32_bytes_long_key_value!".to_vec()),
-        };
+        let auth = ArtifactSignatureAuthenticator::new(
+            b"team".to_vec(),
+            Some(b"exactly_32_bytes_long_key_value!".to_vec()),
+        );
         assert_eq!(auth.secret_key().unwrap().len(), 32);
         auth.validate_key_length().unwrap();
     }
 
     #[test]
     fn test_key_longer_than_32_bytes_accepted() {
-        let auth = ArtifactSignatureAuthenticator {
-            team_id: b"team".to_vec(),
-            secret_key_override: Some(
-                b"this_key_is_definitely_longer_than_32_bytes_total".to_vec(),
-            ),
-        };
+        let auth = ArtifactSignatureAuthenticator::new(
+            b"team".to_vec(),
+            Some(b"this_key_is_definitely_longer_than_32_bytes_total".to_vec()),
+        );
         assert!(auth.secret_key().unwrap().len() > 32);
         auth.validate_key_length().unwrap();
     }
@@ -500,10 +506,7 @@ mod tests {
     #[test]
     fn test_short_key_still_works_for_signing() {
         // Without the future flag, short keys must still work (backward compat)
-        let auth = ArtifactSignatureAuthenticator {
-            team_id: b"team".to_vec(),
-            secret_key_override: Some(b"short".to_vec()),
-        };
+        let auth = ArtifactSignatureAuthenticator::new(b"team".to_vec(), Some(b"short".to_vec()));
         let tag = auth.generate_tag(b"hash", b"body").unwrap();
         assert!(auth.validate(b"hash", b"body", &tag).unwrap());
     }
@@ -511,14 +514,9 @@ mod tests {
     #[test]
     fn test_signature_fields_are_separated() {
         let secret_key = b"shared signing key".to_vec();
-        let attacker = ArtifactSignatureAuthenticator {
-            team_id: b"team_abc".to_vec(),
-            secret_key_override: Some(secret_key.clone()),
-        };
-        let victim = ArtifactSignatureAuthenticator {
-            team_id: b"team_ab".to_vec(),
-            secret_key_override: Some(secret_key),
-        };
+        let attacker =
+            ArtifactSignatureAuthenticator::new(b"team_abc".to_vec(), Some(secret_key.clone()));
+        let victim = ArtifactSignatureAuthenticator::new(b"team_ab".to_vec(), Some(secret_key));
 
         let tag = attacker.generate_tag(b"0123456789abcdef", b"body").unwrap();
 

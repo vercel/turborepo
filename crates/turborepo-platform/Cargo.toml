@@ -6,6 +6,9 @@ license = "MIT"
 publish = false
 description = "Dependency-free OS and architecture values shared by Turborepo crates"
 
+[package.metadata]
+concept = "Operating system, architecture, and C library of a target or host."
+
 [lints]
 workspace = true
 

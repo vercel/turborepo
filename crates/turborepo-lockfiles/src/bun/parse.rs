@@ -169,59 +169,32 @@ impl FromStr for BunLockfile {
             );
         }
 
-        // The ident map and the package index read `packages` independently.
-        let (key_to_entry, index) = rayon::join(
-            || build_key_to_entry(&data.packages),
-            || PackageIndex::new(&data.packages),
-        );
-        let key_to_entry = key_to_entry?;
+        validate_ident_checksums(&data.packages)?;
+        let index = PackageIndex::new(&data.packages);
 
-        Ok(Self {
-            data,
-            key_to_entry,
-            index,
-        })
+        Ok(Self { data, index })
     }
 }
 
-fn build_key_to_entry(
+/// One ident can be installed at several keys, but every installation of it
+/// must come from the same artifact.
+pub(super) fn validate_ident_checksums(
     packages: &super::Map<String, super::PackageEntry>,
-) -> Result<HashMap<String, String>, crate::Error> {
-    // Build key_to_entry map
-    // When there are multiple lockfile keys with the same ident (e.g., nested
-    // versions), we pick the FIRST one in sorted order for determinism.
-    // Sort keys to ensure deterministic selection: workspace-specific entries (with
-    // /) come before hoisted entries (without /) in the sort order.
-    let mut sorted_keys: Vec<_> = packages.keys().collect();
-    sorted_keys.sort();
-
-    let mut key_to_entry: HashMap<String, String> = HashMap::with_capacity(packages.len());
-    for path in sorted_keys {
-        let Some(info) = packages.get(path) else {
-            continue;
-        };
-
-        if let Some(prev_path) = key_to_entry.get(&info.ident) {
-            let Some(prev_info) = packages.get(prev_path) else {
-                continue;
-            };
-
-            // Verify checksums match for duplicate idents
-            if prev_info.checksum != info.checksum {
-                return Err(Error::MismatchedShas {
-                    ident: info.ident.clone(),
-                    sha1: prev_info.checksum.clone().unwrap_or_default(),
-                    sha2: info.checksum.clone().unwrap_or_default(),
-                }
-                .into());
-            }
-            // Skip this entry - we already have one for this ident
-        } else {
-            // First time seeing this ident
-            key_to_entry.insert(info.ident.clone(), path.clone());
+) -> Result<(), Error> {
+    let mut checksums: HashMap<&str, &str> = HashMap::with_capacity(packages.len());
+    for entry in packages.values() {
+        let checksum = entry.checksum.as_deref().unwrap_or_default();
+        if let Some(previous) = checksums.insert(entry.ident.as_str(), checksum)
+            && previous != checksum
+        {
+            return Err(Error::MismatchedShas {
+                ident: entry.ident.clone(),
+                sha1: previous.to_string(),
+                sha2: checksum.to_string(),
+            });
         }
     }
-    Ok(key_to_entry)
+    Ok(())
 }
 
 #[cfg(test)]

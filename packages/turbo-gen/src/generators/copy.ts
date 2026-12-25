@@ -2,12 +2,10 @@ import path from "node:path";
 import type { CopyFilterAsync } from "fs-extra";
 import fs from "fs-extra";
 import picocolors from "picocolors";
-import {
-  createProject,
-  logger,
-  type DependencyGroups,
-  type PackageJson
-} from "@turbo/utils";
+import { createProject } from "@turbo/utils/create-project";
+import * as logger from "@turbo/utils/logger";
+import { readVltConfigFile } from "@turbo/utils/vlt";
+import type { DependencyGroups, PackageJson } from "@turbo/utils/types";
 import { gatherAddRequirements } from "../utils/gather-add-requirements";
 import type { TurboGeneratorArguments } from "./types";
 
@@ -50,6 +48,22 @@ export async function generate({ project, opts }: TurboGeneratorArguments) {
       if (fs.existsSync(path.join(location.absolute, "pnpm-workspace.yaml"))) {
         throw new Error(
           "New workspace root detected - unexpected pnpm-workspace.yaml"
+        );
+      }
+
+      // vlt.json also holds vlt's other config, so only its workspaces make a workspace root
+      const vltJsonPath = path.join(location.absolute, "vlt.json");
+      const vltJson = readVltConfigFile(vltJsonPath) as
+        | { workspaces?: unknown }
+        | null
+        | undefined;
+      if (
+        vltJson &&
+        typeof vltJson === "object" &&
+        vltJson.workspaces !== undefined
+      ) {
+        throw new Error(
+          "New workspace root detected - unexpected 'workspaces' field in vlt.json"
         );
       }
     } catch (err) {

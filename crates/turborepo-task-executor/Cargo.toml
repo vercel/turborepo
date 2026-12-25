@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "Running one task: its command, cache check, process, output, and cache save."
+
 [lints]
 workspace = true
 
@@ -17,17 +20,32 @@ turborepo-types = { path = "../turborepo-types" }
 # Package graph types for command providers
 turborepo-repository = { path = "../turborepo-repository" }
 
+# Microfrontends configuration the command providers read
+turborepo-microfrontends-config = { path = "../turborepo-microfrontends-config" }
+
 # Cache
 turborepo-cache = { path = "../turborepo-cache" }
 turborepo-run-cache = { path = "../turborepo-run-cache" }
-
-# UI
-turborepo-ui = { path = "../turborepo-ui", features = ["tui"] }
 
 # Command execution
 shell-words = { workspace = true }
 turborepo-env = { workspace = true }
 turborepo-process = { workspace = true }
+
+# Walking the task graph and hashing its tasks
+convert_case = "0.6.0"
+itertools = { workspace = true }
+petgraph = { workspace = true }
+rayon = "1.7.0"
+turborepo-engine = { workspace = true }
+turborepo-hash = { workspace = true }
+turborepo-rayon-compat = { workspace = true }
+turborepo-scm = { workspace = true }
+turborepo-task-hash = { workspace = true }
+wax = { workspace = true }
+
+# Repository state the visitor reads
+turborepo-run-context = { workspace = true }
 
 # CI detection for output
 
@@ -40,17 +58,16 @@ turborepo-telemetry = { path = "../turborepo-telemetry" }
 # Used for output types
 
 # Async runtime
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["sync", "rt"] }
 
 # Async utilities
+futures = { workspace = true }
 
 # Serialization (for config)
 serde = { workspace = true }
 
-# Console styling
-console = { workspace = true }
-
 # Error handling
+miette = { workspace = true }
 thiserror = { workspace = true }
 
 # Logging
@@ -66,8 +83,10 @@ which = { workspace = true }
 # Case conversion for error codes
 
 [dev-dependencies]
+insta = { workspace = true }
+pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-turborepo-repository = { path = "../turborepo-repository", features = [
-  "test-util",
-] }
+turborepo-microfrontends = { workspace = true }
+turborepo-scm = { workspace = true }
+turborepo-style = { workspace = true }

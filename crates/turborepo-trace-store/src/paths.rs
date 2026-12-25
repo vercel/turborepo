@@ -13,34 +13,41 @@ use turborepo_trace_core::fs::normalize;
 /// Both must be absolute and normalized. Returns `path` as an absolute string
 /// when it is outside `repo`.
 pub fn rel_to(base: &Path, repo: &Path, path: &Path) -> String {
-    use turborepo_trace_core::os::OsStrExt;
-    // Normalized absolute paths: a component prefix is a byte prefix ending at a
-    // separator.
-    let under = |p: &[u8], d: &[u8]| -> Option<usize> {
-        if d == b"/" {
-            return p.starts_with(b"/").then_some(1);
-        }
-        let rest = p.strip_prefix(d)?;
-        match rest.first() {
-            None => Some(d.len()),
-            Some(b'/') => Some(d.len() + 1),
-            Some(_) => None,
-        }
-    };
-    let pb = path.as_os_str().as_bytes();
-    if under(pb, repo.as_os_str().as_bytes()).is_none() {
+    #[cfg(windows)]
+    if !path.starts_with(repo) {
         return path.to_string_lossy().into_owned();
     }
-    if let Some(i) = under(pb, base.as_os_str().as_bytes()) {
-        let rest = &pb[i.min(pb.len())..];
-        // `components` would drop empty and `.` components: only a clean rest is taken
-        // as is.
-        if rest.is_empty()
-            || !rest
-                .split(|&b| b == b'/')
-                .any(|c| c.is_empty() || c == b".")
-        {
-            return String::from_utf8_lossy(rest).into_owned();
+    #[cfg(not(windows))]
+    {
+        use turborepo_trace_core::os::OsStrExt;
+        // Normalized absolute paths: a component prefix is a byte prefix ending at a
+        // separator.
+        let under = |p: &[u8], d: &[u8]| -> Option<usize> {
+            if d == b"/" {
+                return p.starts_with(b"/").then_some(1);
+            }
+            let rest = p.strip_prefix(d)?;
+            match rest.first() {
+                None => Some(d.len()),
+                Some(b'/') => Some(d.len() + 1),
+                Some(_) => None,
+            }
+        };
+        let pb = path.as_os_str().as_bytes();
+        if under(pb, repo.as_os_str().as_bytes()).is_none() {
+            return path.to_string_lossy().into_owned();
+        }
+        if let Some(i) = under(pb, base.as_os_str().as_bytes()) {
+            let rest = &pb[i.min(pb.len())..];
+            // `components` would drop empty and `.` components: only a clean rest is taken
+            // as is.
+            if rest.is_empty()
+                || !rest
+                    .split(|&b| b == b'/')
+                    .any(|c| c.is_empty() || c == b".")
+            {
+                return String::from_utf8_lossy(rest).into_owned();
+            }
         }
     }
     let b: Vec<Component<'_>> = base.components().collect();

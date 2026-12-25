@@ -3,12 +3,14 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{UncertaintyKind, eval::Value};
+use turborepo_trace_core::{
+    UncertaintyKind,
+    eval::Value,
+    fsx::{self, PathFsx},
+};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use crate::{
-    fsx,
-    fsx::PathFsx,
     inputs::{
         ConfigValues, EdgeKind, FrameworkUncertainty, GlobalInputs, ImplicitEdge, InputRef,
         InputRole, MembershipSpec, MockPolicy, MockSite, Project, ResolutionOverrides,

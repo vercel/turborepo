@@ -53,11 +53,11 @@
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrowFunctionBody, AssignmentExpression, AssignmentTarget, AwaitExpression,
-    CallExpression, Decorator, Expression, FunctionBody, IdentifierReference,
-    ImportDeclarationSpecifier, ImportExpression, NewExpression, ObjectProperty,
-    PropertyDefinition, PropertyKind, Statement, StaticBlock, TaggedTemplateExpression,
-    UnaryExpression, UnaryOperator, UpdateExpression, YieldExpression,
+    AccessorProperty, Argument, ArrowFunctionBody, AssignmentExpression, AssignmentTarget,
+    AwaitExpression, CallExpression, Decorator, Expression, FunctionBody, IdentifierReference,
+    ImportDeclarationSpecifier, ImportExpression, MethodDefinition, MethodDefinitionKind,
+    NewExpression, ObjectProperty, PropertyDefinition, PropertyKind, Statement, StaticBlock,
+    TaggedTemplateExpression, UnaryExpression, UnaryOperator, UpdateExpression, YieldExpression,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -240,6 +240,24 @@ impl<'a> Visit<'a> for Scan<'_> {
         }
         // An instance field's value runs when the class is constructed, which
         // nothing allowed here does.
+    }
+
+    fn visit_method_definition(&mut self, it: &MethodDefinition<'a>) {
+        // A getter or setter runs when the property is read or written. A static
+        // getter runs at the top level of a module that reads it, including a
+        // module that only a route function imports. Proving no load-time read
+        // reaches it needs the whole closure, so a class accessor is not inert.
+        if matches!(
+            it.kind,
+            MethodDefinitionKind::Get | MethodDefinitionKind::Set
+        ) {
+            self.no("a class accessor", it.span.start);
+        }
+        walk::walk_method_definition(self, it);
+    }
+
+    fn visit_accessor_property(&mut self, it: &AccessorProperty<'a>) {
+        self.no("a class accessor", it.span.start);
     }
 
     fn visit_decorator(&mut self, it: &Decorator<'a>) {
@@ -481,6 +499,17 @@ function segments(dir) {
             ),
             ("export class A { static x = make(); }", "a static field"),
             ("export class A { static { go(); } }", "a static block"),
+            (
+                "class Paths { static get old() { return '/a'; } }\nexport const paths = { old: \
+                 Paths.old };",
+                "a class accessor",
+            ),
+            (
+                "export class A { get x() { return 1; } }",
+                "a class accessor",
+            ),
+            ("export class A { set x(v) { go(v); } }", "a class accessor"),
+            ("export class A { accessor x = 1; }", "a class accessor"),
             ("const data = await load();", "`await`"),
             ("const m = await import('./m.mjs');", "`await`"),
             ("let n = 0;\nn++;", "an update"),

@@ -1,11 +1,9 @@
 //! Small PTY adapter for the black-box TUI tests. Ghostty stays on the test
 //! thread; the reader only transports bytes and never owns native render state.
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io::{self, Read, Write},
     path::Path,
-    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -18,6 +16,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use libghostty_vt::{
     RenderState, Terminal,
+    effect::OnPtyWrite,
     render::{CellIterator, RowIterator},
 };
 use nix::{
@@ -80,10 +79,7 @@ impl Frame {
             .join("\n")
     }
 
-    fn read<'alloc>(
-        terminal: &Terminal<'alloc, '_>,
-        render: &mut RenderState<'alloc>,
-    ) -> Result<Self> {
+    fn read<'alloc>(terminal: &Terminal<'alloc>, render: &mut RenderState<'alloc>) -> Result<Self> {
         let mut frame = Self {
             cols: terminal.cols()?,
             rows: terminal.rows()?,
@@ -128,10 +124,18 @@ pub struct Shot {
     pub frame: Frame,
 }
 
+#[derive(Default)]
+struct Replies(Vec<u8>);
+
+impl OnPtyWrite for Replies {
+    fn on_pty_write(&mut self, _terminal: &Terminal<'_>, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+    }
+}
+
 pub struct Session {
-    terminal: Terminal<'static, 'static>,
+    terminal: Terminal<'static>,
     render: RenderState<'static>,
-    replies: Rc<RefCell<Vec<u8>>>,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
@@ -147,9 +151,9 @@ impl Session {
         let program = command.first().context("empty PTY command")?;
         let mut terminal = Terminal::new(options.cols, options.rows)?;
         let render = RenderState::new()?;
-        let replies = Rc::new(RefCell::new(Vec::new()));
-        let pending = Rc::clone(&replies);
-        terminal.on_pty_write(move |_, bytes| pending.borrow_mut().extend_from_slice(bytes))?;
+        terminal
+            .register_effects(Replies::default())?
+            .with_on_pty_write()?;
         let pair = native_pty_system().openpty(PtySize {
             cols: options.cols,
             rows: options.rows,
@@ -188,7 +192,6 @@ impl Session {
         let mut session = Self {
             terminal,
             render,
-            replies,
             master: pair.master,
             writer,
             child,
@@ -237,7 +240,7 @@ impl Session {
     }
 
     fn answer_queries(&mut self) -> Result<()> {
-        let replies = std::mem::take(&mut *self.replies.borrow_mut());
+        let replies = std::mem::take(&mut self.terminal.effect_handler_mut::<Replies>()?.0);
         if !replies.is_empty() {
             self.send(&replies)?;
         }
@@ -328,15 +331,31 @@ impl Session {
                 unsafe { libc::getsid(candidate as i32) == pid as i32 }
             };
             // Do not scan under a root PID known to have been reused after reap.
-            if (running || kill(root, None) == Err(nix::errno::Errno::ESRCH))
-                && let Ok(output) = std::process::Command::new("/bin/ps")
-                    .args(["-axo", "pid="])
-                    .output()
-            {
-                let pids = String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .filter_map(|line| line.trim().parse::<u32>().ok())
-                    .collect::<BTreeSet<_>>();
+            if running || kill(root, None) == Err(nix::errno::Errno::ESRCH) {
+                let pids: BTreeSet<u32> = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        std::fs::read_dir("/proc")
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .filter_map(|entry| entry.file_name().to_string_lossy().parse().ok())
+                            .collect()
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        std::process::Command::new("/bin/ps")
+                            .args(["-axo", "pid="])
+                            .output()
+                            .map(|output| {
+                                String::from_utf8_lossy(&output.stdout)
+                                    .lines()
+                                    .filter_map(|line| line.trim().parse::<u32>().ok())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    }
+                };
                 // A set avoids duplicates; no parent traversal means no cycles.
                 for candidate in pids.into_iter().rev() {
                     if candidate != pid && owned(candidate) {
@@ -410,7 +429,7 @@ mod tests {
         );
         let red = terminal
             .color_palette()?
-            .get(libghostty_vt::style::PaletteIndex::RED);
+            .get(libghostty_vt::color::PaletteIndex::RED);
         assert_eq!(
             frame.cells[1].foreground,
             Color {
@@ -477,13 +496,38 @@ mod tests {
                 kill(Pid::from_raw(child_pid), None).is_err(),
                 "PTY child survived cleanup"
             );
-            // A killed orphan may briefly remain a zombie until init reaps it.
-            let output = std::process::Command::new("/bin/ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()?;
-            let state = String::from_utf8_lossy(&output.stdout);
+            // A killed orphan may take a moment for the kernel to terminate,
+            // and may briefly remain a zombie until init reaps it.
+            let cleanup_deadline = Instant::now() + Duration::from_secs(1);
+            let state = loop {
+                let state = {
+                    #[cfg(target_os = "linux")]
+                    {
+                        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                            .ok()
+                            .and_then(|stat| {
+                                stat.rsplit_once(')')
+                                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_default()
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let output = std::process::Command::new("/bin/ps")
+                            .args(["-o", "stat=", "-p", &pid.to_string()])
+                            .output()?;
+                        String::from_utf8_lossy(&output.stdout).trim().to_string()
+                    }
+                };
+                if state.is_empty() || state.starts_with('Z') || Instant::now() >= cleanup_deadline
+                {
+                    break state;
+                }
+                thread::sleep(Duration::from_millis(5));
+            };
             assert!(
-                state.trim().is_empty() || state.trim().starts_with('Z'),
+                state.is_empty() || state.starts_with('Z'),
                 "descendant survived cleanup: {state}"
             );
             std::fs::remove_file(&pid_file)?;

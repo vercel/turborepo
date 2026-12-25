@@ -22,9 +22,10 @@ use turborepo_repository::{
     change_mapper::LockfileContents,
     package_graph::{PackageGraph, PackageName},
 };
-use turborepo_scope::{ChangedFilesDetector, TargetSelector, target_selector::GitRange};
+use turborepo_scope::{
+    ChangedFilesDetector, PackageMatcher, TargetSelector, target_selector::GitRange,
+};
 use turborepo_task_id::TaskId;
-use wax::Program;
 
 use crate::{Engine, TaskNode, task_has_command};
 
@@ -41,13 +42,10 @@ pub fn resolve_affected_tasks(
     managed_setup: bool,
 ) -> Result<HashSet<TaskId<'static>>, crate::Error> {
     let selector = TargetSelector {
-        git_range: Some(GitRange {
-            from_ref: affected_range.0.clone(),
-            to_ref: affected_range.1.clone(),
-            include_uncommitted: true,
-            allow_unknown_objects: true,
-            merge_base: true,
-        }),
+        git_range: Some(GitRange::affected(
+            affected_range.0.as_deref(),
+            affected_range.1.as_deref(),
+        )),
         include_dependents: true,
         ..Default::default()
     };
@@ -258,40 +256,57 @@ fn resolve_selector_to_tasks(
         );
     }
 
-    let base_tasks = resolve_base_tasks(
-        engine,
-        selector,
-        pkg_dep_graph,
-        scm,
-        repo_root,
-        entrypoints,
-        context,
-    )?;
+    let base_tasks = resolve_base_tasks(engine, selector, pkg_dep_graph, scm, repo_root, context)?;
+
+    // Requested entrypoints restrict which matched tasks are selected as
+    // themselves. Dependent expansion is the exception: it starts from every
+    // matched task, because a changed task the run did not request is what
+    // reaches the requested tasks that depend on it.
+    let selected_base: HashSet<TaskId<'static>> = match entrypoints {
+        Some(entrypoints) => base_tasks
+            .iter()
+            .filter(|task| entrypoints.contains(*task))
+            .cloned()
+            .collect(),
+        None => base_tasks.clone(),
+    };
 
     let mut result = HashSet::new();
 
     if selector.include_dependencies {
-        let deps = engine.collect_task_dependencies(&base_tasks);
+        let deps = engine.collect_task_dependencies(&selected_base);
         result.extend(deps);
     }
 
     if selector.include_dependents {
-        let dependents = engine.collect_task_dependents(&base_tasks);
+        let mut dependents = engine.collect_task_dependents(&base_tasks);
+        // The traversal includes its seeds and intermediate tasks. Matched
+        // tasks outside the requested entrypoints may seed the search, but
+        // neither they nor unrequested tasks on the path to a requested task
+        // are selected as command entrypoints; only the requested tasks that
+        // depend on them are.
+        if let Some(entrypoints) = entrypoints {
+            dependents.retain(|task| entrypoints.contains(task));
+        } else {
+            for task in base_tasks.difference(&selected_base) {
+                dependents.remove(task);
+            }
+        }
         result.extend(dependents);
     }
 
     if selector.include_dependencies || selector.include_dependents {
         if selector.exclude_self {
-            // Remove the originally matched tasks, keeping only the
+            // Remove the originally matched requested tasks, keeping only the
             // traversed deps/dependents.
-            for t in &base_tasks {
+            for t in &selected_base {
                 result.remove(t);
             }
         } else {
-            result.extend(base_tasks);
+            result.extend(selected_base);
         }
     } else {
-        result.extend(base_tasks);
+        result.extend(selected_base);
     }
 
     Ok(result)
@@ -301,17 +316,19 @@ fn resolve_selector_to_tasks(
 ///
 /// Combines name/directory matching (package-level) with git-range matching
 /// (task-level via inputs). When both are present, the result is their
-/// intersection (same semantics as the package-level filter).
+/// intersection (same semantics as the package-level filter). Requested
+/// entrypoints restrict this set in `resolve_selector_to_tasks`, after the
+/// traversal that starts from it.
 fn resolve_base_tasks(
     engine: &Engine,
     selector: &TargetSelector,
     pkg_dep_graph: &PackageGraph,
     scm: &impl ChangedFilesDetector,
     repo_root: &AbsoluteSystemPath,
-    entrypoints: Option<&HashSet<TaskId<'static>>>,
     context: &TaskSelectorContext<'_>,
 ) -> Result<HashSet<TaskId<'static>>, crate::Error> {
-    let tasks_from_packages = resolve_name_and_dir(engine, selector, pkg_dep_graph, context);
+    let tasks_from_packages =
+        resolve_name_and_dir(engine, selector, pkg_dep_graph, repo_root, context)?;
     let tasks_from_git_range = resolve_git_range(
         engine,
         selector,
@@ -322,18 +339,14 @@ fn resolve_base_tasks(
         context.managed_setup,
     )?;
 
-    let mut tasks = match (tasks_from_packages, tasks_from_git_range) {
+    Ok(match (tasks_from_packages, tasks_from_git_range) {
         (Some(pkg_tasks), Some(git_tasks)) => {
             // Intersection: task must match both name/dir AND git range.
             pkg_tasks.intersection(&git_tasks).cloned().collect()
         }
         (Some(tasks), None) | (None, Some(tasks)) => tasks,
         (None, None) => HashSet::new(),
-    };
-    if let Some(entrypoints) = entrypoints {
-        tasks.retain(|task| entrypoints.contains(task));
-    }
-    Ok(tasks)
+    })
 }
 
 /// Matches tasks by package name pattern and/or directory.
@@ -342,16 +355,18 @@ fn resolve_name_and_dir(
     engine: &Engine,
     selector: &TargetSelector,
     pkg_dep_graph: &PackageGraph,
+    repo_root: &AbsoluteSystemPath,
     context: &TaskSelectorContext<'_>,
-) -> Option<HashSet<TaskId<'static>>> {
+) -> Result<Option<HashSet<TaskId<'static>>>, crate::Error> {
     let has_name = !selector.name_pattern.is_empty();
     let has_dir = selector.parent_dir.is_some();
 
     if !has_name && !has_dir && selector.tag.is_none() {
-        return None;
+        return Ok(None);
     }
 
-    let matching_packages = find_matching_packages(selector, pkg_dep_graph);
+    let matching_packages =
+        PackageMatcher::new(selector, pkg_dep_graph, repo_root)?.matching_packages();
     let mut tasks = engine.task_ids_for_packages(&matching_packages);
     if let Some(tag) = &selector.tag {
         tasks.retain(|task| {
@@ -361,51 +376,7 @@ fn resolve_name_and_dir(
                     .is_some_and(|def| def.tags.contains(tag))
         });
     }
-    Some(tasks)
-}
-
-/// Finds packages matching a selector's name pattern and/or directory.
-fn find_matching_packages(
-    selector: &TargetSelector,
-    pkg_dep_graph: &PackageGraph,
-) -> HashSet<PackageName> {
-    let mut packages: HashSet<PackageName> = HashSet::new();
-
-    // Directory matching
-    if let Some(parent_dir) = &selector.parent_dir {
-        let parent_dir_unix = parent_dir.to_unix();
-        if let Ok(globber) = wax::Glob::new(parent_dir_unix.as_str()) {
-            if parent_dir.as_str() == "." {
-                packages.insert(PackageName::Root);
-            } else {
-                for (name, directory) in pkg_dep_graph.package_scope_directories() {
-                    if globber.is_match(directory.as_path()) {
-                        packages.insert(name);
-                    }
-                }
-            }
-        }
-    } else {
-        // Root is also a Turbo task namespace even when there is no root
-        // JavaScript package. Keep it available for name matching without
-        // pretending that it owns the repository directory.
-        packages.insert(PackageName::Root);
-        packages.extend(
-            pkg_dep_graph
-                .package_scope_directories()
-                .map(|(name, _)| name),
-        );
-    }
-
-    // Name pattern matching
-    if !selector.name_pattern.is_empty()
-        && let Ok(matcher) = turborepo_scope::simple_glob::SimpleGlob::new(&selector.name_pattern)
-    {
-        use turborepo_scope::simple_glob::Match;
-        packages.retain(|name| matcher.is_match(name.as_ref()));
-    }
-
-    packages
+    Ok(Some(tasks))
 }
 
 /// Matches tasks by git range using task-level input matching.
@@ -469,7 +440,8 @@ fn resolve_match_dependencies(
 
     // Find all tasks in the named packages
     let mut package_tasks =
-        resolve_name_and_dir(engine, selector, pkg_dep_graph, context).unwrap_or_default();
+        resolve_name_and_dir(engine, selector, pkg_dep_graph, repo_root, context)?
+            .unwrap_or_default();
     if let Some(entrypoints) = entrypoints {
         package_tasks.retain(|task| entrypoints.contains(task));
     }
@@ -509,14 +481,7 @@ fn get_changed_files(
     git_range: &GitRange,
 ) -> Result<Result<turborepo_types::TaskInputChanges, turborepo_scm::git::InvalidRange>, crate::Error>
 {
-    let result = scm.task_input_changes(
-        repo_root,
-        git_range.from_ref.as_deref(),
-        git_range.to_ref.as_deref(),
-        git_range.include_uncommitted,
-        git_range.allow_unknown_objects,
-        git_range.merge_base,
-    )?;
+    let result = scm.task_input_changes(repo_root, git_range)?;
     Ok(result)
 }
 
@@ -721,40 +686,24 @@ mod tests {
 
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
     use turborepo_repository::{
-        discovery::{DiscoveryResponse, PackageDiscovery},
+        bootstrap::Registry,
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
         package_manager::PackageManager,
+        test_support::StaticPackageDiscovery,
+        toolchain::ToolchainId,
     };
-    use turborepo_scope::{ChangedFilesDetector, TargetSelector};
+    use turborepo_scope::{ChangedFilesDetector, GitRange, TargetSelector};
     use turborepo_task_id::TaskId;
     use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputs};
 
     use crate::{Building, Engine};
 
-    struct MockDiscovery;
-
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-            Ok(DiscoveryResponse {
-                package_manager: PackageManager::Npm,
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-            self.discover_packages().await
-        }
-    }
-
     async fn make_pkg_graph(repo_root: &AbsoluteSystemPath, packages: &[&str]) -> PackageGraph {
         let mut pkgs = HashMap::new();
         for name in packages {
             let path = repo_root.join_components(&["packages", name, "package.json"]);
+            path.ensure_dir().unwrap();
             let pkg = PackageJson {
                 name: Some(turborepo_errors::Spanned::new(name.to_string())),
                 ..Default::default()
@@ -762,7 +711,7 @@ mod tests {
             pkgs.insert(path, pkg);
         }
         PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(pkgs))
             .build()
             .await
@@ -804,7 +753,7 @@ mod tests {
         }
     }
 
-    type DetectorCall = (Option<String>, Option<String>, bool, bool, bool);
+    type DetectorCall = GitRange;
 
     struct FixedChangedFiles {
         files: HashSet<AnchoredSystemPathBuf>,
@@ -815,46 +764,25 @@ mod tests {
         fn changed_files(
             &self,
             _turbo_root: &AbsoluteSystemPath,
-            from_ref: Option<&str>,
-            to_ref: Option<&str>,
-            include_uncommitted: bool,
-            allow_unknown_objects: bool,
-            merge_base: bool,
+            range: &GitRange,
         ) -> Result<
             Result<HashSet<AnchoredSystemPathBuf>, turborepo_scm::git::InvalidRange>,
             turborepo_scm::Error,
         > {
-            self.calls.lock().unwrap().push((
-                from_ref.map(str::to_string),
-                to_ref.map(str::to_string),
-                include_uncommitted,
-                allow_unknown_objects,
-                merge_base,
-            ));
+            self.calls.lock().unwrap().push(range.clone());
             Ok(Ok(self.files.clone()))
         }
 
         fn task_input_changes(
             &self,
             root: &AbsoluteSystemPath,
-            from: Option<&str>,
-            to: Option<&str>,
-            include_uncommitted: bool,
-            allow_unknown_objects: bool,
-            merge_base: bool,
+            range: &GitRange,
         ) -> Result<
             Result<turborepo_types::TaskInputChanges, turborepo_scm::git::InvalidRange>,
             turborepo_scm::Error,
         > {
-            self.changed_files(
-                root,
-                from,
-                to,
-                include_uncommitted,
-                allow_unknown_objects,
-                merge_base,
-            )
-            .map(|files| files.map(turborepo_types::TaskInputChanges::from_tracked))
+            self.changed_files(root, range)
+                .map(|files| files.map(turborepo_types::TaskInputChanges::from_tracked))
         }
     }
 
@@ -1078,14 +1006,79 @@ mod tests {
         assert!(affected.contains(&build));
         assert_eq!(
             *detector.calls.lock().unwrap(),
-            [(
-                Some("main".to_string()),
-                Some("HEAD".to_string()),
-                true,
-                true,
-                true
-            )]
+            [GitRange::affected(Some("main"), Some("HEAD"))]
         );
+    }
+
+    #[tokio::test]
+    async fn task_filters_match_bare_and_toolchain_qualified_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        root.join_component("Cargo.toml")
+            .create_with_contents(
+                r#"[workspace]
+members = ["crates/*"]
+[workspace.metadata]
+name = "acme""#,
+            )
+            .unwrap();
+        for name in ["app", "lib"] {
+            let manifest = root.join_components(&["crates", name, "Cargo.toml"]);
+            manifest.ensure_dir().unwrap();
+            manifest
+                .create_with_contents(format!(
+                    r#"[package]
+name = "{name}"
+version = "0.1.0""#
+                ))
+                .unwrap();
+        }
+        root.join_component("js").create_dir_all().unwrap();
+        let graph = PackageGraph::builder(root, PackageJson::default())
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
+            .with_package_jsons(Some(HashMap::from([(
+                root.join_components(&["js", "package.json"]),
+                PackageJson {
+                    name: Some(turborepo_errors::Spanned::new("app".to_string())),
+                    ..Default::default()
+                },
+            )])))
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
+            .build_lazy()
+            .await
+            .unwrap();
+        let tasks = ["javascript:app", "rust:app", "lib"]
+            .map(|pkg| (TaskId::new(pkg, "build"), command_def()));
+        for (pattern, expected) in [
+            ("app", &["javascript:app", "rust:app"][..]),
+            ("ap*", &["javascript:app", "rust:app"]),
+            ("javascript:app", &["javascript:app"]),
+            ("javascript:*", &["javascript:app"]),
+            ("rust:app", &["rust:app"]),
+            ("rust:lib", &["lib"]),
+            ("rust:*", &["rust:app", "lib"]),
+            ("app{crates/*}", &["rust:app"]),
+            ("rust:*{js}", &[]),
+        ] {
+            let filtered = super::filter_engine_to_tasks(
+                make_engine(&tasks, &[]),
+                &[pattern.parse().unwrap()],
+                None,
+                graph.graph(),
+                &fixed_changed_files(&[]),
+                root,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                filtered
+                    .task_ids()
+                    .map(|task| task.package())
+                    .collect::<HashSet<_>>(),
+                expected.iter().copied().collect(),
+                "{pattern}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1094,35 +1087,114 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let pkg_graph = make_pkg_graph(root, &["web", "api"]).await;
 
-        let packages = super::find_matching_packages(
+        let packages = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
                 parent_dir: Some(AnchoredSystemPathBuf::from_raw("packages/*").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
-        );
+            root,
+        )
+        .unwrap()
+        .matching_packages();
         assert_eq!(
             packages,
             HashSet::from([PackageName::from("web"), PackageName::from("api")])
         );
 
-        let root_directory = super::find_matching_packages(
+        let root_directory = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
                 parent_dir: Some(AnchoredSystemPathBuf::from_raw(".").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
-        );
+            root,
+        )
+        .unwrap()
+        .matching_packages();
         assert_eq!(root_directory, HashSet::from([PackageName::Root]));
 
-        let root_namespace = super::find_matching_packages(
+        let root_namespace = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
                 name_pattern: "//".to_string(),
                 ..Default::default()
             },
             &pkg_graph,
-        );
+            root,
+        )
+        .unwrap()
+        .matching_packages();
         assert_eq!(root_namespace, HashSet::from([PackageName::Root]));
+    }
+
+    #[tokio::test]
+    async fn invalid_filters_report_the_shared_scope_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["web", "api"]).await;
+        let task = TaskId::new("web", "build");
+        let run = |selector: TargetSelector| {
+            super::filter_engine_to_tasks(
+                make_engine(&[(task.clone(), TaskDefinition::default())], &[]),
+                &[selector],
+                None,
+                &pkg_graph,
+                &fixed_changed_files(&[]),
+                root,
+                &[],
+            )
+        };
+
+        let error = run(TargetSelector {
+            parent_dir: Some(AnchoredSystemPathBuf::from_raw("packages/[").unwrap()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Scope(error)
+                    if matches!(
+                        error.as_ref(),
+                        turborepo_scope::ResolutionError::InvalidDirectoryGlob { .. }
+                    )
+            ),
+            "{error}"
+        );
+
+        let error = run(TargetSelector {
+            parent_dir: Some(AnchoredSystemPathBuf::from_raw("missing/*").unwrap()),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Scope(error)
+                    if matches!(
+                        error.as_ref(),
+                        turborepo_scope::ResolutionError::DirectoryDoesNotExist(_)
+                    )
+            ),
+            "{error}"
+        );
+
+        let error = run(TargetSelector {
+            name_pattern: "web(*".to_string(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                crate::Error::Scope(error)
+                    if matches!(
+                        error.as_ref(),
+                        turborepo_scope::ResolutionError::InvalidRegex(_)
+                    )
+            ),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1130,7 +1202,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let pkg_graph = PackageGraph::builder_optional(root, None)
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(HashMap::new()))
             .build()
             .await
@@ -1138,26 +1210,32 @@ mod tests {
 
         assert!(!pkg_graph.has_root_javascript_scope());
 
-        let root_directory = super::find_matching_packages(
+        let root_directory = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
                 parent_dir: Some(AnchoredSystemPathBuf::from_raw(".").unwrap()),
                 ..Default::default()
             },
             &pkg_graph,
-        );
+            root,
+        )
+        .unwrap()
+        .matching_packages();
         assert_eq!(
             root_directory,
             HashSet::from([PackageName::Root]),
             "{{.}} selects the root Turbo namespace without a root package"
         );
 
-        let root_namespace = super::find_matching_packages(
+        let root_namespace = turborepo_scope::PackageMatcher::new(
             &turborepo_scope::TargetSelector {
                 name_pattern: "//".to_string(),
                 ..Default::default()
             },
             &pkg_graph,
-        );
+            root,
+        )
+        .unwrap()
+        .matching_packages();
         assert_eq!(
             root_namespace,
             HashSet::from([PackageName::Root]),
@@ -2134,6 +2212,265 @@ mod tests {
         assert!(
             !selected.contains(&acme_test),
             "workspace aggregate is not a selected entrypoint: {selected:?}"
+        );
+    }
+
+    /// Regression: dependent expansion must start from the tasks the git range
+    /// matched, not from the requested entrypoints that survive restricting
+    /// them. Requesting `test` with `--filter=...[main]` while only `build`'s
+    /// inputs changed has to select the unchanged `test` task.
+    #[tokio::test]
+    async fn git_range_dependents_reach_requested_task_through_changed_dependency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let app_build = TaskId::new("app", "build");
+        let app_test = TaskId::new("app", "test");
+        let engine = make_engine(
+            &[
+                (app_build.clone(), def_with_inputs(&["src/**"], false)),
+                (app_test.clone(), def_with_inputs(&["tests/**"], false)),
+            ],
+            &[(app_test.clone(), app_build.clone())],
+        );
+        // A source-only change touches `build`'s inputs and nothing of `test`'s.
+        let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
+        let selector: TargetSelector = "...[main]".parse().unwrap();
+        let entrypoints = HashSet::from([app_test.clone()]);
+        let empty = HashSet::new();
+
+        let result = filter_cargo_task_graph(
+            engine,
+            &[selector],
+            &pkg_graph,
+            &changed_files,
+            root,
+            &empty,
+            Some(&entrypoints),
+            &empty,
+        );
+        let selected: HashSet<_> = result.task_ids().cloned().collect();
+
+        assert!(
+            selected.contains(&app_test),
+            "the requested test task is selected through its changed dependency: {selected:?}"
+        );
+    }
+
+    /// Regression: a changed task outside the requested entrypoints may seed
+    /// dependent expansion, but it must not itself become a command entrypoint.
+    #[tokio::test]
+    async fn git_range_dependents_do_not_select_unrequested_changed_tasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let app_build = TaskId::new("app", "build");
+        let app_test = TaskId::new("app", "test");
+        let engine = make_engine(
+            &[
+                (app_build.clone(), def_with_inputs(&["src/**"], false)),
+                (app_test.clone(), def_with_inputs(&["tests/**"], false)),
+            ],
+            &[],
+        );
+        // Only `build`'s inputs changed, and no requested task depends on it.
+        let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
+        let selector: TargetSelector = "...[main]".parse().unwrap();
+        let entrypoints = HashSet::from([app_test]);
+        let empty = HashSet::new();
+
+        let result = filter_cargo_task_graph(
+            engine,
+            &[selector],
+            &pkg_graph,
+            &changed_files,
+            root,
+            &empty,
+            Some(&entrypoints),
+            &empty,
+        );
+        let selected: HashSet<_> = result.task_ids().cloned().collect();
+
+        assert!(
+            selected.is_empty(),
+            "unrequested changed tasks must not become command entrypoints: {selected:?}"
+        );
+    }
+
+    /// Regression: dependent traversal can reach a requested task through an
+    /// unrequested changed task without selecting the changed task itself.
+    #[tokio::test]
+    async fn git_range_dependents_select_only_requested_entrypoints_from_matched_seeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let app_build = TaskId::new("app", "build");
+        let app_test = TaskId::new("app", "test");
+        let engine = make_engine(
+            &[
+                (app_build.clone(), def_with_inputs(&["src/**"], false)),
+                (app_test.clone(), def_with_inputs(&["tests/**"], false)),
+            ],
+            &[(app_test.clone(), app_build.clone())],
+        );
+        let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
+        let selector: TargetSelector = "...[main]".parse().unwrap();
+        let entrypoints = HashSet::from([app_test.clone()]);
+        let context = super::TaskSelectorContext {
+            managed_setup: false,
+            global_deps: &[],
+            package_has_tag: &|_, _| false,
+            package_selections: &HashMap::new(),
+        };
+
+        let selected = super::resolve_selector_to_tasks(
+            &engine,
+            &selector,
+            &pkg_graph,
+            &changed_files,
+            root,
+            Some(&entrypoints),
+            &context,
+        )
+        .unwrap();
+
+        assert_eq!(selected, HashSet::from([app_test]));
+    }
+
+    /// Regression: unrequested dependent tasks on the path from a changed seed
+    /// to a requested entrypoint must not be selected as command entrypoints.
+    #[tokio::test]
+    async fn git_range_dependents_keep_unrequested_intermediate_tasks_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let app_prepare = TaskId::new("app", "prepare");
+        let app_build = TaskId::new("app", "build");
+        let app_test = TaskId::new("app", "test");
+        let engine = make_engine(
+            &[
+                (app_prepare.clone(), def_with_inputs(&["src/**"], false)),
+                (app_build.clone(), TaskDefinition::default()),
+                (app_test.clone(), def_with_inputs(&["tests/**"], false)),
+            ],
+            &[
+                (app_build.clone(), app_prepare.clone()),
+                (app_test.clone(), app_build.clone()),
+            ],
+        );
+        let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
+        let selector: TargetSelector = "...[main]".parse().unwrap();
+        let entrypoints = HashSet::from([app_test.clone()]);
+        let context = super::TaskSelectorContext {
+            managed_setup: false,
+            global_deps: &[],
+            package_has_tag: &|_, _| false,
+            package_selections: &HashMap::new(),
+        };
+
+        let selected = super::resolve_selector_to_tasks(
+            &engine,
+            &selector,
+            &pkg_graph,
+            &changed_files,
+            root,
+            Some(&entrypoints),
+            &context,
+        )
+        .unwrap();
+
+        assert_eq!(
+            selected,
+            HashSet::from([app_test]),
+            "unrequested intermediate dependents must not be selected: {selected:?}"
+        );
+    }
+
+    /// Regression: an unrequested intermediate dependent is not selected when
+    /// no requested entrypoint depends on the changed seed.
+    #[tokio::test]
+    async fn git_range_dependents_select_no_unrequested_build_for_absent_test() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["docs", "web"]).await;
+        let docs_build = TaskId::new("docs", "build");
+        let docs_prepare = TaskId::new("docs", "prepare");
+        let web_test = TaskId::new("web", "test");
+        let engine = make_engine(
+            &[
+                (docs_prepare.clone(), def_with_inputs(&["src/**"], false)),
+                (docs_build.clone(), TaskDefinition::default()),
+                (web_test.clone(), def_with_inputs(&["tests/**"], false)),
+            ],
+            &[(docs_build.clone(), docs_prepare.clone())],
+        );
+        let changed_files = fixed_changed_files(&["packages/docs/src/index.ts"]);
+        let selector: TargetSelector = "...[main]".parse().unwrap();
+        let entrypoints = HashSet::from([web_test]);
+        let context = super::TaskSelectorContext {
+            managed_setup: false,
+            global_deps: &[],
+            package_has_tag: &|_, _| false,
+            package_selections: &HashMap::new(),
+        };
+
+        let selected = super::resolve_selector_to_tasks(
+            &engine,
+            &selector,
+            &pkg_graph,
+            &changed_files,
+            root,
+            Some(&entrypoints),
+            &context,
+        )
+        .unwrap();
+
+        assert!(
+            selected.is_empty(),
+            "an unrequested intermediate build must not become a command entrypoint: {selected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_range_dependencies_do_not_select_unrequested_tasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app", "lib"]).await;
+        let app_build = TaskId::new("app", "build");
+        let app_test = TaskId::new("app", "test");
+        let lib_build = TaskId::new("lib", "build");
+        let engine = make_engine(
+            &[
+                (app_build.clone(), def_with_inputs(&["src/**"], false)),
+                (app_test.clone(), def_with_inputs(&["tests/**"], false)),
+                (lib_build.clone(), def_with_inputs(&["src/**"], false)),
+            ],
+            &[
+                (app_test.clone(), app_build.clone()),
+                (app_build.clone(), lib_build),
+            ],
+        );
+        // A source-only change touches `build`'s inputs and nothing of `test`'s.
+        let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
+        let selector: TargetSelector = "[main]...".parse().unwrap();
+        let entrypoints = HashSet::from([app_test]);
+        let empty = HashSet::new();
+
+        let result = filter_cargo_task_graph(
+            engine,
+            &[selector],
+            &pkg_graph,
+            &changed_files,
+            root,
+            &empty,
+            Some(&entrypoints),
+            &empty,
+        );
+        let selected: HashSet<_> = result.task_ids().cloned().collect();
+
+        assert!(
+            selected.is_empty(),
+            "dependency expansion keeps its requested scope: {selected:?}"
         );
     }
 

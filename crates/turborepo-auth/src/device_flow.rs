@@ -112,7 +112,7 @@ fn truncate(s: &str, max: usize) -> &str {
 /// self-hosted/enterprise deployments.
 /// Non-HTTPS schemes are rejected to prevent token exchange over plaintext.
 fn issuer_from_login_url(login_url: &str) -> Result<String, Error> {
-    if crate::auth::is_vercel(login_url) {
+    if turborepo_api_client::is_vercel_url(login_url) {
         return Ok(DEFAULT_VERCEL_ISSUER.to_string());
     }
     if let Ok(parsed) = Url::parse(login_url) {
@@ -143,6 +143,7 @@ fn validate_endpoint_origins(metadata: &AuthorizationServerMetadata) -> Result<(
     })?;
     let issuer_host = issuer_url.host_str().unwrap_or("");
     let issuer_scheme = issuer_url.scheme();
+    let vercel_issuer = turborepo_api_client::is_vercel_origin(&issuer_url);
 
     for (name, endpoint) in [
         (
@@ -156,10 +157,18 @@ fn validate_endpoint_origins(metadata: &AuthorizationServerMetadata) -> Result<(
         let endpoint_url = Url::parse(endpoint).map_err(|_| Error::DiscoveryFailed {
             message: format!("invalid {name} URL: {endpoint}"),
         })?;
-        let ep_host = endpoint_url.host_str().unwrap_or("");
-        let host_ok = ep_host == issuer_host || ep_host.ends_with(&format!(".{issuer_host}"));
+        let origin_ok = if vercel_issuer {
+            turborepo_api_client::is_vercel_origin(&endpoint_url)
+        } else {
+            endpoint_url.scheme() == issuer_scheme
+                && endpoint_url.username().is_empty()
+                && endpoint_url.password().is_none()
+                && endpoint_url.host_str().is_some_and(|ep_host| {
+                    ep_host == issuer_host || ep_host.ends_with(&format!(".{issuer_host}"))
+                })
+        };
 
-        if endpoint_url.scheme() != issuer_scheme || !host_ok {
+        if !origin_ok {
             return Err(Error::DiscoveryFailed {
                 message: format!(
                     "{name} origin mismatch: expected {issuer_scheme}://*{issuer_host}, got \
@@ -538,5 +547,22 @@ mod tests {
             introspection_endpoint: "https://vercel.com/api/introspect".to_string(),
         };
         assert!(validate_endpoint_origins(&metadata).is_err());
+    }
+
+    #[test]
+    fn test_validate_endpoint_origins_applies_the_vercel_origin_policy() {
+        let make = |endpoint: &str| AuthorizationServerMetadata {
+            issuer: "https://vercel.com".to_string(),
+            device_authorization_endpoint: endpoint.to_string(),
+            token_endpoint: "https://api.vercel.com/login/oauth/token".to_string(),
+            revocation_endpoint: "https://api.vercel.com/login/oauth/token/revoke".to_string(),
+            introspection_endpoint: "https://api.vercel.com/login/oauth/token/introspect"
+                .to_string(),
+        };
+        assert!(validate_endpoint_origins(&make("https://api.vercel.com/api/device")).is_ok());
+        assert!(
+            validate_endpoint_origins(&make("https://token@api.vercel.com/api/device")).is_err()
+        );
+        assert!(validate_endpoint_origins(&make("https://api.vercel.com:444/api/device")).is_err());
     }
 }

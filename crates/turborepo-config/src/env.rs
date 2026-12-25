@@ -1,11 +1,13 @@
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
+    str::FromStr,
 };
 
 use tracing::warn;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_cache::CacheConfig;
+use turborepo_secret::{Credential, CredentialOrigin};
 use turborepo_types::{EnvMode, LogOrder, UIMode};
 
 use crate::{
@@ -13,145 +15,100 @@ use crate::{
     LogFileConfig, ResolvedConfigurationOptions,
 };
 
-const TURBO_MAPPING: &[(&str, &str)] = [
-    ("turbo_api", "api_url"),
-    ("turbo_login", "login_url"),
-    ("turbo_team", "team_slug"),
-    ("turbo_teamid", "team_id"),
-    ("turbo_token", "token"),
-    ("turbo_remote_cache_timeout", "timeout"),
-    ("turbo_remote_cache_upload_timeout", "upload_timeout"),
-    ("turbo_ui", "ui"),
-    (
-        "turbo_dangerously_disable_package_manager_check",
-        "allow_no_package_manager",
-    ),
-    ("turbo_daemon", "daemon"),
-    ("turbo_env_mode", "env_mode"),
-    ("turbo_cache_dir", "cache_dir"),
-    ("turbo_cache_max_age", "cache_max_age"),
-    ("turbo_cache_max_size", "cache_max_size"),
-    ("turbo_preflight", "preflight"),
-    ("turbo_scm_base", "scm_base"),
-    ("turbo_scm_head", "scm_head"),
-    ("turbo_root_turbo_json", "root_turbo_json_path"),
-    ("turbo_force", "force"),
-    ("turbo_log_order", "log_order"),
-    ("turbo_remote_only", "remote_only"),
-    ("turbo_remote_cache_read_only", "remote_cache_read_only"),
-    ("turbo_run_summary", "run_summary"),
-    ("turbo_allow_no_turbo_json", "allow_no_turbo_json"),
-    ("turbo_cache", "cache"),
-    ("turbo_tui_scrollback_length", "tui_scrollback_length"),
-    ("turbo_concurrency", "concurrency"),
-    ("turbo_no_update_notifier", "no_update_notifier"),
-    ("turbo_sso_login_callback_port", "sso_login_callback_port"),
-    ("turbo_log_file", "structured_log_file"),
-    (
-        "turbo_experimental_otel_enabled",
-        "experimental_otel_enabled",
-    ),
-    (
-        "turbo_experimental_otel_protocol",
-        "experimental_otel_protocol",
-    ),
-    (
-        "turbo_experimental_otel_endpoint",
-        "experimental_otel_endpoint",
-    ),
-    (
-        "turbo_experimental_otel_timeout_ms",
-        "experimental_otel_timeout_ms",
-    ),
-    (
-        "turbo_experimental_otel_interval_ms",
-        "experimental_otel_interval_ms",
-    ),
-    (
-        "turbo_experimental_otel_headers",
-        "experimental_otel_headers",
-    ),
-    (
-        "turbo_experimental_otel_resource",
-        "experimental_otel_resource",
-    ),
-    (
-        "turbo_experimental_otel_metrics_run_summary",
-        "experimental_otel_metrics_run_summary",
-    ),
-    (
-        "turbo_experimental_otel_metrics_task_details",
-        "experimental_otel_metrics_task_details",
-    ),
-    (
-        "turbo_experimental_otel_metrics_run_attributes_id",
-        "experimental_otel_metrics_run_attributes_id",
-    ),
-    (
-        "turbo_experimental_otel_metrics_run_attributes_scm_revision",
-        "experimental_otel_metrics_run_attributes_scm_revision",
-    ),
-    (
-        "turbo_experimental_otel_metrics_task_attributes_id",
-        "experimental_otel_metrics_task_attributes_id",
-    ),
-    (
-        "turbo_experimental_otel_metrics_task_attributes_hashes",
-        "experimental_otel_metrics_task_attributes_hashes",
-    ),
-    (
-        "turbo_experimental_otel_use_remote_cache_token",
-        "experimental_otel_use_remote_cache_token",
-    ),
-]
-.as_slice();
-
-pub struct EnvVars {
-    output_map: HashMap<&'static str, String>,
+/// Reads configuration variables from a lowercased environment snapshot.
+///
+/// Variable names are declared in their uppercase form and looked up in
+/// lowercase. Each reader returns a typed value or a diagnostic naming the
+/// variable and the value it could not parse.
+pub(crate) struct EnvReader<'a> {
+    vars: &'a HashMap<OsString, OsString>,
 }
 
-impl EnvVars {
-    pub fn new(environment: &HashMap<OsString, OsString>) -> Result<Self, Error> {
-        let turbo_mapping: HashMap<_, _> = TURBO_MAPPING.iter().copied().collect();
-        let output_map = map_environment(turbo_mapping, environment)?;
-        Ok(Self { output_map })
+impl<'a> EnvReader<'a> {
+    pub(crate) fn new(vars: &'a HashMap<OsString, OsString>) -> Self {
+        Self { vars }
     }
 
-    fn truthy_value(&self, key: &str) -> Option<Option<bool>> {
-        Some(truth_env_var(
-            self.output_map.get(key).filter(|s| !s.is_empty())?,
-        ))
+    pub(crate) fn raw(&self, name: &'static str) -> Result<Option<&'a str>, Error> {
+        let Some(value) = self.vars.get(OsStr::new(&name.to_ascii_lowercase())) else {
+            return Ok(None);
+        };
+        value
+            .to_str()
+            .map(Some)
+            .ok_or_else(|| Error::Encoding(name.to_owned()))
+    }
+
+    pub(crate) fn non_empty(&self, name: &'static str) -> Result<Option<&'a str>, Error> {
+        Ok(self.raw(name)?.filter(|value| !value.is_empty()))
+    }
+
+    pub(crate) fn string(&self, name: &'static str) -> Result<Option<String>, Error> {
+        Ok(self.raw(name)?.map(str::to_owned))
+    }
+
+    pub(crate) fn non_empty_string(&self, name: &'static str) -> Result<Option<String>, Error> {
+        Ok(self.non_empty(name)?.map(str::to_owned))
+    }
+
+    pub(crate) fn bool(&self, name: &'static str) -> Result<Option<bool>, Error> {
+        let Some(value) = self.non_empty(name)? else {
+            return Ok(None);
+        };
+        truth_env_var(value)
+            .map(Some)
+            .ok_or_else(|| Error::InvalidEnvVar {
+                name,
+                value: value.to_owned(),
+                expected: "true, false, 1, or 0",
+            })
+    }
+
+    pub(crate) fn parse<T>(
+        &self,
+        name: &'static str,
+        expected: &'static str,
+    ) -> Result<Option<T>, Error>
+    where
+        T: FromStr,
+    {
+        let Some(value) = self.non_empty(name)? else {
+            return Ok(None);
+        };
+        value.parse().map(Some).map_err(|_| Error::InvalidEnvVar {
+            name,
+            value: value.to_owned(),
+            expected,
+        })
     }
 }
 
-impl ResolvedConfigurationOptions for EnvVars {
+pub struct EnvVars<'a> {
+    environment: &'a HashMap<OsString, OsString>,
+}
+
+impl<'a> EnvVars<'a> {
+    pub fn new(environment: &'a HashMap<OsString, OsString>) -> Self {
+        Self { environment }
+    }
+}
+
+impl ResolvedConfigurationOptions for EnvVars<'_> {
     fn get_configuration_options(
         &self,
         _existing_config: &ConfigurationOptions,
     ) -> Result<ConfigurationOptions, Error> {
-        // Process signature
-        let signature = self
-            .truthy_value("signature")
-            .map(|value| value.ok_or_else(|| Error::InvalidSignature))
-            .transpose()?;
+        let env = EnvReader::new(self.environment);
 
-        // Process preflight
-        let preflight = self
-            .truthy_value("preflight")
-            .map(|value| value.ok_or_else(|| Error::InvalidPreflight))
-            .transpose()?;
-
-        let force = self.truthy_value("force").flatten();
-        let mut remote_only = self.truthy_value("remote_only").flatten();
-
-        let mut remote_cache_read_only = self.truthy_value("remote_cache_read_only").flatten();
-
-        let run_summary = self.truthy_value("run_summary").flatten();
-        let allow_no_turbo_json = self.truthy_value("allow_no_turbo_json").flatten();
-        let mut cache: Option<turborepo_cache::CacheConfig> = self
-            .output_map
-            .get("cache")
-            .map(|c| c.parse())
+        let preflight = env.bool("TURBO_PREFLIGHT")?;
+        let force = env.bool("TURBO_FORCE")?;
+        let mut remote_only = env.bool("TURBO_REMOTE_ONLY")?;
+        let mut remote_cache_read_only = env.bool("TURBO_REMOTE_CACHE_READ_ONLY")?;
+        let run_summary = env.bool("TURBO_RUN_SUMMARY")?;
+        let allow_no_turbo_json = env.bool("TURBO_ALLOW_NO_TURBO_JSON")?;
+        let mut cache: Option<CacheConfig> = env
+            .raw("TURBO_CACHE")?
+            .map(|value| value.parse())
             .transpose()?;
 
         if remote_only.is_some_and(|t| t)
@@ -194,125 +151,60 @@ impl ResolvedConfigurationOptions for EnvVars {
             );
         }
 
-        // Process timeout
-        let timeout = self
-            .output_map
-            .get("timeout")
-            .map(|s| s.parse())
-            .transpose()
-            .map_err(Error::InvalidRemoteCacheTimeout)?;
+        let timeout = env.parse::<u64>("TURBO_REMOTE_CACHE_TIMEOUT", "a number of seconds")?;
+        let upload_timeout =
+            env.parse::<u64>("TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT", "a number of seconds")?;
+        let tui_scrollback_length =
+            env.parse::<u64>("TURBO_TUI_SCROLLBACK_LENGTH", "a number of lines")?;
 
-        let upload_timeout = self
-            .output_map
-            .get("upload_timeout")
-            .map(|s| s.parse())
-            .transpose()
-            .map_err(Error::InvalidUploadTimeout)?;
-
-        let tui_scrollback_length = self
-            .output_map
-            .get("tui_scrollback_length")
-            .filter(|s| !s.is_empty())
-            .map(|s| s.parse())
-            .transpose()
-            .map_err(Error::InvalidTuiScrollbackLength)?;
-
-        // Process ui
-        let ui = self
-            .truthy_value("ui")
-            .flatten()
+        let ui = env
+            .bool("TURBO_UI")?
             .map(|ui| if ui { UIMode::Tui } else { UIMode::Stream });
-
-        let allow_no_package_manager = self.truthy_value("allow_no_package_manager").flatten();
-
-        let no_update_notifier = self.truthy_value("no_update_notifier").flatten();
-
-        // Process daemon
-        let daemon = self.truthy_value("daemon").flatten();
-
-        let env_mode = self
-            .output_map
-            .get("env_mode")
-            .map(|s| s.as_str())
-            .and_then(|s| match s {
-                "strict" => Some(EnvMode::Strict),
-                "loose" => Some(EnvMode::Loose),
-                _ => None,
-            });
-
-        let cache_dir = self
-            .output_map
-            .get("cache_dir")
-            .filter(|s| !s.is_empty())
-            .map(|s| s.clone().into());
-        let cache_max_age = self.output_map.get("cache_max_age").cloned();
-        let cache_max_size = self.output_map.get("cache_max_size").cloned();
-
-        let root_turbo_json_path = self
-            .output_map
-            .get("root_turbo_json_path")
-            .filter(|s| !s.is_empty())
+        let allow_no_package_manager =
+            env.bool("TURBO_DANGEROUSLY_DISABLE_PACKAGE_MANAGER_CHECK")?;
+        let no_update_notifier = env.bool("TURBO_NO_UPDATE_NOTIFIER")?;
+        let daemon = env.bool("TURBO_DAEMON")?;
+        let env_mode = env.parse::<EnvMode>("TURBO_ENV_MODE", "loose or strict")?;
+        let cache_dir = env.non_empty_string("TURBO_CACHE_DIR")?.map(Into::into);
+        let cache_max_age = env.non_empty_string("TURBO_CACHE_MAX_AGE")?;
+        let cache_max_size = env.non_empty_string("TURBO_CACHE_MAX_SIZE")?;
+        let root_turbo_json_path = env
+            .non_empty("TURBO_ROOT_TURBO_JSON")?
             .map(AbsoluteSystemPathBuf::from_cwd)
             .transpose()?;
-
-        let log_order = self
-            .output_map
-            .get("log_order")
-            .filter(|s| !s.is_empty())
-            .map(|s| match s.to_ascii_lowercase().as_str() {
-                "auto" => Ok(LogOrder::Auto),
-                "stream" => Ok(LogOrder::Stream),
-                "grouped" => Ok(LogOrder::Grouped),
-                _ => Err(Error::InvalidLogOrder("auto, stream, grouped".into())),
-            })
-            .transpose()?;
-
-        let concurrency = self
-            .output_map
-            .get("concurrency")
-            .filter(|s| !s.is_empty())
-            .cloned();
-
-        let sso_login_callback_port = self
-            .output_map
-            .get("sso_login_callback_port")
-            .filter(|s| !s.is_empty())
-            .map(|s| s.parse())
-            .transpose()
-            .map_err(Error::InvalidSsoLoginCallbackPort)?;
-
-        let experimental_otel = ExperimentalOtelOptions::from_env_map(&self.output_map)?;
+        let log_order = env.parse::<LogOrder>("TURBO_LOG_ORDER", "auto, stream, or grouped")?;
+        let concurrency = env.non_empty_string("TURBO_CONCURRENCY")?;
+        let sso_login_callback_port =
+            env.parse::<u16>("TURBO_SSO_LOGIN_CALLBACK_PORT", "a port number")?;
+        let experimental_otel = ExperimentalOtelOptions::from_env(&env)?;
 
         // TURBO_LOG_FILE: "1"/"true" → default location, path string → custom path
-        let log_file = self
-            .output_map
-            .get("structured_log_file")
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if s == "1" || s == "true" {
-                    LogFileConfig::Enabled
-                } else {
-                    LogFileConfig::Path(s.clone())
-                }
-            });
+        let log_file = env.non_empty("TURBO_LOG_FILE")?.map(|value| match value {
+            "1" | "true" => LogFileConfig::Enabled,
+            path => LogFileConfig::Path(path.to_owned()),
+        });
 
         let experimental_observability =
             experimental_otel.map(|otel| ExperimentalObservabilityOptions { otel: Some(otel) });
 
         let output = ConfigurationOptions {
-            api_url: self.output_map.get("api_url").cloned(),
+            api_url: env.string("TURBO_API")?,
             api_url_source: None,
-            login_url: self.output_map.get("login_url").cloned(),
+            login_url: env.string("TURBO_LOGIN")?,
             login_url_source: None,
-            team_slug: self.output_map.get("team_slug").cloned(),
-            team_id: self.output_map.get("team_id").cloned(),
-            token: self.output_map.get("token").cloned().map(Into::into),
-            scm_base: self.output_map.get("scm_base").cloned(),
-            scm_head: self.output_map.get("scm_head").cloned(),
+            team_slug: env.string("TURBO_TEAM")?,
+            team_id: env.string("TURBO_TEAMID")?,
+            token: env.string("TURBO_TOKEN")?.map(|token| {
+                Credential::from(token)
+                    .with_origin(CredentialOrigin::EnvironmentVariable("TURBO_TOKEN"))
+            }),
+            scm_base: env.string("TURBO_SCM_BASE")?,
+            scm_head: env.string("TURBO_SCM_HEAD")?,
             concurrency,
             cache,
-            // Processed booleans
-            signature,
+            // `signature` is configured only through `remoteCache.signature`
+            // in turbo.json.
+            signature: None,
             preflight,
             enabled: None,
             ui,
@@ -328,7 +220,6 @@ impl ResolvedConfigurationOptions for EnvVars {
             agent_guidance: None,
             sso_login_callback_port,
 
-            // Processed numbers
             timeout,
             upload_timeout,
             tui_scrollback_length,
@@ -343,6 +234,7 @@ impl ResolvedConfigurationOptions for EnvVars {
             future_flags: None,
             experimental_observability,
             log_file,
+            vercel_dpop_login_detected: None,
         };
 
         Ok(output)
@@ -357,31 +249,6 @@ pub fn truth_env_var(s: &str) -> Option<bool> {
     }
 }
 
-fn map_environment<'a>(
-    // keys are environment variable names
-    // values are properties of ConfigurationOptions we want to store the
-    // values in
-    mapping: HashMap<&str, &'a str>,
-
-    // keys are environment variable names
-    // values are the values of those environment variables
-    environment: &HashMap<OsString, OsString>,
-) -> Result<HashMap<&'a str, String>, Error> {
-    let mut output_map = HashMap::new();
-    mapping
-        .into_iter()
-        .try_for_each(|(mapping_key, mapped_property)| -> Result<(), Error> {
-            if let Some(value) = environment.get(OsStr::new(mapping_key)) {
-                let converted = value
-                    .to_str()
-                    .ok_or_else(|| Error::Encoding(mapping_key.to_ascii_uppercase()))?;
-                output_map.insert(mapped_property, converted.to_owned());
-            }
-            Ok(())
-        })?;
-    Ok(output_map)
-}
-
 #[cfg(test)]
 mod test {
     use camino::Utf8PathBuf;
@@ -389,6 +256,13 @@ mod test {
 
     use super::*;
     use crate::{DEFAULT_API_URL, DEFAULT_LOGIN_URL, DEFAULT_TUI_SCROLLBACK_LENGTH};
+
+    fn env_with(pairs: &[(&str, &str)]) -> HashMap<OsString, OsString> {
+        pairs
+            .iter()
+            .map(|(key, value)| (OsString::from(*key), OsString::from(*value)))
+            .collect()
+    }
 
     #[test]
     fn test_env_setting() {
@@ -436,7 +310,6 @@ mod test {
         env.insert("turbo_tui_scrollback_length".into(), "2048".into());
         env.insert("turbo_concurrency".into(), "50%".into());
         let config = EnvVars::new(&env)
-            .unwrap()
             .get_configuration_options(&ConfigurationOptions::default())
             .unwrap();
         assert!(config.preflight());
@@ -471,11 +344,148 @@ mod test {
         env.insert("turbo_log_order".into(), "StReAm".into());
 
         let config = EnvVars::new(&env)
-            .unwrap()
             .get_configuration_options(&ConfigurationOptions::default())
             .unwrap();
 
         assert_eq!(config.log_order(), LogOrder::Stream);
+    }
+
+    #[test]
+    fn test_log_order_invalid_env_setting_is_rejected() {
+        let mut env: HashMap<OsString, OsString> = HashMap::new();
+        env.insert("turbo_log_order".into(), "sideways".into());
+
+        let error = EnvVars::new(&env)
+            .get_configuration_options(&ConfigurationOptions::default())
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Invalid value for TURBO_LOG_ORDER: `sideways`. Expected auto, stream, or grouped."
+        );
+    }
+
+    #[test]
+    fn test_env_mode_invalid_env_setting_is_rejected() {
+        let error = EnvVars::new(&env_with(&[("turbo_env_mode", "sideways")]))
+            .get_configuration_options(&ConfigurationOptions::default())
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Invalid value for TURBO_ENV_MODE: `sideways`. Expected loose or strict."
+        );
+    }
+
+    #[test]
+    fn bool_env_settings_accept_documented_values_and_reject_others() {
+        let config = EnvVars::new(&env_with(&[
+            ("turbo_force", "true"),
+            ("turbo_preflight", "0"),
+            ("turbo_ui", "1"),
+            ("turbo_daemon", "false"),
+        ]))
+        .get_configuration_options(&ConfigurationOptions::default())
+        .unwrap();
+        assert_eq!(config.force, Some(true));
+        assert_eq!(config.preflight, Some(false));
+        assert_eq!(config.ui, Some(UIMode::Tui));
+        assert_eq!(config.daemon, Some(false));
+
+        for (key, name) in [
+            ("turbo_force", "TURBO_FORCE"),
+            ("turbo_preflight", "TURBO_PREFLIGHT"),
+            ("turbo_ui", "TURBO_UI"),
+            ("turbo_daemon", "TURBO_DAEMON"),
+        ] {
+            let error = EnvVars::new(&env_with(&[(key, "maybe")]))
+                .get_configuration_options(&ConfigurationOptions::default())
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("Invalid value for {name}: `maybe`. Expected true, false, 1, or 0.")
+            );
+        }
+    }
+
+    #[test]
+    fn empty_bool_env_setting_is_unset() {
+        for key in ["turbo_preflight", "turbo_force", "turbo_ui", "turbo_daemon"] {
+            let config = EnvVars::new(&env_with(&[(key, "")]))
+                .get_configuration_options(&ConfigurationOptions::default())
+                .unwrap();
+            assert_eq!(config.preflight, None);
+            assert_eq!(config.force, None);
+            assert_eq!(config.ui, None);
+            assert_eq!(config.daemon, None);
+        }
+    }
+
+    #[test]
+    fn numeric_env_settings_parse_and_report_invalid_values() {
+        let config = EnvVars::new(&env_with(&[
+            ("turbo_remote_cache_timeout", "45"),
+            ("turbo_remote_cache_upload_timeout", "90"),
+            ("turbo_tui_scrollback_length", "1024"),
+            ("turbo_sso_login_callback_port", "9789"),
+        ]))
+        .get_configuration_options(&ConfigurationOptions::default())
+        .unwrap();
+        assert_eq!(config.timeout, Some(45));
+        assert_eq!(config.upload_timeout, Some(90));
+        assert_eq!(config.tui_scrollback_length, Some(1024));
+        assert_eq!(config.sso_login_callback_port, Some(9789));
+
+        for (key, name, expected) in [
+            (
+                "turbo_remote_cache_timeout",
+                "TURBO_REMOTE_CACHE_TIMEOUT",
+                "a number of seconds",
+            ),
+            (
+                "turbo_remote_cache_upload_timeout",
+                "TURBO_REMOTE_CACHE_UPLOAD_TIMEOUT",
+                "a number of seconds",
+            ),
+            (
+                "turbo_tui_scrollback_length",
+                "TURBO_TUI_SCROLLBACK_LENGTH",
+                "a number of lines",
+            ),
+            (
+                "turbo_sso_login_callback_port",
+                "TURBO_SSO_LOGIN_CALLBACK_PORT",
+                "a port number",
+            ),
+        ] {
+            let error = EnvVars::new(&env_with(&[(key, "soon")]))
+                .get_configuration_options(&ConfigurationOptions::default())
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("Invalid value for {name}: `soon`. Expected {expected}.")
+            );
+        }
+    }
+
+    #[test]
+    fn empty_numeric_env_setting_is_unset() {
+        let config = EnvVars::new(&env_with(&[
+            ("turbo_remote_cache_timeout", ""),
+            ("turbo_remote_cache_upload_timeout", ""),
+        ]))
+        .get_configuration_options(&ConfigurationOptions::default())
+        .unwrap();
+        assert_eq!(config.timeout, None);
+        assert_eq!(config.upload_timeout, None);
+    }
+
+    #[test]
+    fn signature_env_var_is_not_read() {
+        let config = EnvVars::new(&env_with(&[("turbo_signature", "maybe")]))
+            .get_configuration_options(&ConfigurationOptions::default())
+            .unwrap();
+        assert_eq!(config.signature, None);
     }
 
     #[test]
@@ -503,7 +513,6 @@ mod test {
         env.insert("turbo_concurrency".into(), "".into());
         env.insert("turbo_cache_dir".into(), "".into());
         let config = EnvVars::new(&env)
-            .unwrap()
             .get_configuration_options(&ConfigurationOptions::default())
             .unwrap();
         assert_eq!(config.api_url(), DEFAULT_API_URL);

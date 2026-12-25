@@ -34,7 +34,7 @@ use std::{
 };
 
 use serde::Serialize;
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{ConfigHost, ConfigModule, ConfigNote, ConfigVal, NoteKind, eval_config},
@@ -42,7 +42,7 @@ use turborepo_trace_lang_js::{
 };
 
 use super::p2r::PathPattern;
-use crate::{fsx, inputs::FrameworkUncertainty, jsconfig};
+use crate::{inputs::FrameworkUncertainty, jsconfig};
 
 /// `next.config` file names, in Next's lookup order.
 pub const CONFIG_NAMES: &[&str] = &[
@@ -190,7 +190,7 @@ impl ConfigHost for Host<'_> {
         if self.depth_left == 0 {
             return Err("helper depth limit".into());
         }
-        let src = crate::fsx::read(&file).map_err(|e| format!("unreadable: {e}"))?;
+        let src = turborepo_trace_core::fsx::read(&file).map_err(|e| format!("unreadable: {e}"))?;
         Ok(eval_file(&file, &src, self.depth_left - 1, self.state))
     }
 }
@@ -320,7 +320,7 @@ impl NextConfig {
             rules_source: "config",
             ..NextConfig::default()
         };
-        let src = match crate::fsx::read(file) {
+        let src = match turborepo_trace_core::fsx::read(file) {
             Ok(s) => s,
             Err(e) => {
                 out.rules_complete = false;
@@ -599,7 +599,7 @@ impl NextConfig {
     /// `self`, replacing the rules from the config file. Dev-only rules
     /// that proxy to `localhost` are dropped.
     pub fn use_routes_manifest(&mut self, manifest: &Path) -> Result<(), String> {
-        let bytes = crate::fsx::read(manifest).map_err(|e| e.to_string())?;
+        let bytes = turborepo_trace_core::fsx::read(manifest).map_err(|e| e.to_string())?;
         let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let conv = |list: Option<&serde_json::Value>| -> Vec<Rule> {
             list.and_then(|l| l.as_array())

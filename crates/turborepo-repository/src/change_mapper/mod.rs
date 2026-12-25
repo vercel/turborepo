@@ -6,13 +6,13 @@ use std::{
     hash::Hash,
 };
 
+use globwalk::{PatternSet, WalkError};
 pub use package::{
     DefaultPackageChangeMapper, DefaultPackageChangeMapperWithLockfile, Error,
     GlobalDepsPackageChangeMapper, PackageChangeMapper, PackageMapping,
 };
 use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
-use wax::Program;
 
 use crate::package_graph::{
     ChangedPackagesError, ExternalDependencyChange, PackageGraph, PackageName,
@@ -38,6 +38,16 @@ pub enum LockfileChange {
     ChangedPackages(HashSet<turborepo_lockfiles::Package>),
 }
 
+/// One file that can change external resolution, as it stood before the
+/// change. A changed resolution file only describes what is affected once the
+/// ecosystem that owns it resolves the difference.
+pub struct ChangedResolutionFile {
+    /// The file's repository-relative path, which selects the resolver.
+    pub path: AnchoredSystemPathBuf,
+    /// The file's contents at the base of the compared range.
+    pub previous_contents: Vec<u8>,
+}
+
 /// This describes the state of a change to a lockfile.
 pub enum LockfileContents {
     /// Changes resolved from two explicit SCM snapshots.
@@ -48,12 +58,9 @@ pub enum LockfileContents {
     /// previous lockfile (i.e. `git status`, or perhaps a lockfile that was
     /// deleted or otherwise inaccessible with the information we have)
     UnknownChange,
-    /// We know the lockfile changed and have its repository-relative path and
-    /// the contents of the previous lockfile.
-    Changed {
-        path: AnchoredSystemPathBuf,
-        previous_contents: Vec<u8>,
-    },
+    /// We know these resolution files changed and have their contents before
+    /// the change. Every one of them contributes affected packages.
+    Changed(Vec<ChangedResolutionFile>),
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
@@ -119,6 +126,37 @@ pub fn merge_changed_packages<T: Hash + Eq>(
     }
 }
 
+/// Merges lockfile-derived changes into the packages changed by files.
+///
+/// Each package carries a single reason, but a package can be invalidated for
+/// two independent reasons at once: a file inside it changed, and its resolved
+/// dependency closure changed. Task-level affectedness seeds a package's tasks
+/// from its lockfile reason, so a file change must not swallow it.
+pub fn merge_lockfile_changes(
+    changed_packages: &mut HashMap<WorkspacePackage, PackageInclusionReason>,
+    lockfile_changes: impl IntoIterator<Item = ExternalDependencyChange>,
+) {
+    for change in lockfile_changes {
+        let already_lockfile_change = changed_packages.get(&change.package).is_some_and(|reason| {
+            matches!(
+                reason,
+                PackageInclusionReason::LockfileChanged { .. }
+                    | PackageInclusionReason::ConservativeRootLockfileChanged
+            )
+        });
+        if already_lockfile_change {
+            continue;
+        }
+        changed_packages.insert(
+            change.package,
+            PackageInclusionReason::LockfileChanged {
+                added: change.added,
+                removed: change.removed,
+            },
+        );
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PackageChanges {
     All(AllPackageChangeReason),
@@ -164,9 +202,24 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
         &self,
         changed_files: &'b HashSet<AnchoredSystemPathBuf>,
     ) -> Option<&'b AnchoredSystemPathBuf> {
-        changed_files
-            .iter()
-            .find(|f| is_default_global_file(f.as_str(), self.managed_setup))
+        // Berry and Berry-backed wrappers read the working tree's `.yarnrc.yml`
+        // when interpreting both current and historical lockfiles, so a root
+        // `.yarnrc.yml` change (such as retargeting a catalog) must invalidate
+        // every package conservatively.
+        let uses_yarnrc = self
+            .pkg_graph
+            .javascript()
+            .package_manager()
+            .is_some_and(|pm| {
+                matches!(
+                    crate::package_manager::javascript::LockfileFormat::from(pm),
+                    crate::package_manager::javascript::LockfileFormat::Berry
+                )
+            });
+        changed_files.iter().find(|f| {
+            is_default_global_file(f.as_str(), self.managed_setup)
+                || (uses_yarnrc && f.as_str() == crate::package_manager::yarnrc::YARNRC_FILENAME)
+        })
     }
 
     pub fn changed_packages(
@@ -196,13 +249,20 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
                 } => (packages, root_dependency_changed),
             };
         let mut changes = match lockfile_contents {
-            LockfileContents::Changed {
-                path,
-                previous_contents,
-            } => self.apply_lockfile_changes(
-                changed_pkgs,
-                self.get_changed_packages_from_lockfile(&path, &previous_contents),
-            ),
+            LockfileContents::Changed(changed) => {
+                // Every changed resolution file contributes. A file whose
+                // comparison cannot be resolved leaves the whole change
+                // undetermined, so one ecosystem's precise comparison never
+                // hides another's.
+                let resolved = changed
+                    .iter()
+                    .map(|file| {
+                        self.get_changed_packages_from_lockfile(&file.path, &file.previous_contents)
+                    })
+                    .collect::<Result<Vec<_>, ChangeMapError>>()
+                    .map(|each| each.concat());
+                self.apply_lockfile_changes(changed_pkgs, resolved)
+            }
             LockfileContents::Resolved(changes) => {
                 self.apply_lockfile_changes(changed_pkgs, Ok(changes))
             }
@@ -257,20 +317,7 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
             "found {} packages changed by lockfile",
             lockfile_changes.len()
         );
-        merge_changed_packages(
-            &mut changed_pkgs,
-            lockfile_changes.into_iter().map(|change| {
-                let ExternalDependencyChange {
-                    package,
-                    added,
-                    removed,
-                } = change;
-                (
-                    package,
-                    PackageInclusionReason::LockfileChanged { added, removed },
-                )
-            }),
-        );
+        merge_lockfile_changes(&mut changed_pkgs, lockfile_changes);
 
         if let Err(error) = self.add_relationship_affected_packages(&mut changed_pkgs) {
             tracing::error!(%error, "relationship affectedness projection failed");
@@ -286,9 +333,9 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
         &self,
         changed_files: impl Iterator<Item = &'b AnchoredSystemPathBuf> + 'b,
     ) -> Result<HashSet<&'b AnchoredSystemPathBuf>, ChangeMapError> {
-        let matcher = wax::any(self.ignore_patterns.iter().map(|s| s.as_str()))?;
+        let matcher = PatternSet::new(&[] as &[String], &self.ignore_patterns).matcher()?;
         Ok(changed_files
-            .filter(move |f| !matcher.is_match(f.as_path()))
+            .filter(move |f| !matcher.is_excluded(f.to_unix().as_str()))
             .collect())
     }
 
@@ -403,7 +450,7 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
 #[derive(thiserror::Error, Debug)]
 pub enum ChangeMapError {
     #[error(transparent)]
-    Wax(#[from] wax::BuildError),
+    Glob(#[from] WalkError),
     #[error(transparent)]
     ChangedPackages(#[from] ChangedPackagesError),
 }
@@ -494,6 +541,42 @@ mod test {
         assert!(!is_default_global_file("packages/a/turbo.lock", true));
     }
 
+    #[tokio::test]
+    async fn ignored_directory_hides_changes_under_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let graph = PackageGraph::builder(root, PackageJson::default())
+            .with_single_package_mode(true)
+            .with_package_manager(PackageManager::Npm)
+            .build()
+            .await
+            .unwrap();
+        let mapper = ChangeMapper::new(
+            &graph,
+            vec!["ignored".to_string()],
+            DefaultPackageChangeMapper::new(&graph),
+        );
+
+        let ignored = mapper
+            .changed_packages(
+                HashSet::from([AnchoredSystemPathBuf::from_raw("ignored/nested.txt").unwrap()]),
+                LockfileContents::Unchanged,
+            )
+            .unwrap();
+        assert_eq!(ignored, PackageChanges::Some(HashMap::new()));
+
+        let kept = mapper
+            .changed_packages(
+                HashSet::from([AnchoredSystemPathBuf::from_raw("kept.txt").unwrap()]),
+                LockfileContents::Unchanged,
+            )
+            .unwrap();
+        assert!(matches!(
+            kept,
+            PackageChanges::All(AllPackageChangeReason::GlobalDepsChanged { .. })
+        ));
+    }
+
     #[test]
     fn out_of_repo_lockfile_is_ignored() {
         let repo = tempfile::tempdir().unwrap();
@@ -559,5 +642,68 @@ mod test {
         );
 
         assert_eq!(changes, expected);
+    }
+
+    #[tokio::test]
+    async fn test_yarnrc_change_invalidates_all_packages_for_berry_formats() {
+        use crate::{
+            package_graph::PackageGraphBuilder, package_json::PackageJson,
+            package_manager::PackageManager,
+        };
+
+        let root_tmp = tempfile::tempdir().unwrap();
+        let root = turbopath::AbsoluteSystemPathBuf::try_from(root_tmp.path()).unwrap();
+        root.join_component("yarn.lock")
+            .create_with_contents("__metadata:\n  version: 8\n")
+            .unwrap();
+        let yarnrc = AnchoredSystemPathBuf::from_raw(".yarnrc.yml").unwrap();
+
+        for pm in [
+            PackageManager::Berry,
+            PackageManager::Nub {
+                lockfile: Box::new(PackageManager::Berry),
+            },
+            PackageManager::Aube {
+                lockfile: Box::new(PackageManager::Berry),
+            },
+        ] {
+            let graph = PackageGraphBuilder::new(&root, PackageJson::default())
+                .with_package_manager(pm.clone())
+                .with_package_jsons(Some(HashMap::new()))
+                .with_lockfile(None)
+                .build()
+                .await
+                .unwrap();
+            let detector =
+                GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>()).unwrap();
+            let mapper = ChangeMapper::new(&graph, vec![], detector);
+            let changes = mapper
+                .changed_packages(HashSet::from([yarnrc.clone()]), LockfileContents::Unchanged)
+                .unwrap();
+            assert_eq!(
+                changes,
+                PackageChanges::All(AllPackageChangeReason::DefaultGlobalFileChanged {
+                    file: yarnrc.clone(),
+                }),
+                "{pm:?} must treat root .yarnrc.yml changes as global"
+            );
+        }
+
+        // Non-Berry package managers do not treat `.yarnrc.yml` as a default global
+        // file.
+        let pnpm_graph = PackageGraphBuilder::new(&root, PackageJson::default())
+            .with_package_manager(PackageManager::Pnpm9)
+            .with_package_jsons(Some(HashMap::new()))
+            .with_lockfile(None)
+            .build()
+            .await
+            .unwrap();
+        let detector =
+            GlobalDepsPackageChangeMapper::new(&pnpm_graph, std::iter::empty::<&str>()).unwrap();
+        let mapper = ChangeMapper::new(&pnpm_graph, vec![], detector);
+        let changes = mapper
+            .changed_packages(HashSet::from([yarnrc.clone()]), LockfileContents::Unchanged)
+            .unwrap();
+        assert!(matches!(changes, PackageChanges::Some(_)));
     }
 }

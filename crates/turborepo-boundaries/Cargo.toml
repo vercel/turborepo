@@ -4,16 +4,17 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "Checks package imports against the boundary rules and tags in `turbo.json`."
+
 [lints]
 workspace = true
 
 [dependencies]
-biome_deserialize = { workspace = true }
-biome_deserialize_macros = { workspace = true }
 biome_diagnostics = { workspace = true }
-camino = "1.1.4"
+camino = { workspace = true }
 globwalk = { path = "../turborepo-globwalk" }
-ignore = "0.4.24"
+ignore = { workspace = true }
 indicatif = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
 oxc_allocator = { workspace = true }
@@ -21,12 +22,9 @@ oxc_ast = { workspace = true }
 oxc_parser = { workspace = true }
 oxc_span = { workspace = true }
 oxc_syntax = { workspace = true }
-rayon = "1"
-schemars = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+rayon = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-ts-rs = { workspace = true }
 turbo-trace = { workspace = true }
 turbopath = { workspace = true }
 turborepo-errors = { workspace = true }
@@ -34,7 +32,10 @@ turborepo-lockfiles = { workspace = true }
 turborepo-log = { workspace = true }
 turborepo-rayon-compat = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository" }
-turborepo-ui = { workspace = true }
+turborepo-scm = { workspace = true }
+turborepo-stdio = { workspace = true }
+turborepo-style = { workspace = true }
+turborepo-turbo-json = { workspace = true }
 unrs_resolver = { workspace = true }
 
 [dev-dependencies]

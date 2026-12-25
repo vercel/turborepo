@@ -1,15 +1,17 @@
-mod loader;
 pub mod port;
 
 use std::collections::{HashMap, HashSet};
 
 use itertools::Itertools;
-pub use loader::UnifiedTurboJsonLoader;
 use tracing::warn;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, RelativeUnixPath, RelativeUnixPathBuf};
-use turborepo_microfrontends::{Error, MICROFRONTENDS_PACKAGE, TurborepoMfeConfig as MfeConfig};
-use turborepo_repository::package_graph::{PackageGraph, PackageName};
-use turborepo_task_executor::MfeConfigProvider;
+use turborepo_microfrontends::{
+    Config, Error, MICROFRONTENDS_PACKAGE, TurborepoMfeConfig as MfeConfig,
+};
+use turborepo_repository::{
+    package_graph::{PackageGraph, PackageGraphNodeKind, PackageName},
+    toolchain::ToolchainId,
+};
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{LoaderError, TurboJson, TurboJsonUpdater};
 
@@ -19,8 +21,9 @@ pub struct MicrofrontendsConfigs {
     mfe_package: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct ConfigInfo {
+    config: Config,
     // A map from tasks declared in the configuration to the application that they belong to
     tasks: HashMap<TaskId<'static>, String>,
     ports: HashMap<TaskId<'static>, u16>,
@@ -200,6 +203,15 @@ impl MicrofrontendsConfigs {
         Some(path)
     }
 
+    /// The configuration the local proxy serves, selected in package name order
+    /// from the packages that have a discovered config file.
+    pub fn proxy_config(&self) -> Option<&Config> {
+        self.configs
+            .iter()
+            .sorted_by(|(a, _), (b, _)| a.cmp(b))
+            .find_map(|(_, info)| info.path.as_ref().map(|_| &info.config))
+    }
+
     pub fn dev_task_port(&self, task_id: &TaskId) -> Option<u16> {
         self.configs
             .values()
@@ -371,7 +383,13 @@ fn microfrontend_packages(
     // scan of every real package name per node (quadratic in package count).
     let real_package_names: HashSet<&str> = package_graph.real_package_names().collect();
     package_graph.node_views().filter_map(move |(node, view)| {
-        if !view.is_package_json_scope() {
+        if !matches!(
+            view.kind(),
+            PackageGraphNodeKind::Package | PackageGraphNodeKind::RootJavaScript
+        ) || !view
+            .task_contract()
+            .is_some_and(|contract| contract.is_package_json_scope())
+        {
             return None;
         }
         let name = match node {
@@ -396,53 +414,12 @@ fn has_mfe_dependency(package_graph: &PackageGraph, package: &PackageName) -> bo
 }
 
 impl TurboJsonUpdater for MicrofrontendsConfigs {
-    type Error = LoaderError;
-
     fn update_turbo_json(
         &self,
         package_name: &PackageName,
         turbo_json: Result<TurboJson, LoaderError>,
-    ) -> Result<TurboJson, Self::Error> {
+    ) -> Result<TurboJson, LoaderError> {
         MicrofrontendsConfigs::update_turbo_json(self, package_name, turbo_json)
-    }
-}
-
-impl MfeConfigProvider for MicrofrontendsConfigs {
-    fn task_has_mfe_proxy(&self, task_id: &TaskId) -> bool {
-        MicrofrontendsConfigs::task_has_mfe_proxy(self, task_id)
-    }
-
-    fn dev_task_port(&self, task_id: &TaskId) -> Option<u16> {
-        MicrofrontendsConfigs::dev_task_port(self, task_id)
-    }
-
-    fn task_uses_turborepo_proxy(&self, task_id: &TaskId) -> bool {
-        MicrofrontendsConfigs::task_uses_turborepo_proxy(self, task_id)
-    }
-
-    fn has_dev_task<'a>(&self, task_ids: impl Iterator<Item = &'a TaskId<'static>>) -> bool {
-        MicrofrontendsConfigs::has_dev_task(self, task_ids)
-    }
-
-    fn should_use_turborepo_proxy(&self) -> bool {
-        MicrofrontendsConfigs::should_use_turborepo_proxy(self)
-    }
-
-    fn dev_tasks(&self, package_name: &str) -> Option<Vec<(TaskId<'static>, String)>> {
-        self.configs.get(package_name).map(|info| {
-            info.tasks
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        })
-    }
-
-    fn config_filename(&self, package_name: &str) -> Option<String> {
-        self.configs
-            .get(package_name)?
-            .path
-            .as_ref()
-            .map(|p| p.to_string())
     }
 }
 
@@ -491,7 +468,8 @@ impl PackageGraphResult {
                         Ok(None)
                     }
                     turborepo_microfrontends::Error::ChildConfig { reference } => {
-                        referenced_default_apps.insert(reference.clone());
+                        referenced_default_apps
+                            .insert(application_package(&packages_in_graph, reference).to_owned());
                         Ok(None)
                     }
                     turborepo_microfrontends::Error::JsonParse(msg)
@@ -519,10 +497,7 @@ impl PackageGraphResult {
             else {
                 continue;
             };
-            let mut info = ConfigInfo::new(&config);
-            if let Some(path) = config.path() {
-                info.path = Some(path.to_unix());
-            }
+            let mut info = ConfigInfo::new(config, &packages_in_graph);
             // Use Turborepo proxy if:
             // - No @vercel/microfrontends package in workspace AND
             // - No package depends on @vercel/microfrontends
@@ -574,14 +549,28 @@ struct FindResult<'a> {
     use_turborepo_proxy: bool,
 }
 
+// Both development tasks and child configurations refer to package.json
+// names. Only accept graph identities from the JavaScript inventory.
+fn application_package<'a>(packages: &HashSet<&'a str>, name: &'a str) -> &'a str {
+    packages
+        .get(name)
+        .or_else(|| {
+            let qualified = format!("{}:{name}", ToolchainId::JAVASCRIPT);
+            packages.get(qualified.as_str())
+        })
+        .copied()
+        .unwrap_or(name)
+}
+
 impl ConfigInfo {
-    fn new(config: &MfeConfig) -> Self {
+    fn new(config: MfeConfig, packages: &HashSet<&str>) -> Self {
         let mut ports = HashMap::new();
         let mut tasks = HashMap::new();
         tracing::debug!("ConfigInfo::new - creating config info");
         for dev_task in config.development_tasks() {
             let task_name = dev_task.task.unwrap_or("dev");
-            let task = TaskId::new(dev_task.package, task_name).into_owned();
+            let package = application_package(packages, dev_task.package);
+            let task = TaskId::new(package, task_name).into_owned();
 
             if let Some(port) = config.port(dev_task.application_name) {
                 ports.insert(task.clone(), port);
@@ -591,12 +580,13 @@ impl ConfigInfo {
             tasks.insert(task.clone(), dev_task.application_name.to_owned());
         }
         let version = config.version();
-
+        let path = config.path().map(|path| path.to_unix());
         Self {
+            config: config.into_config(),
             tasks,
             version,
             ports,
-            path: None,
+            path,
             use_turborepo_proxy: false,
         }
     }
@@ -608,11 +598,13 @@ mod test {
 
     use serde_json::json;
     use tempfile::TempDir;
-    use turbopath::AbsoluteSystemPathBuf;
+    use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
     use turborepo_microfrontends::MICROFRONTENDS_PACKAGE;
     use turborepo_repository::{
-        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        bootstrap::Registry, package_graph::PackageGraph, package_json::PackageJson,
+        package_manager::PackageManager,
     };
+    use turborepo_turbo_json::{TurboJsonLoader, TurboJsonReader};
 
     use super::*;
 
@@ -658,9 +650,171 @@ mod test {
     }
 
     #[tokio::test]
-    async fn from_disk_does_not_probe_cargo_scopes_as_packages() {
+    async fn proxy_config_keeps_the_discovered_parse_without_rereading_disk() {
         let tmp = TempDir::new().unwrap();
         let root = temp_root(&tmp);
+        let root_package_json = PackageJson::from_value(json!({
+            "name": "root-app",
+            "packageManager": "pnpm@9.0.0"
+        }))
+        .unwrap();
+        root.join_component("package.json")
+            .create_with_contents(r#"{"name":"root-app","packageManager":"pnpm@9.0.0"}"#)
+            .unwrap();
+        let config_path = root.join_component("microfrontends.json");
+        config_path
+            .create_with_contents(
+                r#"{
+                    "version": "1",
+                    "options": {"localProxyPort": 4100},
+                    "applications": {
+                        "root-app": {"development": {"local": 3000}},
+                        "docs": {"routing": [{"paths": ["/docs"]}]}
+                    }
+                }"#,
+            )
+            .unwrap();
+        let graph = PackageGraph::builder(&root, root_package_json)
+            .with_single_package_mode(true)
+            .build()
+            .await
+            .unwrap();
+
+        let configs = MicrofrontendsConfigs::from_disk(&root, &graph)
+            .unwrap()
+            .expect("root config should be loaded");
+        config_path
+            .create_with_contents(
+                r#"{
+                    "version": "1",
+                    "options": {"localProxyPort": 4111},
+                    "applications": {
+                        "root-app": {"development": {"local": 3100}}
+                    }
+                }"#,
+            )
+            .unwrap();
+
+        let config = configs.proxy_config().expect("proxy config should exist");
+        assert_eq!(config.filename(), "microfrontends.json");
+        assert_eq!(config.local_proxy_port(), Some(4100));
+        assert_eq!(config.port("root-app"), Some(3000));
+        assert!(config.routing("docs").is_some());
+    }
+
+    #[tokio::test]
+    async fn from_disk_rejects_an_invalid_local_value_with_its_diagnostic() {
+        let tmp = TempDir::new().unwrap();
+        let root = temp_root(&tmp);
+        let root_package_json = PackageJson::from_value(json!({
+            "name": "root-app",
+            "packageManager": "pnpm@9.0.0"
+        }))
+        .unwrap();
+        root.join_component("package.json")
+            .create_with_contents(r#"{"name":"root-app","packageManager":"pnpm@9.0.0"}"#)
+            .unwrap();
+        root.join_component("microfrontends.json")
+            .create_with_contents(
+                r#"{"version":"1","applications":{"root-app":{"development":{"local":true}}}}"#,
+            )
+            .unwrap();
+        let graph = PackageGraph::builder(&root, root_package_json)
+            .with_single_package_mode(true)
+            .build()
+            .await
+            .unwrap();
+
+        let Err(Error::JsonParse(message)) = MicrofrontendsConfigs::from_disk(&root, &graph) else {
+            panic!("invalid local value should fail discovery");
+        };
+        assert!(
+            message.contains("Expected a number, string, or object for 'local'"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn proxy_config_uses_the_first_package_with_a_config_path_in_name_order() {
+        let config = |package: &str, port: u16, with_path: bool| {
+            let mut config = MfeConfig::from_str(
+                &format!(
+                    r#"{{"version":"1","options":{{"localProxyPort":{port}}},"applications":{{"{package}":{{}}}}}}"#
+                ),
+                "microfrontends.json",
+            )
+            .unwrap();
+            if with_path {
+                config.set_path(AnchoredSystemPath::new(package).unwrap());
+            }
+            config
+        };
+        let configs = MicrofrontendsConfigs::from_configs(
+            ["alpha", "beta", "web"].iter().copied().collect(),
+            [
+                ("alpha", Ok(Some(config("alpha", 3001, false)))),
+                ("beta", Ok(Some(config("beta", 3002, true)))),
+                ("web", Ok(Some(config("web", 3003, true)))),
+            ]
+            .into_iter(),
+            HashMap::new(),
+        )
+        .unwrap()
+        .expect("configs should load");
+
+        assert_eq!(
+            configs.proxy_config().unwrap().local_proxy_port(),
+            Some(3002)
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_config_keeps_a_lenient_config_accepted_at_discovery() {
+        let tmp = TempDir::new().unwrap();
+        let root = temp_root(&tmp);
+        root.join_component("package.json")
+            .create_with_contents(
+                r#"{"name":"root-app","packageManager":"npm@10.0.0","workspaces":["apps/*"]}"#,
+            )
+            .unwrap();
+        let web = root.join_components(&["apps", "web"]);
+        web.create_dir_all().unwrap();
+        web.join_component("package.json")
+            .create_with_contents(r#"{"name":"web"}"#)
+            .unwrap();
+        web.join_component("microfrontends.json")
+            .create_with_contents(
+                r#"{"version":"1","applications":{"web":{"development":{"local":3000,"task":"serve"}}}}"#,
+            )
+            .unwrap();
+        let other = root.join_components(&["apps", "other"]);
+        other.create_dir_all().unwrap();
+        other
+            .join_component("package.json")
+            .create_with_contents(
+                r#"{"name":"other","dependencies":{"@vercel/microfrontends":"1.0.0"}}"#,
+            )
+            .unwrap();
+        let root_package_json = PackageJson::from_value(json!({
+            "name": "root-app",
+            "packageManager": "npm@10.0.0",
+            "workspaces": ["apps/*"]
+        }))
+        .unwrap();
+        let graph = PackageGraph::builder(&root, root_package_json)
+            .with_package_manager(PackageManager::Npm)
+            .build()
+            .await
+            .unwrap();
+
+        let configs = MicrofrontendsConfigs::from_disk(&root, &graph)
+            .unwrap()
+            .expect("web config should be loaded");
+        assert!(configs.should_use_turborepo_proxy());
+        assert_eq!(configs.proxy_config().unwrap().port("web"), Some(3000));
+    }
+
+    fn write_cargo_workspace(root: &AbsoluteSystemPath) {
         root.join_component("Cargo.toml")
             .create_with_contents(
                 "[workspace]\nmembers = [\"member\"]\n\n[workspace.metadata]\nname = \
@@ -683,11 +837,59 @@ mod test {
                 "version = 4\n\n[[package]]\nname = \"member\"\nversion = \"0.1.0\"\n",
             )
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn from_disk_maps_package_name_to_the_javascript_task_on_collision() {
+        let tmp = TempDir::new().unwrap();
+        let root = temp_root(&tmp);
+        write_cargo_workspace(&root);
+        root.join_component("microfrontends.json")
+            .create_with_contents(r#"{"version":"1","applications":{"web":{"packageName":"member","development":{"local":3000}}}}"#)
+            .unwrap();
+        let manifest = PackageJson::from_value(json!({"name": "member"})).unwrap();
+        let path = root.join_components(&["packages", "web", "package.json"]);
+        let graph = PackageGraph::builder(&root, PackageJson::default())
+            .with_package_manager(PackageManager::Npm)
+            .with_package_jsons(Some(HashMap::from([(path, manifest)])))
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
+            .build_lazy()
+            .await
+            .unwrap()
+            .into_parts()
+            .0;
+        let configs = MicrofrontendsConfigs::from_disk(&root, &graph)
+            .unwrap()
+            .unwrap();
+        let dev = TaskId::new("javascript:member", "dev");
+        assert_eq!(configs.dev_task_port(&dev), Some(3000));
+        assert_eq!(
+            port::resolve_port_for_directory(
+                &graph,
+                &root,
+                &root.join_components(&["packages", "web"]),
+                &configs
+            )
+            .unwrap(),
+            3000
+        );
+        assert_eq!(
+            configs.get("//").unwrap().get(&dev).map(String::as_str),
+            Some("web")
+        );
+        assert!(!configs.task_has_mfe_proxy(&TaskId::new("rust:member", "dev")));
+    }
+
+    #[tokio::test]
+    async fn from_disk_does_not_probe_cargo_scopes_as_packages() {
+        let tmp = TempDir::new().unwrap();
+        let root = temp_root(&tmp);
+        write_cargo_workspace(&root);
         write_mfe_config(&root, "aggregate");
         write_mfe_config(&root.join_component("member"), "member");
 
         let graph = PackageGraph::builder_optional(&root, None)
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
             .unwrap();
@@ -1438,5 +1640,109 @@ mod test {
             "Config in 'host' package should be accepted when 'app' package has \
              @vercel/microfrontends dependency"
         );
+    }
+
+    #[test]
+    fn test_no_turbo_json_with_mfe() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(root_dir.path()).unwrap();
+
+        let package_scripts = HashMap::from([
+            (PackageName::Root, Vec::new()),
+            (
+                PackageName::from("web"),
+                vec!["dev".to_owned(), "build".to_owned()],
+            ),
+            (
+                PackageName::from("docs"),
+                vec!["dev".to_owned(), "build".to_owned()],
+            ),
+        ]);
+        let web_dir = AnchoredSystemPath::new("apps/web").unwrap();
+        let docs_dir = AnchoredSystemPath::new("apps/docs").unwrap();
+
+        let microfrontends_configs = MicrofrontendsConfigs::from_configs(
+            HashSet::from_iter(["web", "docs"].iter().copied()),
+            vec![
+                (
+                    "web",
+                    turborepo_microfrontends::TurborepoMfeConfig::from_str(
+                        r#"{"version": "1", "applications": {"web": {}, "docs": {"routing": [{"paths": ["/docs"]}]}}}"#,
+                        "mfe.json",
+                    )
+                    .map(Some),
+                ),
+                (
+                    "docs",
+                    Err(turborepo_microfrontends::Error::ChildConfig {
+                        reference: "web".into(),
+                    }),
+                ),
+            ]
+            .into_iter(),
+            {
+                let mut deps = std::collections::HashMap::new();
+                deps.insert("web", true);
+                deps
+            },
+        )
+        .unwrap()
+        .expect("configs should be discovered");
+
+        let reader = TurboJsonReader::new(repo_root.to_owned());
+        let loader = TurboJsonLoader::workspace_no_turbo_json_with_updater(
+            reader,
+            [
+                (PackageName::from("web"), web_dir),
+                (PackageName::from("docs"), docs_dir),
+            ]
+            .into_iter(),
+            package_scripts,
+            microfrontends_configs,
+        );
+
+        {
+            let web_json = loader.load(&PackageName::from("web")).unwrap();
+            for task_name in ["dev", "build", "proxy"] {
+                if let Some(def) = web_json.tasks.get(&TaskName::from(task_name)) {
+                    assert_eq!(
+                        def.cache.as_ref().map(|cache| *cache.as_inner()),
+                        Some(false)
+                    );
+                    if task_name == "dev" {
+                        assert!(
+                            def.with
+                                .as_ref()
+                                .unwrap()
+                                .iter()
+                                .any(|t| t.as_inner().as_str() == "web#proxy")
+                        );
+                    }
+                } else {
+                    panic!("didn't find {task_name}");
+                }
+            }
+        }
+
+        {
+            let docs_json = loader.load(&PackageName::from("docs")).unwrap();
+            for task_name in ["dev"] {
+                if let Some(def) = docs_json.tasks.get(&TaskName::from(task_name)) {
+                    assert_eq!(
+                        def.cache.as_ref().map(|cache| *cache.as_inner()),
+                        Some(false)
+                    );
+                    assert!(
+                        def.with
+                            .as_ref()
+                            .unwrap()
+                            .iter()
+                            .any(|t| t.as_inner().as_str() == "web#proxy")
+                    );
+                } else {
+                    panic!("didn't find {task_name}");
+                }
+            }
+        }
     }
 }

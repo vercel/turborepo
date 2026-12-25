@@ -2,7 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import yaml from "js-yaml";
 import { sync } from "fast-glob";
-import JSON5 from "json5";
 import type {
   BaseSchemaV1,
   PipelineV1,
@@ -12,7 +11,9 @@ import type {
 } from "@turbo/types";
 import * as logger from "./logger";
 import { getTurboRoot, clearTurboRootCache } from "./get-turbo-root";
-import type { PackageJson, PNPMWorkspaceConfig } from "./types";
+import { readTurboJson } from "./turbo-json";
+import { readVltConfigFile } from "./vlt";
+import type { PackageJson, PNPMWorkspaceConfig, VltConfig } from "./types";
 
 const ROOT_GLOB = "{turbo.json,turbo.jsonc}";
 const ROOT_WORKSPACE_GLOB = "package.json";
@@ -120,6 +121,30 @@ const workspaceConfigCache: Record<string, Array<WorkspaceConfig>> = {};
 // TODO: after @turbo/workspace-convert is merged, we can leverage those utils here
 function getWorkspaceGlobs(root: string): Array<string> {
   try {
+    // vlt reads the "workspaces" field of vlt.json before any other workspace config
+    const vltConfig = readVltConfigFile(path.join(root, "vlt.json")) as
+      | VltConfig
+      | undefined;
+    if (
+      vltConfig &&
+      typeof vltConfig === "object" &&
+      !Array.isArray(vltConfig)
+    ) {
+      const { workspaces } = vltConfig;
+
+      if (typeof workspaces === "string") {
+        return [workspaces];
+      }
+
+      if (Array.isArray(workspaces)) {
+        return workspaces;
+      }
+
+      // named workspace groups
+      if (workspaces) {
+        return Object.values(workspaces).flat();
+      }
+    }
     if (fs.existsSync(path.join(root, "pnpm-workspace.yaml"))) {
       const workspaceConfig = yaml.load(
         fs.readFileSync(path.join(root, "pnpm-workspace.yaml"), "utf8")
@@ -131,6 +156,11 @@ function getWorkspaceGlobs(root: string): Array<string> {
       fs.readFileSync(path.join(root, "package.json"), "utf8")
     ) as PackageJson;
     if (packageJson.workspaces) {
+      // vlt also takes a single glob here, which the other package managers do not
+      if (typeof packageJson.workspaces === "string") {
+        return [packageJson.workspaces];
+      }
+
       // support nested packages workspace format
       if ("packages" in packageJson.workspaces) {
         return packageJson.workspaces.packages || [];
@@ -198,9 +228,7 @@ export function getTurboConfigs(cwd?: string, opts?: Options): TurboConfigs {
 
       const configPath = dirConfigPaths[0];
       try {
-        const raw = fs.readFileSync(configPath, "utf8");
-
-        const turboJsonContent: SchemaV1 = JSON5.parse(raw);
+        const turboJsonContent = readTurboJson<SchemaV1>(configPath).value;
         // basic config validation
         const isRootConfig = path.dirname(configPath) === turboRoot;
         if (isRootConfig) {
@@ -279,7 +307,6 @@ export function getWorkspaceConfigs(
           error
         } = resolveTurboConfigPath(workspacePath);
 
-        let rawTurboJson = null;
         let turboConfig: SchemaV1 | undefined;
 
         try {
@@ -289,23 +316,19 @@ export function getWorkspaceConfigs(
           }
 
           if (configExists && turboConfigPath) {
-            rawTurboJson = fs.readFileSync(turboConfigPath, "utf8");
+            turboConfig = readTurboJson<SchemaV1>(turboConfigPath).value;
           }
 
-          if (rawTurboJson) {
-            turboConfig = JSON5.parse(rawTurboJson);
-
-            if (turboConfig) {
-              // basic config validation
-              if (isWorkspaceRoot) {
-                // invalid - root config with extends
-                if ("extends" in turboConfig) {
-                  continue;
-                }
-              } else if (!("extends" in turboConfig)) {
-                // invalid - workspace config with no extends
+          if (turboConfig) {
+            // basic config validation
+            if (isWorkspaceRoot) {
+              // invalid - root config with extends
+              if ("extends" in turboConfig) {
                 continue;
               }
+            } else if (!("extends" in turboConfig)) {
+              // invalid - workspace config with no extends
+              continue;
             }
           }
         } catch (e) {

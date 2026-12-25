@@ -1,5 +1,5 @@
 use node_semver::{Range, Version};
-use turbopath::{AbsoluteSystemPath, RelativeUnixPath};
+use turbopath::{AbsoluteSystemPath, MAX_METADATA_FILE_BYTES, RelativeUnixPath};
 
 use crate::{
     package_json::PackageJson,
@@ -23,7 +23,7 @@ impl<'a> YarnDetector<'a> {
 
     pub(crate) fn detect_from_lockfile(&self) -> Result<PackageManager, Error> {
         let yarn_lockfile = self.repo_root.join_component(LOCKFILE);
-        let contents = String::from_utf8(yarn_lockfile.read()?)?;
+        let contents = String::from_utf8(yarn_lockfile.read_bounded(MAX_METADATA_FILE_BYTES)?)?;
         Self::detect_from_lockfile_contents(&contents)
             .ok_or(Error::UnrecognizedYarnLockfile(yarn_lockfile))
     }

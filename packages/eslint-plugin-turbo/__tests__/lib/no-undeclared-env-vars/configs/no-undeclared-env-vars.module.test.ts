@@ -148,6 +148,14 @@ ruleTester.run(RULES.noUndeclaredEnvVars, rule, {
     {
       code: "for (let x of ['ONE', 'TWO', 'THREE']) { console.log(import.meta.env[x]); }",
       ...options()
+    },
+    {
+      code: `
+          import.meta.env.TZ = "UTC";
+          import.meta.env["NODE_OPTIONS"] = "--max-old-space-size=4096";
+          delete import.meta.env.CI;
+        `,
+      ...options()
     }
   ],
 
@@ -336,3 +344,108 @@ emptyTasksRuleTester.run(
     ]
   }
 );
+
+// Test that the `global` block is read when `futureFlags.globalConfiguration` is enabled
+const globalConfigurationCwd = path.join(
+  __dirname,
+  "../../../../__fixtures__/configs/global-configuration"
+);
+const globalConfigurationOptions = () => ({
+  options: [{ cwd: globalConfigurationCwd }]
+});
+
+const globalConfigurationRuleTester = new RuleTester({
+  languageOptions: { ecmaVersion: 2020, sourceType: "module" }
+});
+
+globalConfigurationRuleTester.run(
+  `${RULES.noUndeclaredEnvVars} (futureFlags.globalConfiguration)`,
+  rule,
+  {
+    valid: [
+      {
+        code: "var x = import.meta.env.GLOBAL_BLOCK_ENV_KEY;",
+        ...globalConfigurationOptions()
+      },
+      {
+        code: "var x = import.meta.env.NODE_ENV;",
+        ...globalConfigurationOptions()
+      },
+      {
+        code: "var x = import.meta.env.GLOBAL_BLOCK_PASS_THROUGH_TOKEN;",
+        ...globalConfigurationOptions()
+      },
+      {
+        code: "var x = import.meta.env.TASK_ENV_KEY;",
+        ...globalConfigurationOptions()
+      }
+    ],
+    invalid: [
+      {
+        code: "var x = import.meta.env.NOT_DECLARED;",
+        ...globalConfigurationOptions(),
+        errors: [
+          {
+            message: "NOT_DECLARED is not listed as a dependency in turbo.json"
+          }
+        ]
+      }
+    ]
+  }
+);
+
+// Test that an env wildcard pattern that fails to match does not explore every
+// wildcard split of the key
+const wildcardCwd = path.join(
+  __dirname,
+  "../../../../__fixtures__/configs/wildcard-matching"
+);
+const wildcardOptions = () => ({
+  options: [{ cwd: wildcardCwd }]
+});
+
+// A backtracking matcher needs seconds to fail these keys against the
+// fixture's `*A*A*A*A*A*A*A*A*A*A*B` and `*A*A*A*A*A*A*A*A*A*A*C` patterns.
+const wildcardAdversarialKey = (suffix: string) => `${suffix}${"A".repeat(36)}`;
+const wildcardMatchingKey = (suffix: string) => `${"A".repeat(10)}${suffix}`;
+
+const wildcardRuleTester = new RuleTester({
+  languageOptions: { ecmaVersion: 2020, sourceType: "module" }
+});
+
+wildcardRuleTester.run(`${RULES.noUndeclaredEnvVars} (wildcards)`, rule, {
+  valid: [
+    {
+      code: `var x = import.meta.env.${wildcardMatchingKey("B")};`,
+      ...wildcardOptions()
+    },
+    {
+      code: `var x = import.meta.env.${wildcardMatchingKey("C")};`,
+      ...wildcardOptions()
+    }
+  ],
+  invalid: [
+    {
+      code: `var x = import.meta.env.${wildcardAdversarialKey("B")};`,
+      ...wildcardOptions(),
+      errors: [
+        {
+          message: `${wildcardAdversarialKey(
+            "B"
+          )} is not listed as a dependency in turbo.json`
+        }
+      ]
+    },
+    {
+      code: `var x = import.meta.env.${wildcardAdversarialKey("C")};`,
+      ...wildcardOptions(),
+      errors: [
+        {
+          message: `${wildcardAdversarialKey(
+            "C"
+          )} is not listed as a dependency in turbo.json`
+        }
+      ]
+    }
+  ]
+});

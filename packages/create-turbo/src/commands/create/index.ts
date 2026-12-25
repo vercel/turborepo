@@ -7,12 +7,9 @@ import {
   getPackageManagerMeta,
   ConvertError
 } from "@turbo/workspaces";
-import {
-  getAvailablePackageManagers,
-  createProject,
-  DownloadError,
-  logger
-} from "@turbo/utils";
+import { getAvailablePackageManagers } from "@turbo/utils/managers";
+import { createProject, DownloadError } from "@turbo/utils/create-project";
+import * as logger from "@turbo/utils/logger";
 import { tryGitInit } from "../../utils/git";
 import { transforms } from "../../transforms";
 import { TransformError } from "../../transforms/errors";

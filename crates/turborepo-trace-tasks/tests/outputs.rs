@@ -506,3 +506,83 @@ fn opaque_root_task_keeps_its_outputs() {
         )]
     );
 }
+
+fn write_at(root: &Path, rel: &str, content: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, content).unwrap();
+}
+
+/// A package bin that runs `tsc -b` and then patches the emit from a file the
+/// tsconfig does not include. Inferring the compiler is not proof the command
+/// has no other effect: the project's outputs stay outputs of the task, which
+/// also depends on the bin.
+#[test]
+fn an_inferred_compiler_wrapper_keeps_the_task_as_producer() {
+    let root = std::env::temp_dir().join(format!(
+        "turbo-wrapper-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    write_at(
+        &root,
+        "package.json",
+        r#"{ "private": true }
+"#,
+    );
+    write_at(
+        &root,
+        "pnpm-workspace.yaml",
+        "packages:\n  - 'packages/*'\n",
+    );
+    write_at(
+        &root,
+        "packages/lib/package.json",
+        r#"{
+  "name": "@acme/lib",
+  "bin": { "acme-build": "./build.js" },
+  "scripts": { "build": "acme-build -b" }
+}
+"#,
+    );
+    write_at(
+        &root,
+        "packages/lib/tsconfig.json",
+        r#"{ "compilerOptions": { "composite": true, "outDir": "dist" }, "include": ["src"] }
+"#,
+    );
+    write_at(&root, "packages/lib/src/index.ts", "export const n = 1;\n");
+    write_at(&root, "packages/lib/notes/banner.txt", "/* patched */\n");
+    write_at(
+        &root,
+        "packages/lib/build.js",
+        r#"const { spawnSync } = require("child_process");
+const fs = require("fs");
+spawnSync("tsc", process.argv.slice(2));
+const banner = fs.readFileSync(require("path").join(__dirname, "notes/banner.txt"), "utf8");
+fs.writeFileSync("dist/index.js", banner);
+"#,
+    );
+    let ws = Workspace::discover(&root);
+    let set = discover(&ws, &Options::default());
+    let t = task(&set, "task:packages/lib#build");
+    let outs = linking_outputs(&set, &root, "task:packages/lib#build");
+    assert!(
+        outs.iter()
+            .any(|(p, part)| p.contains("dist") && part.is_none()),
+        "task should produce its own project output: {outs:?}"
+    );
+    assert!(
+        t.spec
+            .entries
+            .iter()
+            .any(|e| e.path.ends_with("packages/lib/build.js")),
+        "{:?}",
+        t.spec.entries
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

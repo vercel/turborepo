@@ -1,0 +1,15 @@
+{
+  "$schema": "https://turborepo.dev/schema.json",
+  "futureFlags": {
+    "globalConfiguration": true
+  },
+  "global": {
+    "env": ["GLOBAL_BLOCK_ENV_KEY"],
+    "passThroughEnv": ["NODE_ENV", "GLOBAL_BLOCK_PASS_THROUGH_*"]
+  },
+  "tasks": {
+    "build": {
+      "env": ["TASK_ENV_KEY"]
+    }
+  }
+}

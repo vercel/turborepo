@@ -12,7 +12,7 @@ use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf};
 
 use crate::{
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
-    relationships::{DependencyKind, RelationshipTarget},
+    relationships::{DependencyKind, Relationship, RelationshipTarget},
     toolchain::ToolchainId,
 };
 
@@ -64,6 +64,106 @@ impl ExternalDeclaration {
     }
 }
 
+/// One dependency a package declares, as the repository classified it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeclaredDependency<'a> {
+    /// The name the declaring file uses. [`external_declarations`] deduplicates
+    /// on it.
+    declaration_name: &'a str,
+    /// The package name and specifier when the declaration resolves outside the
+    /// repository, and `None` when it resolves to a package inside it.
+    external: Option<(&'a str, &'a str)>,
+    kind: DependencyKind,
+}
+
+impl<'a> DeclaredDependency<'a> {
+    /// A declaration from a manifest the caller parsed and classified itself,
+    /// where the declared name is the package name, as in `package.json`.
+    pub(crate) fn from_manifest(
+        declaration_name: &'a str,
+        specifier: &'a str,
+        kind: DependencyKind,
+        is_external: bool,
+    ) -> Self {
+        Self {
+            declaration_name,
+            external: is_external.then_some((declaration_name, specifier)),
+            kind,
+        }
+    }
+
+    /// A declaration a package producer already classified into a relationship.
+    pub(crate) fn from_relationship(relationship: &'a Relationship) -> Self {
+        Self {
+            declaration_name: relationship.declaration_name(),
+            external: match relationship.target() {
+                RelationshipTarget::UnresolvedExternal { name, specifier } => {
+                    Some((name.as_str(), specifier.as_str()))
+                }
+                RelationshipTarget::Internal(_) => None,
+            },
+            kind: relationship.kind(),
+        }
+    }
+}
+
+/// One external declaration, borrowed from the manifest or relationship that
+/// declared it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExternalDeclarationRef<'a> {
+    pub(crate) declaration_name: &'a str,
+    pub(crate) package_name: &'a str,
+    pub(crate) specifier: &'a str,
+    pub(crate) kind: DependencyKind,
+}
+
+/// What a caller does with peer declarations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerDeclarations {
+    /// Keep them. A declaration view answers what a package requires, and a
+    /// consumer such as framework inference decides for itself whether a peer
+    /// counts.
+    Keep,
+    /// Drop them. A package manager installs no peer, so a peer pins no
+    /// lockfile entry.
+    Drop,
+}
+
+/// The rule that turns a package's declared dependencies into its external
+/// declarations, written once for every ecosystem.
+///
+/// The first declaration of a name wins, and it wins before the declaration is
+/// classified: a name whose first declaration resolves to another package in
+/// the repository stays inside it when a later group declares an external
+/// version of the same name, and a name first declared as a peer stays one.
+pub(crate) fn external_declarations<'a>(
+    declared: impl IntoIterator<Item = DeclaredDependency<'a>>,
+    peers: PeerDeclarations,
+) -> Vec<ExternalDeclarationRef<'a>> {
+    let mut seen = HashSet::new();
+    let mut declarations = Vec::new();
+    for declaration in declared {
+        if !seen.insert(declaration.declaration_name) {
+            continue;
+        }
+        if peers == PeerDeclarations::Drop
+            && matches!(declaration.kind, DependencyKind::Peer { .. })
+        {
+            continue;
+        }
+        let Some((package_name, specifier)) = declaration.external else {
+            continue;
+        };
+        declarations.push(ExternalDeclarationRef {
+            declaration_name: declaration.declaration_name,
+            package_name,
+            specifier,
+            kind: declaration.kind,
+        });
+    }
+    declarations
+}
+
 /// Immutable declaration-side input to external resolution producers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExternalDeclarations {
@@ -77,22 +177,19 @@ impl ExternalDeclarations {
         let mut ranges = HashMap::new();
         for group in relationships.groups() {
             let start = declarations.len();
-            let mut seen = HashSet::new();
-            for relationship in group.relationships() {
-                if !seen.insert(relationship.declaration_name()) {
-                    continue;
-                }
-                let RelationshipTarget::UnresolvedExternal { name, specifier } =
-                    relationship.target()
-                else {
-                    continue;
-                };
+            for declaration in external_declarations(
+                group
+                    .relationships()
+                    .iter()
+                    .map(DeclaredDependency::from_relationship),
+                PeerDeclarations::Keep,
+            ) {
                 declarations.push(ExternalDeclaration::new(
                     group.source(),
-                    relationship.declaration_name(),
-                    name,
-                    specifier,
-                    relationship.kind(),
+                    declaration.declaration_name,
+                    declaration.package_name,
+                    declaration.specifier,
+                    declaration.kind,
                 ));
             }
             ranges.insert(group.source().to_string(), start..declarations.len());
@@ -140,9 +237,11 @@ impl<'a> PackageExternalDeclarations<'a> {
 
 /// An exact, opaque external package identity.
 ///
-/// Equality, ordering, and hashing are defined by `(key, version)` only.
+/// Equality, ordering, and hashing are defined by `(key, version, artifact)`.
 /// `human_name` is display metadata captured at observation time so query
-/// consumers do not re-read native lockfiles.
+/// consumers do not re-read native lockfiles; `artifact` is the bytes the
+/// entry installs, when the format records them, so a lockfile that keeps a
+/// name and version while swapping the artifact is a different identity.
 ///
 /// The fields live behind one shared allocation: resolution assembly clones
 /// an identity into every closure that contains it (workspaces x closure
@@ -158,6 +257,7 @@ struct IdentityFields {
     key: Arc<str>,
     version: Arc<str>,
     human_name: Option<Arc<str>>,
+    artifact: Option<Arc<str>>,
 }
 
 impl fmt::Debug for ExternalPackageIdentity {
@@ -166,6 +266,7 @@ impl fmt::Debug for ExternalPackageIdentity {
             .field("key", &self.inner.key)
             .field("version", &self.inner.version)
             .field("human_name", &self.inner.human_name)
+            .field("artifact", &self.inner.artifact)
             .finish()
     }
 }
@@ -173,7 +274,9 @@ impl fmt::Debug for ExternalPackageIdentity {
 impl PartialEq for ExternalPackageIdentity {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
-            || (self.inner.key == other.inner.key && self.inner.version == other.inner.version)
+            || (self.inner.key == other.inner.key
+                && self.inner.version == other.inner.version
+                && self.inner.artifact == other.inner.artifact)
     }
 }
 
@@ -190,7 +293,11 @@ impl Ord for ExternalPackageIdentity {
         if Arc::ptr_eq(&self.inner, &other.inner) {
             return std::cmp::Ordering::Equal;
         }
-        (&self.inner.key, &self.inner.version).cmp(&(&other.inner.key, &other.inner.version))
+        (&self.inner.key, &self.inner.version, &self.inner.artifact).cmp(&(
+            &other.inner.key,
+            &other.inner.version,
+            &other.inner.artifact,
+        ))
     }
 }
 
@@ -198,6 +305,7 @@ impl std::hash::Hash for ExternalPackageIdentity {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.inner.key.hash(state);
         self.inner.version.hash(state);
+        self.inner.artifact.hash(state);
     }
 }
 
@@ -208,6 +316,7 @@ impl ExternalPackageIdentity {
                 key: key.into(),
                 version: version.into(),
                 human_name: None,
+                artifact: None,
             }),
         }
     }
@@ -217,12 +326,29 @@ impl ExternalPackageIdentity {
         self
     }
 
+    pub fn with_artifact(mut self, artifact: impl Into<Arc<str>>) -> Self {
+        Arc::make_mut(&mut self.inner).artifact = Some(artifact.into());
+        self
+    }
+
     pub fn key(&self) -> &str {
         &self.inner.key
     }
 
     pub fn version(&self) -> &str {
         &self.inner.version
+    }
+
+    /// The string the resolution fingerprint hashes in place of the version.
+    ///
+    /// A consumer's cached result belongs to the bytes it was computed against,
+    /// so the artifact joins the hashed resolution and a substitution re-runs
+    /// the consumer instead of restoring that result.
+    fn hashed_resolution(&self) -> Cow<'_, str> {
+        match &self.inner.artifact {
+            Some(artifact) => Cow::Owned(format!("{}\u{1f}{artifact}", self.inner.version)),
+            None => Cow::Borrowed(&self.inner.version),
+        }
     }
 
     /// Prefer the producer-supplied display name; otherwise the opaque key.
@@ -353,6 +479,12 @@ impl PackageResolution {
         }
     }
 
+    /// Share this package's immutable, sorted identity list without copying
+    /// its identity keys.
+    pub(crate) fn shared_identities(&self) -> Arc<[ExternalPackageIdentity]> {
+        Arc::clone(&self.identities)
+    }
+
     pub(crate) fn with_file_inputs(mut self, files: Arc<ExternalFileHashes>) -> Self {
         if !files.is_empty() {
             self.file_inputs = Some(files);
@@ -361,10 +493,16 @@ impl PackageResolution {
     }
 
     fn compute_fingerprint(&self) -> Result<ResolutionFingerprint, ExternalResolutionError> {
+        let resolutions: Vec<Cow<'_, str>> = self
+            .identities
+            .iter()
+            .map(ExternalPackageIdentity::hashed_resolution)
+            .collect();
         let base = turborepo_lockfile_hash::hash(
             self.identities
                 .iter()
-                .map(|identity| (identity.key(), identity.version())),
+                .zip(&resolutions)
+                .map(|(identity, resolution)| (identity.key(), resolution.as_ref())),
         )
         .map_err(ExternalResolutionError::Fingerprint)?;
         let Some(files) = &self.file_inputs else {
@@ -489,12 +627,18 @@ impl PackageResolutionState {
 
 /// Open, stable identity for one external-resolution behavior domain.
 ///
-/// IDs are unique within a generation. Built-in IDs are reserved to their
-/// canonical producers; custom producers may define other IDs.
+/// IDs are unique within a generation. Each ecosystem module declares its own
+/// domain constant; core reserves only the JavaScript lockfile domain to the
+/// root JavaScript scope.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExternalResolutionDomainId(Cow<'static, str>);
 
 impl ExternalResolutionDomainId {
+    /// Creates an open domain ID from a static string.
+    pub const fn from_static(value: &'static str) -> Self {
+        Self(Cow::Borrowed(value))
+    }
+
     /// Creates an open domain ID from borrowed static or owned text.
     pub fn new(value: impl Into<Cow<'static, str>>) -> Self {
         Self(value.into())
@@ -512,19 +656,6 @@ impl fmt::Display for ExternalResolutionDomainId {
     }
 }
 
-/// Built-in JavaScript package-manager lockfile domain.
-pub const JAVASCRIPT_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
-    ExternalResolutionDomainId(Cow::Borrowed("javascript"));
-/// Built-in Cargo lockfile and compiler-identity domain.
-pub const CARGO_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
-    ExternalResolutionDomainId(Cow::Borrowed("cargo"));
-/// Built-in uv lockfile domain.
-pub const PYTHON_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
-    ExternalResolutionDomainId(Cow::Borrowed("python"));
-/// Built-in Go module and toolchain identity domain.
-pub const GO_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
-    ExternalResolutionDomainId(Cow::Borrowed("go"));
-
 /// One parser-neutral external resolution domain contributed by a producer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalResolutionDomain {
@@ -538,17 +669,31 @@ pub struct ExternalResolutionDomain {
     fallback_inputs: Vec<AnchoredSystemPathBuf>,
     data: ExternalResolutionData,
     /// Whether a repository contributor supplied this domain, as opposed to
-    /// core's own lockfile pipeline. Provenance, not identity — no toolchain
-    /// is named — and it does not move with selection the way preparation
-    /// state does. Contributor-supplied unavailable domains route their
-    /// conservative fallback per-consumer (member fallback fingerprints) so
-    /// that co-selection cannot change unrelated task hashes regardless of
-    /// the domain's availability; the core lockfile domain keeps its
-    /// historical global fallback.
+    /// the root JavaScript lockfile domain graph assembly appends. Provenance,
+    /// not identity — no toolchain is named — and it does not move with
+    /// selection the way preparation state does. Contributor-supplied
+    /// unavailable domains route their conservative fallback per-consumer
+    /// (member fallback fingerprints) so that co-selection cannot change
+    /// unrelated task hashes regardless of the domain's availability; the core
+    /// lockfile domain keeps its historical global fallback.
     contributor_supplied: bool,
 }
 
 impl ExternalResolutionDomain {
+    pub(crate) fn qualify_members(&mut self, names: &HashMap<String, String>) {
+        let qualify = |name: &mut String| {
+            if let Some(identity) = names.get(name) {
+                name.clone_from(identity);
+            }
+        };
+        self.members.iter_mut().for_each(qualify);
+        if let ExternalResolutionData::Resolved { packages, .. } = &mut self.data {
+            for row in packages {
+                qualify(&mut row.package);
+            }
+        }
+    }
+
     /// Creates a domain with explicit identity, provenance, root, and exclusive
     /// package membership. Complete resolved data must contain exactly one row
     /// for every member; member names use authoritative repository identities.
@@ -574,8 +719,9 @@ impl ExternalResolutionDomain {
     }
 
     /// Marks this domain as supplied by a repository contributor (as opposed
-    /// to core's own lockfile pipeline). Set by the package graph builder when
-    /// collecting contributor observations; not part of the producer API.
+    /// to the root JavaScript lockfile domain). Set by the package graph
+    /// builder when collecting contributor observations; not part of the
+    /// producer API.
     pub(crate) fn mark_contributor_supplied(&mut self) {
         self.contributor_supplied = true;
     }
@@ -686,20 +832,11 @@ impl ExternalResolutionGeneration {
 
         let mut claimed = HashMap::<String, ExternalResolutionDomainId>::new();
         for domain in &mut domains {
-            let valid_builtin = if domain.id == JAVASCRIPT_RESOLUTION_DOMAIN {
-                domain.toolchain == ToolchainId::JAVASCRIPT
-                    && domain.root.as_str().is_empty()
-                    && repository.root_javascript_scope().is_some()
-            } else if domain.id == CARGO_RESOLUTION_DOMAIN {
-                domain.toolchain == ToolchainId::RUST && domain.root.as_str().is_empty()
-            } else if domain.id == PYTHON_RESOLUTION_DOMAIN {
-                domain.toolchain == ToolchainId::PYTHON && domain.root.as_str().is_empty()
-            } else if domain.id == GO_RESOLUTION_DOMAIN {
-                domain.toolchain == ToolchainId::GO && domain.root.as_str().is_empty()
-            } else {
-                true
-            };
-            if !valid_builtin {
+            if domain.id == crate::package_graph::javascript::RESOLUTION_DOMAIN
+                && (domain.toolchain != ToolchainId::JAVASCRIPT
+                    || !domain.root.as_str().is_empty()
+                    || repository.root_javascript_scope().is_none())
+            {
                 return Err(ExternalResolutionError::InvalidBuiltinDomain {
                     id: domain.id.clone(),
                     toolchain: domain.toolchain.clone(),
@@ -848,10 +985,17 @@ pub(crate) enum ExternalResolutionChanges {
     Packages(Vec<PackageResolutionChange>),
 }
 
+/// One package whose external resolution differs between two resolution files.
+///
+/// Shared by core's comparison and every ecosystem's
+/// [`crate::resolution_diff::ResolutionDiff`]: core resolves the package name
+/// to a directory, so a comparison needs no other graph knowledge.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PackageResolutionChange {
+pub struct PackageResolutionChange {
     pub package: String,
+    /// External identities the current file adds to this package.
     pub added: Vec<ExternalPackageIdentity>,
+    /// External identities the current file drops from this package.
     pub removed: Vec<ExternalPackageIdentity>,
 }
 
@@ -1013,6 +1157,7 @@ mod tests {
                     definition_path: root.join_components(&["apps", "app", "package.json"]),
                     toolchain: ToolchainId::JAVASCRIPT,
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::javascript(),
                 },
                 PackageScopeObservation {
                     identity: Some("crate".to_string()),
@@ -1020,6 +1165,7 @@ mod tests {
                     definition_path: root.join_components(&["crates", "crate", "Cargo.toml"]),
                     toolchain: ToolchainId::RUST,
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
                 },
             ],
             &[
@@ -1088,6 +1234,149 @@ mod tests {
         assert_eq!(declaration.package_name(), "package");
         assert_eq!(declaration.specifier(), "1.0.0");
         assert_eq!(declaration.kind(), DependencyKind::Production);
+    }
+
+    fn declared<'a>(
+        declaration_name: &'a str,
+        specifier: &'a str,
+        kind: DependencyKind,
+        is_external: bool,
+    ) -> DeclaredDependency<'a> {
+        DeclaredDependency::from_manifest(declaration_name, specifier, kind, is_external)
+    }
+
+    #[test]
+    fn first_declaration_of_a_name_wins_before_classification() {
+        let internal_first = external_declarations(
+            [
+                declared("lib", "workspace:*", DependencyKind::Production, false),
+                declared("lib", "1.0.0", DependencyKind::Development, true),
+            ],
+            PeerDeclarations::Drop,
+        );
+        assert!(
+            internal_first.is_empty(),
+            "a name declared against a workspace stays internal, got {internal_first:?}"
+        );
+
+        let external_first = external_declarations(
+            [
+                declared("lib", "1.0.0", DependencyKind::Production, true),
+                declared("lib", "2.0.0", DependencyKind::Development, true),
+            ],
+            PeerDeclarations::Drop,
+        );
+        assert_eq!(
+            external_first,
+            vec![ExternalDeclarationRef {
+                declaration_name: "lib",
+                package_name: "lib",
+                specifier: "1.0.0",
+                kind: DependencyKind::Production,
+            }]
+        );
+    }
+
+    #[test]
+    fn peer_declarations_follow_the_callers_policy() {
+        let peer = DependencyKind::Peer { optional: false };
+        let dropped = external_declarations(
+            [
+                declared("react", "*", peer, true),
+                declared("react", "19.0.0", DependencyKind::Production, true),
+            ],
+            PeerDeclarations::Drop,
+        );
+        assert!(
+            dropped.is_empty(),
+            "a peer that wins a name pins no lockfile entry and blocks later declarations of it, \
+             got {dropped:?}"
+        );
+
+        let kept =
+            external_declarations([declared("react", "*", peer, true)], PeerDeclarations::Keep);
+        assert_eq!(
+            kept,
+            vec![ExternalDeclarationRef {
+                declaration_name: "react",
+                package_name: "react",
+                specifier: "*",
+                kind: peer,
+            }]
+        );
+    }
+
+    #[test]
+    fn classified_relationships_and_manifests_produce_the_same_declarations() {
+        let relationships = RelationshipKnowledge::build(
+            &repository(),
+            vec![RelationshipGroup::new(
+                "app",
+                vec![
+                    Relationship::new(
+                        "prod",
+                        DependencyKind::Production,
+                        RelationshipTarget::UnresolvedExternal {
+                            name: "prod".to_string(),
+                            specifier: "^1.0.0".to_string(),
+                        },
+                    ),
+                    Relationship::new(
+                        "crate",
+                        DependencyKind::Production,
+                        RelationshipTarget::Internal("crate".to_string()),
+                    ),
+                    Relationship::new(
+                        "crate",
+                        DependencyKind::Development,
+                        RelationshipTarget::UnresolvedExternal {
+                            name: "crate".to_string(),
+                            specifier: "^2.0.0".to_string(),
+                        },
+                    ),
+                    Relationship::new(
+                        "react",
+                        DependencyKind::Peer { optional: true },
+                        RelationshipTarget::UnresolvedExternal {
+                            name: "react".to_string(),
+                            specifier: "*".to_string(),
+                        },
+                    ),
+                ],
+            )],
+        )
+        .unwrap();
+        let manifest_is_internal =
+            |name: &str, specifier: &str| name == "crate" && specifier == "workspace:*";
+        let manifest = [
+            ("prod", "^1.0.0", DependencyKind::Production),
+            ("crate", "workspace:*", DependencyKind::Production),
+            ("crate", "^2.0.0", DependencyKind::Development),
+            ("react", "*", DependencyKind::Peer { optional: true }),
+        ];
+
+        for peers in [PeerDeclarations::Keep, PeerDeclarations::Drop] {
+            assert_eq!(
+                external_declarations(
+                    relationships.groups()[0]
+                        .relationships()
+                        .iter()
+                        .map(DeclaredDependency::from_relationship),
+                    peers,
+                ),
+                external_declarations(
+                    manifest.iter().map(|(name, specifier, kind)| {
+                        DeclaredDependency::from_manifest(
+                            name,
+                            specifier,
+                            *kind,
+                            !manifest_is_internal(name, specifier),
+                        )
+                    }),
+                    peers,
+                )
+            );
+        }
     }
 
     #[test]
@@ -1170,7 +1459,7 @@ mod tests {
         let complete_empty = ExternalResolutionGeneration::build(
             &repository(),
             vec![ExternalResolutionDomain::new(
-                JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+                crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::JAVASCRIPT,
                 AnchoredSystemPathBuf::default(),
                 Vec::new(),
@@ -1182,7 +1471,7 @@ mod tests {
         let unavailable = ExternalResolutionGeneration::build(
             &repository(),
             vec![ExternalResolutionDomain::new(
-                JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+                crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::JAVASCRIPT,
                 AnchoredSystemPathBuf::default(),
                 Vec::new(),
@@ -1234,7 +1523,26 @@ mod tests {
     fn resolution_domain_id_is_open_and_constants_are_distinct() {
         let custom = ExternalResolutionDomainId::new("custom");
         assert_eq!(custom.as_str(), "custom");
-        assert_ne!(JAVASCRIPT_RESOLUTION_DOMAIN, CARGO_RESOLUTION_DOMAIN);
+        assert_eq!(
+            crate::package_graph::javascript::RESOLUTION_DOMAIN.as_str(),
+            "javascript"
+        );
+        assert_eq!(crate::cargo::RESOLUTION_DOMAIN.as_str(), "cargo");
+        assert_eq!(crate::uv::RESOLUTION_DOMAIN.as_str(), "python");
+        assert_eq!(crate::go::RESOLUTION_DOMAIN.as_str(), "go");
+        assert_ne!(
+            crate::package_graph::javascript::RESOLUTION_DOMAIN,
+            crate::cargo::RESOLUTION_DOMAIN
+        );
+        assert_ne!(
+            crate::cargo::RESOLUTION_DOMAIN,
+            crate::uv::RESOLUTION_DOMAIN
+        );
+        assert_ne!(
+            crate::cargo::RESOLUTION_DOMAIN,
+            crate::go::RESOLUTION_DOMAIN
+        );
+        assert_ne!(crate::uv::RESOLUTION_DOMAIN, crate::go::RESOLUTION_DOMAIN);
     }
 
     #[test]
@@ -1256,7 +1564,7 @@ mod tests {
                 )
             };
             let javascript = ExternalResolutionDomain::new(
-                JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+                crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::JAVASCRIPT,
                 AnchoredSystemPathBuf::default(),
                 vec!["app".to_string()],
@@ -1264,7 +1572,7 @@ mod tests {
                 resolved(vec![PackageResolution::new("app", identities)]),
             );
             let rust = ExternalResolutionDomain::new(
-                CARGO_RESOLUTION_DOMAIN.clone(),
+                crate::cargo::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::RUST,
                 AnchoredSystemPathBuf::default(),
                 vec!["crate".to_string()],
@@ -1282,8 +1590,10 @@ mod tests {
         let ordered = make(false);
         let reversed = make(true);
         assert_eq!(ordered, reversed);
-        assert_eq!(ordered.domains()[0].id(), &CARGO_RESOLUTION_DOMAIN);
-        let javascript = ordered.domain(&JAVASCRIPT_RESOLUTION_DOMAIN).unwrap();
+        assert_eq!(ordered.domains()[0].id(), &crate::cargo::RESOLUTION_DOMAIN);
+        let javascript = ordered
+            .domain(&crate::package_graph::javascript::RESOLUTION_DOMAIN)
+            .unwrap();
         let ExternalResolutionData::Resolved { packages, .. } = javascript.data() else {
             panic!("expected resolved data")
         };
@@ -1345,7 +1655,7 @@ mod tests {
             let generation = ExternalResolutionGeneration::build(
                 &repository(),
                 vec![ExternalResolutionDomain::new(
-                    JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+                    crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
                     ToolchainId::JAVASCRIPT,
                     AnchoredSystemPathBuf::default(),
                     vec!["//".to_string(), "app".to_string()],
@@ -1355,7 +1665,7 @@ mod tests {
             )
             .unwrap();
             let data = generation
-                .domain(&JAVASCRIPT_RESOLUTION_DOMAIN)
+                .domain(&crate::package_graph::javascript::RESOLUTION_DOMAIN)
                 .unwrap()
                 .data();
             assert_eq!(
@@ -1377,7 +1687,7 @@ mod tests {
     fn generation_rejects_duplicate_domains_and_unknown_packages() {
         let domain = || {
             ExternalResolutionDomain::new(
-                JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+                crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::JAVASCRIPT,
                 AnchoredSystemPathBuf::default(),
                 Vec::new(),
@@ -1388,11 +1698,11 @@ mod tests {
         assert!(matches!(
             ExternalResolutionGeneration::build(&repository(), vec![domain(), domain()]),
             Err(ExternalResolutionError::DuplicateDomain { id })
-                if id == JAVASCRIPT_RESOLUTION_DOMAIN
+                if id == crate::package_graph::javascript::RESOLUTION_DOMAIN
         ));
 
         let outside = ExternalResolutionDomain::new(
-            JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+            crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
             ToolchainId::JAVASCRIPT,
             AnchoredSystemPathBuf::default(),
             vec!["app".to_string()],
@@ -1428,7 +1738,7 @@ mod tests {
         ));
 
         let spoofed_builtin = ExternalResolutionDomain::new(
-            JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+            crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
             ToolchainId::RUST,
             AnchoredSystemPathBuf::default(),
             vec!["crate".to_string()],
@@ -1454,7 +1764,7 @@ mod tests {
         ));
 
         let unknown = ExternalResolutionDomain::new(
-            CARGO_RESOLUTION_DOMAIN.clone(),
+            crate::cargo::RESOLUTION_DOMAIN.clone(),
             ToolchainId::RUST,
             AnchoredSystemPathBuf::default(),
             vec!["missing".to_string()],
@@ -1465,6 +1775,147 @@ mod tests {
             ExternalResolutionGeneration::build(&repository(), vec![unknown]),
             Err(ExternalResolutionError::UnknownPackage { identity, .. })
                 if identity == "missing"
+        ));
+    }
+
+    #[test]
+    fn ecosystem_domains_share_workspace_root_validation() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let gleam = ToolchainId::new("gleam");
+        let repository = RepositoryKnowledge::build(
+            &root,
+            None,
+            &[
+                PackageScopeObservation {
+                    identity: Some("rust-crate".to_string()),
+                    name_source: None,
+                    definition_path: root.join_components(&["services", "rust", "Cargo.toml"]),
+                    toolchain: ToolchainId::RUST,
+                    scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
+                },
+                PackageScopeObservation {
+                    identity: Some("py-pkg".to_string()),
+                    name_source: None,
+                    definition_path: root.join_components(&["services", "py", "pyproject.toml"]),
+                    toolchain: ToolchainId::PYTHON,
+                    scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
+                },
+                PackageScopeObservation {
+                    identity: Some("go-mod".to_string()),
+                    name_source: None,
+                    definition_path: root.join_components(&["services", "go", "go.mod"]),
+                    toolchain: ToolchainId::GO,
+                    scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
+                },
+                PackageScopeObservation {
+                    identity: Some("gleam-pkg".to_string()),
+                    name_source: None,
+                    definition_path: root.join_components(&["services", "gleam", "gleam.toml"]),
+                    toolchain: gleam.clone(),
+                    scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
+                },
+            ],
+            &[
+                WorkspaceRootObservation::new(
+                    WorkspaceRoot::new("cargo", root.join_components(&["services", "rust"])),
+                    ToolchainId::RUST,
+                ),
+                WorkspaceRootObservation::new(
+                    WorkspaceRoot::new("uv", root.join_components(&["services", "py"])),
+                    ToolchainId::PYTHON,
+                ),
+                WorkspaceRootObservation::new(
+                    WorkspaceRoot::new("go", root.join_components(&["services", "go"])),
+                    ToolchainId::GO,
+                ),
+                WorkspaceRootObservation::new(
+                    WorkspaceRoot::new("gleam", root.join_components(&["services", "gleam"])),
+                    gleam.clone(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let gleam_domain = ExternalResolutionDomainId::from_static("gleam");
+        let generation = ExternalResolutionGeneration::build(
+            &repository,
+            vec![
+                ExternalResolutionDomain::new(
+                    crate::cargo::RESOLUTION_DOMAIN.clone(),
+                    ToolchainId::RUST,
+                    AnchoredSystemPathBuf::from_raw("services/rust").unwrap(),
+                    vec!["rust-crate".to_string()],
+                    Vec::new(),
+                    resolved(vec![PackageResolution::new("rust-crate", Vec::new())]),
+                ),
+                ExternalResolutionDomain::new(
+                    crate::uv::RESOLUTION_DOMAIN.clone(),
+                    ToolchainId::PYTHON,
+                    AnchoredSystemPathBuf::from_raw("services/py").unwrap(),
+                    vec!["py-pkg".to_string()],
+                    Vec::new(),
+                    resolved(vec![PackageResolution::new("py-pkg", Vec::new())]),
+                ),
+                ExternalResolutionDomain::new(
+                    crate::go::RESOLUTION_DOMAIN.clone(),
+                    ToolchainId::GO,
+                    AnchoredSystemPathBuf::from_raw("services/go").unwrap(),
+                    vec!["go-mod".to_string()],
+                    Vec::new(),
+                    resolved(vec![PackageResolution::new("go-mod", Vec::new())]),
+                ),
+                ExternalResolutionDomain::new(
+                    gleam_domain.clone(),
+                    gleam.clone(),
+                    AnchoredSystemPathBuf::from_raw("services/gleam").unwrap(),
+                    vec!["gleam-pkg".to_string()],
+                    Vec::new(),
+                    resolved(vec![PackageResolution::new("gleam-pkg", Vec::new())]),
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(generation.domains().len(), 4);
+        assert!(
+            generation
+                .domain(&crate::cargo::RESOLUTION_DOMAIN)
+                .is_some()
+        );
+        assert!(generation.domain(&crate::uv::RESOLUTION_DOMAIN).is_some());
+        assert!(generation.domain(&crate::go::RESOLUTION_DOMAIN).is_some());
+        assert!(generation.domain(&gleam_domain).is_some());
+
+        let unregistered = ExternalResolutionDomain::new(
+            crate::cargo::RESOLUTION_DOMAIN.clone(),
+            ToolchainId::RUST,
+            AnchoredSystemPathBuf::default(),
+            vec!["rust-crate".to_string()],
+            Vec::new(),
+            resolved(vec![PackageResolution::new("rust-crate", Vec::new())]),
+        );
+        assert!(matches!(
+            ExternalResolutionGeneration::build(&repository, vec![unregistered]),
+            Err(ExternalResolutionError::UnknownDomain { id, .. })
+                if id == crate::cargo::RESOLUTION_DOMAIN
+        ));
+
+        let javascript_without_root_scope = ExternalResolutionDomain::new(
+            crate::package_graph::javascript::RESOLUTION_DOMAIN.clone(),
+            ToolchainId::JAVASCRIPT,
+            AnchoredSystemPathBuf::default(),
+            Vec::new(),
+            Vec::new(),
+            resolved(Vec::new()),
+        );
+        assert!(matches!(
+            ExternalResolutionGeneration::build(&repository, vec![javascript_without_root_scope]),
+            Err(ExternalResolutionError::InvalidBuiltinDomain { id, .. })
+                if id == crate::package_graph::javascript::RESOLUTION_DOMAIN
         ));
     }
 

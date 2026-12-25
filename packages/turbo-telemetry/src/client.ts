@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import got, { type Response } from "got";
-import { logger } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
 import utils from "./utils";
 import { TelemetryConfig } from "./config";
 import type { Event, PackageInfo } from "./events/types";

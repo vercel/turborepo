@@ -48,22 +48,67 @@ fn summary(r: &Report) -> String {
 }
 
 fn stale_message(s: &Stale) -> String {
-    let n = match s.entry.count {
+    let n = match s.count {
         1 => String::new(),
         n => format!(" ({n} times)"),
     };
-    format!("{}  {}  {}{n}", s.entry.file, s.entry.rule, s.entry.key)
+    format!("{}  {}  {}{n}", s.file, s.rule, s.key)
+}
+
+/// `text` with its control characters escaped, and with workflow-command
+/// delimiters broken: a file name or a key from the repository stays on its
+/// line of the readable report, and cannot start a GitHub Actions command when
+/// that report is written to a runner log. Intentional annotations use
+/// [`gh_data`] and [`gh_property`] instead.
+pub(crate) fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_colon = false;
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+            prev_colon = false;
+            continue;
+        }
+        if c == ':' && prev_colon {
+            // A space between the colons is not a `::` token, and the runner
+            // does not skip it the way it skips leading whitespace.
+            out.push(' ');
+        }
+        out.push(c);
+        prev_colon = c == ':';
+    }
+    out
+}
+
+/// The baseline path as printed in the readable report.
+fn shown_baseline(r: &Report) -> String {
+    r.baseline
+        .as_deref()
+        .map(one_line)
+        .unwrap_or_else(|| "the baseline".to_owned())
 }
 
 /// One block per new finding.
 fn block(i: &Item, out: &mut dyn Write) -> io::Result<()> {
     let f = &i.finding;
-    writeln!(out, "{}:{}  {}  {}", f.file, f.line, f.rule, f.message)?;
+    writeln!(
+        out,
+        "{}:{}  {}  {}",
+        one_line(&f.file),
+        f.line,
+        f.rule,
+        one_line(&f.message)
+    )?;
     if let Some(c) = f.cost {
         writeln!(out, "  {}", cost_line(c))?;
     }
     for (k, line) in f.fix.lines().enumerate() {
-        writeln!(out, "  {}{line}", if k == 0 { "fix: " } else { "     " })?;
+        writeln!(
+            out,
+            "  {}{}",
+            if k == 0 { "fix: " } else { "     " },
+            one_line(line)
+        )?;
     }
     writeln!(out)
 }
@@ -90,13 +135,13 @@ pub fn text(r: &Report, out: &mut dyn Write) -> io::Result<()> {
             out,
             "stale baseline entries: {} lists findings that are gone. Update the baseline and \
              commit the file.",
-            r.baseline.as_deref().unwrap_or("the baseline")
+            shown_baseline(r)
         )?;
         for s in &r.stale {
             writeln!(
                 out,
                 "  {}{}",
-                stale_message(s),
+                one_line(&stale_message(s)),
                 if s.severity == Severity::Error {
                     ""
                 } else {
@@ -118,7 +163,7 @@ pub fn text(r: &Report, out: &mut dyn Write) -> io::Result<()> {
             out,
             "baselined: {} finding(s) accepted by {}, by the tests they hold on the floor",
             baselined.len(),
-            r.baseline.as_deref().unwrap_or("the baseline")
+            shown_baseline(r)
         )?;
         for i in baselined {
             let f = &i.finding;
@@ -126,7 +171,10 @@ pub fn text(r: &Report, out: &mut dyn Write) -> io::Result<()> {
             writeln!(
                 out,
                 "{held:>8}  {}:{}  {}  {}",
-                f.file, f.line, f.rule, f.message
+                one_line(&f.file),
+                f.line,
+                f.rule,
+                one_line(&f.message)
             )?;
         }
         writeln!(out)?;
@@ -191,10 +239,10 @@ pub fn json(r: &Report, out: &mut dyn Write) -> io::Result<()> {
         .iter()
         .map(|s| {
             json!({
-                "rule": s.entry.rule,
-                "file": s.entry.file,
-                "key": s.entry.key,
-                "count": s.entry.count,
+                "rule": s.rule,
+                "file": s.file,
+                "key": s.key,
+                "count": s.count,
                 "severity": s.severity.as_str(),
             })
         })
@@ -273,7 +321,7 @@ pub fn github(r: &Report, out: &mut dyn Write) -> io::Result<()> {
         )?;
     }
     for s in &r.stale {
-        let file = r.baseline.as_deref().unwrap_or(&s.entry.file);
+        let file = r.baseline.as_deref().unwrap_or(&s.file);
         writeln!(
             out,
             "::{} file={},title={}::{}",
@@ -292,12 +340,93 @@ pub fn github(r: &Report, out: &mut dyn Write) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::Finding, *};
 
     #[test]
     fn escapes_workflow_commands() {
         assert_eq!(gh_data("50% of a\r\nb: c, d"), "50%25 of a%0D%0Ab: c, d");
         assert_eq!(gh_property("a:b,c%\n"), "a%3Ab%2Cc%25%0A");
+    }
+
+    #[test]
+    fn keeps_repository_text_on_one_line() {
+        assert_eq!(
+            one_line("a\n::warning::b\r.go \u{1b}[31m"),
+            "a\\n: :warning: :b\\r.go \\u{1b}[31m"
+        );
+        assert_eq!(one_line("pkg/a_test.go"), "pkg/a_test.go");
+        assert_eq!(one_line(":::error::"), ": : :error: :");
+    }
+
+    fn finding(file: &str, message: &str) -> Finding {
+        Finding {
+            rule: "go-working-directory",
+            file: file.to_owned(),
+            line: 3,
+            key: "pkg".to_owned(),
+            message: message.to_owned(),
+            cost: None,
+            fix: "keep ::stop-commands:: out of the log".to_owned(),
+        }
+    }
+
+    fn readable(file: &str, message: &str) -> String {
+        let report = Report {
+            items: vec![Item {
+                finding: finding(file, message),
+                severity: Severity::Error,
+                status: Status::New,
+            }],
+            stale: vec![Stale {
+                severity: Severity::Error,
+                rule: "go-working-directory".to_owned(),
+                file: "::error::stale.go".to_owned(),
+                key: "pkg".to_owned(),
+                count: 1,
+            }],
+            baseline: Some("::warning file=x::baseline.json".to_owned()),
+            floor: None,
+        };
+        let mut buf = Vec::new();
+        text(&report, &mut buf).unwrap();
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[test]
+    fn readable_report_does_not_emit_workflow_commands() {
+        let text = readable("::error file=p,line=1::pwn.go", "moves\n::warning::cwd");
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            assert!(
+                !trimmed.starts_with("::"),
+                "workflow command in readable report: {line}"
+            );
+        }
+        assert!(text.contains(": :error file=p,line=1: :pwn.go"));
+        assert!(text.contains(": :warning file=x: :baseline.json"));
+        assert!(text.contains(": :error: :stale.go"));
+    }
+
+    #[test]
+    fn github_annotations_stay_separately_escaped() {
+        let report = Report {
+            items: vec![Item {
+                finding: finding("src/a.go", "line\n::error::injected"),
+                severity: Severity::Error,
+                status: Status::New,
+            }],
+            stale: Vec::new(),
+            baseline: None,
+            floor: None,
+        };
+        let mut buf = Vec::new();
+        github(&report, &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let commands: Vec<_> = text.lines().filter(|line| line.starts_with("::")).collect();
+        assert_eq!(commands.len(), 1);
+        assert!(commands[0].starts_with("::error "));
+        assert!(commands[0].contains("%0A"));
+        assert!(!commands[0].contains('\n'));
     }
 
     #[test]

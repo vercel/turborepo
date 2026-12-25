@@ -1,6 +1,6 @@
-# SolidStart web app
+# Solid web app
 
-A [SolidStart v2](https://docs.solidjs.com/solid-start/v2) application with shared `@repo/ui` components.
+A [Solid 2](https://www.solidjs.com/) single-page application built with Vite and shared `@repo/ui` components.
 
 ## Setup
 
@@ -21,7 +21,9 @@ pnpm --filter web dev --open
 
 ```sh
 pnpm --filter web build
-pnpm --filter web start
+pnpm --filter web preview
 ```
 
-SolidStart uses Vite and the Nitro Vite plugin. The default build produces a Node server at `.output/server/index.mjs`. To deploy elsewhere, configure a Nitro preset in `vite.config.ts`.
+This app uses `@solidjs/vite-plugin` and `@solidjs/web` instead of SolidStart and Nitro because the current SolidStart release does not support Solid 2. Existing route URLs are preserved through client-side routing with `@solidjs/router`.
+
+The production build writes static files to `apps/web/dist/`. Deploy that directory to a static host with an `index.html` fallback for application routes, including direct visits and browser refreshes. There is no generated Node server or server-side rendering. Use `preview` instead of the removed `start` command to inspect the build locally; Vite preview is not a production server.

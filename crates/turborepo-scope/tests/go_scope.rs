@@ -25,8 +25,9 @@ use turborepo_repository::{
     },
 };
 use turborepo_scope::{
-    GitChangeDetector,
+    GitChangeDetector, GitRange, Selection,
     filter::{FilterResolver, PackageInference, ResolutionError},
+    parse_target_selectors,
 };
 
 /// Native scopes observed in memory: `api` depends on `lib`, `service/v2` is a
@@ -46,7 +47,6 @@ impl RepositoryContributor for GoFixtureContributor {
             let package = |name: &str, directory: &str, relationships: Vec<Relationship>| {
                 DiscoveredPackage::package(
                     Some(name.to_string()),
-                    PackageJson::default(),
                     self.root.join_components(
                         &directory.split('/').chain(["go.mod"]).collect::<Vec<_>>(),
                     ),
@@ -64,7 +64,6 @@ impl RepositoryContributor for GoFixtureContributor {
                 package("independent", "tools/independent", Vec::new()),
                 DiscoveredPackage::aggregate(
                     "go-workspace".to_string(),
-                    PackageJson::default(),
                     self.root.join_component("go.work"),
                 )
                 .with_native_relationships(
@@ -159,14 +158,10 @@ struct HeadChanges(Vec<&'static str>);
 impl GitChangeDetector for HeadChanges {
     fn changed_packages(
         &self,
-        from_ref: Option<&str>,
-        _to_ref: Option<&str>,
-        _include_uncommitted: bool,
-        _allow_unknown_objects: bool,
-        _merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
         assert_eq!(
-            from_ref,
+            range.from_ref.as_deref(),
             Some("HEAD"),
             "the affected range must reach the change detector"
         );
@@ -234,7 +229,13 @@ fn filter_by_name_selects_only_the_go_module() {
     let graph = go_graph(&root);
     let resolver = filter_resolver(&graph, &root, HeadChanges(Vec::new()));
 
-    let (selected, _mode) = resolver.resolve(&None, &["lib".to_string()]).unwrap();
+    let (selected, _mode) = resolver
+        .resolve(&Selection::new(
+            parse_target_selectors(["lib"]).unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
 
     assert_eq!(
         names(selected),
@@ -250,7 +251,11 @@ fn filter_by_directory_selects_colocated_scopes() {
     let resolver = filter_resolver(&graph, &root, HeadChanges(Vec::new()));
 
     let (selected, _mode) = resolver
-        .resolve(&None, &["./packages/lib".to_string()])
+        .resolve(&Selection::new(
+            parse_target_selectors(["./packages/lib"]).unwrap(),
+            None,
+            None,
+        ))
         .unwrap();
 
     assert_eq!(
@@ -271,7 +276,9 @@ fn colocated_cwd_inference_selects_javascript_and_go_scopes() {
     let resolver =
         FilterResolver::new_with_change_detector(&graph, &root, inference, HeadChanges(Vec::new()));
 
-    let (selected, _mode) = resolver.resolve(&None, &[]).unwrap();
+    let (selected, _mode) = resolver
+        .resolve(&Selection::new(Vec::new(), None, None))
+        .unwrap();
 
     assert_eq!(
         names(selected),
@@ -289,7 +296,11 @@ fn affected_go_modules_include_native_dependents() {
     let resolver = filter_resolver(&graph, &root, HeadChanges(vec!["lib"]));
 
     let (affected, _mode) = resolver
-        .resolve(&Some((Some("HEAD".to_string()), None)), &[])
+        .resolve(&Selection::new(
+            Vec::new(),
+            Some((Some("HEAD".to_string()), None)),
+            None,
+        ))
         .unwrap();
 
     let affected = names(affected);
@@ -315,7 +326,11 @@ fn affected_go_modules_do_not_cross_independent_modules() {
     let resolver = filter_resolver(&graph, &root, HeadChanges(vec!["independent"]));
 
     let (affected, _mode) = resolver
-        .resolve(&Some((Some("HEAD".to_string()), None)), &[])
+        .resolve(&Selection::new(
+            Vec::new(),
+            Some((Some("HEAD".to_string()), None)),
+            None,
+        ))
         .unwrap();
 
     let affected = names(affected);

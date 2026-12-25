@@ -322,7 +322,11 @@ where
         match self {
             Separation::Filtrate(filtrate) => {
                 cancellation.cancel_walk_tree();
-                Separation::from_inner_residue(TreeResidue::Node(f(filtrate.into_inner())))
+                // The cancelled sub-tree is residue as well, so a filter composed
+                // above this one must observe a tree residue and not cancel the
+                // walk a second time (which would discard the parent's
+                // remaining entries).
+                Separation::from_inner_residue(TreeResidue::Tree(f(filtrate.into_inner())))
             }
             Separation::Residue(residue) => match residue.into_inner() {
                 TreeResidue::Node(residue) => {

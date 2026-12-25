@@ -28,15 +28,23 @@ pub(crate) fn try_blocks(src: &[u8], dialect: Dialect) -> Vec<(u32, u32, bool)> 
         }
         toks.push(t);
     }
-    // Matching `}` for each `{`.
+    // Matching `}` for each `{`, and matching `)` for each `(`.
     let mut close = vec![usize::MAX; toks.len()];
+    let mut close_paren = vec![usize::MAX; toks.len()];
     let mut stack = Vec::new();
+    let mut parens = Vec::new();
     for (i, t) in toks.iter().enumerate() {
         match t.kind {
             TokKind::LBrace => stack.push(i),
             TokKind::RBrace => {
                 if let Some(o) = stack.pop() {
                     close[o] = i;
+                }
+            }
+            TokKind::LParen => parens.push(i),
+            TokKind::RParen => {
+                if let Some(o) = parens.pop() {
+                    close_paren[o] = i;
                 }
             }
             _ => {}
@@ -76,23 +84,16 @@ pub(crate) fn try_blocks(src: &[u8], dialect: Dialect) -> Vec<(u32, u32, bool)> 
             continue;
         }
         k += 1;
-        // `catch (e)` / `catch ({ message })`.
+        // `catch (e)` / `catch ({ message })`: the parameter ends at its matching
+        // `)`, found from the precomputed table so an unterminated one costs
+        // nothing here instead of a scan to the end of the file.
         if toks.get(k).map(|t| t.kind) == Some(TokKind::LParen) {
-            let mut depth = 0i32;
-            while k < toks.len() {
-                match toks[k].kind {
-                    TokKind::LParen => depth += 1,
-                    TokKind::RParen => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                k += 1;
+            if close_paren[k] == usize::MAX {
+                // Unterminated: we can't tell what it swallows.
+                out.push((range.0, range.1, true));
+                continue;
             }
-            k += 1;
+            k = close_paren[k] + 1;
         }
         if toks.get(k).map(|t| t.kind) != Some(TokKind::LBrace) || close[k] == usize::MAX {
             out.push((range.0, range.1, true));
@@ -170,5 +171,29 @@ mod tests {
             blocks("try { try { a } catch {} } catch (e) { throw e }"),
             ["{ try { a } catch {} }"]
         );
+    }
+
+    /// A handler whose parameter never closes tells us nothing about what it
+    /// swallows, so the `try` stays as if it had no handler.
+    #[test]
+    fn unterminated_catch_parameter_counts_as_rethrowing() {
+        assert_eq!(blocks("try { a } catch (e"), ["{ a }"]);
+        assert_eq!(blocks("try { a } catch ({ code }"), ["{ a }"]);
+        // A `{` after an unterminated parameter is not its handler body.
+        assert_eq!(blocks("try { a } catch (e { log(e) }"), ["{ a }"]);
+    }
+
+    /// Every handler locates its parameter's end from the precomputed `)`
+    /// matches, so a file of unterminated parameters costs one pass instead of
+    /// one scan to the end of the file per handler. Sized so that scanning the
+    /// suffix per handler takes minutes.
+    #[test]
+    fn unterminated_catch_parameters_stay_linear() {
+        let src = "try { a } catch (".repeat(100_000);
+        let start = std::time::Instant::now();
+        let found = try_blocks(src.as_bytes(), Dialect::JS);
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        assert_eq!(found.len(), 100_000);
+        assert!(found.iter().all(|b| b.2), "every handler may rethrow");
     }
 }

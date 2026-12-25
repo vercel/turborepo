@@ -23,11 +23,8 @@ export async function initTelemetry<T extends keyof TelemetryClientClasses>({
   // lookup the correct client
   const Client = telemetryClients[packageInfo.name];
 
-  // read the config
   const config = await TelemetryConfig.fromDefaultConfig();
   if (config) {
-    config.showAlert();
-    // initialize the given client
     const telemetry = new Client({
       api: TELEMETRY_API,
       packageInfo,

@@ -1,3 +1,5 @@
+# After you edit this file, run `scripts/generate-capnp.sh` to update
+# `proto_capnp.rs`.
 @0xe1dde60149aeb063;
 
 struct LockFilePackages {

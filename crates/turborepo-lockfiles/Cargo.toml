@@ -6,6 +6,9 @@ license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[package.metadata]
+concept = "Lockfile formats: parse, compute each package's closure, write a pruned lockfile."
+
 [lints]
 workspace = true
 
@@ -15,17 +18,18 @@ biome_json_syntax = "0.5.7"
 dashmap = { workspace = true }
 itertools = { workspace = true }
 memchr = "2.7"
-node-semver = "2.2.0"
-nom = "7"
+node-semver = { workspace = true }
+nom = { workspace = true }
+percent-encoding = "2.3.2"
 pest = "2.8.6"
 pest_derive = "2.8.6"
-rayon = "1"
+rayon = { workspace = true }
 regex = { workspace = true }
-rustc-hash = "2"
+rustc-hash = { workspace = true }
 saphyr-parser = "0.0.6"
 semver = "1.0.17"
 serde = { version = "1.0.228", features = ["derive", "rc"] }
-serde_json = "1.0.147"
+serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }

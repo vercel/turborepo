@@ -48,8 +48,8 @@
 //!    that *finds* the file's config accessed (the manifests on the way, each
 //!    asked for a `jest` key). The records are complete by construction: the
 //!    adapters reach the file system through one module, which logs what they
-//!    ask (`turborepo_trace_frameworks::fsx::with_log`). A package without a
-//!    test has them all.
+//!    ask (`turborepo_trace_core::fsx::with_log`). A package without a test has
+//!    them all.
 //! 3. Target classification and normalization ([`crate::build::assemble`])
 //!    depend on the reached files (present, and owned as before:
 //!    [`crate::build::found_digest`]), the package links (the identity found
@@ -211,6 +211,7 @@ fn digest(parts: &[&str]) -> u64 {
 pub(crate) fn states(cx: &Cx, s: &ArchivedShard) -> States {
     let fs = cx.tracer.fs();
     let root = cx.pkg_root_abs(s.package.root.as_str());
+    let walkups_ok = crate::normalize::walkups_ok(s.package.root.as_str(), s.probes.as_slice());
     let probes: Vec<u64> = s
         .probes
         .as_slice()
@@ -225,6 +226,9 @@ pub(crate) fn states(cx: &Cx, s: &ArchivedShard) -> States {
                     let mut h: Option<Xxh3> = None;
                     for (tag, expand) in PRESENCE {
                         paths.clear();
+                        if !walkups_ok {
+                            continue;
+                        }
                         expand(p, &mut paths);
                         for rel in &paths {
                             let a = abs(&root, rel);
@@ -476,7 +480,7 @@ pub(crate) fn plan(
     // stderr.
     let why = |what: &str| {
         if debug() {
-            eprintln!("reuse {:?}: nothing kept: {what}", def.root);
+            turborepo_stdio::stderrln!("reuse {:?}: nothing kept: {what}", def.root);
         }
     };
     // A shard without states (none were computed for it), or other framework
@@ -680,7 +684,7 @@ pub(crate) fn plan(
             }
         }
         let count = |c: &[bool]| c.iter().filter(|x| **x).count();
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "reuse {:?}: {} of {} entries kept; changed: {} probes, {} listings, {} configs, {} \
              reached files, {} links; traced again: {:?}",
             def.root,

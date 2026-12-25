@@ -16,6 +16,7 @@ const FROZEN: &[&str] = &["--frozen", "--tools-only"];
 const LOCAL: &[&str] = &["--tools-only", "--no-frozen"];
 const CHECK: &[&str] = &["--check", "--tools-only", "--offline"];
 
+#[allow(clippy::disallowed_methods)]
 fn system32() -> PathBuf {
     PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")
 }
@@ -233,6 +234,7 @@ impl Fixture {
                     python: turborepo_setup::python_resolution::PythonTransport::loopback_http_for_tests(origin).unwrap(),
                     go: turborepo_setup::go_resolution::GoTransport::loopback_http_for_tests(origin).unwrap(),
                     bun: turborepo_setup::bun_provision::BunTransport::loopback_http_for_tests(origin).unwrap(),
+                    catalog: None,
                     artifact: Some(turborepo_setup::artifact_provision::ArtifactTransport::loopback_http_for_tests(origin).unwrap()),
                 }),
                 turborepo_setup::git::FakeGit::shared(),

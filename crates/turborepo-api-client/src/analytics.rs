@@ -25,9 +25,8 @@ impl AnalyticsClient for APIClient {
             .await?
             .json(&events);
 
-        retry::make_retryable_request(request_builder, retry::RetryStrategy::Timeout)
+        retry::make_request(request_builder, retry::RetryStrategy::Timeout, None)
             .await?
-            .into_response()
             .error_for_status()?;
 
         Ok(())
@@ -38,7 +37,7 @@ impl AnalyticsClient for APIClient {
 mod test {
     use std::time::Duration;
 
-    use turborepo_types::Credential;
+    use turborepo_secret::Credential;
 
     use super::*;
     use crate::build_user_agent;

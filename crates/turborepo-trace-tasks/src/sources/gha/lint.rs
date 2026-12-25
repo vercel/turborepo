@@ -16,7 +16,7 @@
 use std::{collections::BTreeSet, path::Path};
 
 use serde::Serialize;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::fsx;
 
 use super::{PATHS_IGNORE_REASON, PATHS_REASON, event_filters};
 use crate::{

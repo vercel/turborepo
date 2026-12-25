@@ -13,7 +13,10 @@
 //! as an error. Differential tests enforce agreement on everything the
 //! fast path accepts.
 
-use super::{Entry, Map};
+use super::{
+    Entry, Map,
+    de::{Budget, VALUE_COST},
+};
 
 /// Attempt to parse a yarn v1 lockfile. `None` means "outside the fast
 /// subset": the caller must use the nom parser, which either parses it or
@@ -22,6 +25,7 @@ pub(super) fn parse(input: &str) -> Option<Map<String, Entry>> {
     let mut parser = Parser {
         rest: input,
         line: None,
+        budget: Budget::of(input),
     };
     parser.parse_document()
 }
@@ -30,6 +34,8 @@ struct Parser<'a> {
     rest: &'a str,
     /// One-line lookahead: (indent, content).
     line: Option<(usize, &'a str)>,
+    /// Values the entries copied for multi-key lines may spend.
+    budget: Budget,
 }
 
 /// Characters that cannot begin an unquoted (pseudo)string.
@@ -54,8 +60,18 @@ impl<'a> Parser<'a> {
         let (_, content) = self.take_line()??;
         let keys = scan_entry_keys(content)?;
 
-        let entry = self.parse_entry_body()?;
+        let (entry, bytes) = self.parse_entry_body()?;
         let (last, firsts) = keys.split_last()?;
+        // Every key past the first gets its own copy of the entry, so charge
+        // the bytes those copies take before making them. A document past the
+        // budget is left to the nom parser, which refuses it.
+        if !self.budget.charge(
+            firsts
+                .len()
+                .saturating_mul(VALUE_COST.saturating_add(bytes)),
+        ) {
+            return None;
+        }
         for key in firsts {
             // Multi-key lines assign the same entry to every key,
             // mirroring the value clone in the nom path.
@@ -65,10 +81,14 @@ impl<'a> Parser<'a> {
         Some(())
     }
 
-    /// Fields at indent 2 until the next top-level line.
-    fn parse_entry_body(&mut self) -> Option<Entry> {
+    /// Fields at indent 2 until the next top-level line, with the bytes the
+    /// general parser's tree holds for them.
+    fn parse_entry_body(&mut self) -> Option<(Entry, usize)> {
         let mut entry = Entry::default();
         let mut version = None;
+        // Every field is counted, including the ones this parser drops, so both
+        // parsers charge the same budget for the same document.
+        let mut bytes = VALUE_COST;
         while let Some((indent, _)) = self.peek_line()? {
             if indent == 0 {
                 break;
@@ -82,17 +102,21 @@ impl<'a> Parser<'a> {
                     // Nested map (dependencies / optionalDependencies /
                     // unknown blocks serde would ignore).
                     let map = self.parse_scalar_map(4)?;
+                    bytes += map_bytes(&key, &map);
                     match key.as_str() {
                         "dependencies" => entry.dependencies = Some(map),
                         "optionalDependencies" => entry.optional_dependencies = Some(map),
                         _ => {}
                     }
                 }
-                Pair::Scalar(key, value) => assign_field(&mut entry, &mut version, &key, value),
+                Pair::Scalar(key, value) => {
+                    bytes += field_bytes(&key, &value);
+                    assign_field(&mut entry, &mut version, &key, value);
+                }
             }
         }
         entry.version = version?;
-        Some(entry)
+        Some((entry, bytes))
     }
 
     /// A block of `key value` / `key: value` scalar pairs at the given
@@ -157,6 +181,21 @@ impl<'a> Parser<'a> {
         self.line = None;
         Some(line)
     }
+}
+
+/// Bytes the general parser's tree holds for a scalar field.
+fn field_bytes(key: &str, value: &str) -> usize {
+    VALUE_COST + key.len() + value.len()
+}
+
+/// Bytes the general parser's tree holds for a nested block.
+fn map_bytes(key: &str, map: &Map<String, String>) -> usize {
+    VALUE_COST
+        + key.len()
+        + map
+            .iter()
+            .map(|(dependency, range)| field_bytes(dependency, range))
+            .sum::<usize>()
 }
 
 fn assign_field(entry: &mut Entry, version: &mut Option<String>, key: &str, value: String) {
@@ -547,5 +586,46 @@ eslint-config-prettier@8.6.0:
         // The serde layer requires `version`; the fast path must let the
         // parser of record produce that error.
         assert_falls_back("foo@^1:\n  resolved \"https://x\"\n");
+    }
+
+    #[test]
+    fn test_multi_key_line_past_the_budget_falls_back() {
+        // Every key on a multi-key line gets its own copy of the entry, so a
+        // wide enough line over a large dependency map is a document of its own
+        // size multiplied out: it is left to the parser of record, which
+        // refuses it.
+        let wide = |keys: usize, dependencies: usize| {
+            let keys: Vec<String> = (0..keys).map(|key| format!("pkg{key}@^1.0.0")).collect();
+            let mut lockfile = format!(
+                "{}:\n  version \"1.0.0\"\n  dependencies:\n",
+                keys.join(", ")
+            );
+            for dependency in 0..dependencies {
+                lockfile.push_str(&format!("    dep{dependency} \"2.0.0\"\n"));
+            }
+            lockfile
+        };
+        assert_fast_matches_nom(&wide(10, 10));
+        assert_falls_back(&wide(2_000, 2_000));
+    }
+
+    #[test]
+    fn test_unknown_block_counts_towards_the_budget() {
+        // A `peerDependencies` block is dropped here and kept by the parser of
+        // record. Charging only the fields kept here would accept a document
+        // that the parser of record refuses.
+        let wide = |keys: usize, block: usize| {
+            let keys: Vec<String> = (0..keys).map(|key| format!("pkg{key}@^1.0.0")).collect();
+            let mut lockfile = format!(
+                "{}:\n  version \"1.0.0\"\n  peerDependencies:\n",
+                keys.join(", ")
+            );
+            for dependency in 0..block {
+                lockfile.push_str(&format!("    dep{dependency} \"2.0.0\"\n"));
+            }
+            lockfile
+        };
+        assert_fast_matches_nom(&wide(5, 5));
+        assert_falls_back(&wide(1_000, 2_000));
     }
 }

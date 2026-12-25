@@ -2,7 +2,10 @@
 //!
 //! [`erased_equal`] decides whether the base and head versions of a modified JS
 //! or TS file produce the same runtime JavaScript, so that a test run by a
-//! per-file transpiler cannot observe the change by loading the file. Both
+//! per-file transpiler cannot observe the change by loading the file as a
+//! module. A raw-source import (`?raw`, a raw loader) reads the bytes, comments
+//! included. That edge is not a module load. The graph classifies it
+//! (`turborepo_trace_graph::barrel::erase`). Both
 //! versions are reduced to a [`Canonical`] form and compared; anything that
 //! cannot be reduced counts as a change.
 //!

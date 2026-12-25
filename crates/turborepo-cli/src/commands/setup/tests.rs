@@ -166,6 +166,7 @@ impl Fixture {
                 origin,
             )
             .unwrap(),
+            catalog: None,
             artifact: Some(
                 turborepo_setup::artifact_provision::ArtifactTransport::loopback_http_for_tests(
                     origin,
@@ -353,6 +354,8 @@ impl Upstream {
 }
 #[path = "check_tests.rs"]
 mod checks;
+#[path = "cleanup_tests.rs"]
+mod cleanup;
 #[path = "plan_tests.rs"]
 mod plans;
 #[path = "shared_store_tests.rs"]
@@ -365,10 +368,14 @@ mod additional_tools;
 mod authorization;
 #[path = "bun_tests.rs"]
 mod bun;
+#[path = "catalog_tests.rs"]
+mod catalog_tools;
 #[path = "first_lock.rs"]
 mod first_lock;
 #[path = "force_tests.rs"]
 mod force;
+#[path = "host_tools_tests.rs"]
+mod host_tools_tests;
 #[path = "managed_exec_tests.rs"]
 mod managed_exec;
 #[path = "managed_run_tests.rs"]

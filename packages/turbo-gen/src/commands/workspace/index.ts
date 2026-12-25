@@ -1,4 +1,4 @@
-import { logger } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
 import { getProject } from "../../utils/get-project";
 import { copy as GenFromCopy, empty as GenEmpty } from "../../generators";
 import type {

@@ -8,7 +8,7 @@
 //! with `enable-pre-post-scripts`, so this over-approximates there, which is
 //! sound).
 
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap, path::PathBuf};
 
 use turborepo_trace_core::UncertaintyKind;
 
@@ -88,6 +88,10 @@ impl TaskSource for NpmScripts {
 /// <file>`).
 pub struct PackageManager;
 
+/// Arguments past this are not classified. The task depends on its whole
+/// package instead.
+const MAX_PM_ARGS: usize = 1024;
+
 impl Recognizer for PackageManager {
     fn id(&self) -> &'static str {
         "package-manager"
@@ -104,15 +108,24 @@ impl Recognizer for PackageManager {
             }
         }
         let pm = cmd.program_name().unwrap_or("npm").to_string();
-        let words: Vec<String> = cmd.args().map(str::to_string).collect();
+        let words = cmd.arg_words();
+        if words.len() > MAX_PM_ARGS {
+            out.uncertain(
+                UncertaintyKind::UnknownCommand,
+                format!("{pm} command over the recognition budget"),
+            );
+            cx.whole_package(out, &format!("{pm} command over the recognition budget"));
+            return Recognition::Partial;
+        }
         let mut filters: Vec<String> = Vec::new();
         let mut recursive = false;
         let mut dir: Option<String> = None;
-        let mut rest: Vec<String> = Vec::new();
+        let mut rest: Vec<crate::spec::Word> = Vec::new();
         let mut i = 0;
         // Global options before (and mixed with) the subcommand.
         while i < words.len() {
-            let w = words[i].as_str();
+            let current = words[i].clone();
+            let w = current.text.as_str();
             i += 1;
             let (k, inline) = match w.split_once('=') {
                 Some((k, v)) if k.starts_with('-') => (k, Some(v.to_string())),
@@ -120,8 +133,11 @@ impl Recognizer for PackageManager {
             };
             let mut value = || {
                 inline.clone().or_else(|| {
-                    i += 1;
-                    words.get(i - 1).cloned()
+                    let next = words.get(i).map(|word| word.text.clone());
+                    if next.is_some() {
+                        i += 1;
+                    }
+                    next
                 })
             };
             match k {
@@ -155,14 +171,15 @@ impl Recognizer for PackageManager {
                     break;
                 }
                 _ if k.starts_with('-') && rest.is_empty() => {}
-                _ => rest.push(w.to_string()),
+                _ => rest.push(current.clone()),
             }
         }
-        let sub = rest.first().cloned().unwrap_or_default();
-        let (script, extra): (Option<String>, &[String]) = match sub.as_str() {
-            "run" | "run-script" | "rum" | "urn" => {
-                (rest.get(1).cloned(), rest.get(2..).unwrap_or(&[]))
-            }
+        let sub = rest.first().map(|w| w.text.clone()).unwrap_or_default();
+        let (script, extra): (Option<String>, &[crate::spec::Word]) = match sub.as_str() {
+            "run" | "run-script" | "rum" | "urn" => (
+                rest.get(1).map(|w| w.text.clone()),
+                rest.get(2..).unwrap_or(&[]),
+            ),
             "test" | "t" | "tst" | "start" | "stop" | "restart" => {
                 let n = match sub.as_str() {
                     "t" | "tst" => "test",
@@ -173,20 +190,26 @@ impl Recognizer for PackageManager {
             "workspace" if pm == "yarn" => {
                 // yarn workspace <name> [run] <script>
                 if let Some(ws) = rest.get(1) {
-                    filters.push(ws.clone());
+                    filters.push(ws.text.clone());
                 }
                 let mut j = 2;
-                if rest.get(j).map(String::as_str) == Some("run") {
+                if rest.get(j).is_some_and(|w| w.text == "run") {
                     j += 1;
                 }
-                (rest.get(j).cloned(), rest.get(j + 1..).unwrap_or(&[]))
+                (
+                    rest.get(j).map(|w| w.text.clone()),
+                    rest.get(j + 1..).unwrap_or(&[]),
+                )
             }
             "workspaces" if pm == "yarn" || pm == "npm" => {
                 // yarn workspaces run x / yarn workspaces foreach [opts] run x
                 recursive = true;
-                let pos = rest.iter().position(|w| w == "run");
+                let pos = rest.iter().position(|w| w.text == "run");
                 match pos {
-                    Some(p) => (rest.get(p + 1).cloned(), rest.get(p + 2..).unwrap_or(&[])),
+                    Some(p) => (
+                        rest.get(p + 1).map(|w| w.text.clone()),
+                        rest.get(p + 2..).unwrap_or(&[]),
+                    ),
                     None => (None, &[][..]),
                 }
             }
@@ -209,7 +232,8 @@ impl Recognizer for PackageManager {
             }
             "" => return Recognition::Ignored,
             s if pm == "bun" => {
-                return bun(&cmd, s, &rest, cx, out);
+                let texts: Vec<String> = rest.iter().map(|w| w.text.clone()).collect();
+                return bun(&cmd, s, &texts, cx, out);
             }
             s if (pm == "yarn" || pm == "pnpm") && !is_pm_builtin(&pm, s) => {
                 (Some(s.to_string()), rest.get(1..).unwrap_or(&[]))
@@ -227,20 +251,18 @@ impl Recognizer for PackageManager {
             && crate::recognizers::util::is_pathish(&script)
             && !cx.scripts.contains(&script)
         {
-            return bun(&cmd, "run", &rest, cx, out);
+            let texts: Vec<String> = rest.iter().map(|w| w.text.clone()).collect();
+            return bun(&cmd, "run", &texts, cx, out);
         }
         let reason = format!("{pm} run");
         // A script that only formats in place, called with arguments that keep it that
-        // way (paths, no `--check`): a dependency a producing task drops
-        // ([`crate::format`]).
+        // way (paths, no `--check`), and whose lifecycle hooks only format too: a
+        // dependency a producing task drops ([`crate::format`]).
         let formats = |dir: &std::path::Path| {
             let plain = extra.iter().all(|a| {
-                let dynamic = cmd.argv.iter().any(|w| w.text == *a && w.dynamic);
-                !crate::format::is_check_flag(a) && (!dynamic || a.contains('/'))
+                !crate::format::is_check_flag(&a.text) && (!a.dynamic || a.text.contains('/'))
             });
-            plain
-                && crate::format::script_text(dir, &script)
-                    .is_some_and(|text| crate::format::format_only(&text, dir, cx))
+            plain && crate::format::script_formats_in_place(dir, &script, cx)
         };
         if let Some(d) = dir {
             let abs = if d == ".root" {
@@ -460,6 +482,76 @@ impl Recognizer for RunAll {
     }
 }
 
+/// How many concurrently recognitions may be active on this thread. Past this,
+/// or when the same command and environment are already active, recognition
+/// stops.
+const MAX_ACTIVE_CONCURRENTLY: usize = 8;
+
+/// One concurrently command being recognized.
+#[derive(Clone, PartialEq, Eq)]
+struct ActiveCommand {
+    text: String,
+    cwd: PathBuf,
+    env: String,
+}
+
+thread_local! {
+    static ACTIVE_CONCURRENTLY: RefCell<Vec<ActiveCommand>> = const { RefCell::new(Vec::new()) };
+}
+
+fn active_command(cmd: &Command, cx: &RecognizeCx<'_>) -> ActiveCommand {
+    let mut env = String::new();
+    for (k, v) in cx.env {
+        env.push_str(k);
+        env.push('=');
+        env.push_str(v);
+        env.push('\0');
+    }
+    for (k, v) in &cmd.assigns {
+        env.push_str(k);
+        env.push('=');
+        env.push_str(&v.text);
+        if v.dynamic {
+            env.push('?');
+        }
+        env.push('\0');
+    }
+    ActiveCommand {
+        text: cmd.text.clone(),
+        cwd: cmd.cwd.clone(),
+        env,
+    }
+}
+
+/// Pops the active concurrently command when recognition returns.
+struct ActiveGuard;
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONCURRENTLY.with(|s| {
+            s.borrow_mut().pop();
+        });
+    }
+}
+
+/// `Ok` after recording `cmd` as active. `Err` when this command and
+/// environment are already active, or the recursion budget is spent.
+fn enter_concurrently(cmd: &Command, cx: &RecognizeCx<'_>) -> Result<ActiveGuard, String> {
+    let key = active_command(cmd, cx);
+    let blocked = ACTIVE_CONCURRENTLY.with(|s| {
+        let s = s.borrow();
+        s.iter().any(|k| k == &key) || s.len() >= MAX_ACTIVE_CONCURRENTLY
+    });
+    if blocked {
+        return Err(format!(
+            "`{}` repeated or over the recognition budget",
+            cmd.text.trim()
+        ));
+    }
+    ACTIVE_CONCURRENTLY.with(|s| s.borrow_mut().push(key));
+    Ok(ActiveGuard)
+}
+
 /// `concurrently "cmd" "npm:x" …`: each argument is a command line.
 pub struct Concurrently;
 
@@ -472,6 +564,14 @@ impl Recognizer for Concurrently {
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("npm", "concurrently");
+        let _active = match enter_concurrently(cmd, cx) {
+            Ok(guard) => guard,
+            Err(why) => {
+                out.uncertain(UncertaintyKind::UnknownCommand, why);
+                cx.whole_package(out, "concurrently recursion");
+                return Recognition::Partial;
+            }
+        };
         const VALUE: &[&str] = &[
             "-n",
             "--names",
@@ -499,6 +599,7 @@ impl Recognizer for Concurrently {
         // filesystem) costs more than it buys: fall back to the whole package
         // (the registry adds it for the uncertainty).
         const MAX_COMMANDS: usize = 64;
+        let outer_env = cmd.shell_env.as_ref().unwrap_or(cx.env);
         let words: Vec<&crate::spec::Word> = cmd.arg_words().iter().collect();
         let mut i = 0;
         let mut commands = 0;
@@ -506,7 +607,20 @@ impl Recognizer for Concurrently {
         while i < words.len() {
             let w = words[i];
             i += 1;
-            let t = w.text.as_str();
+            let recovered;
+            let t = if w.dynamic {
+                recovered = crate::sources::gha::script::recover_word_source_unknown(
+                    w,
+                    outer_env,
+                    w.assignment_unknown
+                        .as_deref()
+                        .unwrap_or(cmd.shell_unknown.as_ref()),
+                    Some(cx.env),
+                );
+                recovered.as_str()
+            } else {
+                w.text.as_str()
+            };
             if t.starts_with('-') {
                 if !t.contains('=') && VALUE.contains(&t) {
                     i += 1;
@@ -548,6 +662,13 @@ impl Recognizer for Concurrently {
                 Recognition::Full
             } else {
                 let parsed = crate::shell::parse(t, &cmd.cwd, cx.env);
+                if parsed.expansion_budget_exhausted {
+                    out.membership(
+                        cx.repo_root.to_path_buf(),
+                        "**",
+                        "shell expansion budget exhausted",
+                    );
+                }
                 out.uncertainties
                     .extend(parsed.uncertainties.iter().cloned());
                 let mut r = if parsed.uncertainties.is_empty() {
@@ -634,5 +755,214 @@ impl Recognizer for Lerna {
                 Recognition::Partial
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        registry::{Budget, RecognizeCx, registry},
+        shell,
+        spec::TaskSpec,
+    };
+
+    /// `concurrently` reparses each argument as a command line. When an
+    /// oversized expansion left `$CMD` in an argument, the known value the
+    /// outer shell would have expanded is recovered instead of losing the
+    /// command's output.
+    #[test]
+    fn concurrently_recovers_a_known_command_variable() {
+        let root = std::path::Path::new("/repo");
+        let env = BTreeMap::new();
+        let command = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
+        let script = format!("CMD='{command}'; concurrently \"$CMD\"");
+        let parsed = shell::parse(&script, root, &env);
+        let cx = RecognizeCx {
+            repo_root: root,
+            package_root: root,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &Budget::default(),
+        };
+        let mut out = TaskSpec::default();
+        for c in &parsed.commands {
+            registry().recognize(c, &cx, &mut out);
+        }
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let script = format!("CMD='{command}'; concurrently \"${{CMD-}}\"");
+        let parsed = shell::parse(&script, root, &env);
+        let mut out = TaskSpec::default();
+        for c in &parsed.commands {
+            registry().recognize(c, &cx, &mut out);
+        }
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+    }
+}
+
+#[cfg(test)]
+mod recognition_tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::{registry::Budget, shell, spec::Word};
+
+    fn cx<'a>(
+        root: &'a Path,
+        env: &'a BTreeMap<String, String>,
+        scripts: &'a [String],
+        budget: &'a Budget,
+    ) -> RecognizeCx<'a> {
+        RecognizeCx {
+            repo_root: root,
+            package_root: root,
+            env,
+            task_name: None,
+            scripts,
+            depth: 0,
+            budget,
+        }
+    }
+
+    #[test]
+    fn dynamic_extra_args_keep_their_word_and_block_in_place() {
+        let root = std::env::temp_dir().join(format!("tt-npm-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"fmt":"prettier --write ."}}"#,
+        )
+        .unwrap();
+        let env = BTreeMap::new();
+        let scripts = vec!["fmt".to_string()];
+        let budget = Budget::new();
+        let cx = cx(&root, &env, &scripts, &budget);
+        let plain = shell::parse("pnpm run fmt", &root, &env).commands.remove(0);
+        let mut out = TaskSpec::default();
+        assert_eq!(
+            PackageManager.recognize(&plain, &cx, &mut out),
+            Recognition::Full
+        );
+        assert!(
+            out.task_deps.iter().any(|d| d.in_place),
+            "{:?}",
+            out.task_deps
+        );
+        let dynamic = shell::parse("pnpm run fmt -- $FILES", &root, &env)
+            .commands
+            .remove(0);
+        let mut out = TaskSpec::default();
+        assert_eq!(
+            PackageManager.recognize(&dynamic, &cx, &mut out),
+            Recognition::Full
+        );
+        assert!(
+            out.task_deps.iter().any(|d| !d.in_place),
+            "{:?}",
+            out.task_deps
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn too_many_package_manager_args_fall_back() {
+        let root = Path::new("/pkg");
+        let env = BTreeMap::new();
+        let scripts = Vec::new();
+        let budget = Budget::new();
+        let cx = cx(root, &env, &scripts, &budget);
+        let mut argv = vec![Word::lit("pnpm"), Word::lit("run"), Word::lit("build")];
+        for i in 0..=MAX_PM_ARGS {
+            argv.push(Word::lit(format!("f{i}")));
+        }
+        let cmd = Command {
+            argv,
+            cwd: root.to_path_buf(),
+            text: "pnpm run build".into(),
+            ..Command::default()
+        };
+        let mut out = TaskSpec::default();
+        assert_eq!(
+            PackageManager.recognize(&cmd, &cx, &mut out),
+            Recognition::Partial
+        );
+        assert!(
+            out.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("recognition budget"))
+        );
+        assert!(
+            out.memberships
+                .iter()
+                .any(|m| m.dir == root && m.pattern == "**")
+        );
+        assert!(out.task_deps.is_empty(), "{:?}", out.task_deps);
+    }
+
+    #[test]
+    fn repeated_concurrently_command_stops_with_package_membership() {
+        let root = std::env::temp_dir().join(format!("tt-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let env = BTreeMap::new();
+        let scripts = Vec::new();
+        let budget = Budget::new();
+        let cx = cx(&root, &env, &scripts, &budget);
+        let nested = shell::parse("concurrently \"echo hi\"", &root, &env)
+            .commands
+            .remove(0);
+        let mut out = TaskSpec::default();
+        let rep = registry().recognize(&nested, &cx, &mut out);
+        assert_eq!(rep.recognition, Recognition::Full);
+        assert!(
+            out.uncertainties
+                .iter()
+                .all(|u| !u.detail.contains("recognition budget")),
+            "{:?}",
+            out.uncertainties
+        );
+        let cmd = Command {
+            argv: vec![Word::lit("concurrently"), Word::lit("concurrently echo")],
+            cwd: root.clone(),
+            text: "concurrently echo".into(),
+            ..Command::default()
+        };
+        let mut out = TaskSpec::default();
+        assert_eq!(
+            Concurrently.recognize(&cmd, &cx, &mut out),
+            Recognition::Partial
+        );
+        assert!(
+            out.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("repeated") || u.detail.contains("recognition budget")),
+            "{:?}",
+            out.uncertainties
+        );
+        assert!(
+            out.memberships
+                .iter()
+                .any(|m| m.dir == root && m.pattern == "**"),
+            "{:?}",
+            out.memberships
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

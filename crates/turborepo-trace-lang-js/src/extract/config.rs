@@ -83,6 +83,7 @@ use std::{
     borrow::Cow,
     cell::RefCell,
     collections::HashMap,
+    rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -106,8 +107,132 @@ const MAX_STEPS: u32 = 400_000;
 const MAX_CALL_DEPTH: u32 = 8;
 /// Maximum nesting of values while parsing.
 const MAX_NEST: u32 = 128;
+/// Maximum statement, block, and conditional-statement depth. Deeper code is
+/// truncated instead of recursing (a nested `if`/`{` chain is not bounded by
+/// [`MAX_NEST`], which counts expressions only).
+const MAX_STMT_DEPTH: u32 = 96;
 /// Maximum length of an unknown-value reason.
 const MAX_REASON: usize = 160;
+/// Nodes retained by cloning or inserting evaluated values in one budget.
+const MAX_VALUE_NODES: u64 = 250_000;
+/// Bytes retained by those values (string and key text, plus a per-node
+/// charge).
+const MAX_VALUE_BYTES: u64 = 16 * 1024 * 1024;
+
+struct ValueBudget {
+    nodes: u64,
+    bytes: u64,
+    hit: bool,
+}
+
+thread_local! {
+    static VALUE_BUDGET: std::cell::RefCell<Option<ValueBudget>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` under one evaluated-value budget. A nested call shares it. The bool
+/// is whether a clone or insert was replaced by an unknown value.
+pub fn with_value_budget<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let own = VALUE_BUDGET.with(|b| b.borrow().is_none());
+    if own {
+        VALUE_BUDGET.with(|b| {
+            *b.borrow_mut() = Some(ValueBudget {
+                nodes: 0,
+                bytes: 0,
+                hit: false,
+            });
+        });
+    }
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            VALUE_BUDGET.with(|b| *b.borrow_mut() = None);
+        }
+    }
+    let _clear = own.then(|| Clear);
+    let r = f();
+    let hit = VALUE_BUDGET.with(|b| b.borrow().as_ref().is_some_and(|b| b.hit));
+    (r, hit)
+}
+
+fn value_budget_hit() -> bool {
+    VALUE_BUDGET.with(|b| b.borrow().as_ref().is_some_and(|b| b.hit))
+}
+
+/// Charges `v` against the active budget. `false` once the budget is exhausted
+/// (further copies must not be retained). No budget: always allowed.
+fn admit_value(v: &ConfigVal) -> bool {
+    VALUE_BUDGET.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(b) = slot.as_mut() else {
+            return true;
+        };
+        if b.hit {
+            return false;
+        }
+        let mut stack = vec![v];
+        let mut nodes = 0u64;
+        let mut bytes = 0u64;
+        while let Some(cur) = stack.pop() {
+            nodes += 1;
+            bytes += 8;
+            if b.nodes.saturating_add(nodes) > MAX_VALUE_NODES
+                || b.bytes.saturating_add(bytes) > MAX_VALUE_BYTES
+                || stack.len() > 64_000
+            {
+                b.hit = true;
+                return false;
+            }
+            match cur {
+                ConfigVal::Str(val) | ConfigVal::CwdPath(val) => {
+                    if let Some(s) = val.as_str() {
+                        bytes += s.len() as u64;
+                    }
+                }
+                ConfigVal::Num(s) => bytes += s.len() as u64,
+                ConfigVal::Unknown(s) => bytes += s.len() as u64,
+                ConfigVal::Regex { source, flags } => {
+                    bytes += (source.len() + flags.len()) as u64;
+                }
+                ConfigVal::Resolve { spec, from_dir } => {
+                    bytes += (spec.len() + from_dir.len()) as u64;
+                }
+                ConfigVal::External { module, path } => {
+                    bytes += module.len() as u64;
+                    bytes += path.iter().map(|p| p.len() as u64).sum::<u64>();
+                }
+                ConfigVal::Arr(xs) | ConfigVal::Alts(xs) => stack.extend(xs.iter()),
+                ConfigVal::Obj(o) => {
+                    for (k, child) in &o.entries {
+                        bytes += k.len() as u64;
+                        stack.push(child);
+                    }
+                    if let Some(r) = &o.open {
+                        bytes += r.len() as u64;
+                    }
+                }
+                ConfigVal::Null | ConfigVal::Bool(_) | ConfigVal::Function(_) => {}
+            }
+        }
+        b.nodes = b.nodes.saturating_add(nodes);
+        b.bytes = b.bytes.saturating_add(bytes);
+        if b.nodes > MAX_VALUE_NODES || b.bytes > MAX_VALUE_BYTES {
+            b.hit = true;
+            false
+        } else {
+            true
+        }
+    })
+}
+
+/// A copy of `v` to retain. Over the budget, an unknown value instead of
+/// another deep copy of the same graph.
+fn bounded_clone(v: &ConfigVal) -> ConfigVal {
+    if admit_value(v) {
+        v.clone()
+    } else {
+        ConfigVal::unknown("evaluated value budget")
+    }
+}
 
 static INSTANCE: AtomicU64 = AtomicU64::new(1);
 
@@ -281,7 +406,7 @@ impl ConfigVal {
     pub fn field(&self, key: &str) -> Option<ConfigVal> {
         match self {
             ConfigVal::Obj(o) => match o.get(key) {
-                Some(v) => Some(v.clone()),
+                Some(v) => Some(bounded_clone(v)),
                 // The reason is the unknown part itself, so that every field of the same
                 // open object reports the same construct.
                 None => o.open.as_ref().map(|r| ConfigVal::Unknown(r.clone())),
@@ -544,10 +669,10 @@ impl ConfigModule {
     /// object of the named exports (`None` if the module exports nothing).
     pub fn config(&self) -> Option<ConfigVal> {
         if let Some(v) = &self.esm_default {
-            return Some(v.clone());
+            return Some(bounded_clone(v));
         }
         if let Some(v) = &self.cjs {
-            return Some(v.clone());
+            return Some(bounded_clone(v));
         }
         (!self.named.is_empty()).then(|| self.named_obj())
     }
@@ -563,7 +688,7 @@ impl ConfigModule {
     /// namespace.
     pub fn require_value(&self) -> ConfigVal {
         if let Some(v) = &self.cjs {
-            return v.clone();
+            return bounded_clone(v);
         }
         self.namespace()
     }
@@ -574,7 +699,12 @@ impl ConfigModule {
             entries: self.named.clone(),
             open: None,
         };
-        if let Some(d) = self.esm_default.clone().or_else(|| self.cjs.clone()) {
+        if let Some(d) = self
+            .esm_default
+            .as_ref()
+            .map(bounded_clone)
+            .or_else(|| self.cjs.as_ref().map(bounded_clone))
+        {
             o.set("default", d);
         }
         ConfigVal::Obj(o)
@@ -583,8 +713,9 @@ impl ConfigModule {
     /// `import d from`: the default export, or `module.exports` (interop).
     pub fn import_default(&self) -> ConfigVal {
         self.esm_default
-            .clone()
-            .or_else(|| self.cjs.clone())
+            .as_ref()
+            .map(bounded_clone)
+            .or_else(|| self.cjs.as_ref().map(bounded_clone))
             .unwrap_or_else(|| self.named_obj())
     }
 
@@ -595,7 +726,7 @@ impl ConfigModule {
             return self.import_default();
         }
         if let Some((_, v)) = self.named.iter().find(|(k, _)| k == name) {
-            return v.clone();
+            return bounded_clone(v);
         }
         match &self.cjs {
             Some(c) => c.field(name).unwrap_or(ConfigVal::Null),
@@ -610,6 +741,13 @@ pub trait ConfigHost {
     /// required by the module being evaluated. `Err` explains why it was
     /// not followed.
     fn load(&mut self, spec: &str) -> Result<ConfigModule, String>;
+
+    /// The file `spec` resolves to, when the host knows it. Memoization keys on
+    /// this instead of the raw spelling, so `./a` and `./a.js` share one
+    /// module.
+    fn module_id(&mut self, _spec: &str) -> Option<String> {
+        None
+    }
 
     /// The value of member `path` of package `module`, if the host knows it
     /// (for example `configDefaults.exclude` of `vitest/config`).
@@ -676,6 +814,89 @@ impl ConfigHost for NoLoad {
     }
 }
 
+/// The config evaluator copies object values. Consumers that rely on a setting
+/// to *exclude* work must not trust a copy if the module could mutate an alias.
+/// Accept only immutable declarations and a plain export of data.
+pub fn declarative_config(src: &[u8]) -> bool {
+    crate::flow::guarded_parse(src, Dialect::JS, |text| {
+        Some(declarative_config_shallow(text))
+    })
+    .unwrap_or(false)
+}
+
+fn declarative_config_shallow(text: &str) -> bool {
+    use oxc_ast::ast::*;
+    fn value(e: &Expression<'_>, depth: u8) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let plain = |e: &Expression<'_>| value(e, depth);
+        match e.get_inner_expression() {
+            Expression::Identifier(_) | Expression::StringLiteral(_) | Expression::BooleanLiteral(_)
+            | Expression::NumericLiteral(_) | Expression::NullLiteral(_) | Expression::RegExpLiteral(_) => true,
+            Expression::ArrayExpression(a) => a.elements.iter().all(|e| e.as_expression().is_some_and(plain)),
+            Expression::ObjectExpression(o) => o.properties.iter().all(|p| matches!(p,
+                ObjectPropertyKind::ObjectProperty(p) if !p.computed && !p.method && plain(&p.value))),
+            Expression::StaticMemberExpression(m) => plain(&m.object),
+            Expression::BinaryExpression(b) => plain(&b.left) && plain(&b.right),
+            Expression::CallExpression(c) => {
+                let require = |e: &Expression<'_>| matches!(e, Expression::Identifier(i) if i.name == "require");
+                (require(&c.callee) || matches!(&c.callee, Expression::StaticMemberExpression(m)
+                    if require(&m.object) && m.property.name == "resolve"))
+                    && matches!(c.arguments.first(), Some(Argument::StringLiteral(_)))
+                    && c.arguments.iter().all(|a| a.as_expression().is_some_and(plain))
+            }
+            _ => false,
+        }
+    }
+    let alloc = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&alloc, text, oxc_span::SourceType::unambiguous()).parse();
+    if parsed.fatal_error || !parsed.diagnostics.is_empty() {
+        return false;
+    }
+    let Some((export, declarations)) = parsed.program.body.split_last() else {
+        return false;
+    };
+    const MAX_DEPTH: u8 = 32;
+    for statement in declarations {
+        let Statement::VariableDeclaration(decl) = statement else {
+            return false;
+        };
+        if decl.kind != VariableDeclarationKind::Const {
+            return false;
+        }
+        for binding in &decl.declarations {
+            let BindingPattern::BindingIdentifier(name) = &binding.id else {
+                return false;
+            };
+            if matches!(name.name.as_str(), "require" | "module")
+                || !binding.init.as_ref().is_some_and(|e| value(e, MAX_DEPTH))
+            {
+                return false;
+            }
+        }
+    }
+    match export {
+        Statement::ExportDefaultDeclaration(d) => d
+            .declaration
+            .as_expression()
+            .is_some_and(|e| value(e, MAX_DEPTH)),
+        Statement::ExpressionStatement(s) => {
+            let Expression::AssignmentExpression(a) = &s.expression else {
+                return false;
+            };
+            let AssignmentTarget::StaticMemberExpression(m) = &a.left else {
+                return false;
+            };
+            a.operator == oxc_syntax::operator::AssignmentOperator::Assign
+                && m.property.name == "exports"
+                && matches!(&m.object, Expression::Identifier(i) if i.name == "module")
+                && value(&a.right, MAX_DEPTH)
+        }
+        _ => false,
+    }
+}
+
 /// Evaluates the config module `src`, located at the absolute path `file`
 /// (`/`-separated).
 pub fn eval_config(
@@ -704,6 +925,17 @@ pub fn eval_export_call(
 }
 
 fn eval_module(
+    src: &[u8],
+    dialect: Dialect,
+    file: &str,
+    host: &mut dyn ConfigHost,
+    call: Option<(&str, Vec<ConfigVal>)>,
+) -> (ConfigModule, Option<ConfigVal>) {
+    let (out, _) = with_value_budget(|| eval_module_bounded(src, dialect, file, host, call));
+    out
+}
+
+fn eval_module_bounded(
     src: &[u8],
     dialect: Dialect,
     file: &str,
@@ -763,6 +995,7 @@ fn eval_module(
         steps: 0,
         cond: 0,
         nest: 0,
+        stmt_depth: 0,
         exhausted: false,
     };
     if truncated {
@@ -833,6 +1066,9 @@ fn eval_module(
             NoteKind::Truncated,
             "evaluation step limit reached".into(),
         );
+    }
+    if value_budget_hit() {
+        ev.note(0, NoteKind::Truncated, "evaluated value budget".into());
     }
     // A function nobody called is as opaque as an unknown value: what its body does
     // with the bindings it sees is not known.
@@ -1090,28 +1326,7 @@ fn string_method(s: &str, name: &str, args: &[ConfigVal]) -> Option<ConfigVal> {
                 return None;
             }
             let rep = args[1].as_str()?;
-            let mut with = String::with_capacity(rep.len());
-            let mut it = rep.chars().peekable();
-            while let Some(c) = it.next() {
-                if c != '$' {
-                    with.push(c);
-                    continue;
-                }
-                match it.peek() {
-                    Some('$') => {
-                        it.next();
-                        with.push('$');
-                    }
-                    Some('&') => {
-                        it.next();
-                        with.push_str(&pat);
-                    }
-                    // The text before or after the match, a named group: not modelled.
-                    Some('`' | '\'' | '<') => return None,
-                    // The pattern has no capture group: `$1` is literal text.
-                    _ => with.push('$'),
-                }
-            }
+            let with = replacement_text(&pat, rep)?;
             Some(ConfigVal::str(if all {
                 s.replace(&pat, &with)
             } else {
@@ -1122,10 +1337,37 @@ fn string_method(s: &str, name: &str, args: &[ConfigVal]) -> Option<ConfigVal> {
     }
 }
 
+/// The replacement text of a string `replace` whose pattern matches `pat`
+/// (no capture groups): `$$` is `$`, `$&` is `pat`, and any other `$` is
+/// literal. `None` for the text before or after the match or a named group.
+pub(crate) fn replacement_text(pat: &str, rep: &str) -> Option<String> {
+    let mut with = String::with_capacity(rep.len());
+    let mut it = rep.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '$' {
+            with.push(c);
+            continue;
+        }
+        match it.peek() {
+            Some('$') => {
+                it.next();
+                with.push('$');
+            }
+            Some('&') => {
+                it.next();
+                with.push_str(pat);
+            }
+            Some('`' | '\'' | '<') => return None,
+            _ => with.push('$'),
+        }
+    }
+    Some(with)
+}
+
 /// The one string a regex source matches, when it is a sequence of literal
 /// characters (plain characters and escaped punctuation; no anchors, classes,
 /// groups or quantifiers).
-fn literal_regex(source: &str) -> Option<String> {
+pub(crate) fn literal_regex(source: &str) -> Option<String> {
     let mut out = String::with_capacity(source.len());
     let mut it = source.chars();
     while let Some(c) = it.next() {
@@ -1206,7 +1448,9 @@ struct Ev<'s, 'h> {
     frames: Vec<Frame>,
     host: &'h mut dyn ConfigHost,
     out: ConfigModule,
-    loaded: HashMap<String, Result<ConfigModule, String>>,
+    /// Completed loads, keyed by [`ConfigHost::module_id`] when the host has
+    /// one, else by the raw specifier. One retained module per identity.
+    loaded: HashMap<String, Rc<Result<ConfigModule, String>>>,
     /// What [`ConfigHost::load_package`] answered, by specifier.
     packages: HashMap<String, Option<Result<ConfigModule, String>>>,
     /// The functions of other modules that imports made visible here: the
@@ -1217,6 +1461,8 @@ struct Ev<'s, 'h> {
     steps: u32,
     cond: u32,
     nest: u32,
+    /// [`block`] / [`Ev::statement`] / [`Ev::cond_stmt`] recursion.
+    stmt_depth: u32,
     exhausted: bool,
 }
 
@@ -1769,7 +2015,15 @@ impl<'s> Ev<'s, '_> {
 
     /// Walks statements in `[i, end)`. Stops early if a function frame
     /// returned.
-    fn block(&mut self, mut i: usize, end: usize) {
+    fn block(&mut self, i: usize, end: usize) {
+        if !self.begin_stmt(i) {
+            return;
+        }
+        self.block_at(i, end);
+        self.stmt_depth -= 1;
+    }
+
+    fn block_at(&mut self, mut i: usize, end: usize) {
         while i < end {
             if !self.step() {
                 return;
@@ -1784,6 +2038,15 @@ impl<'s> Ev<'s, '_> {
 
     /// Walks the statement at `i` as conditional.
     fn cond_stmt(&mut self, i: usize, end: usize) -> usize {
+        if !self.begin_stmt(i) {
+            return end;
+        }
+        let r = self.cond_stmt_at(i, end);
+        self.stmt_depth -= 1;
+        r
+    }
+
+    fn cond_stmt_at(&mut self, i: usize, end: usize) -> usize {
         self.cond += 1;
         let r = if self.kind(i, end) == TokKind::LBrace {
             let c = self.closer_of(i).unwrap_or(end).min(end);
@@ -1799,6 +2062,25 @@ impl<'s> Ev<'s, '_> {
     }
 
     fn statement(&mut self, i: usize, end: usize) -> usize {
+        if !self.begin_stmt(i) {
+            return end;
+        }
+        let r = self.statement_at(i, end);
+        self.stmt_depth -= 1;
+        r
+    }
+
+    /// `false` when statement depth is exhausted: the caller skips the region.
+    fn begin_stmt(&mut self, i: usize) -> bool {
+        if self.stmt_depth >= MAX_STMT_DEPTH {
+            self.note(i, NoteKind::Truncated, "statement depth limit".into());
+            return false;
+        }
+        self.stmt_depth += 1;
+        true
+    }
+
+    fn statement_at(&mut self, i: usize, end: usize) -> usize {
         let t = self.tok(i);
         match t.kind {
             TokKind::Semi => return i + 1,
@@ -2500,14 +2782,23 @@ impl<'s> Ev<'s, '_> {
     // ---- modules ----
 
     fn load(&mut self, spec: &str) -> Result<ConfigModule, String> {
-        if let Some(r) = self.loaded.get(spec) {
-            return r.clone();
+        let key = self
+            .host
+            .module_id(spec)
+            .unwrap_or_else(|| spec.to_string());
+        if let Some(r) = self.loaded.get(&key) {
+            return clone_loaded(r);
         }
         let r = self.host.load(spec);
         if r.is_ok() && !self.out.loaded.iter().any(|s| s == spec) {
             self.out.loaded.push(spec.to_string());
         }
-        self.loaded.insert(spec.to_string(), r.clone());
+        if let Ok(m) = &r
+            && let Some(v) = m.cjs.as_ref().or(m.esm_default.as_ref())
+        {
+            let _ = admit_value(v);
+        }
+        self.loaded.insert(key, Rc::new(r.clone()));
         r
     }
 
@@ -2596,7 +2887,12 @@ impl<'s> Ev<'s, '_> {
                     v
                 }
                 Err(why) => {
-                    self.note(at, NoteKind::NotFollowed, format!("'{spec}': {why}"));
+                    let kind = if why.contains("budget") {
+                        NoteKind::Truncated
+                    } else {
+                        NoteKind::NotFollowed
+                    };
+                    self.note(at, kind, format!("'{spec}': {why}"));
                     ConfigVal::Unknown(format!("module '{spec}' ({why})").into())
                 }
             };
@@ -3579,8 +3875,8 @@ impl<'s> Ev<'s, '_> {
             }
             return self.leaf(i, end);
         }
-        match self.lookup(name).cloned() {
-            Some(v) => (v, i + 1),
+        match self.lookup(name) {
+            Some(v) => (bounded_clone(v), i + 1),
             None => self.leaf(i, end),
         }
     }
@@ -3698,7 +3994,7 @@ impl<'s> Ev<'s, '_> {
                 self.external(module.clone(), p)
             }
             ConfigVal::Arr(xs) => match name.parse::<usize>() {
-                Ok(i) => xs.get(i).cloned().unwrap_or(ConfigVal::Null),
+                Ok(i) => xs.get(i).map(bounded_clone).unwrap_or(ConfigVal::Null),
                 Err(_) if name == "length" => ConfigVal::Num(xs.len().to_string()),
                 Err(_) => ConfigVal::unknown(format!("array.{name}")),
             },
@@ -4259,6 +4555,21 @@ fn default_of(v: ConfigVal, d: ConfigVal) -> ConfigVal {
     }
 }
 
+/// One retained module, copied for a caller only while the value budget allows.
+fn clone_loaded(r: &Result<ConfigModule, String>) -> Result<ConfigModule, String> {
+    match r {
+        Ok(m) => {
+            if let Some(v) = m.cjs.as_ref().or(m.esm_default.as_ref())
+                && !admit_value(v)
+            {
+                return Err("helper value budget".into());
+            }
+            Ok(m.clone())
+        }
+        Err(e) => Err(e.clone()),
+    }
+}
+
 fn short(v: &ConfigVal) -> String {
     match v {
         ConfigVal::Unknown(r) => r.to_string(),
@@ -4351,6 +4662,181 @@ fn spread_array(out: &mut Vec<ConfigVal>, v: ConfigVal) {
             out.extend(s.chars().map(|c| ConfigVal::str(c.to_string())))
         }
         other => out.push(ConfigVal::Unknown(format!("...{}", short(&other)).into())),
+    }
+}
+
+/// The configuration view of a value-flow value evaluated in the directory
+/// `dir` of the module `file`.
+#[cfg(test)]
+pub(crate) fn config_from_flow(v: crate::flow::value::V<'_>, file: &str, dir: &str) -> ConfigVal {
+    use crate::flow::value::V;
+    match v {
+        V::Js(j) => jsval_to_config(j, file, dir),
+        V::Void => ConfigVal::Null,
+        V::Bool(b) => ConfigVal::Bool(b),
+        V::Num(n) => ConfigVal::Num(n.to_string()),
+        V::Regex(source, flags) => ConfigVal::Regex {
+            source: source.to_string(),
+            flags: flags.to_string(),
+        },
+        V::Object(o) => ConfigVal::Obj(ConfigObj {
+            entries: o
+                .props
+                .iter()
+                .map(|(k, v)| (k.to_string(), config_from_flow(v.clone(), file, dir)))
+                .collect(),
+            open: o.open.as_ref().map(|_| "open".into()),
+        }),
+        V::Array(a) => {
+            let mut xs: Vec<ConfigVal> = a
+                .elems
+                .iter()
+                .map(|v| config_from_flow(v.clone(), file, dir))
+                .collect();
+            if a.rest.is_some() {
+                xs.push(ConfigVal::Unknown("array element".into()));
+            }
+            ConfigVal::Arr(xs)
+        }
+        V::Alts(vs) => ConfigVal::alts(vs.iter().map(|v| config_from_flow(v.clone(), file, dir))),
+        V::Func(_) | V::NextJestFactory | V::NextJestValue(_) => ConfigVal::Function(FuncVal {
+            line: 0,
+            id: (0, 0),
+        }),
+        V::Import(i) => {
+            let name = &*i.name;
+            if name.contains("[]") || name.contains(".*") {
+                return ConfigVal::Unknown(format!("{}#{}", i.module, name).into());
+            }
+            let path = if name == "*" || name == "default" {
+                Vec::new()
+            } else {
+                name.split('.').map(str::to_owned).collect()
+            };
+            ConfigVal::External {
+                module: i.module.to_string(),
+                path,
+            }
+        }
+        V::Builtin(_) | V::Method(..) | V::Loader(_) => {
+            ConfigVal::Unknown("flow builtin value".into())
+        }
+    }
+}
+
+#[cfg(test)]
+fn jsval_to_config(j: JsVal, file: &str, dir: &str) -> ConfigVal {
+    match j {
+        JsVal::Str(v) => ConfigVal::Str(v),
+        JsVal::Path(Anchor::FileDir, v) => {
+            let joined = path::join([Value::str(dir), v]);
+            ConfigVal::Str(path::normalize(joined, false))
+        }
+        JsVal::Path(Anchor::Cwd, v) => ConfigVal::CwdPath(v),
+        JsVal::Path(Anchor::Tmp, _) => ConfigVal::Unknown("temporary path".into()),
+        JsVal::File | JsVal::FileUrl => ConfigVal::str(file),
+        JsVal::Url(Anchor::FileDir, v) => {
+            let joined = path::join([Value::str(dir), v]);
+            ConfigVal::Str(path::normalize(joined, false))
+        }
+        JsVal::Url(Anchor::Cwd, v) => ConfigVal::CwdPath(v),
+        JsVal::Url(Anchor::Tmp, _) => ConfigVal::Unknown("temporary path".into()),
+        JsVal::Resolved(l, p) if p.as_str() == Some("") => {
+            let from_dir = resolved_dir(&l, dir).unwrap_or_else(|| dir.to_string());
+            ConfigVal::Resolve {
+                spec: l.module().to_string(),
+                from_dir,
+            }
+        }
+        JsVal::Resolved(..) => ConfigVal::Unknown("resolved path".into()),
+        JsVal::Arr(xs) => ConfigVal::Arr(
+            xs.into_iter()
+                .map(|j| jsval_to_config(j, file, dir))
+                .collect(),
+        ),
+        JsVal::Alts(xs) => ConfigVal::alts(xs.into_iter().map(|j| jsval_to_config(j, file, dir))),
+        JsVal::Unknown(r) => ConfigVal::Unknown(r),
+        JsVal::Obj(_) | JsVal::Func(_) => ConfigVal::Unknown("flow builtin value".into()),
+    }
+}
+
+#[cfg(test)]
+fn resolved_dir(l: &evaluator::Located, dir: &str) -> Option<String> {
+    match l.start() {
+        None => Some(dir.to_string()),
+        Some(evaluator::Start::Dir(d)) => {
+            let joined = path::join([Value::str(dir), Value::str(d.to_string())]);
+            match path::normalize(joined, false) {
+                Value::Str(s) => Some(s),
+                _ => None,
+            }
+        }
+        Some(evaluator::Start::Next(..)) => None,
+    }
+}
+
+/// A value-flow value for the configuration view `v`, for a module evaluated
+/// by the value-flow engine.
+pub(crate) fn flow_from_config<'a>(v: &ConfigVal) -> crate::flow::value::V<'a> {
+    use crate::flow::value::{ImportRef, Trust, V};
+    match v {
+        ConfigVal::Null => V::Void,
+        ConfigVal::Bool(b) => V::bool(*b),
+        ConfigVal::Num(n) => V::num(n.clone()),
+        ConfigVal::Str(Value::Alternatives(xs)) => crate::flow::value::join(
+            xs.iter()
+                .map(|x| V::Js(JsVal::Str(x.clone())))
+                .collect::<Vec<_>>(),
+        ),
+        ConfigVal::Str(x) => V::Js(JsVal::Str(x.clone())),
+        ConfigVal::CwdPath(Value::Alternatives(xs)) => crate::flow::value::join(
+            xs.iter()
+                .map(|x| V::Js(JsVal::Path(evaluator::Anchor::Cwd, x.clone())))
+                .collect::<Vec<_>>(),
+        ),
+        ConfigVal::CwdPath(x) => V::Js(JsVal::Path(evaluator::Anchor::Cwd, x.clone())),
+        ConfigVal::Regex { source, flags } => V::regex(source.clone(), flags.clone()),
+        ConfigVal::Resolve { spec, from_dir } => {
+            if spec.starts_with("./") || spec.starts_with("../") {
+                let joined = path::join([Value::str(from_dir.clone()), Value::str(spec.clone())]);
+                V::Js(JsVal::Str(path::normalize(joined, false)))
+            } else if let Some(l) = evaluator::Located::new(spec, false) {
+                V::Js(JsVal::Resolved(l, Value::str("")))
+            } else {
+                V::Js(JsVal::Unknown(spec.clone().into()))
+            }
+        }
+        ConfigVal::Arr(xs) => V::array(xs.iter().map(flow_from_config).collect(), None),
+        ConfigVal::Obj(o) => {
+            let props = o
+                .entries
+                .iter()
+                .map(|(k, v)| (k.as_str().into(), flow_from_config(v)))
+                .collect();
+            let open = o.open.as_ref().map(|r| V::Js(JsVal::Unknown(r.clone())));
+            V::Object(std::rc::Rc::new(crate::flow::value::ObjV {
+                props,
+                open,
+                exact: Vec::new(),
+                late: None,
+                trust: Trust::Fresh,
+                map: false,
+            }))
+        }
+        ConfigVal::Alts(xs) => crate::flow::value::join(xs.iter().map(flow_from_config)),
+        ConfigVal::Function(_) => V::Js(JsVal::Unknown("function".into())),
+        ConfigVal::External { module, path } => {
+            let name = if path.is_empty() {
+                "*".to_owned()
+            } else {
+                path.join(".")
+            };
+            V::Import(std::rc::Rc::new(ImportRef {
+                module: module.as_str().into(),
+                name: name.into(),
+            }))
+        }
+        ConfigVal::Unknown(r) => V::Js(JsVal::Unknown(r.clone())),
     }
 }
 
@@ -5275,5 +5761,73 @@ mod tests {
         ] {
             let _ = ev(src);
         }
+    }
+
+    /// An alias of one object keeps both fields. The copy is the same shape.
+    #[test]
+    fn shared_object_alias_keeps_fields() {
+        let m = ev(
+            "const a = { testMatch: ['**/*.test.js'] }; const b = { l: a, r: a }; module.exports \
+             = b;",
+        );
+        assert_eq!(
+            cfg(&m),
+            r#"{l: {testMatch: ["**/*.test.js"]}, r: {testMatch: ["**/*.test.js"]}}"#
+        );
+        assert!(
+            m.notes.iter().all(|n| !n.detail.contains("budget")),
+            "{:?}",
+            m.notes
+        );
+    }
+
+    /// A few nested statements still run. A chain past the depth budget
+    /// truncates instead of recursing.
+    #[test]
+    fn statement_depth_keeps_shallow_nests_and_truncates() {
+        let m = ev("{ { module.exports = { a: 1 }; } }");
+        assert_eq!(cfg(&m), "{a: 1}");
+        assert!(m.notes.iter().all(|n| n.detail != "statement depth limit"));
+        let mut src = String::new();
+        for _ in 0..80 {
+            src.push_str("if (true) { ");
+        }
+        src.push_str("module.exports = { a: 1 };");
+        for _ in 0..80 {
+            src.push_str(" }");
+        }
+        let m = ev(&src);
+        assert!(
+            m.notes
+                .iter()
+                .any(|n| n.kind == NoteKind::Truncated && n.detail.contains("statement depth")),
+            "{:?}",
+            m.notes
+        );
+    }
+
+    /// `declarative_config` parses with Oxc: a config whose unused initializer
+    /// is nested past the analysis guard must be declined instead of parsed
+    /// on the caller's stack. The guard accepts ordinary declarative
+    /// configs.
+    #[test]
+    fn declarative_config_rejects_deep_source_before_parsing() {
+        let n = 200_000;
+        let parens = format!(
+            "const unused = {}1{};\nmodule.exports = {{ transform: {{ '^.+\\.tsx?$': ['ts-jest', \
+             {{ isolatedModules: true }}] }} }};\n",
+            "(".repeat(n),
+            ")".repeat(n)
+        );
+        assert!(!declarative_config(parens.as_bytes()));
+        let chain = format!(
+            "const unused = c{};\nmodule.exports = {{}};\n",
+            " ? a : c".repeat(4000)
+        );
+        assert!(!declarative_config(chain.as_bytes()));
+        assert!(declarative_config(
+            b"const cfg = { transform: { '^.+\\\\.tsx?$': ['ts-jest', { isolatedModules: true }] \
+              } };\nmodule.exports = cfg;\n"
+        ));
     }
 }

@@ -47,7 +47,7 @@ pub fn x_border(width: usize, position: BorderAlignment) {
         }
         BorderAlignment::Divider => HORIZONTAL.repeat(width),
     };
-    println!("{}", style(border).yellow())
+    turborepo_stdio::stdoutln!("{}", style(border).yellow())
 }
 
 pub fn render_message(
@@ -62,7 +62,7 @@ pub fn render_message(
         // Used when term width is unknown.
         Layout::Unknown => {
             for line in lines.iter() {
-                println!("{line}");
+                turborepo_stdio::stdoutln!("{line}");
             }
         }
 
@@ -72,9 +72,9 @@ pub fn render_message(
             x_border(width, BorderAlignment::Divider);
             for (line, line_display_width) in lines.iter().zip(lines_display_width.iter()) {
                 if *line_display_width == 0 {
-                    println!("{}", SPACE.repeat(width));
+                    turborepo_stdio::stdoutln!("{}", SPACE.repeat(width));
                 } else {
-                    println!("{line}");
+                    turborepo_stdio::stdoutln!("{line}");
                 }
             }
             x_border(width, BorderAlignment::Divider);
@@ -87,12 +87,12 @@ pub fn render_message(
             x_border(width, BorderAlignment::Divider);
             for (line, line_display_width) in lines.iter().zip(lines_display_width.iter()) {
                 if *line_display_width == 0 {
-                    println!("{}", SPACE.repeat(width));
+                    turborepo_stdio::stdoutln!("{}", SPACE.repeat(width));
                 } else {
                     let line_padding = (width - line_display_width) / 2;
                     // for lines of odd length, tack the reminder to the end
                     let line_padding_remainder = width - (line_padding * 2) - line_display_width;
-                    println!(
+                    turborepo_stdio::stdoutln!(
                         "{}{}{}",
                         SPACE.repeat(line_padding),
                         line,
@@ -108,7 +108,7 @@ pub fn render_message(
             x_border(full_message_width, BorderAlignment::Top);
             for (line, line_display_width) in lines.iter().zip(lines_display_width.iter()) {
                 if *line_display_width == 0 {
-                    println!(
+                    turborepo_stdio::stdoutln!(
                         "{}{}{}",
                         style(VERTICAL).yellow(),
                         SPACE.repeat(full_message_width),
@@ -119,7 +119,7 @@ pub fn render_message(
                     // for lines of odd length, tack the reminder to the end
                     let line_padding_remainder =
                         full_message_width - (line_padding * 2) - line_display_width;
-                    println!(
+                    turborepo_stdio::stdoutln!(
                         "{}{}{}{}{}",
                         style(VERTICAL).yellow(),
                         SPACE.repeat(line_padding),

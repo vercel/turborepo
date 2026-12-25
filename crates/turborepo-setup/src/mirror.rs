@@ -10,6 +10,7 @@
 //! indexes, Cargo sources, Go proxies, and their environment settings) neither
 //! selects nor blocks these downloads. Dependency installers retain their
 //! native configuration; setup does not interpret their dependency sources.
+#![allow(clippy::disallowed_methods)]
 
 use std::ffi::OsString;
 
@@ -30,7 +31,7 @@ pub const PYTHON_MIRROR_ENV: &str = "TURBO_SETUP_PYTHON_MIRROR";
 /// (archives) for Go paths.
 pub const GO_MIRROR_ENV: &str = "TURBO_SETUP_GO_MIRROR";
 /// Replaces the `https://static.rust-lang.org` origin for rustup and Rust
-/// toolchain paths, including the private rustup's `RUSTUP_DIST_SERVER`.
+/// toolchain paths. The private rustup only sees verified local files.
 pub const RUST_MIRROR_ENV: &str = "TURBO_SETUP_RUST_MIRROR";
 const NODE_POLICY: &str = "setup.mirrors.node";
 const NPM_REGISTRY_POLICY: &str = "setup.mirrors.npmRegistry";

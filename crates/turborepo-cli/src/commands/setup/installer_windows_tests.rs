@@ -3,6 +3,8 @@
 //! the host's node.exe: exact arguments from a checkout path with cmd.exe
 //! metacharacters, exit codes, the `%` refusal, a console Ctrl+C that reaches
 //! the installer once, and no survivors when setup ends first.
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     env, fs,
     os::windows::process::CommandExt,

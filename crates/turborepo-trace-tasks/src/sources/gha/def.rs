@@ -39,6 +39,10 @@ const WORKFLOW_STEERING: &[&str] = &["name", "run-name", "concurrency", "jobs", 
 const ACTION_STEERING: &[&str] = &["name", "description", "author", "branding"];
 /// Nesting limit for local actions.
 const MAX_DEPTH: usize = 8;
+/// Action embeddings one job's definition may walk.
+const MAX_DEF_WORK: u32 = 256;
+/// Bytes of action text one job's definition may embed.
+const MAX_DEF_BYTES: usize = 1 << 20;
 
 /// Whether `rel` (repo-relative) is a workflow file.
 pub fn is_workflow_file(rel: &str) -> bool {
@@ -61,6 +65,9 @@ pub struct JobDef {
     /// metadata files of the local actions it uses (also missing ones, as
     /// they were looked up).
     pub files: BTreeSet<String>,
+    /// The action tree was cut short. A comparison cannot prove the job is
+    /// unchanged, so callers treat it as changed.
+    pub incomplete: bool,
 }
 
 /// Computes definitions, reading repo-relative files with `read` (`None`:
@@ -68,6 +75,9 @@ pub struct JobDef {
 pub struct Defs<'a> {
     read: &'a dyn Fn(&str) -> Option<String>,
     docs: BTreeMap<String, Option<Value>>,
+    work: u32,
+    bytes: usize,
+    truncated: bool,
 }
 
 impl<'a> Defs<'a> {
@@ -76,6 +86,20 @@ impl<'a> Defs<'a> {
         Defs {
             read,
             docs: BTreeMap::new(),
+            work: 0,
+            bytes: 0,
+            truncated: false,
+        }
+    }
+
+    fn charge(&mut self, cost: usize) -> bool {
+        self.work = self.work.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(cost);
+        if self.work > MAX_DEF_WORK || self.bytes > MAX_DEF_BYTES {
+            self.truncated = true;
+            false
+        } else {
+            true
         }
     }
 
@@ -100,6 +124,9 @@ impl<'a> Defs<'a> {
             for (id, job) in jobs {
                 let mut files = BTreeSet::new();
                 files.insert(rel.to_string());
+                self.work = 0;
+                self.bytes = 0;
+                self.truncated = false;
                 let mut v = Map::new();
                 v.insert("workflow".into(), shared.clone());
                 v.insert("job".into(), self.job_part(job, &mut files));
@@ -108,6 +135,7 @@ impl<'a> Defs<'a> {
                     JobDef {
                         value: Value::Object(v),
                         files,
+                        incomplete: self.truncated,
                     },
                 );
             }
@@ -181,8 +209,9 @@ impl<'a> Defs<'a> {
         let Some(Value::Object(doc)) = found else {
             return Value::String("(missing or unreadable action)".into());
         };
-        if depth >= MAX_DEPTH {
-            return Value::String("(action nested too deeply)".into());
+        if depth >= MAX_DEPTH || !self.charge(dir.len() + 64) {
+            self.truncated = true;
+            return Value::String("(action expansion stopped)".into());
         }
         let mut o = Map::new();
         for (k, v) in &doc {
@@ -270,7 +299,10 @@ pub fn changed_jobs(
     new: &BTreeMap<String, JobDef>,
 ) -> Vec<String> {
     new.iter()
-        .filter(|(id, d)| old.and_then(|o| o.get(*id)).map(|o| &o.value) != Some(&d.value))
+        .filter(|(id, d)| match old.and_then(|o| o.get(*id)) {
+            None => true,
+            Some(o) => o.incomplete || d.incomplete || o.value != d.value,
+        })
         .map(|(id, _)| id.clone())
         .collect()
 }
@@ -389,6 +421,21 @@ mod tests {
         assert!(changed_jobs(Some(&old), &same).is_empty());
         let new = defs(&[(wf, &call.replace("'20'", "'22'"))]);
         assert_eq!(changed_jobs(Some(&old), &new), ["t"]);
+    }
+
+    #[test]
+    fn self_referential_action_is_incomplete() {
+        let wf = ".github/workflows/ci.yml";
+        let ac = ".github/actions/loop/action.yml";
+        let workflow = "\
+jobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: ./.github/actions/loop\n";
+        let action = "\
+runs:\n  using: composite\n  steps:\n    - uses: ./.github/actions/loop\n    - run: echo 1\n";
+        let d = defs(&[(wf, workflow), (ac, action)]);
+        assert!(d["t"].incomplete, "{:?}", d["t"].value);
+        // The same truncated tree on both sides still cannot prove the job is
+        // unchanged.
+        assert_eq!(changed_jobs(Some(&d), &d), ["t"]);
     }
 
     #[test]

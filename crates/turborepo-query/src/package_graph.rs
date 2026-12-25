@@ -63,20 +63,20 @@ impl PackageGraph {
     async fn nodes(&self) -> Result<Array<Package>, Error> {
         let direct_dependencies = self.center.as_ref().and_then(|center| {
             self.run
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .immediate_dependencies(center)
         });
 
         let mut nodes = self
             .run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .node_indices()
             .filter_map(|idx| {
                 let package_node = self
                     .run
-                    .repo_context()
+                    .workspace()
                     .pkg_dep_graph()
                     .get_package_by_index(idx)?;
                 if let Some(center) = &self.center
@@ -125,12 +125,12 @@ impl PackageGraph {
     async fn edges(&self) -> Array<Edge> {
         let direct_dependencies = self.center.as_ref().and_then(|center| {
             self.run
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .immediate_dependencies(center)
         });
         self.run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .edges()
             .iter()
@@ -140,12 +140,12 @@ impl PackageGraph {
                 }
                 let source_node = self
                     .run
-                    .repo_context()
+                    .workspace()
                     .pkg_dep_graph()
                     .get_package_by_index(edge.source())?;
                 let target_node = self
                     .run
-                    .repo_context()
+                    .workspace()
                     .pkg_dep_graph()
                     .get_package_by_index(edge.target())?;
 

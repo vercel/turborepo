@@ -1,5 +1,5 @@
 import childProcess from "node:child_process";
-import * as turboUtils from "@turbo/utils";
+import * as managers from "@turbo/utils/managers";
 import * as turboWorkspaces from "@turbo/workspaces";
 import { setupTestFixtures, spyExit } from "@turbo/test-utils";
 import { describe, it, expect, jest } from "@jest/globals";
@@ -67,14 +67,15 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@latest");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
         yarn: undefined,
         bun: undefined,
         nub: undefined,
-        aube: undefined
+        aube: undefined,
+        vlt: undefined
       });
     const mockedGetWorkspaceDetails = jest
       .spyOn(turboWorkspaces, "getWorkspaceDetails")
@@ -153,14 +154,15 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@latest");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
         yarn: undefined,
         bun: undefined,
         nub: undefined,
-        aube: undefined
+        aube: undefined,
+        vlt: undefined
       });
     const mockedGetWorkspaceDetails = jest
       .spyOn(turboWorkspaces, "getWorkspaceDetails")
@@ -224,14 +226,15 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@latest");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
         yarn: undefined,
         bun: undefined,
         nub: undefined,
-        aube: undefined
+        aube: undefined,
+        vlt: undefined
       });
     const mockedGetWorkspaceDetails = jest
       .spyOn(turboWorkspaces, "getWorkspaceDetails")
@@ -308,14 +311,15 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@latest");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
         yarn: undefined,
         bun: undefined,
         nub: undefined,
-        aube: undefined
+        aube: undefined,
+        vlt: undefined
       });
     const mockedGetWorkspaceDetails = jest
       .spyOn(turboWorkspaces, "getWorkspaceDetails")
@@ -513,14 +517,15 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@1.7.0");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
         yarn: undefined,
         bun: undefined,
         nub: undefined,
-        aube: undefined
+        aube: undefined,
+        vlt: undefined
       });
     const mockedGetWorkspaceDetails = jest
       .spyOn(turboWorkspaces, "getWorkspaceDetails")
@@ -985,14 +990,15 @@ describe("migrate", () => {
       .spyOn(getTurboUpgradeCommand, "getTurboUpgradeCommand")
       .mockResolvedValue("pnpm install -g turbo@latest");
     const mockedGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
         yarn: undefined,
         bun: undefined,
         nub: undefined,
-        aube: undefined
+        aube: undefined,
+        vlt: undefined
       });
     const mockedGetWorkspaceDetails = jest
       .spyOn(turboWorkspaces, "getWorkspaceDetails")

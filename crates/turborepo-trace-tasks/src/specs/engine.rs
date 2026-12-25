@@ -6,8 +6,7 @@ use std::{
     rc::Rc,
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use super::format::{Default, Rule, RuleRef, Search, Seg, ToolSpec, ValueSpec, parse_path, pkg};
@@ -164,11 +163,15 @@ fn finish(out: &TaskSpec, before: usize) -> Recognition {
 /// A value item: a string, the directory it is relative to, and the config
 /// objects that enclose it (outermost first), for `${key}` templates and
 /// `base_field`.
+///
+/// The enclosing objects are shared with the walked config, so an item costs
+/// one pointer per enclosing object however large the config is, rather than a
+/// copy of it per value.
 #[derive(Clone, Debug)]
 struct Item {
     text: String,
     base: PathBuf,
-    scope: Vec<ConfigVal>,
+    scope: Vec<Rc<ConfigVal>>,
 }
 
 impl Item {
@@ -188,7 +191,7 @@ impl Item {
 /// The located config.
 struct Cfg {
     dir: PathBuf,
-    value: Option<ConfigVal>,
+    value: Option<Rc<ConfigVal>>,
 }
 
 /// One command being interpreted.
@@ -338,7 +341,10 @@ impl Run<'_> {
                 format!("{} config without {}", c.label, keys.join(" or ")),
             );
         }
-        self.cfg = Some(Cfg { dir, value });
+        self.cfg = Some(Cfg {
+            dir,
+            value: value.map(Rc::new),
+        });
     }
 
     /// The items of value `name` (evaluated once).
@@ -423,7 +429,7 @@ impl Run<'_> {
         {
             out.config(pj.clone());
             if let Some(j) = crate::sources::read_json(&pj) {
-                let w = self.walk(&config::from_json(&j), k, &dir_of(&pj), vs);
+                let w = self.walk(&Rc::new(config::from_json(&j)), k, &dir_of(&pj), vs);
                 if items.is_empty() {
                     report(w, &mut items, out, "package.json");
                 }
@@ -489,7 +495,7 @@ impl Run<'_> {
     }
 
     /// Walks key path `path` of `v`; strings are relative to `base`.
-    fn walk(&self, v: &ConfigVal, path: &str, base: &Path, vs: &ValueSpec) -> Walk {
+    fn walk(&self, v: &Rc<ConfigVal>, path: &str, base: &Path, vs: &ValueSpec) -> Walk {
         let mut w = Walk::default();
         let segs = parse_path(path).unwrap_or_default();
         let mut scope = Vec::new();
@@ -510,11 +516,11 @@ impl Run<'_> {
     #[allow(clippy::too_many_arguments)]
     fn walk_in(
         &self,
-        v: &ConfigVal,
+        v: &Rc<ConfigVal>,
         segs: &[Seg],
         i: usize,
         disp: String,
-        scope: &mut Vec<ConfigVal>,
+        scope: &mut Vec<Rc<ConfigVal>>,
         iterated: bool,
         base: &Path,
         vs: &ValueSpec,
@@ -533,21 +539,23 @@ impl Run<'_> {
         match seg {
             Seg::Key(k) => match get(v, k) {
                 Some(x) => {
-                    scope.push(v.clone());
+                    let x = Rc::new(x);
+                    scope.push(Rc::clone(v));
                     self.walk_in(&x, segs, i + 1, join(k), scope, iterated, base, vs, w);
                     scope.pop();
                 }
                 None if i + 1 == segs.len() && iterated => w.missing.push(join(k)),
                 None => {}
             },
-            Seg::Arr => match v {
+            Seg::Arr => match v.as_ref() {
                 ConfigVal::Arr(a) => {
                     for (n, x) in a.iter().enumerate() {
                         let d = format!("{disp}[{n}]");
-                        self.walk_in(x, segs, i + 1, d, scope, true, base, vs, w);
+                        let x = Rc::new(x.clone());
+                        self.walk_in(&x, segs, i + 1, d, scope, true, base, vs, w);
                     }
                 }
-                other => self.walk_in(other, segs, i + 1, disp, scope, true, base, vs, w),
+                _ => self.walk_in(v, segs, i + 1, disp, scope, true, base, vs, w),
             },
             Seg::Star(except) => match entries(v) {
                 Ok(es) => {
@@ -559,11 +567,12 @@ impl Run<'_> {
                             .collect(),
                         _ => Vec::new(),
                     };
-                    scope.push(v.clone());
+                    scope.push(Rc::clone(v));
                     for (k, x) in es {
                         if except.contains(&k) || (!only.is_empty() && !only.contains(&&*k)) {
                             continue;
                         }
+                        let x = Rc::new(x);
                         self.walk_in(&x, segs, i + 1, join(&k), scope, true, base, vs, w);
                     }
                     scope.pop();
@@ -578,7 +587,7 @@ impl Run<'_> {
         &self,
         v: &ConfigVal,
         disp: String,
-        scope: &[ConfigVal],
+        scope: &[Rc<ConfigVal>],
         iterated: bool,
         base: &Path,
         vs: &ValueSpec,
@@ -591,7 +600,7 @@ impl Run<'_> {
         {
             match get(&v, k) {
                 Some(x) => {
-                    scope.push(v);
+                    scope.push(Rc::new(v));
                     v = x;
                 }
                 None => {
@@ -727,6 +736,13 @@ impl Run<'_> {
             "env" => out.env.push(it.text.clone()),
             "run" => {
                 let parsed = crate::shell::parse(&it.text, &it.base, self.cx.env);
+                if parsed.expansion_budget_exhausted {
+                    out.membership(
+                        self.cx.repo_root.to_path_buf(),
+                        "**",
+                        "shell expansion budget exhausted",
+                    );
+                }
                 out.uncertainties.extend(parsed.uncertainties);
                 for c in &parsed.commands {
                     registry().recognize(c, self.cx, out);
@@ -812,6 +828,7 @@ pub fn env_refs(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::Budget;
 
     #[test]
     fn templates() {
@@ -819,7 +836,7 @@ mod tests {
         let it = Item {
             text: "gen".into(),
             base: PathBuf::from("/r"),
-            scope: vec![obj],
+            scope: vec![Rc::new(obj)],
         };
         assert_eq!(
             render("{${output_db_file_name:-db.go},*.sql${suffix}.go}", &it),
@@ -870,6 +887,8 @@ check = [{ use = "write", read_outputs = "gen outputs" }]
                 env: &env,
                 task_name: None,
                 scripts: &[],
+                depth: 0,
+                budget: &Budget::default(),
             };
             let mut out = TaskSpec::default();
             let r = spec.recognize(&cmd, &cx, &mut out);

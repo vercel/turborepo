@@ -149,6 +149,28 @@ describe("aube", () => {
       );
       expect(project.workspaceData.globs).toEqual(["packages/*"]);
     });
+
+    it.each(["bun.lock", "bun.lockb"])(
+      "keeps aube-workspace.yaml globs when the borrowed lockfile is %s",
+      async (lockfile) => {
+        const workspaceRoot = makeWorkspace({
+          "package.json": {
+            name: "aube-project",
+            packageManager: "aube@0.1.0"
+          },
+          "aube-workspace.yaml": "packages:\n  - 'packages/*'\n",
+          [lockfile]: ""
+        });
+
+        const project = await getWorkspaceDetails({ root: workspaceRoot });
+
+        expect(project.packageManager).toEqual("aube");
+        expect(project.workspaceData.globs).toEqual(["packages/*"]);
+        expect(project.paths.workspaceConfig).toEqual(
+          path.join(workspaceRoot, "aube-workspace.yaml")
+        );
+      }
+    );
   });
 
   describe("manager operations", () => {

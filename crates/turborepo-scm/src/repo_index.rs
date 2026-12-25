@@ -2,9 +2,9 @@ use tracing::{debug, trace};
 use turbopath::RelativeUnixPathBuf;
 
 use crate::{
-    Error, GitHashes, GitRepo, OidHash,
+    Error, GitHashes, GitRepo, IgnoreSnapshot, OidHash,
     git_path::{UnsupportedGitPath, parse_git_path, parse_path, path_to_git_path_bytes},
-    ls_tree::{GitPathList, SortedGitHashes},
+    ls_tree::SortedGitHashes,
     status::RepoStatusEntry,
 };
 
@@ -43,32 +43,15 @@ pub struct RepoGitIndex {
 }
 
 impl RepoGitIndex {
-    #[cfg(test)]
-    pub(crate) fn new_for_testing(
-        ls_tree_hashes: SortedGitHashes,
-        status_entries: Vec<RepoStatusEntry>,
-    ) -> Self {
-        Self {
-            ls_tree_hashes,
-            status_entries,
-            unsupported_paths: Vec::new(),
-            untracked_symlinks: Vec::new(),
-            untracked_entries_populated: true,
-            diff_skip_blocked: true,
-            eol_sensitive: false,
-            cache_tree_root: None,
-        }
-    }
-
     #[tracing::instrument(skip(git))]
-    pub fn new(git: &GitRepo) -> Result<Self, Error> {
+    pub(crate) fn new(git: &GitRepo) -> Result<Self, Error> {
         let mut index = Self::new_tracked(git)?;
         index.populate_all_untracked(git)?;
         Ok(index)
     }
 
     #[tracing::instrument(skip(git))]
-    pub fn new_tracked(git: &GitRepo) -> Result<Self, Error> {
+    pub(crate) fn new_tracked(git: &GitRepo) -> Result<Self, Error> {
         Self::new_from_gix_index(git)
     }
 
@@ -88,7 +71,7 @@ impl RepoGitIndex {
     fn new_from_gix_index(git: &GitRepo) -> Result<Self, Error> {
         use rayon::prelude::*;
 
-        let git_dir = crate::worktree::resolve_git_dir(&git.root)?;
+        let git_dir = crate::worktree::resolve_git_dir(git.root())?;
         let index_path = git_dir.join_component("index");
 
         if !index_path.exists() {
@@ -158,7 +141,7 @@ impl RepoGitIndex {
         // `Stat` uses, so list each parent directory once instead. Entries a
         // listing doesn't cover, or that don't match it, take the per-file path.
         #[cfg(windows)]
-        let listed_stats = listed_stats(&git.root, &index);
+        let listed_stats = listed_stats(git.root(), &index);
 
         // Classify entries in parallel: stat each file, compare with index,
         // and carry the raw ObjectId (20 bytes, Copy) instead of a heap-allocated
@@ -195,7 +178,7 @@ impl RepoGitIndex {
 
                     // Git index paths are normalized repo-relative paths, so avoid
                     // per-entry path_clean normalization before stat calls.
-                    let abs_path = git.root.join_unix_path_unchecked(&rel_path);
+                    let abs_path = git.root().join_unix_path_unchecked(&rel_path);
 
                     match gix_index::fs::Metadata::from_path_no_follow(abs_path.as_std_path()) {
                         Ok(fs_meta) => {
@@ -315,182 +298,13 @@ impl RepoGitIndex {
         })
     }
 
-    /// Build the index from parallel git subprocesses + a race for untracked
-    /// file discovery.
-    ///
-    /// Runs four operations concurrently:
-    /// - `git ls-tree -r HEAD` for committed blob OIDs
-    /// - `git diff-index HEAD` for modified/deleted files
-    /// - `walk_candidate_files` (8-thread ignore-crate walk)
-    /// - `git ls-files --others` (single-threaded git subprocess)
-    ///
-    /// The two untracked approaches race. On macOS, the multi-threaded walk
-    /// typically wins (~440ms vs ~530ms). On Linux, the git subprocess wins
-    /// (~230ms vs ~470ms). Using whichever finishes first guarantees no
-    /// regressions on any platform.
-    #[tracing::instrument(skip(git, prefixes))]
-    pub fn new_from_subprocess_and_walk(
-        git: &GitRepo,
-        prefixes: &[RelativeUnixPathBuf],
-    ) -> Result<Self, Error> {
-        use std::{sync::mpsc, thread};
-
-        enum UntrackedResult {
-            /// Direct untracked file list from `git ls-files --others`
-            LsFiles(Result<GitPathList, Error>),
-            /// All candidate files (tracked + untracked) from the walk;
-            /// must be filtered against ls_tree to find untracked
-            Walk(Result<WalkedPaths, Error>),
-        }
-
-        let git1 = git.clone();
-        let git2 = git.clone();
-        let git3 = git.clone();
-        let walk_root = git.root.as_std_path().to_path_buf();
-        let walk_prefixes: Vec<_> = prefixes.to_vec();
-
-        let ls_tree_handle =
-            thread::spawn(move || git1.git_ls_tree_repo_root_sorted_with_unsupported());
-        let diff_index_handle =
-            thread::spawn(move || git2.git_diff_index_repo_root_with_unsupported());
-
-        // Race: spawn both untracked discovery methods, use whichever
-        // finishes first.
-        let (untracked_tx, untracked_rx) = mpsc::channel();
-
-        let tx1 = untracked_tx.clone();
-        let _ls_files_handle = thread::spawn(move || {
-            let result = git3.git_ls_files_untracked_with_unsupported();
-            let _ = tx1.send(UntrackedResult::LsFiles(result));
-        });
-
-        let tx2 = untracked_tx;
-        let _walk_handle = thread::spawn(move || {
-            let result = walk_candidate_files_with_unsupported(&walk_root, Some(&walk_prefixes));
-            let _ = tx2.send(UntrackedResult::Walk(result));
-        });
-
-        let tree_state = ls_tree_handle
-            .join()
-            .map_err(|_| Error::git_error("git ls-tree thread panicked"))??;
-        let status_state = diff_index_handle
-            .join()
-            .map_err(|_| Error::git_error("git diff-index thread panicked"))??;
-        let ls_tree_hashes = tree_state.hashes;
-        let mut status_entries = status_state.entries;
-        let mut unsupported_paths = tree_state.unsupported_paths;
-        unsupported_paths.extend(status_state.unsupported_paths);
-
-        // Use whichever untracked result arrives first.
-        let untracked_winner = untracked_rx
-            .recv()
-            .map_err(|_| Error::git_error("both untracked discovery threads failed"))?;
-
-        match untracked_winner {
-            UntrackedResult::LsFiles(result) => {
-                let untracked_files = result?;
-                debug!(
-                    "untracked race winner: git ls-files ({} files)",
-                    untracked_files.paths.len()
-                );
-                unsupported_paths.extend(untracked_files.unsupported_paths);
-                for path in untracked_files.paths {
-                    status_entries.push(RepoStatusEntry {
-                        path,
-                        is_delete: false,
-                        is_untracked: true,
-                    });
-                }
-            }
-            UntrackedResult::Walk(result) => {
-                let candidates = result?;
-                debug!(
-                    "untracked race winner: walk ({} candidates)",
-                    candidates.paths.len()
-                );
-                unsupported_paths.extend(candidates.unsupported_paths);
-                let untracked = filter_untracked_from_candidates(
-                    candidates.paths,
-                    &ls_tree_hashes,
-                    &status_entries,
-                );
-                for path in untracked {
-                    status_entries.push(RepoStatusEntry {
-                        path,
-                        is_delete: false,
-                        is_untracked: true,
-                    });
-                }
-            }
-        }
-
-        status_entries.sort_by(|a, b| a.path.cmp(&b.path));
-        unsupported_paths.sort();
-        unsupported_paths.dedup();
-
-        debug!(
-            "built repo git index (subprocess + walk race): clean_count={}, status_count={}",
-            ls_tree_hashes.len(),
-            status_entries.len(),
-        );
-
-        Ok(Self {
-            ls_tree_hashes,
-            status_entries,
-            unsupported_paths,
-            untracked_symlinks: Vec::new(),
-            untracked_entries_populated: true,
-            // The subprocess path has no per-entry verification or
-            // cache-tree access; the dirty hash always runs the diff.
-            diff_skip_blocked: true,
-            eol_sensitive: false,
-            cache_tree_root: None,
-        })
-    }
-
     #[tracing::instrument(skip(self, git))]
-    pub fn populate_all_untracked(&mut self, git: &GitRepo) -> Result<(), Error> {
+    pub(crate) fn populate_all_untracked(&mut self, git: &GitRepo) -> Result<(), Error> {
         self.populate_untracked(git, None)
     }
 
-    /// Populate untracked entries from pre-walked candidate files.
-    ///
-    /// This is the fast path used when the filesystem walk ran in parallel
-    /// with index construction. The candidates are filtered against the
-    /// tracked index to identify truly untracked files.
-    pub fn populate_untracked_from_candidates(&mut self, candidates: Vec<RelativeUnixPathBuf>) {
-        if self.untracked_entries_populated {
-            return;
-        }
-
-        let before_status_count = self.status_entries.len();
-        let untracked = filter_untracked_from_candidates(
-            candidates,
-            &self.ls_tree_hashes,
-            &self.status_entries,
-        );
-        for path in untracked {
-            self.status_entries.push(RepoStatusEntry {
-                path,
-                is_delete: false,
-                is_untracked: true,
-            });
-        }
-
-        self.status_entries.sort_by(|a, b| a.path.cmp(&b.path));
-        self.untracked_entries_populated = true;
-
-        debug!(
-            "populated repo git index from pre-walked candidates: added_count={}, status_count={}",
-            self.status_entries
-                .len()
-                .saturating_sub(before_status_count),
-            self.status_entries.len(),
-        );
-    }
-
     #[tracing::instrument(skip(self, git, prefixes))]
-    pub fn populate_untracked_for_prefixes(
+    pub(crate) fn populate_untracked_for_prefixes(
         &mut self,
         git: &GitRepo,
         prefixes: &[RelativeUnixPathBuf],
@@ -567,7 +381,7 @@ impl RepoGitIndex {
     /// cache-tree root plus whether the caller must also verify that eol
     /// conversion is inert (`core.autocrlf` off, no attribute sources
     /// outside the repo) before trusting the proof.
-    pub fn tracked_diff_clean_root(
+    pub(crate) fn tracked_diff_clean_root(
         &self,
         info_attributes_exists: bool,
     ) -> Option<(&str, EolSensitivity)> {
@@ -596,7 +410,7 @@ impl RepoGitIndex {
             .map(|root| (root, sensitivity))
     }
 
-    pub fn append_dirty_status_to_hasher(&self, hasher: &mut sha2::Sha256) -> bool {
+    pub(crate) fn append_dirty_status_to_hasher(&self, hasher: &mut sha2::Sha256) -> bool {
         use sha2::Digest;
 
         let mut has_untracked = false;
@@ -626,7 +440,7 @@ impl RepoGitIndex {
     ///   paths
     /// - `to_hash` contains git-root-relative paths for files that need hashing
     ///   (modified/untracked files within the package)
-    pub fn get_package_hashes(
+    pub(crate) fn get_package_hashes(
         &self,
         pkg_prefix: &RelativeUnixPathBuf,
     ) -> Result<(GitHashes, Vec<RelativeUnixPathBuf>), Error> {
@@ -730,7 +544,7 @@ impl RepoGitIndex {
     ///
     /// Status entries always win over ls-tree entries so modified tracked files
     /// are conservatively re-hashed instead of reusing stale blob IDs.
-    pub fn partition_existing_paths_for_hashing(
+    pub(crate) fn partition_existing_paths_for_hashing(
         &self,
         paths: impl IntoIterator<Item = RelativeUnixPathBuf>,
     ) -> (
@@ -784,166 +598,6 @@ impl WalkedPaths {
     }
 }
 
-/// Walk the working tree to collect candidate files (all non-gitignored
-/// files within scope). This is the I/O-bound phase that can run without
-/// the git index.
-///
-/// Uses the `ignore` crate's native gitignore support to read .gitignore
-/// files from disk as the walker descends. This matches standard git
-/// behavior and handles tracked, untracked, and nested .gitignore files.
-///
-/// Returns all candidate paths relative to `git_root`. The caller must
-/// filter these against the tracked index to identify truly untracked files.
-#[tracing::instrument(skip(git_root, prefixes))]
-pub fn walk_candidate_files(
-    git_root: &std::path::Path,
-    prefixes: Option<&[RelativeUnixPathBuf]>,
-) -> Result<Vec<RelativeUnixPathBuf>, Error> {
-    let walked = walk_candidate_files_with_unsupported(git_root, prefixes)?;
-    if let Some(path) = walked.unsupported_paths.into_iter().next() {
-        return Err(path.into_error());
-    }
-
-    Ok(walked.paths)
-}
-
-fn walk_candidate_files_with_unsupported(
-    git_root: &std::path::Path,
-    prefixes: Option<&[RelativeUnixPathBuf]>,
-) -> Result<WalkedPaths, Error> {
-    use std::sync::mpsc;
-
-    use ignore::WalkBuilder;
-
-    let root = std::sync::Arc::new(git_root.to_path_buf());
-    let scope = std::sync::Arc::new(UntrackedScope::new(prefixes));
-
-    let (tx, rx) = mpsc::channel::<WalkedPaths>();
-
-    let walker = WalkBuilder::new(root.as_path())
-        .follow_links(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(true)
-        .require_git(false)
-        .ignore(false)
-        .parents(false)
-        .hidden(false)
-        .filter_entry({
-            let root = root.clone();
-            let scope = scope.clone();
-            move |entry| {
-                if entry.file_name() == ".git" {
-                    return false;
-                }
-                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-                let path = entry.path();
-
-                let rel_path = match path.strip_prefix(root.as_path()) {
-                    Ok(rel) => rel,
-                    Err(_) => return false,
-                };
-                let rel_path = path_to_git_path_bytes(rel_path);
-
-                if is_dir {
-                    scope.should_visit_dir_bytes(rel_path.as_ref())
-                } else {
-                    scope.should_consider_file_bytes(
-                        rel_path.as_ref(),
-                        entry.file_name() == ".gitignore",
-                    )
-                }
-            }
-        })
-        .threads(rayon::current_num_threads().min(8))
-        .build_parallel();
-
-    struct FlushOnDrop {
-        batch: WalkedPaths,
-        tx: mpsc::Sender<WalkedPaths>,
-    }
-
-    impl Drop for FlushOnDrop {
-        fn drop(&mut self) {
-            if !self.batch.is_empty() {
-                let batch = WalkedPaths {
-                    paths: std::mem::take(&mut self.batch.paths),
-                    symlink_paths: std::mem::take(&mut self.batch.symlink_paths),
-                    unsupported_paths: std::mem::take(&mut self.batch.unsupported_paths),
-                };
-                let _ = self.tx.send(batch);
-            }
-        }
-    }
-
-    walker.run(|| {
-        let root = root.clone();
-        let mut guard = FlushOnDrop {
-            batch: WalkedPaths::new(),
-            tx: tx.clone(),
-        };
-
-        Box::new(move |entry| {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => return ignore::WalkState::Continue,
-            };
-
-            // Skip anything that isn't a regular file (directories,
-            // symlinks, sockets, FIFOs, device nodes).
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                return ignore::WalkState::Continue;
-            }
-
-            let abs_path = entry.into_path();
-            let rel_path = match abs_path.strip_prefix(root.as_path()) {
-                Ok(rel) => rel,
-                Err(_) => return ignore::WalkState::Continue,
-            };
-
-            match parse_path(rel_path, "working tree path") {
-                Ok(Ok(path)) => guard.batch.paths.push(path),
-                Ok(Err(path)) => guard.batch.unsupported_paths.push(path),
-                Err(_) => {}
-            }
-
-            ignore::WalkState::Continue
-        })
-    });
-    drop(tx);
-
-    let mut candidates = WalkedPaths::new();
-    for batch in rx.iter() {
-        candidates.paths.extend(batch.paths);
-        candidates.unsupported_paths.extend(batch.unsupported_paths);
-    }
-
-    Ok(candidates)
-}
-
-/// Filter pre-walked candidate files against the git index to identify
-/// truly untracked files. This is the CPU-bound phase that runs after
-/// the tracked index is ready.
-fn filter_untracked_from_candidates(
-    candidates: Vec<RelativeUnixPathBuf>,
-    ls_tree_hashes: &SortedGitHashes,
-    status_entries: &[RepoStatusEntry],
-) -> Vec<RelativeUnixPathBuf> {
-    candidates
-        .into_iter()
-        .filter(|path| {
-            let s = path.as_str();
-            let in_ls_tree = ls_tree_hashes
-                .binary_search_by(|(p, _)| p.as_str().cmp(s))
-                .is_ok();
-            let in_status = status_entries
-                .binary_search_by(|e| e.path.as_str().cmp(s))
-                .is_ok();
-            !in_ls_tree && !in_status
-        })
-        .collect()
-}
-
 /// Walk the working tree to find untracked files (files on disk that are
 /// not in the git index). Uses the `ignore` crate's parallel walker to
 /// respect .gitignore rules. Binary searches directly on the sorted
@@ -965,321 +619,273 @@ fn find_untracked_files(
     status_entries: &[RepoStatusEntry],
     prefixes: Option<&[RelativeUnixPathBuf]>,
 ) -> Result<WalkedPaths, Error> {
-    use std::{collections::HashMap, sync::mpsc};
+    use std::sync::mpsc;
 
     use ignore::WalkBuilder;
 
-    let root = std::sync::Arc::new(git.root.as_std_path().to_path_buf());
+    let root = std::sync::Arc::new(git.root().as_std_path().to_path_buf());
     let scope = std::sync::Arc::new(UntrackedScope::new(prefixes));
 
-    // Pre-build gitignore matchers from all tracked .gitignore files.
-    // Each .gitignore is built with a builder rooted at its containing
-    // directory so patterns are scoped correctly (e.g., `dist/` in
-    // `packages/ui/.gitignore` only matches under `packages/ui/`).
-    let gitignore_matchers = {
-        use rayon::prelude::*;
+    // Collect `.gitignore` paths from both clean tracked files and dirty
+    // (modified-but-tracked) files. A modified `.gitignore` lands in
+    // status_entries instead of ls_tree_hashes, but its on-disk patterns must
+    // still be respected. Only files literally named `.gitignore` count; git
+    // attaches no meaning to files that merely end in that suffix.
+    let mut gitignore_paths: Vec<&str> = ls_tree_hashes
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .chain(
+            status_entries
+                .iter()
+                .filter(|e| !e.is_delete)
+                .map(|e| e.path.as_str()),
+        )
+        .filter(|s| is_gitignore_file(s))
+        .collect();
+    gitignore_paths.sort_unstable();
+    gitignore_paths.dedup();
 
-        let mut matchers: HashMap<
-            std::path::PathBuf,
-            std::sync::Arc<ignore::gitignore::Gitignore>,
-        > = HashMap::new();
+    // Pre-build the ignore snapshot from every tracked `.gitignore` and the
+    // excludes git reports, so the walk below applies one rule model: each
+    // `.gitignore` matcher scoped to its containing directory, plus
+    // `info/exclude` and the global excludes file.
+    let mut snapshot = std::sync::Arc::new(IgnoreSnapshot::build(
+        git.cli(),
+        root.as_path(),
+        &gitignore_paths,
+    ));
+    let mut seen_untracked_gitignores: std::collections::HashSet<RelativeUnixPathBuf> =
+        std::collections::HashSet::new();
 
-        // Global gitignore + .git/info/exclude are rooted at the repo root
-        let mut root_builder = ignore::gitignore::GitignoreBuilder::new(root.as_path());
-        let mut has_root_rules = false;
-        if let Some(global_path) = ignore::gitignore::gitconfig_excludes_path()
-            && global_path.exists()
-        {
-            let _ = root_builder.add(&global_path);
-            has_root_rules = true;
-        }
-        let info_exclude = root.join(".git").join("info").join("exclude");
-        if info_exclude.exists() {
-            let _ = root_builder.add(&info_exclude);
-            has_root_rules = true;
-        }
+    loop {
+        let walk_generation = UNTRACKED_WALK_GENERATION
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        let (tx, rx) = mpsc::channel::<(WalkedPaths, Vec<RelativeUnixPathBuf>)>();
 
-        // Collect .gitignore paths from both clean tracked files and
-        // dirty (modified-but-tracked) files. A modified .gitignore
-        // lands in status_entries instead of ls_tree_hashes, but its
-        // on-disk patterns must still be respected. Only files literally
-        // named `.gitignore` count; git attaches no meaning to files that
-        // merely end in that suffix (e.g. `foo.gitignore`).
-        let mut gitignore_paths: Vec<&str> = ls_tree_hashes
-            .iter()
-            .map(|(p, _)| p.as_str())
-            .chain(
-                status_entries
-                    .iter()
-                    .filter(|e| !e.is_delete)
-                    .map(|e| e.path.as_str()),
-            )
-            .filter(|s| is_gitignore_file(s))
-            .collect();
-        gitignore_paths.sort_unstable();
-        gitignore_paths.dedup();
-
-        let (root_gitignores, nested_gitignores): (Vec<&str>, Vec<&str>) = gitignore_paths
-            .into_iter()
-            .partition(|s| *s == ".gitignore");
-
-        for s in root_gitignores {
-            // Root .gitignore goes into the root builder alongside
-            // global and info/exclude rules
-            let abs_path = root.join(s);
-            if abs_path.exists() {
-                let _ = root_builder.add(&abs_path);
-                has_root_rules = true;
-            }
-        }
-
-        // Nested .gitignore files each get their own matcher scoped to
-        // their containing directory. Building compiles globs, so spread
-        // it across threads.
-        let nested: Vec<(std::path::PathBuf, ignore::gitignore::Gitignore)> = nested_gitignores
-            .par_iter()
-            .filter_map(|s| {
-                let abs_path = root.join(s);
-                if !abs_path.exists() {
-                    return None;
-                }
-                let gi_dir = abs_path.parent()?;
-                let mut builder = ignore::gitignore::GitignoreBuilder::new(gi_dir);
-                let _ = builder.add(&abs_path);
-                let gi = builder.build().ok()?;
-                if gi.is_empty() {
-                    return None;
-                }
-                Some((gi_dir.to_path_buf(), gi))
-            })
-            .collect();
-        for (dir, gi) in nested {
-            matchers.insert(dir, std::sync::Arc::new(gi));
-        }
-
-        if has_root_rules
-            && let Ok(gi) = root_builder.build()
-            && !gi.is_empty()
-        {
-            matchers.insert(root.as_path().to_path_buf(), std::sync::Arc::new(gi));
-        }
-
-        matchers
-    };
-    let gitignore_matchers = std::sync::Arc::new(gitignore_matchers);
-    let walk_generation = UNTRACKED_WALK_GENERATION
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        .wrapping_add(1);
-    let (tx, rx) = mpsc::channel::<WalkedPaths>();
-
-    // Disable ALL per-directory probing. Gitignore rules are applied via
-    // filter_entry using the pre-built matcher above.
-    let walker = WalkBuilder::new(root.as_path())
-        .follow_links(false)
-        .git_ignore(false)
-        .git_exclude(false)
-        .require_git(false)
-        .ignore(false)
-        .parents(false)
-        .hidden(false)
-        .filter_entry({
-            let matchers = gitignore_matchers.clone();
-            let root = root.clone();
-            let scope = scope.clone();
-            move |entry| {
-                if entry.file_name() == ".git" {
-                    return false;
-                }
-                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-                let path = entry.path();
-
-                let rel_path = match path.strip_prefix(root.as_path()) {
-                    Ok(rel) => rel,
-                    Err(_) => return false,
-                };
-                let rel_path = path_to_git_path_bytes(rel_path);
-
-                let in_scope = if is_dir {
-                    scope.should_visit_dir_bytes(rel_path.as_ref())
-                } else {
-                    scope.should_consider_file_bytes(
-                        rel_path.as_ref(),
-                        entry.file_name() == ".gitignore",
-                    )
-                };
-                if !in_scope {
-                    return false;
-                }
-
-                // Only ancestor .gitignore files can affect this entry. Git
-                // never lets a directory's own .gitignore match the directory
-                // itself, so the applicable matcher chain is determined
-                // entirely by the entry's parent directory — which the walker
-                // hands us in readdir batches. Memoize the chain per thread,
-                // keyed on the parent dir, so the ancestor walk (and its
-                // HashMap probes) runs once per directory instead of once per
-                // entry.
-                if matchers.is_empty() {
-                    return true;
-                }
-                let parent = path.parent().unwrap_or(root.as_path());
-                let result = CHAIN_MEMO.with(|memo| {
-                    let mut memo = memo.borrow_mut();
-                    let (memo_generation, memo_dir, chain) = &mut *memo;
-                    if *memo_generation != walk_generation || memo_dir.as_path() != parent {
-                        *memo_generation = walk_generation;
-                        memo_dir.clear();
-                        memo_dir.push(parent);
-                        ancestor_matcher_chain(&matchers, root.as_path(), parent, chain);
+        // Disable ALL per-directory probing. Gitignore rules are applied via
+        // filter_entry using the pre-built matcher above.
+        let walker = WalkBuilder::new(root.as_path())
+            .follow_links(false)
+            .git_ignore(false)
+            .git_exclude(false)
+            .require_git(false)
+            .ignore(false)
+            .parents(false)
+            .hidden(false)
+            .filter_entry({
+                let snapshot = snapshot.clone();
+                let root = root.clone();
+                let scope = scope.clone();
+                move |entry| {
+                    if entry.file_name() == ".git" {
+                        return false;
                     }
-                    !is_ignored_by_matcher_chain(chain, path, is_dir)
-                });
+                    let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+                    let path = entry.path();
 
-                // A directory whose own .gitignore matches everything (e.g. a
-                // lone `*`) can be pruned outright when that matcher has no
-                // whitelist patterns: every child would match the same
-                // catch-all, and a whitelist in a deeper .gitignore can't
-                // rescue anything because the intermediate directory itself
-                // gets ignored (git cannot re-include under an excluded
-                // directory). This avoids pointlessly reading directories
-                // that contribute nothing.
-                result
-                    && !(is_dir
-                        && matchers.get(path).is_some_and(|own| {
-                            own.num_whitelists() == 0 && own.matched(path, true).is_ignore()
-                        }))
-            }
-        })
-        .threads(rayon::current_num_threads().min(8))
-        .build_parallel();
+                    let rel_path = match path.strip_prefix(root.as_path()) {
+                        Ok(rel) => rel,
+                        Err(_) => return false,
+                    };
+                    let rel_path = path_to_git_path_bytes(rel_path);
 
-    struct FlushOnDrop {
-        batch: WalkedPaths,
-        tx: mpsc::Sender<WalkedPaths>,
-    }
+                    let in_scope = if is_dir {
+                        scope.should_visit_dir_bytes(rel_path.as_ref())
+                    } else {
+                        scope.should_consider_file_bytes(
+                            rel_path.as_ref(),
+                            entry.file_name() == ".gitignore",
+                        )
+                    };
+                    if !in_scope {
+                        return false;
+                    }
 
-    impl Drop for FlushOnDrop {
-        fn drop(&mut self) {
-            if !self.batch.is_empty() {
-                let batch = WalkedPaths {
-                    paths: std::mem::take(&mut self.batch.paths),
-                    symlink_paths: std::mem::take(&mut self.batch.symlink_paths),
-                    unsupported_paths: std::mem::take(&mut self.batch.unsupported_paths),
-                };
-                let _ = self.tx.send(batch);
+                    // Git still reads rules from `.gitignore` files even when
+                    // `.gitignore` itself matches an exclude pattern (such as
+                    // `core.excludesFile`), so never prune a `.gitignore` file
+                    // before the walker can discover and load it. Whether the
+                    // `.gitignore` file itself is reported as untracked is
+                    // decided against the final snapshot below.
+                    if !is_dir && entry.file_name() == ".gitignore" {
+                        return true;
+                    }
+
+                    // Only ancestor .gitignore files can affect this entry. Git
+                    // never lets a directory's own .gitignore match the directory
+                    // itself, so the applicable matcher chain is determined
+                    // entirely by the entry's parent directory — which the walker
+                    // hands us in readdir batches. Memoize the chain per thread,
+                    // keyed on the parent dir, so the ancestor walk (and its
+                    // HashMap probes) runs once per directory instead of once per
+                    // entry.
+                    if snapshot.is_empty() {
+                        return true;
+                    }
+                    let parent = path.parent().unwrap_or(root.as_path());
+                    let result = CHAIN_MEMO.with(|memo| {
+                        let mut memo = memo.borrow_mut();
+                        let (memo_generation, memo_dir, chain) = &mut *memo;
+                        if *memo_generation != walk_generation || memo_dir.as_path() != parent {
+                            *memo_generation = walk_generation;
+                            memo_dir.clear();
+                            memo_dir.push(parent);
+                            snapshot.ancestor_chain(parent, chain);
+                        }
+                        !snapshot.is_ignored(chain, path, is_dir)
+                    });
+
+                    // A directory whose own .gitignore matches everything (e.g. a
+                    // lone `*`) can be pruned outright when that matcher has no
+                    // whitelist patterns: every child would match the same
+                    // catch-all, and a whitelist in a deeper .gitignore can't
+                    // rescue anything because the intermediate directory itself
+                    // gets ignored (git cannot re-include under an excluded
+                    // directory). This avoids pointlessly reading directories
+                    // that contribute nothing.
+                    result
+                        && !(is_dir
+                            && snapshot.matcher_for_dir(path).is_some_and(|own| {
+                                own.num_whitelists() == 0 && own.matched(path, true).is_ignore()
+                            }))
+                }
+            })
+            .threads(rayon::current_num_threads().min(8))
+            .build_parallel();
+
+        struct FlushOnDrop {
+            batch: WalkedPaths,
+            discovered_gitignores: Vec<RelativeUnixPathBuf>,
+            tx: mpsc::Sender<(WalkedPaths, Vec<RelativeUnixPathBuf>)>,
+        }
+
+        impl Drop for FlushOnDrop {
+            fn drop(&mut self) {
+                if !self.batch.is_empty() || !self.discovered_gitignores.is_empty() {
+                    let batch = WalkedPaths {
+                        paths: std::mem::take(&mut self.batch.paths),
+                        symlink_paths: std::mem::take(&mut self.batch.symlink_paths),
+                        unsupported_paths: std::mem::take(&mut self.batch.unsupported_paths),
+                    };
+                    let gitignores = std::mem::take(&mut self.discovered_gitignores);
+                    let _ = self.tx.send((batch, gitignores));
+                }
             }
         }
-    }
 
-    walker.run(|| {
-        let root = root.clone();
-        let mut guard = FlushOnDrop {
-            batch: WalkedPaths::new(),
-            tx: tx.clone(),
-        };
-
-        Box::new(move |entry| {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => return ignore::WalkState::Continue,
+        walker.run(|| {
+            let root = root.clone();
+            let mut guard = FlushOnDrop {
+                batch: WalkedPaths::new(),
+                discovered_gitignores: Vec::new(),
+                tx: tx.clone(),
             };
 
-            // Regular files feed per-package hashing. Symlinks are trackable
-            // by git and so count as untracked working-tree state, but are
-            // collected separately so hashing never sees them. Everything
-            // else (directories, sockets, FIFOs, device nodes) is skipped.
-            let file_type = entry.file_type();
-            let is_file = file_type.as_ref().is_some_and(|ft| ft.is_file());
-            let is_symlink = file_type.is_some_and(|ft| ft.is_symlink());
-            if !is_file && !is_symlink {
-                return ignore::WalkState::Continue;
-            }
+            Box::new(move |entry| {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(_) => return ignore::WalkState::Continue,
+                };
 
-            let abs_path = entry.into_path();
-            let rel_path = match abs_path.strip_prefix(root.as_path()) {
-                Ok(rel) => rel,
-                Err(_) => return ignore::WalkState::Continue,
-            };
-
-            let path = match parse_path(rel_path, "working tree path") {
-                Ok(Ok(path)) => path,
-                Ok(Err(path)) => {
-                    guard.batch.unsupported_paths.push(path);
+                // Regular files feed per-package hashing. Symlinks are trackable
+                // by git and so count as untracked working-tree state, but are
+                // collected separately so hashing never sees them. Everything
+                // else (directories, sockets, FIFOs, device nodes) is skipped.
+                let file_type = entry.file_type();
+                let is_file = file_type.as_ref().is_some_and(|ft| ft.is_file());
+                let is_symlink = file_type.is_some_and(|ft| ft.is_symlink());
+                if !is_file && !is_symlink {
                     return ignore::WalkState::Continue;
                 }
-                Err(_) => return ignore::WalkState::Continue,
-            };
 
-            let unix_str = path.as_str();
-            let in_ls_tree = ls_tree_hashes
-                .binary_search_by(|(p, _)| p.as_str().cmp(unix_str))
-                .is_ok();
-            let in_status = status_entries
-                .binary_search_by(|e| e.path.as_str().cmp(unix_str))
-                .is_ok();
+                let abs_path = entry.into_path();
+                let rel_path = match abs_path.strip_prefix(root.as_path()) {
+                    Ok(rel) => rel,
+                    Err(_) => return ignore::WalkState::Continue,
+                };
 
-            if !in_ls_tree && !in_status {
-                if is_file {
-                    guard.batch.paths.push(path);
-                } else {
-                    guard.batch.symlink_paths.push(path);
+                let path = match parse_path(rel_path, "working tree path") {
+                    Ok(Ok(path)) => path,
+                    Ok(Err(path)) => {
+                        guard.batch.unsupported_paths.push(path);
+                        return ignore::WalkState::Continue;
+                    }
+                    Err(_) => return ignore::WalkState::Continue,
+                };
+
+                let unix_str = path.as_str();
+                let in_ls_tree = ls_tree_hashes
+                    .binary_search_by(|(p, _)| p.as_str().cmp(unix_str))
+                    .is_ok();
+                let in_status = status_entries
+                    .binary_search_by(|e| e.path.as_str().cmp(unix_str))
+                    .is_ok();
+
+                if !in_ls_tree && !in_status {
+                    if is_file {
+                        if is_gitignore_file(unix_str) {
+                            guard.discovered_gitignores.push(path.clone());
+                        }
+                        guard.batch.paths.push(path);
+                    } else {
+                        guard.batch.symlink_paths.push(path);
+                    }
                 }
-            }
 
-            ignore::WalkState::Continue
-        })
-    });
-    drop(tx);
+                ignore::WalkState::Continue
+            })
+        });
+        drop(tx);
 
-    let mut untracked = WalkedPaths::new();
-    for batch in rx.iter() {
-        untracked.paths.extend(batch.paths);
-        untracked.symlink_paths.extend(batch.symlink_paths);
-        untracked.unsupported_paths.extend(batch.unsupported_paths);
-    }
-
-    // Post-filter: check for untracked .gitignore files that we couldn't
-    // know about during the walk. If any exist, build per-directory matchers
-    // from them and remove files that should be ignored.
-    let untracked_gitignores: Vec<&RelativeUnixPathBuf> = untracked
-        .paths
-        .iter()
-        .filter(|p| is_gitignore_file(p.as_str()))
-        .collect();
-
-    if !untracked_gitignores.is_empty() {
-        let mut extra_matchers: HashMap<std::path::PathBuf, ignore::gitignore::Gitignore> =
-            HashMap::new();
-        for gi_path in &untracked_gitignores {
-            let abs = root.join(gi_path.as_str());
-            let gi_dir = abs.parent().unwrap_or(root.as_path());
-            let mut builder = ignore::gitignore::GitignoreBuilder::new(gi_dir);
-            let _ = builder.add(&abs);
-            if let Ok(gi) = builder.build()
-                && !gi.is_empty()
-            {
-                extra_matchers.insert(gi_dir.to_path_buf(), gi);
-            }
+        let mut untracked = WalkedPaths::new();
+        let mut discovered_gitignores = Vec::new();
+        for (batch, gitignores) in rx.iter() {
+            untracked.paths.extend(batch.paths);
+            untracked.symlink_paths.extend(batch.symlink_paths);
+            untracked.unsupported_paths.extend(batch.unsupported_paths);
+            discovered_gitignores.extend(gitignores);
         }
-        if !extra_matchers.is_empty() {
-            let not_ignored = |p: &RelativeUnixPathBuf| {
-                if is_gitignore_file(p.as_str()) {
-                    return true;
-                }
-                let abs = root.join(p.as_str());
-                !is_ignored_by_indexed_gitignore_matchers(
-                    &extra_matchers,
-                    root.as_path(),
-                    &abs,
-                    false,
-                )
-            };
-            untracked.paths.retain(not_ignored);
-            untracked.symlink_paths.retain(not_ignored);
-        }
-    }
 
-    Ok(untracked)
+        // Check for untracked `.gitignore` files discovered during the walk.
+        // If any newly discovered `.gitignore` contains negation (`!`) rules,
+        // it may un-ignore files or directories that `info/exclude`,
+        // `core.excludesFile`, or a parent `.gitignore` pruned on this pass;
+        // add it to the snapshot and re-walk so those negations take precedence.
+        // Otherwise, filter the collected paths in place with the updated
+        // snapshot.
+        let new_gitignores: Vec<RelativeUnixPathBuf> = discovered_gitignores
+            .into_iter()
+            .filter(|p| !seen_untracked_gitignores.contains(p))
+            .collect();
+
+        if new_gitignores.is_empty() {
+            // `.gitignore` files bypassed `filter_entry` so their rules could
+            // be discovered; drop any `.gitignore` that is itself ignored.
+            untracked.paths.retain(|p| {
+                !is_gitignore_file(p.as_str())
+                    || !snapshot.is_ignored_path(&root.join(p.as_str()), false)
+            });
+            return Ok(untracked);
+        }
+
+        let new_gitignore_strs: Vec<&str> = new_gitignores.iter().map(|p| p.as_str()).collect();
+        let has_whitelists =
+            std::sync::Arc::make_mut(&mut snapshot).add_gitignores(&new_gitignore_strs);
+        seen_untracked_gitignores.extend(new_gitignores);
+
+        if has_whitelists {
+            continue;
+        }
+
+        let not_ignored = |p: &RelativeUnixPathBuf| {
+            let abs = root.join(p.as_str());
+            !snapshot.is_ignored_path(&abs, false)
+        };
+        untracked.paths.retain(not_ignored);
+        untracked.symlink_paths.retain(not_ignored);
+        return Ok(untracked);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1404,56 +1010,7 @@ thread_local! {
     )> = const { std::cell::RefCell::new((0, std::path::PathBuf::new(), Vec::new())) };
 }
 
-/// Collect the gitignore matchers applicable to entries of `dir`, ordered
-/// deepest-first, into `chain` (cleared first).
-fn ancestor_matcher_chain(
-    matchers: &std::collections::HashMap<
-        std::path::PathBuf,
-        std::sync::Arc<ignore::gitignore::Gitignore>,
-    >,
-    root: &std::path::Path,
-    dir: &std::path::Path,
-    chain: &mut Vec<std::sync::Arc<ignore::gitignore::Gitignore>>,
-) {
-    chain.clear();
-    let mut cur = dir;
-    loop {
-        if let Some(matcher) = matchers.get(cur) {
-            chain.push(matcher.clone());
-        }
-        if cur == root {
-            break;
-        }
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        cur = parent;
-    }
-}
-
-/// Apply git's precedence rules to a chain of ancestor matchers ordered
-/// deepest-first: the first matcher with a verdict for `path` wins, so a
-/// whitelist in a nested .gitignore overrides an ignore rule in a parent.
-///
-/// Checking only `path` itself (not its parents) is sound here because the
-/// walker prunes ignored directories: every ancestor of a visited entry has
-/// already been ruled non-ignored, mirroring git's rule that files under an
-/// excluded directory cannot be re-included.
-fn is_ignored_by_matcher_chain(
-    chain: &[std::sync::Arc<ignore::gitignore::Gitignore>],
-    path: &std::path::Path,
-    is_dir: bool,
-) -> bool {
-    for matcher in chain {
-        match matcher.matched(path, is_dir) {
-            ignore::Match::None => continue,
-            ignore::Match::Ignore(_) => return true,
-            ignore::Match::Whitelist(_) => return false,
-        }
-    }
-    false
-}
-
+#[cfg(test)]
 fn is_ignored_by_indexed_gitignore_matchers(
     matchers: &std::collections::HashMap<std::path::PathBuf, ignore::gitignore::Gitignore>,
     root: &std::path::Path,
@@ -1498,7 +1055,7 @@ fn parent_path_bytes(path: &[u8]) -> &[u8] {
 /// Whether the clean-tree proof from [`RepoGitIndex::tracked_diff_clean_root`]
 /// additionally depends on git's eol conversion being inert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EolSensitivity {
+pub(crate) enum EolSensitivity {
     /// The proof holds under any git config.
     ConfigIndependent,
     /// The proof requires `core.autocrlf` to be unset/false and no attribute
@@ -1768,10 +1325,7 @@ fn verify_candidate(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::{BTreeMap, HashMap},
-        sync::OnceLock,
-    };
+    use std::collections::{BTreeMap, HashMap};
 
     use tempfile::TempDir;
     use turbopath::{AbsoluteSystemPathBuf, RelativeUnixPathBuf};
@@ -1813,15 +1367,6 @@ mod tests {
         }
     }
 
-    fn make_unpopulated_index(
-        ls_tree: Vec<(&str, &str)>,
-        status: Vec<(&str, bool)>,
-    ) -> RepoGitIndex {
-        let mut index = make_index(ls_tree, status);
-        index.untracked_entries_populated = false;
-        index
-    }
-
     fn write_file(root: &std::path::Path, rel_path: &str, contents: &str) {
         let full_path = root.join(rel_path);
         std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
@@ -1830,15 +1375,7 @@ mod tests {
 
     fn test_git_repo(root: &std::path::Path) -> GitRepo {
         let root = AbsoluteSystemPathBuf::try_from(root).unwrap();
-        GitRepo {
-            root: root.clone(),
-            bin: root,
-            attrs: OnceLock::new(),
-            github_actions_remote_base_ref_fallback: false,
-            file_hash_mode: crate::FileHashMode::ContentOnly,
-            slowest_files: None,
-            change_prefetch: Default::default(),
-        }
+        GitRepo::with_bin_and_root(GitRepo::find_bin().unwrap(), root)
     }
 
     fn git(root: &std::path::Path, args: &[&str]) {
@@ -2202,35 +1739,6 @@ mod tests {
     }
 
     #[test]
-    fn test_walk_candidate_files_respects_prefixes_gitignore_and_empty_dirs() {
-        let tempdir = TempDir::new().unwrap();
-        let root = tempdir.path();
-
-        write_file(root, ".gitignore", "*.log\nnode_modules/\n");
-        write_file(root, "packages/ui/.gitignore", "output/\n");
-        write_file(root, "packages/ui/src/button.tsx", "button");
-        write_file(root, "packages/ui/output/bundle.js", "ignored ui output");
-        write_file(root, "apps/web/output/bundle.js", "web output");
-        write_file(root, "apps/web/debug.log", "ignored log");
-        write_file(root, "packages/core/index.ts", "outside prefix");
-        std::fs::create_dir_all(root.join("packages/ui/empty")).unwrap();
-
-        let prefixes = [path("packages/ui"), path("apps/web")];
-        let mut candidates = walk_candidate_files(root, Some(&prefixes)).unwrap();
-        candidates.sort();
-
-        assert_eq!(
-            candidates,
-            vec![
-                path(".gitignore"),
-                path("apps/web/output/bundle.js"),
-                path("packages/ui/.gitignore"),
-                path("packages/ui/src/button.tsx"),
-            ]
-        );
-    }
-
-    #[test]
     fn test_find_untracked_files_uses_dirty_gitignore_status_entries() {
         let tempdir = TempDir::new().unwrap();
         let root = tempdir.path();
@@ -2382,6 +1890,259 @@ mod tests {
             untracked,
             vec![path("pkg/Node.gitignore"), path("pkg/debug.log")]
         );
+    }
+
+    /// A custom `core.excludesFile` is reported by git and must be honored, as
+    /// `RepositoryIgnore` already does. The previous code read only the ignore
+    /// crate's default XDG path, so a repository pinning an excludes file
+    /// anywhere else silently dropped it.
+    #[test]
+    fn test_find_untracked_files_uses_core_excludes_file() {
+        let tempdir = TempDir::new().unwrap();
+        let root = tempdir.path();
+        git(root, &["init"]);
+        let repo = test_git_repo(root);
+
+        write_file(root, "global-excludes", "generated.js\n");
+        let excludes = root.join("global-excludes");
+        git(
+            root,
+            &[
+                "config",
+                "--local",
+                "core.excludesFile",
+                excludes.to_str().unwrap(),
+            ],
+        );
+
+        write_file(root, "lib/generated.js", "ignored by global excludes");
+        write_file(root, "lib/kept.js", "untracked, kept");
+
+        let index = make_index(vec![("global-excludes", "bbb")], vec![]);
+
+        let mut untracked =
+            find_untracked_files(&repo, &index.ls_tree_hashes, &index.status_entries, None)
+                .unwrap()
+                .paths;
+        untracked.sort();
+
+        assert_eq!(untracked, vec![path("lib/kept.js")]);
+    }
+
+    /// An untracked `.gitignore` with a negation rule must rescue files that
+    /// `core.excludesFile` would otherwise prune during the first walk pass,
+    /// in both full and scoped walks.
+    #[test]
+    fn test_untracked_gitignore_negation_overrides_core_excludes_file() {
+        let tempdir = TempDir::new().unwrap();
+        let root = tempdir.path();
+        let external = TempDir::new().unwrap();
+        git(root, &["init"]);
+        let repo = test_git_repo(root);
+
+        let excludes = external.path().join("excludes");
+        std::fs::write(&excludes, "*.js\n").unwrap();
+        git(
+            root,
+            &[
+                "config",
+                "--local",
+                "core.excludesFile",
+                excludes.to_str().unwrap(),
+            ],
+        );
+
+        write_file(root, ".gitignore", "!keep.js\n");
+        write_file(root, "keep.js", "rescued by untracked root .gitignore");
+        write_file(root, "drop.js", "ignored by external excludes");
+        write_file(root, "pkg/keep.js", "rescued inside scoped package");
+        write_file(root, "pkg/drop.js", "ignored inside scoped package");
+
+        let index = make_index(vec![], vec![]);
+
+        let mut full =
+            find_untracked_files(&repo, &index.ls_tree_hashes, &index.status_entries, None)
+                .unwrap()
+                .paths;
+        full.sort();
+        assert_eq!(
+            full,
+            vec![path(".gitignore"), path("keep.js"), path("pkg/keep.js")]
+        );
+
+        let prefixes = [path("pkg")];
+        let mut scoped = find_untracked_files(
+            &repo,
+            &index.ls_tree_hashes,
+            &index.status_entries,
+            Some(&prefixes),
+        )
+        .unwrap()
+        .paths;
+        scoped.sort();
+        assert_eq!(scoped, vec![path(".gitignore"), path("pkg/keep.js")]);
+    }
+
+    /// Post-filtering with a newly discovered untracked `.gitignore` that has
+    /// no negations must still check ancestor directories (e.g. `dist/`).
+    #[test]
+    fn test_untracked_gitignore_directory_rule_prunes_descendants_on_post_filter() {
+        let tempdir = TempDir::new().unwrap();
+        let root = tempdir.path();
+        git(root, &["init"]);
+        let repo = test_git_repo(root);
+
+        write_file(root, "packages/new/.gitignore", "dist/\n");
+        write_file(root, "packages/new/dist/output.js", "ignored build output");
+        write_file(
+            root,
+            "packages/new/dist/nested/bundle.js",
+            "ignored nested output",
+        );
+        write_file(root, "packages/new/src/index.js", "tracked source");
+
+        let index = make_index(vec![], vec![]);
+
+        let mut full =
+            find_untracked_files(&repo, &index.ls_tree_hashes, &index.status_entries, None)
+                .unwrap()
+                .paths;
+        full.sort();
+        assert_eq!(
+            full,
+            vec![
+                path("packages/new/.gitignore"),
+                path("packages/new/src/index.js"),
+            ]
+        );
+
+        let prefixes = [path("packages/new")];
+        let mut scoped = find_untracked_files(
+            &repo,
+            &index.ls_tree_hashes,
+            &index.status_entries,
+            Some(&prefixes),
+        )
+        .unwrap()
+        .paths;
+        scoped.sort();
+        assert_eq!(
+            scoped,
+            vec![
+                path("packages/new/.gitignore"),
+                path("packages/new/src/index.js"),
+            ]
+        );
+    }
+
+    /// Even when `core.excludesFile` ignores `.gitignore` itself, Git still
+    /// loads rules from an untracked `.gitignore` while excluding the
+    /// `.gitignore` file itself from untracked output.
+    #[test]
+    fn test_ignored_untracked_gitignore_still_applies_its_rules() {
+        let tempdir = TempDir::new().unwrap();
+        let root = tempdir.path();
+        let external = TempDir::new().unwrap();
+        git(root, &["init"]);
+        let repo = test_git_repo(root);
+
+        let excludes = external.path().join("excludes");
+        std::fs::write(&excludes, ".gitignore\n").unwrap();
+        git(
+            root,
+            &[
+                "config",
+                "--local",
+                "core.excludesFile",
+                excludes.to_str().unwrap(),
+            ],
+        );
+
+        write_file(root, ".gitignore", "node_modules/\n");
+        write_file(root, "node_modules/dependency.js", "ignored by .gitignore");
+        write_file(root, "src/app.js", "untracked source");
+
+        let index = make_index(vec![], vec![]);
+
+        let mut untracked =
+            find_untracked_files(&repo, &index.ls_tree_hashes, &index.status_entries, None)
+                .unwrap()
+                .paths;
+        untracked.sort();
+        assert_eq!(untracked, vec![path("src/app.js")]);
+    }
+
+    /// `info/exclude` is located by asking git and its rules are applied to the
+    /// untracked walk.
+    #[test]
+    fn test_find_untracked_files_uses_info_exclude() {
+        let tempdir = TempDir::new().unwrap();
+        let root = tempdir.path();
+        git(root, &["init"]);
+        let repo = test_git_repo(root);
+
+        write_file(root, ".git/info/exclude", "secret.txt\n");
+        write_file(root, "secret.txt", "ignored by info/exclude");
+        write_file(root, "visible.txt", "untracked");
+
+        let index = make_index(vec![], vec![]);
+
+        let mut untracked =
+            find_untracked_files(&repo, &index.ls_tree_hashes, &index.status_entries, None)
+                .unwrap()
+                .paths;
+        untracked.sort();
+
+        assert_eq!(untracked, vec![path("visible.txt")]);
+    }
+
+    /// In a linked worktree `.git` is a file pointing at the common git
+    /// directory, so a hardcoded `.git/info/exclude` names nothing. Asking git
+    /// for `--git-path info/exclude` resolves the common directory, and its
+    /// rules must apply to the worktree.
+    #[test]
+    fn test_find_untracked_files_reads_info_exclude_from_linked_worktree() {
+        let tempdir = TempDir::new().unwrap();
+        let main = tempdir.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init"]);
+        git(&main, &["config", "--local", "user.name", "test"]);
+        git(
+            &main,
+            &["config", "--local", "user.email", "test@example.com"],
+        );
+        write_file(&main, "tracked.txt", "tracked\n");
+        git(&main, &["add", "tracked.txt"]);
+        git(&main, &["commit", "-q", "-m", "init"]);
+
+        let linked = tempdir.path().join("linked");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                linked.to_str().unwrap(),
+            ],
+        );
+
+        // info/exclude lives in the common git directory, not the worktree.
+        write_file(&main, ".git/info/exclude", "secret.txt\n");
+        write_file(&linked, "secret.txt", "ignored by info/exclude");
+        write_file(&linked, "visible.txt", "untracked");
+
+        let repo = test_git_repo(&linked);
+        let index = make_index(vec![("tracked.txt", "aaa")], vec![]);
+
+        let mut untracked =
+            find_untracked_files(&repo, &index.ls_tree_hashes, &index.status_entries, None)
+                .unwrap()
+                .paths;
+        untracked.sort();
+
+        assert_eq!(untracked, vec![path("visible.txt")]);
     }
 
     #[test]
@@ -2618,49 +2379,6 @@ mod tests {
                 path("pkg/untracked.ts"),
             ]
         );
-    }
-
-    #[test]
-    fn test_populate_untracked_from_candidates_filters_known_paths_and_is_idempotent() {
-        let mut index = make_unpopulated_index(
-            vec![
-                ("pkg/clean.ts", "aaa"),
-                ("pkg/deleted.ts", "bbb"),
-                ("pkg/sub/clean.ts", "ccc"),
-            ],
-            vec![
-                ("other/dirty.ts", false),
-                ("pkg/deleted.ts", true),
-                ("pkg/dirty.ts", false),
-            ],
-        );
-
-        index.populate_untracked_from_candidates(vec![
-            path("pkg/new-b.ts"),
-            path("pkg/clean.ts"),
-            path("pkg/dirty.ts"),
-            path("pkg/deleted.ts"),
-            path("pkg/new-a.ts"),
-            path("other/new.ts"),
-        ]);
-
-        let (hashes, to_hash) = index.get_package_hashes(&path("pkg")).unwrap();
-        assert_eq!(hashes.len(), 2);
-        assert!(hashes.contains_key(&path("clean.ts")));
-        assert!(hashes.contains_key(&path("sub/clean.ts")));
-        assert!(!hashes.contains_key(&path("deleted.ts")));
-        assert_eq!(
-            to_hash,
-            vec![
-                path("pkg/dirty.ts"),
-                path("pkg/new-a.ts"),
-                path("pkg/new-b.ts"),
-            ]
-        );
-
-        index.populate_untracked_from_candidates(vec![path("pkg/new-c.ts")]);
-        let (_, to_hash_after_second_populate) = index.get_package_hashes(&path("pkg")).unwrap();
-        assert_eq!(to_hash_after_second_populate, to_hash);
     }
 }
 

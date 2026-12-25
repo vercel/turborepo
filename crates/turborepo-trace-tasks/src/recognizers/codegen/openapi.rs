@@ -10,8 +10,7 @@
 //! | `swagger-typescript-api [generate] -p spec -o dir [-n name] [--modular] [-t tpl]` | spec, templates | `<dir>/<name>` (default `Api.ts`), or `<dir>` with `--modular` |
 //! | `openapi --input spec --output dir` (openapi-typescript-codegen) | spec | `<dir>` |
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use super::{

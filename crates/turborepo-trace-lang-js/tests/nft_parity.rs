@@ -29,7 +29,6 @@
 
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-
 mod nft_parity {
     pub mod cases;
     pub mod lang;
@@ -53,21 +52,12 @@ use serde_json::json;
 use turborepo_trace_core::{Target, Trace, Tracer, os::symlink};
 use turborepo_trace_lang_js::JsLanguage;
 
-const WORKSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
-
 /// Stands for "some platform prebuild was emitted" in the node-gyp cases.
 const PREBUILD_SENTINEL: &str = "<any prebuilds/**/*.node>";
 
+#[allow(clippy::disallowed_methods)]
 fn env_flag(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
-}
-
-fn target_dir() -> PathBuf {
-    let ws = PathBuf::from(WORKSPACE);
-    match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(t) => ws.join(t),
-        None => ws.join("target"),
-    }
 }
 
 /// Recursively copies `from` to `to`, recreating symlinks as symlinks.
@@ -248,9 +238,15 @@ fn missing_packages(case: &Case, root: &Path) -> Vec<String> {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn nft_parity() {
-    let fixtures = PathBuf::from(WORKSPACE).join("crates/turborepo-trace-testkit/fixtures/js/nft");
-    let out = target_dir().join("nft-parity");
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../turborepo-trace-testkit/fixtures/js/nft");
+    // Cargo resolves the target directory, including custom target-dir settings.
+    let out = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .parent()
+        .expect("Cargo's target/tmp has a parent")
+        .join("nft-parity");
     let root = std::env::var_os("NFT_PARITY_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| out.join("root"));

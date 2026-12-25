@@ -1,5 +1,7 @@
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
-import type { DependencyGroups, PackageJson } from "@turbo/utils";
+import type { DependencyGroups, PackageJson } from "@turbo/utils/types";
+import * as logger from "@turbo/utils/logger";
+import { readVltConfigFile } from "@turbo/utils/vlt";
 import fs from "fs-extra";
 import { gatherAddRequirements } from "../src/utils/gather-add-requirements";
 import { generate as copyGenerate } from "../src/generators/copy";
@@ -20,16 +22,21 @@ jest.mock("fs-extra", () => ({
   }
 }));
 
-jest.mock("@turbo/utils", () => ({
-  logger: {
-    log: jest.fn(),
-    warn: jest.fn(),
-    dimmed: jest.fn(),
-    error: jest.fn(),
-    turboLoader: jest.fn(() => ({ start: jest.fn(), stop: jest.fn() })),
-    turboGradient: jest.fn((s: string) => s)
-  },
+jest.mock("@turbo/utils/logger", () => ({
+  log: jest.fn(),
+  warn: jest.fn(),
+  dimmed: jest.fn(),
+  error: jest.fn(),
+  turboLoader: jest.fn(() => ({ start: jest.fn(), stop: jest.fn() })),
+  turboGradient: jest.fn((s: string) => s)
+}));
+
+jest.mock("@turbo/utils/create-project", () => ({
   createProject: jest.fn()
+}));
+
+jest.mock("@turbo/utils/vlt", () => ({
+  readVltConfigFile: jest.fn()
 }));
 
 jest.mock("picocolors", () => ({
@@ -40,6 +47,7 @@ jest.mock("picocolors", () => ({
 jest.mock("../src/utils/gather-add-requirements");
 
 const mockedGather = jest.mocked(gatherAddRequirements);
+const mockedReadVltConfigFile = jest.mocked(readVltConfigFile);
 
 // fs-extra has overloaded method signatures that jest.mocked can't resolve,
 // so we cast the individual methods we need.
@@ -47,6 +55,8 @@ const mockedReadJSON = fs.readJSON as unknown as MockFn;
 const mockedWriteJSON = fs.writeJSON as unknown as MockFn;
 const mockedCopy = fs.copy as unknown as MockFn;
 const mockedWriteFileSync = fs.writeFileSync as unknown as MockFn;
+const mockedExistsSync = fs.existsSync as unknown as MockFn;
+const mockedRm = fs.rm as unknown as MockFn;
 
 function stubProject(): Parameters<typeof copyGenerate>[0]["project"] {
   return {} as Parameters<typeof copyGenerate>[0]["project"];
@@ -209,6 +219,87 @@ describe("copy generator — dependency merging", () => {
 
     const written = mockedWriteJSON.mock.calls[0]![1] as PackageJson;
     expect(written.dependencies?.["@repo/ui"]).toBe("workspace:*");
+  });
+});
+
+describe("copy generator — external workspace root detection", () => {
+  const files = new Map<string, unknown>();
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    files.clear();
+    files.set("/tmp/new-pkg/package.json", {
+      name: "example",
+      version: "1.0.0"
+    });
+    mockedExistsSync.mockImplementation((file) => files.has(file as string));
+    mockedReadJSON.mockImplementation((file) =>
+      Promise.resolve(structuredClone(files.get(file as string)))
+    );
+    mockedReadVltConfigFile.mockImplementation((file) =>
+      structuredClone(files.get(file))
+    );
+    mockedWriteJSON.mockResolvedValue(undefined);
+    mockedRm.mockResolvedValue(undefined);
+    mockedGather.mockResolvedValue({
+      type: "package",
+      name: "new-pkg",
+      location: { absolute: "/tmp/new-pkg", relative: "packages/new-pkg" },
+      source: undefined,
+      dependencies: {
+        dependencies: {},
+        devDependencies: {},
+        peerDependencies: {},
+        optionalDependencies: {}
+      }
+    });
+  });
+
+  const generateFromExample = () =>
+    copyGenerate({
+      project: stubProject(),
+      opts: stubOpts({
+        copy: {
+          type: "external",
+          source: "https://github.com/vercel/turborepo/tree/main/examples/basic"
+        }
+      })
+    });
+
+  it.each([
+    { format: "a glob", workspaces: "packages/*" },
+    { format: "a list of globs", workspaces: ["apps/*", "packages/*"] },
+    { format: "named groups", workspaces: { apps: "apps/*" } }
+  ])(
+    "rolls back when vlt.json declares workspaces as $format",
+    async ({ workspaces }) => {
+      files.set("/tmp/new-pkg/vlt.json", { workspaces });
+
+      await generateFromExample();
+
+      expect(logger.error).toHaveBeenCalledWith(
+        "New workspace root detected - unexpected 'workspaces' field in vlt.json"
+      );
+      expect(mockedRm).toHaveBeenCalledWith("/tmp/new-pkg", {
+        recursive: true,
+        force: true
+      });
+      expect(mockedWriteJSON).not.toHaveBeenCalled();
+    }
+  );
+
+  it("keeps a vlt.json that does not declare workspaces", async () => {
+    files.set("/tmp/new-pkg/vlt.json", {
+      registries: { custom: "https://registry.example.com" }
+    });
+
+    await generateFromExample();
+
+    expect(logger.error).not.toHaveBeenCalled();
+    expect(mockedRm).not.toHaveBeenCalled();
+    expect(mockedWriteJSON).toHaveBeenCalledTimes(1);
+    const written = mockedWriteJSON.mock.calls[0]![1] as PackageJson;
+    expect(written.name).toBe("new-pkg");
   });
 });
 

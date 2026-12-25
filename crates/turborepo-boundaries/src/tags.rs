@@ -9,9 +9,8 @@ use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::{PackageName, PackageNode};
 
 use crate::{
-    BoundariesContext, BoundariesDiagnostic, Error, PackageGraphProvider, SecondaryDiagnostic,
-    TurboJsonProvider,
-    config::{Permissions, Rule},
+    BoundariesContext, BoundariesDiagnostic, Error, PackageGraphProvider, Permissions, Rule,
+    SecondaryDiagnostic, TurboJsonProvider,
 };
 
 pub type ProcessedRulesMap = HashMap<String, ProcessedRule>;
@@ -55,11 +54,20 @@ impl From<Permissions> for ProcessedPermissions {
     }
 }
 
+fn package_names<'a>(
+    graph: &'a impl PackageGraphProvider,
+    package: &'a PackageName,
+) -> impl Iterator<Item = &'a str> {
+    let identity = package.as_str();
+    let manifest = graph.javascript_name(package);
+    std::iter::once(identity).chain((manifest != identity).then_some(manifest))
+}
+
 /// Loops through the tags of a package that is related to `package_name`
 /// (i.e. either a dependency or a dependent) and checks if the tag is
 /// allowed or denied by the rules in `allow_list` and `deny_list`.
 fn validate_relation<G, T>(
-    _ctx: &BoundariesContext<'_, G, T>,
+    ctx: &BoundariesContext<'_, G, T>,
     package_name: &PackageName,
     package_name_source: Option<&Spanned<()>>,
     relation_package_name: &PackageName,
@@ -75,11 +83,13 @@ where
     // the package name, then we have a tag in the allow list
     // Likewise, if the allow list is empty, then we vacuously have a tag in the
     // allow list
-    let mut has_tag_in_allowlist =
-        allow_list.is_none_or(|allow_list| allow_list.contains(relation_package_name.as_str()));
+    let matching_name = |list: &Spanned<HashSet<String>>| {
+        package_names(ctx.pkg_dep_graph, relation_package_name).find(|name| list.contains(*name))
+    };
+    let mut has_tag_in_allowlist = allow_list.is_none_or(|list| matching_name(list).is_some());
     let tags_span = tags.map(|tags| tags.to(())).unwrap_or_default();
     if let Some(deny_list) = deny_list
-        && deny_list.contains(relation_package_name.as_str())
+        && let Some(name) = matching_name(deny_list)
     {
         let (span, text) = package_name_source
             .map(|name| name.span_and_text("package.json"))
@@ -94,7 +104,7 @@ where
         return Ok(Some(BoundariesDiagnostic::DeniedTag {
             source_package_name: package_name.clone(),
             package_name: relation_package_name.clone(),
-            tag: relation_package_name.to_string(),
+            tag: name.to_string(),
             span,
             text,
             secondary: [SecondaryDiagnostic::Denylist {
@@ -241,11 +251,13 @@ where
 }
 
 fn check_if_package_name_is_tag(
+    graph: &impl PackageGraphProvider,
     tags_rules: &ProcessedRulesMap,
     pkg: &PackageNode,
     package_name_source: Option<&Spanned<()>>,
 ) -> Option<BoundariesDiagnostic> {
-    let rule = tags_rules.get(pkg.as_package_name().as_str())?;
+    let (tag, rule) = package_names(graph, pkg.as_package_name())
+        .find_map(|name| tags_rules.get_key_value(name))?;
     let (tag_span, tag_text) = {
         let (span, text) = rule.span.span_and_text("turbo.json");
         (span, crate::into_shared_source(text))
@@ -255,7 +267,7 @@ fn check_if_package_name_is_tag(
         .map(|(span, text)| (span, crate::into_shared_source(text)))
         .unwrap_or_else(|| (None, NamedSource::new("package.json", Arc::from(""))));
     Some(BoundariesDiagnostic::TagSharesPackageName {
-        tag: pkg.as_package_name().to_string(),
+        tag: tag.clone(),
         package: pkg.as_package_name().to_string(),
         tag_span,
         tag_text,
@@ -424,6 +436,7 @@ where
         // We don't allow tags to share the same name as the package
         // because we allow package names to be used as a tag
         diagnostics.extend(check_if_package_name_is_tag(
+            ctx.pkg_dep_graph,
             tags_rules,
             &pkg,
             package_name_source,
@@ -449,18 +462,18 @@ where
 
 #[cfg(test)]
 mod tests {
-    use turborepo_repository::package_graph::{PackageGraphNodeKind, PackageName, PackageNode};
+    use turborepo_repository::{
+        package_graph::{PackageGraphNodeKind, PackageName, PackageNode},
+        task_contracts::ScopeTaskContract,
+    };
 
     use super::*;
     use crate::{BoundariesConfig, BoundariesContext, PackageGraphProvider, TurboJsonProvider};
 
     // Minimal mock graph that tracks packages, dependencies, and ancestors.
     struct MockGraph {
-        packages: Vec<(
-            PackageName,
-            turbopath::AnchoredSystemPathBuf,
-            turbopath::AnchoredSystemPathBuf,
-        )>,
+        packages: Vec<(PackageName, turbopath::AnchoredSystemPathBuf)>,
+        contract: ScopeTaskContract,
         deps: HashMap<PackageNode, Vec<PackageNode>>,
         ancestors: HashMap<PackageNode, Vec<PackageNode>>,
     }
@@ -469,6 +482,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 packages: Vec::new(),
+                contract: ScopeTaskContract::javascript(),
                 deps: HashMap::new(),
                 ancestors: HashMap::new(),
             }
@@ -479,8 +493,6 @@ mod tests {
             self.packages.push((
                 pkg_name,
                 turbopath::AnchoredSystemPathBuf::from_raw(format!("packages/{name}")).unwrap(),
-                turbopath::AnchoredSystemPathBuf::from_raw(format!("packages/{name}/package.json"))
-                    .unwrap(),
             ));
         }
 
@@ -496,22 +508,28 @@ mod tests {
     }
 
     impl PackageGraphProvider for MockGraph {
+        fn javascript_name<'a>(&'a self, name: &'a PackageName) -> &'a str {
+            name.as_str()
+                .strip_prefix("javascript:")
+                .unwrap_or(name.as_str())
+        }
+
         fn package_scopes(&self) -> Box<dyn Iterator<Item = crate::PackageScope<'_>> + '_> {
             Box::new(
                 self.packages
                     .iter()
-                    .map(|(name, directory, definition_path)| crate::PackageScope {
+                    .map(|(name, directory)| crate::PackageScope {
                         name: name.clone(),
                         name_source: None,
                         directory,
-                        definition_path,
                         kind: PackageGraphNodeKind::Package,
+                        task_contract: &self.contract,
                     }),
             )
         }
 
-        fn immediate_dependencies(&self, _node: &PackageNode) -> Option<HashSet<&PackageNode>> {
-            None
+        fn immediate_dependencies(&self, node: &PackageNode) -> Option<HashSet<&PackageNode>> {
+            self.deps.get(node).map(|deps| deps.iter().collect())
         }
 
         fn dependencies(&self, node: &PackageNode) -> Box<dyn Iterator<Item = &PackageNode> + '_> {
@@ -606,7 +624,62 @@ mod tests {
     }
 
     #[test]
-    fn package_name_collision_uses_authoritative_provenance() {
+    fn qualified_javascript_imports_use_manifest_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = turbopath::AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let mut graph = MockGraph::new();
+        graph.add_package("app");
+        graph.packages[0].0 = PackageName::from("javascript:app");
+        graph.add_dep("javascript:app", "javascript:lib");
+        graph.add_dep("javascript:app", "rust:native");
+        let source = root.join_components(&["packages", "app", "index.js"]);
+        source.ensure_dir().unwrap();
+        source
+            .create_with_contents("import 'app'; import 'lib'; import 'native';")
+            .unwrap();
+        let ctx = BoundariesContext {
+            repo_root: root,
+            pkg_dep_graph: &graph,
+            turbo_json_provider: &MockTurboJson::new(),
+            root_boundaries_config: None,
+            filtered_pkgs: &HashSet::from([PackageName::from("javascript:app")]),
+        };
+        let result = crate::BoundariesChecker::check_boundaries(&ctx, false).unwrap();
+        assert!(
+            matches!(result.diagnostics.as_slice(),
+                [BoundariesDiagnostic::PackageNotFound { name, .. }] if name == "native"
+            ),
+            "{:?}",
+            result.diagnostics
+        );
+    }
+
+    #[test]
+    fn qualified_javascript_permissions_match_the_manifest_name() {
+        let ctx = BoundariesContext {
+            repo_root: &make_repo_root(),
+            pkg_dep_graph: &MockGraph::new(),
+            turbo_json_provider: &MockTurboJson::new(),
+            root_boundaries_config: None,
+            filtered_pkgs: &HashSet::new(),
+        };
+        let app = PackageName::from("app");
+        let lib = PackageName::from("javascript:lib");
+        let list = Spanned::new(HashSet::from(["lib".to_string()]));
+        assert!(
+            validate_relation(&ctx, &app, None, &lib, None, Some(&list), None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            matches!(validate_relation(&ctx, &app, None, &lib, None, None, Some(&list)).unwrap(),
+            Some(BoundariesDiagnostic::DeniedTag { tag, .. }) if tag == "lib")
+        );
+    }
+
+    #[test_case::test_case("pkg-a"; "bare")]
+    #[test_case::test_case("javascript:pkg-a"; "qualified_javascript")]
+    fn package_name_collision_uses_authoritative_provenance(identity: &str) {
         let rules = [(
             "pkg-a".to_string(),
             ProcessedRule {
@@ -616,10 +689,11 @@ mod tests {
             },
         )]
         .into();
-        let pkg = PackageNode::Workspace(PackageName::Other("pkg-a".into()));
+        let pkg = PackageNode::Workspace(PackageName::from(identity));
         let source = package_name_source();
 
-        let diagnostic = check_if_package_name_is_tag(&rules, &pkg, Some(&source)).unwrap();
+        let diagnostic =
+            check_if_package_name_is_tag(&MockGraph::new(), &rules, &pkg, Some(&source)).unwrap();
         let BoundariesDiagnostic::TagSharesPackageName { secondary, .. } = diagnostic else {
             panic!("expected package-name collision diagnostic");
         };

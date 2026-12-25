@@ -5,7 +5,7 @@ import {
   transformer,
   migrateTaskConfigs,
   migrateRootConfig
-} from "../src/transforms/transform-env-literals-to-wildcards";
+} from "../src/transforms/v1/transform-env-literals-to-wildcards";
 
 describe("transform-env-literals-to-wildcards", () => {
   const { useFixture } = setupTestFixtures({

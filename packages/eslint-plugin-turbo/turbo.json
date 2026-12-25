@@ -27,6 +27,11 @@
     },
     "check-types": {
       "tags": ["ci"]
+    },
+    "bundle-size": {
+      "dependsOn": ["build"],
+      "command": ["pnpm", "run", "bundle-size"],
+      "tags": ["ci"]
     }
   }
 }

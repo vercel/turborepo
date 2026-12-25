@@ -7,7 +7,7 @@ import {
   migratePipeline,
   migrateConfig,
   transformer
-} from "../src/transforms/migrate-env-var-dependencies";
+} from "../src/transforms/v1/migrate-env-var-dependencies";
 
 const getTestTurboConfig = (
   override: SchemaV1 = { pipeline: {} }
@@ -528,7 +528,7 @@ describe("migrate-env-var-dependencies", () => {
           "apps/web/turbo.json": {
             "action": "modified",
             "additions": 1,
-            "deletions": 0,
+            "deletions": 1,
           },
           "packages/ui/turbo.json": {
             "action": "modified",

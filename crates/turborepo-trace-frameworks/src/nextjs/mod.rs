@@ -40,11 +40,9 @@ use mfe::{Microfrontends, Middleware};
 use routes::RouteTable;
 use serde::Serialize;
 use tailwind::TailwindInfo;
+use turborepo_trace_core::fsx::PathFsx;
 
-use crate::{
-    fsx::PathFsx,
-    inputs::{FrameworkInputs, GlobalInputs, MembershipSpec, Project, TestDiscovery},
-};
+use crate::inputs::{FrameworkInputs, GlobalInputs, MembershipSpec, Project, TestDiscovery};
 
 /// Why a file is a global input (it affects every route).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
@@ -162,17 +160,23 @@ pub fn is_next_app(dir: &Path) -> bool {
     if a.is_none() && p.is_none() {
         return false;
     }
-    crate::fsx::read_to_string(dir.join("package.json")).is_ok_and(|s| s.contains("\"next\""))
+    turborepo_trace_core::fsx::read_to_string(dir.join("package.json"))
+        .is_ok_and(|s| s.contains("\"next\""))
 }
 
 /// Every Next app root under `root`.
 pub fn detect(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    crate::fsx::walk_dirs(root, &mut |d| {
+    let mut visit = |d: &Path| {
         if d.join("package.json").fx_is_file() && is_next_app(d) {
             out.push(d.to_path_buf());
         }
-    });
+    };
+    if !turborepo_trace_core::fsx::walk_dirs(root, &mut visit) {
+        turborepo_trace_core::fsx::walk_real_dirs(root, &mut visit);
+        out.sort();
+        out.dedup();
+    }
     out
 }
 
@@ -185,7 +189,7 @@ impl NextApp {
     /// Loads with options.
     pub fn load_with(root: &Path, opts: &LoadOptions) -> NextApp {
         let root = root.to_path_buf();
-        let package_name = crate::fsx::read_to_string(root.join("package.json"))
+        let package_name = turborepo_trace_core::fsx::read_to_string(root.join("package.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(String::from));
@@ -222,11 +226,14 @@ impl NextApp {
         .into_iter()
         .flatten()
         {
-            crate::fsx::walk_files(&root.join(d), &mut |p| {
+            let mut visit = |p: &Path| {
                 if p.extension().is_some_and(|e| e == "css") {
                     css.push(p.to_path_buf());
                 }
-            });
+            };
+            if !turborepo_trace_core::fsx::walk_files(&root.join(d), &mut visit) {
+                turborepo_trace_core::fsx::walk_real_files(&root.join(d), &mut visit);
+            }
         }
         css.sort();
         css.dedup();

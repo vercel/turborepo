@@ -199,25 +199,53 @@ pub fn tokenize(src: &[u8]) -> (Vec<Tok>, Vec<LexError>) {
     (toks, errs)
 }
 
+/// Why a Go string literal did not become a path.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StringFail {
+    /// The literal is malformed.
+    Malformed,
+    /// The decoded bytes are a legal Go string and not valid UTF-8, so they are
+    /// not represented as a different Unicode path.
+    Unrepresentable,
+}
+
+/// Decodes the contents of an interpreted Go string (delimiters excluded).
+pub fn interpreted(inner: &[u8]) -> Result<std::borrow::Cow<'_, str>, StringFail> {
+    match turborepo_trace_core::lexkit::decode::decode_go(inner) {
+        Ok(s) => Ok(s),
+        Err(turborepo_trace_core::lexkit::DecodeError::InvalidUtf8(_)) => {
+            Err(StringFail::Unrepresentable)
+        }
+        Err(_) => Err(StringFail::Malformed),
+    }
+}
+
 /// Decodes a Go string literal token (with its delimiters) into its value.
 /// `None` for malformed escapes or invalid UTF-8.
 pub fn string_value<'s>(src: &'s [u8], t: &Tok) -> Option<std::borrow::Cow<'s, str>> {
+    string_decode(src, t).ok()
+}
+
+/// [`string_value`] with a reason when the literal cannot be a path.
+pub fn string_decode<'s>(src: &'s [u8], t: &Tok) -> Result<std::borrow::Cow<'s, str>, StringFail> {
     let text = t.text(src);
     if text.len() < 2 {
-        return None;
+        return Err(StringFail::Malformed);
     }
     let inner = &text[1..text.len() - 1];
     match t.kind {
         // Go drops carriage returns from raw strings.
         Kind::RawStr if inner.contains(&b'\r') => {
             let v: Vec<u8> = inner.iter().copied().filter(|&b| b != b'\r').collect();
-            String::from_utf8(v).ok().map(std::borrow::Cow::Owned)
+            String::from_utf8(v)
+                .map(std::borrow::Cow::Owned)
+                .map_err(|_| StringFail::Unrepresentable)
         }
         Kind::RawStr => std::str::from_utf8(inner)
-            .ok()
-            .map(std::borrow::Cow::Borrowed),
-        Kind::Str => turborepo_trace_core::lexkit::decode(inner, GO_ESCAPES).ok(),
-        _ => None,
+            .map(std::borrow::Cow::Borrowed)
+            .map_err(|_| StringFail::Unrepresentable),
+        Kind::Str => interpreted(inner),
+        _ => Err(StringFail::Malformed),
     }
 }
 
@@ -294,5 +322,17 @@ mod tests {
         let (toks, _) = tokenize(src);
         assert_eq!(string_value(src, &toks[0]).unwrap(), "a\tb\u{e9}A");
         assert_eq!(string_value(src, &toks[1]).unwrap(), "x\ny");
+    }
+
+    #[test]
+    fn hex_and_octal_encode_utf8_filenames() {
+        let src = b"\"\\xc3\\xa9.txt\" \"\\303\\251.txt\" \"\\xff\"";
+        let (toks, _) = tokenize(src);
+        assert_eq!(string_value(src, &toks[0]).unwrap(), "é.txt");
+        assert_eq!(string_value(src, &toks[1]).unwrap(), "é.txt");
+        assert_eq!(
+            string_decode(src, &toks[2]),
+            Err(StringFail::Unrepresentable)
+        );
     }
 }

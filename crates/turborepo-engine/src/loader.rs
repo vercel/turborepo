@@ -20,3 +20,19 @@ pub trait TurboJsonLoader {
     /// is_no_turbo_json).
     fn load(&self, package: &PackageName) -> Result<&TurboJson, BuilderError>;
 }
+
+/// Adapts the engine loader to the chain resolver's missing-config boundary.
+pub(crate) struct ChainLoaderAdapter<'a, L: TurboJsonLoader>(pub(crate) &'a L);
+
+impl<'a, L: TurboJsonLoader> turborepo_turbo_json::ChainLoader<'a> for ChainLoaderAdapter<'a, L> {
+    type Error = BuilderError;
+
+    fn load(&self, package: &PackageName) -> Result<Option<&'a TurboJson>, BuilderError> {
+        let loader: &'a L = self.0;
+        match loader.load(package) {
+            Ok(turbo_json) => Ok(Some(turbo_json)),
+            Err(err) if err.is_no_turbo_json() => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}

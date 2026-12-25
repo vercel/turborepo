@@ -37,7 +37,9 @@ function updateDependencyList({
         ? workspaceVersion.slice("workspace:".length)
         : workspaceVersion;
       dependencyList[name] =
-        to.name === "pnpm" ? `workspace:${version}` : version;
+        to.name === "pnpm" || to.name === "vlt"
+          ? `workspace:${version}`
+          : version;
       updated.push(name);
     }
   }
@@ -46,8 +48,8 @@ function updateDependencyList({
 }
 
 /**
- * Convert workspace dependencies to the format that `to` requires. Only needed when pnpm is involved as
- * it requires `workspace:*` and all the rest support `*`
+ * Convert workspace dependencies to the format that `to` requires. Only needed when pnpm or vlt is involved.
+ * pnpm requires `workspace:*`, vlt rewrites `*` to `workspace:*` on install, and all the rest support `*`
  */
 export function updateDependencies({
   project,

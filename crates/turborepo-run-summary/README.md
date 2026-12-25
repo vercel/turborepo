@@ -52,6 +52,6 @@ Tracks task execution during `turbo run` and generates run summaries for reporti
 
 ## Notes
 
-- Traits like `EngineInfo`, `HashTrackerInfo`, and `RunOptsInfo` are re-exported from `turborepo-types`. This enables proper dependency direction: infrastructure crates (`turborepo-engine`, `turborepo-task-hash`) implement these traits without depending on this crate.
-- `SinglePackageRunSummary` is a separate struct for single-package repos, omitting the `packages` field and simplifying task IDs.
+- Traits like `EngineInfo` and `HashTrackerInfo` are re-exported from `turborepo-types`. This enables proper dependency direction: infrastructure crates (`turborepo-engine`, `turborepo-task-hash`) implement these traits without depending on this crate.
+- `SinglePackageRunSummary` is a view of `RunSummary` for single-package repos, omitting the `packages` field and simplifying task IDs.
 - The `TaskTracker` uses a typestate pattern: `TaskTracker<()>` (not started) → `TaskTracker<DateTime<Local>>` (started).

@@ -33,19 +33,20 @@
 //! rootdir's `pyproject.toml` (`[project]` or `[tool.poetry]` `name`) is the
 //! [`crate::PackageRef`] (`pypi`).
 //!
-//! Files are read through [`crate::fsx`] (the shared dir cache when one is
-//! active).
+//! Files are read through [`turborepo_trace_core::fsx`] (the shared dir cache
+//! when one is active).
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{
+    UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 
 pub use crate::iniconf::{IniValue, ini_section, toml_table};
 use crate::{
     Framework,
     common::ModuleResolver,
-    fsx,
-    fsx::PathFsx,
     inputs::{
         FrameworkInputs, FrameworkUncertainty, GlobalInputs, ImportRoots, InputRef, InputRole,
         MembershipSpec, PackageRef, Project, ResolutionOverrides, Target, TestDiscovery,
@@ -141,7 +142,7 @@ impl Framework for Pytest {
 
     fn discover(&self, root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        fsx::walk_dirs(root, &mut |d| {
+        let mut visit = |d: &Path| {
             if let Some(c) = CONFIG_NAMES
                 .iter()
                 .map(|n| d.join(n))
@@ -149,7 +150,12 @@ impl Framework for Pytest {
             {
                 out.push(c);
             }
-        });
+        };
+        if !fsx::walk_dirs(root, &mut visit) {
+            fsx::walk_real_dirs(root, &mut visit);
+            out.sort();
+            out.dedup();
+        }
         out
     }
 

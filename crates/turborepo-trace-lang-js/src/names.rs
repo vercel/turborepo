@@ -640,6 +640,7 @@ fn close_group(g: Group, parent: Option<&mut Group>, out: &mut Found, collector:
             rel: rel.into(),
             pattern: turborepo_trace_core::names::EVERYTHING_BELOW.into(),
             conditional: false,
+            raised: false,
         });
         return;
     }
@@ -996,7 +997,7 @@ pub fn scan_parts(src: &[u8], dialect: Dialect) -> Parts {
         let mut here = || {
             let to = (t.start as usize).min(src.len());
             if to > line_at {
-                line += memchr::memchr_iter(b'\n', &src[line_at..to]).count() as u32;
+                line += crate::lexer::count_line_terminators(&src[line_at..to]);
                 line_at = to;
             }
             line
@@ -1626,7 +1627,13 @@ mod tests {
                 vec!["other/fixtures"],
             ),
             ("const d = path.join(base, 'a', '..', 'b');", vec![]),
-            ("const d = `../snapshots/${name}.snap`;", vec!["snapshots"]),
+            // The parent path is JavaScript input, not a fixture the Rust test reads.
+            (
+                include_str!(
+                    "../../turborepo-trace-testkit/fixtures/js/names/climbing-template.js"
+                ),
+                vec!["snapshots"],
+            ),
             // One climbing string marks the name, wherever else it occurs.
             (
                 "const a = 'shared/a.json'; const b = '../shared/a.json';",
@@ -1853,6 +1860,13 @@ mod tests {
         );
         let got: Vec<(&str, u32)> = n.names.iter().map(|n| (&*n.shape, n.line)).collect();
         assert_eq!(got, [("x/y", 3), ("p/q", 5)]);
+        // U+2028 is a line terminator, same as the parser's line count.
+        let n = scan(
+            "const a = 'x/y';\u{2028}const b = 'p/q';\n".as_bytes(),
+            Dialect::TS,
+        );
+        let got: Vec<(&str, u32)> = n.names.iter().map(|n| (&*n.shape, n.line)).collect();
+        assert_eq!(got, [("x/y", 1), ("p/q", 2)]);
     }
 
     #[test]

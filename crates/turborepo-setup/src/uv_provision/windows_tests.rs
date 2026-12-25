@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 //! Native Windows x64 uv: the verified flat zip, `.exe` hard-link exports
 //! found through PATH/PATHEXT, reuse and tamper refusal.
+#![allow(clippy::disallowed_methods)]
 
 use std::{collections::BTreeMap, path::PathBuf, process::Command};
 

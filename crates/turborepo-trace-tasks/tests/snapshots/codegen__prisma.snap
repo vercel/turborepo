@@ -363,6 +363,37 @@ $ cd cfg && prisma migrate reset --force
   ]
 }
 
+$ cd cycle && prisma db seed
+# prisma [prisma] Partial
+{
+  "inputs": [
+    "cycle/prisma/schema.prisma"
+  ],
+  "configs": [
+    "cycle/package.json",
+    "cycle/prisma.config.ts"
+  ],
+  "memberships": [
+    {
+      "dir": ".",
+      "pattern": "**",
+      "reason": "`prisma` not fully recognized"
+    }
+  ],
+  "toolchain": [
+    {
+      "ecosystem": "npm",
+      "name": "prisma"
+    }
+  ],
+  "uncertainties": [
+    {
+      "kind": "unknown_command",
+      "detail": "`prisma db seed` nested too deeply"
+    }
+  ]
+}
+
 $ cd envcfg && prisma generate
 # prisma [prisma] Partial
 {

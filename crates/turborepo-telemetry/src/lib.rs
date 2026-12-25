@@ -7,7 +7,6 @@
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
-
 pub mod config;
 pub mod errors;
 pub mod events;
@@ -24,7 +23,7 @@ use tokio::{
 };
 use tracing::{debug, trace};
 use turborepo_api_client::telemetry;
-use turborepo_ui::{BOLD, ColorConfig, GREY, color};
+use turborepo_style::{BOLD, ColorConfig, GREY, color};
 use uuid::Uuid;
 
 const BUFFER_THRESHOLD: usize = 10;
@@ -85,7 +84,9 @@ pub fn telem(event: events::TelemetryEvent) {
         None => {
             // If we're in debug mode - log a warning
             if cfg!(debug_assertions) && !cfg!(test) {
-                println!("\n[DEVELOPMENT ERROR] telemetry sender not initialized\n");
+                turborepo_stdio::stdoutln!(
+                    "\n[DEVELOPMENT ERROR] telemetry sender not initialized\n"
+                );
             }
             debug!("telemetry sender not initialized");
         }
@@ -93,7 +94,7 @@ pub fn telem(event: events::TelemetryEvent) {
 }
 
 fn init(
-    mut config: TelemetryConfig,
+    config: TelemetryConfig,
     client: impl telemetry::TelemetryClient + Clone + Send + Sync + 'static,
     color_config: ColorConfig,
 ) -> Result<(TelemetryHandle, TelemetrySender, bool), Box<dyn std::error::Error>> {
@@ -102,7 +103,6 @@ fn init(
         return Ok((TelemetryHandle { worker: None }, tx, false));
     }
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    config.show_alert(color_config);
     let enabled = true;
 
     let session_id = Uuid::new_v4();
@@ -246,6 +246,14 @@ impl<C: telemetry::TelemetryClient + Clone + Send + Sync + 'static> Worker<C> {
                     }
                 }
             }
+            // Drain events that arrived between polling `self.rx.recv()` and
+            // observing `self.exit_ch.closed()` so shutdown never drops them.
+            while let Ok(event) = self.rx.try_recv() {
+                self.buffer.push(event);
+                if self.buffer.len() == BUFFER_THRESHOLD {
+                    self.flush_events();
+                }
+            }
             self.flush_events();
         })
     }
@@ -271,7 +279,7 @@ impl<C: telemetry::TelemetryClient + Clone + Send + Sync + 'static> Worker<C> {
             for event in &events {
                 let pretty_event = serde_json::to_string_pretty(&event)
                     .unwrap_or("Error serializing event".to_string());
-                println!(
+                turborepo_stdio::stdoutln!(
                     "\n{}\n{}\n",
                     color!(self.color_config, BOLD, "{}", "[telemetry event]"),
                     color!(self.color_config, GREY, "{}", pretty_event)
@@ -309,10 +317,24 @@ mod tests {
     };
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_api_client::telemetry::TelemetryClient;
-    use turborepo_ui::ColorConfig;
+    use turborepo_style::ColorConfig;
     use turborepo_vercel_api::telemetry::{TelemetryEvent, TelemetryGenericEvent};
 
     use crate::{config::TelemetryConfig, init};
+
+    const OPT_OUT_FIXTURE: &str = include_str!("../tests/fixtures/opt-out/cases.json");
+
+    #[derive(serde::Deserialize)]
+    struct OptOutFixture {
+        cases: Vec<OptOutCase>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct OptOutCase {
+        name: String,
+        env: std::collections::BTreeMap<String, String>,
+        disabled: bool,
+    }
 
     #[derive(Clone)]
     struct DummyClient {
@@ -378,6 +400,7 @@ mod tests {
     // Each scenario gets its own process so environment variables and the global
     // OnceLock cannot race with other tests.
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn test_telemetry_state() {
         use std::{fmt, process::Command};
 
@@ -392,32 +415,33 @@ mod tests {
         };
 
         let Ok(scenario) = std::env::var("TURBO_TELEMETRY_TEST_SCENARIO") else {
-            for scenario in [
-                "uninitialized",
-                "failed-init",
-                "config",
-                "enabled",
-                "dnt-1",
-                "dnt-true",
-                "turbo-1",
-                "turbo-true",
-            ] {
-                let (_tmp, dir) = temp_dir();
-                let mut command = Command::new(std::env::current_exe().unwrap());
-                command
-                    .args(["--exact", "tests::test_telemetry_state", "--nocapture"])
-                    .env_remove("DO_NOT_TRACK")
-                    .env_remove("TURBO_TELEMETRY_DISABLED")
-                    .env("TURBO_TELEMETRY_MESSAGE_DISABLED", "1")
-                    .env("TURBO_CONFIG_DIR_PATH", dir.as_str())
-                    .env("TURBO_TELEMETRY_TEST_SCENARIO", scenario);
-                if let Some(value) = scenario.strip_prefix("dnt-") {
-                    command.env("DO_NOT_TRACK", value);
-                } else if let Some(value) = scenario.strip_prefix("turbo-") {
-                    command.env("TURBO_TELEMETRY_DISABLED", value);
-                }
-                let output = command.output().unwrap();
-                assert!(output.status.success(), "{scenario}: {output:?}");
+            let fixture: OptOutFixture = serde_json::from_str(OPT_OUT_FIXTURE).unwrap();
+            let run_scenario =
+                |scenario: &str, env: &std::collections::BTreeMap<String, String>| {
+                    let (_tmp, dir) = temp_dir();
+                    let mut command = Command::new(std::env::current_exe().unwrap());
+                    command
+                        .args(["--exact", "tests::test_telemetry_state", "--nocapture"])
+                        .env_remove("DO_NOT_TRACK")
+                        .env_remove("TURBO_TELEMETRY_DISABLED")
+                        .env("TURBO_CONFIG_DIR_PATH", dir.as_str())
+                        .env("TURBO_TELEMETRY_TEST_SCENARIO", scenario)
+                        .envs(env);
+                    let output = command.output().unwrap();
+                    assert!(output.status.success(), "{scenario}: {output:?}");
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    assert!(
+                        !stderr.contains("Attention:")
+                            && !stderr.contains("turborepo.dev/docs/telemetry"),
+                        "{scenario} unexpectedly printed telemetry notice: {stderr}"
+                    );
+                };
+
+            for scenario in ["uninitialized", "failed-init", "config", "enabled"] {
+                run_scenario(scenario, &std::collections::BTreeMap::new());
+            }
+            for (index, case) in fixture.cases.iter().enumerate() {
+                run_scenario(&format!("opt-out:{index}"), &case.env);
             }
             return;
         };
@@ -450,7 +474,18 @@ mod tests {
                 .disable()
                 .unwrap();
         }
-        let runtime = (scenario == "enabled").then(|| tokio::runtime::Runtime::new().unwrap());
+        let opt_out_case = scenario.strip_prefix("opt-out:").map(|index| {
+            let fixture: OptOutFixture = serde_json::from_str(OPT_OUT_FIXTURE).unwrap();
+            fixture
+                .cases
+                .into_iter()
+                .nth(index.parse().unwrap())
+                .unwrap()
+        });
+        let expected_enabled = opt_out_case
+            .as_ref()
+            .map_or(scenario == "enabled", |case| !case.disabled);
+        let runtime = expected_enabled.then(|| tokio::runtime::Runtime::new().unwrap());
         let _guard = runtime.as_ref().map(|runtime| runtime.enter());
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client = DummyClient {
@@ -458,7 +493,7 @@ mod tests {
             tx,
         };
         let (handle, enabled) = init_telemetry(client.clone(), ColorConfig::new(false)).unwrap();
-        assert_eq!(enabled, scenario == "enabled");
+        assert_eq!(enabled, expected_enabled);
         assert_eq!(handle.worker.is_some(), enabled);
         assert!(init_telemetry(client.clone(), ColorConfig::new(false)).is_err());
 
@@ -535,7 +570,10 @@ mod tests {
         futures::executor::block_on(handle.close_with_timeout());
         assert!(client.events().is_empty());
         if scenario != "config" {
-            assert!(!config_path.exists(), "environment opt-out touched config");
+            let label = opt_out_case
+                .as_ref()
+                .map_or(scenario.as_str(), |case| case.name.as_str());
+            assert!(!config_path.exists(), "{label} touched the config");
         }
     }
 
@@ -710,5 +748,41 @@ mod tests {
         assert_eq!(found.len(), 1);
         let payloads = &found[0];
         assert_eq!(payloads.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_close_drains_queued_events_while_sender_remains_open() {
+        let (_tmp, temp_dir) = temp_dir();
+        let config_path = temp_dir.join_components(&["turborepo", "telemetry.json"]);
+        // Exercise the race between enqueueing events and closing `exit_ch`
+        // while the sender stays open (matching global `TELEMETRY_STATE`).
+        for _ in 0..50 {
+            let config = TelemetryConfig::new(config_path.clone()).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let client = DummyClient {
+                events: Default::default(),
+                tx,
+            };
+            let (telemetry_handle, telemetry_sender, _) =
+                init(config, client.clone(), ColorConfig::new(false)).unwrap();
+            for value in ["first", "second"] {
+                telemetry_sender
+                    .send(TelemetryEvent::Generic(TelemetryGenericEvent {
+                        id: "id".to_string(),
+                        key: "key".to_string(),
+                        value: value.to_string(),
+                        parent_id: None,
+                    }))
+                    .unwrap();
+            }
+            telemetry_handle.close().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let total: usize = client.events().iter().map(Vec::len).sum();
+            assert_eq!(total, 2);
+            drop(telemetry_sender);
+        }
     }
 }

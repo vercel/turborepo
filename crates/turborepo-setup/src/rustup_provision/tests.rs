@@ -216,8 +216,7 @@ async fn verified_bootstrap_publishes_one_shim_and_failures_keep_the_prior_gener
 }
 
 /// One mirror base serves rustup's release, checksum, and installer paths
-/// and the channel manifests, and becomes the private rustup's distribution
-/// server. The lock keeps the official URLs.
+/// and the channel manifests. The lock keeps the official URLs.
 #[tokio::test]
 async fn one_mirror_base_serves_every_rustup_and_dist_path() {
     let manifest = crate::rust_metadata::tests::fixture("1.99.0", "2026-10-01");
@@ -253,20 +252,6 @@ async fn one_mirror_base_serves_every_rustup_and_dist_path() {
     let installer = "/mirror/rustup/archive/1.29.1/x86_64-unknown-linux-gnu/rustup-init";
     assert!(requests.iter().any(|path| path == installer));
     assert!(requests.contains(&"/mirror/dist/channel-rust-1.99.toml".to_owned()));
-
-    let parent = tempfile::tempdir().unwrap();
-    let homes = PrivateHomes::create(parent.path()).unwrap();
-    let command = homes.command(Path::new("rustup"), &transport);
-    let envs: BTreeMap<_, _> = command.get_envs().collect();
-    let update = format!("{base}/rustup");
-    assert_eq!(
-        envs[OsStr::new("RUSTUP_DIST_SERVER")],
-        Some(OsStr::new(&base))
-    );
-    assert_eq!(
-        envs[OsStr::new("RUSTUP_UPDATE_ROOT")],
-        Some(OsStr::new(&update))
-    );
 }
 
 #[tokio::test]
@@ -307,24 +292,16 @@ fn private_homes_confine_rustup_without_touching_home_or_path() {
     fs::write(&binary, RUSTUP).unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
     let transport = RustupTransport::official(&fixture.policy().unwrap()).unwrap();
-    let mut command = homes.command(&binary, &transport);
+    let mut command = homes.command(&binary, &transport).unwrap();
     let envs: BTreeMap<_, _> = command.get_envs().collect();
-    assert_eq!(envs[OsStr::new("RUSTUP_TOOLCHAIN")], None);
-    assert_eq!(envs[OsStr::new("RUSTUP_DIST_ROOT")], None);
+    assert!(!envs.contains_key(OsStr::new("RUSTUP_TOOLCHAIN")));
+    let local = url::Url::from_file_path(homes.cargo_home()).unwrap();
     assert_eq!(
         envs[OsStr::new("RUSTUP_DIST_SERVER")],
-        Some(OsStr::new(ORIGIN))
+        Some(OsStr::new(local.as_str()))
     );
-    assert_eq!(
-        envs[OsStr::new("RUSTUP_UPDATE_ROOT")],
-        Some(OsStr::new("https://static.rust-lang.org/rustup"))
-    );
-    assert!(!envs.contains_key(OsStr::new("PATH")));
-    let output = command
-        .env("HOME", fixture.home())
-        .arg("show")
-        .output()
-        .unwrap();
+    assert_eq!(envs[OsStr::new("TMP")], envs[OsStr::new("CARGO_HOME")]);
+    let output = command.arg("show").output().unwrap();
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim_end(),
         format!(
@@ -334,4 +311,38 @@ fn private_homes_confine_rustup_without_touching_home_or_path() {
         )
     );
     assert_eq!(fs::read_dir(fixture.home()).unwrap().count(), 0);
+}
+
+#[test]
+fn installer_does_not_inherit_unrelated_environment_variables() {
+    let fixture = OwnedSetupFixture::new().unwrap();
+    let transport = RustupTransport::official(&fixture.policy().unwrap()).unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let homes = PrivateHomes::create(parent.path()).unwrap();
+    let output = homes
+        .command(Path::new("/usr/bin/env"), &transport)
+        .unwrap()
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    for line in String::from_utf8(output.stdout).unwrap().lines() {
+        let (key, _) = line.split_once('=').unwrap();
+        assert!(
+            matches!(
+                key,
+                "PATH"
+                    | "SystemRoot"
+                    | "TEMP"
+                    | "TMP"
+                    | "TMPDIR"
+                    | "HOME"
+                    | "RUSTUP_HOME"
+                    | "CARGO_HOME"
+                    | "RUSTUP_DIST_SERVER"
+                    | "RUSTUP_UPDATE_ROOT"
+                    | "RUSTUP_AUTO_INSTALL"
+            ),
+            "unexpected variable: {key}"
+        );
+    }
 }

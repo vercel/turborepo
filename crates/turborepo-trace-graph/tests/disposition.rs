@@ -117,7 +117,7 @@ fn default_dispositions() {
     let expect = [
         ("src/data.ts", Disposition::Open),
         ("src/envload.ts", Disposition::Open),
-        ("src/envread.ts", Disposition::Ignored),
+        ("src/envread.ts", Disposition::Open),
         ("src/generated.ts", Disposition::Ignored),
         ("src/param.ts", Disposition::Open),
         ("src/paramload.ts", Disposition::Open),
@@ -127,12 +127,11 @@ fn default_dispositions() {
     assert_eq!(
         d,
         expect.map(|(p, x)| (p.to_owned(), x)),
-        "a read of a path from outside the repository and an unresolved JS import are not open; a \
-         module load, a parameter-derived read and an unresolved Go import are"
+        "unresolved JS imports are probed, unresolved environment paths are open"
     );
     let e = Engine::new(&g);
     let c = e.uncertainty_counts(&AffectedOptions::default());
-    assert_eq!((c.open, c.covered, c.probed, c.ignored), (5, 1, 1, 2));
+    assert_eq!((c.open, c.covered, c.probed, c.ignored), (6, 1, 1, 1));
 }
 
 #[test]
@@ -146,6 +145,7 @@ fn only_open_records_select_on_unrelated_changes() {
             "svc/app_test.go",
             "test/data.test.ts",
             "test/envload.test.ts",
+            "test/envread.test.ts",
             "test/param.test.ts",
             "test/paramload.test.ts"
         ]
@@ -158,6 +158,7 @@ fn only_open_records_select_on_unrelated_changes() {
             "svc/app_test.go",
             "test/data.test.ts",
             "test/envload.test.ts",
+            "test/envread.test.ts",
             "test/param.test.ts",
             "test/paramload.test.ts",
             "test/unresolved.test.ts"
@@ -170,6 +171,7 @@ fn only_open_records_select_on_unrelated_changes() {
             "svc/app_test.go",
             "test/data.test.ts",
             "test/envload.test.ts",
+            "test/envread.test.ts",
             "test/generated.test.ts",
             "test/param.test.ts",
             "test/paramload.test.ts"

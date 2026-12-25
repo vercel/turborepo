@@ -90,6 +90,19 @@ fn pipeline_steps() {
 // ---- bindings ----
 
 #[test]
+fn a_long_literal_stays_uncertain() {
+    let body = format!(
+        "const name = '{}';\nreadFileSync(name);\n",
+        "a".repeat(5_000)
+    );
+    let out = show(&body);
+    assert!(
+        out.contains('!'),
+        "a literal over the known-string limit must stay uncertain: {out}"
+    );
+}
+
+#[test]
 fn function_local_const() {
     assert_eq!(
         show(
@@ -312,6 +325,27 @@ fn templates_concat_and_string_methods() {
     // An unknown transformation of a known path is unknown.
     assert_eq!(
         show("const p = join(__dirname, 'a.ts').replace(/\\.ts$/, '.js');\nreadFileSync(p);\n"),
+        "fs_read dir:<unknown> !computed_specifier/unknown"
+    );
+}
+
+/// A step is one eval, so the step budget does not bound the text one call
+/// builds: a replacement past the string cap leaves the value unknown.
+#[test]
+fn replacements_stay_within_the_string_cap() {
+    let long = "b".repeat(5000);
+    assert_eq!(
+        show(&format!(
+            "readFileSync(join(__dirname, 'a'.replaceAll('a', '{long}')));\n"
+        )),
+        "fs_read dir:./* !partial_specifier/unknown"
+    );
+    // 24 doublings are 16 MiB of text out of a 600 byte source line.
+    assert_eq!(
+        show(&format!(
+            "const p = 'a'{};\nreadFileSync(p);\n",
+            ".replaceAll('a', 'aa')".repeat(24)
+        )),
         "fs_read dir:<unknown> !computed_specifier/unknown"
     );
 }

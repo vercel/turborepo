@@ -102,6 +102,53 @@ impl PythonRequirement {
         Ok(None)
     }
 
+    /// Read only `pyproject.toml` `[project] requires-python`, ignoring
+    /// `.python-version`, so host-provided Python can always enforce
+    /// `requires-python` even when `.python-version` won discovery.
+    pub fn read_requires_python_with(
+        mut read: impl FnMut(&'static str, usize) -> io::Result<Option<Vec<u8>>>,
+    ) -> Result<Option<Self>, PythonDiscoveryError> {
+        let file = "pyproject.toml";
+        let Some(bytes) = read(file, MAX_CONFIG_BYTES)
+            .map_err(|error| PythonDiscoveryError::Read(file, error))?
+        else {
+            return Ok(None);
+        };
+        if bytes.len() > MAX_CONFIG_BYTES {
+            return Err(PythonDiscoveryError::TooLarge(file));
+        }
+        let invalid = |reason: &str| PythonDiscoveryError::Invalid {
+            file,
+            reason: reason.into(),
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid("expected UTF-8"))?;
+        let table: toml::Table = text.parse().map_err(|_| invalid("expected valid TOML"))?;
+        let project = match table.get("project") {
+            None => return Ok(None),
+            Some(project) => project
+                .as_table()
+                .ok_or_else(|| invalid("`project` table"))?,
+        };
+        let Some(value) = project.get("requires-python") else {
+            return Ok(None);
+        };
+        let request = value
+            .as_str()
+            .ok_or_else(|| invalid("`requires-python` must be a string"))?
+            .trim()
+            .to_owned();
+        let specifiers = parse(&request).ok_or_else(|| PythonDiscoveryError::Unsupported {
+            file,
+            request: request.clone(),
+        })?;
+        Ok(Some(Self {
+            file,
+            field: Some("project.requires-python"),
+            request,
+            specifiers,
+        }))
+    }
+
     pub fn declaration(&self) -> Declaration {
         Declaration {
             file: self.file.into(),

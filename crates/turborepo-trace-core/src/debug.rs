@@ -7,6 +7,7 @@
 //! The switches exist only with the cargo feature `debug-knobs` (off by
 //! default, so not in release builds). Without it every switch reads as unset,
 //! which is each one's default. The crate README lists them.
+#![allow(clippy::disallowed_methods)]
 
 use std::ffi::OsString;
 

@@ -1,6 +1,6 @@
 {
   "name": "eslint-config-turbo",
-  "version": "2.11.14-canary.2",
+  "version": "2.11.18-canary.4",
   "description": "ESLint config for Turborepo",
   "keywords": [
     "eslint",
@@ -51,13 +51,13 @@
     "eslint-plugin-turbo": "workspace:*"
   },
   "devDependencies": {
-    "@arethetypeswrong/cli": "0.18.2",
-    "@eslint/core": "^1.1.0",
+    "@arethetypeswrong/cli": "catalog:",
+    "@eslint/core": "catalog:",
     "@turbo/tsconfig": "workspace:*",
-    "@types/node": "20.11.30",
+    "@types/node": "catalog:",
     "bunchee": "6.9.4",
-    "eslint": "10.2.0",
-    "typescript": "npm:@typescript/typescript6@^6.0.2"
+    "eslint": "catalog:",
+    "typescript": "catalog:"
   },
   "peerDependencies": {
     "eslint": ">6.6.0",

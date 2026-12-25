@@ -9,6 +9,7 @@ use std::{
 use super::*;
 
 mod publish;
+mod reclaim;
 mod user_store;
 
 fn tool(id: &str) -> Tool {
@@ -23,11 +24,21 @@ fn tool(id: &str) -> Tool {
     }
 }
 
+fn write_script(path: &Path, script: &str) -> Result<(), Error> {
+    let stub = tempfile::Builder::new()
+        .prefix("tool")
+        .tempfile_in(path.parent().unwrap())?
+        .into_temp_path();
+    fs::write(&stub, script)?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+    stub.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 fn populate(tool: &Tool, root: &Path) -> Result<(), Error> {
     fs::create_dir(root.join("bin"))?;
     let script = "#!/bin/sh\necho \"$GOTOOLCHAIN|$CARGO_HOME|$*\"\n";
-    fs::write(root.join("bin/tool"), script)?;
-    fs::set_permissions(root.join("bin/tool"), fs::Permissions::from_mode(0o755))?;
+    write_script(&root.join("bin/tool"), script)?;
     fs::write(root.join("resource"), &tool.id)?;
     symlink("tool", root.join("bin/alias"))?;
     Ok(())
@@ -379,6 +390,15 @@ fn check_reports_an_environment_that_was_never_installed() {
 }
 
 #[test]
+fn an_environment_without_a_launcher_is_sealed_as_it_always_was() {
+    let (f, repo, tools) = (fixture(), repo(), [tool("alpha")]);
+    let ensured = ensure(&f.store, repo.path(), &tools, &Cell::new(0));
+    let seal = fs::read_to_string(f.store.env_dir(&ensured.env).join("seal.json")).unwrap();
+    let tools = serde_json::to_string(&tools).unwrap();
+    assert_eq!(seal, format!(r#"{{"schema":1,"tools":{tools}}}"#));
+}
+
+#[test]
 fn setups_racing_on_the_same_missing_tree_both_succeed_and_leave_one_tree() {
     let f = fixture();
     let repos = [repo(), repo()];
@@ -448,7 +468,7 @@ fn a_launcher_puts_its_fallback_directory_before_the_dyld_defaults() {
     let repo = repo();
     let launch = |dyld_fallback: Option<&str>| {
         Export::Launch(Launch {
-            program: TreeRef::new("runner", "bin/tool"),
+            program: LaunchProgram::Tree(TreeRef::new("runner", "bin/tool")),
             args: Vec::new(),
             dyld_fallback: dyld_fallback.map(Into::into),
         })
@@ -505,7 +525,7 @@ fn launchers_run_other_trees_without_an_inherited_environment_and_leave_cargo_ho
     runner.executables = BTreeMap::from([(
         "run".into(),
         Export::Launch(Launch {
-            program: TreeRef::new("node", "bin/tool"),
+            program: LaunchProgram::Tree(TreeRef::new("node", "bin/tool")),
             args: vec![
                 LaunchArg::Tree(TreeRef::new("runner", "resource")),
                 LaunchArg::Word("--flag".into()),
@@ -663,4 +683,94 @@ fn setup_moves_a_cargo_home_out_of_the_repository_directory() {
     symlink(elsewhere.path(), &old).unwrap();
     setup();
     assert!(!new.exists());
+}
+
+#[test]
+fn host_tools_skip_store_trees_wire_managed_launchers_and_fail_closed_if_removed() {
+    let f = fixture();
+    let repo = repo();
+    let host_dir = tempfile::tempdir().unwrap();
+    let host_node = host_dir.path().join("node");
+    write_script(&host_node, "#!/bin/sh\necho host-node \"$@\"\n").unwrap();
+    let host_node_str = host_node.to_str().unwrap().to_owned();
+
+    let node = Tool {
+        id: "node".into(),
+        version: "22.14.0".into(),
+        platform: "linux-x64-gnu".into(),
+        artifact_sha256: "b".repeat(64),
+        executables: BTreeMap::from([(
+            "node".into(),
+            Export::Launch(Launch {
+                program: LaunchProgram::Host {
+                    host: host_node_str.clone(),
+                },
+                args: Vec::new(),
+                dyld_fallback: None,
+            }),
+        )]),
+        vars: BTreeMap::from([(ManagedVar::Gotoolchain, VarValue::Word("local".into()))]),
+        staging: Staging::host(&("node", "22.14.0", &host_node_str)).unwrap(),
+    };
+    let mut pnpm = tool("pnpm");
+    pnpm.executables = BTreeMap::from([(
+        "pnpm".into(),
+        Export::Launch(Launch {
+            program: LaunchProgram::Host {
+                host: host_node_str.clone(),
+            },
+            args: vec![LaunchArg::Tree(TreeRef::new("pnpm", "bin/tool"))],
+            dyld_fallback: None,
+        }),
+    )]);
+    pnpm.vars = BTreeMap::from([(ManagedVar::UvPython, VarValue::HostPath(host_node_str))]);
+
+    let staged = Cell::new(0);
+    let selection = Selection::new(vec![node, pnpm]).unwrap();
+    let ensured = ensure(&f.store, repo.path(), selection.tools(), &staged);
+    // Only managed pnpm staged a tree; host node never staged a tree.
+    assert_eq!(staged.get(), 1);
+    assert_eq!(ensured.installed, BTreeSet::from(["pnpm".to_owned()]));
+
+    let root = fs::canonicalize(repo.path()).unwrap();
+    let activation = f.store.activate(&root, &ensured.env).unwrap();
+    assert_eq!(
+        activation.vars().get("GOTOOLCHAIN").unwrap(),
+        &std::ffi::OsString::from("local")
+    );
+    assert_eq!(
+        activation.vars().get("UV_PYTHON").unwrap(),
+        host_node.as_os_str()
+    );
+    f.store.check(&selection).unwrap();
+
+    // Executing both the host shim and the managed shim through `.turbo/bin` works.
+    let node_out = Command::new(activation.bin().join("node"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(node_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&node_out.stdout).trim(),
+        "host-node --version"
+    );
+    let pnpm_out = Command::new(activation.bin().join("pnpm"))
+        .arg("install")
+        .output()
+        .unwrap();
+    assert!(pnpm_out.status.success());
+    let pnpm_stdout = String::from_utf8_lossy(&pnpm_out.stdout);
+    assert!(pnpm_stdout.contains("host-node "), "{pnpm_stdout}");
+    assert!(pnpm_stdout.contains("bin/tool install"), "{pnpm_stdout}");
+
+    // Removing the host binary fails closed on activate() and check().
+    fs::remove_file(&host_node).unwrap();
+    assert!(matches!(
+        f.store.activate(&root, &ensured.env),
+        Err(Error::NotInstalled(_))
+    ));
+    assert!(matches!(
+        f.store.check(&selection),
+        Err(Error::NotInstalled(_))
+    ));
 }

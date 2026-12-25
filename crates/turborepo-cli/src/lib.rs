@@ -15,8 +15,10 @@ mod cli;
 mod commands;
 mod config;
 pub mod devtools;
+mod env;
 #[cfg(feature = "heap-dhat")]
 mod heap_profile;
+mod invocation;
 
 mod panic_handler;
 pub mod process_exit;
@@ -32,12 +34,11 @@ pub mod test_support {
 
 // Re-export daemon types from the new crate location
 pub use turborepo_daemon::{
-    DaemonClient, DaemonConnector, DaemonConnectorError, DaemonError, DaemonPackageDiscovery,
-    Paths as DaemonPaths,
+    DaemonClient, DaemonConnector, DaemonConnectorError, DaemonError, Paths as DaemonPaths,
 };
 pub use turborepo_query_api::QueryServer;
 
-pub use crate::{cli::Args, panic_handler::panic_handler};
+pub use crate::{cli::Args, env::Env, invocation::Invocation, panic_handler::panic_handler};
 
 #[cfg(feature = "heap-dhat")]
 pub fn finish_heap_profile() {
@@ -48,11 +49,7 @@ pub fn finish_heap_profile() {
 pub fn finish_heap_profile() {}
 
 pub fn get_version() -> &'static str {
-    include_str!("../../../version.txt")
-        .split_once('\n')
-        .map_or(include_str!("../../../version.txt"), |(version, _)| version)
-        // On windows we still have a trailing \r
-        .trim_end()
+    turborepo_build_info::TurboState::version()
 }
 
 /// Main entry point for the turborepo CLI.
@@ -60,31 +57,31 @@ pub fn get_version() -> &'static str {
 /// `query_server` provides the GraphQL query execution layer. When `None`,
 /// the `turbo query` command returns an error. Pass `Some(...)` with a
 /// [`QueryServer`] implementation to enable the full query subsystem.
+///
+/// `invocation` is the one scan of the command line the binary made before
+/// calling this function.
 pub fn main(
     query_server: Option<std::sync::Arc<dyn turborepo_query_api::QueryServer>>,
+    invocation: Invocation<'_>,
 ) -> Result<i32, shim::Error> {
-    if let Some(code) = capabilities::run_query(std::env::args_os()) {
+    let args = invocation.args();
+    if let Some(code) = capabilities::run_query(args) {
         return Ok(code);
     }
     // Generated shell scripts ask for candidates before normal CLI/shim parsing.
-    let words: Vec<_> = std::env::args_os().skip(1).collect();
+    let words = args.get(1..).unwrap_or_default();
     // The global shim prefixes requests handed to a repository-local binary.
-    let completion_words = match words.as_slice() {
+    let completion_words = match words {
         [flag, rest @ ..] if flag == "--skip-infer" => rest,
-        _ => &words,
+        _ => words,
     };
     if let Some(answer) = Args::completion_request(completion_words) {
-        use std::io::Write;
-
         return Ok(i32::from(
-            std::io::stdout()
-                .lock()
-                .write_all(answer.as_bytes())
-                .is_err(),
+            turborepo_stdio::deliver(answer.as_bytes()).is_err(),
         ));
     }
     raise_open_file_limit();
-    shim::run(query_server)
+    shim::run(query_server, &Env::capture(), invocation)
 }
 
 /// Raise the process's soft `RLIMIT_NOFILE` to its hard limit.

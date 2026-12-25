@@ -1,6 +1,7 @@
 use std::{collections::HashMap, ffi::OsString};
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_turbo_json::RootConfig;
 
 use super::{ConfigurationFileInputs, ConfigurationOptions, Error, TurborepoConfigBuilder};
 
@@ -10,9 +11,23 @@ pub fn resolve_configuration_with_overrides(
     environment: HashMap<OsString, OsString>,
     file_inputs: ConfigurationFileInputs,
 ) -> Result<ConfigurationOptions, Error> {
+    resolve_configuration_with_overrides_and_root(repo_root, overrides, environment, file_inputs)
+        .map(|(config, _)| config)
+}
+
+/// Like [`resolve_configuration_with_overrides`], but also returns the root
+/// configuration loaded while resolving settings, so callers that need the
+/// shared root config (rather than just its derived settings) can reuse it
+/// without re-reading the file.
+pub fn resolve_configuration_with_overrides_and_root(
+    repo_root: &AbsoluteSystemPath,
+    overrides: ConfigurationOptions,
+    environment: HashMap<OsString, OsString>,
+    file_inputs: ConfigurationFileInputs,
+) -> Result<(ConfigurationOptions, Option<RootConfig>), Error> {
     TurborepoConfigBuilder::new(repo_root)
         .with_override_config(overrides)
-        .build_with_inputs(environment, file_inputs)
+        .build_with_inputs_and_root(environment, file_inputs)
 }
 
 pub fn resolve_configuration_for_shim(
@@ -42,7 +57,7 @@ mod tests {
 
     use super::{
         ConfigurationFileInputs, resolve_configuration_for_shim,
-        resolve_configuration_with_overrides,
+        resolve_configuration_with_overrides, resolve_configuration_with_overrides_and_root,
     };
     use crate::config::{CONFIG_FILE, ConfigurationOptions};
 
@@ -298,6 +313,72 @@ mod tests {
         assert_eq!(from_cli.scm_head(), Some("cli-head"));
         assert_eq!(from_cli.cache_dir().as_str(), "cli-cache");
         assert_eq!(from_cli.concurrency.as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn test_config_with_root_honors_root_turbo_json_flag() {
+        let tmp_dir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
+        let custom = repo_root.join_component("custom-turbo.json");
+        custom
+            .create_with_contents(r#"{"concurrency": "2"}"#)
+            .unwrap();
+
+        let (config, root) = resolve_configuration_with_overrides_and_root(
+            &repo_root,
+            ConfigurationOptions {
+                root_turbo_json_path: Some(custom.clone()),
+                ..Default::default()
+            },
+            environment(),
+            file_inputs(&tmp_dir),
+        )
+        .unwrap();
+
+        assert_eq!(config.concurrency.as_deref(), Some("2"));
+        let root = root.expect("expected a root config");
+        assert_eq!(root.path, custom);
+    }
+
+    #[test]
+    fn test_config_with_root_honors_root_turbo_json_env_override() {
+        let tmp_dir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
+        let custom = repo_root.join_component("alt.json");
+        custom
+            .create_with_contents(r#"{"concurrency": "3"}"#)
+            .unwrap();
+
+        let environment = environment_with(&[("TURBO_ROOT_TURBO_JSON", custom.as_str())]);
+
+        let (config, root) = resolve_configuration_with_overrides_and_root(
+            &repo_root,
+            ConfigurationOptions::default(),
+            environment,
+            file_inputs(&tmp_dir),
+        )
+        .unwrap();
+
+        assert_eq!(config.concurrency.as_deref(), Some("3"));
+        let root = root.expect("expected a root config");
+        assert_eq!(root.path, custom);
+    }
+
+    #[test]
+    fn test_config_with_root_returns_none_when_absent() {
+        let tmp_dir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
+
+        let (config, root) = resolve_configuration_with_overrides_and_root(
+            &repo_root,
+            ConfigurationOptions::default(),
+            environment(),
+            file_inputs(&tmp_dir),
+        )
+        .unwrap();
+
+        assert!(root.is_none());
+        assert_eq!(config.concurrency, None);
     }
 
     #[test]

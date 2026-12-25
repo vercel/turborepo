@@ -1,4 +1,4 @@
-import { getAvailablePackageManagers } from "@turbo/utils";
+import { getAvailablePackageManagers } from "@turbo/utils/managers";
 import type { PackageManager } from "./types";
 import { getWorkspaceDetails } from "./get-workspace-details";
 import { convertProject } from "./convert";

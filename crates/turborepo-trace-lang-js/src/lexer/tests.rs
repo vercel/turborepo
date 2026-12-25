@@ -134,8 +134,49 @@ fn comments_and_hashbang() {
     );
     // `#!` later is not a hashbang.
     assert_eq!(kinds("x\n#!y", Dialect::JS)[0], K::Ident);
-    // Comments ended by a lone CR.
+    // Comments ended by a lone CR, U+2028, or U+2029.
     assert_eq!(kinds("// c\rx", Dialect::JS), vec![K::Ident]);
+    assert_eq!(kinds("// c\u{2028}x", Dialect::JS), vec![K::Ident]);
+    assert_eq!(kinds("// c\u{2029}x", Dialect::JS), vec![K::Ident]);
+    assert_eq!(kinds("#!node\u{2028}x", Dialect::JS), vec![K::Ident]);
+    assert_eq!(kinds("#!node\u{2029}x", Dialect::JS), vec![K::Ident]);
+    // A unicode line terminator sets the newline flag, like `\n`.
+    let (t, _) = lex_all("/*\u{2028}*/x", Dialect::JS);
+    assert_eq!(t, vec![(K::Ident, "x".into())]);
+    let mut lx = Lexer::new("/*\u{2028}*/x".as_bytes(), Dialect::JS);
+    let tok = lx.next_token();
+    assert_eq!(tok.flags & NEWLINE_BEFORE, NEWLINE_BEFORE);
+}
+
+/// Statement starts from the lexer match the parser's, including a real load
+/// after U+2028 and U+2029 (those end a line comment; they are not comment
+/// text).
+#[test]
+fn unicode_line_terminators_match_the_parser() {
+    let src = "// hidden\u{2028}require('dep');\u{2029}// also\u{2029}require('other');\n";
+    let mut lx = Lexer::new(src.as_bytes(), Dialect::JS);
+    let mut loads = Vec::new();
+    loop {
+        let t = lx.next_token();
+        if t.kind == TokKind::Eof {
+            break;
+        }
+        if t.kw == Kw::Require {
+            loads.push(t.start);
+        }
+    }
+    assert!(lx.take_error().is_none());
+    let alloc = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&alloc, src, oxc_span::SourceType::unambiguous()).parse();
+    assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+    let starts: Vec<u32> = parsed
+        .program
+        .body
+        .iter()
+        .map(|s| oxc_span::GetSpan::span(s).start)
+        .collect();
+    assert_eq!(loads, starts);
+    assert_eq!(loads.len(), 2);
 }
 
 #[test]
@@ -239,13 +280,10 @@ fn regex_after_keywords() {
         "return",
         "typeof",
         "case",
-        "yield",
-        "await",
         "void",
         "delete",
         "instanceof",
         "in",
-        "of",
         "new",
         "throw",
         "else",
@@ -261,6 +299,21 @@ fn regex_after_keywords() {
             "after .{kw}"
         );
     }
+    // `of` is an identifier outside a for-of head, so the slash is division.
+    assert!(regexes("of /a'/g").is_empty());
+    assert_eq!(regexes("for (const x of /a'/g) y"), vec!["/a'/g"]);
+    assert_eq!(regexes("for (x of /a'/g) y"), vec!["/a'/g"]);
+    assert_eq!(regexes("for await (const x of /a'/g) y"), vec!["/a'/g"]);
+    // `await` / `yield` allow a regex only in the function that makes them
+    // keywords.
+    assert_eq!(regexes("async function f() { await /a'/g }"), vec!["/a'/g"]);
+    assert!(regexes("function f() { await /a'/g }").is_empty());
+    assert_eq!(regexes("function* g() { yield /a'/g }"), vec!["/a'/g"]);
+    assert!(regexes("function g() { yield /a'/g }").is_empty());
+    // Top-level `await` is ambiguous: division, and an uncertainty, not a regex.
+    let (t, mut lx) = lex_all("await /a'/g", Dialect::JS);
+    assert!(t.iter().all(|(k, _)| *k != K::Regex));
+    assert!(lx.take_error().is_some());
 }
 
 #[test]

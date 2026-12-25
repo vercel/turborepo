@@ -44,7 +44,7 @@
 //!
 //! A reused shard is byte-identical to what a fresh trace of the same tree
 //! would produce, as long as the observations are complete; the property test
-//! in `tests/compose.rs` checks this across random edits.
+//! in `tests/store/compose.rs` checks this across random edits.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -148,14 +148,18 @@ pub struct BuildReport {
 }
 
 /// The build identity, part of the options digest and of packed graphs: turbo's
-/// version (`version.txt`) and the format versions of everything that decides
-/// shard contents. A change to what a shard, a task record or a framework
-/// integration holds bumps one of these constants, so a binary of another
-/// release or format reuses nothing.
+/// version (`version.txt`), the format versions of everything that decides
+/// shard contents, and the support this build compiles in. A change to what a
+/// shard, a task record or a framework integration holds bumps one of these
+/// constants, so a binary of another release or format reuses nothing. The
+/// compiled support ([`turborepo_trace_tasks::support_key`],
+/// [`crate::fw::support_key`]) covers the variation a version cannot: the same
+/// release built with and without a feature-gated group, such as `python`,
+/// records different tasks and inputs for one tree.
 pub fn build_id() -> &'static str {
     static ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
-            "turbo-{}/shard-{}/{}/{}/xfile-{}/manifest-{}/artifact-{}",
+            "turbo-{}/shard-{}/{}/{}/xfile-{}/manifest-{}/artifact-{}/{}/{}",
             turbo_version(),
             shard::FORMAT_VERSION,
             crate::tasks::TASKS_VERSION,
@@ -163,6 +167,8 @@ pub fn build_id() -> &'static str {
             turborepo_trace_lang_js::xfile::codec::VERSION,
             crate::manifest::VERSION,
             crate::artifact::VERSION,
+            turborepo_trace_tasks::support_key(),
+            crate::fw::support_key(),
         )
     });
     &ID
@@ -191,6 +197,8 @@ pub fn options_digest_for(opts: &GraphOptions, tracer: &Tracer, build_id: &str) 
         h.update(s.as_bytes());
     };
     put("turbotrace-graph");
+    #[cfg(windows)]
+    put("confined-listings-4");
     put(env!("CARGO_PKG_VERSION"));
     put(build_id);
     put(&shard::FORMAT_VERSION.to_string());
@@ -392,6 +400,10 @@ const SINK_FLUSH_BYTES: usize = 64 << 20;
 /// batch).
 const ANALYZE_BATCH_FILES: usize = 16_384;
 
+/// Successors of one package edge copied into the shard. A larger expansion is
+/// a covered uncertainty on the package directory, not a silent drop.
+const MAX_PACKAGE_FANOUT: usize = 4_096;
+
 impl ShardSink {
     fn flush(&mut self, store: &Path) -> Result<(), Error> {
         if self.staged.is_empty() {
@@ -442,8 +454,9 @@ impl Listings {
             return;
         }
         self.entries.retain(|(d, _), _| {
-            d.strip_prefix(repo)
-                .map_or(true, |r| !changed.under(&r.to_string_lossy()))
+            d.strip_prefix(repo).map_or(true, |r| {
+                !changed.under(&turborepo_trace_core::fs::graph_path(r))
+            })
         });
     }
 
@@ -1158,6 +1171,14 @@ fn tree_part(
 ) -> TreePart {
     let fs = cx.fs();
     let root = root.to_path_buf();
+    if !crate::normalize::walkups_ok(s.package.root.as_str(), s.probes.as_slice()) {
+        return TreePart {
+            digest: 0,
+            reuse: None,
+            listings: Vec::new(),
+            walked: WalkedDeps::default(),
+        };
+    }
     let mut h = Hasher::new("tree");
     let mut covers: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     let mut reusable = true;
@@ -1463,7 +1484,7 @@ fn tree_part(
     let rel = |p: &Path| -> Option<String> {
         p.strip_prefix(&cx.repo)
             .ok()
-            .map(|r| r.to_string_lossy().into_owned())
+            .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned())
     };
     let mut exact: Vec<u64> = walked
         .iter()
@@ -1689,7 +1710,7 @@ pub(crate) fn found_digest(cx: &Cx, p: &Path) -> u128 {
         "first party"
     });
     if let Ok(rel) = p.strip_prefix(&cx.repo) {
-        let def = &cx.ws.packages[cx.ws.owner(&rel.to_string_lossy())];
+        let def = &cx.ws.packages[cx.ws.owner(&turborepo_trace_core::fs::graph_path(rel))];
         h.str(&def.name);
         h.str(&def.root);
     }
@@ -1746,7 +1767,7 @@ pub(crate) fn seen_state(cx: &Cx, loc: &Path) -> Arc<Seen> {
             // link that comes to lead to another place where nothing is, is followed to
             // that place by a new trace. (A config's walk that listed the link's directory
             // used to leave a record of the link by accident, while it led nowhere:
-            // `turborepo_trace_frameworks::fsx`, `entries`.)
+            // `turborepo_trace_core::fsx`, `entries`.)
             for place in &seen.would_lead {
                 h.str(&rel_to(&cx.repo, &cx.repo, place));
             }
@@ -2148,6 +2169,13 @@ fn first_party_key(
     h.u128(cx.fw_configs.digest_for(&def.root));
     h.str(&def.name);
     h.str(&def.root);
+    // Membership changes native task discovery, not the portable graph format.
+    if let Some(members) = &cx.task_graph.ws.cargo_members {
+        let dir = if def.root.is_empty() { "." } else { &def.root };
+        if !members.contains(dir) {
+            h.str("not-cargo-member");
+        }
+    }
     h.u128(manifest_hash.unwrap_or(0));
     for (p, x) in entries {
         h.str(p);
@@ -2232,9 +2260,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     let make_tracer = || tracer_for(&repo, opts, langs, graph_in_tree.as_deref());
     // The task workspace (every manifest read again) right after discovery,
     // overlapping the tracer and the hash cache.
-    let manifests = crate::smallfiles::SmallFiles::open(
-        &crate::cache_dir(&out).join(crate::cache_file::MANIFESTS),
-    );
+    let manifests = crate::smallfiles::SmallFiles::for_graph(&out);
     let (((ws, task_graph), (lock_loader, locks, lock_hashes)), (hashes, tracer)) = rayon::join(
         || {
             rayon::join(
@@ -2245,7 +2271,8 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                     let ws = Workspace::discover_with(&repo, &files, &manifests, &*opts.members.0);
                     drop(t);
                     let _t = TG.enter();
-                    let tg = crate::tasks::TaskGraph::new(&repo, &ws, &manifests);
+                    let mut tg = crate::tasks::TaskGraph::new(&repo, &ws, &manifests);
+                    tg.ws.cargo_members = opts.members.0.cargo_members().cloned();
                     (ws, tg)
                 },
                 || {
@@ -2283,7 +2310,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         let _ = std::thread::Builder::new()
             .name("turbo-trace-binindex".into())
             .spawn(move || {
-                turborepo_trace_frameworks::fsx::with_fs(&fs, || {
+                turborepo_trace_core::fsx::with_fs(&fs, || {
                     turborepo_trace_tasks::recognizers::bins::npm::prewarm_index(&root)
                 })
             });
@@ -2314,7 +2341,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     }
     listings_prev.warm();
     if turborepo_trace_core::debug::var_os("DEBUG_WALK").is_some() {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "obs cache: {} tree parts, changed walked dirs: {:?}",
             obs_prev.len(),
             tree_changed
@@ -2444,6 +2471,14 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                 .as_ref()
                 .and_then(|m| cx.hashes.hash(&repo.join(m)).ok());
             let (key, old) = p.old.as_ref()?;
+            // Invalid walk-ups are not expanded. Missing the old shard retraces
+            // the package; a shard that loaded but fails the same check does too.
+            if !crate::normalize::walkups_ok(
+                old.get().package.root.as_str(),
+                old.get().probes.as_slice(),
+            ) {
+                return None;
+            }
             static HASH: Span = Span::new("validate: entry hashes of a package (stat)");
             static OBS: Span = Span::new("validate: observation digest of a package");
             let tv = Instant::now();
@@ -2541,7 +2576,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         }
         let mut v: Vec<_> = why.into_iter().collect();
         v.sort_by_key(|e| std::cmp::Reverse(e.1));
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "tree parts: prev {} entries; reuse dirs: {:?}",
             cx.obs_prev.len(),
             &v[..v.len().min(8)]
@@ -2695,7 +2730,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                 );
                 shard.obs.states = states;
                 if debug_assemble() {
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "assemble {:?}: shard {} ms, observations {} ms ({} probes, {} \
                          memberships, {} found)",
                         p.def.root,
@@ -2911,6 +2946,17 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         lock_hashes,
         entries_out,
     );
+    // Never publish a graph that treated a Windows junction or symlink as
+    // a missing input. Selection falls back to the full workspace on error.
+    #[cfg(windows)]
+    if let Some(dir) = cx.fs().incomplete_listing() {
+        return Err(Error::io(
+            dir,
+            std::io::Error::other(
+                "incomplete Windows directory listing (reparse point or unreadable metadata)",
+            ),
+        ));
+    }
     flush_shards(&cx)?;
     mark("build: flush shards");
     manifest.files = crate::manifest::write_files(&store, &files);
@@ -2937,7 +2983,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         let dirs: Vec<&PathBuf> = cx.walked_dirs.iter().collect();
         dirs.par_iter()
             .filter_map(|d| {
-                let rel = d.strip_prefix(&cx.repo).ok()?.to_string_lossy();
+                let rel = turborepo_trace_core::fs::graph_path(d.strip_prefix(&cx.repo).ok()?);
                 let k = dir_hash(&rel);
                 match cx.fs().cached_listing(d) {
                     Some(l) => Some((k, listing_digest(&l))),
@@ -3190,7 +3236,7 @@ fn assemble_first_party(
             let tt = Instant::now();
             let pt = tasks.package_tasks(&p.def.root, &root_abs);
             if debug_assemble() {
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "assemble {:?}: tasks {} ms",
                     p.def.root,
                     tt.elapsed().as_millis()
@@ -3828,6 +3874,13 @@ impl TargetCx<'_> {
                     }
                 };
             }
+            // A link of the tree that leads into the package is an input at its own
+            // path: a diff that makes it lead to another file names the link only.
+            for l in links {
+                if l.starts_with(repo) && !cx.ids.is_third_party(&l.join("x")) {
+                    acc.extra.reads.push(l.clone());
+                }
+            }
             let id = cx.ids.of_root(cx.fs(), &proot, &pname);
             let suffix = Path::new("node_modules").join(&pname);
             let location = links
@@ -3865,7 +3918,7 @@ impl TargetCx<'_> {
             }
         }
         if let Ok(rel) = path.strip_prefix(repo) {
-            let rel = rel.to_string_lossy();
+            let rel = turborepo_trace_core::fs::graph_path(rel);
             let owner = cx.ws.owner(&rel);
             if Some(owner) == self.own {
                 let prel = rel_to(self.root_abs, repo, path);
@@ -4074,6 +4127,12 @@ pub(crate) fn assemble(
     let spec_of = |e: &turborepo_trace_core::AnalyzedEdge| -> String {
         crate::paths::without_repo(repo_str, &e.edge.spec).into_owned()
     };
+    let request_of = |e: &turborepo_trace_core::AnalyzedEdge| -> Option<String> {
+        e.edge
+            .request
+            .as_deref()
+            .map(|r| crate::paths::without_repo(repo_str, r).into_owned())
+    };
     // `key_seen`: the key sets an earlier file of the chunk named, by identity.
     type KeySeen = std::collections::HashSet<usize>;
     let key_norms = KeyNorms::new();
@@ -4177,6 +4236,7 @@ pub(crate) fn assemble(
                             attr,
                             span,
                             spec: spec_of(e),
+                            request: request_of(e),
                             target: t,
                         });
                     }
@@ -4202,8 +4262,37 @@ pub(crate) fn assemble(
                         attr,
                         span,
                         spec: spec_of(e),
+                        request: request_of(e),
                         target: TargetRec::None,
                     });
+                }
+                // A package expansion past the budget is a covered uncertainty, not a
+                // dropped dependency and not one edge record per member.
+                if e.succ.len() > MAX_PACKAGE_FANOUT
+                    && e.edge.kind == turborepo_trace_core::RefKind::Package
+                {
+                    let dir = cx
+                        .tracer
+                        .path_of(e.succ[0])
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("/"));
+                    let u = Uncertainty::new(
+                        turborepo_trace_core::UncertaintyKind::PatternTooBroad,
+                        e.edge.span,
+                        format!(
+                            "package expansion of {} files exceeds the budget; covered by the \
+                             package directory",
+                            e.succ.len()
+                        ),
+                    )
+                    .with_scope(turborepo_trace_core::UncertaintyScope {
+                        dir,
+                        pattern: "*".into(),
+                    });
+                    let effect = crate::convert::effect_of(e.edge.kind);
+                    push_unc(&u, line, effect, &mut uncs);
+                    continue;
                 }
                 for s in &e.succ {
                     let path = cx.tracer.path_of(*s);
@@ -4211,6 +4300,7 @@ pub(crate) fn assemble(
                         attr,
                         span,
                         spec: spec_of(e),
+                        request: request_of(e),
                         target: tcx.classify(&path, &links, &mut acc),
                     });
                 }

@@ -35,11 +35,11 @@ fn run_daemon_command() -> ! {
             .block_on(execute_daemon_command(args))
             .map(|_| 0)
             .unwrap_or_else(|error| {
-                eprintln!("{error:?}");
+                turborepo_stdio::stderrln!("{error:?}");
                 1
             }),
         Err(error) => {
-            eprintln!("failed to build tokio runtime: {error}");
+            turborepo_stdio::stderrln!("failed to build tokio runtime: {error}");
             1
         }
     };
@@ -72,7 +72,7 @@ async fn execute_daemon_command(args: DaemonCli) -> Result<(), turborepo_daemon:
     match command {
         Some(DaemonSubcommand::Clean { clean_logs }) => {
             clean_daemon(&repo_root, custom_turbo_json_path, clean_logs).await?;
-            println!("Done");
+            turborepo_stdio::stdoutln!("Done");
         }
         Some(DaemonSubcommand::Logs) => {
             follow_daemon_logs(&repo_root, custom_turbo_json_path).await?;
@@ -107,7 +107,7 @@ async fn execute_daemon_command(args: DaemonCli) -> Result<(), turborepo_daemon:
             tracing::info!("daemon started");
             let exit_signal = async {
                 if let Err(error) = ctrl_c().await {
-                    eprintln!("error waiting for interrupt signal: {error}");
+                    turborepo_stdio::stderrln!("error waiting for interrupt signal: {error}");
                 }
                 CloseReason::Interrupt
             };
@@ -131,28 +131,30 @@ fn print_lifecycle_output(
     json: bool,
 ) -> Result<(), serde_json::Error> {
     match output {
-        DaemonLifecycleOutput::Restarted => println!("✓ restarted daemon"),
-        DaemonLifecycleOutput::Running => println!("✓ daemon is running"),
-        DaemonLifecycleOutput::Stopped => println!("✓ stopped daemon"),
+        DaemonLifecycleOutput::Restarted => turborepo_stdio::stdoutln!("✓ restarted daemon"),
+        DaemonLifecycleOutput::Running => turborepo_stdio::stdoutln!("✓ daemon is running"),
+        DaemonLifecycleOutput::Stopped => turborepo_stdio::stdoutln!("✓ stopped daemon"),
         DaemonLifecycleOutput::Status(None) if json => {
-            println!(
+            turborepo_stdio::stdoutln!(
                 "{}",
                 serde_json::json!({ "error": DAEMON_NOT_RUNNING_MESSAGE })
             );
         }
-        DaemonLifecycleOutput::Status(None) => println!("x {DAEMON_NOT_RUNNING_MESSAGE}"),
+        DaemonLifecycleOutput::Status(None) => {
+            turborepo_stdio::stdoutln!("x {DAEMON_NOT_RUNNING_MESSAGE}")
+        }
         DaemonLifecycleOutput::Status(Some(status)) if json => {
-            println!("{}", serde_json::to_string_pretty(&status)?);
+            turborepo_stdio::stdoutln!("{}", serde_json::to_string_pretty(&status)?);
         }
         DaemonLifecycleOutput::Status(Some(status)) => {
-            println!("✓ daemon is running");
-            println!("log file: {}", status.log_file);
-            println!(
+            turborepo_stdio::stdoutln!("✓ daemon is running");
+            turborepo_stdio::stdoutln!("log file: {}", status.log_file);
+            turborepo_stdio::stdoutln!(
                 "uptime: {}s",
                 humantime::format_duration(Duration::from_millis(status.uptime_ms))
             );
-            println!("pid file: {}", status.pid_file);
-            println!("socket file: {}", status.sock_file);
+            turborepo_stdio::stdoutln!("pid file: {}", status.pid_file);
+            turborepo_stdio::stdoutln!("socket file: {}", status.sock_file);
         }
     }
 

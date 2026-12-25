@@ -13,7 +13,7 @@ use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_task_id::TaskId;
 use turborepo_types::{
     EffectiveTaskInputs, TaskDefinition, TaskInputChanges, TaskInputs, TaskOutputs,
-    task_input_matching::CompiledEffectiveInputs,
+    task_input_matching::{CompiledEffectiveInputs, GlobCache},
 };
 
 use crate::{Built, Engine};
@@ -80,6 +80,7 @@ pub fn match_tasks_against_changed_files(
         .collect();
 
     let mut compiled_cache: HashMap<(String, EffectiveTaskInputs<'_>), _> = HashMap::new();
+    let mut glob_cache = GlobCache::default();
 
     for task_id in engine.task_ids() {
         let pkg_name = PackageName::from(task_id.package());
@@ -102,13 +103,12 @@ pub fn match_tasks_against_changed_files(
 
         let cache_key = (pkg_str.clone(), inputs);
         if !compiled_cache.contains_key(&cache_key) {
-            let compiled = CompiledEffectiveInputs::compile(inputs, &pkg_str).map_err(|error| {
-                AffectednessError::InvalidGlob {
+            let compiled = CompiledEffectiveInputs::compile(inputs, &pkg_str, &mut glob_cache)
+                .map_err(|error| AffectednessError::InvalidGlob {
                     task: task_id.clone(),
                     glob: error.glob,
                     error: error.error.to_string(),
-                }
-            })?;
+                })?;
             compiled_cache.insert(cache_key.clone(), compiled);
         }
         let compiled = &compiled_cache[&cache_key];
@@ -137,35 +137,14 @@ mod tests {
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
     use turborepo_errors::Spanned;
     use turborepo_repository::{
-        discovery::{DiscoveryResponse, PackageDiscovery},
-        package_graph::PackageGraph,
-        package_json::PackageJson,
-        package_manager::PackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        test_support::StaticPackageDiscovery,
     };
     use turborepo_task_id::TaskId;
     use turborepo_types::{TaskDefinition, TaskInputs};
 
     use super::*;
     use crate::Building;
-
-    struct MockDiscovery;
-
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-            Ok(DiscoveryResponse {
-                package_manager: PackageManager::Npm,
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-            self.discover_packages().await
-        }
-    }
 
     async fn make_pkg_graph(repo_root: &AbsoluteSystemPath, packages: &[&str]) -> PackageGraph {
         let mut pkgs = HashMap::new();
@@ -178,7 +157,7 @@ mod tests {
             pkgs.insert(path, pkg);
         }
         PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(pkgs))
             .build()
             .await

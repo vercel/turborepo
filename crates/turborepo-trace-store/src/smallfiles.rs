@@ -82,9 +82,37 @@ impl SmallFiles {
         }
     }
 
+    /// The graph's dedicated manifest cache. Only this directory, never an
+    /// arbitrary caller's parent directory, may have its permissions narrowed.
+    pub(crate) fn for_graph(out: &Path) -> Self {
+        let dir = crate::cache_dir(out);
+        if crate::private_cache_dir(&dir).is_err() {
+            return Self::in_memory();
+        }
+        Self::open(&dir.join(crate::cache_file::MANIFESTS))
+    }
+
     /// The cache stored at `path` (empty when missing or corrupt).
     pub fn open(path: &Path) -> Self {
         let mut c = Self::in_memory();
+        if let Ok(meta) = path.symlink_metadata() {
+            if !meta.is_file() {
+                return c;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if meta.uid() != rustix::process::geteuid().as_raw() || meta.nlink() != 1 {
+                    return c;
+                }
+                if meta.mode() & 0o077 != 0 {
+                    // Rebuild old shared caches rather than trusting their contents.
+                    c.path = Some(path.to_path_buf());
+                    c.dirty.store(true, Ordering::Relaxed);
+                    return c;
+                }
+            }
+        }
         c.path = Some(path.to_path_buf());
         if let Ok(b) = std::fs::read(path) {
             c.prev = decode(&b).unwrap_or_default();
@@ -184,7 +212,9 @@ impl SmallFiles {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        crate::write_atomic(path, &out)
+        // Unlike shared graph outputs, manifest copies must be private from creation.
+        let dir = path.parent().unwrap_or(Path::new("."));
+        crate::persist_bytes(tempfile::NamedTempFile::new_in(dir)?, path, &out)
     }
 }
 
@@ -290,6 +320,22 @@ mod tests {
         c.save().unwrap();
         let c = SmallFiles::open(&db);
         assert_eq!(c.read(&a).as_deref(), Some(&b"uno"[..]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_cache_is_private_even_after_upgrading() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("cache");
+        let db = dir.join("manifests");
+        for _ in 0..2 {
+            SmallFiles::for_graph(t.path()).save().unwrap();
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(db.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
     }
 
     #[test]

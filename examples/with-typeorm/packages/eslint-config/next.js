@@ -1,35 +1,23 @@
-const { resolve } = require("node:path");
+import pluginNext from "@next/eslint-plugin-next";
+import { defineConfig, globalIgnores } from "eslint/config";
+import pluginReactHooks from "eslint-plugin-react-hooks";
+import globals from "globals";
+import { config as baseConfig } from "./library.js";
 
-const project = resolve(process.cwd(), "tsconfig.json");
-
-/** @type {import("eslint").Linter.Config} */
-module.exports = {
-  extends: [
-    "eslint:recommended",
-    "prettier",
-    require.resolve("@vercel/style-guide/eslint/next"),
-    "turbo",
-  ],
-  globals: {
-    React: true,
-    JSX: true,
-  },
-  env: {
-    node: true,
-    browser: true,
-  },
-  plugins: ["only-warn"],
-  settings: {
-    "import/resolver": {
-      typescript: {
-        project,
+/**
+ * A custom ESLint configuration for Next.js apps.
+ */
+export const nextJsConfig = defineConfig([
+  globalIgnores([".next/**", "out/**", "build/**", "next-env.d.ts"]),
+  baseConfig,
+  {
+    languageOptions: {
+      globals: {
+        ...globals.serviceworker,
+        ...globals.browser,
       },
     },
   },
-  ignorePatterns: [
-    // Ignore dotfiles
-    ".*.js",
-    "node_modules/",
-  ],
-  overrides: [{ files: ["*.js?(x)", "*.ts?(x)"] }],
-};
+  pluginNext.configs["core-web-vitals"],
+  pluginReactHooks.configs.flat.recommended,
+]);

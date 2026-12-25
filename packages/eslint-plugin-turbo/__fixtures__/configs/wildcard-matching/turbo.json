@@ -1,0 +1,9 @@
+{
+  // Patterns an adversarial key has to split many ways before it fails.
+  "globalEnv": ["*A*A*A*A*A*A*A*A*A*A*B"],
+  "pipeline": {
+    "build": {
+      "passThroughEnv": ["*A*A*A*A*A*A*A*A*A*A*C"]
+    }
+  }
+}

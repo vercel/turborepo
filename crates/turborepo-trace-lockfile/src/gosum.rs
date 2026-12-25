@@ -197,32 +197,9 @@ fn tokenize(line: &str) -> Result<(Vec<String>, Option<&str>), String> {
                 i += 2;
             }
             b'"' => {
-                let mut out = String::new();
-                let mut j = i + 1;
-                loop {
-                    match b.get(j) {
-                        None => return Err("unterminated string".into()),
-                        Some(b'"') => break,
-                        Some(b'\\') => {
-                            let Some(&e) = b.get(j + 1) else {
-                                return Err("unterminated string".into());
-                            };
-                            out.push(match e {
-                                b'n' => '\n',
-                                b't' => '\t',
-                                other => other as char,
-                            });
-                            j += 2;
-                        }
-                        Some(_) => {
-                            let ch = line[j..].chars().next().unwrap_or('\u{fffd}');
-                            out.push(ch);
-                            j += ch.len_utf8();
-                        }
-                    }
-                }
+                let (out, next) = interpreted_string(line, i)?;
                 toks.push(out);
-                i = j + 1;
+                i = next;
             }
             b'`' => {
                 let Some(end) = line[i + 1..].find('`') else {
@@ -247,22 +224,117 @@ fn tokenize(line: &str) -> Result<(Vec<String>, Option<&str>), String> {
     Ok((toks, None))
 }
 
+/// Bytes of materialized directive arguments one parse may allocate. A block
+/// verb is shared, not copied per row; unknown bodies are not materialized.
+const DIRECTIVE_BUDGET: usize = 32 * 1024 * 1024;
+
 /// One logical directive line: the verb (from the line or the enclosing block),
 /// its arguments, the trailing comment and the 1-based line number.
 struct Directive<'a> {
-    verb: String,
+    verb: std::rc::Rc<str>,
     args: Vec<String>,
     comment: Option<&'a str>,
     line: usize,
 }
 
+fn known_verb(verb: &str) -> bool {
+    matches!(
+        verb,
+        "module" | "go" | "toolchain" | "require" | "exclude" | "replace" | "tool" | "use"
+    )
+}
+
+/// An interpreted Go string starting at the opening quote `at`. The index after
+/// the closing quote. Every index is a char boundary: a `\` is followed by one
+/// scalar, never by a raw second byte.
+fn interpreted_string(line: &str, at: usize) -> Result<(String, usize), String> {
+    let mut out = String::new();
+    let mut chars = line[at + 1..].char_indices();
+    while let Some((off, ch)) = chars.next() {
+        let abs = at + 1 + off;
+        match ch {
+            '"' => return Ok((out, abs + 1)),
+            '\\' => {
+                let Some((_, esc)) = chars.next() else {
+                    return Err("unterminated string".into());
+                };
+                out.push(decode_escape(&mut chars, esc)?);
+            }
+            _ => out.push(ch),
+        }
+    }
+    Err("unterminated string".into())
+}
+
+fn decode_escape(chars: &mut std::str::CharIndices<'_>, esc: char) -> Result<char, String> {
+    let simple = match esc {
+        'a' => Some('\u{0007}'),
+        'b' => Some('\u{0008}'),
+        'f' => Some('\u{000c}'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        'v' => Some('\u{000b}'),
+        '\\' => Some('\\'),
+        '\'' => Some('\''),
+        '"' => Some('"'),
+        _ => None,
+    };
+    if let Some(ch) = simple {
+        return Ok(ch);
+    }
+    let hex = |chars: &mut std::str::CharIndices<'_>, n: usize| -> Result<u32, String> {
+        let mut value = 0u32;
+        for _ in 0..n {
+            let Some((_, ch)) = chars.next() else {
+                return Err("unterminated string".into());
+            };
+            let digit = ch.to_digit(16).ok_or("unsupported escape")?;
+            value = (value << 4) | digit;
+        }
+        Ok(value)
+    };
+    let code = match esc {
+        'x' => hex(chars, 2)?,
+        'u' => hex(chars, 4)?,
+        'U' => hex(chars, 8)?,
+        '0'..='7' => {
+            let mut value = esc.to_digit(8).ok_or("unsupported escape")?;
+            for _ in 0..2 {
+                let Some((_, ch)) = chars.next() else {
+                    return Err("unterminated string".into());
+                };
+                value = value * 8 + ch.to_digit(8).ok_or("unsupported escape")?;
+            }
+            value
+        }
+        _ => return Err("unsupported escape".into()),
+    };
+    char::from_u32(code).ok_or_else(|| "unsupported escape".into())
+}
+
 /// Splits a `go.mod`/`go.work` file into directives, expanding `verb ( ... )`
-/// blocks.
+/// blocks. The block verb is one shared string. An unknown verb's body is
+/// skipped before any entry is stored. Materialized argument text past
+/// [`DIRECTIVE_BUDGET`] is a syntax error, not a partial parse.
 fn directives(src: &str) -> Result<Vec<Directive<'_>>, (usize, String)> {
     let mut out = Vec::new();
-    let mut block: Option<String> = None;
+    let mut block: Option<std::rc::Rc<str>> = None;
+    let mut unknown_block = false;
+    let mut used = 0usize;
+    let charge = |used: &mut usize, text: &str| -> bool {
+        *used = used.saturating_add(text.len());
+        *used <= DIRECTIVE_BUDGET
+    };
     for (n, line) in src.lines().enumerate() {
         let lineno = n + 1;
+        if unknown_block {
+            let (toks, _) = tokenize(line).map_err(|e| (lineno, e))?;
+            if toks.len() == 1 && toks[0] == ")" {
+                unknown_block = false;
+            }
+            continue;
+        }
         let (toks, comment) = tokenize(line).map_err(|e| (lineno, e))?;
         if toks.is_empty() {
             continue;
@@ -272,8 +344,11 @@ fn directives(src: &str) -> Result<Vec<Directive<'_>>, (usize, String)> {
                 block = None;
                 continue;
             }
+            if !toks.iter().all(|t| charge(&mut used, t)) {
+                return Err((lineno, "directive expansion exceeds the budget".into()));
+            }
             out.push(Directive {
-                verb: verb.clone(),
+                verb: std::rc::Rc::clone(verb),
                 args: toks,
                 comment,
                 line: lineno,
@@ -281,15 +356,23 @@ fn directives(src: &str) -> Result<Vec<Directive<'_>>, (usize, String)> {
             continue;
         }
         if toks.len() == 2 && toks[1] == "(" {
-            block = Some(toks[0].clone());
+            if known_verb(&toks[0]) {
+                block = Some(std::rc::Rc::from(toks[0].as_str()));
+            } else {
+                unknown_block = true;
+            }
             continue;
         }
         // `verb ( )` on one line, or a one-line block `verb ( a b )`.
         if toks.len() >= 3 && toks[1] == "(" && toks.last().is_some_and(|t| t == ")") {
-            if toks.len() > 3 {
+            if known_verb(&toks[0]) && toks.len() > 3 {
+                let args = toks[2..toks.len() - 1].to_vec();
+                if !args.iter().all(|t| charge(&mut used, t)) {
+                    return Err((lineno, "directive expansion exceeds the budget".into()));
+                }
                 out.push(Directive {
-                    verb: toks[0].clone(),
-                    args: toks[2..toks.len() - 1].to_vec(),
+                    verb: std::rc::Rc::from(toks[0].as_str()),
+                    args,
                     comment,
                     line: lineno,
                 });
@@ -298,15 +381,22 @@ fn directives(src: &str) -> Result<Vec<Directive<'_>>, (usize, String)> {
         }
         let mut it = toks.into_iter();
         let verb = it.next().unwrap_or_default();
+        if !known_verb(&verb) {
+            continue;
+        }
+        let args: Vec<String> = it.collect();
+        if !charge(&mut used, &verb) || !args.iter().all(|t| charge(&mut used, t)) {
+            return Err((lineno, "directive expansion exceeds the budget".into()));
+        }
         out.push(Directive {
-            verb,
-            args: it.collect(),
+            verb: std::rc::Rc::from(verb),
+            args,
             comment,
             line: lineno,
         });
     }
-    if block.is_some() {
-        return Err((src.lines().count(), "unterminated block".into()));
+    if block.is_some() || unknown_block {
+        return Err((src.lines().count().max(1), "unterminated block".into()));
     }
     Ok(out)
 }
@@ -360,7 +450,7 @@ fn is_indirect(comment: Option<&str>) -> bool {
 pub fn parse_go_mod(src: &str) -> crate::Result<GoMod> {
     let mut m = GoMod::default();
     for d in directives(src).map_err(|(l, e)| syntax(l, e))? {
-        match d.verb.as_str() {
+        match d.verb.as_ref() {
             "module" => {
                 m.module = Some(
                     d.args
@@ -396,7 +486,7 @@ pub fn parse_go_mod(src: &str) -> crate::Result<GoMod> {
 pub fn parse_go_work(src: &str) -> crate::Result<GoWork> {
     let mut w = GoWork::default();
     for d in directives(src).map_err(|(l, e)| syntax(l, e))? {
-        match d.verb.as_str() {
+        match d.verb.as_ref() {
             "go" => w.go = d.args.first().cloned(),
             "use" => w.uses.extend(d.args.first().cloned()),
             "replace" => w.replaces.push(parse_replace(&d)?),
@@ -654,8 +744,22 @@ godebug default=go1.21
         assert!(parse_go_mod("require (\n x v1\n").is_err());
         assert!(parse_go_mod("module \"m\n").is_err());
         assert!(parse_go_sum("x\n").is_err());
-        // Unknown directives are fine.
+        // Unknown directives are fine, including a block whose body is not stored.
         assert!(parse_go_mod("module m\nfrobnicate a b c\nignore ./x\n").is_ok());
+        assert!(parse_go_mod("module m\nignore (\n\t./a\n\t./b\n)\nrequire x v1.0.0\n").is_ok());
+    }
+
+    #[test]
+    fn malformed_escape_before_a_multibyte_character_is_a_syntax_error() {
+        // `é` is two bytes. A byte-wise skip after `\` used to index into it.
+        let go_mod = "module \"\\\u{00e9}\"\n";
+        let go_work = "go 1.22\nuse \"\\\u{00e9}\"\n";
+        assert!(parse_go_mod(go_mod).is_err());
+        assert!(parse_go_work(go_work).is_err());
+        let quoted = parse_go_mod("module \"a\\nb\"\n").unwrap();
+        assert_eq!(quoted.module.as_deref(), Some("a\nb"));
+        let work = parse_go_work("go 1.22\nuse \"a\\tb\"\n").unwrap();
+        assert_eq!(work.uses, ["a\tb"]);
     }
 
     #[test]

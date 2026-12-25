@@ -1,4 +1,3 @@
-import { name } from "ci-info";
 import { TelemetryClient } from "../client";
 import type { Event } from "./types";
 
@@ -14,13 +13,6 @@ const TASK_ALLOWLIST: Readonly<Array<string>> = [
 ] as const;
 
 export class TurboIgnoreTelemetry extends TelemetryClient {
-  trackCI(): Event | undefined {
-    return this.track({
-      key: "ci",
-      value: name ?? "unknown"
-    });
-  }
-
   /**
    * Track the workspace argument if it's provided.
    * We only track if it's provided, not what it was

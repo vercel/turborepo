@@ -14,7 +14,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use turborepo_tool_install::{Activation, EnvKey, UserStore};
+use turborepo_setup::host_tools::{HostToolRecord, HostTools};
+use turborepo_tool_install::{Activation, EnvKey, Live, UserStore};
 
 const LIMIT: u64 = 1024 * 1024;
 
@@ -40,6 +41,10 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selection: Option<String>,
     env: EnvKey,
+    /// Validated host-provided tools (`TURBO_SETUP_HOST_TOOLS`) bound to this
+    /// clone's environment, keyed by canonical tool ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    host_tools: BTreeMap<String, HostToolRecord>,
 }
 
 impl Record {
@@ -244,6 +249,38 @@ fn private_directory(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Every environment a repository record still binds, or `None` when a record
+/// cannot be judged and removal must not run on a partial view.
+pub(crate) fn live(store: &UserStore) -> Option<Live> {
+    let entries = match fs::read_dir(store.repos()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Live::of([])),
+        Err(_) => return None,
+    };
+    let mut envs = Vec::new();
+    for entry in entries {
+        let entry = entry.ok()?;
+        if !entry.file_type().ok()?.is_dir() {
+            continue;
+        }
+        let directory = entry.path();
+        let Some(bytes) = read(&directory.join("record.json"), true).ok()? else {
+            continue;
+        };
+        let record: Record = serde_json::from_slice(&bytes).ok()?;
+        if record.schema != SCHEMA || directory != store.repo(&record.root) {
+            return None;
+        }
+        match identity(&record.root) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+            Ok((_, inode)) if inode != record.inode => {}
+            Ok(_) => envs.push(record.env),
+        }
+    }
+    Some(Live::of(envs))
+}
+
 impl TrustStore {
     // `UserStore` located the store outside the repository. No writes until
     // publication. Missing user state simply prohibits reuse.
@@ -369,6 +406,33 @@ impl TrustStore {
         Ok(self.load()?.map(|record| record.env))
     }
 
+    /// An empty host map is a recorded all-managed installation, not a reason
+    /// for readiness checks to select new tools from PATH.
+    pub(super) fn current_host_tools(&self) -> io::Result<Option<HostTools>> {
+        let Some(record) = self.load()? else {
+            return Ok(None);
+        };
+        let lock = read(&self.root.join("turbo.lock"), false)?;
+        if !self.same_directory(&record)? || !record.resolves(lock.as_deref()) {
+            return Ok(None);
+        }
+        HostTools::from_map(record.host_tools)
+            .map(Some)
+            .map_err(io::Error::other)
+    }
+
+    /// Validated host-provided tools recorded for this repository, or empty
+    /// when none were recorded or no valid record exists.
+    pub(super) fn recorded_host_tools(&self) -> io::Result<HostTools> {
+        let Some(record) = self.load()? else {
+            return Ok(HostTools::empty());
+        };
+        if !self.same_directory(&record)? || record.host_tools.is_empty() {
+            return Ok(HostTools::empty());
+        }
+        HostTools::from_map(record.host_tools).map_err(io::Error::other)
+    }
+
     /// Each tool's version in the environment this clone last set up, by id,
     /// so a report can say what a run changed. Only a report reads this, so an
     /// unreadable record or a missing environment answers `None`.
@@ -414,9 +478,20 @@ impl TrustStore {
     /// only a `--no-lock` record for the planned clone-local selection. The
     /// record must name this directory and exactly the plan's environment.
     /// Never writes and never reads a tree.
+    #[cfg(test)]
     pub(super) fn authorize(
         &self,
         plan: &turborepo_setup::activation::ActivationPlan,
+    ) -> Result<Option<Activation>, super::authorization::Error> {
+        self.authorize_with_host(plan, &HostTools::empty())
+    }
+
+    /// [`TrustStore::authorize`] requiring the recorded `host_tools` map to
+    /// match the validated `host_tools` used to plan `plan`.
+    pub(super) fn authorize_with_host(
+        &self,
+        plan: &turborepo_setup::activation::ActivationPlan,
+        host_tools: &HostTools,
     ) -> Result<Option<Activation>, super::authorization::Error> {
         let Some(record) = self.load()? else {
             return Ok(None);
@@ -424,6 +499,7 @@ impl TrustStore {
         let lock = read(&self.root.join("turbo.lock"), false)?;
         if !record.resolves(lock.as_deref())
             || &record.env != plan.selection().key()
+            || record.host_tools != *host_tools.as_map()
             || !self.same_directory(&record)?
         {
             return Ok(None);
@@ -441,11 +517,28 @@ impl TrustStore {
     /// Binds this repository to `env`, which setup just converged, under the
     /// source and writer guards. `selection` is a `--no-lock` clone's
     /// selection; with neither it nor turbo.lock, no record remains.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn publish(&self, env: &EnvKey, selection: Option<&[u8]>) -> io::Result<()> {
-        self.write_record(env, selection)
+        self.publish_with_host(env, selection, &HostTools::empty())
     }
 
-    fn write_record(&self, env: &EnvKey, selection: Option<&[u8]>) -> io::Result<()> {
+    /// [`TrustStore::publish`] recording validated host-provided tools
+    /// alongside the environment key.
+    pub(crate) fn publish_with_host(
+        &self,
+        env: &EnvKey,
+        selection: Option<&[u8]>,
+        host_tools: &HostTools,
+    ) -> io::Result<()> {
+        self.write_record(env, selection, host_tools)
+    }
+
+    fn write_record(
+        &self,
+        env: &EnvKey,
+        selection: Option<&[u8]>,
+        host_tools: &HostTools,
+    ) -> io::Result<()> {
         self.load()?;
         let lock = read(&self.root.join("turbo.lock"), false)?;
         // A committed lock is the resolution; a clone-local selection only
@@ -473,6 +566,7 @@ impl TrustStore {
             lock_sha256: lock.as_deref().map(hash),
             selection,
             env: env.clone(),
+            host_tools: host_tools.as_map().clone(),
         })
         .map_err(io::Error::other)?;
         if bytes.len() as u64 > LIMIT {

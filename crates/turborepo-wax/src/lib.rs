@@ -370,8 +370,8 @@ impl From<WalkError> for GlobError {
 /// invalid syntax. Programs must also follow rules as described in the
 /// [repository documentation](https://github.com/olson-sean-k/wax/blob/master/README.md), which are designed
 /// to avoid nonsense expressions and ambiguity. Lastly, compilation errors
-/// occur **only if the size of the compiled program is too large** (all other
-/// compilation errors are considered internal bugs and will panic).
+/// occur when the regex backend rejects the encoded program, such as when its
+/// compiled size is too large.
 ///
 /// When the `miette` feature is enabled, this and other error types implement
 /// the [`Diagnostic`] trait. Due to a technical limitation, this may not be
@@ -1332,6 +1332,84 @@ mod tests {
         assert!(Glob::new("**/**?/**").is_err());
     }
 
+    /// Builds `{a,{a,{a,...}}}` with `depth` nested alternatives.
+    fn nested_alternatives(depth: usize) -> String {
+        let mut expression = "{a,".repeat(depth);
+        expression.push('a');
+        expression.push_str(&"}".repeat(depth));
+        expression
+    }
+
+    /// Builds `<a<a<a,...>>>` with `depth` nested repetitions.
+    fn nested_repetitions(depth: usize) -> String {
+        let mut expression = "<a".repeat(depth);
+        expression.push('a');
+        expression.push_str(&">".repeat(depth));
+        expression
+    }
+
+    /// Builds `<a<a<a,...:1>:1>:1>` with `depth` nested converged repetitions.
+    fn nested_converged_repetitions(depth: usize) -> String {
+        let mut expression = String::from("a");
+        for _ in 0..depth {
+            expression = format!("<a{expression}:1>");
+        }
+        expression
+    }
+
+    #[test]
+    fn build_glob_with_deepest_accepted_nesting() {
+        // The outermost expression is one level of the limit.
+        let depth = crate::token::MAX_GLOB_DEPTH - 1;
+        Glob::new(&nested_alternatives(depth)).unwrap();
+
+        // Siblings are all at the same depth, so a wide expression does not
+        // count against the limit.
+        let wide = format!(
+            "{{{}}}",
+            (0..1_000)
+                .map(|i| format!("a{i}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        Glob::new(&wide).unwrap();
+    }
+
+    #[test]
+    fn check_glob_with_nested_repetitions_in_bounded_time() {
+        // Each level of these expressions keeps a literal beside a nested
+        // repetition. Checking a repetition used to query the variance of its
+        // sub-tokens both while coalescing and while aggregating, so the work
+        // doubled with every level of nesting and the deepest expression the
+        // parser accepts took minutes to check. The budget is far above what the
+        // work takes, but far below what it used to.
+        let depth = crate::token::MAX_GLOB_DEPTH - 1;
+        for expression in [
+            nested_repetitions(depth),
+            nested_converged_repetitions(depth),
+        ] {
+            let start = std::time::Instant::now();
+            Glob::new(&expression).unwrap();
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(5),
+                "checking `{expression}` took {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reject_glob_with_excessive_nesting() {
+        let depth = crate::token::MAX_GLOB_DEPTH;
+        assert!(Glob::new(&nested_alternatives(depth)).is_err());
+        assert!(Glob::new(&nested_repetitions(depth)).is_err());
+        // Nesting far beyond the limit must fail without exhausting the stack,
+        // and whether or not the expression is well formed.
+        assert!(Glob::new(&nested_alternatives(100_000)).is_err());
+        assert!(Glob::new(&nested_repetitions(100_000)).is_err());
+        assert!(Glob::new(&"{a,".repeat(100_000)).is_err());
+    }
+
     #[test]
     fn reject_glob_with_unescaped_meta_characters_in_class_tokens() {
         assert!(Glob::new("a/[a-z-]/c").is_err());
@@ -1386,6 +1464,48 @@ mod tests {
     #[test]
     fn reject_glob_with_invalid_repetition_bounds_tokens() {
         assert!(Glob::new("<a/:0,0>").is_err());
+    }
+
+    #[test]
+    fn reject_glob_with_out_of_range_repetition_bounds() {
+        let over_u32 = u64::from(u32::MAX) + 1;
+        for expression in [
+            format!("<?:{over_u32}>"),
+            format!("<?:{over_u32},>"),
+            format!("<?:1,{over_u32}>"),
+            format!("<a:0,{over_u32}>"),
+            format!("<a:{over_u32},>"),
+            format!("<[a-z]:{over_u32}>"),
+            format!("<a*:{over_u32}>"),
+            format!("<{{a,bc}}:{over_u32}>"),
+        ] {
+            assert!(
+                matches!(
+                    Glob::new(&expression),
+                    Err(BuildError {
+                        kind: BuildErrorKind::Parse(_),
+                        ..
+                    }),
+                ),
+                "expected parse error for `{expression}`",
+            );
+        }
+
+        assert!(matches!(
+            Glob::new(&format!("<?:{}>", u32::MAX)),
+            Err(BuildError {
+                kind: BuildErrorKind::Compile(_),
+                ..
+            }),
+        ));
+
+        assert!(matches!(
+            Glob::new(&format!("<<<a:{0}>:{0}>:2>b", u32::MAX)),
+            Err(BuildError {
+                kind: BuildErrorKind::Rule(_),
+                ..
+            }),
+        ));
     }
 
     #[test]
@@ -1472,6 +1592,28 @@ mod tests {
         assert!(matches!(
             Glob::new("<a*:1000000>"),
             Err(BuildError {
+                kind: BuildErrorKind::Compile(_),
+                ..
+            }),
+        ));
+    }
+
+    #[test]
+    fn reject_deeply_nested_any_combinator_as_compile_error() {
+        let mut nested = crate::any(["a"]).unwrap();
+        let mut compile_error = None;
+        for _ in 0..200 {
+            match crate::any([nested]) {
+                Ok(next) => nested = next,
+                Err(error) => {
+                    compile_error = Some(error);
+                    break;
+                }
+            }
+        }
+        assert!(matches!(
+            compile_error,
+            Some(BuildError {
                 kind: BuildErrorKind::Compile(_),
                 ..
             }),

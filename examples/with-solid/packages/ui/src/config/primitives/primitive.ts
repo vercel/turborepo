@@ -1,32 +1,18 @@
-// imports
-import { JSX } from "solid-js";
+import type { JSX } from "@solidjs/web";
 
-/**
- ========= ELEMENT STARTS ===========
-**/
-
-// Button
+// Native element and prop types for shared components.
 type ButtonElement = HTMLButtonElement;
 type PrimitiveButtonProps = JSX.IntrinsicElements["button"];
-
-// Div
 type DivElement = HTMLDivElement;
-type PrimitiveDivProps = JSX.IntrinsicElements['div'];
-
-// Span
+type PrimitiveDivProps = JSX.IntrinsicElements["div"];
 type SpanElement = HTMLSpanElement;
-type PrimitiveSpanProps = JSX.IntrinsicElements['span'];
+type PrimitiveSpanProps = JSX.IntrinsicElements["span"];
 
-/**
- ========= ELEMENT ENDS =============
-**/
-
-// exports
 export type {
-    ButtonElement,
-    PrimitiveButtonProps,
-    DivElement,
-    PrimitiveDivProps,
-    SpanElement,
-    PrimitiveSpanProps
+  ButtonElement,
+  PrimitiveButtonProps,
+  DivElement,
+  PrimitiveDivProps,
+  SpanElement,
+  PrimitiveSpanProps,
 };

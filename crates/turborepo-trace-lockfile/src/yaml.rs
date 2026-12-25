@@ -16,7 +16,7 @@
 //! lockfile never materializes as one tree. Scalars borrow from the input
 //! unless they contain escapes.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, mem};
 
 /// A parsed YAML value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +74,27 @@ impl<'a> Node<'a> {
     }
 }
 
+impl Drop for Node<'_> {
+    fn drop(&mut self) {
+        // Iterative so a deep tree cannot overflow the stack while it is destroyed,
+        // including on the error path.
+        let mut stack = Vec::new();
+        drain_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            drain_children(&mut node, &mut stack);
+            let _ = mem::replace(&mut node, Node::Null);
+        }
+    }
+}
+
+fn drain_children<'a>(node: &mut Node<'a>, stack: &mut Vec<Node<'a>>) {
+    match node {
+        Node::Map(entries) => stack.extend(entries.drain(..).map(|(_, n)| n)),
+        Node::Seq(items) => stack.append(items),
+        Node::Scalar(_) | Node::Null => {}
+    }
+}
+
 /// A syntax error with a 1-based line number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct YamlError {
@@ -94,11 +115,14 @@ enum ExplicitValue {
     Inline,
 }
 
+const MAX_YAML_DEPTH: u32 = 64;
+
 /// Line-oriented recursive-descent parser over one document.
 pub(crate) struct Parser<'a> {
     src: &'a str,
     b: &'a [u8],
     pos: usize,
+    depth: u32,
     /// `(pos, indent)` of the last [`Parser::peek_content_line`] result: the
     /// same line is peeked several times while deciding what a value is.
     peeked: Option<(usize, Option<usize>)>,
@@ -116,6 +140,7 @@ impl<'a> Parser<'a> {
             src,
             b: src.as_bytes(),
             pos: 0,
+            depth: 0,
             peeked: None,
             explicit: None,
         }
@@ -305,10 +330,10 @@ impl<'a> Parser<'a> {
         }
         self.skip_spaces();
         if self.peek() == Some(b'{') {
-            let node = self.flow_value()?;
+            let mut node = self.flow_value()?;
             self.finish_line()?;
-            if let Node::Map(entries) = node {
-                for (k, v) in entries {
+            if let Node::Map(entries) = &mut node {
+                for (k, v) in entries.drain(..) {
                     f(k, v)?;
                 }
             }
@@ -465,9 +490,24 @@ impl<'a> Parser<'a> {
         Ok(key)
     }
 
+    fn enter(&mut self) -> Result<()> {
+        if self.depth >= MAX_YAML_DEPTH {
+            return self.err("nesting limit exceeded");
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     /// Parses the value after `key:` (cursor right after the colon).
     /// `parent_indent` is the column of the key.
     pub(crate) fn value(&mut self, parent_indent: usize) -> Result<Node<'a>> {
+        self.enter()?;
+        let node = self.value_at(parent_indent);
+        self.depth -= 1;
+        node
+    }
+
+    fn value_at(&mut self, parent_indent: usize) -> Result<Node<'a>> {
         match self.explicit_value() {
             Some(ExplicitValue::Missing) => return Ok(Node::Null),
             Some(ExplicitValue::CompactMap(col)) => {
@@ -509,6 +549,13 @@ impl<'a> Parser<'a> {
     }
 
     fn block_child(&mut self, parent_indent: usize) -> Result<Node<'a>> {
+        self.enter()?;
+        let node = self.block_child_at(parent_indent);
+        self.depth -= 1;
+        node
+    }
+
+    fn block_child_at(&mut self, parent_indent: usize) -> Result<Node<'a>> {
         let Some(ind) = self.peek_content_line()? else {
             return Ok(Node::Null);
         };
@@ -805,6 +852,13 @@ impl<'a> Parser<'a> {
     }
 
     fn flow_value(&mut self) -> Result<Node<'a>> {
+        self.enter()?;
+        let node = self.flow_value_at();
+        self.depth -= 1;
+        node
+    }
+
+    fn flow_value_at(&mut self) -> Result<Node<'a>> {
         match self.peek() {
             Some(b'{') => {
                 self.pos += 1;
@@ -1143,5 +1197,19 @@ after: 1
         assert_eq!(e.line, 2);
         assert!(parse_document("a: &x 1\n").is_err());
         assert!(parse_document("a: 'open\n").is_err());
+    }
+
+    #[test]
+    fn nesting_limit_is_an_error() {
+        let mut src = String::from("a: ");
+        for _ in 0..80 {
+            src.push_str("{k: ");
+        }
+        src.push('1');
+        for _ in 0..80 {
+            src.push('}');
+        }
+        let err = parse_document(&src).unwrap_err();
+        assert!(err.message.contains("nesting"));
     }
 }

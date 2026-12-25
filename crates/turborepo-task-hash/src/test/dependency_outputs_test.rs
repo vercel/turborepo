@@ -10,7 +10,7 @@ fn dependency_output_hashes(
     repo_root: &AbsoluteSystemPathBuf,
     graph: &PackageGraph,
     packages: &[&str],
-) -> Arc<FileHashes> {
+) -> Arc<FileHashes<OidHash>> {
     let scm = SCM::new(repo_root);
     let mut combined = BTreeMap::new();
     for package in packages {
@@ -42,21 +42,18 @@ fn dependency_output_hashes(
 fn consumer_hash_with_outputs(
     repo_root: &AbsoluteSystemPathBuf,
     graph: &PackageGraph,
-    dependency_outputs: Arc<FileHashes>,
+    dependency_outputs: Arc<FileHashes<OidHash>>,
     producers: &[(&TaskId<'static>, &str)],
 ) -> String {
     let consumer = TaskId::new("app", "build").into_owned();
     let eager_inputs = Arc::new(FileHashes(Vec::new()));
-    let run_opts = TestRunOpts {
-        single_package: true,
-    };
     let env = EnvironmentVariableMap::default();
     let hasher = TaskHasher::new(
         PackageInputsHashes {
             hashes: HashMap::from([(consumer.clone(), eager_inputs.as_ref().clone().hash())]),
             expanded_hashes: HashMap::from([(consumer.clone(), eager_inputs)]),
         },
-        &run_opts,
+        test_hash_config(true),
         &env,
         &crate::global_hash::TEST_GLOBAL_HASHES,
         repo_root,
@@ -87,7 +84,6 @@ fn consumer_hash_with_outputs(
             TaskHashRequest {
                 task_id: &consumer,
                 task_definition: &TaskDefinition::default(),
-                task_env_mode: EnvMode::Strict,
                 package_context: &package_context,
                 dependency_set: &dependency_set,
                 telemetry: PackageTaskEventBuilder::new("app", "build"),
@@ -101,6 +97,7 @@ fn consumer_hash_with_outputs(
             },
         )
         .unwrap()
+        .hash
 }
 
 #[tokio::test]

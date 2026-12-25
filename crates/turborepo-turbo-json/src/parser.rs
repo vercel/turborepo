@@ -10,12 +10,11 @@ use biome_deserialize::{
     Deserializable, DeserializableValue, DeserializationDiagnostic, DeserializationVisitor,
     VisitableType,
 };
-use biome_diagnostics::DiagnosticExt;
 use biome_json_parser::JsonParserOptions;
 use biome_json_syntax::TextRange;
 use miette::Diagnostic;
 use thiserror::Error;
-use turborepo_errors::{ParseDiagnostic, Spanned, WithMetadata};
+use turborepo_errors::{MAX_PARSE_DIAGNOSTICS, ParseDiagnostic, Spanned, WithMetadata};
 use turborepo_task_id::TaskName;
 use turborepo_unescape::UnescapedString;
 
@@ -113,10 +112,15 @@ impl DeserializationVisitor for RawCommandVisitor {
         name: &str,
         diagnostics: &mut Vec<DeserializationDiagnostic>,
     ) -> Option<Self::Output> {
-        let items: Vec<Spanned<UnescapedString>> = values
-            .flatten()
-            .filter_map(|value| Spanned::deserialize(&value, name, diagnostics))
-            .collect();
+        let mut items = Vec::new();
+        for value in values.flatten() {
+            if diagnostics.len() > MAX_PARSE_DIAGNOSTICS {
+                break;
+            }
+            if let Some(item) = Spanned::deserialize(&value, name, diagnostics) {
+                items.push(item);
+            }
+        }
         // An empty array is the same opt-out as `null`.
         if items.is_empty() {
             return Some(RawCommand::OptOut);
@@ -133,6 +137,9 @@ impl DeserializationVisitor for RawCommandVisitor {
     ) -> Option<Self::Output> {
         let mut entries = Vec::new();
         for (key, value) in members.flatten() {
+            if diagnostics.len() > MAX_PARSE_DIAGNOSTICS {
+                break;
+            }
             let Some(key) = Spanned::<String>::deserialize(&key, name, diagnostics) else {
                 continue;
             };
@@ -185,6 +192,9 @@ impl DeserializationVisitor for RawTaskInputVisitor {
         };
 
         for (key, value) in members.flatten() {
+            if diagnostics.len() > MAX_PARSE_DIAGNOSTICS {
+                break;
+            }
             let key = String::deserialize(&key, "", diagnostics)?;
             match key.as_str() {
                 "mode" => {
@@ -230,6 +240,9 @@ impl DeserializationVisitor for PipelineVisitor {
     ) -> Option<Self::Output> {
         let mut result = BTreeMap::new();
         for (key, value) in members.flatten() {
+            if diagnostics.len() > MAX_PARSE_DIAGNOSTICS {
+                break;
+            }
             let task_name_range = value.range();
             let task_name = TaskName::from(String::from(UnescapedString::deserialize(
                 &key,
@@ -262,42 +275,6 @@ impl WithMetadata for Pipeline {
             entry.add_path(path.clone());
             entry.value.add_path(path.clone());
         }
-    }
-}
-
-impl WithMetadata for RawTaskDefinition {
-    fn add_text(&mut self, text: Arc<str>) {
-        self.tags.add_text(text.clone());
-        self.depends_on.add_text(text.clone());
-        if let Some(depends_on) = &mut self.depends_on {
-            depends_on.value.add_text(text.clone());
-        }
-        self.env.add_text(text.clone());
-        self.inputs.add_text(text.clone());
-        self.pass_through_env.add_text(text.clone());
-        self.persistent.add_text(text.clone());
-        self.interruptible.add_text(text.clone());
-        self.outputs.add_text(text.clone());
-        self.output_logs.add_text(text.clone());
-        self.interactive.add_text(text.clone());
-        self.with.add_text(text);
-    }
-
-    fn add_path(&mut self, path: Arc<str>) {
-        self.tags.add_path(path.clone());
-        self.depends_on.add_path(path.clone());
-        if let Some(depends_on) = &mut self.depends_on {
-            depends_on.value.add_path(path.clone());
-        }
-        self.env.add_path(path.clone());
-        self.inputs.add_path(path.clone());
-        self.pass_through_env.add_path(path.clone());
-        self.persistent.add_path(path.clone());
-        self.interruptible.add_path(path.clone());
-        self.outputs.add_path(path.clone());
-        self.output_logs.add_path(path.clone());
-        self.interactive.add_path(path.clone());
-        self.with.add_path(path);
     }
 }
 
@@ -613,16 +590,7 @@ pub fn parse_turbo_json<T: Deserializable + WithMetadata>(
     );
 
     if !errors.is_empty() {
-        let diagnostics = errors
-            .into_iter()
-            .map(|d| {
-                d.with_file_source_code(text)
-                    .with_file_path(file_path)
-                    .as_ref()
-                    .into()
-            })
-            .collect();
-
+        let diagnostics = ParseDiagnostic::from_biome_diagnostics(errors, file_path, text);
         return Err(BiomeParseError::new(diagnostics));
     }
 
@@ -639,6 +607,37 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+
+    #[test]
+    fn test_task_fields_attach_source_metadata() {
+        let json = r#"{"tasks":{"build":{"extends":true,"description":"build","cache":false,"envMode":"loose","experimentalCI":true,"command":["cargo","test"],"dependsOn":["^build"],"inputs":["src/**"]}}}"#;
+        let root = RawRootTurboJson::parse(json, "turbo.json").unwrap();
+        let tasks = root.tasks.unwrap();
+        let task = tasks.get(&TaskName::from("build")).unwrap();
+
+        fn assert_metadata<T>(field: &Option<Spanned<T>>, name: &str, source: &str) {
+            let field = field.as_ref().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(field.range.is_some(), "{name} missing source range");
+            assert_eq!(field.text.as_deref(), Some(source), "{name} text");
+            assert_eq!(field.path.as_deref(), Some("turbo.json"), "{name} path");
+        }
+
+        assert_metadata(&task.extends, "extends", json);
+        assert_metadata(&task.description, "description", json);
+        assert_metadata(&task.cache, "cache", json);
+        assert_metadata(&task.env_mode, "envMode", json);
+        assert_metadata(&task.experimental_ci, "experimentalCI", json);
+        assert_metadata(&task.command, "command", json);
+
+        let depends_on = task.depends_on.as_ref().unwrap();
+        assert!(depends_on.range.is_some());
+        assert_eq!(depends_on.value[0].text.as_deref(), Some(json));
+
+        let inputs = task.inputs.as_ref().unwrap();
+        assert!(inputs[0].range.is_some());
+        assert_eq!(inputs[0].text.as_deref(), Some(json));
+        assert_eq!(inputs[0].path.as_deref(), Some("turbo.json"));
+    }
 
     #[test]
     fn test_task_tags_parse_with_metadata() {
@@ -1008,5 +1007,79 @@ mod tests {
                 .clone()
             ))
         );
+    }
+
+    #[test]
+    fn test_many_unknown_keys_share_source_and_bound_diagnostics() {
+        use miette::Diagnostic as _;
+
+        let mut entries = Vec::with_capacity(4096);
+        for i in 0..4096 {
+            entries.push(format!(r#""unknownKey{i:04}_{}": 1"#, "x".repeat(235)));
+        }
+        let json = format!(
+            "{{\n  \"tasks\": {{\n    \"build\": {{\n      \"inputs\": [{{\n{}\n      }}]\n    \
+             }}\n  }}\n}}",
+            entries.join(",\n")
+        );
+        assert!(json.len() >= 1024 * 1024);
+
+        let err = RawRootTurboJson::parse(&json, "turbo.json").unwrap_err();
+        assert_eq!(err.diagnostics.len(), MAX_PARSE_DIAGNOSTICS + 1);
+
+        let first_ptr = err.diagnostics[0]
+            .source_code()
+            .expect("kept diagnostic should carry shared source_code")
+            .read_span(&(0, 1).into(), 0, 0)
+            .unwrap()
+            .data()
+            .as_ptr();
+        for diag in &err.diagnostics[1..MAX_PARSE_DIAGNOSTICS] {
+            let ptr = diag
+                .source_code()
+                .expect("kept diagnostic should carry shared source_code")
+                .read_span(&(0, 1).into(), 0, 0)
+                .unwrap()
+                .data()
+                .as_ptr();
+            assert_eq!(ptr, first_ptr);
+        }
+
+        let truncation = err.diagnostics.last().unwrap();
+        assert!(truncation.source_code().is_none());
+        assert_eq!(
+            truncation.to_string(),
+            format!("Additional errors omitted (showing first {MAX_PARSE_DIAGNOSTICS}).")
+        );
+
+        let report = miette::Report::new(err);
+        let mut rendered = String::new();
+        miette::NarratableReportHandler::new()
+            .render_report(&mut rendered, report.as_ref())
+            .unwrap();
+        assert!(rendered.contains("Additional errors omitted"));
+    }
+
+    #[test]
+    fn test_many_top_level_unknown_keys_and_syntax_errors_are_bounded() {
+        let top_level_entries: String = (0..200)
+            .map(|i| format!(r#""badTopLevel{i}": 1"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let top_level_json = format!("{{{top_level_entries}}}");
+        let err = RawRootTurboJson::parse(&top_level_json, "turbo.json").unwrap_err();
+        assert_eq!(err.diagnostics.len(), MAX_PARSE_DIAGNOSTICS + 1);
+        assert!(
+            err.diagnostics
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("Additional errors omitted")
+        );
+
+        let broken_json = format!("{{{}}}", ":".repeat(200));
+        let syntax_err = RawRootTurboJson::parse(&broken_json, "turbo.json").unwrap_err();
+        assert!(!syntax_err.diagnostics.is_empty());
+        assert!(syntax_err.diagnostics.len() <= MAX_PARSE_DIAGNOSTICS + 1);
     }
 }

@@ -1,8 +1,7 @@
 //! Immutable, parser-neutral facts observed about a repository.
 //!
 //! This module deliberately contains no package manifests or native metadata.
-//! Parsers contribute normalized facts here; descriptors remain transient
-//! inputs to repository construction.
+//! Parsers contribute normalized facts here.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,6 +15,7 @@ use turborepo_errors::Spanned;
 
 use crate::{
     relationships::{Relationship, RelationshipTarget},
+    task_contracts::ScopeTaskContract,
     toolchain::{ToolchainId, WorkspaceRoot},
 };
 
@@ -130,6 +130,7 @@ pub(crate) struct ScopeKnowledge {
     definition_path: AnchoredSystemPathBuf,
     toolchain: ToolchainId,
     kind: ScopeKind,
+    task_contract: ScopeTaskContract,
 }
 
 impl ScopeKnowledge {
@@ -161,9 +162,12 @@ impl ScopeKnowledge {
         self.kind
     }
 
+    pub(crate) fn task_contract(&self) -> &ScopeTaskContract {
+        &self.task_contract
+    }
+
     fn is_package_json_package(&self) -> bool {
-        self.kind == ScopeKind::Package
-            && self.definition_path.as_path().file_name() == Some("package.json".as_ref())
+        self.kind == ScopeKind::Package && self.task_contract.is_package_json_scope()
     }
 }
 
@@ -172,6 +176,7 @@ pub(crate) struct RootJavaScriptScope {
     user_facing_name: Option<String>,
     definition_path: AnchoredSystemPathBuf,
     toolchain: ToolchainId,
+    task_contract: ScopeTaskContract,
 }
 
 impl RootJavaScriptScope {
@@ -186,6 +191,10 @@ impl RootJavaScriptScope {
     pub(crate) fn toolchain(&self) -> &ToolchainId {
         &self.toolchain
     }
+
+    pub(crate) fn task_contract(&self) -> &ScopeTaskContract {
+        &self.task_contract
+    }
 }
 
 /// One immutable generation of package and execution-scope facts.
@@ -197,6 +206,8 @@ pub(crate) struct RepositoryKnowledge {
     workspace_roots: Vec<WorkspaceRootKnowledge>,
     scopes: Vec<ScopeKnowledge>,
     scope_lookup: HashMap<String, usize>,
+    /// Identities that needed qualification, indexed by manifest name.
+    pub(crate) qualified_scopes: HashMap<String, Vec<String>>,
     /// Directories shared by multiple task namespaces, including the root
     /// namespace and aggregate scopes (but not the structural graph sentinel).
     shared_directories: HashSet<AnchoredSystemPathBuf>,
@@ -236,7 +247,9 @@ impl RepositoryKnowledge {
         &self,
     ) -> impl Iterator<Item = (&str, &AnchoredSystemPath)> {
         let root = self.root_javascript_scope.as_ref().and_then(|scope| {
-            (scope.definition_path.as_path().file_name() == Some("package.json".as_ref()))
+            scope
+                .task_contract()
+                .is_package_json_scope()
                 .then_some(("//", self.repository_directory.as_ref()))
         });
         root.into_iter().chain(
@@ -291,6 +304,20 @@ impl RepositoryKnowledge {
         self.scopes.iter()
     }
 
+    /// Package managers use the manifest name, not the graph identity. Strip
+    /// only qualifications introduced by graph assembly, never a literal colon.
+    pub(crate) fn manifest_name<'a>(&self, identity: &'a str) -> &'a str {
+        if let Some((_, name)) = identity.split_once(':')
+            && self
+                .qualified_scopes
+                .get(name)
+                .is_some_and(|ids| ids.iter().any(|id| id == identity))
+        {
+            return name;
+        }
+        identity
+    }
+
     pub(crate) fn scope(&self, identity: &str) -> Option<&ScopeKnowledge> {
         self.scope_lookup
             .get(identity)
@@ -313,6 +340,7 @@ impl RepositoryKnowledge {
                 user_facing_name,
                 definition_path: root_definition_path,
                 toolchain: ToolchainId::JAVASCRIPT,
+                task_contract: ScopeTaskContract::javascript(),
             });
         let root_physical_definition = root_javascript_scope.as_ref().and_then(|_| {
             canonical_physical_path(repository_root.join_component("package.json").as_std_path())
@@ -416,6 +444,7 @@ impl RepositoryKnowledge {
                 definition_path,
                 toolchain: observation.toolchain.clone(),
                 kind: observation.scope_kind,
+                task_contract: observation.task_contract.clone(),
             });
         }
 
@@ -463,6 +492,7 @@ impl RepositoryKnowledge {
             workspace_roots,
             scopes,
             scope_lookup,
+            qualified_scopes: HashMap::new(),
             shared_directories,
             shared_physical_directories,
         })
@@ -581,6 +611,7 @@ pub(crate) struct PackageScopeObservation {
     pub definition_path: AbsoluteSystemPathBuf,
     pub toolchain: ToolchainId,
     pub scope_kind: ScopeKind,
+    pub task_contract: ScopeTaskContract,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -652,6 +683,7 @@ mod tests {
                     definition_path: root.join_components(&["apps", "app", "package.json"]),
                     toolchain: ToolchainId::JAVASCRIPT,
                     scope_kind: ScopeKind::Package,
+                    task_contract: ScopeTaskContract::javascript(),
                 },
                 PackageScopeObservation {
                     identity: Some("lib".to_string()),
@@ -659,6 +691,7 @@ mod tests {
                     definition_path: root.join_components(&["packages", "lib", "package.json"]),
                     toolchain: ToolchainId::JAVASCRIPT,
                     scope_kind: ScopeKind::Package,
+                    task_contract: ScopeTaskContract::javascript(),
                 },
             ],
             &[WorkspaceRootObservation::new(
@@ -704,6 +737,7 @@ mod tests {
                 definition_path: root.join_components(&["native", "manifest"]),
                 toolchain: ToolchainId::new("native"),
                 scope_kind: ScopeKind::Aggregate,
+                task_contract: ScopeTaskContract::empty(),
             }],
             &[WorkspaceRootObservation::new(
                 WorkspaceRoot::new("native", root.clone()),
@@ -731,6 +765,7 @@ mod tests {
                 definition_path: root.join_components(&["apps", "app", "package.json"]),
                 toolchain: ToolchainId::JAVASCRIPT,
                 scope_kind: ScopeKind::Package,
+                task_contract: ScopeTaskContract::javascript(),
             }],
             &[WorkspaceRootObservation::new(
                 WorkspaceRoot::new("npm", root.clone()),
@@ -760,6 +795,7 @@ mod tests {
                     definition_path: root.join_components(&["apps", "custom-web", "package.json"]),
                     toolchain: custom.clone(),
                     scope_kind: ScopeKind::Package,
+                    task_contract: ScopeTaskContract::empty().with_package_json_scope(),
                 },
                 PackageScopeObservation {
                     identity: Some("spoofed-js".to_string()),
@@ -767,6 +803,7 @@ mod tests {
                     definition_path: root.join_components(&["crates", "spoofed-js", "Cargo.toml"]),
                     toolchain: ToolchainId::JAVASCRIPT,
                     scope_kind: ScopeKind::Package,
+                    task_contract: ScopeTaskContract::empty(),
                 },
                 PackageScopeObservation {
                     identity: Some("aggregate".to_string()),
@@ -774,6 +811,7 @@ mod tests {
                     definition_path: root.join_components(&["aggregate", "package.json"]),
                     toolchain: custom.clone(),
                     scope_kind: ScopeKind::Aggregate,
+                    task_contract: ScopeTaskContract::empty(),
                 },
             ],
             &[
@@ -809,6 +847,7 @@ mod tests {
                     definition_path: definition_path.clone(),
                     toolchain: custom.clone(),
                     scope_kind: ScopeKind::Package,
+                    task_contract: ScopeTaskContract::empty().with_package_json_scope(),
                 },
                 PackageScopeObservation {
                     identity: Some("second".to_string()),
@@ -816,6 +855,7 @@ mod tests {
                     definition_path,
                     toolchain: custom.clone(),
                     scope_kind: ScopeKind::Package,
+                    task_contract: ScopeTaskContract::empty().with_package_json_scope(),
                 },
             ],
             &[WorkspaceRootObservation::new(
@@ -847,6 +887,7 @@ mod tests {
                 definition_path: alias.join_component("package.json"),
                 toolchain: ToolchainId::JAVASCRIPT,
                 scope_kind: ScopeKind::Package,
+                task_contract: ScopeTaskContract::javascript(),
             }],
             &[WorkspaceRootObservation::new(
                 WorkspaceRoot::new("npm", root.clone()),
@@ -882,6 +923,7 @@ mod tests {
             definition_path: alias.join_component("package.json"),
             toolchain: ToolchainId::JAVASCRIPT,
             scope_kind: ScopeKind::Package,
+            task_contract: ScopeTaskContract::javascript(),
         }];
         assert!(RepositoryKnowledge::build(&root, None, &observations, &roots).is_ok());
 
@@ -925,6 +967,7 @@ mod tests {
                 definition_path: path,
                 toolchain: ToolchainId::JAVASCRIPT,
                 scope_kind: ScopeKind::Package,
+                task_contract: ScopeTaskContract::javascript(),
             })
             .collect::<Vec<_>>();
         let roots = [WorkspaceRootObservation::new(

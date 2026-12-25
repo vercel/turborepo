@@ -17,13 +17,13 @@
 use std::{collections::HashSet, sync::Arc};
 
 use turbopath::{AbsoluteSystemPath, RelativeUnixPath};
-use turborepo_boundaries::BoundariesConfig;
 use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_types::EnvMode;
 use turborepo_unescape::UnescapedString;
 
+mod boundaries;
 pub mod error;
 mod extend;
 pub mod future_flags;
@@ -31,31 +31,37 @@ pub mod loader;
 pub mod parser;
 pub mod processed;
 pub mod raw;
+pub mod resolver;
 pub mod setup;
+pub mod task_fields;
 pub mod validator;
 
+pub use boundaries::{BoundariesConfig, Permissions, Rule, RulesMap};
 pub use error::{Error, InvalidEnvPrefixError, ParseError, UnnecessaryPackageTaskSyntaxError};
 pub use future_flags::FutureFlags;
 pub use loader::{
-    CONFIG_FILE, CONFIG_FILE_JSONC, LoaderError, NoOpUpdater, TASK_ACCESS_CONFIG_PATH,
-    TurboJsonLoader, TurboJsonPath, TurboJsonReader, TurboJsonUpdater, load_from_path,
+    CONFIG_FILE, CONFIG_FILE_JSONC, LoaderError, TASK_ACCESS_CONFIG_PATH, TurboJsonLoader,
+    TurboJsonPath, TurboJsonReader, TurboJsonUpdater, load_from_path,
 };
 pub use parser::{BiomeParseError, parse_turbo_json};
-pub use processed::{
-    ProcessedCommand, ProcessedDependsOn, ProcessedEnv, ProcessedGlob, ProcessedInputs,
-    ProcessedOutputs, ProcessedPassThroughEnv, ProcessedTags, ProcessedTaskDefinition,
-    ProcessedWith, duplicate_startup_error,
-};
+pub use processed::{Inheritable, ProcessedCommand, ProcessedInputs, duplicate_startup_error};
 pub use raw::{
     HasConfigBeyondExtends, Pipeline, RawExperimentalObservability, RawObservabilityOtel,
     RawObservabilityOtelMetrics, RawPackageTurboJson, RawRemoteCacheOptions, RawRootTurboJson,
-    RawTaskDefinition, RawTurboJson,
+    RawTaskDefinition, RawTurboJson, RootConfig, TaskConfig,
+};
+pub use resolver::{
+    AmbiguousExtends, ChainError, ChainLoader, ConfigResolver, CyclicExtends,
+    MissingTurboJsonExtends, resolve_extends,
 };
 pub use setup::{
-    ArtifactFormat, ArtifactPlatform, DependencyPolicy, RawAdditionalTool,
-    RawAdditionalToolArtifact, RawSetupMirrors, RawSetupPolicy, RawToolchainSetupPolicy,
-    SetupMirrors, SetupPolicy, ToolPolicy, ToolchainSetupPolicy,
+    AdditionalTool, AdditionalToolSource, ArtifactFormat, ArtifactPlatform, BUILTIN_REGISTRY,
+    BuiltinRegistry, DependencyPolicy, RawAdditionalTool, RawAdditionalToolArtifact,
+    RawAdditionalToolDeclaration, RawSetupMirrors, RawSetupPolicy, RawSetupRegistry,
+    RawSetupRegistryDeclaration, RawToolchainSetupPolicy, SetupMirrors, SetupPolicy, SetupRegistry,
+    ToolPolicy, ToolchainSetupPolicy, command_name, derived_artifact_violation, registry_package,
 };
+pub use task_fields::{DependsOnEntry, EnvPattern, Glob};
 pub use validator::{TOPOLOGICAL_PIPELINE_DELIMITER, Validator};
 
 /// Constant for environment variable delimiter in pipeline dependencies
@@ -177,6 +183,22 @@ impl TryFrom<RawTurboJson> for TurboJson {
     }
 }
 
+impl TryFrom<RootConfig> for TurboJson {
+    type Error = Error;
+
+    fn try_from(root: RootConfig) -> Result<Self, Error> {
+        TurboJson::try_from(root.raw)
+    }
+}
+
+impl TryFrom<&RootConfig> for TurboJson {
+    type Error = Error;
+
+    fn try_from(root: &RootConfig) -> Result<Self, Error> {
+        TurboJson::try_from(root.raw.clone())
+    }
+}
+
 impl TurboJson {
     /// Returns the global deps that should contribute to the global hash and
     /// scope/filter/affected resolution. When `globalConfiguration` is
@@ -243,14 +265,21 @@ impl TurboJson {
         is_root: impl FnOnce() -> bool,
         future_flags: FutureFlags,
     ) -> Result<Option<TurboJson>, Error> {
-        let Some(raw_turbo_json) = RawTurboJson::read_with_root_check(repo_root, path, is_root)?
+        let mut was_root = false;
+        let Some(raw_turbo_json) = RawTurboJson::read_with_root_check(repo_root, path, || {
+            was_root = is_root();
+            was_root
+        })?
         else {
             return Ok(None);
         };
 
         let mut turbo_json = TurboJson::try_from(raw_turbo_json)?;
-        // Override with root's future flags (only root turbo.json can define them)
-        turbo_json.future_flags = future_flags;
+        if !was_root {
+            // Only root turbo.json can declare future flags; package configs
+            // inherit them from root while root keeps its own parsed flags.
+            turbo_json.future_flags = future_flags;
+        }
         Ok(Some(turbo_json))
     }
 
@@ -259,17 +288,13 @@ impl TurboJson {
         &self,
         task_id: &TaskId,
         task_name: &TaskName,
-    ) -> Result<Option<ProcessedTaskDefinition>, Error> {
+    ) -> Result<Option<TaskConfig>, Error> {
         match self.tasks.get(&task_id.as_task_name()) {
-            Some(entry) => {
-                ProcessedTaskDefinition::from_raw(entry.value.clone(), &self.future_flags).map(Some)
-            }
+            Some(entry) => TaskConfig::from_raw(entry.value.clone(), &self.future_flags).map(Some),
             None => self
                 .tasks
                 .get(task_name)
-                .map(|entry| {
-                    ProcessedTaskDefinition::from_raw(entry.value.clone(), &self.future_flags)
-                })
+                .map(|entry| TaskConfig::from_raw(entry.value.clone(), &self.future_flags))
                 .transpose(),
         }
     }
@@ -313,9 +338,12 @@ impl TurboJson {
 
         let with_tasks = task_definition.as_inner_mut().with.get_or_insert_default();
 
-        if !with_tasks.iter().any(|t| t.as_str() == "$TURBO_EXTENDS$") {
+        if !with_tasks
+            .iter()
+            .any(|t| t.as_str() == crate::task_fields::TURBO_EXTENDS)
+        {
             with_tasks.push(Spanned::new(UnescapedString::from(
-                "$TURBO_EXTENDS$".to_string(),
+                crate::task_fields::TURBO_EXTENDS.to_string(),
             )));
         }
         with_tasks.push(Spanned::new(UnescapedString::from(with.to_string())))
@@ -330,103 +358,31 @@ impl TurboJson {
 }
 
 fn gather_env_vars(
-    vars: Vec<Spanned<impl Into<String>>>,
+    vars: Vec<Spanned<UnescapedString>>,
     key: &str,
     into: &mut HashSet<String>,
 ) -> Result<(), Error> {
     for value in vars {
-        let value: Spanned<String> = value.map(|v| v.into());
-        if value.starts_with(ENV_PIPELINE_DELIMITER) {
-            let (span, text) = value.span_and_text("turbo.json");
-            // Hard error to help people specify this correctly during migration.
-            // TODO: Remove this error after we have run summary.
-            return Err(Error::InvalidEnvPrefix(Box::new(InvalidEnvPrefixError {
-                key: key.to_string(),
-                value: value.into_inner(),
-                span,
-                text,
-                env_pipeline_delimiter: ENV_PIPELINE_DELIMITER,
-            })));
-        }
-
-        into.insert(value.into_inner());
+        into.insert(EnvPattern::parse(value, key)?.into_inner());
     }
 
     Ok(())
 }
 
-// ============================================================================
-// Extension traits for creating TaskDefinition-related types from processed
-// types. These are defined here to allow the types to be defined in other
-// crates without circular dependencies.
-// ============================================================================
-
-/// Extension trait for creating TaskInputs from ProcessedInputs.
-/// This is defined here rather than on the type itself to allow TaskInputs
-/// to live in turborepo-types without depending on turbo_json types.
-pub trait TaskInputsFromProcessed {
-    /// Creates TaskInputs from ProcessedInputs with resolved paths
-    fn from_processed(
-        inputs: ProcessedInputs,
-        turbo_root_path: &RelativeUnixPath,
-    ) -> Result<turborepo_types::TaskInputs, Error>;
-}
-
-impl TaskInputsFromProcessed for turborepo_types::TaskInputs {
-    fn from_processed(
-        inputs: ProcessedInputs,
-        turbo_root_path: &RelativeUnixPath,
-    ) -> Result<turborepo_types::TaskInputs, Error> {
-        if inputs.legacy_startup && inputs.structured_startup {
-            return Err(duplicate_startup_error(None));
-        }
-
-        // Resolve all globs with the turbo_root path
-        // Absolute path validation was already done during ProcessedGlob creation
-        let globs = inputs.resolve(turbo_root_path);
-        let default = inputs.default;
-        let jit_globs = inputs.resolve_jit(turbo_root_path);
-        let jit_default = inputs.jit_default;
-        let dependency_outputs =
-            inputs
-                .dependency_outputs
-                .map(|input| turborepo_types::DependencyOutputsInput {
-                    from: input.from.map(|from| {
-                        from.into_iter()
-                            .map(|entry| entry.into_inner().into())
-                            .collect()
-                    }),
-                    globs: input
-                        .globs
-                        .iter()
-                        .map(|glob| glob.resolve(turbo_root_path))
-                        .collect(),
-                });
-        let eager = default || !globs.is_empty() || (!jit_default && jit_globs.is_empty());
-
-        Ok(turborepo_types::TaskInputs {
-            globs,
-            derived_globs: Vec::new(),
-            default,
-            jit_globs,
-            jit_default,
-            dependency_outputs,
-            eager,
-        })
-    }
-}
-
-/// Creates TaskOutputs from ProcessedOutputs with resolved paths
+/// Creates TaskOutputs from parsed output globs with resolved paths
 pub fn task_outputs_from_processed(
-    outputs: ProcessedOutputs,
+    outputs: Vec<Glob>,
     turbo_root_path: &RelativeUnixPath,
 ) -> Result<turborepo_types::TaskOutputs, Error> {
     let mut inclusions = Vec::new();
     let mut exclusions = Vec::new();
 
     // Resolve all globs with the turbo_root path
-    // Absolute path validation was already done during ProcessedGlob creation
-    let resolved = outputs.resolve(turbo_root_path);
+    // Absolute path validation was already done during glob parsing
+    let resolved = outputs
+        .iter()
+        .map(|glob| glob.resolve(turbo_root_path))
+        .collect::<Vec<_>>();
 
     for glob_str in resolved {
         if let Some(stripped_glob) = glob_str.strip_prefix('!') {
@@ -453,7 +409,6 @@ mod tests {
     use serde_json::json;
     use test_case::test_case;
     use turbopath::RelativeUnixPath;
-    use turborepo_boundaries::BoundariesConfig;
     use turborepo_errors::json::deserialize_from_json_str;
     use turborepo_task_id::TaskName;
     use turborepo_types::{OutputLogsMode, TaskOutputs, UIMode};
@@ -991,11 +946,11 @@ mod tests {
     ) -> Result<()> {
         let raw_task_outputs: Vec<UnescapedString> = serde_json::from_str(task_outputs_str)?;
         let turbo_root = RelativeUnixPath::new("../..")?;
-        let processed_outputs = ProcessedOutputs::new(
-            raw_task_outputs.into_iter().map(Spanned::new).collect(),
-            &FutureFlags::default(),
-        )
-        .map_err(|e| anyhow::anyhow!("{}", e))?;
+        let processed_outputs = raw_task_outputs
+            .into_iter()
+            .map(|glob| Glob::parse_output(Spanned::new(glob)))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| anyhow::anyhow!("{}", e))?;
         let task_outputs = task_outputs_from_processed(processed_outputs, turbo_root)
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         assert_eq!(task_outputs, expected_task_outputs);

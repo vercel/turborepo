@@ -4,7 +4,7 @@ This Turborepo starter is maintained by the Turborepo core team.
 
 ## Using this example
 
-Use Node.js 26.13.0 or newer and pnpm 12.16.1.
+Use Node.js 26.14.0 or newer and pnpm 12.25.1.
 
 Create a new repository with this example:
 

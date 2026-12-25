@@ -13,7 +13,7 @@
 //! edge
 //!
 //! ```text
-//! <module> → <mock>      <runner>:manual_mock <mock> registered by <file>
+//! <module> → <mock>      <runner>:manual_mock by:<file node>
 //! ```
 //!
 //! Whatever reaches the module then reaches the mock: changes, uncertainty and
@@ -84,10 +84,7 @@ impl Graph {
                     m,
                     mm,
                     attr,
-                    &format!(
-                        "{runner}:manual_mock {mock} registered by {}",
-                        self.path(file)
-                    ),
+                    &turborepo_trace_graph::barrel::mocks::lazy::label(runner, file),
                 );
                 patch.tag(m, TAG_MODULE);
                 edges += 1;
@@ -112,7 +109,7 @@ impl Graph {
     pub fn mock_patch_cached(&self) -> (Patch, usize, bool) {
         let (patch, meta, kept) = self.carried_patch(
             crate::cache_file::DERIVED_MOCKS,
-            3,
+            4,
             |_, _| true,
             || {
                 let (p, n) = self.mock_patch();
@@ -127,12 +124,58 @@ impl Graph {
     }
 }
 
-/// The runner, the mock and the module of a marker (`mock:manual <runner>
-/// <mock> for <module>`).
+/// A marker whose mock and module paths are length-prefixed, so a path that
+/// contains ` for ` is not split into a different file.
+pub(crate) fn manual_marker(fw: &str, mock: &str, module: &str) -> String {
+    format!(
+        "mock:manual {fw} {}:{} {}:{}",
+        mock.len(),
+        mock,
+        module.len(),
+        module
+    )
+}
+
+/// The next length-prefixed component of `s` (`<len>:<bytes>`), and the rest.
+fn take_counted(s: &str) -> Option<(&str, &str)> {
+    let (n, rest) = s.split_once(':')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: usize = n.parse().ok()?;
+    if n > rest.len() || !rest.is_char_boundary(n) {
+        return None;
+    }
+    Some((&rest[..n], &rest[n..]))
+}
+
+/// The runner, the mock and the module of a marker.
+///
+/// Length-prefixed (`mock:manual <runner> <len>:<mock> <len>:<module>`) is the
+/// form this layer writes. A legacy ` for ` label is read only when the
+/// separator occurs once. More than once is ambiguous and rejected, so the
+/// edge is not attached to a suffix path that happens to exist.
 fn parse(spec: &str) -> Option<(&str, &str, &str)> {
     let rest = spec.strip_prefix(MANUAL)?;
     let (runner, rest) = rest.split_once(' ')?;
-    let (mock, module) = rest.rsplit_once(" for ")?;
+    if runner.is_empty() {
+        return None;
+    }
+    if let Some((mock, rest)) = take_counted(rest) {
+        let rest = rest.strip_prefix(' ')?;
+        let (module, rest) = take_counted(rest)?;
+        if rest.is_empty() {
+            return Some((runner, mock, module));
+        }
+        return None;
+    }
+    if rest.matches(" for ").count() != 1 {
+        return None;
+    }
+    let (mock, module) = rest.split_once(" for ")?;
+    if mock.is_empty() || module.is_empty() {
+        return None;
+    }
     Some((runner, mock, module))
 }
 
@@ -145,6 +188,19 @@ mod tests {
         assert_eq!(
             parse("mock:manual jest src/__mocks__/a b.ts for src/a b.ts"),
             Some(("jest", "src/__mocks__/a b.ts", "src/a b.ts"))
+        );
+        assert_eq!(
+            parse(&manual_marker(
+                "jest",
+                "src/__mocks__/a for b.ts",
+                "src/a for b.ts"
+            )),
+            Some(("jest", "src/__mocks__/a for b.ts", "src/a for b.ts"))
+        );
+        // The separator occurs twice. The suffix `b.ts` must not win.
+        assert_eq!(
+            parse("mock:manual jest src/__mocks__/a.ts for src/a for b.ts"),
+            None
         );
         assert_eq!(parse("mock:actual src/a.ts"), None);
         assert_eq!(parse("mock:manual jest src/a.ts"), None);

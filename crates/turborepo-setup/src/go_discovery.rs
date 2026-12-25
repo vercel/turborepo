@@ -78,6 +78,10 @@ impl GoVersion {
         Some(Self { minor, stage })
     }
 
+    pub fn minor(self) -> u32 {
+        self.minor
+    }
+
     /// A release, candidate, or beta that names a downloadable toolchain.
     pub fn is_toolchain(self) -> bool {
         self.stage != Stage::Language
@@ -353,6 +357,10 @@ impl GoRequirements {
             preferred,
             sources,
         }))
+    }
+
+    pub fn minimum(&self) -> GoVersion {
+        self.minimum
     }
 
     pub fn sources(&self) -> &[GoSource] {

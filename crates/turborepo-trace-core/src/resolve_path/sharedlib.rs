@@ -19,10 +19,8 @@ use std::{
     sync::Arc,
 };
 
-use dashmap::DashMap;
-
 use crate::{
-    ExtraEdge, FileId, RefKind, ResolveCx, Span, Target, Uncertainty, UncertaintyKind,
+    ExtraEdge, FileId, Memo, RefKind, ResolveCx, Span, Target, Uncertainty, UncertaintyKind,
     platform::{Os, Platform, is_sharedlib_for},
     resolve_path::assets::{AssetRules, GlobOut, special_spec},
 };
@@ -45,7 +43,9 @@ pub fn is_native_binary(path: &Path) -> bool {
 pub struct SharedLibs {
     os: Os,
     rules: AssetRules,
-    cache: DashMap<PathBuf, Arc<GlobOut>>,
+    /// One scan per package root, shared by every reference to it; the scan's
+    /// observations are replayed for each of them ([`Memo`]).
+    cache: Memo<PathBuf, Arc<GlobOut>>,
 }
 
 fn file_name_bytes(p: &Path) -> &[u8] {
@@ -73,7 +73,7 @@ impl SharedLibs {
         SharedLibs {
             os: platform.os,
             rules,
-            cache: DashMap::new(),
+            cache: Memo::new(),
         }
     }
 
@@ -97,21 +97,16 @@ impl SharedLibs {
     /// The shared-library edge for every library below `root`, labelled with
     /// package `name`. `None` when there are none.
     pub fn edge_in(&self, root: &Path, name: &str, cx: &ResolveCx<'_>) -> Option<ExtraEdge> {
-        let g = match self.cache.get(root) {
-            Some(g) => Arc::clone(&g),
-            None => {
-                let keep: fn(&Path) -> bool = match self.os {
-                    Os::Darwin => keep_darwin,
-                    Os::Windows => keep_windows,
-                    _ => keep_linux,
-                };
-                let mut g = self.rules.tree_glob(root, cx, keep);
-                g.pattern = format!("{}/**/*.{{so,so.*,dylib}}", root.display());
-                let g = Arc::new(g);
-                self.cache.insert(root.to_path_buf(), Arc::clone(&g));
-                g
-            }
-        };
+        let g = self.cache.get(cx.fs, &root.to_path_buf(), || {
+            let keep: fn(&Path) -> bool = match self.os {
+                Os::Darwin => keep_darwin,
+                Os::Windows => keep_windows,
+                _ => keep_linux,
+            };
+            let mut g = self.rules.tree_glob(root, cx, keep);
+            g.pattern = format!("{}/**/*.{{so,so.*,dylib}}", root.display());
+            Arc::new(g)
+        });
         if g.matches.is_empty() {
             return None;
         }

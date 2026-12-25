@@ -28,20 +28,6 @@ impl Nested {
         self.roots.binary_search_by(|r| r.as_str().cmp(dir)).is_ok()
     }
 
-    /// Whether a package root lies strictly below `dir` (`""`: the repository
-    /// root).
-    fn any_below(&self, dir: &str) -> bool {
-        if dir.is_empty() {
-            return !self.roots.is_empty();
-        }
-        // `dir-x` and `dir.x` sort between `dir` and `dir/…`: start at `dir/`.
-        let below = format!("{dir}/");
-        let i = self.roots.partition_point(|r| r.as_str() < below.as_str());
-        self.roots[i..]
-            .first()
-            .is_some_and(|r| r.starts_with(below.as_str()))
-    }
-
     /// Whether `file` (repo-relative, below `dir`) is inside a package nested
     /// below `dir`: not one of the own files of `dir`'s package.
     pub(crate) fn inside(&self, dir: &str, file: &str) -> bool {
@@ -56,53 +42,15 @@ impl Nested {
         false
     }
 
-    /// The directory listings that cover the own files below `dir`, given the
-    /// walked `files` (repo-relative, sorted): `(directory, "**")` for a
-    /// directory with no nested package below it, `(directory, "*")` for
-    /// one that has, continued in its subdirectories that are not packages.
-    /// An added or deleted own file matches one of them; a file of a nested
-    /// package matches none.
-    ///
-    /// Not covered: a deleted file whose directory no longer exists below a
-    /// directory that holds packages (the listing is made from the files
-    /// that are there), which the engine sees only when the graph is not
-    /// refreshed.
+    /// The membership that covers the own files below `dir`: `(dir, "**")`.
+    /// Nested packages are excluded when the path is matched
+    /// by the graph engine, not by splitting this into the directories the
+    /// current walk happens to contain. A removed own-file subtree therefore
+    /// still matches. `files` is unused; kept so callers that already hold the
+    /// walk do not grow a second signature.
     pub(crate) fn listings(&self, dir: &str, files: &[String]) -> Vec<(String, &'static str)> {
-        let mut out = Vec::new();
-        let prefix = if dir.is_empty() {
-            String::new()
-        } else {
-            format!("{dir}/")
-        };
-        let start = files.partition_point(|f| f.as_str() < prefix.as_str());
-        let len = files[start..].partition_point(|f| f.starts_with(prefix.as_str()));
-        self.walk(dir, &files[start..start + len], &mut out);
-        out
-    }
-
-    /// `files`: the walked files below `dir`.
-    fn walk(&self, dir: &str, files: &[String], out: &mut Vec<(String, &'static str)>) {
-        if !self.any_below(dir) {
-            out.push((dir.to_owned(), "**"));
-            return;
-        }
-        out.push((dir.to_owned(), "*"));
-        let skip = if dir.is_empty() { 0 } else { dir.len() + 1 };
-        let mut i = 0;
-        while i < files.len() {
-            let rest = &files[i][skip..];
-            let Some(j) = rest.find('/') else {
-                i += 1;
-                continue;
-            };
-            let child = &files[i][..skip + j];
-            let with_slash = &files[i][..skip + j + 1];
-            let n = files[i..].partition_point(|f| f.starts_with(with_slash));
-            if !self.is_root(child) {
-                self.walk(child, &files[i..i + n], out);
-            }
-            i += n.max(1);
-        }
+        let _ = files;
+        vec![(dir.to_owned(), "**")]
     }
 }
 
@@ -133,44 +81,13 @@ mod tests {
     }
 
     #[test]
-    fn listings_cover_the_own_files_only() {
+    fn listings_are_a_recursive_matcher_without_the_walk() {
         let n = nested();
-        let mut files: Vec<String> = [
-            ".github/actions/setup/action.yml",
-            ".github/workflows/ci.yml",
-            "apps/README.md",
-            "apps/web/src/index.ts",
-            "docs/guide/intro.md",
-            "package.json",
-            "scripts/release.mjs",
-            "services/svc-a/package.json",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        files.sort();
-        let got = n.listings("", &files);
-        let want = [
-            ("", "*"),
-            (".github", "*"),
-            (".github/workflows", "**"),
-            ("apps", "*"),
-            ("docs", "**"),
-            ("scripts", "**"),
-            ("services", "*"),
-        ];
-        let got: Vec<(&str, &str)> = got.iter().map(|(d, p)| (d.as_str(), *p)).collect();
-        assert_eq!(got, want);
-        // A package whose name sorts between a directory and its contents.
-        let n2 = Nested::new(["apps-old", "apps/web"].iter().map(|s| s.to_string()));
-        let got = n2.listings(
-            "",
-            &["apps/README.md".to_string(), "apps/web/a.ts".to_string()],
-        );
-        assert_eq!(got, [(String::new(), "*"), ("apps".to_string(), "*")]);
-        // Without nested packages below: the whole directory.
+        // The file list is not consulted: a directory that no longer exists is
+        // still covered by the same matcher.
+        assert_eq!(n.listings("", &[]), [(String::new(), "**")]);
         assert_eq!(
-            n.listings("apps/web", &files),
+            n.listings("apps/web", &["apps/web/src/index.ts".to_string()]),
             [("apps/web".to_string(), "**")]
         );
     }

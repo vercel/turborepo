@@ -7,6 +7,7 @@
 //! | `import "C"` | the same (resolves to the builtin `C`), plus one reference per `#include` in the preamble: `"x.h"` relative to the file ([`RefKind::Import`], build), `<x.h>` as base [`CGO_SYSTEM_BASE`] (a builtin) |
 //! | `//go:embed p1 "p 2" `p3`` | one [`RefKind::Embed`] per pattern, [`Phase::Build`], relative to the file's directory |
 //! | calls in [`APIS`] (`os.ReadFile`, `template.ParseFiles`, `http.Dir`, …) | per the table, relative to the working directory with [`UncertaintyKind::CwdDependent`] unless absolute; in `_test.go` files relative to the file's directory, because `go test` runs tests in the package directory |
+//! | a call of a function called `Chdir` (`os.Chdir(dir)`, `t.Chdir(dir)`), unless into a temporary directory | a read with an unknown path and a [`UncertaintyKind::CwdDependent`] record ([`CHDIR_DETAIL`]): after it the relative paths of the directory's files, the literal ones of its test files too, are taken from elsewhere, and every test of the directory reaches the record |
 //!
 //! A file with a `//go:build` / `// +build` constraint or a `_GOOS`/`_GOARCH`
 //! file-name suffix only builds for some targets: all its references are
@@ -21,13 +22,18 @@
 //! `template.ParseFS(content, …)`) read embedded data, which the `//go:embed`
 //! references already cover, so they produce nothing.
 
-use std::{borrow::Cow, collections::HashMap, path::Path};
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::Path,
+};
 
 use turborepo_trace_core::{
     Base, Phase, RawRef, RefFlags, RefKind, RefSink, Span, Specifier, Uncertainty, UncertaintyKind,
     api::{self, ApiEntry, ArgRole, CallStyle},
     eval::{
-        PatPart, Value,
+        EVAL_TOO_LARGE, MAX_EVAL_BYTES, PatPart, Value,
         anchor::{self, Anchored, JoinStyle},
         path as vpath,
     },
@@ -36,7 +42,7 @@ use turborepo_trace_core::{
 
 use crate::{
     constraint::header_constraints,
-    lex::{GO_ESCAPES, Kind, Tok, string_value, tokenize},
+    lex::{Kind, Tok, string_value, tokenize},
 };
 
 /// Base of Go import references: an import path, interpreted by the resolver.
@@ -107,6 +113,14 @@ const TEMPLATE_METHODS: &[&str] = &["ParseFiles", "ParseGlob"];
 /// Maximum number of tokens scanned for one call's argument list.
 const MAX_ARG_TOKENS: usize = 4096;
 
+/// Cumulative bytes of local values cloned or stored in one file. Past this,
+/// further clones collapse to an unknown value instead of copying the binding.
+const MAX_FILE_EVAL_BYTES: usize = 1 << 20;
+
+/// A Go string whose bytes are not valid UTF-8. The runtime path is not
+/// rewritten into a different Unicode path.
+const UNREPRESENTABLE: &str = "Go string is not valid UTF-8; path not represented";
+
 /// Whether a file name carries a `_GOOS`/`_GOARCH` constraint (for any target).
 pub fn name_is_constrained(name: &str) -> bool {
     let stem = name.split_once('.').map_or(name, |(s, _)| s);
@@ -167,6 +181,10 @@ struct Recognizer<'s, 'o> {
     /// Arguments of tracked APIs whose value is anchored at the source
     /// directory.
     anchored_args: Vec<Span>,
+    /// Bytes charged for cloned or stored local values.
+    eval_bytes: Cell<usize>,
+    /// Oversized evaluations, flushed when the sink is writable.
+    eval_notes: RefCell<Vec<(Span, &'static str)>>,
 }
 
 /// Finds the references in Go source `src`. `path` (when known) decides
@@ -210,10 +228,36 @@ pub fn extract<'s>(src: &'s [u8], path: Option<&Path>, out: &mut RefSink<'s>) {
         tzdata_import: false,
         load_location: None,
         anchored_args: Vec::new(),
+        eval_bytes: Cell::new(0),
+        eval_notes: RefCell::new(Vec::new()),
     };
     r.run();
     r.finish();
+    r.flush_eval_notes();
+    // A call that changes the working directory: every relative path of the files
+    // of the directory can be taken from elsewhere after it, a literal one in a
+    // test file too (which is otherwise taken from the package directory). The
+    // record is reached from every test of the directory (a test file depends
+    // on its package mates), so a change query bounds those paths by names or
+    // opens them.
+    for span in crate::names::chdir_calls(src) {
+        out.push(
+            RawRef::new(RefKind::FsRead, Specifier::Unknown, span)
+                .with_flags(flags)
+                .with_uncertainty(Uncertainty::new(
+                    UncertaintyKind::CwdDependent,
+                    span,
+                    CHDIR_DETAIL,
+                )),
+        );
+    }
 }
+
+/// The detail of the record of a call that changes the working directory
+/// ([`crate::names::chdir_calls`]).
+pub const CHDIR_DETAIL: &str = "Chdir changes the working directory: the relative paths of the Go \
+                                files of this directory are taken from where it moves, and their \
+                                strings name paths anywhere in the repository";
 
 impl<'s> Recognizer<'s, '_> {
     fn text(&self, t: &Tok) -> &'s [u8] {
@@ -551,7 +595,7 @@ impl<'s> Recognizer<'s, '_> {
                     let value = if q == b'`' {
                         std::str::from_utf8(inner).ok().map(Cow::Borrowed)
                     } else {
-                        turborepo_trace_core::lexkit::decode(inner, GO_ESCAPES).ok()
+                        crate::lex::interpreted(inner).ok()
                     };
                     let span = Span::from_usize(base + start, base + j + 1);
                     self.push_embed(value, span);
@@ -579,7 +623,7 @@ impl<'s> Recognizer<'s, '_> {
             _ => self.out.diagnostic(Uncertainty::new(
                 UncertaintyKind::ParseIncomplete,
                 span,
-                "malformed //go:embed pattern",
+                "malformed or unrepresentable //go:embed pattern",
             )),
         }
     }
@@ -758,14 +802,51 @@ impl<'s> Recognizer<'s, '_> {
     }
 
     /// The binding of local or package-level name `name` (the last one before
-    /// `before`).
-    fn local(&self, name: &[u8], before: u32) -> Option<&GoVal> {
-        self.locals
+    /// `before`). Cloning charges the per-file byte budget; an oversized clone
+    /// is an unknown value, not a copy of the binding.
+    fn local(&self, name: &[u8], before: u32) -> Option<GoVal> {
+        let (_, v, span) = self
+            .locals
             .as_ref()?
             .iter()
             .rev()
-            .find(|(n, _, sp)| *n == name && sp.start < before)
-            .map(|(_, v, _)| v)
+            .find(|(n, _, sp)| *n == name && sp.start < before)?;
+        Some(self.keep_val(v.clone(), *span))
+    }
+
+    fn keep_val(&self, v: GoVal, span: Span) -> GoVal {
+        let n = v.val.byte_len();
+        let over = n > MAX_EVAL_BYTES
+            || matches!(&v.val, Value::Unknown { reason } if reason.as_ref() == EVAL_TOO_LARGE);
+        if over || !self.charge_eval(n) {
+            self.note_eval(span, EVAL_TOO_LARGE);
+            return GoVal::unknown(EVAL_TOO_LARGE);
+        }
+        v
+    }
+
+    fn charge_eval(&self, n: usize) -> bool {
+        let next = self.eval_bytes.get().saturating_add(n);
+        if next > MAX_FILE_EVAL_BYTES {
+            return false;
+        }
+        self.eval_bytes.set(next);
+        true
+    }
+
+    fn note_eval(&self, span: Span, detail: &'static str) {
+        self.eval_notes.borrow_mut().push((span, detail));
+    }
+
+    fn flush_eval_notes(&mut self) {
+        let notes: Vec<_> = self.eval_notes.borrow_mut().drain(..).collect();
+        for (span, detail) in notes {
+            self.out.diagnostic(Uncertainty::new(
+                UncertaintyKind::PatternTooBroad,
+                span,
+                detail,
+            ));
+        }
     }
 
     fn eval_term(&self, a: usize, b: usize) -> GoVal {
@@ -776,9 +857,13 @@ impl<'s> Recognizer<'s, '_> {
         let t = self.toks[a];
         if b - a == 1 {
             if t.is_string() {
-                return match string_value(self.src, &t) {
-                    Some(s) => GoVal::str(s.into_owned()),
-                    None => GoVal::unknown(self.source(a, b)),
+                return match crate::lex::string_decode(self.src, &t) {
+                    Ok(s) => self.keep_val(GoVal::str(s.into_owned()), t.span),
+                    Err(crate::lex::StringFail::Unrepresentable) => {
+                        self.note_eval(t.span, UNREPRESENTABLE);
+                        GoVal::unknown(UNREPRESENTABLE)
+                    }
+                    Err(crate::lex::StringFail::Malformed) => GoVal::unknown(self.source(a, b)),
                 };
             }
             if t.kind == Kind::Ident
@@ -789,7 +874,7 @@ impl<'s> Recognizer<'s, '_> {
             if t.kind == Kind::Ident
                 && let Some(v) = self.local(self.text(&t), t.span.start)
             {
-                return v.clone();
+                return v;
             }
             return GoVal::unknown(self.source(a, b));
         }
@@ -963,7 +1048,7 @@ impl<'s> Recognizer<'s, '_> {
                     ));
                 }
             } else if targets.len() == 1 {
-                bound.push((targets[0], self.eval_sum(a, b)));
+                bound.push((targets[0], self.keep_val(self.eval_sum(a, b), span)));
             }
             let locals = self.locals.get_or_insert_with(Vec::new);
             for (n, v) in bound {
@@ -1044,6 +1129,7 @@ impl<'s> Recognizer<'s, '_> {
     /// way we model), and `time.LoadLocation` without `time/tzdata` reads
     /// the system zoneinfo database.
     fn finish(&mut self) {
+        self.flush_eval_notes();
         if memchr::memmem::find(self.src, b"runtime.Caller").is_some() {
             self.ensure_bindings();
             let file_name = self.file_name.clone();
@@ -1294,6 +1380,28 @@ mod tests {
     }
 
     #[test]
+    fn a_call_that_changes_the_working_directory_is_a_record() {
+        let src = "package p\n\nimport \"os\"\n\nfunc TestMain(m *testing.M) \
+                   {\n\tos.Chdir(\"..\")\n\tos.Exit(m.Run())\n}\n";
+        let got: Vec<_> = refs_at(src, "/p/main_test.go")
+            .into_iter()
+            .filter(|r| r.kind == RefKind::FsRead)
+            .collect();
+        assert_eq!(got.len(), 1);
+        assert!(matches!(got[0].spec, Specifier::Unknown));
+        let u = got[0].uncertainty.as_ref().unwrap();
+        assert_eq!(u.kind, UncertaintyKind::CwdDependent);
+        assert_eq!(&*u.detail, CHDIR_DETAIL);
+        // Into a temporary directory: no record.
+        let src = "package p\n\nfunc TestX(t *testing.T) {\n\tt.Chdir(t.TempDir())\n}\n";
+        assert!(
+            refs_at(src, "/p/x_test.go")
+                .iter()
+                .all(|r| r.uncertainty.is_none())
+        );
+    }
+
+    #[test]
     fn imports_in_comments_and_strings_are_ignored() {
         let src =
             "package a\n// import \"x\"\n/* import \"y\" */\nvar s = `import \"z\"`\nvar r = 'i'\n";
@@ -1537,5 +1645,48 @@ func other() {
         ] {
             refs(src);
         }
+    }
+
+    #[test]
+    fn repeated_local_concatenation_stays_bounded() {
+        let mut src = String::from("package p\nimport \"os\"\nfunc f() {\n\ts0 := \"x\"\n");
+        for i in 0..16 {
+            src.push_str(&format!("\ts{} := s{} + s{}\n", i + 1, i, i));
+        }
+        src.push_str("\tos.ReadFile(s16)\n}\n");
+        let mut sink = RefSink::new();
+        extract(src.as_bytes(), Some(Path::new("/p/a.go")), &mut sink);
+        let (refs, diags) = sink.into_parts();
+        let read = refs.iter().find(|r| r.kind == RefKind::FsRead).unwrap();
+        assert!(
+            matches!(read.spec, Specifier::Unknown),
+            "doubled local must collapse, got {}",
+            read.spec
+        );
+        assert!(
+            diags.iter().any(|d| d.detail.contains("size budget")),
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn byte_escaped_utf8_filename_is_not_rewritten() {
+        let src = "package p\nimport \"os\"\nfunc f() \
+                   {\n\tos.ReadFile(\"assets/\\xc3\\xa9.txt\")\n\tos.ReadFile(\"assets/\\303\\251.\
+                   txt\")\n\tos.ReadFile(\"assets/\\xff\")\n}\n";
+        let mut sink = RefSink::new();
+        extract(src.as_bytes(), Some(Path::new("/p/a.go")), &mut sink);
+        let (refs, diags) = sink.into_parts();
+        let reads: Vec<_> = refs
+            .iter()
+            .filter(|r| r.kind == RefKind::FsRead)
+            .map(|r| r.spec.to_string())
+            .collect();
+        assert_eq!(reads, ["assets/é.txt", "assets/é.txt", "<unknown>"]);
+        assert!(
+            diags.iter().any(|d| d.detail.contains("not valid UTF-8")),
+            "{diags:?}"
+        );
+        assert!(reads.iter().all(|s| !s.contains('Ã')));
     }
 }

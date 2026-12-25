@@ -6,6 +6,22 @@ use crate::{Part, Specifier};
 /// a wildcard.
 pub const MAX_ALTERNATIVES: usize = 8;
 
+/// Known strings longer than this become unknown. Stops a chain of
+/// concatenations from allocating an exponential copy of a short literal.
+pub const MAX_KNOWN_STR: usize = 4_096;
+
+/// Wildcard reasons are not concatenated past this. The wildcard already
+/// over-approximates; the text is only provenance.
+pub const MAX_REASON_BYTES: usize = 120;
+
+/// Maximum bytes of one evaluated string or pattern. Larger results collapse
+/// to [`Value::unknown`] instead of being materialized. Joins and formatting
+/// go through [`Value::concat`], so they share this cap.
+pub const MAX_EVAL_BYTES: usize = 8_192;
+
+/// Reason on a value collapsed by [`MAX_EVAL_BYTES`].
+pub const EVAL_TOO_LARGE: &str = "evaluated string exceeds the size budget";
+
 /// One piece of a [`Value::Pattern`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PatPart {
@@ -67,6 +83,23 @@ impl Value {
         matches!(self, Value::Str(_))
     }
 
+    /// Bytes of known text this value already holds. Wildcards count their
+    /// reason, because concatenating them copies that text.
+    pub fn known_bytes(&self) -> usize {
+        match self {
+            Value::Str(s) => s.len(),
+            Value::Pattern(parts) => parts
+                .iter()
+                .map(|p| match p {
+                    PatPart::Lit(s) => s.len(),
+                    PatPart::Wild { reason } => reason.len(),
+                })
+                .sum(),
+            Value::Alternatives(alts) => alts.iter().map(Value::known_bytes).sum(),
+            Value::Unknown { reason } => reason.len(),
+        }
+    }
+
     /// Builds a pattern from parts and normalizes it.
     pub fn pattern(parts: impl IntoIterator<Item = PatPart>) -> Value {
         let mut out: Vec<PatPart> = Vec::new();
@@ -119,14 +152,36 @@ impl Value {
         }
     }
 
+    /// Bytes this value would contribute if materialized.
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Value::Str(s) => s.len(),
+            Value::Pattern(parts) => parts.iter().map(PatPart::byte_len).sum(),
+            Value::Alternatives(alts) => alts.iter().map(Value::byte_len).sum(),
+            Value::Unknown { reason } => reason.len(),
+        }
+    }
+
+    fn over_budget(&self) -> bool {
+        self.byte_len() > MAX_EVAL_BYTES
+            || matches!(self, Value::Unknown { reason } if reason.as_ref() == EVAL_TOO_LARGE)
+    }
+
     /// Concatenates two values, like `a + b` on strings.
     ///
     /// Unknown operands become wildcards, so `x + ".json"` is the pattern `[*,
     /// ".json"]`. Alternatives distribute over concatenation (`(a | b) + c
-    /// = ac | bc`), capped by [`MAX_ALTERNATIVES`].
+    /// = ac | bc`), capped by [`MAX_ALTERNATIVES`]. A result over
+    /// [`MAX_EVAL_BYTES`] collapses to an unknown value instead of being built.
     pub fn concat(self, other: Value) -> Value {
+        if self.over_budget() || other.over_budget() || !concat_within_budget(&self, &other) {
+            return Value::unknown(EVAL_TOO_LARGE);
+        }
         match (self, other) {
             (Value::Str(mut a), Value::Str(b)) => {
+                if a.len().saturating_add(b.len()) > MAX_KNOWN_STR {
+                    return Value::unknown(EVAL_TOO_LARGE);
+                }
                 a.push_str(&b);
                 Value::Str(a)
             }
@@ -155,13 +210,23 @@ impl Value {
     }
 
     /// Joins values with `sep` between them, like `[a, b].join(sep)`.
+    /// Shares [`MAX_EVAL_BYTES`] with [`Value::concat`].
     pub fn join(values: impl IntoIterator<Item = Value>, sep: &str) -> Value {
         let mut acc: Option<Value> = None;
+        let mut spent = 0usize;
         for v in values {
+            let n = v.byte_len().saturating_add(sep.len());
+            if spent.saturating_add(n) > MAX_EVAL_BYTES || v.over_budget() {
+                return Value::unknown(EVAL_TOO_LARGE);
+            }
+            spent = spent.saturating_add(n);
             acc = Some(match acc {
                 None => v,
                 Some(a) => a.concat(Value::str(sep)).concat(v),
             });
+            if acc.as_ref().is_some_and(Value::over_budget) {
+                return Value::unknown(EVAL_TOO_LARGE);
+            }
         }
         acc.unwrap_or_else(|| Value::Str(String::new()))
     }
@@ -275,6 +340,15 @@ impl Value {
     }
 }
 
+impl PatPart {
+    fn byte_len(&self) -> usize {
+        match self {
+            PatPart::Lit(s) => s.len(),
+            PatPart::Wild { reason } => reason.len(),
+        }
+    }
+}
+
 impl From<&Part<'_>> for PatPart {
     fn from(p: &Part<'_>) -> Self {
         match p {
@@ -286,12 +360,37 @@ impl From<&Part<'_>> for PatPart {
     }
 }
 
+/// Whether concatenating `a` and `b` stays within [`MAX_EVAL_BYTES`] without
+/// building the result. A product over [`MAX_ALTERNATIVES`] collapses instead
+/// of allocating every pair, so only the inputs' own sizes are checked.
+fn concat_within_budget(a: &Value, b: &Value) -> bool {
+    let ac = a.alt_count();
+    let bc = b.alt_count();
+    if ac.saturating_mul(bc) > MAX_ALTERNATIVES {
+        return true;
+    }
+    a.byte_len()
+        .saturating_mul(bc)
+        .saturating_add(b.byte_len().saturating_mul(ac))
+        <= MAX_EVAL_BYTES
+}
+
 fn push_part(out: &mut Vec<PatPart>, p: PatPart) {
     match (out.last_mut(), p) {
         (_, PatPart::Lit(s)) if s.is_empty() => {}
         (Some(PatPart::Lit(a)), PatPart::Lit(b)) => a.push_str(&b),
         (Some(PatPart::Wild { reason: a }), PatPart::Wild { reason: b }) => {
-            *a = format!("{a} {b}").into();
+            // Bound before allocation: merging owned reason text is exponential
+            // when each step concatenates the previous merge with itself.
+            let extra = b.len().saturating_add(1);
+            if a.len().saturating_add(extra) > MAX_REASON_BYTES {
+                return;
+            }
+            let mut merged = String::with_capacity(a.len() + extra);
+            merged.push_str(a);
+            merged.push(' ');
+            merged.push_str(&b);
+            *a = merged.into();
         }
         (_, p) => out.push(p),
     }
@@ -306,6 +405,15 @@ mod tests {
     }
     fn wild(r: &str) -> PatPart {
         PatPart::Wild { reason: r.into() }
+    }
+
+    #[test]
+    fn concat_over_the_byte_budget_is_unknown() {
+        let big = "a".repeat(MAX_EVAL_BYTES / 2 + 1);
+        let v = Value::str(big.clone()).concat(Value::str(big));
+        assert!(matches!(v, Value::Unknown { .. }));
+        assert!(v.known_bytes() < MAX_EVAL_BYTES);
+        assert_eq!(Value::str("a").concat(Value::str("b")).as_str(), Some("ab"));
     }
 
     #[test]
@@ -405,6 +513,48 @@ mod tests {
             };
             assert_eq!(p[0], lit("./a"));
         }
+    }
+
+    #[test]
+    fn wildcard_reasons_stay_bounded_when_merged() {
+        let mut v = Value::unknown("x");
+        for _ in 0..32 {
+            v = v.clone().concat(v);
+        }
+        match v {
+            Value::Unknown { reason } => assert!(reason.len() <= MAX_REASON_BYTES, "{reason}"),
+            Value::Pattern(parts) => {
+                for p in parts {
+                    if let PatPart::Wild { reason } = p {
+                        assert!(reason.len() <= MAX_REASON_BYTES, "{reason}");
+                    }
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        let long = "y".repeat(MAX_KNOWN_STR);
+        let doubled = Value::str(long).concat(Value::str("z"));
+        assert!(matches!(doubled, Value::Unknown { .. }));
+    }
+
+    #[test]
+    fn concat_and_join_stop_at_the_byte_budget() {
+        let big = "x".repeat(MAX_EVAL_BYTES);
+        let over = Value::str(big).concat(Value::str("y"));
+        assert!(matches!(over, Value::Unknown { reason } if reason.as_ref() == EVAL_TOO_LARGE));
+        let joined = Value::join(
+            [
+                Value::str("a".repeat(MAX_EVAL_BYTES / 2 + 1)),
+                Value::str("b".repeat(MAX_EVAL_BYTES / 2 + 1)),
+            ],
+            "/",
+        );
+        assert!(matches!(joined, Value::Unknown { reason } if reason.as_ref() == EVAL_TOO_LARGE));
+        // A normal path is unchanged.
+        assert_eq!(
+            Value::str("assets/").concat(Value::str("x.txt")),
+            Value::str("assets/x.txt")
+        );
     }
 
     #[test]

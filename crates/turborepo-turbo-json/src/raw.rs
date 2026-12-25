@@ -3,24 +3,26 @@
 //! These structures represent the raw parsed form of turbo.json before
 //! any processing or validation has been applied.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
-use turbopath::AbsoluteSystemPath;
-use turborepo_boundaries::BoundariesConfig;
-use turborepo_errors::Spanned;
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
+use turborepo_errors::{Spanned, WithMetadata};
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
 use turborepo_task_id::TaskName;
 use turborepo_types::{EnvMode, ExperimentalCIConfig, OutputLogsMode, UIMode};
 use turborepo_unescape::UnescapedString;
 
 use crate::{
+    boundaries::BoundariesConfig,
     error::Error,
     future_flags::FutureFlags,
+    processed::{Inheritable, ProcessedCommand, ProcessedInputs},
     setup::{RawSetupPolicy, SetupPolicy},
+    task_fields::{DependsOnEntry, EnvPattern, Glob},
 };
 
 /// An object representing the task dependency graph of your project.
@@ -741,23 +743,94 @@ impl Serialize for RawCommand {
     }
 }
 
-/// Configuration for a pipeline task.
-///
-/// The name of a task that can be executed by turbo. If turbo finds a
-/// workspace package with a `package.json` scripts object with a matching
-/// key, it will apply the pipeline task configuration to that npm script
-/// during execution.
-#[derive(Serialize, Default, Debug, PartialEq, Clone, Deserializable, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[schemars(rename = "Pipeline", rename_all = "camelCase")]
-#[ts(export, rename = "Pipeline")]
-#[deserializable(unknown_fields = "deny")]
-pub struct RawTaskDefinition {
+macro_rules! task_definition {
+    (
+        $(#[$extends_attr:meta])*
+        extends: $extends_raw:ty => $extends_config:ty
+        $(,
+            $(#[$attr:meta])*
+            $field:ident: $raw_ty:ty => $config_ty:ty
+        )+ $(,)?
+    ) => {
+        /// Configuration for a pipeline task.
+        ///
+        /// The name of a task that can be executed by turbo. If turbo finds a
+        /// workspace package with a `package.json` scripts object with a matching
+        /// key, it will apply the pipeline task configuration to that npm script
+        /// during execution.
+        #[derive(Serialize, Default, Debug, PartialEq, Clone, Deserializable, JsonSchema, TS)]
+        #[serde(rename_all = "camelCase")]
+        #[schemars(rename = "Pipeline", rename_all = "camelCase")]
+        #[ts(export, rename = "Pipeline")]
+        #[deserializable(unknown_fields = "deny")]
+        pub struct RawTaskDefinition {
+            $(#[$extends_attr])*
+            pub extends: $extends_raw,
+            $(
+                $(#[$attr])*
+                pub $field: $raw_ty,
+            )+
+        }
+
+        /// A task definition after its keys are parsed, before inheritance is
+        /// resolved.
+        #[derive(Debug, Clone, PartialEq, Default)]
+        pub struct TaskConfig {
+            pub extends: $extends_config,
+            $(
+                pub $field: $config_ty,
+            )+
+        }
+
+        impl WithMetadata for RawTaskDefinition {
+            fn add_text(&mut self, text: Arc<str>) {
+                self.extends.add_text(text.clone());
+                $( self.$field.add_text(text.clone()); )+
+                if let Some(depends_on) = &mut self.depends_on {
+                    depends_on.value.add_text(text);
+                }
+            }
+
+            fn add_path(&mut self, path: Arc<str>) {
+                self.extends.add_path(path.clone());
+                $( self.$field.add_path(path.clone()); )+
+                if let Some(depends_on) = &mut self.depends_on {
+                    depends_on.value.add_path(path);
+                }
+            }
+        }
+
+        impl TaskConfig {
+            /// Merges `other` into `self`. Fields that recorded `$TURBO_EXTENDS$`
+            /// extend the inherited value; every other field replaces it.
+            pub fn merge(&mut self, other: TaskConfig) {
+                $( $crate::extend::MergeField::merge_field(
+                    &mut self.$field,
+                    other.$field,
+                ); )+
+            }
+        }
+
+        impl HasConfigBeyondExtends for RawTaskDefinition {
+            fn has_config_beyond_extends(&self) -> bool {
+                false $( || self.$field.is_some() )+
+            }
+        }
+
+        impl HasConfigBeyondExtends for TaskConfig {
+            fn has_config_beyond_extends(&self) -> bool {
+                false $( || self.$field.is_some() )+
+            }
+        }
+    };
+}
+
+task_definition! {
     // Internal field - excluded from schema
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     #[ts(skip)]
-    pub extends: Option<Spanned<bool>>,
+    extends: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// A human-readable description of what this task does.
     ///
@@ -765,14 +838,14 @@ pub struct RawTaskDefinition {
     /// task execution or caching behavior.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub description: Option<Spanned<UnescapedString>>,
+    description: Option<Spanned<UnescapedString>> => Option<Spanned<UnescapedString>>,
 
     /// Arbitrary string labels for this task. Package configurations replace
     /// inherited tags by default; an empty array clears them. Include
     /// `$TURBO_EXTENDS$` to append labels to inherited tags.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub tags: Option<Vec<Spanned<UnescapedString>>>,
+    tags: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<String>>>,
 
     /// Whether or not to cache the outputs of the task.
     ///
@@ -782,7 +855,7 @@ pub struct RawTaskDefinition {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#cache
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub cache: Option<Spanned<bool>>,
+    cache: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// The list of tasks that this task depends on.
     ///
@@ -794,7 +867,7 @@ pub struct RawTaskDefinition {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#dependson
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub depends_on: Option<Spanned<Vec<Spanned<UnescapedString>>>>,
+    depends_on: Option<Spanned<Vec<Spanned<UnescapedString>>>> => Option<Inheritable<Vec<Spanned<DependsOnEntry>>>>,
 
     /// A list of environment variables that this task depends on.
     ///
@@ -805,7 +878,7 @@ pub struct RawTaskDefinition {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#env
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub env: Option<Vec<Spanned<UnescapedString>>>,
+    env: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<EnvPattern>>>,
 
     /// The set of glob patterns to consider as inputs to this task.
     ///
@@ -817,7 +890,7 @@ pub struct RawTaskDefinition {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#inputs
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub inputs: Option<Vec<Spanned<RawTaskInput>>>,
+    inputs: Option<Vec<Spanned<RawTaskInput>>> => Option<Inheritable<ProcessedInputs>>,
 
     /// An allowlist of environment variables that should be made available
     /// in this task's environment, but should not contribute to the task's
@@ -826,7 +899,7 @@ pub struct RawTaskDefinition {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#passthroughenv
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub pass_through_env: Option<Vec<Spanned<UnescapedString>>>,
+    pass_through_env: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<EnvPattern>>>,
 
     /// Indicates whether the task exits or not.
     ///
@@ -836,7 +909,7 @@ pub struct RawTaskDefinition {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#persistent
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub persistent: Option<Spanned<bool>>,
+    persistent: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// Label a persistent task as interruptible to allow it to be restarted
     /// by `turbo watch`.
@@ -849,7 +922,7 @@ pub struct RawTaskDefinition {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#interruptible
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub interruptible: Option<Spanned<bool>>,
+    interruptible: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// The set of glob patterns indicating a task's cacheable filesystem
     /// outputs.
@@ -862,14 +935,14 @@ pub struct RawTaskDefinition {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#outputs
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub outputs: Option<Vec<Spanned<UnescapedString>>>,
+    outputs: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<Glob>>>,
 
     /// Output mode for the task.
     ///
     /// Documentation: https://turborepo.dev/docs/reference/run#--output-logs-option
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub output_logs: Option<Spanned<OutputLogsMode>>,
+    output_logs: Option<Spanned<OutputLogsMode>> => Option<Spanned<OutputLogsMode>>,
 
     /// Mark a task as interactive allowing it to receive input from stdin.
     ///
@@ -879,13 +952,13 @@ pub struct RawTaskDefinition {
     /// Documentation: https://turborepo.dev/docs/reference/configuration#interactive
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub interactive: Option<Spanned<bool>>,
+    interactive: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     // Internal field - excluded from schema
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     #[ts(skip)]
-    pub env_mode: Option<Spanned<EnvMode>>,
+    env_mode: Option<Spanned<EnvMode>> => Option<Spanned<EnvMode>>,
 
     /// A list of tasks that will run alongside this task.
     ///
@@ -896,14 +969,14 @@ pub struct RawTaskDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "with")]
     #[ts(optional)]
-    pub with: Option<Vec<Spanned<UnescapedString>>>,
+    with: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<Spanned<TaskName<'static>>>>>,
 
     #[serde(rename = "experimentalCI")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[deserializable(rename = "experimentalCI")]
     #[schemars(skip)]
     #[ts(skip)]
-    pub experimental_ci: Option<Spanned<ExperimentalCIConfig>>,
+    experimental_ci: Option<Spanned<ExperimentalCIConfig>> => Option<Spanned<ExperimentalCIConfig>>,
 
     /// The command this task runs, replacing the toolchain's own resolution
     /// (package.json scripts, Cargo verb tables). See [`RawCommand`].
@@ -912,44 +985,23 @@ pub struct RawTaskDefinition {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     #[ts(skip)]
-    pub command: Option<Spanned<RawCommand>>,
+    command: Option<Spanned<RawCommand>> => Option<ProcessedCommand>,
 }
 
-impl HasConfigBeyondExtends for RawTaskDefinition {
-    fn has_config_beyond_extends(&self) -> bool {
-        self.tags.is_some()
-            || self.cache.is_some()
-            || self.depends_on.is_some()
-            || self.env.is_some()
-            || self.inputs.is_some()
-            || self.pass_through_env.is_some()
-            || self.persistent.is_some()
-            || self.interruptible.is_some()
-            || self.outputs.is_some()
-            || self.output_logs.is_some()
-            || self.interactive.is_some()
-            || self.with.is_some()
-            || self.experimental_ci.is_some()
-            || self.command.is_some()
-    }
-}
-
-impl TryFrom<RawRootTurboJson> for RawTurboJson {
-    type Error = Error;
-
-    fn try_from(root: RawRootTurboJson) -> Result<Self, Error> {
+impl RawTurboJson {
+    fn from_root(root: RawRootTurboJson) -> Result<(Self, SetupPolicy), Error> {
         let future_flags = root
             .future_flags
             .as_ref()
             .map(|ff| *ff.as_inner())
             .unwrap_or_default();
-        SetupPolicy::from_raw(root.setup.as_ref(), &future_flags)?;
+        let setup_policy = SetupPolicy::from_raw(root.setup.as_ref(), &future_flags)?;
         let global_config_enabled = future_flags.global_configuration;
 
-        if global_config_enabled {
+        let raw = if global_config_enabled {
             validate_no_top_level_global_keys(&root)?;
 
-            Ok(RawTurboJson {
+            RawTurboJson {
                 span: root.span,
                 schema: root.schema,
                 agent_guidance: root.agent_guidance,
@@ -962,7 +1014,6 @@ impl TryFrom<RawRootTurboJson> for RawTurboJson {
                 setup: root.setup,
                 _comment: root._comment,
                 extends: None,
-                // All global fields are None — they live in `global`
                 global_dependencies: None,
                 global_env: None,
                 global_pass_through_env: None,
@@ -977,14 +1028,14 @@ impl TryFrom<RawRootTurboJson> for RawTurboJson {
                 no_update_notifier: None,
                 concurrency: None,
                 experimental_observability: None,
-            })
+            }
         } else {
             if let Some(global) = &root.global {
                 let (span, text) = global.span_and_text("turbo.json");
                 return Err(Error::GlobalKeyWithoutFlag { span, text });
             }
 
-            Ok(RawTurboJson {
+            RawTurboJson {
                 span: root.span,
                 schema: root.schema,
                 agent_guidance: root.agent_guidance,
@@ -1011,8 +1062,35 @@ impl TryFrom<RawRootTurboJson> for RawTurboJson {
                 _comment: root._comment,
                 extends: None,
                 global: None,
-            })
-        }
+            }
+        };
+
+        Ok((raw, setup_policy))
+    }
+
+    fn clear_flattened_global_fields(&mut self) {
+        self.global_dependencies = None;
+        self.global_env = None;
+        self.global_pass_through_env = None;
+        self.ui = None;
+        self.allow_no_package_manager = None;
+        self.daemon = None;
+        self.env_mode = None;
+        self.cache_dir = None;
+        self.cache_max_age = None;
+        self.cache_max_size = None;
+        self.no_update_notifier = None;
+        self.concurrency = None;
+        self.remote_cache = None;
+        self.experimental_observability = None;
+    }
+}
+
+impl TryFrom<RawRootTurboJson> for RawTurboJson {
+    type Error = Error;
+
+    fn try_from(root: RawRootTurboJson) -> Result<Self, Error> {
+        Self::from_root(root).map(|(raw, _)| raw)
     }
 }
 
@@ -1147,7 +1225,7 @@ impl RawTurboJson {
         path: &AbsoluteSystemPath,
         is_root: impl FnOnce() -> bool,
     ) -> Result<Option<RawTurboJson>, Error> {
-        let Some(contents) = path.read_existing_to_string()? else {
+        let Some(contents) = path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)? else {
             return Ok(None);
         };
 
@@ -1159,7 +1237,7 @@ impl RawTurboJson {
         );
 
         Ok(Some(if is_root() {
-            RawRootTurboJson::parse(&contents, &root_relative_path)?.try_into()?
+            RootConfig::load(repo_root, path, &contents)?.raw
         } else {
             RawTurboJson::from(RawPackageTurboJson::parse(&contents, &root_relative_path)?)
         }))
@@ -1221,4 +1299,239 @@ impl RawTurboJson {
     //         ..RawTurboJson::default()
     //     })
     // }
+}
+
+/// A root `turbo.json` (or `turbo.jsonc`) that has been read from disk and
+/// parsed. The source path is retained so later stages (for example the task
+/// loader) can reuse the parsed value without reading the file again.
+#[derive(Debug, Clone)]
+pub struct RootConfig {
+    /// Absolute path of the root configuration file as read from disk.
+    pub path: AbsoluteSystemPathBuf,
+    /// The parsed root configuration with any `global` block flattened into
+    /// top-level fields for reading paths.
+    pub raw: RawTurboJson,
+    setup_policy: Box<SetupPolicy>,
+    unflattened_global: Option<Box<Spanned<RawGlobalConfig>>>,
+}
+
+impl RootConfig {
+    /// Reads and parses the root configuration from `path` on disk, returning
+    /// `Ok(None)` when the file does not exist.
+    pub fn read(
+        repo_root: &AbsoluteSystemPath,
+        path: &AbsoluteSystemPath,
+    ) -> Result<Option<RootConfig>, Error> {
+        let Some(contents) = path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)? else {
+            return Ok(None);
+        };
+        Self::load(repo_root, path, &contents).map(Some)
+    }
+
+    /// Parses the root configuration from `contents` as read from `path`,
+    /// retaining the source path. The caller reads the file so read failures
+    /// map to the caller's error type.
+    pub fn load(
+        repo_root: &AbsoluteSystemPath,
+        path: &AbsoluteSystemPath,
+        contents: &str,
+    ) -> Result<RootConfig, Error> {
+        // Anchoring the path can fail if the path resides outside of the
+        // repository; display the absolute path in that case.
+        let root_relative_path = repo_root.anchor(path).map_or_else(
+            |_| path.as_str().to_owned(),
+            |relative| relative.to_string(),
+        );
+
+        let (mut raw, setup_policy) =
+            RawTurboJson::from_root(RawRootTurboJson::parse(contents, &root_relative_path)?)?;
+        let unflattened_global = raw.global.clone();
+        // Flatten the `global` key into the top-level fields once at load time,
+        // so settings derivation reads the flattened fields directly. This is a
+        // reading path; a later call is a no-op.
+        raw.resolve_global_config();
+
+        Ok(RootConfig {
+            path: path.to_owned(),
+            raw,
+            setup_policy: Box::new(setup_policy),
+            unflattened_global: unflattened_global.map(Box::new),
+        })
+    }
+
+    /// Returns the future flags declared in this root configuration, or
+    /// defaults when none were set.
+    pub fn future_flags(&self) -> FutureFlags {
+        self.raw
+            .future_flags
+            .as_ref()
+            .map(|flags| *flags.as_inner())
+            .unwrap_or_default()
+    }
+
+    /// Returns the validated `setup` policy declared in this root
+    /// configuration.
+    pub fn setup_policy(&self) -> &SetupPolicy {
+        &self.setup_policy
+    }
+
+    /// Produces a serializable `RawTurboJson` without tasks referencing
+    /// workspaces outside `workspaces`, preserving the `global` block format
+    /// when `futureFlags.globalConfiguration` is enabled.
+    pub fn prune_tasks<S: AsRef<str>>(&self, workspaces: &[S]) -> RawTurboJson {
+        let mut pruned = self.raw.prune_tasks(workspaces);
+        if let Some(global) = &self.unflattened_global {
+            pruned.global = Some((**global).clone());
+            pruned.clear_flattened_global_fields();
+        }
+        pruned
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use tempfile::TempDir;
+    use turbopath::AbsoluteSystemPath;
+
+    use super::{RawTurboJson, RootConfig};
+
+    // A checkout can commit `turbo.json` as a link to a host stream. Reading it
+    // is refused instead of read until memory runs out, and a command that found
+    // no configuration before the fix now reports the file it cannot read.
+    #[cfg(unix)]
+    #[test]
+    fn read_refuses_a_config_linked_to_a_device() -> Result<(), Box<dyn std::error::Error>> {
+        if !std::path::Path::new("/dev/zero").exists() {
+            return Ok(());
+        }
+        let dir = TempDir::with_prefix("turbo_raw_json")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+        let path = root.join_component("turbo.json");
+        std::os::unix::fs::symlink("/dev/zero", path.as_std_path())?;
+
+        let error = RawTurboJson::read(root, &path, true).expect_err("a stream is refused");
+        assert!(
+            error.to_string().contains("is not a regular file"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_reports_a_missing_config_as_absent() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_raw_json")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+
+        assert!(RawTurboJson::read(root, &root.join_component("turbo.json"), true)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn root_config_load_parses_and_retains_path() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_root_config")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+        let path = root.join_component("turbo.json");
+
+        let config = RootConfig::load(root, &path, r#"{"daemon": false}"#)?;
+        assert_eq!(config.path, path);
+        assert_eq!(
+            config.raw.daemon.map(|daemon| *daemon.as_inner()),
+            Some(false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn root_config_validates_setup_policy_and_preserves_toolchain_precedence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use turborepo_repository::toolchain::ToolchainId;
+
+        use crate::setup::{DependencyPolicy, ToolPolicy};
+
+        let dir = TempDir::with_prefix("turbo_root_config_setup")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+        let path = root.join_component("turbo.json");
+
+        let valid = RootConfig::load(
+            root,
+            &path,
+            r#"{
+                "futureFlags": {
+                    "experimentalSetup": true,
+                    "experimentalCargoWorkspaces": true
+                },
+                "setup": {
+                    "tools": "managed",
+                    "dependencies": "locked",
+                    "rust": { "dependencies": "skip" }
+                }
+            }"#,
+        )?;
+        let js = valid.setup_policy().toolchain(&ToolchainId::JAVASCRIPT);
+        assert_eq!(js.tools, Some(ToolPolicy::Managed));
+        assert_eq!(js.dependencies, Some(DependencyPolicy::Locked));
+        let rust = valid.setup_policy().toolchain(&ToolchainId::RUST);
+        assert_eq!(rust.tools, Some(ToolPolicy::Managed));
+        assert_eq!(rust.dependencies, Some(DependencyPolicy::Skip));
+
+        let invalid = RootConfig::load(root, &path, r#"{"setup": {"tools": "managed"}}"#);
+        assert!(matches!(
+            invalid,
+            Err(crate::Error::SetupRequiresFlag { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn root_config_prune_tasks_preserves_global_block_format()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_root_config_prune")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+        let path = root.join_component("turbo.json");
+
+        let config = RootConfig::load(
+            root,
+            &path,
+            r#"{
+                "futureFlags": { "globalConfiguration": true },
+                "global": {
+                    "inputs": ["global.txt"],
+                    "noUpdateNotifier": true
+                },
+                "tasks": {
+                    "web#build": {},
+                    "api#build": {}
+                }
+            }"#,
+        )?;
+        assert_eq!(
+            config
+                .raw
+                .no_update_notifier
+                .as_ref()
+                .map(|flag| *flag.as_inner()),
+            Some(true)
+        );
+
+        let pruned = config.prune_tasks(&["web"]);
+        let serialized = serde_json::to_string_pretty(&pruned)?;
+        let value: serde_json::Value = serde_json::from_str(&serialized)?;
+        assert_eq!(value["global"]["inputs"][0], "global.txt");
+        assert_eq!(value["global"]["noUpdateNotifier"], true);
+        assert!(value.get("globalDependencies").is_none());
+        assert!(value.get("noUpdateNotifier").is_none());
+        assert!(value["tasks"].get("web#build").is_some());
+        assert!(value["tasks"].get("api#build").is_none());
+
+        let reloaded = RootConfig::load(root, &path, &serialized)?;
+        assert_eq!(
+            reloaded
+                .raw
+                .no_update_notifier
+                .as_ref()
+                .map(|flag| *flag.as_inner()),
+            Some(true)
+        );
+        Ok(())
+    }
 }

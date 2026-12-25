@@ -2,7 +2,7 @@ import path from "node:path";
 import fs from "fs-extra";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect } from "@jest/globals";
-import type { PackageManager } from "@turbo/utils";
+import type { PackageManager } from "@turbo/utils/types";
 import {
   replacePackageManagerReferences,
   transform

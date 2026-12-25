@@ -1,8 +1,8 @@
-import { solidStart } from "@solidjs/start/config";
+import solid from "@solidjs/vite-plugin";
 import tailwindcss from "@tailwindcss/vite";
-import { nitro } from "nitro/vite";
 import { defineConfig } from "vite";
 
 export default defineConfig({
-  plugins: [solidStart(), tailwindcss(), nitro()],
+  plugins: [solid(), tailwindcss()],
+  resolve: { tsconfigPaths: true },
 });

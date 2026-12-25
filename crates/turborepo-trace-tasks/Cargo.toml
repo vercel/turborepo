@@ -6,8 +6,18 @@ license = "MIT"
 description = "Build tooling for `turbo trace`: package scripts, task runners and code generators recognized (never executed) into task specs"
 publish = false
 
+[package.metadata]
+concept = "Task discovery and command recognition: what a task reads and writes, never executed."
+
 [lib]
 bench = false
+
+[features]
+# Python task support: tox environments and nox sessions, Python packaging
+# (`py-dist`), first-party console scripts, and the Python code generators,
+# with the pytest adapter they feed. Off by default: no Python language is
+# compiled in, and its task files are not read.
+python = ["turborepo-trace-frameworks/python"]
 
 [dependencies]
 memchr = { workspace = true }
@@ -15,19 +25,20 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
 toml = { workspace = true }
+turbopath = { workspace = true }
 turborepo-trace-core = { workspace = true }
 turborepo-trace-frameworks = { workspace = true }
 turborepo-trace-lang-js = { workspace = true }
-xxhash-rust = { workspace = true }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]
-# The snapshots cover pytest projects: the adapter is on for the tests.
+# The snapshots cover pytest projects and Python task files: the support is on
+# for the tests.
 insta = { workspace = true }
-turborepo-trace-frameworks = { workspace = true, features = [
-  "go",
-  "python",
-  "rust",
-] }
+tempfile = { workspace = true }
+turborepo-trace-frameworks = { workspace = true, features = ["go", "rust"] }
+turborepo-trace-tasks = { path = ".", features = ["python"] }
+turborepo-trace-testkit = { workspace = true }
 
 [lints]
 workspace = true

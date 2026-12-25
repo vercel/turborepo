@@ -8,7 +8,10 @@
 //! are not resolved in the lockfile (yarn resolves them at link time), so they
 //! are recorded as unresolved peer edges.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use crate::{
     Error, Result,
@@ -16,7 +19,7 @@ use crate::{
         DepEdge, DepKind, Importer, LockedPackage, Lockfile, LockfileFormat, LockfileMeta,
         Platform, Target,
     },
-    util::{split_descriptors, split_name_at},
+    util::{self, split_descriptors, split_name_at},
     yaml::{Node, Parser, YamlError},
 };
 
@@ -37,8 +40,24 @@ pub fn parse(src: &str) -> Result<Lockfile> {
     };
     let mut p = Parser::new(src);
     let mut version: Option<String> = None;
-    let mut descriptors: BTreeMap<String, String> = BTreeMap::new();
+    let mut descriptors: BTreeMap<String, Arc<str>> = BTreeMap::new();
+    let mut locs: Vec<Arc<str>> = Vec::new();
+    let mut loc_at: HashMap<String, u32> = HashMap::new();
+    let mut expanded = 0usize;
     let mut raws: Vec<Raw> = Vec::new();
+    let intern = |locs: &mut Vec<Arc<str>>,
+                  loc_at: &mut HashMap<String, u32>,
+                  resolution: &str|
+     -> Arc<str> {
+        if let Some(&i) = loc_at.get(resolution) {
+            return Arc::clone(&locs[i as usize]);
+        }
+        let arc: Arc<str> = Arc::from(resolution);
+        let i = locs.len() as u32;
+        loc_at.insert(resolution.to_string(), i);
+        locs.push(Arc::clone(&arc));
+        arc
+    };
     p.entries_top(|key, node| {
         if key == "__metadata" {
             version = node.get_str("version").map(str::to_string);
@@ -47,8 +66,22 @@ pub fn parse(src: &str) -> Result<Lockfile> {
         let Some(resolution) = node.get_str("resolution") else {
             return Ok(());
         };
+        if resolution.len() > util::MAX_IDENT_LEN {
+            return Err(YamlError {
+                line: 1,
+                message: "resolution exceeds length limit".into(),
+            });
+        }
+        let shared = intern(&mut locs, &mut loc_at, resolution);
         for d in split_descriptors(&key) {
-            descriptors.insert(d, resolution.to_string());
+            expanded = expanded.saturating_add(d.len());
+            if expanded > util::MAX_EXPANDED_BYTES {
+                return Err(YamlError {
+                    line: 1,
+                    message: "descriptor expansion budget exceeded".into(),
+                });
+            }
+            descriptors.insert(d, Arc::clone(&shared));
         }
         let meta = node.get("dependenciesMeta");
         let mut deps = Vec::new();
@@ -134,7 +167,7 @@ pub fn parse(src: &str) -> Result<Lockfile> {
                     descriptors.get(&format!("{name}@npm:{range}"))
                 }
             })
-            .cloned()
+            .map(|id| id.to_string())
             .or_else(|| match by_name.get(name).map(Vec::as_slice) {
                 Some([only]) => Some(only.to_string()),
                 _ => None,

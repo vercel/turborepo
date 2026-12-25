@@ -77,6 +77,11 @@ pub struct Edge<'a> {
     pub span: Option<Span>,
     /// The specifier as written, if recorded.
     pub specifier: Option<&'a str>,
+    /// The original module request when [`Edge::specifier`] is a human-readable
+    /// label (such as `<runner>:<source> <spec> -> <rewritten>` or
+    /// `<runner>:<role> <request>`). `None` when [`Edge::specifier`] itself is
+    /// the raw specifier or the edge carries no module request.
+    pub request: Option<&'a str>,
 }
 
 impl Edge<'_> {
@@ -117,6 +122,14 @@ pub struct Uncertainty<'a> {
     pub effect: Effect,
     /// Where the unknown part of the value comes from.
     pub origin: Origin,
+    /// The file with the load, for a record that sits on the file which
+    /// *supplies* the value of a load in another file (cross-file binding):
+    /// the module system resolves the load there, so that file's package is
+    /// where the bound of a load with an unknown target starts
+    /// ([`crate::Engine::loading_files`]). A field of the record, set by the
+    /// binding layer; `None` for a record that sits on the file with the load.
+    /// A path in [`Uncertainty::detail`] is text and says nothing about it.
+    pub loading_file: Option<NodeId>,
 }
 
 impl Uncertainty<'_> {

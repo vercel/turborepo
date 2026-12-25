@@ -16,8 +16,7 @@
 //!   [`SourceCx::find_files`], which skips nested packages and `node_modules`,
 //!   for sources whose files can live in subdirectories (Dockerfiles,
 //!   workflows).
-//! - Read files only through [`turborepo_trace_frameworks::fsx`] (shared
-//!   `DirCache`).
+//! - Read files only through [`turborepo_trace_core::fsx`] (shared `DirCache`).
 //! - The defining files (the `package.json`, `turbo.json`, `Makefile`) go into
 //!   [`DiscoveredTask::files`]; they are config inputs of the task.
 //! - [`Contribution::Augments`] adds to a task another source defines and is
@@ -33,21 +32,24 @@ pub mod gha;
 pub mod gogenerate;
 pub mod just;
 pub mod make;
+pub mod native;
 pub mod npm;
 pub mod nx;
+#[cfg(feature = "python")]
 pub mod pypackaging;
 pub mod taskfile;
+#[cfg(feature = "python")]
 pub mod tox;
 pub mod turbo;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
 
 use serde::Serialize;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::fsx;
 
 use crate::{
     registry::Recognizer,
@@ -185,6 +187,9 @@ pub struct Workspace {
     pub root: PathBuf,
     /// Packages, sorted by `rel`; the root package (`.`) is always present.
     pub packages: Vec<Package>,
+    /// Cargo task owners when the host has resolved workspace membership.
+    #[serde(skip)]
+    pub cargo_members: Option<std::collections::BTreeSet<String>>,
     /// Lookup tables over [`Workspace::packages`], built on first use.
     #[serde(skip)]
     index: OnceLock<PackageIndex>,
@@ -309,6 +314,7 @@ impl Workspace {
         Workspace {
             root: root.to_path_buf(),
             packages,
+            cargo_members: None,
             index: OnceLock::new(),
         }
     }
@@ -351,21 +357,22 @@ impl Workspace {
         let (exclude, include): (Vec<_>, Vec<_>) =
             patterns.iter().partition(|p| p.starts_with('!'));
         let exclude: Vec<String> = exclude.iter().map(|p| norm_rel(&p[1..])).collect();
+        let include: Vec<String> = include.iter().map(|p| norm_rel(p)).collect();
         let mut rels = Vec::new();
-        for pat in include {
-            let pat = norm_rel(pat);
-            let (prefix, _) = crate::glob::split_static_prefix(&pat);
+        let mut truncated = false;
+        for pat in &include {
+            let (prefix, _) = crate::glob::split_static_prefix(pat);
             let base = if prefix.is_empty() {
                 root.to_path_buf()
             } else {
                 root.join(prefix)
             };
-            fsx::walk_dirs(&base, &mut |d| {
+            truncated |= !fsx::walk_dirs(&base, &mut |d| {
                 let Ok(rel) = d.strip_prefix(root) else {
                     return;
                 };
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                if rel.is_empty() || !crate::glob::matches(&pat, &rel) {
+                if rel.is_empty() || !crate::glob::matches(pat, &rel) {
                     return;
                 }
                 if exclude.iter().any(|e| crate::glob::matches(e, &rel)) {
@@ -376,6 +383,75 @@ impl Workspace {
                 }
             });
         }
+        if truncated {
+            // A bounded walk could not finish replaying alias paths. Walk again
+            // with one canonical directory visit per link, pruning universally
+            // excluded prefixes, so the workspace patterns still select
+            // alias-only packages without admitting excluded fixtures.
+            for pat in &include {
+                for expanded in crate::glob::expand_braces(pat) {
+                    let pat = expanded.as_str();
+                    let (prefix, _) = crate::glob::split_static_prefix(pat);
+                    let base = if prefix.is_empty() {
+                        root.to_path_buf()
+                    } else {
+                        root.join(prefix)
+                    };
+                    let mut visit = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return;
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        if rel.is_empty()
+                            || !crate::glob::matches(pat, &rel)
+                            || exclude.iter().any(|e| crate::glob::matches(e, &rel))
+                        {
+                            return;
+                        }
+                        if fsx::is_file(&d.join("package.json")) {
+                            rels.push(rel);
+                        }
+                    };
+                    let mut prune = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return false;
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        if rel.is_empty() {
+                            return false;
+                        }
+                        let probe = format!("{rel}/x");
+                        exclude.iter().any(|e| {
+                            (e == "**" || e.ends_with("/**")) && crate::glob::matches(e, &probe)
+                        })
+                    };
+                    let include_glob = crate::glob::GlobMatcher::new(pat);
+                    let exclude_globs: Vec<_> = exclude
+                        .iter()
+                        .map(|e| crate::glob::GlobMatcher::new(e))
+                        .collect();
+                    let mut filter = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return Some(fsx::RouteFilter::rank_only(0));
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        let (include_rank, mut state) = include_glob.eval(&rel);
+                        let include_rank = include_rank?;
+                        let mut partial_exclude = false;
+                        for e in &exclude_globs {
+                            let (rank, exclude_state) = e.eval(&rel);
+                            partial_exclude |= rank.is_some();
+                            state.extend(exclude_state);
+                        }
+                        let rank = include_rank.saturating_mul(2) + usize::from(!partial_exclude);
+                        Some(fsx::RouteFilter::new(rank, state))
+                    };
+                    fsx::walk_dirs_dedup(&base, &mut prune, &mut filter, &mut visit);
+                }
+            }
+        }
+        rels.sort();
+        rels.dedup();
         Workspace::from_roots(root, rels)
     }
 
@@ -492,6 +568,11 @@ pub struct SourceCx<'a> {
     pub package: &'a Package,
 }
 
+/// Directories one package discovery walk may enter.
+const MAX_DISCOVERY_DIRS: usize = 4_096;
+/// Files one package discovery walk may retain.
+const MAX_DISCOVERY_FILES: usize = 20_000;
+
 impl SourceCx<'_> {
     /// Whether `dir` (absolute) belongs to this package rather than a nested
     /// one.
@@ -505,39 +586,70 @@ impl SourceCx<'_> {
     /// `node_modules`, `.git`, ...) for which `pred(file name)` holds,
     /// sorted. Walks at most `max_depth` levels.
     pub fn find_files(&self, max_depth: usize, pred: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
-        let mut out = Vec::new();
-        self.find_in(&self.package.dir, 0, max_depth, pred, &mut out);
-        out.sort();
-        out
+        self.find_files_capped(max_depth, pred).0
     }
 
-    fn find_in(
+    /// [`find_files`] plus whether the walk stopped early. A depth limit alone
+    /// does not bound symlink aliases, so the walk also visits each canonical
+    /// directory once and stops at a shared file and directory budget. The
+    /// flag is the conservative signal that the result may be missing files.
+    pub fn find_files_capped(
         &self,
-        dir: &Path,
-        depth: usize,
-        max: usize,
+        max_depth: usize,
         pred: &dyn Fn(&str) -> bool,
-        out: &mut Vec<PathBuf>,
-    ) {
-        let Some(entries) = fsx::read_dir(dir) else {
-            return;
-        };
-        for (p, is_dir) in entries {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if is_dir {
-                if depth < max
-                    && !fsx::skip_dir(name)
-                    && name != "dist"
-                    && name != "build"
-                    && name != "target"
-                    && self.owns(&p)
-                {
-                    self.find_in(&p, depth + 1, max, pred, out);
+    ) -> (Vec<PathBuf>, bool) {
+        let mut out = Vec::new();
+        let mut incomplete = false;
+        let root = fsx::dir_identity(&self.workspace.root);
+        // Visit the shortest route first: a deep alias may have too little
+        // depth left to discover a project below the same directory.
+        let mut queue = VecDeque::from([(self.package.dir.clone(), 0)]);
+        let mut seen = HashSet::from([fsx::dir_identity(&self.package.dir)]);
+        'walk: while let Some((dir, depth)) = queue.pop_front() {
+            let Some(entries) = fsx::read_dir_links(&dir) else {
+                continue;
+            };
+            for (path, is_dir, is_link) in entries {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !is_dir {
+                    if pred(name) {
+                        if out.len() >= MAX_DISCOVERY_FILES {
+                            incomplete = true;
+                            break 'walk;
+                        }
+                        out.push(path);
+                    }
+                    continue;
                 }
-            } else if pred(name) {
-                out.push(p);
+                if depth >= max_depth
+                    || fsx::skip_dir(name)
+                    || matches!(name, "dist" | "build" | "target")
+                    || !self.owns(&path)
+                {
+                    continue;
+                }
+                // Ownership is lexical. A package may link to shared config in
+                // a sibling package, but discovery must stay in the checkout.
+                let identity = if is_link {
+                    let Some(target) = fsx::realpath(&path).filter(|p| p.starts_with(&root)) else {
+                        incomplete = true;
+                        continue;
+                    };
+                    target
+                } else {
+                    fsx::dir_identity(&path)
+                };
+                if seen.insert(identity) {
+                    if seen.len() > MAX_DISCOVERY_DIRS {
+                        incomplete = true;
+                        break 'walk;
+                    }
+                    queue.push_back((path, depth + 1));
+                }
             }
         }
+        out.sort();
+        (out, incomplete)
     }
 
     /// `task:<this package>#<name>`.
@@ -576,14 +688,17 @@ pub fn sources() -> &'static [&'static dyn TaskSource] {
         let mut v: Vec<&'static dyn TaskSource> = Vec::new();
         v.extend(npm::sources());
         v.extend(turbo::sources());
+        v.extend(native::sources());
         v.extend(make::sources());
         v.extend(docker::sources());
         v.extend(nx::sources());
         v.extend(just::sources());
         v.extend(taskfile::sources());
+        #[cfg(feature = "python")]
         v.extend(tox::sources());
         v.extend(cargo_alias::sources());
         v.extend(gha::sources());
+        #[cfg(feature = "python")]
         v.extend(pypackaging::sources());
         v.extend(gogenerate::sources());
         v
@@ -601,9 +716,11 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
     v.extend(nx::recognizers());
     v.extend(just::recognizers());
     v.extend(taskfile::recognizers());
+    #[cfg(feature = "python")]
     v.extend(tox::recognizers());
     v.extend(cargo_alias::recognizers());
     v.extend(gha::recognizers());
+    #[cfg(feature = "python")]
     v.extend(pypackaging::recognizers());
     v
 }
@@ -649,4 +766,107 @@ fn read_manifests(
             .flat_map(|(n, h)| h.join().unwrap_or_else(|_| vec![None; n]))
             .collect()
     })
+}
+
+#[cfg(all(test, unix))]
+mod discovery_walk_tests {
+    use std::{fs, os::unix::fs::symlink};
+
+    use super::{SourceCx, Workspace};
+
+    #[test]
+    fn linked_root_still_finds_files_under_an_in_package_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let real = base.join("real/repo/app/nested");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("marker.txt"), b"x").unwrap();
+        symlink(base.join("real"), base.join("link")).unwrap();
+        symlink("nested", base.join("link/repo/app/sub")).unwrap();
+        let root = base.join("link/repo");
+        let ws = Workspace::from_roots(&root, ["app"]);
+        let pkg = ws.packages.iter().find(|p| p.rel == "app").unwrap();
+        let cx = SourceCx {
+            workspace: &ws,
+            package: pkg,
+        };
+        let (files, incomplete) = cx.find_files_capped(4, &|n| n == "marker.txt");
+        assert!(
+            !incomplete,
+            "an in-package link behind a symlinked root is owned"
+        );
+        assert!(
+            files.iter().any(|p| p.ends_with("marker.txt")),
+            "lexical walk should still see the file, got {files:?}"
+        );
+    }
+
+    #[test]
+    fn a_deep_alias_does_not_hide_a_shallower_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        fs::create_dir_all(root.join("z/sub")).unwrap();
+        fs::write(root.join("z/sub/project.json"), "{}").unwrap();
+        symlink("../../../z", root.join("a/b/c/link")).unwrap();
+        let ws = Workspace::from_roots(root, ["."]);
+        let cx = SourceCx {
+            workspace: &ws,
+            package: &ws.packages[0],
+        };
+        let (files, incomplete) = cx.find_files_capped(4, &|name| name == "project.json");
+        assert!(!incomplete);
+        assert_eq!(files, [root.join("z/sub/project.json")]);
+    }
+
+    #[test]
+    fn shared_config_is_discovered_under_its_package_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("apps/a")).unwrap();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("apps/a/local.txt"), b"a").unwrap();
+        fs::write(root.join("pkg/config.txt"), b"s").unwrap();
+        symlink("../../pkg", root.join("apps/a/jump")).unwrap();
+        let ws = Workspace::from_roots(root, ["apps/a", "pkg"]);
+        let pkg = ws.packages.iter().find(|p| p.rel == "apps/a").unwrap();
+        let cx = SourceCx {
+            workspace: &ws,
+            package: pkg,
+        };
+        let (files, incomplete) = cx.find_files_capped(4, &|n| n.ends_with(".txt"));
+        assert!(!incomplete);
+        assert_eq!(
+            files,
+            [
+                root.join("apps/a/jump/config.txt"),
+                root.join("apps/a/local.txt")
+            ]
+        );
+    }
+
+    #[test]
+    fn link_outside_the_repo_is_not_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let root = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("app/local.txt"), b"a").unwrap();
+        fs::write(outside.join("secret.txt"), b"s").unwrap();
+        symlink(&outside, root.join("app/out")).unwrap();
+        let ws = Workspace::from_roots(&root, ["app"]);
+        let pkg = ws.packages.iter().find(|p| p.rel == "app").unwrap();
+        let cx = SourceCx {
+            workspace: &ws,
+            package: pkg,
+        };
+        let (files, incomplete) = cx.find_files_capped(4, &|n| n.ends_with(".txt"));
+        assert!(incomplete);
+        assert!(
+            files.iter().all(|p| !p.ends_with("secret.txt")),
+            "{files:?}"
+        );
+    }
 }

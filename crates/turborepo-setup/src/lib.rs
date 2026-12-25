@@ -13,6 +13,7 @@ pub mod go_discovery;
 pub mod go_prefetch;
 pub mod go_provision;
 pub mod go_resolution;
+pub mod host_tools;
 pub mod js_install;
 pub mod js_resolution;
 pub mod lock;
@@ -33,7 +34,8 @@ pub mod python_resolution;
 mod registry_provision;
 pub mod pnpm_provision {
     pub use crate::registry_provision::{
-        Error, PnpmPlan, PreparedRegistry as PreparedPnpm, RegistryTransport as PnpmTransport,
+        Error, NodeBinding, PnpmPlan, PreparedRegistry as PreparedPnpm,
+        RegistryTransport as PnpmTransport,
     };
 }
 pub mod registry_metadata;

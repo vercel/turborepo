@@ -10,10 +10,12 @@
 //!
 //! | Command | Recorded |
 //! |---|---|
-//! | a test runner (`jest`, `vitest`, `pytest`, `go test`, `cargo test`, `playwright test`, `mocha`, `node --test`) | [`TestRun::Tests`]: the framework and the directory the run is rooted at (config roots, package arguments), by the runner's recognizer; its config file is a definition file |
+//! | a test runner (`jest`, `vitest`, `pytest`, `go test`, `cargo test`, `playwright test`, `mocha`) | [`TestRun::Tests`]: the framework and the directory the run is rooted at (config roots, package arguments), by the runner's recognizer; its config file is a definition file |
+//! | `node --test` | [`TestRun::Tests`] with the glob of each file argument in place of a directory, when the run is mapped exactly ([`crate::recognizers::nodetest`]); else a run of a runner no framework has, so the task runs whole |
 //! | a task reference (`pnpm run x`, `pnpm -F web test`, `turbo run x`, `make x`, `npm-run-all`) | [`TestRun::Task`]: every task dependency the command adds. A computed package (`pnpm -F "$PKG" test`) means every package. A computed task name is [`TestRun::Computed`] ([`TestRun::Unknown`] when the command names `test`) |
 //! | `turbo run x` | also the tasks `x` depends on in the root `turbo.json` (`dependsOn`, transitively): turbo runs them even when a package has no `x` script |
 //! | a script run by an interpreter (`node x.mjs`, `tsx x.ts`, `python x.py`, a file with a `node` shebang, a repository `bin`) | the script is a definition file; its text is scanned for [launch words](launch_word), for a JS/TS script without its comments |
+//! | a first-party package binary (`jest-ci`, a bin that forwards to the program named first) | its entry file and the files of its package that the entry imports are definition files ([`crate::recognizers::bins`]); what it starts is recorded by the command it wraps or forwards to |
 //! | an unknown program | the rest of its command line, if that is a recognized command (`timeout 600 pnpm test`); else its text is scanned |
 //! | a partly recognized command that mapped nothing, `docker run`/`compose` | its text is scanned |
 //! | shell scripts (`bash x.sh`, `./x.sh`) | definition files; their commands are recognized one by one |
@@ -44,7 +46,7 @@
 
 use std::{cell::Cell, path::Path};
 
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::fsx;
 
 use crate::{
     registry::{CommandReport, Recognition, RecognizeCx},
@@ -392,6 +394,7 @@ pub fn observe(
         .iter()
         .map(|d| d.target.clone())
         .collect();
+    let mut computed_recorded = false;
     for target in deps {
         let (package, name) = match &target {
             TaskRef::Local { name } | TaskRef::Upstream { name } | TaskRef::All { name } => {
@@ -417,12 +420,17 @@ pub fn observe(
         }
         if computed(&name) {
             // Which task runs is decided at run time: a test task if the command says so,
-            // else only for a task that is otherwise known to run tests.
-            let reason = format!("`{}` runs a computed task", rep.text.trim());
-            if rep.text.contains("test") {
-                out.runs_unknown(reason);
-            } else {
-                out.runs_computed(reason);
+            // else only for a task that is otherwise known to run tests. One command has
+            // one classification, so record it once instead of copying its text per
+            // computed reference.
+            if !computed_recorded {
+                computed_recorded = true;
+                let reason = format!("`{}` runs a computed task", rep.text.trim());
+                if rep.text.contains("test") {
+                    out.runs_unknown(reason);
+                } else {
+                    out.runs_computed(reason);
+                }
             }
             continue;
         }
@@ -450,8 +458,10 @@ pub fn observe(
         }
     }
     // 2. `node --test`: the built-in runner (its files are tests, not tooling).
-    if recognizer == "node" && cmd.argv.iter().any(|w| w.text == "--test") {
-        out.test_run("node-test", cmd.cwd.clone());
+    if recognizer == "node"
+        && cmd.argv.iter().any(|w| w.text == "--test")
+        && crate::recognizers::nodetest::record(cmd, cx, out)
+    {
         return;
     }
     // 3. Scripts run by an interpreter: the script defines the task; its text may
@@ -490,15 +500,21 @@ pub fn observe(
         }
     }
     // 4. Commands that mapped nothing and that the recognizers can't see
-    // through.
-    if out.runs.len() != m.runs {
+    // through. A computed task reference leaves literal launch words in the
+    // command text to scan.
+    let only_computed = out.runs.len() > m.runs
+        && out.runs[m.runs..]
+            .iter()
+            .all(|r| matches!(r, TestRun::Computed { .. }));
+    if out.runs.len() != m.runs && !only_computed {
         return;
     }
     if rep.recognition == Recognition::Unknown && wrapped_runs(cmd, cx, out) {
         return;
     }
     let opaque = matches!(rep.recognition, Recognition::Unknown | Recognition::Partial)
-        || recognizer == "docker";
+        || recognizer == "docker"
+        || only_computed;
     if opaque {
         scan_text(
             &rep.text,

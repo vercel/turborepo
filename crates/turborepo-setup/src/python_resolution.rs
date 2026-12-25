@@ -5,7 +5,6 @@
 //! runs the verified uv offline with configuration disabled and covers every
 //! platform and architecture, so the lock never depends on the host. Nothing
 //! is installed and no system Python is consulted.
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -302,6 +301,7 @@ pub fn resolve(
 
 /// Run the locked uv's offline download listing with user and repository
 /// configuration disabled and private scratch state.
+#[allow(clippy::disallowed_methods)]
 pub fn list(uv: &Path) -> Result<Listing, Error> {
     let scratch = tempfile::tempdir()?;
     let mut command = Command::new(uv);
@@ -330,7 +330,20 @@ pub fn list(uv: &Path) -> Result<Listing, Error> {
     {
         command.env("SYSTEMROOT", root);
     }
-    let output = command.output()?;
+    // On Linux, executing a freshly extracted binary while another thread in
+    // the same process forks can transiently fail with ETXTBSY until the
+    // child execs and closes its inherited file descriptors.
+    let mut attempts = 0u32;
+    let output = loop {
+        match command.output() {
+            Ok(output) => break output,
+            Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempts)));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
     if !output.status.success() {
         return Err(Error::ListingFailed);
     }

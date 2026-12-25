@@ -1,5 +1,6 @@
 {
   "$schema": "https://turborepo.dev/schema.json",
+  "ui": "tui",
   "tasks": {
     "build": {
       "dependsOn": ["^build"],
@@ -9,11 +10,10 @@
     "lint": {
       "dependsOn": ["^lint"]
     },
-    "check-types": {},
-    "test": {
-      "cache": false,
-      "inputs": ["**/*.test.ts", "**/*.test.tsx", "vitest.config.ts"]
+    "check-types": {
+      "dependsOn": ["^check-types"]
     },
+    "test": {},
     "dev": {
       "cache": false,
       "persistent": true

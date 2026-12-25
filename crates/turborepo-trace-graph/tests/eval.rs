@@ -636,3 +636,74 @@ fn affected_witnesses_are_paths() {
         }
     }
 }
+
+/// An edge that only the tests of its source's own crate have
+/// (`EdgeAttr::is_test`): a change behind it reaches the crate roots the
+/// source is a module of, and nothing that depends on those another way.
+#[test]
+fn affected_test_only_edges() {
+    use turborepo_trace_graph::EdgeAttr;
+    let mut b = MemGraph::builder();
+    let lib = b.file("a/src/lib.rs");
+    let parse = b.file("a/src/parse.rs");
+    let tests = b.file("a/src/parse/tests.rs");
+    let fixture = b.file("a/fixtures/one.json");
+    let schema = b.file("a/schema.json");
+    let helper = b.file("helper/src/lib.rs");
+    let it = b.file("a/tests/it.rs");
+    let other = b.file("b/src/lib.rs");
+    let test_only =
+        |kind: RefKind| EdgeAttr::new(kind, kind.default_phase(), RefFlags::NONE).test();
+    let mut edge = |from, to, attr: EdgeAttr| {
+        b.add_edge_raw(from, Some(to), attr, 0, None, None);
+    };
+    let plain = |kind: RefKind| EdgeAttr::new(kind, kind.default_phase(), RefFlags::NONE);
+    // The library: `mod parse;`, and behind `#[cfg(test)]` a module in a file
+    // of its own, a read in an inline module, and a dev-dependency.
+    edge(lib, parse, plain(RefKind::Mod));
+    edge(parse, tests, test_only(RefKind::Mod));
+    edge(tests, fixture, plain(RefKind::FsRead));
+    edge(parse, fixture, test_only(RefKind::FsRead));
+    edge(lib, helper, test_only(RefKind::Package));
+    // What every build of the library reads.
+    edge(parse, schema, plain(RefKind::Embed));
+    // An integration test and another crate link the library.
+    edge(it, lib, plain(RefKind::Package));
+    edge(other, lib, plain(RefKind::Package));
+    let g = b.build().unwrap();
+    let entries = "a/src/lib.rs + a/tests/it.rs + b/src/lib.rs";
+    let sel = |changed: &str| {
+        affected(
+            &g,
+            &format!("affected(modified({changed}), {entries}, ignore)"),
+        )
+        .into_iter()
+        .map(|x| x.0)
+        .collect::<Vec<_>>()
+    };
+    // Test code of the library: its unit tests alone.
+    assert_eq!(sel("a/fixtures/one.json"), ["a/src/lib.rs"]);
+    assert_eq!(sel("a/src/parse/tests.rs"), ["a/src/lib.rs"]);
+    assert_eq!(sel("helper/src/lib.rs"), ["a/src/lib.rs"]);
+    // What every build has: everything that links it.
+    assert_eq!(
+        sel("a/schema.json"),
+        ["a/src/lib.rs", "a/tests/it.rs", "b/src/lib.rs"]
+    );
+    assert_eq!(
+        sel("a/src/parse.rs"),
+        ["a/src/lib.rs", "a/tests/it.rs", "b/src/lib.rs"]
+    );
+    // The witness is a path of the graph, through the module tree.
+    let e = Engine::new(&g);
+    let r = e
+        .query(&format!(
+            "affected(modified(a/fixtures/one.json), {entries}, ignore)"
+        ))
+        .unwrap();
+    let rep = r.affected.unwrap();
+    let w: Vec<_> = rep.entries[0].witness.iter().map(|&x| g.path(x)).collect();
+    assert_eq!(w, ["a/fixtures/one.json", "a/src/parse.rs", "a/src/lib.rs"]);
+    // Every other traversal follows the edge like any other.
+    assert_eq!(q(&g, "rdeps(a/fixtures/one.json) ^ b/**"), ["b/src/lib.rs"]);
+}

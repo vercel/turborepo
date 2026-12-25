@@ -185,6 +185,16 @@ impl AssetRules {
 
     /// Every file below `dir` matching `keep`, as `<dir>/**`.
     pub fn tree_glob(&self, dir: &Path, cx: &ResolveCx<'_>, keep: fn(&Path) -> bool) -> GlobOut {
+        // A directory whose name is not Unicode cannot be written as a pattern
+        // without inventing a different path. Truncation makes the caller cover
+        // the directory with uncertainty instead.
+        if dir.to_str().is_none() {
+            return GlobOut {
+                pattern: String::new(),
+                matches: Vec::new(),
+                truncated: true,
+            };
+        }
         let mut prefix = dir.as_os_str().to_string_lossy().into_owned();
         if !prefix.ends_with('/') {
             prefix.push('/');
@@ -279,15 +289,27 @@ impl AssetRules {
         located: bool,
         cx: &ResolveCx<'_>,
     ) -> Resolution {
+        if crate::fs::spec_exceeds_lookup_budget(spec) {
+            return lookup_refused(r, spec);
+        }
         let path = normalize(&base.join(spec));
+        if crate::fs::exceeds_lookup_budget(&path) {
+            return lookup_refused(r, spec);
+        }
         // Outside the repository, or inside it at this place only (an absolute path, a
         // climb above the base that comes back in through the checkout's own name): not
         // looked up where it lands, and read as the repository seen from another place.
         if cx.is_host_path(&path) || cx.names_host_path(base, spec) {
-            let host = host_reference(r, &path, spec, cx);
-            let mut readings = self.readings(base, located, spec, spec, false, cx);
+            let mut host = host_reference(r, &path, spec, cx);
+            let Readings {
+                mut readings,
+                truncated,
+            } = self.readings(base, located, spec, spec, false, cx);
             if r.kind == RefKind::FsReadDir {
                 readings.extend(self.root_reading(spec, spec, cx));
+            }
+            if truncated {
+                host.uncertainty = Some(elsewhere_truncated(r, spec));
             }
             return with_readings(host, r, &readings, |reading| {
                 self.resolve_path_in(r, &reading.rel, &cx.options.base, cx)
@@ -424,7 +446,13 @@ impl AssetRules {
             // below each directory it may name.
             let prefix = static_prefix(first);
             let shown = format!("{first}*");
-            let mut readings = self.readings(base, located, prefix, &shown, true, cx);
+            let Readings {
+                mut readings,
+                truncated,
+            } = self.readings(base, located, prefix, &shown, true, cx);
+            if truncated {
+                host.uncertainty = Some(elsewhere_truncated(r, &shown));
+            }
             // A directory computed directly below a place the repository may be mounted at
             // (`/app/${dir}/x.json`): mounted there, the path would be `*/x.json` from the
             // root, a glob over the whole repository, and is not read that way. An
@@ -646,18 +674,20 @@ impl AssetRules {
         shown: &str,
         below: bool,
         cx: &ResolveCx<'_>,
-    ) -> Vec<Reading> {
+    ) -> Readings {
         if !cx.fs.confined()
-            || (!located && !spelled.starts_with('/'))
+            || (!located && !Path::new(spelled).has_root())
             || self
                 .boundary
                 .contains_from(cx.from_path, cx.fs.local_offset(cx.from_path))
         {
-            return Vec::new();
+            return Readings::default();
         }
-        cx.seen_from_elsewhere(base, spelled)
+        let seen = cx.seen_from_elsewhere(base, spelled);
+        let readings = seen
+            .readings
             .into_iter()
-            .map(|(_, e)| {
+            .map(|e| {
                 let what = if below {
                     format!("the files below {}", e.rel)
                 } else {
@@ -668,7 +698,11 @@ impl AssetRules {
                     rel: e.rel,
                 }
             })
-            .collect()
+            .collect();
+        Readings {
+            readings,
+            truncated: seen.truncated,
+        }
     }
 
     /// The reading of `spelled`, an absolute path the code writes for a
@@ -680,12 +714,13 @@ impl AssetRules {
     /// that is listed (`readdirSync('/app')`): a read of the root with a
     /// computed name, which gets what such a read gets inside the
     /// repository (the record of a directory that is not expanded, which
-    /// the names of the code bound in JS/TS and Go). Not for a pattern with
-    /// more to it: its reading at the deepest directory it spells would be a
-    /// glob over the whole repository (on one of the measured repositories
-    /// it tied a file to a root task's outputs and through them to every
-    /// file of the root package). `shown`: the path or pattern in the
-    /// sentence. `None` under the conditions of [`AssetRules::readings`].
+    /// the names of the code bound in JS/TS, Go and Rust). Not for a pattern
+    /// with more to it: its reading at the deepest directory it spells
+    /// would be a glob over the whole repository (on one of the measured
+    /// repositories it tied a file to a root task's outputs and through
+    /// them to every file of the root package). `shown`: the path or
+    /// pattern in the sentence. `None` under the conditions of
+    /// [`AssetRules::readings`].
     pub fn root_reading(&self, spelled: &str, shown: &str, cx: &ResolveCx<'_>) -> Option<Reading> {
         if !cx.fs.confined()
             || self
@@ -763,10 +798,16 @@ impl AssetRules {
                 if !cx.is_host_path(&p) && !cx.names_host_path(base, s) {
                     return None;
                 }
-                let host = host_reference(r, &p, s, cx);
-                let mut readings = self.readings(base, located, s, s, false, cx);
+                let mut host = host_reference(r, &p, s, cx);
+                let Readings {
+                    mut readings,
+                    truncated,
+                } = self.readings(base, located, s, s, false, cx);
                 if r.kind == RefKind::FsReadDir {
                     readings.extend(self.root_reading(s, s, cx));
+                }
+                if truncated {
+                    host.uncertainty = Some(elsewhere_truncated(r, s));
                 }
                 Some(with_readings(host, r, &readings, |reading| {
                     inside(&at_root(Specifier::Literal(
@@ -785,7 +826,13 @@ impl AssetRules {
                     let mut host = host_reference(r, &dir, first, cx);
                     let prefix = static_prefix(first);
                     let shown = format!("{first}*");
-                    let mut readings = self.readings(base, located, prefix, &shown, true, cx);
+                    let Readings {
+                        mut readings,
+                        truncated,
+                    } = self.readings(base, located, prefix, &shown, true, cx);
+                    if truncated {
+                        host.uncertainty = Some(elsewhere_truncated(r, &shown));
+                    }
                     // (A directory computed directly below a place the repository may be
                     // mounted at: see [`AssetRules::computed_below_mount`].)
                     if is_probe_kind(r.kind)
@@ -859,6 +906,26 @@ fn mount_record(r: &RawRef<'_>) -> Uncertainty {
         format!("{} {}", r.spec, crate::output::MOUNT_READ_NOTE),
     )
     .with_origin(Origin::Data)
+}
+
+/// The record of a written path too long to be read as the repository seen from
+/// another place ([`turborepo_trace_core::fs::MAX_ELSEWHERE_COMPONENTS`],
+/// [`turborepo_trace_core::fs::MAX_ELSEWHERE_BYTES`]): what it names is open,
+/// not empty. It replaces the record the reference has (a host path's
+/// `unresolved_specifier` says only that it was not looked up), which counts as
+/// resolved once its probes are tracked, and the readings it was cut short of
+/// made no probes.
+fn elsewhere_truncated(r: &RawRef<'_>, shown: &str) -> Uncertainty {
+    Uncertainty::new(
+        UncertaintyKind::PatternTooBroad,
+        r.span,
+        format!(
+            "{shown}: more than {} path components or {} bytes of readings is not read as the \
+             repository seen from another place",
+            crate::fs::MAX_ELSEWHERE_COMPONENTS,
+            crate::fs::MAX_ELSEWHERE_BYTES
+        ),
+    )
 }
 
 /// The result for a reference whose path, or whose pattern's static directory,
@@ -1048,6 +1115,19 @@ impl Reading {
             format!("{}/{rest}", self.rel)
         }
     }
+}
+
+/// What [`AssetRules::readings`] read of one written path: a reading for each
+/// place the repository could be mounted at, and whether it read them all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Readings {
+    /// The readings, the first place the repository could be mounted at first.
+    pub readings: Vec<Reading>,
+    /// An absolute path was too much to read
+    /// ([`turborepo_trace_core::fs::ElsewhereReadings::truncated`]): the
+    /// readings are part of what it names and the rest is open, which the
+    /// reference records ([`elsewhere_truncated`]).
+    pub truncated: bool,
 }
 
 /// `host`, the result for a path that leaves the repository by the way it is
@@ -1246,7 +1326,12 @@ fn merge_scopes(a: &UncertaintyScope, b: &UncertaintyScope) -> UncertaintyScope 
     }
     let below = |s: &UncertaintyScope| -> String {
         let rel = s.dir.strip_prefix(&dir).unwrap_or(&s.dir);
-        let rel = rel.to_string_lossy();
+        // Not representable as a literal prefix: cover the ancestor rather than
+        // a lossy stand-in that would miss the real path.
+        let Some(rel) = rel.to_str() else {
+            return "**".to_owned();
+        };
+        let rel = rel.to_owned();
         // A directory name with glob syntax can't be written as a literal prefix: cover
         // everything below the common ancestor instead.
         if rel.contains(['*', '?', '[', ']', '{', '}', ',']) {
@@ -1315,6 +1400,20 @@ pub fn unsupported_base(r: &RawRef<'_>) -> Resolution {
 /// Kinds for which a missing path is normal (fs probes such as `existsSync`).
 pub fn is_probe_kind(kind: RefKind) -> bool {
     matches!(kind, RefKind::FsRead | RefKind::FsReadDir | RefKind::Asset)
+}
+
+/// A path that [`crate::fs::exceeds_lookup_budget`] refuses. A probe of a
+/// missing path stays quiet. Anything else is unresolved, including the
+/// case-mismatch retry, which would walk the same ancestors.
+fn lookup_refused(r: &RawRef<'_>, spec: &str) -> Resolution {
+    if is_probe_kind(r.kind) {
+        return Resolution::target(Target::Unresolved);
+    }
+    Resolution::unresolved(Uncertainty::new(
+        UncertaintyKind::UnresolvedSpecifier,
+        r.span,
+        format!("cannot resolve {spec}: path is too long to look up"),
+    ))
 }
 
 /// Whether `r` observes names only ([`RefFlags::NAMES`]): which paths exist,
@@ -1749,6 +1848,23 @@ mod tests {
         // `trace` is not confined: nothing is a host path.
         with_cx(false, "/work/repo/src/a.js", |cx| {
             assert!(!cx.is_host_path(Path::new("/tmp/x")));
+        });
+    }
+
+    #[test]
+    fn a_long_nonexistent_relative_literal_is_not_probed() {
+        let spec = format!("./{}", vec!["a"; 10_000].join("/"));
+        let rules = AssetRules::new(PackageBoundary::NODE_MODULES);
+        with_cx(true, "/work/repo/src/a.js", |cx| {
+            let probe = RawRef::new(RefKind::FsRead, Specifier::literal(&spec), Span::new(1, 2));
+            let res = rules.resolve_path(&probe, &spec, cx);
+            assert_eq!(res.targets.as_slice(), [Target::Unresolved]);
+            assert!(res.uncertainty.is_none());
+            let embed = RawRef::new(RefKind::Embed, Specifier::literal(&spec), Span::new(1, 2));
+            let res = rules.resolve_path(&embed, &spec, cx);
+            let u = res.uncertainty.expect("a refused lookup is unresolved");
+            assert_eq!(u.kind, UncertaintyKind::UnresolvedSpecifier);
+            assert!(u.detail.contains("too long"));
         });
     }
 

@@ -184,7 +184,7 @@ pub fn evict_graph(root: &Path, max_age: Option<std::time::Duration>, max_size: 
 
 fn print_report(r: &turborepo_trace_store::BuildReport, out: &Path) {
     let t = r.timings_ms;
-    eprintln!(
+    turborepo_stdio::stderrln!(
         "graph: {} files, {} first-party + {} third-party packages; {} shard(s) traced, {} \
          reused, {} written; {} file(s) analyzed ({} extraction(s) reused), {} kept from the \
          previous shards; store {} KiB",
@@ -199,7 +199,7 @@ fn print_report(r: &turborepo_trace_store::BuildReport, out: &Path) {
         r.kept_files,
         turborepo_trace_store::store_size(out) / 1024
     );
-    eprintln!(
+    turborepo_stdio::stderrln!(
         "graph: walk {} ms{}, validate {} ms ({} reused, {} checked), trace {} ms, assemble {} \
          ms, third-party {} ms, total {} ms",
         t[0],
@@ -221,8 +221,9 @@ pub(crate) fn open(loc: &GraphLoc, no_refresh: bool, stats: bool) -> Result<Grap
 }
 
 /// `g` with the facts derived from the composed graph applied:
-/// working-directory-relative references resolved per test
-/// (`turborepo_trace_store::Graph::cwd_patch`) and the repository's
+/// working-directory-relative references resolved per test, or from the
+/// directory of the task that runs a build script
+/// (`turborepo_trace_store::Graph::cwd_patch`), and the repository's
 /// hints (`turborepo_trace_store::Hints`, from the file named by
 /// `TURBO_TRACE_DEBUG_HINTS`: the tests' configuration; `turbo trace` reads
 /// none). `TURBO_TRACE_DEBUG_CWD=0` turns the whole derived layer off, hints
@@ -230,6 +231,13 @@ pub(crate) fn open(loc: &GraphLoc, no_refresh: bool, stats: bool) -> Result<Grap
 /// to their suppliers (`crate::xfile`; `TURBO_TRACE_DEBUG_BIND=0` turns that
 /// off).
 pub(crate) fn derived(g: &Graph, stats: bool) -> Result<turborepo_trace_graph::Patched<'_, Graph>> {
+    Ok(turborepo_trace_graph::Patched::new(
+        g,
+        derived_patch(g, stats)?,
+    ))
+}
+
+pub(crate) fn derived_patch(g: &Graph, stats: bool) -> Result<turborepo_trace_graph::Patch> {
     let t = Instant::now();
     let hints_path = turborepo_trace_core::debug::var_os("HINTS")
         .filter(|p| !p.is_empty())
@@ -262,17 +270,17 @@ pub(crate) fn derived(g: &Graph, stats: bool) -> Result<turborepo_trace_graph::P
     let (p, mock_edges, mock_cached) = g.mock_patch_cached();
     patch.merge(p);
     if stats && mock_edges > 0 {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "mocks: {mock_edges} edge(s) from modules to the manual mocks that files other than \
              tests register{}",
             if mock_cached { " (cached)" } else { "" }
         );
     }
     for w in &warnings {
-        eprintln!("warning: {w}");
+        turborepo_stdio::stderrln!("warning: {w}");
     }
     if let (true, Some((s, cached))) = (stats, &env_stats) {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "env: {} use(s) of {} variable(s) with {} assignment(s), {} helper(s); {} resolved, \
              {} kept as environment reads, {} edge(s) added{}",
             s.uses,
@@ -295,7 +303,7 @@ pub(crate) fn derived(g: &Graph, stats: bool) -> Result<turborepo_trace_graph::P
         patch
     };
     if stats {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "derived: {} hint(s); {} edge(s) added, {} uncertainty record(s) resolved per test, \
              {} dropped by hints, {:.1} ms",
             hints.as_ref().map_or(0, |h| h.hints.len()),
@@ -305,7 +313,7 @@ pub(crate) fn derived(g: &Graph, stats: bool) -> Result<turborepo_trace_graph::P
             t.elapsed().as_secs_f64() * 1e3
         );
     }
-    Ok(turborepo_trace_graph::Patched::new(g, patch))
+    Ok(patch)
 }
 
 /// [`open`], also returning the refresh report (`None` with `no_refresh`).
@@ -328,7 +336,7 @@ pub(crate) fn open_report(
         turborepo_trace_core::timing::mark("graph: build returned (its locals dropped)");
         if stats {
             print_report(&r, &out);
-            eprintln!("refresh: {} ms", t.elapsed().as_millis());
+            turborepo_stdio::stderrln!("refresh: {} ms", t.elapsed().as_millis());
         }
         report = Some(r);
     }
@@ -336,7 +344,7 @@ pub(crate) fn open_report(
     let g = Graph::open(&out)?;
     if stats {
         let s = g.load_stats();
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "load: {} ms ({} shards, {} KiB; read {} ms, nodes {} ms, link {} ms (tasks {} ms, \
              tables {} ms)); {} nodes, {} edges{}",
             t.elapsed().as_millis(),

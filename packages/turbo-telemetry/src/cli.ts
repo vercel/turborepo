@@ -1,5 +1,5 @@
 import picocolors from "picocolors";
-import { logger } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
 import { type Command, Argument } from "commander";
 import type { TelemetryClient } from "./client";
 

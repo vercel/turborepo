@@ -13,6 +13,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded_bytes};
+
 const MAX_DIAGNOSTIC_BYTES: usize = 4096;
 
 /// Offline, no module source is allowed: only the existing module cache.
@@ -151,7 +153,7 @@ fn canonical(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
+    match read_regular_file_bounded_bytes(path, MAX_METADATA_FILE_BYTES) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),

@@ -661,7 +661,7 @@ fn group<'t>(tokenized: &Tokenized<'t>) -> Result<(), RuleError<'t>> {
     fn check_group_repetition<'t>(
         terminals: Terminals<&Token>,
         outer: Outer<'t, 't>,
-        bounds: (usize, Option<usize>),
+        bounds: (u32, Option<u32>),
     ) -> Result<(), CorrelatedError> {
         let Outer { left, .. } = outer;
         let (lower, _) = bounds;

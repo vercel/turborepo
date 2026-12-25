@@ -699,6 +699,10 @@ impl CancelWalk for WalkTree {
         // regardless of its topology (leaf vs. branch).
         if self.is_dir {
             self.input.skip_current_dir();
+            // The current entry's tree is cancelled now. A second cancellation
+            // for the same entry must not discard the least recently yielded
+            // directory again, which would be the entry's parent.
+            self.is_dir = false;
         }
     }
 }
@@ -1104,7 +1108,7 @@ mod tests {
     use crate::{
         Glob,
         walk::{
-            Entry, FileIterator, LinkBehavior, PathExt, WalkBehavior,
+            Entry, EntryResidue, FileIterator, LinkBehavior, PathExt, WalkBehavior,
             filter::{HierarchicalIterator, Separation, TreeResidue},
         },
     };
@@ -1224,6 +1228,50 @@ mod tests {
                 path.join("src/glob.rs"),
                 path.join("src/lib.rs"),
                 path.join("README.md"),
+            ]
+            .into_iter()
+            .collect(),
+        );
+    }
+
+    /// A filter that discards a directory reports it as tree residue, so a
+    /// filter composed above it that discards the same directory must not
+    /// cancel the walk of the directory's parent and lose its other children.
+    #[test]
+    fn repeated_tree_cancellation_keeps_siblings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("project");
+        let tree: FileSystemTree<&str, &str> = dir! {
+            "a" => dir! {
+                "skip.rs" => file!(""),
+            },
+            "b" => dir! {
+                "keep.rs" => file!(""),
+            },
+            "c" => dir! {
+                "keep.rs" => file!(""),
+            },
+        };
+        tree.build(&path).unwrap();
+
+        let pruned = path.join("a");
+        let paths: HashSet<_> = path
+            .walk()
+            .not(["a/**"])
+            .unwrap()
+            .filter_entry(|entry| (entry.path() == pruned).then_some(EntryResidue::Tree))
+            .flatten()
+            .map(Entry::into_path)
+            .collect();
+        assert_set_eq!(
+            paths,
+            [
+                #[allow(clippy::redundant_clone)]
+                path.to_path_buf(),
+                path.join("b"),
+                path.join("b/keep.rs"),
+                path.join("c"),
+                path.join("c/keep.rs"),
             ]
             .into_iter()
             .collect(),

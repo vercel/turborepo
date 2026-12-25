@@ -28,6 +28,11 @@ This Turborepo includes the following packages/apps:
 
 App configuration lives in `vite.config.ts`. Both apps use Node subpath imports (`#lib`) for their `src/lib` directory.
 
+SvelteKit still uses the TypeScript 6 JavaScript compiler API to validate `tsconfig.json` and generate route types, which
+TypeScript 7 no longer ships. The root `.pnpmfile.mjs` gives `@sveltejs/kit` the official side-by-side
+[`@typescript/typescript6`](https://www.npmjs.com/package/@typescript/typescript6) package, so the workspace can use
+TypeScript 7 for type checking.
+
 ### Packages
 
 #### `eslint-config`
@@ -63,7 +68,8 @@ The following tasks are provided:
 
 This Turborepo has tools already set up for you:
 
-- [TypeScript 6](https://www.typescriptlang.org/) for static type checking
+- [TypeScript 7](https://www.typescriptlang.org/) for static type checking
 - [ESLint 10](https://eslint.org/) for code linting
 - [Prettier](https://prettier.io) for code formatting
-- [Vitest](https://vitest.dev/) for unit and component testing
+- [Vitest 5](https://vitest.dev/) for unit and component testing (component tests run in Chromium through Playwright;
+  install it with `pnpm exec playwright install chromium`)

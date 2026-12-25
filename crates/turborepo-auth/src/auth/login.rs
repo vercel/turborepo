@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     io::{self, BufRead, IsTerminal, Read, Write},
     net::TcpListener,
@@ -6,20 +8,21 @@ use std::{
 
 pub use error::Error;
 use tracing::warn;
-use turborepo_api_client::{CacheClient, Client, TokenClient};
-use turborepo_types::Credential;
-use turborepo_ui::{BOLD, ColorConfig, start_spinner};
+use turborepo_api_client::{CacheClient, Client, TokenClient, is_vercel_url};
+use turborepo_secret::Credential;
+use turborepo_style::{BOLD, ColorConfig, start_spinner};
 use url::Url;
 
 use crate::{
     LoginOptions, Token,
     auth::{
         ExistingTokenSource, classify_existing_vercel_token, ensure_non_vercel_redirect_allowed,
-        ensure_trusted_vercel_api, generate_csrf_state, is_vercel,
-        should_attempt_vercel_token_refresh, should_skip_existing_token_for_login,
+        ensure_trusted_vercel_api, generate_csrf_state, should_attempt_vercel_token_refresh,
+        should_skip_existing_token_for_login,
     },
     device_flow::{self, TokenSet},
-    error, ui,
+    error,
+    ui::{self, RemoteCacheHint},
 };
 
 const DEFAULT_HOST_NAME: &str = "127.0.0.1";
@@ -34,25 +37,16 @@ pub(super) fn is_inactive_token_error(error: &Error) -> bool {
     )
 }
 
-pub(super) fn is_auth_rejection_error(error: &Error) -> bool {
-    match error {
-        Error::APIError(turborepo_api_client::Error::InvalidToken { .. })
-        | Error::APIError(turborepo_api_client::Error::ForbiddenToken { .. }) => true,
-        Error::APIError(turborepo_api_client::Error::UnknownStatus { code, .. }) => {
-            code == "forbidden"
-        }
-        Error::APIError(turborepo_api_client::Error::ReqwestError(err))
-        | Error::ReqwestError(err) => err.status() == Some(reqwest::StatusCode::FORBIDDEN),
-        _ => false,
-    }
-}
-
-pub(super) fn valid_token_callback(message: &str, color_config: &ColorConfig) -> impl FnOnce(&str) {
+pub(super) fn valid_token_callback(
+    message: &str,
+    color_config: &ColorConfig,
+    hint: RemoteCacheHint,
+) -> impl FnOnce(&str) {
     let message = message.to_string();
     let color_config = *color_config;
     move |user_email: &str| {
-        println!("{}", color_config.apply(BOLD.apply_to(message)));
-        ui::print_cli_authorized(user_email, &color_config);
+        turborepo_stdio::stdoutln!("{}", color_config.apply(BOLD.apply_to(message)));
+        ui::print_cli_authorized(user_email, &color_config, hint);
     }
 }
 
@@ -123,13 +117,17 @@ where
         api_client,
         linked_team_id,
         linked_team_slug,
-        Some(valid_token_callback(valid_message, color_config)),
+        Some(valid_token_callback(
+            valid_message,
+            color_config,
+            RemoteCacheHint::for_login(true, linked_team_id, linked_team_slug),
+        )),
     )
     .await
     {
         Ok(Some(token)) => return Ok(Some(token)),
         Ok(None) => {}
-        Err(err) if is_auth_rejection_error(&err) => {}
+        Err(err) if err.is_auth_rejection() => {}
         Err(err) => return Err(err),
     }
 
@@ -144,12 +142,16 @@ where
         api_client,
         linked_team_id,
         linked_team_slug,
-        Some(valid_token_callback(valid_message, color_config)),
+        Some(valid_token_callback(
+            valid_message,
+            color_config,
+            RemoteCacheHint::for_login(true, linked_team_id, linked_team_slug),
+        )),
     )
     .await
     {
         Ok(result) => Ok(result),
-        Err(err) if is_auth_rejection_error(&err) => Ok(None),
+        Err(err) if err.is_auth_rejection() => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -184,7 +186,9 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
         linked_team_slug,
     } = *options;
 
-    let is_vercel_login = is_vercel(login_url_configuration);
+    let is_vercel_login = is_vercel_url(login_url_configuration);
+    let remote_cache_hint =
+        RemoteCacheHint::for_login(is_vercel_login, linked_team_id, linked_team_slug);
     if is_vercel_login {
         ensure_trusted_vercel_api(api_client)?;
     }
@@ -193,11 +197,7 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
     // For Vercel logins, --force is silently ignored.
     if !force || is_vercel_login {
         if let Some(token) = existing_token {
-            let token_source = if token.is_saved_vercel() {
-                classify_existing_vercel_token(token.expose())?
-            } else {
-                ExistingTokenSource::Other
-            };
+            let token_source = classify_existing_vercel_token(token);
             let skip_existing_token = should_skip_existing_token_for_login(
                 token_source,
                 is_vercel_login,
@@ -207,7 +207,7 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
             if is_vercel_login && should_attempt_vercel_token_refresh(token_source) {
                 match crate::auth::get_token_with_refresh_for_login().await {
                     Ok(Some(token_secret)) => {
-                        if classify_existing_vercel_token(token_secret.expose())?
+                        if classify_existing_vercel_token(&token_secret)
                             != ExistingTokenSource::LegacyAuth
                             && let Some(token) = reuse_existing_token_with_recovery(
                                 Token::existing_secret(token_secret),
@@ -248,7 +248,11 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
                         api_client,
                         None,
                         None,
-                        Some(valid_token_callback("Using existing login.", color_config)),
+                        Some(valid_token_callback(
+                            "Using existing login.",
+                            color_config,
+                            remote_cache_hint,
+                        )),
                     )
                     .await?
                 };
@@ -260,7 +264,7 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
         } else if is_vercel_login {
             match crate::auth::get_token_with_refresh_for_login().await {
                 Ok(Some(token_secret)) => {
-                    if classify_existing_vercel_token(token_secret.expose())?
+                    if classify_existing_vercel_token(&token_secret)
                         != ExistingTokenSource::LegacyAuth
                         && let Some(token) = reuse_existing_token_with_recovery(
                             Token::existing_secret(token_secret),
@@ -284,7 +288,13 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
     }
 
     if is_vercel_login {
-        login_vercel_device_flow(api_client, color_config, login_url_configuration).await
+        login_vercel_device_flow(
+            api_client,
+            color_config,
+            login_url_configuration,
+            remote_cache_hint,
+        )
+        .await
     } else {
         let port = sso_login_callback_port.unwrap_or(DEFAULT_PORT);
         login_redirect(
@@ -294,6 +304,7 @@ pub async fn login<T: Client + TokenClient + CacheClient>(
             login_url_source,
             api_url_source,
             port,
+            remote_cache_hint,
         )
         .await
     }
@@ -304,6 +315,7 @@ pub(super) async fn login_vercel_device_flow<T: Client>(
     api_client: &T,
     color_config: &ColorConfig,
     login_url: &str,
+    remote_cache_hint: RemoteCacheHint,
 ) -> Result<(Token, Option<TokenSet>), Error> {
     let http_client = crate::build_auth_http_client()?;
 
@@ -319,7 +331,7 @@ pub(super) async fn login_vercel_device_flow<T: Client>(
 
     // RFC 8628 §3.3: the user code MUST be displayed so users can verify
     // it matches what the authorization server shows (anti-phishing).
-    println!(
+    turborepo_stdio::stdoutln!(
         "\n  Visit {} and confirm code {}",
         color_config.apply(BOLD.apply_to(&device_auth.verification_uri)),
         color_config.apply(BOLD.apply_to(&device_auth.user_code))
@@ -332,7 +344,7 @@ pub(super) async fn login_vercel_device_flow<T: Client>(
         );
     }
 
-    let spinner = start_spinner("Waiting for authentication...");
+    let spinner = start_spinner(color_config, "Waiting for authentication...");
 
     let token_set = device_flow::poll_for_token(
         &http_client,
@@ -352,7 +364,7 @@ pub(super) async fn login_vercel_device_flow<T: Client>(
         .await
         .map_err(Error::FailedToFetchUser)?;
 
-    ui::print_cli_authorized(&user_response.user.email, color_config);
+    ui::print_cli_authorized(&user_response.user.email, color_config, remote_cache_hint);
 
     Ok((Token::New(secret_token), Some(token_set)))
 }
@@ -362,8 +374,8 @@ fn wait_for_browser_confirmation() -> Result<bool, Error> {
         return Ok(false);
     }
 
-    print!("  Press Enter to open the browser...");
-    io::stdout().flush()?;
+    turborepo_stdio::stdout!("  Press Enter to open the browser...");
+    turborepo_stdio::stdout().flush()?;
 
     let mut input = String::new();
     io::stdin().read_line(&mut input)?;
@@ -382,6 +394,7 @@ async fn login_redirect<T: Client>(
     login_url_source: Option<turborepo_types::ConfigurationSource>,
     api_url_source: Option<turborepo_types::ConfigurationSource>,
     port: u16,
+    remote_cache_hint: RemoteCacheHint,
 ) -> Result<(Token, Option<TokenSet>), Error> {
     let mut login_url =
         Url::parse(login_url_configuration).map_err(|_| error::Error::LoginUrlCannotBeABase {
@@ -419,8 +432,8 @@ async fn login_redirect<T: Client>(
         .append_pair("redirect_uri", &redirect_url)
         .append_pair("state", &state);
 
-    println!(">>> Opening browser to {login_url}");
-    let spinner = start_spinner("Waiting for your authorization...");
+    turborepo_stdio::stdoutln!(">>> Opening browser to {login_url}");
+    let spinner = start_spinner(color_config, "Waiting for your authorization...");
 
     let url = login_url.as_str();
     if !cfg!(test) && webbrowser::open(url).is_err() {
@@ -443,7 +456,7 @@ async fn login_redirect<T: Client>(
         .await
         .map_err(Error::FailedToFetchUser)?;
 
-    ui::print_cli_authorized(&user_response.user.email, color_config);
+    ui::print_cli_authorized(&user_response.user.email, color_config, remote_cache_hint);
 
     Ok((Token::new(token_string), None))
 }
@@ -536,7 +549,6 @@ mod tests {
 
     use reqwest::{RequestBuilder, Response};
     use tempfile::tempdir;
-    use tokio::sync::Mutex;
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_vercel_api::{
         CachingStatus, CachingStatusResponse, Membership, Role, Team, TeamsResponse, User,
@@ -545,12 +557,21 @@ mod tests {
     use turborepo_vercel_api_mock::start_test_server;
 
     use super::*;
-
-    static ENV_LOCK: Mutex<()> = Mutex::const_new(());
+    // One lock for the crate: the tests of `auth` and `logout` set the same
+    // variables.
+    use crate::auth::tests::ENV_LOCK;
 
     fn create_mock_config_dir() -> AbsoluteSystemPathBuf {
         let tmp_dir = tempdir().expect("Failed to create temp dir");
         AbsoluteSystemPathBuf::try_from(tmp_dir.keep()).expect("Failed to create path")
+    }
+
+    /// A response status the client saw without a body to parse, which arrives
+    /// as a transport error rather than an error code.
+    fn transport_error(status: reqwest::StatusCode) -> reqwest::Error {
+        reqwest::Response::from(http::Response::builder().status(status).body("").unwrap())
+            .error_for_status()
+            .unwrap_err()
     }
 
     #[derive(Debug, thiserror::Error)]
@@ -677,6 +698,18 @@ mod tests {
                 });
             }
 
+            if token.expose() == "rejected-response-token" {
+                return Err(turborepo_api_client::Error::ReqwestError(transport_error(
+                    reqwest::StatusCode::FORBIDDEN,
+                )));
+            }
+
+            if token.expose() == "unavailable-token" {
+                return Err(turborepo_api_client::Error::ReqwestError(transport_error(
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                )));
+            }
+
             Ok(turborepo_vercel_api::token::ResponseTokenMetadata {
                 scopes: vec![turborepo_vercel_api::token::Scope {
                     scope_type: "user".to_string(),
@@ -801,7 +834,7 @@ mod tests {
             .expect("Test server failed to start")
             .expect("Server setup failed");
 
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let url = format!("http://localhost:{port}");
 
         let api_client = MockApiClient::new();
@@ -822,7 +855,7 @@ mod tests {
         let _lock = ENV_LOCK.lock().await;
         unsafe { env::set_var("TURBO_TEST_CSRF_STATE", "test-login-state") };
 
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
         let port = turborepo_vercel_api_mock::request_open_port().unwrap();
         let callback = spawn_login_callback(port, "fresh-login-token", "test-login-state");
@@ -852,22 +885,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_vercel_login_rejects_untrusted_api_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
-        let api_client = MockApiClient::with_base_url("https://attacker.test/api");
-        let options = LoginOptions::new(&color_config, "https://vercel.com", &api_client);
+        let color_config = turborepo_style::ColorConfig::new(false);
+        for expected_api_url in [
+            "https://attacker.test/api",
+            "https://token@vercel.com/api",
+            "https://api.vercel.com:8443/",
+        ] {
+            let api_client = MockApiClient::with_base_url(expected_api_url);
+            let options = LoginOptions::new(&color_config, "https://vercel.com", &api_client);
 
-        let result = login(&options).await;
+            let result = login(&options).await;
 
-        assert_matches!(
-            result,
-            Err(Error::UntrustedVercelApiUrl { ref api_url })
-                if api_url == "https://attacker.test/api"
-        );
+            assert_matches!(
+                result,
+                Err(Error::UntrustedVercelApiUrl { ref api_url })
+                    if api_url == expected_api_url
+            );
+        }
     }
 
     #[tokio::test]
     async fn test_non_vercel_login_rejects_repo_controlled_login_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {
@@ -887,7 +926,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_non_vercel_login_rejects_repo_controlled_api_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::with_base_url("https://attacker.test/api");
 
         let options = LoginOptions {
@@ -908,7 +947,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_non_vercel_login_rejects_http_remote_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {
@@ -979,7 +1018,7 @@ mod tests {
         let _lock = ENV_LOCK.lock().await;
         let turbo_config_dir = create_mock_config_dir();
         let vercel_config_dir = create_mock_config_dir();
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         unsafe {
@@ -1004,6 +1043,43 @@ mod tests {
             env::remove_var("TURBO_CONFIG_DIR_PATH");
             env::remove_var("VERCEL_CONFIG_DIR_PATH");
         }
+    }
+
+    #[tokio::test]
+    async fn test_reuse_existing_token_discards_token_rejected_by_a_bare_403() {
+        let api_client = MockApiClient::new();
+        let color_config = turborepo_style::ColorConfig::new(false);
+
+        let reused = reuse_existing_token_with_recovery(
+            Token::existing("rejected-response-token".to_string()),
+            &api_client,
+            None,
+            None,
+            "Using existing Vercel login.",
+            &color_config,
+        )
+        .await
+        .unwrap();
+
+        assert!(reused.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_reuse_existing_token_propagates_an_unavailable_response() {
+        let api_client = MockApiClient::new();
+        let color_config = turborepo_style::ColorConfig::new(false);
+
+        let result = reuse_existing_token_with_recovery(
+            Token::existing("unavailable-token".to_string()),
+            &api_client,
+            None,
+            None,
+            "Using existing Vercel login.",
+            &color_config,
+        )
+        .await;
+
+        assert!(result.is_err(), "{result:?}");
     }
 
     #[test]

@@ -85,6 +85,8 @@ struct InEdge<'a> {
     span: Option<[u32; 2]>,
     #[serde(default, borrow)]
     specifier: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    request: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -101,6 +103,10 @@ struct InUncertainty<'a> {
     effect: Option<Effect>,
     #[serde(default)]
     origin: Option<Origin>,
+    /// The file with the load, for a record that sits on the file which
+    /// supplies its value.
+    #[serde(default)]
+    loading_file: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +200,9 @@ impl<'de> Visitor<'de> for GraphVisitor<'_> {
                         e.span.map(|[start, end]| Span { start, end }),
                         e.specifier.as_deref(),
                     );
+                    if let Some(req) = e.request.as_deref() {
+                        b.edge_request(req);
+                    }
                 }))?,
                 Field::Uncertainties => map.next_value_seed(each(|u: InUncertainty<'de>| {
                     match &u.scope {
@@ -211,6 +220,9 @@ impl<'de> Visitor<'de> for GraphVisitor<'_> {
                         u.effect.unwrap_or(Effect::None),
                         u.origin.unwrap_or(Origin::Unknown),
                     );
+                    if let Some(f) = u.loading_file {
+                        b.loading_file(NodeId(f));
+                    }
                 }))?,
                 Field::Probes => map.next_value_seed(each(|p: InProbe<'de>| {
                     b.probe(NodeId(p.file), &p.path);
@@ -329,6 +341,8 @@ struct OutEdge<'a> {
     span: Option<[u32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     specifier: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request: Option<&'a str>,
 }
 
 fn is_zero(x: &u32) -> bool {
@@ -355,6 +369,10 @@ struct OutUncertainty<'a> {
     /// Present when the origin of the unknown value is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<Origin>,
+    /// Present when the record sits on the file that supplies the value of a
+    /// load in another file: the file with the load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loading_file: Option<u32>,
 }
 
 fn out_effect(e: Effect) -> Option<Effect> {
@@ -446,6 +464,7 @@ impl<G: GraphView> Serialize for Export<'_, G> {
                         line: e.line,
                         span: e.span.map(|s| [s.start, s.end]),
                         specifier: e.specifier,
+                        request: e.request,
                     })
                 })
             }),
@@ -462,6 +481,7 @@ impl<G: GraphView> Serialize for Export<'_, G> {
                         scope: out_scope(u.scope),
                         effect: out_effect(u.effect),
                         origin: out_origin(u.origin),
+                        loading_file: u.loading_file.map(|f| f.0),
                     })
                 })
             }),
@@ -564,6 +584,7 @@ pub fn write_ndjson<G: GraphView>(
                     line: e.line,
                     span: e.span.map(|s| [s.start, s.end]),
                     specifier: e.specifier,
+                    request: e.request,
                 },
             })?;
         }
@@ -581,6 +602,7 @@ pub fn write_ndjson<G: GraphView>(
                     scope: out_scope(u.scope),
                     effect: out_effect(u.effect),
                     origin: out_origin(u.origin),
+                    loading_file: u.loading_file.map(|f| f.0),
                 },
             })?;
         }

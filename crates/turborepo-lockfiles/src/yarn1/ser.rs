@@ -118,7 +118,7 @@ impl fmt::Display for Entry {
         }
         if let Some(registry) = &self.registry {
             f.write_fmt(format_args!(
-                "{}{INDENT}integrity {}",
+                "{}{INDENT}registry {}",
                 leading.leading(),
                 maybe_wrap(registry)
             ))?;
@@ -287,6 +287,35 @@ mod test {
     postcss "8.4.14"
   optionalDependencies:
     "@next/swc-win32-x64-msvc" "12.2.5""#
+        );
+    }
+
+    #[test]
+    fn test_registry_serialization() {
+        let entry = Entry {
+            version: "3.0.1".into(),
+            resolved: Some("https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz#5678".into()),
+            integrity: Some("sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==".into()),
+            registry: Some("npm".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            entry.to_string(),
+            r#"  version "3.0.1"
+  resolved "https://registry.npmjs.org/is-odd/-/is-odd-3.0.1.tgz#5678"
+  integrity sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==
+  registry npm"#
+        );
+
+        let url_entry = Entry {
+            version: "3.0.1".into(),
+            integrity: Some("sha512-abc".into()),
+            registry: Some("https://registry.npmjs.org/".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            url_entry.to_string(),
+            "  version \"3.0.1\"\n  integrity sha512-abc\n  registry \"https://registry.npmjs.org/\""
         );
     }
 }

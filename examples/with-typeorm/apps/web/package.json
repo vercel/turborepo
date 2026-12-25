@@ -2,6 +2,7 @@
   "name": "web",
   "version": "1.0.0",
   "private": true,
+  "type": "module",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -11,20 +12,18 @@
   "dependencies": {
     "@repo/typeorm-service": "workspace:*",
     "@repo/ui": "workspace:*",
-    "next": "16.3.8",
-    "react": "^18.2.0",
-    "react-dom": "^18.2.0",
-    "typeorm": "^0.3.20"
+    "next": "16.4.6",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typeorm": "1.1.3"
   },
   "devDependencies": {
-    "@next/eslint-plugin-next": "^16.3.0",
     "@repo/eslint-config": "workspace:*",
     "@repo/typescript-config": "workspace:*",
-    "@types/eslint": "^8.56.5",
-    "@types/node": "^20.11.24",
-    "@types/react": "^18.2.61",
-    "@types/react-dom": "^18.2.19",
-    "eslint": "^8.57.0",
-    "typescript": "5.5.4"
+    "@types/node": "26.6.11",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "eslint": "10.16.0",
+    "typescript": "npm:@typescript/typescript6@6.0.2"
   }
 }

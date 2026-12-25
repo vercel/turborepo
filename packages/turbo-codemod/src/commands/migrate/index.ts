@@ -3,7 +3,7 @@ import { execSync } from "node:child_process";
 import picocolors from "picocolors";
 import { input } from "@inquirer/prompts";
 import { getWorkspaceDetails, type Project } from "@turbo/workspaces";
-import { logger } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
 import { checkGitStatus } from "../../utils/check-git-status";
 import { directoryInfo } from "../../utils/directory-info";
 import { Runner } from "../../runner/runner";

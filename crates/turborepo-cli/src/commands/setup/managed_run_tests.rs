@@ -6,7 +6,7 @@ use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use super::*;
 use crate::commands::{
-    CommandBase,
+    RunCtx,
     managed::{self, ManagedTools},
 };
 
@@ -78,17 +78,17 @@ fn input(f: &Fixture, mode: &str) -> turborepo_run::RunBuilderInput {
     ])
     .unwrap();
     let root = turbopath::AbsoluteSystemPathBuf::try_from(f.owned.root()).unwrap();
-    let mut input = CommandBase::new(
-        args,
+    let mut input = RunCtx::new(
+        &args,
         root,
         "managed-fixture",
-        turborepo_ui::ColorConfig::new(true),
+        turborepo_style::ColorConfig::new(true),
+        &crate::Env::capture(),
     )
     .unwrap()
-    .run_builder_input()
-    .unwrap();
+    .run_builder_input();
     // CI exports Remote Cache credentials; these fixtures must stay offline.
-    input.api_auth = None;
+    input.opts.api_auth = None;
     input
 }
 
@@ -111,6 +111,7 @@ fn execute(f: &Fixture, mode: &str, tools: Arc<ManagedRun>) -> String {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn setup_then_run_uses_managed_node_pnpm_in_strict_and_loose_modes() {
     for mode in ["strict", "loose"] {
         let f = runnable();
@@ -300,6 +301,7 @@ fn flag_and_exact_lock_root_gate_selection_without_ancestor_fallback_or_host_qua
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn managed_overrides_do_not_modify_host_environment_and_damage_never_falls_back() {
     let f = runnable();
     let u = Upstream::new(&f, false, None);

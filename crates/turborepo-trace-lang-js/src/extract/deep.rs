@@ -55,7 +55,7 @@ use turborepo_trace_core::{
 };
 
 use super::{
-    Recognizer, Site,
+    Recognizer, RefSpans, Site,
     api::BaseRule,
     args,
     evaluator::{self, Anchor, JsVal, Outcome},
@@ -72,6 +72,18 @@ const MAX_GROW: usize = 16;
 const MAX_ASSETS: usize = 512;
 /// Maximum references emitted per wrapper or bundle.
 const MAX_CALLS: usize = 256;
+/// Nested Browserify tables kept. Deeper tables are not scanned; the file is
+/// reported incomplete so a missed require is not treated as absent.
+const MAX_BROWSERIFY_NEST: usize = 8;
+
+/// One Browserify table whose body still encloses the cursor.
+struct BundleWalk {
+    /// Token index of the module's `require` parameter.
+    loader_at: usize,
+    body_end: usize,
+    bundled: Vec<String>,
+    calls: usize,
+}
 /// Maximum module strings emitted per file (a large route table has under a
 /// thousand).
 const MAX_MODULE_STRINGS: usize = 4096;
@@ -407,7 +419,19 @@ impl<'s> Recognizer<'s, '_> {
         }
         if self.ex.refs.len() > before {
             // Keep source order (stable: same-start references keep their order).
-            self.ex.refs.sort_by_key(|r| r.span.start);
+            if self.collect.enabled {
+                let refs = std::mem::take(&mut self.ex.refs);
+                let spans = std::mem::take(&mut self.collect.spans);
+                debug_assert_eq!(refs.len(), spans.len());
+                let mut pairs: Vec<_> = refs.into_iter().zip(spans).collect();
+                pairs.sort_by_key(|(r, _)| r.span.start);
+                for (r, s) in pairs {
+                    self.ex.refs.push(r);
+                    self.collect.spans.push(s);
+                }
+            } else {
+                self.ex.refs.sort_by_key(|r| r.span.start);
+            }
         }
     }
 
@@ -664,7 +688,9 @@ impl<'s> Recognizer<'s, '_> {
                     kind: RefKind::Asset,
                     rule: BaseRule::Path,
                     span,
+                    statement_span: span,
                     arg_span: span,
+                    specifier_span: span,
                     flags: RefFlags::empty(),
                     requires: false,
                 },
@@ -850,7 +876,9 @@ impl<'s> Recognizer<'s, '_> {
                         kind: RefKind::Require,
                         rule: BaseRule::Module,
                         span: Span::new(t.start, toks[close as usize].end),
+                        statement_span: Span::new(t.start, toks[close as usize].end),
                         arg_span,
+                        specifier_span: arg_span,
                         flags,
                         requires: false,
                     },
@@ -866,106 +894,158 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
-    /// Browserify module tables (see the module docs).
+    /// Browserify module tables (see the module docs). One walk, with a stack
+    /// of the tables whose bodies enclose the cursor. Each token is visited
+    /// a constant number of times; a deeper nest or an exhausted visit
+    /// budget stops the analysis and reports the file incomplete.
     fn deep_browserify(&mut self, toks: &[Token], tree: &Tree) {
         let src = self.src;
-        for k in 0..toks.len().saturating_sub(4) {
-            if toks[k].kind != TokKind::LBracket
-                || toks[k + 1].kw != Kw::Function
-                || toks[k + 2].kind != TokKind::LParen
-                || toks[k + 3].kind != TokKind::Ident
+        let budget = toks.len().saturating_mul(4).saturating_add(64);
+        let mut visits = 0usize;
+        let mut limited = false;
+        let mut stack: Vec<BundleWalk> = Vec::new();
+        let mut k = 0usize;
+        while k + 4 < toks.len() {
+            visits += 1;
+            if visits > budget {
+                self.note_browserify_limit(&toks[k], &mut limited);
+                break;
+            }
+            while stack.last().is_some_and(|b| k >= b.body_end) {
+                stack.pop();
+            }
+            if let Some(opened) = self.browserify_open(toks, tree, k, &mut visits, budget) {
+                match opened {
+                    Ok(bundle) if stack.len() < MAX_BROWSERIFY_NEST => stack.push(bundle),
+                    Ok(_) | Err(()) => self.note_browserify_limit(&toks[k], &mut limited),
+                }
+            }
+            if let Some(top) = stack.last_mut()
+                && k > 0
+                && k + 3 < top.body_end
+                && top.calls < MAX_CALLS
+                && toks[k].kind == TokKind::Ident
+                && toks[k].text(src) == toks[top.loader_at].text(src)
+                && !matches!(toks[k - 1].kind, TokKind::Dot | TokKind::OptChain)
+                && toks[k + 1].kind == TokKind::LParen
+                && toks[k + 2].kind == TokKind::Str
+                && toks[k + 3].kind == TokKind::RParen
+                && let Some(Ok(spec)) = args::literal(src, &toks[k + 2])
+                && !top.bundled.iter().any(|b| b == spec.as_ref())
             {
-                continue;
+                let lname = String::from_utf8_lossy(toks[top.loader_at].text(src));
+                let statement = Span::new(toks[k].start, toks[k + 3].end);
+                let r = RawRef::new(RefKind::Require, Specifier::Literal(spec), statement)
+                    .with_flags(self.base_flags())
+                    .with_uncertainty(Uncertainty::new(
+                        UncertaintyKind::AliasedLoader,
+                        toks[k + 2].span(),
+                        format!(
+                            "browserify bundle: `{lname}` is the module's `require` and the \
+                             dependency is not bundled"
+                        ),
+                    ));
+                self.push_ref(
+                    r,
+                    RefSpans {
+                        statement,
+                        specifier: toks[k + 2].span(),
+                    },
+                );
+                top.calls += 1;
             }
-            let pc = tree.close[k + 2];
-            if pc == NONE {
-                continue;
-            }
-            let body = pc as usize + 1;
-            if toks.get(body).map(|t| t.kind) != Some(TokKind::LBrace) {
-                continue;
-            }
-            let bc = tree.close[body];
-            if bc == NONE {
-                continue;
-            }
-            let bc = bc as usize;
-            let deps = bc + 2;
-            if toks.get(bc + 1).map(|t| t.kind) != Some(TokKind::Comma)
-                || toks.get(deps).map(|t| t.kind) != Some(TokKind::LBrace)
-            {
-                continue;
-            }
-            let dc = tree.close[deps];
-            if dc == NONE {
-                continue;
-            }
-            // Dependency names mapped to a bundled module id.
-            let mut bundled: Vec<String> = Vec::new();
-            let d = toks[deps].depth + 1;
-            let mut i = deps + 1;
-            while i + 2 < dc as usize {
-                let key = &toks[i];
-                if key.depth == d
-                    && toks[i + 1].kind == TokKind::Colon
-                    && toks[i + 2].kind == TokKind::Number
-                {
-                    let name = match key.kind {
-                        TokKind::Str => args::literal(src, key)
-                            .and_then(Result::ok)
-                            .map(|s| s.into_owned()),
-                        TokKind::Ident => {
-                            std::str::from_utf8(key.text(src)).ok().map(str::to_owned)
-                        }
-                        _ => None,
-                    };
-                    bundled.extend(name);
-                }
-                i += 1;
-            }
-            let loader = toks[k + 3].text(src);
-            if loader == b"require" {
-                continue; // the main pass already sees `require('x')`
-            }
-            let mut n = 0;
-            for j in body + 1..bc.saturating_sub(3) {
-                if toks[j].kind != TokKind::Ident
-                    || toks[j].text(src) != loader
-                    || matches!(toks[j - 1].kind, TokKind::Dot | TokKind::OptChain)
-                    || toks[j + 1].kind != TokKind::LParen
-                    || toks[j + 2].kind != TokKind::Str
-                    || toks[j + 3].kind != TokKind::RParen
-                {
-                    continue;
-                }
-                let Some(Ok(spec)) = args::literal(src, &toks[j + 2]) else {
-                    continue;
-                };
-                if bundled.iter().any(|b| b == spec.as_ref()) {
-                    continue;
-                }
-                let lname = String::from_utf8_lossy(loader);
-                let r = RawRef::new(
-                    RefKind::Require,
-                    Specifier::Literal(spec),
-                    Span::new(toks[j].start, toks[j + 3].end),
-                )
-                .with_flags(self.base_flags())
-                .with_uncertainty(Uncertainty::new(
-                    UncertaintyKind::AliasedLoader,
-                    toks[j + 2].span(),
-                    format!(
-                        "browserify bundle: `{lname}` is the module's `require` and the \
-                         dependency is not bundled"
-                    ),
-                ));
-                self.ex.refs.push(r);
-                n += 1;
-                if n >= MAX_CALLS {
-                    break;
-                }
-            }
+            k += 1;
         }
+    }
+
+    /// The bundle table that starts at `k`, if the tokens have that shape.
+    /// `Err` when reading its dependency map would pass `budget`.
+    fn browserify_open(
+        &self,
+        toks: &[Token],
+        tree: &Tree,
+        k: usize,
+        visits: &mut usize,
+        budget: usize,
+    ) -> Option<Result<BundleWalk, ()>> {
+        if toks[k].kind != TokKind::LBracket
+            || toks[k + 1].kw != Kw::Function
+            || toks[k + 2].kind != TokKind::LParen
+            || toks[k + 3].kind != TokKind::Ident
+        {
+            return None;
+        }
+        let pc = tree.close[k + 2];
+        if pc == NONE {
+            return None;
+        }
+        let body = pc as usize + 1;
+        if toks.get(body).map(|t| t.kind) != Some(TokKind::LBrace) {
+            return None;
+        }
+        let bc = tree.close[body];
+        if bc == NONE {
+            return None;
+        }
+        let bc = bc as usize;
+        let deps = bc + 2;
+        if toks.get(bc + 1).map(|t| t.kind) != Some(TokKind::Comma)
+            || toks.get(deps).map(|t| t.kind) != Some(TokKind::LBrace)
+        {
+            return None;
+        }
+        let dc = tree.close[deps];
+        if dc == NONE {
+            return None;
+        }
+        let loader = toks[k + 3].text(self.src);
+        if loader == b"require" {
+            return None;
+        }
+        let span = (dc as usize).saturating_sub(deps);
+        *visits = visits.saturating_add(span);
+        if *visits > budget {
+            return Some(Err(()));
+        }
+        let src = self.src;
+        let mut bundled: Vec<String> = Vec::new();
+        let d = toks[deps].depth + 1;
+        let mut i = deps + 1;
+        while i + 2 < dc as usize {
+            let key = &toks[i];
+            if key.depth == d
+                && toks[i + 1].kind == TokKind::Colon
+                && toks[i + 2].kind == TokKind::Number
+            {
+                let name = match key.kind {
+                    TokKind::Str => args::literal(src, key)
+                        .and_then(Result::ok)
+                        .map(|s| s.into_owned()),
+                    TokKind::Ident => std::str::from_utf8(key.text(src)).ok().map(str::to_owned),
+                    _ => None,
+                };
+                bundled.extend(name);
+            }
+            i += 1;
+        }
+        Some(Ok(BundleWalk {
+            loader_at: k + 3,
+            body_end: bc,
+            bundled,
+            calls: 0,
+        }))
+    }
+
+    fn note_browserify_limit(&mut self, at: &Token, limited: &mut bool) {
+        if *limited {
+            return;
+        }
+        *limited = true;
+        self.ex.diagnostics.push(Uncertainty::new(
+            UncertaintyKind::ParseIncomplete,
+            at.span(),
+            "browserify analysis budget exhausted; later bundle requires are not tracked",
+        ));
     }
 
     /// Module strings (see the module docs). Strings inside the span of a
@@ -975,7 +1055,7 @@ impl<'s> Recognizer<'s, '_> {
         let src = self.src;
         let covered: Vec<Span> = self.ex.refs.iter().map(|r| r.span).collect();
         let mut seen: HashSet<&'s [u8]> = HashSet::new();
-        let mut out = Vec::new();
+        let mut out: Vec<(RawRef<'s>, RefSpans)> = Vec::new();
         for k in 1..toks.len() {
             let t = &toks[k];
             if !matches!(t.kind, TokKind::Str | TokKind::Template) {
@@ -1017,7 +1097,7 @@ impl<'s> Recognizer<'s, '_> {
             let Ok(spec) = std::str::from_utf8(content) else {
                 continue;
             };
-            out.push(
+            out.push((
                 RawRef::new(
                     RefKind::DynamicImport,
                     Specifier::Literal(std::borrow::Cow::Borrowed(spec)),
@@ -1025,12 +1105,18 @@ impl<'s> Recognizer<'s, '_> {
                 )
                 .with_base(turborepo_trace_core::Base::Language(MODULE_STRING_BASE))
                 .with_flags(RefFlags::LAZY | RefFlags::OPTIONAL | self.base_flags()),
-            );
+                RefSpans {
+                    statement: t.span(),
+                    specifier: t.span(),
+                },
+            ));
             if out.len() >= MAX_MODULE_STRINGS {
                 break;
             }
         }
-        self.ex.refs.extend(out);
+        for (r, spans) in out {
+            self.push_ref(r, spans);
+        }
     }
 
     /// pino transport targets (see the module docs).
@@ -1054,18 +1140,21 @@ impl<'s> Recognizer<'s, '_> {
             if spec.is_empty() {
                 continue;
             }
-            let r = RawRef::new(
-                RefKind::Require,
-                Specifier::Literal(spec),
-                Span::new(t.start, toks[j + 2].end),
-            )
-            .with_flags(RefFlags::OPTIONAL | self.base_flags())
-            .with_uncertainty(Uncertainty::new(
-                UncertaintyKind::AliasedLoader,
-                toks[j + 2].span(),
-                "pino transport `target`: loaded by pino in a worker thread",
-            ));
-            self.ex.refs.push(r);
+            let statement = Span::new(t.start, toks[j + 2].end);
+            let r = RawRef::new(RefKind::Require, Specifier::Literal(spec), statement)
+                .with_flags(RefFlags::OPTIONAL | self.base_flags())
+                .with_uncertainty(Uncertainty::new(
+                    UncertaintyKind::AliasedLoader,
+                    toks[j + 2].span(),
+                    "pino transport `target`: loaded by pino in a worker thread",
+                ));
+            self.push_ref(
+                r,
+                RefSpans {
+                    statement,
+                    specifier: toks[j + 2].span(),
+                },
+            );
             n += 1;
             if n >= MAX_CALLS {
                 break;

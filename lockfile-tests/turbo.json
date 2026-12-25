@@ -4,13 +4,18 @@
     "check-types": {
       "command": null
     },
+    "test": {
+      "dependsOn": [],
+      "tags": ["ci"]
+    },
     "check-lockfiles": {
       // The harness runs the turbo binary from target/; depending on the
       // crate's build task guarantees it exists and re-runs this check
       // whenever the binary's transitive Rust sources change.
       "dependsOn": ["turbo#build"],
       "passThroughEnv": ["VERCEL_TOKEN"],
-      "command": ["pnpm", "exec", "tsx", "check-lockfiles.ts"]
+      "command": ["pnpm", "exec", "tsx", "check-lockfiles.ts"],
+      "tags": ["ci", "ci:cpus:8", "ci:os:ubuntu"]
     }
   }
 }

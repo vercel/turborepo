@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use turborepo_trace_core::eval::{PatPart, Value};
 
-use super::facts::{FileFacts, Source, X};
+use super::facts::{FileFacts, Prop, Source, X};
 use crate::extract::{
     evaluator::{Anchor, Func, JsVal},
     origin,
@@ -104,8 +104,8 @@ pub fn x(e: &X, facts: &FileFacts) -> String {
         X::Const(j) => js(j),
         X::Void => "void".to_owned(),
         X::Param { func, index } => format!("{}#{index}", fname(*func)),
-        X::Field(b, n) if n == super::facts::AS_ARRAY => format!("{}(as array)", x(b, facts)),
-        X::Field(b, n) => format!("{}.{n}", x(b, facts)),
+        X::Field(b, Prop::AsArray) => format!("{}(as array)", x(b, facts)),
+        X::Field(b, p) => format!("{}.{}", x(b, facts), p.show()),
         X::Elem(b) => format!("{}[]", x(b, facts)),
         X::AnyField(b) => format!("{}.*", x(b, facts)),
         X::Concat(a, b) => format!("({} + {})", x(a, facts), x(b, facts)),
@@ -151,13 +151,9 @@ pub fn x(e: &X, facts: &FileFacts) -> String {
             let steps: Vec<String> = steps
                 .iter()
                 .map(|s| match s {
-                    super::facts::Read::Field(n) if n == super::facts::AS_ARRAY => {
-                        "as array".to_owned()
-                    }
-                    super::facts::Read::Field(n) if n == super::facts::ARRAY_ELEMENT => {
-                        "each".to_owned()
-                    }
-                    super::facts::Read::Field(n) => format!(".{n}"),
+                    super::facts::Read::Field(Prop::AsArray) => "as array".to_owned(),
+                    super::facts::Read::Field(Prop::ArrayElem) => "each".to_owned(),
+                    super::facts::Read::Field(p) => format!(".{}", p.show()),
                     super::facts::Read::Elem => "[]".to_owned(),
                     super::facts::Read::Any => ".*".to_owned(),
                 })
@@ -166,7 +162,9 @@ pub fn x(e: &X, facts: &FileFacts) -> String {
         }
         X::Changed { by, prop } => format!(
             "changed{}({})",
-            prop.as_ref().map(|p| format!(" .{p}")).unwrap_or_default(),
+            prop.as_ref()
+                .map(|p| format!(" .{}", p.show()))
+                .unwrap_or_default(),
             handed(by, facts)
         ),
     }

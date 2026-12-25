@@ -36,7 +36,7 @@ impl RunObserver for OtelObserver {
 /// Returns `None` if observability is disabled or misconfigured.
 pub(crate) fn try_init_otel(
     options: &ExperimentalOtelOptions,
-    token: Option<&turborepo_types::Credential>,
+    token: Option<&turborepo_secret::Credential>,
 ) -> Option<Handle> {
     let generic_token = token
         .filter(|token| !token.is_saved_vercel())

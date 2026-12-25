@@ -1,10 +1,10 @@
 pub use turborepo_prune::{DEFAULT_OUTPUT_DIR, Error};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
-use super::CommandBase;
+use super::RunCtx;
 
 pub async fn prune(
-    base: &CommandBase,
+    base: &RunCtx,
     scope: &[String],
     docker: bool,
     production: bool,
@@ -23,6 +23,7 @@ pub async fn prune(
         allow_missing_package_manager: base.opts().repo_opts.allow_no_package_manager,
         future_flags: base.opts().future_flags,
         root_turbo_json_path: base.opts().repo_opts.root_turbo_json_path.clone(),
+        root_config: base.root_config().cloned(),
     };
 
     turborepo_prune::prune(input, telemetry).await

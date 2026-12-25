@@ -7,7 +7,7 @@
 //! |---|---|
 //! | unit tests (a lib/bin crate root with `test = true`) | the crate's module tree (traced from the root), plus its dev-dependencies, which `cargo test` links into the test harness |
 //! | integration tests (`tests/*.rs`, `tests/*/main.rs`, `[[test]]`) | the test file's module tree; the package library and normal + dev dependencies (attached by the Rust resolver to test crate roots) |
-//! | every test | `Cargo.toml` (and the workspace root `Cargo.toml`), `Cargo.lock`, `.cargo/config.toml`, the build script and its `rerun-if-changed` inputs |
+//! | every test | `Cargo.toml` (and the workspace root `Cargo.toml`), `Cargo.lock`, `.cargo/config.toml`, the workspace's `.config/nextest.toml` and `.config/insta.yaml`, the build script and its `rerun-if-changed` inputs. The toolchain file (`rust-toolchain.toml`) is an input of every Rust file (the Rust resolver) |
 //!
 //! Build-script inputs: each `cargo:rerun-if-changed=<path>` literal becomes a
 //! config file (a file), a membership (a directory, `**`) or a probe (missing).
@@ -16,9 +16,9 @@
 //! Computed paths are reported as uncertainties and fall back to the same
 //! membership.
 //!
-//! Discovery: `tests/*.rs`, `tests/*/main.rs` and every target root cargo
-//! builds a test harness for (lib, bins, `[[test]]`, `[[bench]]`/`[[example]]`
-//! with `test = true`).
+//! Discovery: `tests/*.rs`, `tests/*/main.rs` and every target root `cargo
+//! test` runs tests from (a lib, with doctests too, and bins, `[[test]]`,
+//! `[[bench]]`/`[[example]]` with `test = true`).
 //!
 //! Dev-dependency identities (name, version, checksum from `Cargo.lock`) are
 //! available from [`CargoTest::crate_inputs`]; the neutral [`TestInputs`] has
@@ -28,14 +28,16 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{Platform, Specifier, TraceOptions, UncertaintyKind};
+use turborepo_trace_core::{
+    Platform, Specifier, TraceOptions, UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 use turborepo_trace_lang_rust::{
     CargoProject, CrateIdentity, Package, build_script_inputs, manifest::TargetKind,
 };
 
 use crate::{
-    Framework, ModuleResolver, fsx,
-    fsx::PathFsx,
+    Framework, ModuleResolver,
     inputs::{
         FrameworkInputs, FrameworkUncertainty, GlobalInputs, InputRef, InputRole, MembershipSpec,
         PackageRef, Project, ResolutionOverrides, SnapshotPolicy, Target, TestDiscovery,
@@ -47,6 +49,10 @@ use crate::{
 #[derive(Copy, Clone, Debug, Default)]
 pub struct CargoTest;
 
+/// Files in the workspace root that configure how every test of the workspace
+/// runs: `cargo nextest` and `insta`.
+const RUN_CONFIG_FILES: &[&str] = &[".config/nextest.toml", ".config/insta.yaml"];
+
 /// Everything the adapter knows about one package's tests.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CrateInputs {
@@ -57,7 +63,8 @@ pub struct CrateInputs {
     /// Package version, if declared.
     pub version: Option<String>,
     /// `Cargo.toml`, workspace `Cargo.toml`, `Cargo.lock`,
-    /// `.cargo/config.toml`.
+    /// `.cargo/config.toml`, and the workspace's nextest and insta
+    /// configuration.
     pub config_files: Vec<PathBuf>,
     /// The library crate root.
     pub lib: Option<PathBuf>,
@@ -75,8 +82,6 @@ pub struct CrateInputs {
     /// `autotests = false`: only the `[[test]]` targets are integration tests;
     /// other files in `tests/` are modules of those.
     pub explicit_tests: bool,
-    /// Dev-dependency crate roots (first-party and third-party).
-    pub dev_dependency_roots: Vec<PathBuf>,
     /// Third-party dev-dependency identities from `Cargo.lock`.
     pub dev_dependencies: Vec<CrateIdentity>,
     /// Problems.
@@ -147,6 +152,15 @@ impl CargoTest {
                 .filter(|f| !f.starts_with(model.cargo_home()))
                 .cloned(),
         );
+        // What configures the run itself and not the build: nextest's
+        // configuration and that of insta's snapshot assertions, which both
+        // look for it in the workspace root.
+        for name in RUN_CONFIG_FILES {
+            let f = ws.root.join(name);
+            if f.fx_is_file() {
+                out.config_files.push(f);
+            }
+        }
         out.lib = pkg.lib().map(|t| t.root.clone());
         out.explicit_tests = !pkg.manifest.autotests;
         out.tests = pkg
@@ -163,18 +177,11 @@ impl CargoTest {
             if d.kind != turborepo_trace_lang_rust::manifest::DepKind::Dev {
                 continue;
             }
-            match &d.target {
-                Ok(p) => {
-                    out.dev_dependency_roots
-                        .extend(p.lib().map(|l| l.root.clone()));
-                    out.dev_dependencies.extend(d.identity.clone());
-                }
-                // Locked or required but not downloaded: the lock entry (or the requirement)
-                // identifies the crate, and the test's files link it by that identity.
-                Err(_) if d.identity.is_some() => {
-                    out.dev_dependencies.extend(d.identity.clone());
-                }
-                Err(why) => out.uncertainties.push(FrameworkUncertainty {
+            // A locked dependency has an identity even if Cargo has not downloaded it.
+            if let Some(identity) = d.identity {
+                out.dev_dependencies.push(identity);
+            } else if let Err(why) = d.target {
+                out.uncertainties.push(FrameworkUncertainty {
                     kind: UncertaintyKind::UnresolvedSpecifier,
                     file: pkg.manifest_path(),
                     line: fsx::line_of_field(
@@ -182,8 +189,8 @@ impl CargoTest {
                         &d.key,
                     ),
                     field: Some("dev-dependencies".into()),
-                    detail: why.clone(),
-                }),
+                    detail: why,
+                });
             }
         }
         Some(out)
@@ -268,7 +275,7 @@ fn line_of(src: &[u8], offset: u32) -> u32 {
 fn rel(dir: &Path, p: &Path) -> Option<String> {
     p.strip_prefix(dir)
         .ok()
-        .map(|r| r.to_string_lossy().into_owned())
+        .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned())
 }
 
 impl Framework for CargoTest {
@@ -286,7 +293,7 @@ impl Framework for CargoTest {
 
     fn discover(&self, root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        fsx::walk_dirs(root, &mut |d| {
+        let mut visit = |d: &Path| {
             if d.components()
                 .any(|c| matches!(c.as_os_str().to_str(), Some("target" | "vendor")))
             {
@@ -296,8 +303,12 @@ impl Framework for CargoTest {
             if m.fx_is_file() && is_package_manifest(&m) {
                 out.push(m);
             }
-        });
+        };
+        if !fsx::walk_dirs(root, &mut visit) {
+            fsx::walk_real_dirs(root, &mut visit);
+        }
         out.sort();
+        out.dedup();
         out
     }
 

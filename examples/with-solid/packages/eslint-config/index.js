@@ -1,29 +1,24 @@
 import js from "@eslint/js";
+import { defineConfig, globalIgnores } from "eslint/config";
 import eslintConfigPrettier from "eslint-config-prettier";
 import turboConfig from "eslint-config-turbo/flat";
-import solid from "eslint-plugin-solid/configs/typescript";
+import solid from "eslint-plugin-solid/configs/v2";
 import globals from "globals";
 import tseslint from "typescript-eslint";
 
 /**
- * Shared ESLint flat configuration for Solid + TypeScript packages.
- *
- * typescript-eslint runs against the TypeScript 6 compiler API, which pnpm
- * auto-installs to satisfy its peer range. TypeScript 7 (the native compiler)
- * does not expose a compiler API until TypeScript 7.1, so the workspaces keep
- * their own `typescript` pins for `tsc` while linting stays on the supported
- * TS 6 API, as recommended by the TypeScript team.
+ * Shared ESLint flat configuration for Solid 2 + TypeScript packages.
+ * typescript-eslint uses its supported TypeScript compiler API peer, while
+ * each workspace's TypeScript 7 pin supplies the native tsc executable.
  */
-export const config = tseslint.config(
-  {
-    ignores: ["**/dist/**", "**/.output/**", "**/.nitro/**", "**/.turbo/**"],
-  },
+export const config = defineConfig(
+  globalIgnores(["**/dist/**", "**/.turbo/**"]),
   js.configs.recommended,
-  ...turboConfig,
-  ...tseslint.configs.recommended,
+  turboConfig,
+  tseslint.configs.recommended,
   {
     files: ["**/*.{ts,tsx}"],
-    ...solid,
+    extends: [solid],
   },
   {
     languageOptions: {

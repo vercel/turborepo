@@ -1,6 +1,6 @@
 use super::*;
 
-fn redirect(status: u16, location: &str) -> String {
+pub(super) fn redirect(status: u16, location: &str) -> String {
     format!(
         "HTTP/1.1 {status} Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: \
          close\r\n\r\n"

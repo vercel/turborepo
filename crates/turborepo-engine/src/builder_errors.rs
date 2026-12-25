@@ -96,22 +96,4 @@ pub struct MissingRootTaskInTurboJsonError {
     pub text: NamedSource<String>,
 }
 
-#[derive(Debug, thiserror::Error, Diagnostic)]
-#[error("Cannot extend from '{package_name}' without a package 'turbo.json'.")]
-pub struct MissingTurboJsonExtends {
-    pub package_name: String,
-    #[label("Extended from here")]
-    pub span: Option<SourceSpan>,
-    #[source_code]
-    pub text: NamedSource<String>,
-}
-
-#[derive(Debug, thiserror::Error, Diagnostic)]
-#[error("Cyclic \"extends\" detected: {}", cycle.join(" -> "))]
-pub struct CyclicExtends {
-    pub cycle: Vec<String>,
-    #[label("Cycle detected here")]
-    pub span: Option<SourceSpan>,
-    #[source_code]
-    pub text: NamedSource<String>,
-}
+pub use turborepo_turbo_json::{CyclicExtends, MissingTurboJsonExtends};

@@ -19,7 +19,7 @@
 //! `TURBO_TRACE_DEBUG_BIND=1` binds module loads, `TURBO_TRACE_DEBUG_BIND=all`
 //! file reads too, and `TURBO_TRACE_DEBUG_BIND=0` nothing.
 //!
-//! Binding is **on by default** ([`BIND_BY_DEFAULT`]);
+//! By default, bind module loads and file reads through a direct parameter;
 //! `TURBO_TRACE_DEBUG_BIND=0` turns it off.
 //!
 //! The result is a function of the composed graph (which covers the contents of
@@ -64,7 +64,7 @@ use turborepo_trace_graph::{
 };
 use turborepo_trace_lang_js::xfile::{
     FileFacts,
-    bind::{self, DepValue, Importer, Select, World},
+    bind::{self, DepValue, Importer, Reads, Select, World},
     codec, file_facts, trace,
 };
 use turborepo_trace_store::{BoundDep, BoundTarget, ClosedSite, ClosedTable, Graph, Kept};
@@ -402,20 +402,21 @@ impl GraphWorld<'_> {
     /// in the order of their ids, each once.
     fn importers_from(&self, file: u32, sources: Vec<u32>) -> Vec<Importer> {
         let mut out: Vec<Importer> = Vec::new();
+        // A file may declare the same module many times, each declaration an
+        // importer of its own: a set, so that each answer costs one lookup
+        // whatever the file's size.
+        let mut seen: HashSet<Importer> = HashSet::new();
         for s in sources {
-            // The edges of one source are next to each other in `out`: a duplicate can only
-            // be among them.
-            let first = out.len();
             for &(to, at) in self.loads_of(s).iter() {
                 let imp = Importer { file: s, at };
-                if to == file && !out[first..].contains(&imp) {
+                if to == file && seen.insert(imp.clone()) {
                     out.push(imp);
                 }
             }
         }
         for s in self.derived.get(&file).into_iter().flatten() {
             let imp = Importer { file: *s, at: None };
-            if !out.contains(&imp) {
+            if seen.insert(imp.clone()) {
                 out.push(imp);
             }
         }
@@ -427,14 +428,19 @@ impl GraphWorld<'_> {
         // What one of the file's own references with that specifier resolves to (also
         // through a test runner's alias: `<runner>:<source> <spec> -> <request>`).
         let aliased = |label: &str| {
-            let (left, _) = label.split_once(" -> ")?;
-            let (head, s) = left.rsplit_once(' ')?;
+            let (left, rewritten) = label.split_once(" -> ")?;
+            if rewritten.contains(" -> ") {
+                return None;
+            }
+            let (head, s) = left.split_once(' ')?;
             (head.contains(':') && s == spec).then_some(())
         };
         let mut out: Vec<u32> = Vec::new();
         for e in self.g.out_edges(NodeId(file)) {
             let named = e.specifier == Some(spec)
-                || (e.span.is_none() && e.specifier.and_then(aliased).is_some());
+                || (e.span.is_none()
+                    && (e.request == Some(spec)
+                        || (e.request.is_none() && e.specifier.and_then(aliased).is_some())));
             if named
                 && !reads_only(e.attr.kind())
                 && let Some(t) = e.to
@@ -788,7 +794,10 @@ fn site_files(g: &Graph, select: Select) -> Vec<u32> {
                 && matches!(u.origin, Origin::Param | Origin::Call | Origin::Imported)
                 && match u.effect {
                     Effect::Load => select.loads,
-                    Effect::Read => select.reads,
+                    Effect::Read => {
+                        select.reads == Reads::All
+                            || (select.reads == Reads::Direct && u.origin == Origin::Param)
+                    }
                     Effect::None => false,
                 }
         });
@@ -827,16 +836,17 @@ fn site_files(g: &Graph, select: Select) -> Vec<u32> {
 }
 
 /// Whether cross-file binding runs when `TURBO_TRACE_DEBUG_BIND` is not set.
-/// **On**: it was measured to cost at most 1.1 times the time without it on
-/// large repositories. `TURBO_TRACE_DEBUG_BIND=0` turns it off,
-/// `TURBO_TRACE_DEBUG_BIND=1` on (`all`: file reads too), whatever the default.
+/// Bind loads and direct read parameters. `TURBO_TRACE_DEBUG_BIND=0` turns it
+/// off, `TURBO_TRACE_DEBUG_BIND=1` on (`all`: file reads too), whatever the
+/// default.
 pub(crate) const BIND_BY_DEFAULT: bool = true;
 
 /// What is bound, from `TURBO_TRACE_DEBUG_BIND`: `None` when binding is off,
-/// else `loads` (module loads) or `all` (module loads and file reads).
+/// else `loads` (module loads), `direct` (also direct file parameters), or
+/// `all`.
 fn mode() -> Option<&'static str> {
     match turborepo_trace_core::debug::var("BIND").ok().as_deref() {
-        None | Some("") => BIND_BY_DEFAULT.then_some("loads"),
+        None | Some("") => BIND_BY_DEFAULT.then_some("direct"),
         Some("0") => None,
         Some("all") => Some("all"),
         Some(_) => Some("loads"),
@@ -1043,9 +1053,8 @@ fn derived_loads(g: &Graph, earlier: &Patch) -> HashMap<u32, Vec<u32>> {
     m
 }
 
-/// The patch that binds parameter-dependent module loads (and, with
-/// `TURBO_TRACE_DEBUG_BIND=all`, file reads) of `g` to the files that supply
-/// their values. `None` when binding is off ([`BIND_BY_DEFAULT`],
+/// The patch that binds module loads and file reads of `g` to the files that
+/// supply their values. `None` when binding is off ([`BIND_BY_DEFAULT`],
 /// `TURBO_TRACE_DEBUG_BIND`) or there is nothing to bind. `earlier` is the
 /// patch of the derived layers before it: a file that loads a module through
 /// one of its edges holds that module too.
@@ -1093,7 +1102,7 @@ pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<Patch> {
         None => (vec![0; STATS], Vec::new()),
     };
     if stats && s[0] > 0 {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "bound: {} site file(s), facts of {} file(s) ({} extracted), {} dependenc(ies) on \
              suppliers, {} site(s) closed ({} record(s) dropped, {} edge(s) cut), {} open \
              record(s) on suppliers{}, {:.1} ms{}",
@@ -1129,7 +1138,11 @@ pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<Patch> {
 fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
     let select = Select {
         loads: true,
-        reads: mode == "all",
+        reads: match mode {
+            "direct" => Reads::Direct,
+            "all" => Reads::All,
+            _ => Reads::Off,
+        },
     };
     // (Whether there is a site at all follows from what composition reads: no
     // file's contents were consulted.)
@@ -1281,7 +1294,7 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                                 | turborepo_trace_core::RefKind::Worker
                                 | turborepo_trace_core::RefKind::ChildProcess
                         )
-                        || select.reads
+                        || select.reads != Reads::Off
                 }) {
                     let closed = bound.closed.iter().any(|c| c.file == r && c.at == sink.at);
                     let deps: Vec<_> = bound
@@ -1293,7 +1306,7 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                         .iter()
                         .filter(|d| !matches!(d.value, DepValue::Open { .. }))
                         .count();
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "sink {}:{} {} {} {}: {} known, {} open; value {}",
                         g.path(NodeId(r)),
                         sink.line,
@@ -1332,20 +1345,20 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                         .filter(|k| k.0.starts_with("members:"))
                         .count();
                     if hubs > 0 {
-                        eprintln!("    open at {hubs} membership hub record(s)");
+                        turborepo_stdio::stderrln!("    open at {hubs} membership hub record(s)");
                     }
                     let rest: Vec<_> = groups
                         .iter()
                         .filter(|(k, _)| !k.0.starts_with("members:"))
                         .collect();
                     for ((file, what), n) in rest.iter().take(14) {
-                        eprintln!(
+                        turborepo_stdio::stderrln!(
                             "    open at {file} x{n}: {}",
                             what.chars().take(140).collect::<String>()
                         );
                     }
                     if rest.len() > 14 {
-                        eprintln!("    … and {} more", rest.len() - 14);
+                        turborepo_stdio::stderrln!("    … and {} more", rest.len() - 14);
                     }
                 }
             }
@@ -1367,18 +1380,20 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                 by.entry(g.path(NodeId(r))).or_default()[3] += 1;
             }
             for (path, [known, open, closed, _]) in by {
-                eprintln!("site {path}: {known} known, {open} open, {closed} closed");
+                turborepo_stdio::stderrln!(
+                    "site {path}: {known} known, {open} open, {closed} closed"
+                );
             }
         }
         for &r in roots.iter().filter(|r| g.path(NodeId(**r)).contains(&part)) {
-            eprintln!("== facts of {}", g.path(NodeId(r)));
+            turborepo_stdio::stderrln!("== facts of {}", g.path(NodeId(r)));
             match world.facts(r) {
-                Some(f) => eprintln!("{}", show::facts(&f)),
-                None => eprintln!("none"),
+                Some(f) => turborepo_stdio::stderrln!("{}", show::facts(&f)),
+                None => turborepo_stdio::stderrln!("none"),
             }
             for e in g.out_edges(NodeId(r)) {
                 if e.attr.kind() != RefKind::Import {
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "edge {} {:?} {:?} {:?} -> {}",
                         e.attr.kind().as_str(),
                         e.attr.flags(),
@@ -1389,10 +1404,15 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                 }
             }
             for c in bound.closed.iter().filter(|c| c.file == r) {
-                eprintln!("closed site {:?} at {:?} open {}", c.site, c.at, c.open);
+                turborepo_stdio::stderrln!(
+                    "closed site {:?} at {:?} open {}",
+                    c.site,
+                    c.at,
+                    c.open
+                );
             }
             for t in bound.tables.iter().filter(|t| t.file == r) {
-                eprintln!("closed table {:?}", t.at);
+                turborepo_stdio::stderrln!("closed table {:?}", t.at);
             }
         }
         // `TURBO_TRACE_DEBUG_BIND_FACTS=<part of a path>`: the facts of every file the
@@ -1412,10 +1432,10 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                 .collect();
             seen.sort_unstable();
             for f in seen {
-                eprintln!("== facts of {} (consulted)", g.path(NodeId(f)));
+                turborepo_stdio::stderrln!("== facts of {} (consulted)", g.path(NodeId(f)));
                 match world.facts(f) {
-                    Some(facts) => eprintln!("{}", show::facts(&facts)),
-                    None => eprintln!("none"),
+                    Some(facts) => turborepo_stdio::stderrln!("{}", show::facts(&facts)),
+                    None => turborepo_stdio::stderrln!("none"),
                 }
             }
         }
@@ -1424,7 +1444,7 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
             .retain(|d| g.path(NodeId(d.sink_file)).contains(&part));
         b.closed.retain(|c| g.path(NodeId(c.file)).contains(&part));
         b.tables.retain(|t| g.path(NodeId(t.file)).contains(&part));
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "== bound\n{}",
             show::bound(&b, &|f| g.path(NodeId(f)).to_owned())
         );

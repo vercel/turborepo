@@ -7,15 +7,16 @@
 //!   reasons;
 //! - the compiled-in plugin traits [`Language`] and [`Resolver`] ([`lang`]);
 //! - shared infrastructure: the concurrent [`PathInterner`], the read-once
-//!   [`DirCache`] ([`fs`]), `--ignore` globs ([`glob`]), graph-mode observation
-//!   recording ([`record`]) and memoized lookups that replay their observations
+//!   [`DirCache`] ([`fs`]), file access through [`fsx`], `--ignore` globs
+//!   ([`glob`]), path globs ([`path_glob`]), graph-mode observation recording
+//!   ([`record`]) and memoized lookups that replay their observations
 //!   ([`memo`]);
 //! - shared language building blocks: the target [`Platform`] ([`platform`]),
 //!   package boundaries ([`boundary`]) and the API-table format ([`api`]);
-//! - the parallel scheduler and the [`Tracer`] / [`Trace`] library API, plus
-//!   graph mode ([`Tracer::analyze`]: per-file analysis without traversal, with
-//!   recorded observations);
-//! - output formats ([`output`]).
+//! - [`Tracer`] and graph mode ([`Tracer::analyze`]: per-file analysis without
+//!   traversal, with recorded observations), plus the test-only file-following
+//!   mode (`Tracer::trace`, `Trace`, its parallel scheduler, and the five
+//!   output formats in [`output`], behind the `trace-mode` feature).
 //!
 //! ```no_run
 //! # fn demo(lang: impl turborepo_trace_core::Language) -> Result<(), turborepo_trace_core::TraceError> {
@@ -47,7 +48,9 @@ pub mod debug;
 pub mod env;
 pub mod eval;
 pub mod fs;
+pub mod fsx;
 pub mod glob;
+pub mod glob_regex;
 pub mod intern;
 pub mod lang;
 pub mod lexkit;
@@ -59,6 +62,7 @@ pub mod names;
 mod options;
 pub mod os;
 pub mod output;
+pub mod path_glob;
 pub mod platform;
 pub mod record;
 pub mod resolve_path;
@@ -80,6 +84,6 @@ pub use options::{DEFAULT_MAX_GLOB, Externals, TraceOptions};
 pub use platform::Platform;
 pub use record::Observations;
 pub use sched::RefGroup;
-pub use trace::{
-    Extraction, Trace, TraceError, TraceStats, Tracer, TracerBuilder, WhyStep, WhyVia,
-};
+pub use trace::{Extraction, TraceError, Tracer, TracerBuilder};
+#[cfg(feature = "trace-mode")]
+pub use trace::{Trace, TraceStats, WhyStep, WhyVia};

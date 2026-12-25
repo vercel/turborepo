@@ -47,9 +47,9 @@ pub trait EventBuilder {
 }
 
 pub enum TrackedErrors {
-    // daemon errors
-    DaemonFailedToMarkOutputsAsCached,
-    DaemonSkipOutputRestoreCheckFailed,
+    // watcher errors
+    WatcherFailedToMarkOutputsAsCached,
+    WatcherSkipOutputRestoreCheckFailed,
     // other
     RecursiveError,
     UnableToFlushOutputClient,
@@ -67,11 +67,11 @@ pub enum TrackedErrors {
 impl Display for TrackedErrors {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            TrackedErrors::DaemonFailedToMarkOutputsAsCached => {
-                write!(f, "daemon:failed_to_mark_outputs_as_cached")
+            TrackedErrors::WatcherFailedToMarkOutputsAsCached => {
+                write!(f, "watcher:failed_to_mark_outputs_as_cached")
             }
-            TrackedErrors::DaemonSkipOutputRestoreCheckFailed => {
-                write!(f, "daemon:skip_output_restore_check_failed")
+            TrackedErrors::WatcherSkipOutputRestoreCheckFailed => {
+                write!(f, "watcher:skip_output_restore_check_failed")
             }
             TrackedErrors::RecursiveError => write!(f, "recursive_error"),
             TrackedErrors::UnableToFlushOutputClient => write!(f, "unable_to_flush_output_client"),
@@ -98,4 +98,46 @@ macro_rules! track_usage {
             );
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TrackedErrors;
+
+    // The backend aggregates on these exact values, so renaming one is a wire
+    // change rather than a local edit.
+    #[test]
+    fn tracked_error_names_are_stable() {
+        let names: Vec<String> = [
+            TrackedErrors::WatcherFailedToMarkOutputsAsCached,
+            TrackedErrors::WatcherSkipOutputRestoreCheckFailed,
+            TrackedErrors::RecursiveError,
+            TrackedErrors::UnableToFlushOutputClient,
+            TrackedErrors::FailedToCaptureOutputs,
+            TrackedErrors::ErrorFetchingFromCache,
+            TrackedErrors::FailedToPipeOutputs,
+            TrackedErrors::UnknownChildExit,
+            TrackedErrors::InvalidPackageDiscovery,
+        ]
+        .into_iter()
+        .map(|error| error.to_string())
+        .collect();
+        assert_eq!(
+            names,
+            [
+                "watcher:failed_to_mark_outputs_as_cached",
+                "watcher:skip_output_restore_check_failed",
+                "recursive_error",
+                "unable_to_flush_output_client",
+                "failed_to_capture_outputs",
+                "error_fetching_from_cache",
+                "failed_to_pipe_outputs",
+                "unknown_child_exit",
+                "invalid_package_discovery",
+            ]
+        );
+        // No run path talks to a daemon any more: the output watcher that
+        // produces these two errors lives in process.
+        assert!(names.iter().all(|name| !name.contains("daemon")));
+    }
 }

@@ -165,7 +165,10 @@ use turborepo_trace_core::{
     eval::Value,
 };
 
-use crate::lexer::{Dialect, Jsx, Kw, Lexer, NEWLINE_BEFORE, TYPE_POS, TokKind, Token};
+use crate::{
+    imports::Comment,
+    lexer::{Dialect, Jsx, Kw, Lexer, NEWLINE_BEFORE, TYPE_POS, TokKind, Token},
+};
 
 /// Options for [`scan`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -223,8 +226,9 @@ pub struct Binding<'s> {
 pub struct Extraction<'s> {
     /// References, in source order.
     pub refs: Vec<RawRef<'s>>,
-    /// File-level diagnostics: at most one `ParseIncomplete`, plus one
-    /// `EvalLike` per `eval(...)` / `new Function(...)`.
+    /// File-level diagnostics: at most one `ParseIncomplete` per cause (the
+    /// first lexing problem, an exhausted declaration-lookahead budget), plus
+    /// one `EvalLike` per `eval(...)` / `new Function(...)`.
     pub diagnostics: Vec<Uncertainty>,
     /// Top-level bindings (empty unless [`ScanOptions::bindings`]).
     pub bindings: Vec<Binding<'s>>,
@@ -242,9 +246,59 @@ pub struct Extraction<'s> {
     pub(crate) flow_sites: Vec<crate::flow::facts::SiteIn>,
 }
 
+/// The statement and specifier spans of one extracted reference.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RefSpans {
+    /// The whole statement or call.
+    pub statement: Span,
+    /// The literal or argument that names what the reference loads.
+    pub specifier: Span,
+}
+
+#[derive(Default)]
+struct Collect {
+    enabled: bool,
+    spans: Vec<RefSpans>,
+    comments: Vec<Comment>,
+}
+
+impl Collect {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            spans: Vec::new(),
+            comments: Vec::new(),
+        }
+    }
+}
+
+/// The extracted references together with the spans and comments the import
+/// model needs.
+pub(crate) struct ScanCollected<'s> {
+    pub extraction: Extraction<'s>,
+    pub spans: Vec<RefSpans>,
+    pub comments: Vec<Comment>,
+}
+
 /// Extracts references from `src`. Linear time; never panics.
 pub fn scan<'s>(src: &'s [u8], dialect: Dialect, opts: ScanOptions) -> Extraction<'s> {
     scan_named(src, dialect, opts, None)
+}
+
+/// Extracts references, their statement and specifier spans, and comments, for
+/// [`crate::imports::imports`]. Full lexing even when the prefilter would skip
+/// the file, because a file without references can still have comments.
+pub(crate) fn scan_imports<'s>(
+    src: &'s [u8],
+    dialect: Dialect,
+    file_name: Option<&str>,
+) -> ScanCollected<'s> {
+    let (extraction, collected) = scan_with(src, dialect, ScanOptions::default(), file_name, true);
+    ScanCollected {
+        extraction,
+        spans: collected.spans,
+        comments: collected.comments,
+    }
 }
 
 /// [`scan`] for a file named `file_name` (its last path component), which lets
@@ -256,48 +310,69 @@ pub fn scan_named<'s>(
     opts: ScanOptions,
     file_name: Option<&str>,
 ) -> Extraction<'s> {
+    scan_with(src, dialect, opts, file_name, false).0
+}
+
+fn scan_with<'s>(
+    src: &'s [u8],
+    dialect: Dialect,
+    opts: ScanOptions,
+    file_name: Option<&str>,
+    collect: bool,
+) -> (Extraction<'s>, Collect) {
     // No trigger word: only module strings (deep pass) can be references.
-    if !prefilter::may_contain_refs(src) && (dialect.dts || !deep::may_have_module_strings(src)) {
+    if !collect
+        && !prefilter::may_contain_refs(src)
+        && (dialect.dts || !deep::may_have_module_strings(src))
+    {
         // No reference, but possibly assignments of environment variables.
-        let facts = if env_facts_wanted(src, opts) {
+        let facts = if env_facts_wanted(src, opts, dialect) {
             crate::flow::evaluate(src, dialect, file_name, &[], true)
                 .map(|o| o.env)
                 .unwrap_or_default()
         } else {
             Vec::new()
         };
-        return Extraction {
-            skipped: true,
-            facts,
-            ..Extraction::default()
-        };
-    }
-    let mut ex = Extraction::default();
-    if !run(src, dialect, opts, file_name, &mut ex) {
-        // Heuristic JSX failed: re-run once with JSX off.
-        ex = Extraction::default();
-        run(
-            src,
-            Dialect {
-                jsx: Jsx::Off,
-                ..dialect
+        return (
+            Extraction {
+                skipped: true,
+                facts,
+                ..Extraction::default()
             },
-            opts,
-            file_name,
-            &mut ex,
+            Collect::new(collect),
         );
     }
-    ex
+    let mut ex = Extraction::default();
+    let collected = match run(src, dialect, opts, file_name, &mut ex, collect) {
+        Some(collected) => collected,
+        None => {
+            // Heuristic JSX failed: re-run once with JSX off.
+            ex = Extraction::default();
+            run(
+                src,
+                Dialect {
+                    jsx: Jsx::Off,
+                    ..dialect
+                },
+                opts,
+                file_name,
+                &mut ex,
+                collect,
+            )
+            .unwrap_or_else(|| Collect::new(collect))
+        }
+    };
+    (ex, collected)
 }
 
 /// Whether the value-flow pass should collect environment facts for `src`.
 /// `TURBO_TRACE_DEBUG_ENV=0` turns them off (for A/B measurements; graphs built
 /// either way are not interchangeable).
-fn env_facts_wanted(src: &[u8], opts: ScanOptions) -> bool {
+fn env_facts_wanted(src: &[u8], opts: ScanOptions, dialect: Dialect) -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         turborepo_trace_core::debug::var_os("ENV").is_none_or(|v| v != "0")
     });
-    opts.env_facts && *ENABLED && crate::flow::env::may_have_facts(src)
+    opts.env_facts && *ENABLED && crate::flow::env::may_have_facts(src, dialect)
 }
 
 /// One pass. Returns false if heuristic JSX failed (and `ex` must be
@@ -308,7 +383,8 @@ fn run<'s>(
     opts: ScanOptions,
     file_name: Option<&str>,
     ex: &mut Extraction<'s>,
-) -> bool {
+    collect: bool,
+) -> Option<Collect> {
     let mut r = Recognizer {
         src,
         dialect,
@@ -320,7 +396,8 @@ fn run<'s>(
             cur: 0,
         },
         bindings_on: opts.bindings,
-        env_facts: env_facts_wanted(src, opts),
+        env_facts: env_facts_wanted(src, opts, dialect),
+        collect: Collect::new(collect),
         ex,
         file_name,
         consts: HashMap::new(),
@@ -332,10 +409,15 @@ fn run<'s>(
         type_region_end: 0,
         url_suppress_until: 0,
         sites: Vec::new(),
+        decl_budget: Some(src.len().saturating_mul(DECL_LOOKAHEAD_PER_BYTE)),
+        stat_uses: None,
     };
+    if collect {
+        r.ts.lx.collect_comments();
+    }
     r.run();
     if r.ts.lx.jsx_failed() {
-        return false;
+        return None;
     }
     r.flow_pass();
     r.deep_pass();
@@ -343,7 +425,12 @@ fn run<'s>(
     if let Some(u) = r.ts.lx.take_error() {
         r.ex.diagnostics.push(u);
     }
-    true
+    let mut collected = std::mem::take(&mut r.collect);
+    let mut comments = r.ts.lx.take_comments();
+    comments.sort_by_key(|c| (c.span.start, c.span.end));
+    comments.dedup();
+    collected.comments = comments;
+    Some(collected)
 }
 
 /// The lexer plus a lookahead queue. Peeked tokens are later returned by
@@ -481,6 +568,13 @@ const MAX_LOADERS: usize = 32;
 /// Maximum remembered top-level constants (and, separately, `let`/`var`
 /// values).
 const MAX_CONSTS: usize = 4096;
+/// Declaration lookahead a file may spend, in tokens per source byte. A
+/// declaration list is walked by [`Recognizer::on_decl`] once per
+/// `const`/`let`/`var` in it, and a malformed chain that keeps the walk going
+/// would be walked once per embedded keyword: `x = const y = z, x = const y =
+/// z, ...` costs Θ(n²) without a file-wide cap ([`Recognizer::decl_budget`]).
+/// Real files spend well under one token per byte.
+const DECL_LOOKAHEAD_PER_BYTE: usize = 4;
 
 /// The result of capturing the first argument of a call.
 struct ArgCapture {
@@ -504,6 +598,8 @@ struct Recognizer<'s, 'e> {
     bindings_on: bool,
     /// Collect environment assignment and helper facts in the value-flow pass.
     env_facts: bool,
+    /// Collect reference spans and comments for the import model.
+    collect: Collect,
     ex: &'e mut Extraction<'s>,
     /// The file's own name (for `__filename`).
     file_name: Option<&'e str>,
@@ -529,6 +625,13 @@ struct Recognizer<'s, 'e> {
     url_suppress_until: u32,
     /// Evaluated sites, for the value-flow pass.
     sites: Vec<FlowSite>,
+    /// Declaration-lookahead tokens left, or `None` once the budget is spent
+    /// and the file reported incomplete (see [`DECL_LOOKAHEAD_PER_BYTE`]).
+    decl_budget: Option<usize>,
+    /// Which names ask only for the kind of a `stat` result, classified once
+    /// for the file by the first bound `stat` result it reaches
+    /// ([`statuse::Uses`]).
+    stat_uses: Option<statuse::Uses<'s>>,
 }
 
 impl<'s> Recognizer<'s, '_> {
@@ -620,6 +723,15 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
+    /// Pushes a reference and its spans into the extraction and optional
+    /// import-model collection.
+    fn push_ref(&mut self, r: RawRef<'s>, spans: RefSpans) {
+        if self.collect.enabled {
+            self.collect.spans.push(spans);
+        }
+        self.ex.refs.push(r);
+    }
+
     /// Pushes a reference whose specifier is the literal token `lit`.
     fn emit_literal(&mut self, kind: RefKind, lit: &Token, span: Span, flags: RefFlags) {
         let flags = flags | self.base_flags();
@@ -628,7 +740,13 @@ impl<'s> Recognizer<'s, '_> {
             Some(Err(u)) => RawRef::new(kind, Specifier::Unknown, span).with_uncertainty(u),
             None => return,
         };
-        self.ex.refs.push(r.with_flags(flags));
+        self.push_ref(
+            r.with_flags(flags),
+            RefSpans {
+                statement: span,
+                specifier: lit.span(),
+            },
+        );
     }
 
     fn literal_str(&self, lit: &Token) -> Option<Cow<'s, str>> {
@@ -773,9 +891,11 @@ impl<'s> Recognizer<'s, '_> {
             return;
         }
         let base = self.glob_base();
+        let statement_span = self.call_statement_span(t, 4, &cap);
         let toks: Vec<Token> = self.ts.window(cap.first, cap.end).to_vec();
         let end = toks.last().map_or(t.end, |l| l.end);
         let span = Span::new(t.start, end);
+        let arg_span = args::arg_detail(self.src, &toks, cap.truncated).0;
         let flags = RefFlags::LAZY | self.base_flags();
         let open = |detail: &str| {
             RawRef::new(RefKind::DynamicImport, Specifier::Unknown, span)
@@ -806,34 +926,53 @@ impl<'s> Recognizer<'s, '_> {
             _ => None,
         };
         let Some(literals) = literals else {
-            self.ex.refs.push(open(
-                "import.meta.glob with a pattern that is not a literal",
-            ));
+            self.push_ref(
+                open("import.meta.glob with a pattern that is not a literal"),
+                RefSpans {
+                    statement: statement_span,
+                    specifier: arg_span,
+                },
+            );
             return;
         };
         for lit in literals {
             let Some(glob) = self.literal_str(&lit) else {
-                self.ex.refs.push(open(
-                    "import.meta.glob with a pattern that is not a literal",
-                ));
+                self.push_ref(
+                    open("import.meta.glob with a pattern that is not a literal"),
+                    RefSpans {
+                        statement: statement_span,
+                        specifier: lit.span(),
+                    },
+                );
                 continue;
             };
             if glob.starts_with('!') {
                 continue;
             }
             if !(glob.starts_with("./") || glob.starts_with("../")) {
-                self.ex.refs.push(open(
-                    "import.meta.glob with a pattern that is not relative to the file",
-                ));
+                self.push_ref(
+                    open("import.meta.glob with a pattern that is not relative to the file"),
+                    RefSpans {
+                        statement: statement_span,
+                        specifier: lit.span(),
+                    },
+                );
                 continue;
             }
             let glob = match &base {
                 GlobBase::Importer => glob.into_owned(),
                 GlobBase::Dir(dir) => join_relative(dir, &glob),
                 GlobBase::Open => {
-                    self.ex.refs.push(open(
-                        "import.meta.glob with a base that is not a literal relative to the file",
-                    ));
+                    self.push_ref(
+                        open(
+                            "import.meta.glob with a base that is not a literal relative to the \
+                             file",
+                        ),
+                        RefSpans {
+                            statement: statement_span,
+                            specifier: lit.span(),
+                        },
+                    );
                     continue;
                 }
             };
@@ -870,6 +1009,32 @@ impl<'s> Recognizer<'s, '_> {
             if !text.is_empty() {
                 parts.push(turborepo_trace_core::Part::Lit(Cow::Owned(text)));
             }
+            let suffix_bytes: usize = parts
+                .iter()
+                .map(|p| match p {
+                    turborepo_trace_core::Part::Lit(s) => s.len(),
+                    turborepo_trace_core::Part::Wild { .. } => 1,
+                })
+                .sum();
+            let suffix_toks = suffix_bytes;
+            if suffix_bytes > turborepo_trace_core::eval::MAX_GLOB_SUFFIX_BYTES
+                || suffix_toks > turborepo_trace_core::eval::MAX_GLOB_SUFFIX_TOKS
+            {
+                self.push_ref(
+                    RawRef::new(RefKind::DynamicImport, Specifier::Unknown, span)
+                        .with_flags(flags)
+                        .with_uncertainty(Uncertainty::new(
+                            UncertaintyKind::PatternTooBroad,
+                            span,
+                            "import.meta.glob pattern exceeds the expansion budget",
+                        )),
+                    RefSpans {
+                        statement: statement_span,
+                        specifier: lit.span(),
+                    },
+                );
+                continue;
+            }
             let spec = if parts
                 .iter()
                 .any(|p| matches!(p, turborepo_trace_core::Part::Wild { .. }))
@@ -878,9 +1043,13 @@ impl<'s> Recognizer<'s, '_> {
             } else {
                 Specifier::Literal(Cow::Owned(glob))
             };
-            self.ex
-                .refs
-                .push(RawRef::new(RefKind::DynamicImport, spec, span).with_flags(flags));
+            self.push_ref(
+                RawRef::new(RefKind::DynamicImport, spec, span).with_flags(flags),
+                RefSpans {
+                    statement: statement_span,
+                    specifier: lit.span(),
+                },
+            );
         }
     }
 
@@ -1250,12 +1419,10 @@ impl<'s> Recognizer<'s, '_> {
     fn on_module(&mut self, t: Token) {
         let p1 = self.ts.peek(1);
         if self.ts.peek(0).kind == TokKind::Dot && self.ts.peek(2).kind == TokKind::LParen {
-            match self.text(&p1) {
-                b"require" => {
-                    self.call(t, RefKind::Require, 2, RefFlags::empty(), None);
-                }
-                b"createRequire" => self.on_create_require(t, 2),
-                _ => {}
+            if crate::lexer::ident_eq(self.text(&p1), b"require") {
+                self.call(t, RefKind::Require, 2, RefFlags::empty(), None);
+            } else if crate::lexer::ident_eq(self.text(&p1), b"createRequire") {
+                self.on_create_require(t, 2);
             }
         }
     }
@@ -1299,6 +1466,17 @@ impl<'s> Recognizer<'s, '_> {
         }
     }
 
+    /// The span of the whole call `t(...)` whose `(` is at `lp`, including
+    /// arguments after the captured one and the closing parenthesis.
+    fn call_statement_span(&mut self, t: Token, lp: usize, cap: &ArgCapture) -> Span {
+        let close = cap.close.or_else(|| self.call_close(lp));
+        let end = match close {
+            Some(c) => self.ts.peek(c).end,
+            None => self.ts.peek(cap.last).end,
+        };
+        Span::new(t.start, end.max(t.end))
+    }
+
     /// A call whose callee decides where its first argument is resolved from
     /// ([`crate::flow::Ask::Load`]): `req(x)` / `req.resolve(x)` of a `require`
     /// function that is not known to be the file's own,
@@ -1323,6 +1501,12 @@ impl<'s> Recognizer<'s, '_> {
         let close = self.call_close(lp);
         let last = self.ts.peek(close.unwrap_or(lp));
         let span = Span::new(t.start, last.end.max(t.end));
+        let cap = self.capture_arg(lp, 0);
+        let specifier_span = if cap.end > cap.first {
+            args::arg_detail(self.src, self.ts.window(cap.first, cap.end), cap.truncated).0
+        } else {
+            span
+        };
         let mut detail = evaluator::reason_text(self.src, &[t, last]).into_string();
         if close.is_none() {
             detail.push('…');
@@ -1331,7 +1515,9 @@ impl<'s> Recognizer<'s, '_> {
             kind,
             rule: BaseRule::Module,
             span,
+            statement_span: span,
             arg_span: span,
+            specifier_span,
             flags,
             requires,
         };
@@ -1495,7 +1681,7 @@ impl<'s> Recognizer<'s, '_> {
         }
         let at = (1..8).find(|&i| {
             let k = self.ts.peek(i);
-            self.text(&k) == b"createRequire"
+            crate::lexer::ident_eq(self.text(&k), b"createRequire")
         })?;
         Some(self.ts.peek(at + 1).kind == TokKind::LParen && self.names_this_file(at + 1))
     }
@@ -1777,6 +1963,7 @@ impl<'s> Recognizer<'s, '_> {
         }
         let last = self.ts.peek(cap.last);
         let span = Span::new(t.start, last.end.max(t.end));
+        let statement_span = self.call_statement_span(t, lp, &cap);
         let lit = (!cap.truncated)
             .then(|| single_literal(self.ts.window(cap.first, cap.end)))
             .flatten();
@@ -1798,7 +1985,13 @@ impl<'s> Recognizer<'s, '_> {
                     a,
                 ));
             }
-            self.ex.refs.push(r.with_flags(flags));
+            self.push_ref(
+                r.with_flags(flags),
+                RefSpans {
+                    statement: statement_span,
+                    specifier: lt.span(),
+                },
+            );
         } else {
             // `require.resolve(x)` and `req.resolve(x)` share the kind and load nothing.
             let requires = kind == RefKind::Require
@@ -1806,7 +1999,16 @@ impl<'s> Recognizer<'s, '_> {
                     let callee = self.ts.peek(lp - 1);
                     self.text(&callee) == b"resolve"
                 });
-            self.emit_arg(kind, BaseRule::Module, &cap, span, flags, aliased, requires);
+            self.emit_arg(
+                kind,
+                BaseRule::Module,
+                &cap,
+                span,
+                statement_span,
+                flags,
+                aliased,
+                requires,
+            );
         }
         if literal.is_some()
             && let Some(c) = cap.close
@@ -1853,12 +2055,14 @@ impl<'s> Recognizer<'s, '_> {
     /// Evaluates the captured argument and pushes the references. `requires`:
     /// see [`Site::requires`].
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn emit_arg(
         &mut self,
         kind: RefKind,
         rule: BaseRule,
         cap: &ArgCapture,
         span: Span,
+        statement_span: Span,
         flags: RefFlags,
         aliased: Option<String>,
         requires: bool,
@@ -1881,7 +2085,9 @@ impl<'s> Recognizer<'s, '_> {
             kind,
             rule,
             span,
+            statement_span,
             arg_span,
+            specifier_span: arg_span,
             flags,
             requires,
         };
@@ -1981,7 +2187,24 @@ impl<'s> Recognizer<'s, '_> {
         };
         drop(t);
         let sites = std::mem::take(&mut self.sites);
-        let old = std::mem::take(&mut self.ex.refs);
+        let old_refs = std::mem::take(&mut self.ex.refs);
+        let old_spans = if self.collect.enabled {
+            std::mem::take(&mut self.collect.spans)
+        } else {
+            Vec::new()
+        };
+        debug_assert!(!self.collect.enabled || old_spans.len() == old_refs.len());
+        let old = old_refs
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let spans = old_spans.get(i).copied().unwrap_or(RefSpans {
+                    statement: r.span,
+                    specifier: r.span,
+                });
+                (r, spans)
+            })
+            .collect::<Vec<_>>();
         let mut old = old.into_iter().enumerate().peekable();
         let mut vals = vals.into_iter();
         for s in sites {
@@ -1993,14 +2216,14 @@ impl<'s> Recognizer<'s, '_> {
             } else {
                 s.refs.end
             };
-            while let Some((i, mut r)) = old.next_if(|(i, _)| *i < upto) {
+            while let Some((i, (mut r, spans))) = old.next_if(|(i, _)| *i < upto) {
                 // A site the engine was asked about and did not answer keeps the token
                 // result, which nothing has checked: the references stay, with an open
                 // record.
                 if v.is_none() && asked && i >= s.refs.start {
                     unchecked(&mut r, s.site.arg_span, &s.detail);
                 }
-                self.ex.refs.push(r);
+                self.push_ref(r, spans);
             }
             let Some(v) = v else { continue };
             while old.next_if(|(i, _)| *i < s.refs.end).is_some() {}
@@ -2101,7 +2324,9 @@ impl<'s> Recognizer<'s, '_> {
                 param,
             });
         }
-        self.ex.refs.extend(old.map(|(_, r)| r));
+        for (_, (r, spans)) in old {
+            self.push_ref(r, spans);
+        }
     }
 
     /// Pushes the references for an evaluated value: one per distinct base with
@@ -2218,7 +2443,7 @@ impl<'s> Recognizer<'s, '_> {
                 } else if !reasons.is_empty() {
                     uncertain(
                         UncertaintyKind::PartialSpecifier,
-                        &reasons.join(", "),
+                        &bounded_reason_list(&reasons),
                         Origin::Unknown,
                     )
                 } else {
@@ -2229,7 +2454,13 @@ impl<'s> Recognizer<'s, '_> {
                 .with_base(base)
                 .with_flags(flags);
             r.uncertainty = u;
-            self.ex.refs.push(r);
+            self.push_ref(
+                r,
+                RefSpans {
+                    statement: site.statement_span,
+                    specifier: site.specifier_span,
+                },
+            );
         }
         // One unknown reference per origin of the alternatives that could not be
         // lowered.
@@ -2245,25 +2476,74 @@ impl<'s> Recognizer<'s, '_> {
         for o in &origins {
             let mut r = RawRef::new(open_kind, Specifier::Unknown, site.span).with_flags(flags);
             r.uncertainty = open(o);
-            self.ex.refs.push(r);
+            self.push_ref(
+                r,
+                RefSpans {
+                    statement: site.statement_span,
+                    specifier: site.specifier_span,
+                },
+            );
         }
         if self.ex.refs.len() == before && !out.flow {
             // Nothing at all (`require('')`): keep the site visible.
             let mut r = RawRef::new(open_kind, Specifier::Unknown, site.span).with_flags(flags);
             r.uncertainty = open(&(Origin::Unknown, String::new()));
-            self.ex.refs.push(r);
+            self.push_ref(
+                r,
+                RefSpans {
+                    statement: site.statement_span,
+                    specifier: site.specifier_span,
+                },
+            );
         }
     }
 
     // ---- bindings ----
 
+    /// Spends `n` tokens of the file's declaration-lookahead budget (see
+    /// [`DECL_LOOKAHEAD_PER_BYTE`]). Returns false once it is gone, so the
+    /// caller stops walking declarations; the file is then reported as
+    /// incompletely parsed, because declarations past that point are not
+    /// tracked.
+    fn spend_decl_lookahead(&mut self, n: usize, at: &Token) -> bool {
+        let Some(left) = self.decl_budget else {
+            return false;
+        };
+        let Some(rest) = left.checked_sub(n) else {
+            // A charge that lands exactly on zero leaves the budget spent but
+            // unreported; the next one is the first to skip declarations, and
+            // it reports.
+            self.decl_budget = None;
+            self.ex.diagnostics.push(Uncertainty::new(
+                UncertaintyKind::ParseIncomplete,
+                at.span(),
+                "declaration lookahead budget exhausted; later declarations are not tracked"
+                    .to_owned(),
+            ));
+            return false;
+        };
+        self.decl_budget = Some(rest);
+        true
+    }
+
     /// `const|let|var <pattern> = require('x') | await import('x') [.name] [,
     /// ...]` at the top level. Only peeks; the main loop still sees every
-    /// token.
+    /// token, so the same chain can be walked more than once: the walk is
+    /// charged to the file's declaration-lookahead budget.
     fn on_decl(&mut self, decl: Token) {
         const MAX_PROPS: usize = 64;
         let mut i = 0;
+        let mut charged = 0;
         loop {
+            // `run` starts this walk again at every `const`/`let`/`var` it
+            // meets, including ones inside the chain being walked, so the
+            // file-wide budget is what keeps a malformed chain linear: charge
+            // the tokens since the last declarator, plus one for the
+            // declarator itself.
+            if !self.spend_decl_lookahead(i - charged + 1, &decl) {
+                return;
+            }
+            charged = i;
             let mut names: Vec<(Token, Option<Token>)> = Vec::new();
             let pat = self.ts.peek(i);
             let destructured = match pat.kind {
@@ -2548,13 +2828,20 @@ impl<'s> Recognizer<'s, '_> {
         // contents.
         if api::is_stat(e)
             && let Some(close) = cap.close
-            && statuse::kind_only(self.src, t.start as usize, self.ts.peek(close).end as usize)
         {
-            flags |= RefFlags::NAMES;
+            let end = self.ts.peek(close).end as usize;
+            let src = self.src;
+            // One classification shared by every `stat` in the file. Holding it
+            // reads nothing, because the file is classified the first time a
+            // bound result asks about a name.
+            let uses = self.stat_uses.get_or_insert_with(|| statuse::Uses::of(src));
+            if uses.kind_only(t.start as usize, end) {
+                flags |= RefFlags::NAMES;
+            }
         }
         let last = self.ts.peek(cap.last);
         let span = Span::new(t.start, last.end.max(t.end));
-        self.emit_arg(e.kind, e.base, &cap, span, flags, None, false);
+        self.emit_arg(e.kind, e.base, &cap, span, span, flags, None, false);
         self.url_suppress_until = self.url_suppress_until.max(span.end);
         self.consume(lp);
     }
@@ -2598,7 +2885,9 @@ impl<'s> Recognizer<'s, '_> {
             kind: RefKind::FsRead,
             rule: BaseRule::Path,
             span,
+            statement_span: span,
             arg_span,
+            specifier_span: arg_span,
             flags,
             requires: false,
         };
@@ -2665,6 +2954,7 @@ impl<'s> Recognizer<'s, '_> {
         }
         let last = self.ts.peek(c0.close.unwrap_or(c0.last));
         let span = Span::new(t.start, last.end.max(t.end));
+        let statement_span = self.call_statement_span(t, lp, &c0);
         let before = self.ex.refs.len();
         let noted = self.sites.len();
         self.emit_arg(
@@ -2672,6 +2962,7 @@ impl<'s> Recognizer<'s, '_> {
             BaseRule::Module,
             &c0,
             span,
+            statement_span,
             RefFlags::empty(),
             None,
             false,
@@ -2777,8 +3068,26 @@ impl<'s> Recognizer<'s, '_> {
     /// An identifier registered as a dynamic trigger: a loader alias or a
     /// binding of a tracked module.
     fn on_dyn(&mut self, t: Token) {
-        let Some(name) = self.ident_str(&t) else {
-            return;
+        let raw = self.text(&t);
+        let mut buf = [0u8; 64];
+        let decoded;
+        let name = if raw.contains(&b'\\') {
+            let Some(n) = crate::lexer::write_decoded_ident(raw, &mut buf)
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            decoded = std::str::from_utf8(&buf[..n]).ok();
+            let Some(decoded) = decoded else {
+                return;
+            };
+            decoded
+        } else {
+            let Some(name) = std::str::from_utf8(raw).ok() else {
+                return;
+            };
+            name
         };
         if self.prev_byte(t.start) == Some(b'.') {
             return; // `obj.fs`
@@ -2806,13 +3115,13 @@ impl<'s> Recognizer<'s, '_> {
         let Some(b) = self.apis.iter().rev().find(|b| b.local == name) else {
             return;
         };
-        let (module, member) = (b.module.clone(), b.member.clone());
+        let (local, module, member) = (b.local, b.module.clone(), b.member.clone());
         let (chain, lp) = self.member_chain(0);
         if self.ts.peek(lp).kind != TokKind::LParen {
             return;
         }
         let b = ApiBinding {
-            local: name,
+            local,
             module,
             member,
             depth: 0,
@@ -2965,9 +3274,13 @@ impl<'s> Recognizer<'s, '_> {
                 Cow::Borrowed(v)
             };
             let span = Span::from_usize(base + v_start - 1, base + i);
-            self.ex.refs.push(
+            self.push_ref(
                 RawRef::new(RefKind::Import, Specifier::Literal(spec), span)
                     .with_flags(RefFlags::TYPE_ONLY),
+                RefSpans {
+                    statement: t.span(),
+                    specifier: span,
+                },
             );
             return;
         }
@@ -2980,7 +3293,12 @@ struct Site {
     kind: RefKind,
     rule: BaseRule,
     span: Span,
+    /// The whole call or expression for the shared import model.
+    statement_span: Span,
     arg_span: Span,
+    /// The specifier literal or argument expression for the shared import
+    /// model.
+    specifier_span: Span,
     flags: RefFlags,
     /// The site is a call of `require` itself (`require(x)`,
     /// `module.require(x)`), which loads what `x` names.
@@ -3121,19 +3439,61 @@ fn merge_specs(specs: Vec<Value>) -> Specifier<'static> {
     Specifier::Alternatives(flat.iter().map(Value::to_specifier).collect())
 }
 
-/// The wildcard reasons of a specifier.
+/// Joins wildcard reasons without allocating an unbounded string. Nested
+/// alternatives are already capped by the collector's byte budget.
+fn bounded_reason_list(reasons: &[String]) -> String {
+    const LIMIT: usize = 512;
+    let mut out = String::new();
+    let mut bytes = 0usize;
+    for (i, r) in reasons.iter().enumerate() {
+        let add = r.len().saturating_add(if i == 0 { 0 } else { 2 });
+        if bytes.saturating_add(add) > LIMIT {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str("...");
+            break;
+        }
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(r);
+        bytes += add;
+    }
+    out
+}
+
+/// The wildcard reasons of a specifier. Stops once reason bytes, including
+/// nested alternatives, exceed the budget.
 fn spec_reasons(spec: &Specifier<'_>, out: &mut Vec<String>) {
-    match spec {
-        Specifier::Pattern(parts) => {
-            for p in parts {
-                if let turborepo_trace_core::Part::Wild { reason } = p {
-                    out.push(reason.to_string());
+    const LIMIT: usize = 4_096;
+    fn rec(spec: &Specifier<'_>, out: &mut Vec<String>, bytes: &mut usize) {
+        if *bytes > LIMIT {
+            return;
+        }
+        match spec {
+            Specifier::Pattern(parts) => {
+                for p in parts {
+                    if let turborepo_trace_core::Part::Wild { reason } = p {
+                        *bytes = bytes.saturating_add(reason.len());
+                        if *bytes > LIMIT {
+                            return;
+                        }
+                        out.push(reason.to_string());
+                    }
                 }
             }
+            Specifier::Alternatives(alts) => {
+                for a in alts {
+                    *bytes = bytes.saturating_add(1);
+                    rec(a, out, bytes);
+                }
+            }
+            Specifier::Literal(_) | Specifier::Unknown => {}
         }
-        Specifier::Alternatives(alts) => alts.iter().for_each(|a| spec_reasons(a, out)),
-        Specifier::Literal(_) | Specifier::Unknown => {}
     }
+    let mut bytes = 0;
+    rec(spec, out, &mut bytes);
 }
 
 /// `v` with the origin marks removed from its wildcard reasons.

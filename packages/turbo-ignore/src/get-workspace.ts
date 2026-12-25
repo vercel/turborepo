@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { PackageJson } from "@turbo/utils";
+import type { PackageJson } from "@turbo/utils/types";
 import { error, info } from "./logger";
 import type { TurboIgnoreOptions } from "./types";
 

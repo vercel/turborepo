@@ -359,7 +359,10 @@ fn checks_catch_a_broken_recognizer() {
 
 recognizer_fixture!(
     fixture_macro_inline,
-    "fixtures/tasks/recognizers/ts",
+    concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../turborepo-trace-testkit/fixtures/tasks/recognizers/ts"
+    ),
     [
         "tsc -p tsconfig.json",
         "npx tsc --noEmit && echo done",

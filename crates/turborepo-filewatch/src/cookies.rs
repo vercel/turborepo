@@ -114,7 +114,7 @@ impl<T> Ord for CookiedRequest<T> {
 
 /// CookieWatcher is used by downstream filewatching-backed services to
 /// know when it is safe to handle a particular request.
-pub(crate) struct CookieWatcher<T> {
+pub struct CookieWatcher<T> {
     // Where we expect to find the cookie files, usually `<repo_root>/.turbo/cookies`
     cookie_root: AbsoluteSystemPathBuf,
     // We don't necessarily get requests in serial-order, but we want to keep them
@@ -124,7 +124,7 @@ pub(crate) struct CookieWatcher<T> {
 }
 
 impl<T> CookieWatcher<T> {
-    pub(crate) fn new(cookie_root: AbsoluteSystemPathBuf) -> Self {
+    pub fn new(cookie_root: AbsoluteSystemPathBuf) -> Self {
         Self {
             cookie_root,
             pending_requests: BinaryHeap::new(),
@@ -132,13 +132,13 @@ impl<T> CookieWatcher<T> {
         }
     }
 
-    pub(crate) fn root(&self) -> &AbsoluteSystemPath {
+    pub fn root(&self) -> &AbsoluteSystemPath {
         &self.cookie_root
     }
 
     /// Check if this request can be handled immediately. If so, return it. If
     /// not, queue it
-    pub(crate) fn check_request(&mut self, cookied_request: CookiedRequest<T>) -> Option<T> {
+    pub fn check_request(&mut self, cookied_request: CookiedRequest<T>) -> Option<T> {
         if cookied_request.serial <= self.latest {
             // We've already seen the cookie for this request, handle it now
             Some(cookied_request.request)
@@ -153,7 +153,7 @@ impl<T> CookieWatcher<T> {
     /// The returned vector might be empty if this was a cookie file but we
     /// don't have any requests that are ready to be handled. None is
     /// returned if this is not a cookie file being created.
-    pub(crate) fn pop_ready_requests(
+    pub fn pop_ready_requests(
         &mut self,
         event_kind: EventKind,
         path: &AbsoluteSystemPath,
@@ -229,7 +229,7 @@ impl CookieWriter {
         }
     }
 
-    pub(crate) fn root(&self) -> &AbsoluteSystemPath {
+    pub fn root(&self) -> &AbsoluteSystemPath {
         &self.cookie_root
     }
 
@@ -237,10 +237,7 @@ impl CookieWriter {
     /// `watch_for_cookie_file_requests` task. Waits on a response from the
     /// task, and returns a `CookiedRequest` with the expected serial
     /// number.
-    pub(crate) async fn cookie_request<T>(
-        &self,
-        request: T,
-    ) -> Result<CookiedRequest<T>, CookieError> {
+    pub async fn cookie_request<T>(&self, request: T) -> Result<CookiedRequest<T>, CookieError> {
         // we need to write the cookie from a single task so as to serialize them
         tokio::time::timeout(self.timeout, self.cookie_request_inner(request, None)).await?
     }
@@ -248,7 +245,7 @@ impl CookieWriter {
     /// Internal services may want to wait for the cookie
     /// system to be set up, before issuing a timeout for the
     /// cookie request.
-    pub(crate) async fn initialized_cookie_request<T>(
+    pub async fn initialized_cookie_request<T>(
         &self,
         request: T,
     ) -> Result<CookiedRequest<T>, CookieError> {
@@ -413,7 +410,7 @@ impl<T, U: CookieReady + Clone> CookiedOptionalWatch<T, U> {
         Ok(SomeRef(self.value.borrow()))
     }
 
-    pub(crate) fn watch(&self) -> watch::Receiver<Option<T>> {
+    pub fn watch(&self) -> watch::Receiver<Option<T>> {
         self.value.clone()
     }
 }

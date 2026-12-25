@@ -7,7 +7,10 @@ use turbopath::{
 
 use super::PackageName;
 use crate::{
-    knowledge::RepositoryKnowledge, package_json::PackageJson, package_manager::pnpm::PnpmCatalogs,
+    knowledge::RepositoryKnowledge,
+    package_json::{DependencyKind, PackageJson},
+    package_manager::pnpm::PnpmCatalogs,
+    relationships::{Relationship, RelationshipTarget},
 };
 
 /// Reverse index from package path to package name, built once and shared
@@ -20,7 +23,7 @@ pub struct WorkspacePathIndex<'a>(HashMap<&'a AnchoredSystemPath, PackageName>);
 
 impl<'a> WorkspacePathIndex<'a> {
     /// Builds the production index from authoritative package definitions
-    /// rather than transient descriptors or contributor identity.
+    /// rather than contributor identity.
     pub(crate) fn from_knowledge(knowledge: &'a RepositoryKnowledge) -> Self {
         Self::from_directories(
             knowledge
@@ -36,35 +39,43 @@ impl<'a> WorkspacePathIndex<'a> {
     ) -> Self {
         Self(directories.into_iter().collect())
     }
+
+    pub(crate) fn get(&self, path: &AnchoredSystemPath) -> Option<&PackageName> {
+        self.0.get(path)
+    }
 }
 
-/// Reverse index from package name to its entry in the workspaces map, built
-/// once and shared across all `DependencySplitter` instances so alias
-/// dependency lookups borrow the entry instead of allocating an owned
-/// `PackageName` for every query.
+/// Reverse index from a package's manifest name to its identity and manifest,
+/// built once and shared across all `DependencySplitter` instances.
 ///
 /// The root sentinel is excluded: its `//` key is an internal encoding detail,
 /// not a name that a dependency specifier can target.
-pub struct WorkspaceNameIndex<'a>(HashMap<&'a str, (&'a PackageName, &'a PackageJson)>);
+pub struct WorkspaceNameIndex<'a>(HashMap<&'a str, (PackageName, Option<&'a PackageJson>)>);
 
 impl<'a> WorkspaceNameIndex<'a> {
     /// Native package names must not capture npm dependencies with the same
     /// name. Like the path index, only authored package.json scopes participate
-    /// in JavaScript dependency resolution.
+    /// in JavaScript dependency resolution, and the scope's membership comes
+    /// from repository knowledge. A scope whose manifest is not on hand has no
+    /// declared version, which is not the same thing as not being a workspace.
     pub(crate) fn from_knowledge(
-        knowledge: &RepositoryKnowledge,
-        workspaces: &'a HashMap<PackageName, PackageJson>,
+        knowledge: &'a RepositoryKnowledge,
+        manifests: &'a HashMap<PackageName, PackageJson>,
     ) -> Self {
-        Self::from_entries(
+        Self(
             knowledge
                 .package_json_packages()
-                .filter_map(|(identity, _)| workspaces.get_key_value(&PackageName::from(identity))),
+                .filter(|(identity, _)| *identity != "//")
+                .map(|(identity, _)| {
+                    let name = PackageName::from(identity);
+                    let manifest = manifests.get(&name);
+                    (knowledge.manifest_name(identity), (name, manifest))
+                })
+                .collect(),
         )
     }
 
-    /// For callers whose manifests are already restricted to package.json, or
-    /// custom contributors using legacy non-package.json descriptor
-    /// classification.
+    /// For callers whose manifests are already restricted to package.json.
     pub(crate) fn from_workspaces(workspaces: &'a HashMap<PackageName, PackageJson>) -> Self {
         Self::from_entries(workspaces.iter())
     }
@@ -73,7 +84,9 @@ impl<'a> WorkspaceNameIndex<'a> {
         Self(
             entries
                 .filter_map(|(name, package_json)| match name {
-                    PackageName::Other(_) => Some((name.as_str(), (name, package_json))),
+                    PackageName::Other(_) => {
+                        Some((name.as_str(), (name.clone(), Some(package_json))))
+                    }
                     PackageName::Root => None,
                 })
                 .collect(),
@@ -112,7 +125,7 @@ impl<'a> DependencySplitter<'a> {
         }
     }
 
-    pub fn is_internal(&self, name: &str, version: &str) -> Option<&'a PackageName> {
+    pub fn is_internal(&self, name: &str, version: &str) -> Option<&PackageName> {
         // Resolve catalog: specifiers to their actual version strings
         let resolved;
         let version = if version.starts_with("catalog:") {
@@ -133,11 +146,13 @@ impl<'a> DependencySplitter<'a> {
         }
         let workspace_specifier = WorkspacePackageSpecifier::new(version)
             .unwrap_or(WorkspacePackageSpecifier::Alias(name));
-        let (workspace_name, info) = self.find_package(workspace_specifier)?;
+        let (workspace_name, manifest) = self.find_package(workspace_specifier)?;
         let is_internal = DependencyVersion::new(version).matches_workspace_package(
             // This is the current Go behavior, in the future we might not want to paper over a
             // missing version
-            info.version.as_deref().unwrap_or_default(),
+            manifest
+                .and_then(|manifest| manifest.version.as_deref())
+                .unwrap_or_default(),
             self.workspace_dir,
             self.repo_root,
         );
@@ -152,11 +167,11 @@ impl<'a> DependencySplitter<'a> {
     fn find_package(
         &self,
         specifier: WorkspacePackageSpecifier,
-    ) -> Option<(&'a PackageName, &'a PackageJson)> {
+    ) -> Option<(&PackageName, Option<&'a PackageJson>)> {
         match specifier {
             WorkspacePackageSpecifier::Alias(name) => {
-                let (package_name, info) = *self.name_index.0.get(name)?;
-                Some((package_name, info))
+                let (package_name, manifest) = self.name_index.0.get(name)?;
+                Some((package_name, *manifest))
             }
             WorkspacePackageSpecifier::Path(path) => {
                 let package_path = self.workspace_dir.join_unix_path(path);
@@ -176,13 +191,154 @@ impl<'a> DependencySplitter<'a> {
         }
     }
 
-    fn workspace(&self, path: &AnchoredSystemPath) -> Option<(&'a PackageName, &'a PackageJson)> {
+    fn workspace(
+        &self,
+        path: &AnchoredSystemPath,
+    ) -> Option<(&PackageName, Option<&'a PackageJson>)> {
+        // Membership comes from repository knowledge; the manifest only
+        // supplies the declared version.
         let name = self.path_index.0.get(path)?;
-        // `get_key_value` borrows the workspace's own key, so the returned
-        // name lives as long as the workspaces map instead of the local
-        // lookup key cloned from the path index.
-        let (name, info) = self.workspaces.get_key_value(name)?;
-        Some((name, info))
+        Some((name, self.workspaces.get(name)))
+    }
+}
+
+/// Classifies one manifest's declared dependencies against the repository's
+/// JavaScript workspaces.
+///
+/// This is the single rule that turns a `package.json` dependency declaration
+/// into an internal relationship or an unresolved external one. The JavaScript
+/// contributor calls it for every manifest it discovers, and the package graph
+/// builder calls it for the root manifest it owns.
+pub(crate) struct ManifestRelationshipClassifier<'a> {
+    repo_root: &'a AbsoluteSystemPath,
+    workspaces: &'a HashMap<PackageName, PackageJson>,
+    path_index: &'a WorkspacePathIndex<'a>,
+    name_index: &'a WorkspaceNameIndex<'a>,
+    link_workspace_packages: bool,
+    catalogs: Option<&'a PnpmCatalogs>,
+}
+
+impl<'a> ManifestRelationshipClassifier<'a> {
+    pub(crate) fn new(
+        repo_root: &'a AbsoluteSystemPath,
+        workspaces: &'a HashMap<PackageName, PackageJson>,
+        path_index: &'a WorkspacePathIndex<'a>,
+        name_index: &'a WorkspaceNameIndex<'a>,
+        link_workspace_packages: bool,
+        catalogs: Option<&'a PnpmCatalogs>,
+    ) -> Self {
+        Self {
+            repo_root,
+            workspaces,
+            path_index,
+            name_index,
+            link_workspace_packages,
+            catalogs,
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "package.json paths have a parent directory"
+    )]
+    pub(crate) fn classify<'b, I>(
+        &self,
+        manifest_path: &AnchoredSystemPath,
+        dependencies: I,
+    ) -> Vec<Relationship>
+    where
+        I: IntoIterator<Item = (&'b String, &'b String, DependencyKind)>,
+    {
+        let resolved_manifest_path = self.repo_root.resolve(manifest_path);
+        let workspace_dir = resolved_manifest_path
+            .parent()
+            .expect("package.json path should have parent");
+        let dependencies = dependencies.into_iter();
+        let mut relationships = Vec::with_capacity(dependencies.size_hint().0);
+        let splitter = DependencySplitter::new(
+            self.repo_root,
+            workspace_dir,
+            self.workspaces,
+            self.link_workspace_packages,
+            self.path_index,
+            self.name_index,
+            self.catalogs,
+        );
+        for (name, version, kind) in dependencies {
+            let target = splitter.is_internal(name, version).map_or_else(
+                || RelationshipTarget::UnresolvedExternal {
+                    name: name.clone(),
+                    specifier: version.clone(),
+                },
+                |workspace| RelationshipTarget::Internal(workspace.as_str().to_string()),
+            );
+            relationships.push(Relationship::new(name, kind, target));
+        }
+        relationships
+    }
+}
+
+/// Below this many manifests, dependency classification runs on the calling
+/// thread instead of the rayon pool.
+const PARALLEL_CLASSIFICATION_MIN_MANIFESTS: usize = 32;
+
+/// Classifies each manifest's declared dependencies against the repository's
+/// JavaScript workspaces.
+///
+/// The workspace set is the root package, when present, plus every named
+/// `package.json` manifest outside the repository root. A manifest at the
+/// repository root is the root package, so it never enters the indexes under
+/// its own name: a dependency that shares the root package's name stays
+/// external. The result aligns with `manifests`.
+pub(crate) fn classify_manifests(
+    repo_root: &AbsoluteSystemPath,
+    manifests: &[(&AnchoredSystemPath, &PackageJson)],
+    root_package_json: Option<&PackageJson>,
+    link_workspace_packages: bool,
+    catalogs: Option<&PnpmCatalogs>,
+) -> Vec<Vec<Relationship>> {
+    let mut workspaces = HashMap::with_capacity(manifests.len());
+    let mut directories = Vec::with_capacity(manifests.len());
+    for (manifest_path, package_json) in manifests {
+        let Some(directory) = manifest_path.parent() else {
+            continue;
+        };
+        if directory.as_str().is_empty() && root_package_json.is_some() {
+            continue;
+        }
+        let Some(name) = package_json.name.as_ref().map(|name| name.as_inner()) else {
+            continue;
+        };
+        let package_name = PackageName::from(name.clone());
+        directories.push((directory.to_owned(), package_name.clone()));
+        workspaces.insert(package_name, (*package_json).clone());
+    }
+    if let Some(root_package_json) = root_package_json {
+        directories.push((AnchoredSystemPathBuf::default(), PackageName::Root));
+        workspaces.insert(PackageName::Root, root_package_json.clone());
+    }
+    let path_index = WorkspacePathIndex::from_directories(
+        directories
+            .iter()
+            .map(|(directory, name)| (directory.as_ref(), name.clone())),
+    );
+    let name_index = WorkspaceNameIndex::from_workspaces(&workspaces);
+    let classifier = ManifestRelationshipClassifier::new(
+        repo_root,
+        &workspaces,
+        &path_index,
+        &name_index,
+        link_workspace_packages,
+        catalogs,
+    );
+    let classify = |(manifest_path, package_json): &(&AnchoredSystemPath, &PackageJson)| {
+        classifier.classify(manifest_path, package_json.dependencies_with_kind())
+    };
+    if manifests.len() < PARALLEL_CLASSIFICATION_MIN_MANIFESTS {
+        manifests.iter().map(classify).collect()
+    } else {
+        use rayon::prelude::*;
+        manifests.par_iter().map(classify).collect()
     }
 }
 
@@ -328,6 +484,7 @@ impl fmt::Display for DependencyVersion<'_> {
 mod test {
     use test_case::test_case;
     use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_errors::Spanned;
 
     use super::*;
     use crate::{
@@ -376,6 +533,8 @@ mod test {
                     definition_path: root.join_components(&["apps", "web", "package.json"]),
                     toolchain: custom.clone(),
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty()
+                        .with_package_json_scope(),
                 },
                 PackageScopeObservation {
                     identity: Some("rust".to_string()),
@@ -383,6 +542,7 @@ mod test {
                     definition_path: root.join_components(&["crates", "rust", "Cargo.toml"]),
                     toolchain: ToolchainId::JAVASCRIPT,
                     scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
                 },
             ],
             &[
@@ -503,6 +663,130 @@ mod test {
         );
     }
 
+    #[test]
+    fn workspace_membership_comes_from_knowledge_not_from_an_available_manifest() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let knowledge = RepositoryKnowledge::build(
+            &root,
+            Some(None),
+            &[
+                PackageScopeObservation {
+                    identity: Some("web".to_string()),
+                    name_source: None,
+                    definition_path: root.join_components(&["apps", "web", "package.json"]),
+                    toolchain: ToolchainId::JAVASCRIPT,
+                    scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::javascript(),
+                },
+                PackageScopeObservation {
+                    identity: Some("native".to_string()),
+                    name_source: None,
+                    definition_path: root.join_components(&["apps", "native", "Cargo.toml"]),
+                    toolchain: ToolchainId::JAVASCRIPT,
+                    scope_kind: ScopeKind::Package,
+                    task_contract: crate::task_contracts::ScopeTaskContract::empty(),
+                },
+            ],
+            &[WorkspaceRootObservation::new(
+                WorkspaceRoot::new("javascript", root.clone()),
+                ToolchainId::JAVASCRIPT,
+            )],
+        )
+        .unwrap();
+        let pkg_dir = root.join_components(&["apps", "web"]);
+        let path_index = WorkspacePathIndex::from_knowledge(&knowledge);
+
+        // A package.json scope resolves as a workspace target even when the
+        // manifest that carries its version is not on hand.
+        let without_manifest = HashMap::new();
+        let name_index = WorkspaceNameIndex::from_knowledge(&knowledge, &without_manifest);
+        let splitter = DependencySplitter::new(
+            &root,
+            &pkg_dir,
+            &without_manifest,
+            true,
+            &path_index,
+            &name_index,
+            None,
+        );
+        assert_eq!(
+            splitter.is_internal("web", "workspace:*"),
+            Some(&PackageName::from("web"))
+        );
+        assert_eq!(
+            splitter.is_internal("web", "^1.0.0"),
+            None,
+            "a workspace with no declared version cannot satisfy a version range"
+        );
+        assert_eq!(
+            splitter.is_internal("native", "workspace:*"),
+            None,
+            "a non-package.json scope is never a JavaScript workspace target"
+        );
+
+        // The manifest supplies the version the specifier is matched against.
+        let with_manifest = HashMap::from([(
+            PackageName::from("web"),
+            PackageJson {
+                version: Some("1.2.3".to_string()),
+                ..Default::default()
+            },
+        )]);
+        let name_index = WorkspaceNameIndex::from_knowledge(&knowledge, &with_manifest);
+        let splitter = DependencySplitter::new(
+            &root,
+            &pkg_dir,
+            &with_manifest,
+            true,
+            &path_index,
+            &name_index,
+            None,
+        );
+        assert_eq!(
+            splitter.is_internal("web", "^1.0.0"),
+            Some(&PackageName::from("web"))
+        );
+        assert_eq!(splitter.is_internal("web", "^2.0.0"), None);
+    }
+
+    #[test]
+    fn root_manifest_name_never_resolves_as_a_workspace_target() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let root_json = PackageJson {
+            name: Some(Spanned::new("root".to_string())),
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        };
+        let app_json = PackageJson {
+            name: Some(Spanned::new("app".to_string())),
+            dependencies: Some(
+                [("root".to_string(), "^1.0.0".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let root_path = AnchoredSystemPath::new("package.json").unwrap();
+        let app_path = AnchoredSystemPath::new("packages/app/package.json").unwrap();
+        let manifests = [(root_path, &root_json), (app_path, &app_json)];
+
+        let classified = classify_manifests(&root, &manifests, Some(&root_json), true, None);
+
+        assert_eq!(
+            classified[1],
+            vec![Relationship::new(
+                "root",
+                DependencyKind::Production,
+                RelationshipTarget::UnresolvedExternal {
+                    name: "root".to_string(),
+                    specifier: "^1.0.0".to_string(),
+                },
+            )]
+        );
+    }
+
     #[test_case("npm:buffer@6.0.3", true ; "npm alias unscoped")]
     #[test_case("npm:@scope/pkg@^1.0.0", true ; "npm alias scoped")]
     #[test_case("npm:^1.2.3", false ; "npm range")]
@@ -546,6 +830,7 @@ mod test {
                     )
                 })
                 .collect(),
+            alias_default_name: true,
         }
     }
 

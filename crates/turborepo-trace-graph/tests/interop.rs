@@ -226,6 +226,16 @@ fn json_errors() {
         e.contains("refers to package 0, but there are 0 packages"),
         "{e}"
     );
+    // A record's loading file is a file index too: a bound would index it.
+    let e = msg(
+        r#"{"schema": "turbotrace-graph", "version": 1, "packages": [{"name":"a","version":"workspace"}],
+            "files": [{"path": "a.js", "package": 0}],
+            "uncertainties": [{"file": 0, "kind": "computed_specifier", "loading_file": 1}]}"#,
+    );
+    assert!(
+        e.contains("uncertainty loading file refers to file 1, but there are 1 files"),
+        "{e}"
+    );
     assert!(matches!(
         MemGraph::from_json_str("{"),
         Err(JsonError::Syntax(_))
@@ -256,4 +266,38 @@ fn ndjson_lines_match_json_records() {
     assert_eq!(lines[4]["from"], 0);
     assert_eq!(lines[4]["to"], 1);
     assert_eq!(lines[5]["path"], "src/x.ts");
+}
+
+#[test]
+fn edge_request_survives_json_and_ndjson_round_trip() {
+    let mut b = turborepo_trace_graph::MemGraph::builder();
+    let a = b.file("src/a.ts");
+    let stub = b.file("stubs/one.ts");
+    b.add_edge(
+        a,
+        turborepo_trace_graph::EdgeSpec::new(Some(stub), turborepo_trace_graph::RefKind::Require)
+            .specifier("vitest:resolve.alias foo -> bar -> stubs/one.ts")
+            .request("foo -> bar"),
+    );
+    let g = b.build().unwrap();
+    let json = g.to_json_string();
+    let g2 = MemGraph::from_json_str(&json).unwrap();
+    assert_eq!(g2.to_json_string(), json);
+    let edges: Vec<_> = g2.out_edges(a).collect();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(
+        edges[0].specifier,
+        Some("vitest:resolve.alias foo -> bar -> stubs/one.ts")
+    );
+    assert_eq!(edges[0].request, Some("foo -> bar"));
+
+    let mut nd = Vec::new();
+    turborepo_trace_graph::json::write_ndjson(&g, None, &mut nd).unwrap();
+    let text = String::from_utf8(nd).unwrap();
+    let edge_line: serde_json::Value = text
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|v| v["type"] == "edge")
+        .unwrap();
+    assert_eq!(edge_line["request"], "foo -> bar");
 }

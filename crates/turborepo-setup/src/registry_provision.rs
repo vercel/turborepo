@@ -15,9 +15,12 @@ use turborepo_archive::{ExtractedArtifact, Layout};
 use turborepo_download::{
     ApprovedOrigin, DownloadClient, ExpectedSha256, ExpectedSha512, Limits, VerifiedArtifact,
 };
-use turborepo_tool_install::{Export, Launch, LaunchArg, SetupSession, Staging, Tool, TreeRef};
+use turborepo_tool_install::{
+    Export, Launch, LaunchArg, LaunchProgram, SetupSession, Staging, Tool, TreeRef,
+};
 
 use crate::{
+    host_tools::HostToolRecord,
     lock::{self, ArtifactDigest, Format, Installation, Lock, Platform},
     mirror::Mirror,
     node_discovery::UniqueJson,
@@ -535,6 +538,14 @@ fn extract_package(
     Ok((tree, package))
 }
 
+/// How a JS package manager (pnpm, npm, yarn) binds to Node: either a managed
+/// `NodePlan` inside `TURBO_TOOL_STORE` or a validated host-provided `node`.
+#[derive(Clone, Copy)]
+pub enum NodeBinding<'a> {
+    Managed(&'a NodePlan),
+    Host(&'a HostToolRecord),
+}
+
 pub(crate) struct RegistryPlan {
     tool: Tool,
     node: Tool,
@@ -550,31 +561,31 @@ impl RegistryPlan {
     /// Validate every applicable authored pin before storage or transport, and
     /// bind the effective strong pin into the inventory's reuse identity.
     /// The lock cannot prove bundle pins, so preparation checks verified bytes.
-    pub(crate) fn from_declaration(
+    pub(crate) fn from_declaration_with_node(
         lock: &Lock,
         platform: Platform,
-        node: &NodePlan,
+        node: NodeBinding<'_>,
         declaration: &crate::package_manager::Declaration,
         manager: Manager,
     ) -> Result<Self, Error> {
         if declaration.manager != manager {
             return Err(Error::InvalidLock);
         }
-        let plan = Self::from_lock(lock, platform, node, None, manager)?;
+        let plan = Self::from_lock_with_node(lock, platform, node, None, manager)?;
         let version = semver::Version::parse(&plan.tool.version).map_err(|_| Error::InvalidLock)?;
         let authored = if plan.bundled {
             declaration.preflight_integrity(&version)?
         } else {
             declaration.locked_integrity(&version, &plan.tool.artifact_sha256)?
         };
-        Self::from_lock(lock, platform, node, authored.as_ref(), manager)
+        Self::from_lock_with_node(lock, platform, node, authored.as_ref(), manager)
     }
 
     /// Bind Node and authored integrity; retain locked archive SHA-256.
-    pub(crate) fn from_lock(
+    pub(crate) fn from_lock_with_node(
         lock: &Lock,
         platform: Platform,
-        node: &NodePlan,
+        node: NodeBinding<'_>,
         authored: Option<&CorepackIntegrity>,
         manager: Manager,
     ) -> Result<Self, Error> {
@@ -590,10 +601,35 @@ impl RegistryPlan {
         if !qualified {
             return Err(Error::UnsupportedTarget);
         }
-        let selected_node = NodePlan::from_lock(lock, platform).map_err(|_| Error::NodeBinding)?;
-        if node.inventory_tool() != selected_node.inventory_tool() {
-            return Err(Error::NodeBinding);
-        }
+        let (node, node_program) = match node {
+            NodeBinding::Managed(node) => {
+                let selected_node =
+                    NodePlan::from_lock(lock, platform).map_err(|_| Error::NodeBinding)?;
+                if node.inventory_tool() != selected_node.inventory_tool() {
+                    return Err(Error::NodeBinding);
+                }
+                let node_tool = node.inventory_tool().clone();
+                let Some(Export::File(node_binary)) = node_tool.executables.get("node") else {
+                    return Err(Error::NodeBinding);
+                };
+                let program = LaunchProgram::Tree(TreeRef::new("node", node_binary.clone()));
+                (node_tool, program)
+            }
+            NodeBinding::Host(host_node) => {
+                let locked_node = lock.tools().get("node").ok_or(Error::NodeBinding)?;
+                if locked_node.adapter != "node" {
+                    return Err(Error::NodeBinding);
+                }
+                let node_tool = host_node
+                    .inventory_tool("node", platform)
+                    .map_err(|_| Error::NodeBinding)?;
+                let host = host_node
+                    .executable_str()
+                    .ok_or(Error::NodeBinding)?
+                    .to_owned();
+                (node_tool, LaunchProgram::Host { host })
+            }
+        };
         let package = lock.tools().get(id).ok_or(Error::InvalidLock)?;
         if package.adapter != id || !package.options.is_empty() {
             return Err(Error::InvalidLock);
@@ -610,10 +646,6 @@ impl RegistryPlan {
         let (artifact, native) = (artifact.clone(), native.cloned());
         let package_sha256 = artifact.sha256_or(Error::InvalidLock)?;
         ExpectedSha256::from_hex(package_sha256)?;
-        let node = node.inventory_tool().clone();
-        let Some(Export::File(node_binary)) = node.executables.get("node") else {
-            return Err(Error::NodeBinding);
-        };
         // JavaScript entry points run on the selected Node by path. Native pnpm
         // runs from its own tree, never a bin link, so it still finds `dist/`
         // beside its image (`pnpx`/`pnx` as `pnpm dlx`, like pnpm's own Unix
@@ -624,7 +656,7 @@ impl RegistryPlan {
                 .iter()
                 .map(|(name, entry)| {
                     let launch = Launch {
-                        program: TreeRef::new("node", node_binary.clone()),
+                        program: node_program.clone(),
                         args: vec![LaunchArg::Tree(TreeRef::new(id, entry.clone()))],
                         dyld_fallback: None,
                     };
@@ -639,7 +671,7 @@ impl RegistryPlan {
                         "pnpx" | "pnx" => vec![LaunchArg::Word("dlx".into())],
                         _ => Vec::new(),
                     };
-                    let program = TreeRef::new(id, NATIVE_BINARY);
+                    let program = LaunchProgram::Tree(TreeRef::new(id, NATIVE_BINARY));
                     let launch = Launch {
                         program,
                         args,
@@ -857,16 +889,25 @@ impl PnpmPlan {
         node: &NodePlan,
         declaration: &crate::package_manager::Declaration,
     ) -> Result<Self, Error> {
+        Self::from_declaration_with_node(lock, platform, NodeBinding::Managed(node), declaration)
+    }
+
+    pub fn from_declaration_with_node(
+        lock: &Lock,
+        platform: Platform,
+        node: NodeBinding<'_>,
+        declaration: &crate::package_manager::Declaration,
+    ) -> Result<Self, Error> {
         if declaration.manager != Manager::Pnpm {
             return Err(Error::InvalidLock);
         }
-        let plan = Self::from_lock(lock, platform, node, None)?;
+        let plan = Self::from_lock_with_node(lock, platform, node, None)?;
         let version = semver::Version::parse(&plan.inventory_tool().version)
             .map_err(|_| Error::InvalidLock)?;
         // Authored pins describe the `pnpm` package Corepack would download.
         let package_sha256 = plan.0.artifact.sha256_or(Error::InvalidLock)?;
         let authored = declaration.locked_integrity(&version, package_sha256)?;
-        Self::from_lock(lock, platform, node, authored.as_ref())
+        Self::from_lock_with_node(lock, platform, node, authored.as_ref())
     }
 
     pub fn from_lock(
@@ -875,7 +916,16 @@ impl PnpmPlan {
         node: &NodePlan,
         authored: Option<&CorepackIntegrity>,
     ) -> Result<Self, Error> {
-        RegistryPlan::from_lock(lock, platform, node, authored, Manager::Pnpm).map(Self)
+        Self::from_lock_with_node(lock, platform, NodeBinding::Managed(node), authored)
+    }
+
+    pub fn from_lock_with_node(
+        lock: &Lock,
+        platform: Platform,
+        node: NodeBinding<'_>,
+        authored: Option<&CorepackIntegrity>,
+    ) -> Result<Self, Error> {
+        RegistryPlan::from_lock_with_node(lock, platform, node, authored, Manager::Pnpm).map(Self)
     }
 
     pub fn inventory_tool(&self) -> &Tool {

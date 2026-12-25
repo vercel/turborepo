@@ -80,7 +80,7 @@ struct ResolvedPackageManager {
     /// What the user declared and what we execute.
     identity: PackageManagerIdentity,
 
-    /// Always concrete: Npm | Pnpm | Pnpm6 | Pnpm9 | Yarn | Berry | Bun.
+    /// Always concrete: Npm | Pnpm | Pnpm6 | Pnpm9 | Yarn | Berry | Bun | Vlt.
     /// Never Nub.
     lockfile_backend: LockfileBackend,
 }

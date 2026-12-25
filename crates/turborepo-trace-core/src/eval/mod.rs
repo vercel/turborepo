@@ -23,8 +23,14 @@ pub mod loader;
 pub mod path;
 mod value;
 
-pub use glob::{ExpandOptions, Expansion, Refusal, expand, expand_with, resolve_pattern};
-pub use value::{MAX_ALTERNATIVES, PatPart, Value};
+pub use glob::{
+    ExpandOptions, Expansion, MAX_GLOB_SUFFIX_BYTES, MAX_GLOB_SUFFIX_TOKS, Refusal, expand,
+    expand_with, resolve_pattern,
+};
+pub use value::{
+    EVAL_TOO_LARGE, MAX_ALTERNATIVES, MAX_EVAL_BYTES, MAX_KNOWN_STR, MAX_REASON_BYTES, PatPart,
+    Value,
+};
 
 #[doc(no_inline)]
 pub use crate::{DirCache, Specifier, Target, Uncertainty};

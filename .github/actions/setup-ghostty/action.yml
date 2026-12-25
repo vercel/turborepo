@@ -1,0 +1,21 @@
+name: "Setup Ghostty"
+description: "Install prebuilt libghostty-vt and expose it to Cargo"
+inputs:
+  target:
+    description: "Rust target triple. Defaults to the Rust host."
+    required: false
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install libghostty-vt
+      shell: bash
+      env:
+        RUST_TARGET: ${{ inputs.target }}
+      run: |
+        # Git Bash's tar can shadow Windows' ZIP-capable bsdtar.
+        if [[ "$RUNNER_OS" == "Windows" ]]; then
+          export PATH="$(cygpath -u "$SYSTEMROOT")/System32:$PATH"
+        fi
+        dir=$(node scripts/setup-ghostty.mjs "$RUST_TARGET")
+        echo "GHOSTTY_DIR=$dir" >> "$GITHUB_ENV"

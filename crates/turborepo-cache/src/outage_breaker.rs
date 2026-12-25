@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::CacheError;
+use crate::http;
 
 const FAILURE_THRESHOLD: u8 = 3;
 const COOLDOWN: Duration = Duration::from_secs(30);
@@ -56,10 +56,10 @@ impl OutageBreaker {
 }
 
 impl Permit<'_> {
-    pub(crate) fn finish(mut self, result: &Result<(), &CacheError>) {
+    pub(crate) fn finish(mut self, result: &Result<(), &http::Error>) {
         let mut state = self.breaker.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation == self.generation {
-            let failure = result.as_ref().err().is_some_and(|err| is_outage(err));
+            let failure = result.as_ref().err().is_some_and(|err| err.is_outage());
             if failure {
                 state.failures = state.failures.saturating_add(1);
                 if self.probe || state.failures >= FAILURE_THRESHOLD {
@@ -105,31 +105,15 @@ impl Drop for Permit<'_> {
     }
 }
 
-fn is_outage(error: &CacheError) -> bool {
-    use turborepo_api_client::Error;
-    match error {
-        CacheError::ConnectError | CacheError::TimeoutError(_) => true,
-        CacheError::ApiClientError(err, _) => match err.as_ref() {
-            Error::ReqwestError(err) => {
-                err.is_connect()
-                    || err.is_timeout()
-                    || err.status().is_some_and(|status| status.is_server_error())
-            }
-            Error::TooManyFailures(err) => err.is_connect() || err.is_timeout(),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::backtrace::Backtrace;
 
     use super::*;
+    use crate::http::Error;
 
-    fn outage() -> CacheError {
-        CacheError::ConnectError
+    fn outage() -> Error {
+        Error::Connect
     }
 
     fn trip(breaker: &OutageBreaker) {
@@ -164,9 +148,9 @@ mod tests {
     fn non_outages_do_not_trip_and_close_a_probe() {
         let breaker = OutageBreaker::default();
         let non_outages = [
-            CacheError::InvalidTag(Backtrace::capture()),
-            CacheError::ForbiddenRemoteCacheWrite,
-            CacheError::InvalidDuration(Backtrace::capture()),
+            Error::InvalidTag(Backtrace::capture()),
+            Error::ForbiddenRemoteCacheWrite,
+            Error::InvalidDuration(Backtrace::capture()),
         ];
         for error in &non_outages {
             for _ in 0..10 {
@@ -186,11 +170,11 @@ mod tests {
         breaker
             .enter()
             .unwrap()
-            .finish(&Err(&CacheError::TimeoutError("hash".into())));
+            .finish(&Err(&Error::Timeout("hash".into())));
         breaker
             .enter()
             .unwrap()
-            .finish(&Err(&CacheError::InvalidTag(Backtrace::capture())));
+            .finish(&Err(&Error::InvalidTag(Backtrace::capture())));
         assert!(breaker.enter().is_some());
         trip(&breaker);
         assert!(breaker.enter().is_none());

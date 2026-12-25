@@ -1,10 +1,10 @@
 use libghostty_vt::{
     RenderState, Terminal,
     error::Error as GhosttyInnerError,
-    fmt::{Format, Formatter, FormatterOptions},
-    screen::TrackedGridRef,
-    selection::{FormatOptions, Selection},
-    terminal::{Point, PointCoordinate, ScrollViewport},
+    fmt::{Format, Formatter},
+    grid_ref::TrackedGridRef,
+    point::{Coordinate, Point},
+    terminal::ScrollViewport,
 };
 
 use crate::{Error, Result};
@@ -14,13 +14,13 @@ const DEFAULT_CELL_HEIGHT_PX: u32 = 16;
 
 /// Virtual terminal parser backed by Ghostty's libghostty-vt.
 pub struct Parser {
-    pub terminal: Terminal<'static, 'static>,
+    pub terminal: Terminal<'static>,
     pub render_state: RenderState<'static>,
     selection_start: Option<(u16, u16)>,
     /// Last viewport selection endpoints, retained for introspection.
     selection_range: Option<(u16, u16, u16, u16)>,
-    selection_start_ref: Option<TrackedGridRef>,
-    selection_end_ref: Option<TrackedGridRef>,
+    selection_start_ref: Option<TrackedGridRef<'static>>,
+    selection_end_ref: Option<TrackedGridRef<'static>>,
     max_scrollback: usize,
 }
 
@@ -74,28 +74,27 @@ impl Parser {
             isize::try_from(magnitude)
                 .map_err(|_| Error::Ghostty(GhosttyInnerError::InvalidValue))?
         };
-        self.terminal.scroll_viewport(ScrollViewport::Delta(delta));
+        self.terminal
+            .scroll_viewport(ScrollViewport::Delta(delta))?;
         Ok(())
     }
 
     pub fn scroll_to_top(&mut self) -> Result<()> {
-        self.terminal.scroll_viewport(ScrollViewport::Top);
+        self.terminal.scroll_viewport(ScrollViewport::Top)?;
         Ok(())
     }
 
     pub fn scroll_to_bottom(&mut self) -> Result<()> {
-        self.terminal.scroll_viewport(ScrollViewport::Bottom);
+        self.terminal.scroll_viewport(ScrollViewport::Bottom)?;
         Ok(())
     }
 
     pub fn format_screen_vt(&self) -> Result<Vec<u8>> {
-        let mut formatter = Formatter::new(
-            &self.terminal,
-            FormatterOptions::new()
-                .with_format(Format::Vt)
-                .with_trim(true)
-                .with_cursor(false),
-        )?;
+        let mut formatter = Formatter::new(&self.terminal)?;
+        formatter
+            .set_format(Format::Vt)?
+            .set_trim(true)?
+            .set_extras(libghostty_vt::fmt::Extras::NONE)?;
         let bytes = formatter.format_alloc(None)?;
         Ok(bytes.to_vec())
     }
@@ -166,21 +165,20 @@ impl Parser {
             self.terminal.set_selection(None)?;
             return Ok(());
         };
-        let selection = Selection::new(start, end, false);
-        self.terminal.set_selection(Some(&selection))?;
+        let selection = self.terminal.select(start, end, false);
+        self.terminal.set_selection(Some(selection))?;
         Ok(())
     }
 
     pub fn selected_text(&mut self) -> Result<Option<String>> {
         self.refresh_selection()?;
-        let bytes = self.terminal.format_selection_alloc(
-            None,
-            FormatOptions::new()
-                .with_emit_format(Format::Plain)
-                .with_trim(true)
-                .with_unwrap(true),
-        )?;
-        Ok(bytes.map(|value| String::from_utf8_lossy(value.as_ref()).into_owned()))
+        let Some(selection) = self.terminal.selection()? else {
+            return Ok(None);
+        };
+        let mut formatter = Formatter::new(&self.terminal)?;
+        formatter.set_selection(Some(selection))?.set_unwrap(true)?;
+        let bytes = formatter.format_alloc(None)?;
+        Ok(Some(String::from_utf8_lossy(bytes.as_ref()).into_owned()))
     }
 
     pub fn has_selection(&self) -> bool {
@@ -233,7 +231,7 @@ impl Parser {
 }
 
 fn viewport_point(row: u16, col: u16) -> Point {
-    Point::Viewport(PointCoordinate {
+    Point::Viewport(Coordinate {
         x: col,
         y: u32::from(row),
     })
@@ -242,6 +240,16 @@ fn viewport_point(row: u16, col: u16) -> Point {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_screen_does_not_reprogram_the_users_palette() {
+        let mut parser = Parser::try_new(20, 80, 1000).expect("parser");
+        parser.process("build: \x1b[32mok\x1b[0m\r\n中文 café\r\n".as_bytes());
+        let screen = parser.format_screen_vt().expect("format screen");
+        let text = std::str::from_utf8(&screen).expect("UTF-8");
+        assert!(!text.contains("\x1b]4;"));
+        assert!(text.contains("中文 café"));
+    }
 
     #[test]
     fn bare_lf_is_normalized_by_caller_and_renders_on_new_line() {
@@ -336,7 +344,7 @@ mod selection_tests {
             .selected_text()
             .expect("selected text")
             .expect("selection");
-        assert!(text.starts_with("anchor"));
+        assert_eq!(text, "anchor\nnext\nnew");
     }
 
     #[test]

@@ -114,7 +114,7 @@ fn a_type_check_only_reads_its_project_and_its_declared_inputs() {
 /// inputs.
 #[test]
 fn tsc_emit_options_decide_what_is_only_read() {
-    use turborepo_trace_tasks::registry::{RecognizeCx, registry};
+    use turborepo_trace_tasks::registry::{Budget, RecognizeCx, registry};
 
     let root = fixture();
     let env = std::collections::BTreeMap::new();
@@ -127,6 +127,8 @@ fn tsc_emit_options_decide_what_is_only_read() {
             env: &env,
             task_name: None,
             scripts: &[],
+            depth: 0,
+            budget: &Budget::default(),
         };
         let mut spec = TaskSpec::default();
         for c in &parsed.commands {

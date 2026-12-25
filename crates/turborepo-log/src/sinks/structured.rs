@@ -249,7 +249,7 @@ impl WriterThread {
             && let Err(e) = file.write_batch(batch)
             && !self.first_file_error_logged
         {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "turbo: structured log file write failed ({} entries dropped): {e}",
                 batch.len()
             );
@@ -384,7 +384,7 @@ impl StructuredLogSinkBuilder {
     /// Build the sink. Returns `Err` if the file path is set but
     /// cannot be created.
     pub fn build(self) -> std::io::Result<StructuredLogSink> {
-        self.build_internal(Box::new(std::io::stdout()))
+        self.build_internal(Box::new(turborepo_stdio::stdout()))
     }
 
     /// Build the sink using a custom writer for terminal output

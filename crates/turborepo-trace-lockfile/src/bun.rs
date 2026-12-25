@@ -7,7 +7,7 @@
 //! for registry packages (shorter for workspace, git, file and tarball
 //! packages). Dependencies resolve like Node: the nearest enclosing path first.
 
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 use serde_json::Value;
 
@@ -18,7 +18,7 @@ use crate::{
         DepEdge, DepKind, Importer, LockedPackage, Lockfile, LockfileFormat, LockfileMeta,
         Platform, Target, normalize_importer_path,
     },
-    util::split_name_at,
+    util::{self, split_name_at},
 };
 
 const DEP_SECTIONS: [(&str, DepKind); 4] = [
@@ -30,22 +30,59 @@ const DEP_SECTIONS: [(&str, DepKind); 4] = [
 
 /// Splits a bun install path into package-name segments (`@a/b/c` → `["@a/b",
 /// "c"]`).
+fn segment_end(rest: &str) -> usize {
+    if rest.starts_with('@') {
+        match rest.find('/') {
+            Some(s) => rest[s + 1..].find('/').map_or(rest.len(), |e| s + 1 + e),
+            None => rest.len(),
+        }
+    } else {
+        rest.find('/').unwrap_or(rest.len())
+    }
+}
+
+#[cfg(test)]
 fn segments(key: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = key;
     while !rest.is_empty() {
-        let end = if rest.starts_with('@') {
-            match rest.find('/') {
-                Some(s) => rest[s + 1..].find('/').map_or(rest.len(), |e| s + 1 + e),
-                None => rest.len(),
-            }
-        } else {
-            rest.find('/').unwrap_or(rest.len())
-        };
+        let end = segment_end(rest);
         out.push(&rest[..end]);
         rest = rest.get(end + 1..).unwrap_or("");
     }
     out
+}
+
+fn segment_depth(key: &str) -> usize {
+    if key.is_empty() {
+        return 0;
+    }
+    let mut n = 0;
+    let mut rest = key;
+    while !rest.is_empty() {
+        n += 1;
+        let end = segment_end(rest);
+        if end >= rest.len() {
+            break;
+        }
+        rest = &rest[end + 1..];
+    }
+    n
+}
+
+/// Parent install key as a slice of `key`, or `""` for a single segment.
+fn parent_key(key: &str) -> &str {
+    let mut start = 0;
+    let mut i = 0;
+    while i < key.len() {
+        start = i;
+        let end = segment_end(&key[i..]);
+        if i + end >= key.len() {
+            break;
+        }
+        i += end + 1;
+    }
+    if start == 0 { "" } else { &key[..start - 1] }
 }
 
 fn str_list(v: Option<&Value>) -> Vec<String> {
@@ -92,6 +129,18 @@ pub fn parse(src: &str) -> Result<Lockfile> {
         .filter_map(|(path, w)| Some((path.as_str(), w.get("name")?.as_str()?)))
         .collect();
 
+    let mut child: HashMap<(&str, &str), &str> = HashMap::new();
+    for key in pkgs.keys() {
+        if segment_depth(key) > util::MAX_INSTALL_DEPTH {
+            return Err(Error::Syntax {
+                format: LockfileFormat::Bun,
+                line: 1,
+                message: "install key exceeds depth limit".into(),
+            });
+        }
+        let name = key[parent_key(key).len()..].trim_start_matches('/');
+        child.insert((parent_key(key), name), key.as_str());
+    }
     let target_of = |key: &str| -> Option<Target> {
         let entry = pkgs.get(key)?.as_array()?;
         let ident = entry.first()?.as_str()?;
@@ -101,21 +150,32 @@ pub fn parse(src: &str) -> Result<Lockfile> {
         }
         Some(Target::Package(key.to_string()))
     };
-    // Nearest enclosing install path first: `a/b` + `n` tries `a/b/n`, `a/n`, `n`.
-    let resolve = |from: &[&str], name: &str| -> Option<Target> {
-        for depth in (0..=from.len()).rev() {
-            let mut key = from[..depth].join("/");
-            if !key.is_empty() {
-                key.push('/');
+    let steps = Cell::new(0usize);
+    // Nearest enclosing install path first, via parent slices already in `key`.
+    let resolve = |from: &str, name: &str| -> Result<Option<Target>> {
+        let mut parent = from;
+        loop {
+            let n = steps.get() + 1;
+            if n > util::MAX_RESOLVE_STEPS {
+                return Err(Error::Syntax {
+                    format: LockfileFormat::Bun,
+                    line: 1,
+                    message: "dependency resolution exceeded work budget".into(),
+                });
             }
-            key.push_str(name);
-            if let Some(t) = target_of(&key) {
-                return Some(t);
+            steps.set(n);
+            if let Some(k) = child.get(&(parent, name))
+                && let Some(t) = target_of(k)
+            {
+                return Ok(Some(t));
             }
+            if parent.is_empty() {
+                return Ok(None);
+            }
+            parent = parent_key(parent);
         }
-        None
     };
-    let edges_of = |info: &Value, from: &[&str], include_dev: bool| -> Vec<DepEdge> {
+    let edges_of = |info: &Value, from: &str, include_dev: bool| -> Result<Vec<DepEdge>> {
         let optional_peers = str_list(info.get("optionalPeers"));
         let mut edges = Vec::new();
         for (section, kind) in DEP_SECTIONS {
@@ -127,7 +187,7 @@ pub fn parse(src: &str) -> Result<Lockfile> {
             };
             for (name, range) in deps {
                 let range = range.as_str().unwrap_or("").to_string();
-                let target = match resolve(from, name) {
+                let target = match resolve(from, name)? {
                     Some(t) => t,
                     None => Target::Unresolved(range.clone()),
                 };
@@ -147,19 +207,19 @@ pub fn parse(src: &str) -> Result<Lockfile> {
                 });
             }
         }
-        edges
+        Ok(edges)
     };
 
     let mut importers = Vec::new();
     for (path, w) in workspaces {
-        let prefix: Vec<&str> = match ws_prefix.get(path.as_str()) {
-            Some(name) if !path.is_empty() => vec![name],
-            _ => Vec::new(),
+        let prefix = match ws_prefix.get(path.as_str()) {
+            Some(name) if !path.is_empty() => *name,
+            _ => "",
         };
         importers.push(Importer {
             path: normalize_importer_path(path),
             name: w.get("name").and_then(Value::as_str).map(str::to_string),
-            dependencies: edges_of(w, &prefix, true),
+            dependencies: edges_of(w, prefix, true)?,
         });
     }
 
@@ -203,8 +263,7 @@ pub fn parse(src: &str) -> Result<Lockfile> {
             pkg.resolution = Some(r.to_string());
         }
         pkg.integrity = integrity;
-        let from = segments(key);
-        pkg.dependencies = edges_of(&info, &from, false);
+        pkg.dependencies = edges_of(&info, key, false)?;
         pkg.platform = Platform {
             os: str_list(info.get("os")),
             cpu: str_list(info.get("cpu")),
@@ -281,5 +340,31 @@ mod tests {
         assert_eq!(segments("send/ms"), vec!["send", "ms"]);
         assert_eq!(segments("@a/b/c/@d/e"), vec!["@a/b", "c", "@d/e"]);
         assert_eq!(segments("@a/b"), vec!["@a/b"]);
+        assert_eq!(parent_key("send/ms"), "send");
+        assert_eq!(parent_key("@a/b/c"), "@a/b");
+        assert_eq!(parent_key("@a/b"), "");
+        assert_eq!(parent_key("ms"), "");
+    }
+
+    #[test]
+    fn nearest_install_key_wins() {
+        let src = r#"{
+          "lockfileVersion": 1,
+          "workspaces": {"": {"name": "root", "dependencies": {"b": "1"}}},
+          "packages": {
+            "a": ["a@1.0.0", "", {"dependencies": {"b": "1"}}, "sha512-a"],
+            "a/b": ["b@2.0.0", "", {}, "sha512-b"],
+            "b": ["b@1.0.0", "", {}, "sha512-c"]
+          }
+        }"#;
+        let lock = parse(src).unwrap();
+        match lock.resolve(".", "b") {
+            Some(crate::Resolved::Package(p)) => assert_eq!(p.id, "b"),
+            other => panic!("{other:?}"),
+        }
+        match lock.resolve_from_package("a", "b") {
+            Some(crate::Resolved::Package(p)) => assert_eq!(p.id, "a/b"),
+            other => panic!("{other:?}"),
+        }
     }
 }

@@ -307,6 +307,34 @@ async fn removed_tools_leave_the_next_generation() {
     assert_eq!(upstream.requests.load(Ordering::SeqCst), 2);
 }
 
+/// The exports of a `platform` artifact in `format` whose paths are `paths`.
+fn exports(platform: Platform, format: &str, paths: &[&str]) -> Vec<Export> {
+    let mut tool = entry("1.2.3", "fixture", b"", format);
+    let artifacts = &mut tool["installation"]["artifacts"];
+    let mut parts = artifacts["linux-x64-gnu"].take();
+    parts[PART]["executables"] = paths.iter().map(|path| (path.to_string(), *path)).collect();
+    *artifacts = json!({serde_json::to_value(platform).unwrap().as_str().unwrap(): parts});
+    let lock = json!({"schemaVersion": 0, "tools": {"fixture": tool}});
+    let lock = Lock::parse(&serde_json::to_vec(&lock).unwrap()).unwrap();
+    let plan = ArtifactPlan::from_lock(&lock, platform).unwrap().remove(0);
+    (plan.inventory_tool().executables.values().cloned()).collect()
+}
+
+#[test]
+fn only_an_exe_from_a_windows_archive_runs_in_place() {
+    let in_place = |path: &str| Export::InPlace {
+        in_place: path.into(),
+    };
+    for windows in [Platform::WindowsX64, Platform::WindowsArm64] {
+        assert_eq!(
+            exports(windows, "zip", &["a.EXE", "b.cmd"]),
+            [in_place("a.EXE"), "b.cmd".into()]
+        );
+        assert_eq!(exports(windows, "binary", &["a.exe"]), ["a.exe".into()]);
+    }
+    assert_eq!(exports(PLATFORM, "tar-gz", &["a.exe"]), ["a.exe".into()]);
+}
+
 #[tokio::test]
 async fn plans_require_the_exact_locked_platform_and_shape() {
     let bytes = archive();
@@ -323,8 +351,29 @@ async fn plans_require_the_exact_locked_platform_and_shape() {
     );
     assert!(error.to_string().contains("setup.additionalTools.fixture"));
 
-    let mutations: [fn(&mut Value); 4] = [
+    let mut catalog = entry("1.2.3", "fixture.tar.gz", &bytes, "tar-gz");
+    catalog["options"] = json!({"source": ["aqua:example/fixture"]});
+    assert_eq!(
+        plan(catalog.clone()).inventory_tool(),
+        plan(entry("1.2.3", "fixture.tar.gz", &bytes, "tar-gz")).inventory_tool()
+    );
+    let lock = json!({"schemaVersion": 0, "tools": {"fixture": catalog}});
+    let lock = Lock::parse(&serde_json::to_vec(&lock).unwrap()).unwrap();
+    let error = ArtifactPlan::from_lock(&lock, Platform::LinuxArm64Gnu)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, Error::MissingCatalogTarget { tool, platform }
+            if tool == "fixture" && platform == "linux-arm64-gnu"),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("turbo setup --update-lock"), "{message}");
+    assert!(!message.contains("artifacts"), "{message}");
+
+    let mutations: [fn(&mut Value); 5] = [
         |tool| tool["options"] = json!({"flavor": ["x"]}),
+        |tool| tool["options"] = json!({"flavor": ["x"], "source": ["aqua:example/fixture"]}),
         |tool| {
             tool["installation"]["artifacts"]["linux-x64-gnu"][PART]["destination"] = json!("opt")
         },

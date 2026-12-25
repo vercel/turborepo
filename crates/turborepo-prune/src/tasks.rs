@@ -2,10 +2,9 @@
 
 use std::{cell::RefCell, collections::HashSet};
 
-use turborepo_engine::{BuilderError, EngineBuilder, TurboJsonLoader};
-use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
+use turborepo_engine::{BuilderError, EngineBuilder, TurboJsonLoader as EngineTurboJsonLoader};
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PruneDependencyMode};
-use turborepo_turbo_json::{TurboJson, TurboJsonReader};
+use turborepo_turbo_json::{TurboJson, TurboJsonLoader, TurboJsonReader};
 
 use super::{Error, PruneInput};
 
@@ -14,11 +13,11 @@ use super::{Error, PruneInput};
 /// on any of its tasks. That configuration must still exist in the pruned
 /// repository.
 struct PruneLoader {
-    loader: UnifiedTurboJsonLoader,
+    loader: TurboJsonLoader,
     config_owners: RefCell<HashSet<PackageName>>,
 }
 
-impl TurboJsonLoader for PruneLoader {
+impl EngineTurboJsonLoader for PruneLoader {
     fn load(&self, package: &PackageName) -> Result<&TurboJson, BuilderError> {
         let config = self
             .loader
@@ -37,8 +36,9 @@ pub(super) fn retain_task_dependencies(
 ) -> Result<Vec<PackageName>, Error> {
     let future_flags = input.future_flags;
     let loader = PruneLoader {
-        loader: UnifiedTurboJsonLoader::workspace(
-            TurboJsonReader::new(input.repo_root.clone()).with_future_flags(future_flags),
+        loader: TurboJsonLoader::workspace(
+            TurboJsonReader::new(input.repo_root.clone())
+                .with_root_config(input.root_config.clone()),
             input.root_turbo_json_path.clone(),
             package_graph.package_scope_directories(),
         ),

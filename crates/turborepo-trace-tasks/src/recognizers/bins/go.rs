@@ -7,8 +7,7 @@
 //! `go run pkg@version` is already a `go:<pkg>` toolchain package (the `go`
 //! recognizer in [`crate::recognizers::run`]).
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use crate::{
     recognizers::{

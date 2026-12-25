@@ -1,27 +1,27 @@
 //! Shim module for turborepo-cli.
 //!
 //! This module provides the integration between the `turborepo-shim` crate and
-//! `turborepo-cli`. It implements the traits required by the shim.
+//! `turborepo-cli`. It supplies the CLI's managed-run requirement, executes the
+//! returned plan, and checks for updates before running or handing off.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use miette::Diagnostic;
 use thiserror::Error;
+use turbo_updater::{UpdateCheckConfig, display_update_check};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-use turborepo_repository::inference::RepoState;
-use turborepo_shim::{
-    ChildSpawner, ConfigProvider, ShimArgs, ShimConfigurationOptions, ShimResult, ShimRuntime,
-    TurboRunner, VersionProvider,
-};
+use turborepo_dirs::ConfigDirs;
+use turborepo_repository::package_manager::PackageManager;
+use turborepo_shim::{HandOffKind, Plan, PlanError, ShimArgs, UpdateCheck};
+use turborepo_style::ColorConfig;
 use turborepo_tracing::TurboSubscriber;
-use turborepo_ui::ColorConfig;
 
-use crate::{cli, get_version};
+use crate::{cli, env::Env, get_version, invocation::Invocation};
 
 /// Errors that can occur during shim execution.
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
-    /// Error from the shim runtime
+    /// Error from the shim
     #[error(transparent)]
     #[diagnostic(transparent)]
     Shim(#[from] turborepo_shim::Error),
@@ -32,71 +32,43 @@ pub enum Error {
     Cli(#[from] cli::Error),
 }
 
-/// Implementation of `TurboRunner` that calls into `turborepo-cli`'s CLI.
-struct TurboCliRunner<'a> {
-    subscriber: &'a TurboSubscriber,
-    query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
-}
-
-impl<'a> TurboCliRunner<'a> {
-    fn new(
-        subscriber: &'a TurboSubscriber,
-        query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
-    ) -> Self {
-        Self {
-            subscriber,
-            query_server,
+/// The CLI grammar/config owner validates managed setup before any local
+/// handoff, update check, or implicit download, and reports what a
+/// repository-local CLI must support to run it.
+fn managed_run_requirement(
+    invocation: &Invocation<'_>,
+    env: &Env,
+    root: &AbsoluteSystemPath,
+    ui: ColorConfig,
+) -> Result<Option<turborepo_shim::capabilities::Requirement>, cli::Error> {
+    // Without a root lock, or a `turbo setup --no-lock` selection in its
+    // place, the repository is unmanaged: keep existing routing, including
+    // a local CLI's own argument diagnostics. Unreadable inventory is left
+    // to managed selection to report.
+    let lock = std::fs::symlink_metadata(root.join_component("turbo.lock").as_std_path());
+    if lock.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        && crate::commands::setup::trust::records_clone_local(root.as_std_path(), None)
+            .is_ok_and(|selected| !selected)
+    {
+        return Ok(None);
+    }
+    let words = invocation.args().to_vec();
+    let args = match managed_run_args(words.clone()) {
+        Ok(Some(args)) => args,
+        Ok(None) => return Ok(None),
+        Err(_) => {
+            // Never hand unparseable arguments to an unvalidated local CLI.
+            // Args::new reports them exactly like the normal CLI, then exits.
+            cli::Args::new(words);
+            unreachable!("Args::new exits for arguments that fail to parse");
         }
+    };
+    let discovers = discovers_only(args.command.as_ref());
+    let ctx = crate::commands::ConfigCtx::new(&args, root.to_owned(), get_version(), ui, env)?;
+    if discovers && !crate::commands::managed::discovery_probes_tools(&ctx.future_flags()) {
+        return Ok(None);
     }
-}
-
-impl TurboRunner for TurboCliRunner<'_> {
-    type Error = cli::Error;
-
-    fn is_global_command(&self) -> bool {
-        let words: Vec<_> = std::env::args_os().collect();
-        cli::Args::is_setup_command(&words) || cli::Args::is_hook_command(&words)
-    }
-
-    fn managed_run_requirement(
-        &self,
-        root: &AbsoluteSystemPath,
-        ui: ColorConfig,
-    ) -> Result<Option<turborepo_shim::capabilities::Requirement>, Self::Error> {
-        // Without a root lock, or a `turbo setup --no-lock` selection in its
-        // place, the repository is unmanaged: keep existing routing, including
-        // a local CLI's own argument diagnostics. Unreadable inventory is left
-        // to managed selection to report.
-        let lock = std::fs::symlink_metadata(root.join_component("turbo.lock").as_std_path());
-        if lock.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            && crate::commands::setup::trust::records_clone_local(root.as_std_path(), None)
-                .is_ok_and(|selected| !selected)
-        {
-            return Ok(None);
-        }
-        let words: Vec<_> = std::env::args_os().collect();
-        let args = match managed_run_args(words.clone()) {
-            Ok(Some(args)) => args,
-            Ok(None) => return Ok(None),
-            Err(_) => {
-                // Never hand unparseable arguments to an unvalidated local CLI.
-                // Args::new reports them exactly like the normal CLI, then exits.
-                cli::Args::new(words);
-                unreachable!("Args::new exits for arguments that fail to parse");
-            }
-        };
-        let discovers = discovers_only(args.command.as_ref());
-        let base = crate::commands::CommandBase::new(args, root.to_owned(), get_version(), ui)?;
-        // Without a probe that needs a managed tool, routing is unchanged.
-        if discovers && !crate::commands::managed::discovery_probes_tools(&base.opts.future_flags) {
-            return Ok(None);
-        }
-        crate::commands::managed::requirement(&base).map_err(Into::into)
-    }
-
-    fn run(&self, repo_state: Option<RepoState>, ui: ColorConfig) -> Result<i32, Self::Error> {
-        cli::run(repo_state, self.subscriber, ui, self.query_server.clone())
-    }
+    crate::commands::managed::requirement(&ctx).map_err(Into::into)
 }
 
 /// Preserve Args::new's informational exits before inspecting managed setup.
@@ -104,7 +76,7 @@ impl TurboRunner for TurboCliRunner<'_> {
 /// are classified as `Args::new` classifies them: with the `turbo trace` gate
 /// off, `turbo trace ...` is `turbo run trace ...` and needs a managed run's
 /// authorization like any run.
-fn managed_run_args(words: Vec<std::ffi::OsString>) -> Result<Option<cli::Args>, String> {
+fn managed_run_args(words: Vec<std::ffi::OsString>) -> Result<Option<cli::Args>, cli::ParseError> {
     let words = cli::Args::trace_is_a_task_without_the_gate(words);
     if words.len() <= 1
         || words
@@ -115,69 +87,62 @@ fn managed_run_args(words: Vec<std::ffi::OsString>) -> Result<Option<cli::Args>,
         return Ok(None);
     }
     let args = cli::Args::parse_args(words)?;
-    // Exec, watch and the discovery commands follow run's local CLI policy:
-    // validate before any handoff.
     let guarded = discovers_only(args.command.as_ref())
         || matches!(
             args.command,
-            Some(cli::Command::Run { .. } | cli::Command::Exec { .. } | cli::Command::Watch { .. })
+            Some(
+                cli::Command::Run { .. }
+                    | cli::Command::Exec { .. }
+                    | cli::Command::Watch { .. }
+                    | cli::Command::Query { .. }
+            )
         );
     Ok((!args.version && guarded).then_some(args))
 }
 
-/// Commands that discover the repository, which may probe its toolchains,
-/// without running tasks. `turbo trace` discovers only while its gate is on,
-/// exactly like `turbo query`; off, [`managed_run_args`] sees `turbo run
-/// trace`, and a `trace` command that is left (no command word after the
-/// leading flags) refuses before reading the repository.
 fn discovers_only(command: Option<&cli::Command>) -> bool {
     match command {
         Some(
             cli::Command::Ls { .. }
-            | cli::Command::Query { .. }
             | cli::Command::Boundaries { .. }
-            | cli::Command::Devtools { .. },
+            | cli::Command::Devtools { .. }
+            | cli::Command::Query {
+                subcommand: Some(cli::QuerySubcommand::Ls(_)),
+                ..
+            },
         ) => true,
         Some(cli::Command::Trace { .. }) => crate::commands::trace::enabled(),
         _ => false,
     }
 }
 
-/// Implementation of `ConfigProvider` that uses `turborepo-cli`'s configuration
-/// system.
-struct TurboConfigProvider;
-
-impl ConfigProvider for TurboConfigProvider {
-    fn get_config(
-        &self,
-        root: &AbsoluteSystemPath,
-        root_turbo_json: Option<&AbsoluteSystemPathBuf>,
-    ) -> ShimConfigurationOptions {
-        // When the full config pipeline succeeds, its value is authoritative —
-        // higher-priority sources such as environment variables are already
-        // folded in.  Only fall back to reading turbo.json directly when the
-        // pipeline itself errors (e.g. malformed global config or auth files),
-        // which can cause it to abort before reaching the turbo.json source.
-        // Falling back unconditionally would allow turbo.json to override a
-        // higher-priority source like `TURBO_NO_UPDATE_NOTIFIER=0`.
-        let no_update_notifier = match crate::cli::configuration_inputs_from_process().and_then(
-            |(environment, file_inputs)| {
-                crate::config::resolve_configuration_for_shim(
-                    root,
-                    root_turbo_json,
-                    environment,
-                    file_inputs,
-                )
-            },
-        ) {
-            Ok(config) => config.no_update_notifier(),
-            Err(e) => {
-                tracing::debug!("Failed to resolve configuration for shim: {e}");
-                read_no_update_notifier_from_turbo_json(root, root_turbo_json)
-            }
-        };
-
-        ShimConfigurationOptions::new(Some(no_update_notifier))
+/// Resolves whether the update notifier is disabled for a repository.
+///
+/// When the full config pipeline succeeds, its value is authoritative —
+/// higher-priority sources such as environment variables are already folded
+/// in. Only fall back to reading turbo.json directly when the pipeline itself
+/// errors (e.g. malformed global config or auth files), which can cause it to
+/// abort before reaching the turbo.json source. Falling back unconditionally
+/// would allow turbo.json to override a higher-priority source like
+/// `TURBO_NO_UPDATE_NOTIFIER=0`.
+fn no_update_notifier(
+    env: &Env,
+    root: &AbsoluteSystemPath,
+    root_turbo_json: Option<&AbsoluteSystemPathBuf>,
+) -> bool {
+    match crate::cli::configuration_inputs(env).and_then(|(environment, file_inputs)| {
+        crate::config::resolve_configuration_for_shim(
+            root,
+            root_turbo_json,
+            environment,
+            file_inputs,
+        )
+    }) {
+        Ok(config) => config.no_update_notifier(),
+        Err(e) => {
+            tracing::debug!("Failed to resolve configuration for shim: {e}");
+            read_no_update_notifier_from_turbo_json(root, root_turbo_json)
+        }
     }
 }
 
@@ -209,116 +174,131 @@ fn read_no_update_notifier_from_turbo_json(
         return false;
     };
 
-    let contents = match path.read_existing_to_string() {
-        Ok(Some(contents)) => contents,
-        Ok(None) => return false,
-        Err(e) => {
-            tracing::debug!("Failed to read {path} for noUpdateNotifier fallback: {e}");
-            return false;
-        }
-    };
-
-    let file_path = path.file_name().unwrap_or("turbo.json");
-    match turborepo_turbo_json::RawRootTurboJson::parse(&contents, file_path) {
-        Ok(raw) => raw
+    match turborepo_turbo_json::RootConfig::read(root, &path) {
+        Ok(Some(config)) => config
+            .raw
             .no_update_notifier
+            .as_ref()
             .map(|v| *v.as_inner())
             .unwrap_or(false),
+        Ok(None) => false,
         Err(e) => {
-            tracing::debug!("Failed to parse {file_path} for noUpdateNotifier fallback: {e}");
+            tracing::debug!("Failed to read {path} for noUpdateNotifier fallback: {e}");
             false
         }
     }
 }
 
-/// Implementation of `VersionProvider` that returns the current turbo version.
-struct TurboVersionProvider;
-
-impl VersionProvider for TurboVersionProvider {
-    fn get_version(&self) -> &'static str {
-        get_version()
+fn set_miette_hook(color_config: ColorConfig) {
+    if color_config.should_strip_ansi() {
+        // Let's not crash just because we failed to set up the hook
+        let _ = miette::set_hook(Box::new(|_| {
+            Box::new(
+                miette::MietteHandlerOpts::new()
+                    .show_related_errors_as_nested()
+                    .color(false)
+                    .unicode(false)
+                    .build(),
+            )
+        }));
+    } else {
+        let _ = miette::set_hook(Box::new(|_| {
+            Box::new(
+                miette::MietteHandlerOpts::new()
+                    .show_related_errors_as_nested()
+                    .build(),
+            )
+        }));
     }
+}
+
+fn try_check_for_updates(env: &Env, update: &UpdateCheck) {
+    let package_manager = update
+        .package_manager
+        .as_ref()
+        .unwrap_or(&PackageManager::Npm);
+    let footer = "Follow @turborepo for updates: https://x.com/turborepo";
+    let interval = if update.force_update_check {
+        Some(Duration::ZERO)
+    } else {
+        None
+    };
+    let config_no_update =
+        no_update_notifier(env, &update.repo_root, update.root_turbo_json.as_ref());
+    let _ = display_update_check(UpdateCheckConfig {
+        package_name: "turbo",
+        github_repo: "https://github.com/vercel/turborepo",
+        footer: Some(footer),
+        current_version: &update.current_version,
+        timeout: None,
+        interval,
+        package_manager,
+        config_no_update,
+    });
 }
 
 /// Hands off to another turbo (a repository's local CLI) so that killing this
 /// turbo kills it and everything it started: on Unix this process becomes it,
 /// and on Windows it runs in a kill-on-close job object.
-struct TurboChildSpawner;
-
-impl ChildSpawner for TurboChildSpawner {
-    fn hand_off(
-        &self,
-        command: std::process::Command,
-    ) -> std::io::Result<std::process::ExitStatus> {
-        turborepo_process::hand_off(command)
-    }
-}
-
-/// Normalize config directory environment variables.
-///
-/// This must be called early in the shim startup, before arg parsing,
-/// to ensure that relative paths in TURBO_CONFIG_DIR_PATH and
-/// VERCEL_CONFIG_DIR_PATH are resolved to absolute paths.
-fn normalize_config_dir_env_vars() {
-    use camino::Utf8PathBuf;
-    // Normalize relative config dir env vars to absolute paths early in CLI startup
-    for var in ["TURBO_CONFIG_DIR_PATH", "VERCEL_CONFIG_DIR_PATH"] {
-        if let Ok(val) = std::env::var(var) {
-            match turbopath::AbsoluteSystemPathBuf::new(val.as_str()) {
-                Ok(_) => {
-                    // already absolute, nothing to do
-                }
-                Err(turbopath::PathError::NotAbsolute(_)) => {
-                    match turbopath::AbsoluteSystemPathBuf::from_cwd(Utf8PathBuf::from(val)) {
-                        // SAFETY: the binary invokes this during shim startup, before
-                        // starting the runtime or any other threads that read the env.
-                        Ok(abs) => unsafe { std::env::set_var(var, abs.as_str()) },
-                        Err(_) => {
-                            // invalid value; leave as-is so downstream error
-                            // handling can report it
-                        }
-                    }
-                }
-                Err(_) => {
-                    // invalid value; leave as-is so downstream error handling
-                    // can report it
-                }
-            }
+fn hand_off(command: std::process::Command, kind: HandOffKind) -> Result<i32, Error> {
+    // On Unix, turbo's spawner returns only if the other turbo cannot start:
+    // this process became it, so signals, Ctrl+C, and the status are its own.
+    let exit_status = turborepo_process::hand_off(command)
+        .map_err(|error| Error::Shim(kind.process_error(error)))?;
+    Ok(exit_status.code().unwrap_or_else(|| {
+        tracing::debug!("child turbo failed to report exit code");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let signal = exit_status.signal();
+            let core_dumped = exit_status.core_dumped();
+            tracing::debug!(
+                "child turbo caught signal {:?}. Core dumped? {}",
+                signal,
+                core_dumped
+            );
         }
-    }
+        2
+    }))
 }
 
 /// Main entry point for the shim.
 ///
-/// This function creates the runtime with all the necessary implementations
-/// and calls into the `turborepo-shim` crate to execute the appropriate turbo
-/// binary.
+/// This function builds the startup arguments, asks `turborepo-shim` to plan
+/// the invocation, checks for updates, and carries the plan out in-process or
+/// by handing off to another `turbo`.
 ///
-/// The execution flow matches the original shim behavior exactly:
-/// 1. Normalize config dir environment variables
-/// 2. Parse command-line arguments
-/// 3. Create TurboSubscriber with verbosity and color config
-/// 4. Create runtime with trait implementations
-/// 5. Execute shim logic (miette hook setup, repo inference, turbo execution)
-pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> Result<i32, Error> {
-    // Normalize env vars first, before arg parsing (matches original behavior)
-    normalize_config_dir_env_vars();
-
-    // Parse args to get verbosity and color config for the subscriber
-    let args = ShimArgs::parse().map_err(turborepo_shim::Error::from)?;
+/// The config-directory overrides are resolved once here and carried through
+/// the plan so the in-process CLI receives the same value the shim used.
+pub fn run(
+    query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    env: &Env,
+    invocation: Invocation<'_>,
+) -> Result<i32, Error> {
+    // The startup arguments come from the one scan of the command line, so
+    // verbosity and color are read from the same grammar the CLI parses with.
+    let invocation_dir = AbsoluteSystemPathBuf::cwd().map_err(turborepo_shim::Error::from)?;
+    let args = ShimArgs::new(
+        invocation_dir,
+        invocation.globals(),
+        invocation.words(),
+        invocation.tail(),
+    )
+    .map_err(turborepo_shim::Error::from)?;
 
     // Setup and the shell hook must not write profiles, even for help or
     // rejected task-only flags.
-    let words: Vec<_> = std::env::args_os().collect();
-    let is_setup = cli::Args::is_setup_command(&words) || cli::Args::is_hook_command(&words);
+    let is_global = invocation.is_global_command();
     #[cfg(feature = "heap-dhat")]
-    if !is_setup && let Some(heap_profile_file) = args.heap_profile_file() {
+    if !is_global && let Some(heap_profile_file) = args.heap_profile_file() {
         crate::heap_profile::start_global(heap_profile_file);
     }
 
     #[cfg(not(feature = "heap-dhat"))]
-    if !is_setup && args.heap_profile_file().is_some() {
-        eprintln!("turbo: --heap requires a binary built with the heap-dhat feature");
+    if !is_global && args.heap_profile_file().is_some() {
+        turborepo_stdio::stderrln!(
+            "turbo: --heap requires a binary built with the heap-dhat feature"
+        );
     }
 
     let color_config = args.color_config();
@@ -326,35 +306,83 @@ pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> R
 
     // Enable chrome tracing as early as possible so that repo inference,
     // config resolution, and CLI parsing are all captured in profiles.
-    if !is_setup && let Some((ref file_path, include_args)) = args.profile_file_and_include_args() {
+    if !is_global && let Some((ref file_path, include_args)) = args.profile_file_and_include_args()
+    {
         let _ = subscriber.enable_chrome_tracing(file_path, include_args);
     }
 
     let _span = tracing::info_span!("shim_run").entered();
 
-    // Create the runtime with all implementations
-    let runtime = ShimRuntime::new(
-        TurboCliRunner::new(&subscriber, query_server),
-        TurboConfigProvider,
-        TurboChildSpawner,
-        TurboVersionProvider,
-    );
+    // Resolve the config-directory overrides once, before anything reads them,
+    // and install the resolved value process-wide instead of normalizing the
+    // environment in two places. Spawned CLIs get the same value through an
+    // explicit `Command::env`.
+    let config_dirs = ConfigDirs::resolve();
+    config_dirs.clone().install();
+    set_miette_hook(color_config);
 
-    // Run the shim with pre-parsed args (avoids double parsing)
-    let shim_result = turborepo_shim::run_with_args(&runtime, args);
-    match shim_result {
-        ShimResult::Ok(code) => Ok(code),
-        ShimResult::ShimError(e) => Err(Error::Shim(e)),
-        ShimResult::CliError(e) => Err(Error::Cli(e)),
+    let plan =
+        match turborepo_shim::plan(&config_dirs, args, color_config, is_global, |root, ui| {
+            managed_run_requirement(&invocation, env, root, ui)
+        }) {
+            Ok(plan) => plan,
+            Err(PlanError::Shim(error)) => return Err(Error::Shim(error)),
+            Err(PlanError::Cli(error)) => return Err(Error::Cli(error)),
+        };
+
+    // The update notice must print before a hand-off replaces this process.
+    if let Some(update_check) = plan.update_check() {
+        try_check_for_updates(env, update_check);
+    }
+
+    match plan {
+        Plan::RunHere {
+            handoff,
+            repo_state,
+            ui,
+            invocation_dir,
+            update_check: _,
+        } => {
+            if let Some(invocation_dir) = invocation_dir {
+                // cli::run checks for this env var, rather than an arg, so that we can support
+                // calling old versions without passing unknown flags.
+                #[allow(clippy::disallowed_methods)]
+                unsafe {
+                    std::env::set_var(
+                        turborepo_shim::INVOCATION_DIR_ENV_VAR,
+                        invocation_dir.as_path(),
+                    );
+                }
+            }
+            cli::run(
+                &handoff,
+                repo_state.map(|state| *state),
+                &subscriber,
+                ui,
+                query_server,
+                env,
+                invocation,
+            )
+            .map_err(Error::Cli)
+        }
+        Plan::HandOff {
+            command,
+            kind,
+            update_check: _,
+        } => hand_off(command, kind),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
     use tempfile::TempDir;
-    use turbopath::AbsoluteSystemPathBuf;
+    use test_case::test_case;
+    use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+    use turborepo_shim::ShimArgs;
 
-    use super::{managed_run_args, read_no_update_notifier_from_turbo_json};
+    use super::{discovers_only, managed_run_args, read_no_update_notifier_from_turbo_json};
+    use crate::invocation::Invocation;
 
     fn words(args: &[&str]) -> Vec<std::ffi::OsString> {
         args.iter().map(std::ffi::OsString::from).collect()
@@ -405,10 +433,26 @@ mod tests {
             &["turbo", "ls"],
             &["turbo", "query", "query { packages { items { name } } }"],
             &["turbo", "query", "affected"],
+            &["turbo", "query", "ls"],
             &["turbo", "boundaries"],
             &["turbo", "devtools", "--no-open"],
         ] {
             assert!(managed_run_args(words(args)).unwrap().is_some(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn query_requires_managed_selection_except_for_query_ls() {
+        for args in [
+            &["turbo", "query", "query { packages { items { name } } }"][..],
+            &["turbo", "query", "affected"],
+        ] {
+            let parsed = managed_run_args(words(args)).unwrap().unwrap();
+            assert!(!discovers_only(parsed.command.as_ref()), "{args:?}");
+        }
+        for args in [&["turbo", "ls"][..], &["turbo", "query", "ls"]] {
+            let parsed = managed_run_args(words(args)).unwrap().unwrap();
+            assert!(discovers_only(parsed.command.as_ref()), "{args:?}");
         }
     }
 
@@ -505,5 +549,392 @@ mod tests {
             .unwrap();
 
         assert!(read_no_update_notifier_from_turbo_json(&root, None));
+    }
+
+    /// The startup arguments a command line resolves to, from the one scan of
+    /// it through the grammar and the shim's reading of the words that scan
+    /// left it.
+    fn startup_args(
+        invocation_dir: &AbsoluteSystemPath,
+        args: &[&str],
+    ) -> Result<ShimArgs, String> {
+        let words: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        let invocation = Invocation::scan(&words);
+        ShimArgs::new(
+            invocation_dir.to_owned(),
+            invocation.globals(),
+            invocation.words(),
+            invocation.tail(),
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    #[derive(Default)]
+    struct ExpectedArgs {
+        pub skip_infer: bool,
+        pub verbosity: usize,
+        pub force_update_check: bool,
+        pub remaining_turbo_args: &'static [&'static str],
+        pub forwarded_args: &'static [&'static str],
+        pub color: bool,
+        pub no_color: bool,
+        pub relative_cwd: Option<&'static [&'static str]>,
+        pub relative_root_turbo_json: Option<&'static str>,
+        pub heap: Option<&'static str>,
+    }
+
+    impl ExpectedArgs {
+        fn build(self, invocation_dir: &AbsoluteSystemPath) -> ShimArgs {
+            let Self {
+                skip_infer,
+                verbosity,
+                force_update_check,
+                remaining_turbo_args,
+                forwarded_args,
+                color,
+                no_color,
+                relative_cwd,
+                relative_root_turbo_json,
+                heap,
+            } = self;
+            ShimArgs {
+                cwd: relative_cwd.map_or_else(
+                    || invocation_dir.to_owned(),
+                    |components| invocation_dir.join_components(components),
+                ),
+                invocation_dir: invocation_dir.to_owned(),
+                remaining_turbo_args: remaining_turbo_args
+                    .iter()
+                    .map(|arg| arg.to_string())
+                    .collect(),
+                forwarded_args: forwarded_args
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .collect(),
+                skip_infer,
+                verbosity,
+                force_update_check,
+                color,
+                no_color,
+                root_turbo_json: relative_root_turbo_json
+                    .map(|path| AbsoluteSystemPathBuf::from_unknown(invocation_dir, path)),
+                profile: None,
+                anon_profile: None,
+                heap: heap.map(str::to_string),
+            }
+        }
+    }
+
+    #[test_case(
+        &["turbo"],
+        ExpectedArgs {
+            ..Default::default()
+        }
+        ; "no args"
+    )]
+    #[test_case(
+        &["turbo", "-v"],
+        ExpectedArgs {
+            verbosity: 1,
+            remaining_turbo_args: &["-v"],
+            ..Default::default()
+        }
+        ; "verbosity count 1"
+    )]
+    #[test_case(
+        &["turbo", "-vv"],
+        ExpectedArgs {
+            verbosity: 2,
+            remaining_turbo_args: &["-vv"],
+            ..Default::default()
+        }
+        ; "verbosity count 2"
+    )]
+    #[test_case(
+        &["turbo", "--verbosity", "3"],
+        ExpectedArgs {
+            verbosity: 3,
+            remaining_turbo_args: &["--verbosity", "3"],
+            ..Default::default()
+        }
+        ; "verbosity flag 3"
+    )]
+    #[test_case(
+        &["turbo", "--verbosity=3"],
+        ExpectedArgs {
+            verbosity: 3,
+            remaining_turbo_args: &["--verbosity=3"],
+            ..Default::default()
+        }
+        ; "verbosity equals 3"
+    )]
+    // `--verbosity` wins over `-v` because the CLI's own `Verbosity` says so,
+    // so the subscription that renders a parse error reads the same level the
+    // parse did. The shim used to read whichever spelling came last.
+    #[test_case(
+        &["turbo", "--verbosity=3", "-vv"],
+        ExpectedArgs {
+            verbosity: 3,
+            remaining_turbo_args: &["--verbosity=3", "-vv"],
+            ..Default::default()
+        }
+        ; "multi verbosity"
+    )]
+    #[test_case(
+        &["turbo", "--color"],
+        ExpectedArgs {
+            color: true,
+            ..Default::default()
+        }
+        ; "color"
+    )]
+    #[test_case(
+        &["turbo", "--no-color"],
+        ExpectedArgs {
+            no_color: true,
+            ..Default::default()
+        }
+        ; "no color"
+    )]
+    #[test_case(
+        &["turbo", "--no-color", "--color"],
+        ExpectedArgs {
+            color: true,
+            no_color: true,
+            ..Default::default()
+        }
+        ; "confused color"
+    )]
+    #[test_case(
+        &["turbo", "--skip-infer"],
+        ExpectedArgs {
+            skip_infer: true,
+            ..Default::default()
+        }
+        ; "skip infer"
+    )]
+    #[test_case(
+        &["turbo", "--", "another", "--skip-infer"],
+        ExpectedArgs {
+            forwarded_args: &["another", "--skip-infer"],
+            ..Default::default()
+        }
+        ; "forwarded args"
+    )]
+    #[test_case(
+        &["turbo", "--check-for-update"],
+        ExpectedArgs {
+            force_update_check: true,
+            ..Default::default()
+        }
+        ; "check for update"
+    )]
+    // The grammar drops a value attached to a switch, so it reads the switch as
+    // set, and the word travels on for the parse that rejects it.
+    #[test_case(
+        &["turbo", "--check-for-update=true"],
+        ExpectedArgs {
+            force_update_check: true,
+            remaining_turbo_args: &["--check-for-update=true"],
+            ..Default::default()
+        }
+        ; "check for update value"
+    )]
+    #[test_case(
+        &["turbo", "--cwd", "another-dir"],
+        ExpectedArgs {
+            relative_cwd: Some(&["another-dir"]),
+            ..Default::default()
+        }
+        ; "cwd value"
+    )]
+    #[test_case(
+        &["turbo", "--cwd=another-dir"],
+        ExpectedArgs {
+            relative_cwd: Some(&["another-dir"]),
+            ..Default::default()
+        }
+        ; "cwd equals"
+    )]
+    #[test_case(
+        &["turbo", "--root-turbo-json", "path/to/turbo.json"],
+        ExpectedArgs {
+            relative_root_turbo_json: Some("path/to/turbo.json"),
+            ..Default::default()
+        }
+        ; "root turbo json value"
+    )]
+    #[test_case(
+        &["turbo", "--root-turbo-json=path/to/turbo.json"],
+        ExpectedArgs {
+            relative_root_turbo_json: Some("path/to/turbo.json"),
+            ..Default::default()
+        }
+        ; "root turbo json equals"
+    )]
+    #[test_case(
+        &["turbo", "--root-turbo-json", "/absolute/path/to/turbo.json"],
+        ExpectedArgs {
+            relative_root_turbo_json: Some("/absolute/path/to/turbo.json"),
+            ..Default::default()
+        }
+        ; "root turbo json absolute path"
+    )]
+    #[test_case(
+        &["turbo", "--heap", "heap.json", "run", "build"],
+        ExpectedArgs {
+            heap: Some("heap.json"),
+            remaining_turbo_args: &["--heap", "heap.json", "run", "build"],
+            ..Default::default()
+        }
+        ; "heap value"
+    )]
+    #[test_case(
+        &["turbo", "--heap=heap.json", "run", "build"],
+        ExpectedArgs {
+            heap: Some("heap.json"),
+            remaining_turbo_args: &["--heap=heap.json", "run", "build"],
+            ..Default::default()
+        }
+        ; "heap equals"
+    )]
+    fn shim_args(table: &[&str], expected: ExpectedArgs) -> Result<(), Box<dyn std::error::Error>> {
+        let invocation_dir = AbsoluteSystemPathBuf::new(if cfg!(windows) {
+            "Z:\\some\\dir"
+        } else {
+            "/some/dir"
+        })?;
+        let expected = expected.build(&invocation_dir);
+        let actual = startup_args(&invocation_dir, table)?;
+        assert_eq!(expected, actual);
+        Ok(())
+    }
+
+    #[test]
+    fn every_flag_start_up_answers_is_declared_once_by_the_grammar() {
+        let root = crate::cli::flag_names::root();
+        let declared = |name: &str| {
+            root.flags
+                .iter()
+                .find(|flag| flag.flag.longs.contains(&name))
+                .unwrap_or_else(|| panic!("`--{name}` is no longer a flag of the grammar"))
+        };
+        for name in turborepo_shim::STARTUP_SWITCHES {
+            assert!(
+                !declared(name).flag.takes_value,
+                "`--{name}` takes a value, so start-up would drop it"
+            );
+        }
+        for name in turborepo_shim::STARTUP_PATHS {
+            assert!(
+                declared(name).flag.takes_value,
+                "`--{name}` takes no value, so start-up would resolve nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn a_profile_start_up_writes_is_found_for_every_placement_the_parse_reads() {
+        let invocation_dir = AbsoluteSystemPathBuf::new(if cfg!(windows) {
+            "Z:\\some\\dir"
+        } else {
+            "/some/dir"
+        })
+        .unwrap();
+        for (line, expected) in [
+            (
+                &["turbo", "run", "build", "--profile=out.trace"][..],
+                Some(("out.trace".to_string(), true)),
+            ),
+            (
+                &["turbo", "--profile=out.trace", "build"],
+                Some(("out.trace".to_string(), true)),
+            ),
+            (
+                &["turbo", "run", "build", "--anon-profile=anon.trace"],
+                Some(("anon.trace".to_string(), false)),
+            ),
+            // After `--` it belongs to the tasks.
+            (
+                &["turbo", "run", "build", "--", "--profile=out.trace"],
+                None,
+            ),
+        ] {
+            let args = startup_args(&invocation_dir, line).unwrap();
+            assert_eq!(args.profile_file_and_include_args(), expected, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn fallback_reads_no_update_notifier_from_global_block() {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("turbo.json")
+            .create_with_contents(
+                r#"{
+                    "futureFlags": { "globalConfiguration": true },
+                    "global": { "noUpdateNotifier": true }
+                }"#,
+            )
+            .unwrap();
+
+        assert!(read_no_update_notifier_from_turbo_json(&root, None));
+    }
+
+    #[test]
+    fn fallback_rejects_invalid_global_configuration_placement() {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        // `global` without `futureFlags.globalConfiguration` is invalid.
+        root.join_component("turbo.json")
+            .create_with_contents(r#"{"global": {"noUpdateNotifier": true}}"#)
+            .unwrap();
+        assert!(!read_no_update_notifier_from_turbo_json(&root, None));
+
+        // Top-level `noUpdateNotifier` with `futureFlags.globalConfiguration` is
+        // invalid.
+        root.join_component("turbo.json")
+            .create_with_contents(
+                r#"{
+                    "futureFlags": { "globalConfiguration": true },
+                    "noUpdateNotifier": true
+                }"#,
+            )
+            .unwrap();
+        assert!(!read_no_update_notifier_from_turbo_json(&root, None));
+    }
+
+    #[test]
+    fn update_notifier_setting_honors_env_precedence_and_falls_back_on_broken_global_config() {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("turbo.json")
+            .create_with_contents(
+                r#"{
+                    "futureFlags": { "globalConfiguration": true },
+                    "global": { "noUpdateNotifier": true }
+                }"#,
+            )
+            .unwrap();
+
+        let config_dir = root.join_component("cfg");
+        config_dir.create_dir_all().unwrap();
+        let env_override = crate::Env::from_vars([
+            ("TURBO_CONFIG_DIR_PATH".into(), config_dir.as_str().into()),
+            ("TURBO_NO_UPDATE_NOTIFIER".into(), "0".into()),
+        ]);
+        assert!(!super::no_update_notifier(&env_override, &root, None));
+
+        // Break the global config file so the pipeline errors and falls back to
+        // reading root turbo.json via RootConfig.
+        let global_dir = config_dir.join_component("turborepo");
+        global_dir.create_dir_all().unwrap();
+        global_dir
+            .join_component("config.json")
+            .create_with_contents("{broken")
+            .unwrap();
+        let env_broken_global =
+            crate::Env::from_vars([("TURBO_CONFIG_DIR_PATH".into(), config_dir.as_str().into())]);
+        assert!(super::no_update_notifier(&env_broken_global, &root, None));
     }
 }

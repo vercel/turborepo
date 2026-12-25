@@ -1,4 +1,4 @@
-use std::{env, fs, io::Write as IoWrite, sync::Arc};
+use std::{fs, io::Write as IoWrite, sync::Arc};
 
 use camino::Utf8Path;
 use miette::{Diagnostic, Report, SourceSpan};
@@ -13,8 +13,8 @@ use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{
-    cli::{self, QuerySubcommand},
-    commands::{CommandBase, ls},
+    cli::{self, AffectedArgs, QuerySubcommand},
+    commands::{RunCtx, ls},
 };
 
 #[derive(Debug, Diagnostic, Error)]
@@ -68,8 +68,8 @@ async fn execute_query_and_print(
         query,
         variables_json,
         version,
-        &mut std::io::stdout(),
-        &mut std::io::stderr(),
+        &mut turborepo_stdio::stdout(),
+        &mut turborepo_stdio::stderr(),
     )
     .await
 }
@@ -138,8 +138,30 @@ async fn execute_query_and_write(
     Ok((0, result.result_json))
 }
 
+/// The affected query for `args`; `--base`/`--head` override the refs the
+/// configuration resolved.
+fn affected_query_input(
+    args: &AffectedArgs,
+    scm_base: Option<&str>,
+    scm_head: Option<&str>,
+) -> AffectedQueryInput {
+    AffectedQueryInput {
+        selector: if args.packages.is_some() && args.tasks.is_none() {
+            AffectedQuerySelector::Packages
+        } else {
+            AffectedQuerySelector::Tasks
+        },
+        base: args.base.clone(),
+        head: args.head.clone(),
+        scm_base: scm_base.map(str::to_owned),
+        scm_head: scm_head.map(str::to_owned),
+        package_filters: args.packages.clone().unwrap_or_default(),
+        task_filters: args.tasks.clone().unwrap_or_default(),
+    }
+}
+
 pub async fn run(
-    base: CommandBase,
+    base: RunCtx,
     telemetry: CommandEventBuilder,
     subcommand: Option<QuerySubcommand>,
     query: Option<String>,
@@ -165,7 +187,7 @@ pub async fn run(
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
 
-    let run_builder = RunBuilder::new(base.discovery_builder_input()?, None)?
+    let run_builder = RunBuilder::new(base.managed_builder_input()?, None)?
         .add_all_tasks()
         .do_not_validate_engine();
     let (run, _analytics) = run_builder.build(&handler, telemetry).await?;
@@ -174,19 +196,7 @@ pub async fn run(
     if let Some(subcommand) = subcommand {
         match &subcommand {
             QuerySubcommand::Affected(args) => {
-                let input = AffectedQueryInput {
-                    selector: if args.packages.is_some() && args.tasks.is_none() {
-                        AffectedQuerySelector::Packages
-                    } else {
-                        AffectedQuerySelector::Tasks
-                    },
-                    base: args.base.clone(),
-                    head: args.head.clone(),
-                    scm_base: env::var("TURBO_SCM_BASE").ok(),
-                    scm_head: env::var("TURBO_SCM_HEAD").ok(),
-                    package_filters: args.packages.clone().unwrap_or_default(),
-                    task_filters: args.tasks.clone().unwrap_or_default(),
-                };
+                let input = affected_query_input(args, base.opts.scm_base(), base.opts.scm_head());
                 let query = build_affected_query(&input);
                 let (exit_code, result_json) =
                     execute_query_and_print(run, query_server, &query, None, version).await?;
@@ -199,7 +209,7 @@ pub async fn run(
                     return match affected_query_exit_code(&result_json) {
                         Some(exit_code) => Ok(exit_code),
                         None => {
-                            eprintln!(
+                            turborepo_stdio::stderrln!(
                                 "error: could not determine affected count from query result"
                             );
                             Ok(2)
@@ -226,7 +236,7 @@ pub async fn run(
             query
         } else {
             &fs::read_to_string(AbsoluteSystemPathBuf::from_unknown(
-                run.repo_context().repo_root(),
+                run.workspace().repo_root(),
                 query,
             ))
             .map_err(turborepo_query_api::Error::Server)?
@@ -252,6 +262,44 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
+    use super::AffectedArgs;
+
+    fn args(base: Option<&str>, head: Option<&str>) -> AffectedArgs {
+        AffectedArgs {
+            packages: None,
+            tasks: None,
+            base: base.map(str::to_owned),
+            head: head.map(str::to_owned),
+            exit_code: false,
+        }
+    }
+
+    #[test]
+    fn affected_query_uses_resolved_refs_without_flags() {
+        let input = super::affected_query_input(&args(None, None), Some("main"), Some("HEAD"));
+
+        assert_eq!(
+            super::build_affected_query(&input),
+            "{ affectedTasks(base: \"main\", head: \"HEAD\") { items { name fullName package { \
+             name } reason { __typename } } length } }"
+        );
+    }
+
+    #[test]
+    fn affected_query_flags_override_resolved_refs() {
+        let input = super::affected_query_input(
+            &args(Some("origin/main"), Some("feature")),
+            Some("main"),
+            Some("HEAD"),
+        );
+
+        assert_eq!(
+            super::build_affected_query(&input),
+            "{ affectedTasks(base: \"origin/main\", head: \"feature\") { items { name fullName \
+             package { name } reason { __typename } } length } }"
+        );
+    }
+
     #[test]
     fn spliced_version_key_matches_reserialized_output() {
         let responses = [
@@ -285,7 +333,7 @@ mod tests {
     struct RecordingRun(std::sync::atomic::AtomicUsize);
 
     impl turborepo_query_api::QueryRun for RecordingRun {
-        fn repo_context(&self) -> &turborepo_run_context::RepoContext {
+        fn workspace(&self) -> &turborepo_run_context::Workspace {
             unreachable!("the recording query server does not inspect repository data")
         }
 
@@ -341,6 +389,13 @@ mod tests {
         }
 
         fn collect_task_dependencies(
+            &self,
+            _tasks: &std::collections::HashSet<turborepo_query_api::QueryTaskId>,
+        ) -> std::collections::HashSet<turborepo_query_api::QueryTaskId> {
+            Default::default()
+        }
+
+        fn collect_task_dependents(
             &self,
             _tasks: &std::collections::HashSet<turborepo_query_api::QueryTaskId>,
         ) -> std::collections::HashSet<turborepo_query_api::QueryTaskId> {

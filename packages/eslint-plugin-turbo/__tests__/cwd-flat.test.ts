@@ -1,7 +1,7 @@
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { type Schema } from "@turbo/types";
-import { parse, stringify } from "json5";
+import { parse } from "json5";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect } from "@jest/globals";
 
@@ -172,7 +172,8 @@ describe("flat eslint cache is busted", () => {
     const turboJson = readJson<Schema>("turbo.json");
     if (turboJson && "globalEnv" in turboJson) {
       turboJson.globalEnv = ["CI", "NONEXISTENT"];
-      write("turbo.json", stringify(turboJson, null, 2));
+      // JSON, not JSON5: the config has to be one `turbo` itself can read
+      write("turbo.json", JSON.stringify(turboJson, null, 2));
     }
 
     // test that we invalidated the eslint cache

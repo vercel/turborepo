@@ -54,7 +54,7 @@ fn snap(name: &str, v: serde_json::Value, root: &Path) {
 /// relative to the importer (enough for these fixtures).
 fn graph(root: &Path) -> MemGraph {
     let mut files = Vec::new();
-    turborepo_trace_frameworks::fsx::walk_files(root, &mut |p| {
+    turborepo_trace_core::fsx::walk_files(root, &mut |p| {
         let e = p.extension().and_then(|e| e.to_str()).unwrap_or("");
         if matches!(e, "ts" | "tsx" | "js" | "mjs" | "css" | "json") {
             files.push(p.to_path_buf());
@@ -476,7 +476,7 @@ fn setup() -> Setup {
     let g = graph(&root);
     let specs = specs(&root);
     let mut files = Vec::new();
-    turborepo_trace_frameworks::fsx::walk_files(&root, &mut |p| {
+    turborepo_trace_core::fsx::walk_files(&root, &mut |p| {
         if p.extension().is_some_and(|e| e == "ts" || e == "tsx")
             && !p.to_string_lossy().contains("/e2e/")
         {

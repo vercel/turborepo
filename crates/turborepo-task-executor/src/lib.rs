@@ -4,27 +4,25 @@
 //!
 //! # Architecture
 //!
-//! The executor is designed to be decoupled from turborepo-run
-//! through trait abstractions:
+//! The executor runs one task of a graph and the visitor dispatches the tasks
+//! of that graph to it. The executor is decoupled from turborepo-run and from
+//! automatic task caching through one trait:
 //!
-//! - [`MfeConfigProvider`]: Abstraction for microfrontends configuration
 //! - [`TaskAccessProvider`]: Abstraction for task access tracing
-//! - [`HashTrackerProvider`]: Abstraction for hash tracking
-//! - [`TaskErrorCollector`]: Abstraction for error collection
-//! - [`TaskWarningCollector`]: Abstraction for warning collection
 //!
 //! The main execution logic is in [`TaskExecutor`], which handles:
 //! - Cache checking and restoration
 //! - Process spawning and output handling
 //! - Cache saving on success
 //! - Error and warning collection
+//!
+//! A finished task's cache facts come back as a [`CacheRecord`], which the
+//! caller records; this crate names no hash tracker.
 
 mod command;
 mod exec;
+mod exec_config;
 mod managed;
-mod output;
-
-pub use managed::ManagedEnvironment;
 mod visitor;
 
 pub use command::{
@@ -32,77 +30,15 @@ pub use command::{
     ToolchainCommandProvider,
 };
 pub use exec::{
-    DryRunExecutor, ExecOutcome, HashTrackerProvider, InternalError, SuccessOutcome,
-    TaskErrorCollector, TaskExecutor, TaskWarningCollector,
+    CacheRecord, DryRunExecutor, ExecOutcome, InternalError, SuccessOutcome, TaskErrorCollector,
+    TaskExecutor, TaskWarningCollector,
 };
-pub use output::{StdWriter, TaskOutput};
-use serde::Serialize;
+pub use exec_config::ExecConfig;
+pub use managed::ManagedEnvironment;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_task_id::TaskId;
-use turborepo_types::{ContinueMode, EnvMode, ResolvedLogOrder, ResolvedLogPrefix, UIMode};
-pub use visitor::{
-    EngineExecutor, EngineMessage, EngineProvider, TaskCallback, command_invokes_turbo,
-};
+pub use visitor::{Error as VisitorError, Visitor, command_invokes_turbo};
 
-/// Configuration for task execution.
-///
-/// This struct contains all the options needed to configure task execution,
-/// extracted from the full `RunOpts` to reduce coupling.
-#[derive(Debug, Clone, Serialize)]
-pub struct ExecutorConfig {
-    /// Environment mode for task execution (strict or loose)
-    pub env_mode: EnvMode,
-    /// Log ordering mode (stream or grouped)
-    pub log_order: ResolvedLogOrder,
-    /// Log prefix mode (task name or none)
-    pub log_prefix: ResolvedLogPrefix,
-    /// Whether this is a single-package (non-monorepo) run
-    pub single_package: bool,
-    /// Whether running on GitHub Actions (affects output grouping)
-    pub is_github_actions: bool,
-    /// Maximum number of concurrent tasks
-    pub concurrency: u32,
-    /// UI mode (TUI, stream, or web)
-    pub ui_mode: UIMode,
-    /// How to handle task failures
-    pub continue_on_error: ContinueMode,
-    /// Whether to redirect stderr to stdout (for GitHub Actions log grouping)
-    pub redirect_stderr_to_stdout: bool,
-    /// Whether to infer the framework for each workspace
-    pub framework_inference: bool,
-}
-
-/// Trait for microfrontends configuration provider.
-///
-/// This trait abstracts the microfrontends configuration to allow the executor
-/// to work with MFE features without depending on the full
-/// MicrofrontendsConfigs implementation in turborepo-microfrontends-config.
-///
-/// # Implementors
-/// - `MicrofrontendsConfigs` in turborepo-microfrontends-config
-pub trait MfeConfigProvider: Send + Sync {
-    /// Returns true if the task has an associated microfrontends proxy
-    fn task_has_mfe_proxy(&self, task_id: &TaskId) -> bool;
-
-    /// Returns the development port for a task, if configured
-    fn dev_task_port(&self, task_id: &TaskId) -> Option<u16>;
-
-    /// Returns true if the task should use Turborepo's built-in proxy
-    fn task_uses_turborepo_proxy(&self, task_id: &TaskId) -> bool;
-
-    /// Returns true if any of the given tasks are dev tasks
-    fn has_dev_task<'a>(&self, task_ids: impl Iterator<Item = &'a TaskId<'static>>) -> bool;
-
-    /// Returns true if all configs should use the Turborepo proxy
-    fn should_use_turborepo_proxy(&self) -> bool;
-
-    /// Returns the dev tasks for a package, as a map from task ID to
-    /// application name
-    fn dev_tasks(&self, package_name: &str) -> Option<Vec<(TaskId<'static>, String)>>;
-
-    /// Returns the config filename path for a package
-    fn config_filename(&self, package_name: &str) -> Option<String>;
-}
+type Engine = turborepo_engine::Engine<turborepo_engine::Built, turborepo_types::TaskDefinition>;
 
 /// Trait for task access tracing provider.
 ///
@@ -110,9 +46,12 @@ pub trait MfeConfigProvider: Send + Sync {
 /// automatic caching features without depending on the full TaskAccess
 /// implementation in `turborepo-task-access`.
 ///
+/// Each task's executor owns a clone of the provider and runs on a spawned
+/// task, so an implementor is `'static`.
+///
 /// # Implementors
 /// - `TaskAccess` in `turborepo-task-access`
-pub trait TaskAccessProvider: Clone + Send + Sync {
+pub trait TaskAccessProvider: Clone + Send + Sync + 'static {
     /// Returns true if task access tracing is enabled
     fn is_enabled(&self) -> bool;
 
@@ -131,91 +70,65 @@ pub trait TaskAccessProvider: Clone + Send + Sync {
     fn save(&self) -> impl Future<Output = ()> + Send;
 }
 
-/// A no-op implementation of MfeConfigProvider for when MFE is not configured.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoMfeConfig;
-
-impl MfeConfigProvider for NoMfeConfig {
-    fn task_has_mfe_proxy(&self, _task_id: &TaskId) -> bool {
-        false
-    }
-
-    fn dev_task_port(&self, _task_id: &TaskId) -> Option<u16> {
-        None
-    }
-
-    fn task_uses_turborepo_proxy(&self, _task_id: &TaskId) -> bool {
-        false
-    }
-
-    fn has_dev_task<'a>(&self, _task_ids: impl Iterator<Item = &'a TaskId<'static>>) -> bool {
-        false
-    }
-
-    fn should_use_turborepo_proxy(&self) -> bool {
-        false
-    }
-
-    fn dev_tasks(&self, _package_name: &str) -> Option<Vec<(TaskId<'static>, String)>> {
-        None
-    }
-
-    fn config_filename(&self, _package_name: &str) -> Option<String> {
-        None
-    }
-}
-
-/// A no-op implementation of TaskAccessProvider for when task access tracing is
-/// disabled.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoTaskAccess;
-
-impl TaskAccessProvider for NoTaskAccess {
-    fn is_enabled(&self) -> bool {
-        false
-    }
-
-    fn get_env_var(&self, _task_hash: &str) -> (String, AbsoluteSystemPathBuf) {
-        // This should never be called when tracing is disabled
-        (String::new(), AbsoluteSystemPathBuf::default())
-    }
-
-    fn can_cache(&self, _task_hash: &str, _task_id: &str) -> Option<bool> {
-        None
-    }
-
-    async fn save(&self) {
-        // No-op
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::path::MAIN_SEPARATOR_STR;
+
+    use pretty_assertions::assert_eq;
+    use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
+    use turborepo_types::{TaskDefinition, TaskDefinitionExt, TaskLogSpec, TaskOutputs};
 
     #[test]
-    fn test_no_mfe_config() {
-        let config = NoMfeConfig;
-        let task_id = TaskId::new("web", "dev");
+    fn test_relative_output_globs() {
+        let task_defn = TaskDefinition {
+            outputs: TaskOutputs {
+                inclusions: vec![".next/**/*".to_string()],
+                exclusions: vec![".next/bad-file".to_string()],
+            },
+            ..Default::default()
+        };
 
-        assert!(!config.task_has_mfe_proxy(&task_id));
-        assert!(config.dev_task_port(&task_id).is_none());
-        assert!(!config.task_uses_turborepo_proxy(&task_id));
-        assert!(!config.has_dev_task([task_id].iter()));
-        assert!(!config.should_use_turborepo_proxy());
+        let workspace_dir = AnchoredSystemPath::new(match cfg!(windows) {
+            true => "apps\\foo",
+            false => "apps/foo",
+        })
+        .unwrap();
+
+        let relative_outputs = task_defn.repo_relative_user_outputs(workspace_dir);
+        let relative_prefix = match cfg!(windows) {
+            true => "apps\\foo\\",
+            false => "apps/foo/",
+        };
+        assert_eq!(
+            relative_outputs,
+            TaskOutputs {
+                inclusions: vec![format!("{relative_prefix}.next/**/*")],
+                exclusions: vec![format!("{relative_prefix}.next/bad-file")],
+            }
+        );
     }
 
     #[test]
-    fn test_no_task_access() {
-        let provider = NoTaskAccess;
+    fn test_escape_log_file() {
+        let empty = AnchoredSystemPath::empty();
+        let build_log = TaskLogSpec::new("foo", empty, "build", None);
+        let build_expected =
+            AnchoredSystemPathBuf::from_raw([".turbo", "turbo-build.log"].join(MAIN_SEPARATOR_STR))
+                .unwrap();
+        assert_eq!(build_log.archive_path(), &*build_expected);
 
-        assert!(!provider.is_enabled());
-        assert!(provider.can_cache("hash", "task").is_none());
-    }
+        let build_log = TaskLogSpec::new("foo", empty, "build:prod", None);
+        let build_expected = AnchoredSystemPathBuf::from_raw(
+            [".turbo", "turbo-build$colon$prod.log"].join(MAIN_SEPARATOR_STR),
+        )
+        .unwrap();
+        assert_eq!(build_log.archive_path(), &*build_expected);
 
-    #[tokio::test]
-    async fn test_no_task_access_save() {
-        let provider = NoTaskAccess;
-        provider.save().await; // Should not panic
+        let build_log = TaskLogSpec::new("foo", empty, "build:prod:extra", None);
+        let build_expected = AnchoredSystemPathBuf::from_raw(
+            [".turbo", "turbo-build$colon$prod$colon$extra.log"].join(MAIN_SEPARATOR_STR),
+        )
+        .unwrap();
+        assert_eq!(build_log.archive_path(), &*build_expected);
     }
 }

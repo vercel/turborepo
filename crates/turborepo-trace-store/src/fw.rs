@@ -1,10 +1,10 @@
 //! Test-framework inputs in the graph.
 //!
 //! During a build, every file of a dirty first-party package is offered to the
-//! graph frameworks ([`GRAPH_FRAMEWORKS`]: jest, vitest, pytest, go test, cargo
-//! test). Whatever an adapter contributes is stored in the file's shard like
-//! any other observation, so it is cached, keyed and invalidated with the
-//! shard:
+//! graph frameworks ([`GRAPH_FRAMEWORKS`]: jest, vitest, the Node.js test
+//! runner, pytest, go test, cargo test). Whatever an adapter contributes is
+//! stored in the file's shard like any other observation, so it is cached,
+//! keyed and invalidated with the shard:
 //!
 //! | Contribution | Stored as |
 //! |---|---|
@@ -24,7 +24,7 @@
 //! All of it lives in one group per file, with
 //! [`crate::shard::FRAMEWORK_LEVEL`] as its reference index. Adapters read the
 //! filesystem through the tracer's recording dir cache
-//! ([`turborepo_trace_frameworks::fsx::with_fs`]), so config discovery probes
+//! ([`turborepo_trace_core::fsx::with_fs`]), so config discovery probes
 //! and config reads are recorded too.
 //!
 //! Invalidation: the test's group lists its config files as config inputs
@@ -46,14 +46,14 @@ use std::{
 
 use turborepo_trace_core::{
     AnalyzedEdge, Edge, FileAnalysis, FileId, Phase, RefFlags, RefKind, Span, Target, Tracer,
-    Uncertainty,
+    Uncertainty, fsx,
     record::{self, Observations},
 };
 use turborepo_trace_frameworks::{
     DiscoveryMatcher, EdgeKind, Framework, FrameworkInputs, InputRole, ModuleResolver, Project,
     Target as FwTarget, TestInputs,
     common::is_path_request,
-    fsx, location,
+    location,
     mocks::{MockScan, mock_inputs},
 };
 
@@ -66,13 +66,14 @@ use crate::shard::{FRAMEWORK_LEVEL, LocatedRec};
 pub const GRAPH_FRAMEWORKS: &[(&str, &str)] = &[
     ("jest", "js"),
     ("vitest", "js"),
+    ("node-test", "js"),
     ("pytest", "python"),
     ("gotest", "go"),
     ("cargo-test", "rust"),
 ];
 
 /// Version of the framework integration, part of the options digest.
-pub const INTEGRATION_VERSION: &str = "frameworks-17.1";
+pub const INTEGRATION_VERSION: &str = "frameworks-24";
 
 /// The adapters of [`GRAPH_FRAMEWORKS`] that are compiled in.
 fn adapters() -> Vec<(&'static dyn Framework, &'static str)> {
@@ -80,6 +81,15 @@ fn adapters() -> Vec<(&'static dyn Framework, &'static str)> {
         .iter()
         .filter_map(|(id, lang)| turborepo_trace_frameworks::framework(id).map(|f| (f, *lang)))
         .collect()
+}
+
+/// The graph adapters this build compiles in, by id. Part of the graph's
+/// identity ([`crate::build::build_id`]): a build without one, such as pytest
+/// without the `python` feature, records fewer framework inputs in the same
+/// tree, so the two builds must not reuse each other's graph.
+pub fn support_key() -> String {
+    let ids: Vec<&'static str> = adapters().iter().map(|(f, _)| f.id()).collect();
+    ids.join(",")
 }
 
 /// Config file names of the graph frameworks (except `package.json`, a package
@@ -111,6 +121,10 @@ pub struct ConfigPaths {
     digests: Mutex<HashMap<String, u128>>,
     /// Whether the checkout lies below a directory called `node_modules`.
     below_node_modules: bool,
+    /// Repo-relative `package.json` paths, sorted, each with the runs of the
+    /// Node.js test runner its scripts start
+    /// ([`ConfigPaths::node_test_runs`]), read when first asked for.
+    manifests: Vec<(String, OnceLock<String>)>,
 }
 
 impl ConfigPaths {
@@ -134,7 +148,13 @@ impl ConfigPaths {
         let multi = (0..paths.len())
             .map(|_| std::sync::OnceLock::new())
             .collect();
+        let manifests = files
+            .iter()
+            .filter(|f| f.rsplit('/').next().unwrap_or(f) == "package.json")
+            .map(|f| (f.clone(), OnceLock::new()))
+            .collect();
         ConfigPaths {
+            manifests,
             repo: repo.to_path_buf(),
             paths,
             by_dir,
@@ -185,6 +205,60 @@ impl ConfigPaths {
     /// Where the checkout lies is no part of it: a shard whose records depend
     /// on that says so itself ([`place_state`]).
     pub fn digest_for(&self, root: &str) -> u128 {
+        let configs = self.config_digest_for(root);
+        let runs = self.node_test_runs(root);
+        if runs.is_empty() {
+            return configs;
+        }
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        h.update(&configs.to_le_bytes());
+        for r in runs {
+            h.update(&(r.len() as u64).to_le_bytes());
+            h.update(r.as_bytes());
+        }
+        h.digest128()
+    }
+
+    /// The runs of the Node.js test runner that can take a file of the package
+    /// rooted at `root` as a test: those the scripts of the manifests in its
+    /// directory tree and in the directories above it start
+    /// ([`turborepo_trace_frameworks::nodetest`]), as text without the place
+    /// of the checkout. The adapter reads the manifests without a record (a
+    /// manifest changes with every dependency entry), so the runs are part
+    /// of the package's first-party key: a script that comes to start the
+    /// runner, or names other files or preloads, traces the package again.
+    fn node_test_runs(&self, root: &str) -> Vec<&str> {
+        let prefix = if root.is_empty() {
+            String::new()
+        } else {
+            format!("{root}/")
+        };
+        self.manifests
+            .iter()
+            .filter(|(path, _)| {
+                let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+                // Below the root, or in a directory above it.
+                path.starts_with(prefix.as_str())
+                    || dir.is_empty()
+                    || root.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
+            })
+            .map(|(path, runs)| {
+                runs.get_or_init(|| {
+                    let runs =
+                        turborepo_trace_frameworks::nodetest::manifest_runs(&self.repo.join(path));
+                    if runs.is_empty() {
+                        return String::new();
+                    }
+                    format!("{path}: {runs:?}").replace(&*self.repo.to_string_lossy(), "")
+                })
+                .as_str()
+            })
+            .filter(|r| !r.is_empty())
+            .collect()
+    }
+
+    /// The part of [`ConfigPaths::digest_for`] that the config files decide.
+    fn config_digest_for(&self, root: &str) -> u128 {
         // With a multi config above, the set is every config below the highest
         // directory that has one plus the configs directly in the directories
         // above that one: a function of that directory alone (memoized; with a
@@ -285,15 +359,39 @@ struct FwEdge {
     /// Display form; the bare request for unresolved module requests (so the
     /// store can still link it through the lockfile).
     spec: String,
+    /// Original module request when `spec` is a human-readable label (alias
+    /// rewrite, module target, haste mock, mock replacement).
+    request: Option<String>,
+    /// Whether this edge was produced by a module mapper or alias rewrite.
+    is_alias: bool,
     succ: Vec<FileId>,
+    manifests: Vec<FileId>,
     links: Vec<FileId>,
     uncertainty: Option<Uncertainty>,
+}
+
+impl FwEdge {
+    fn split_manifests(mut self) -> impl Iterator<Item = Self> {
+        let manifest = (!self.manifests.is_empty()).then(|| Self {
+            kind: RefKind::Manifest,
+            phase: self.phase,
+            spec: self.spec.clone(),
+            request: self.request.clone(),
+            is_alias: false,
+            succ: std::mem::take(&mut self.manifests),
+            manifests: Vec::new(),
+            links: self.links.clone(),
+            uncertainty: None,
+        });
+        std::iter::once(self).chain(manifest)
+    }
 }
 
 /// A module request resolved with the tracer.
 #[derive(Clone, Debug, Default)]
 struct Resolved {
     succ: Vec<FileId>,
+    manifests: Vec<FileId>,
     links: Vec<FileId>,
     obs: Observations,
 }
@@ -626,8 +724,8 @@ impl<'a> Fw<'a> {
     /// asks for one test it asks for the load too. A log of these accesses,
     /// kept as a set of the file, was tried and no case needed it (go test,
     /// cargo test and pytest sequences,
-    /// `crates/turborepo-trace-store/tests/cutoff.rs`, `runners`; a file of
-    /// the package that goes keeps no file of it anyway).
+    /// `crates/turborepo-trace-store/tests/store/cutoff.rs`, `runners`; a file
+    /// of the package that goes keeps no file of it anyway).
     fn recorded<R>(&self, f: impl FnOnce() -> R) -> (R, Observations) {
         let frame = record::start();
         let r = fsx::with_fs(self.tracer.fs_arc(), f);
@@ -713,7 +811,7 @@ impl<'a> Fw<'a> {
     /// load of a config, the walk that finds one). `obs`: what the cache
     /// recorded (the paths that were not there, the contents read); `log`:
     /// what the adapter asked of the file system
-    /// ([`turborepo_trace_frameworks::fsx::Log`]); `config_files` (sorted):
+    /// ([`turborepo_trace_core::fsx::Log`]); `config_files` (sorted):
     /// files whose contents the caller records itself.
     ///
     /// - A path that was asked about is in the set whatever the answer was, as
@@ -767,7 +865,8 @@ impl<'a> Fw<'a> {
         Arc::clone(crate::once::init_once(&cell, || {
             LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (fw, lang) = self.adapters[ai];
-            let ((inputs, obs), mut log) = fsx::with_log(|| self.recorded(|| fw.load(config)));
+            let ((mut inputs, obs), mut log) = fsx::with_log(|| self.recorded(|| fw.load(config)));
+            dedupe_project_identities(&mut inputs);
             let mut config_files: Vec<PathBuf> = inputs.config_file.iter().cloned().collect();
             for p in &inputs.projects {
                 config_files.extend(p.config_file.iter().cloned());
@@ -853,7 +952,21 @@ impl<'a> Fw<'a> {
             })
         }))
     }
+}
 
+/// Drops a later project with the same config file and root. Repeated vitest
+/// references otherwise become two project states for one identity.
+fn dedupe_project_identities(inputs: &mut turborepo_trace_frameworks::FrameworkInputs) {
+    let mut seen = std::collections::HashSet::new();
+    inputs.projects.retain(|p| {
+        let Some(config) = p.config_file.clone() else {
+            return true;
+        };
+        seen.insert((config, p.root_dir.clone(), p.name.clone()))
+    });
+}
+
+impl<'a> Fw<'a> {
     /// The symbolic links inside the repository that the logged computation
     /// crossed to a real path, sorted. (A link above the repository is the
     /// machine's.)
@@ -922,7 +1035,13 @@ impl<'a> Fw<'a> {
                     // The request.
                     Some(0) => {
                         for e in &a.edges[g.edges.clone()] {
-                            out.succ.extend(e.succ.iter().copied());
+                            // A manifest consulted to resolve a runner or alias is not
+                            // itself a module loaded by the test.
+                            if e.edge.kind == RefKind::Manifest {
+                                out.manifests.extend(e.succ.iter().copied());
+                            } else {
+                                out.succ.extend(e.succ.iter().copied());
+                            }
                             out.links.extend(e.links.iter().copied());
                         }
                         out.obs.extend_from(&g.observations);
@@ -958,16 +1077,29 @@ impl<'a> Fw<'a> {
                 if self.tracer.fs().is_host_path(&p) {
                     return None;
                 }
+                let (real, real_id, links) = self.tracer.realize(&p);
+                let inside = !self.tracer.fs().is_host_path(&real);
                 if self.tracer.fs().is_file(&p) {
+                    let (succ, links) = if inside {
+                        (real_id, links)
+                    } else {
+                        (self.tracer.intern(&p), Vec::new())
+                    };
                     Some(FwEdge {
                         kind,
                         phase,
                         spec: format!("{label} {}", self.display(&p)),
-                        succ: vec![self.tracer.intern(&p)],
-                        links: Vec::new(),
+                        request: None,
+                        is_alias: false,
+                        manifests: Vec::new(),
+                        succ: vec![succ],
+                        links,
                         uncertainty: None,
                     })
                 } else {
+                    if inside && *real != *p {
+                        obs.missing.push(real.to_path_buf());
+                    }
                     obs.missing.push(p);
                     None
                 }
@@ -976,6 +1108,7 @@ impl<'a> Fw<'a> {
                 let r = self.resolve(lang, request, from_dir);
                 obs.extend_from(&r.obs);
                 let shown = self.shown_request(request);
+                let orig = shown.clone().into_owned();
                 let spec = if r.succ.is_empty() {
                     shown.into_owned()
                 } else {
@@ -985,7 +1118,10 @@ impl<'a> Fw<'a> {
                     kind,
                     phase,
                     spec,
+                    request: Some(orig),
+                    is_alias: false,
                     succ: r.succ,
+                    manifests: r.manifests,
                     links: r.links,
                     uncertainty: None,
                 })
@@ -1070,12 +1206,14 @@ impl<'a> Fw<'a> {
     fn mock_markers(&self, fw_id: &str, ti: &TestInputs, edges: &mut Vec<FwEdge>) {
         let at = self.display(&ti.test);
         for r in &ti.replaced {
-            edges.push(marker(format!(
+            let mut m = marker(format!(
                 "mock:replaces {fw_id} {} {} @ {at}:{}",
                 if r.by_path { "path" } else { "name" },
                 self.display(&r.module),
                 r.line
-            )));
+            ));
+            m.request = Some(r.request.clone());
+            edges.push(m);
         }
         for p in &ti.loaded_real {
             edges.push(marker(format!("mock:actual {}", self.display(p))));
@@ -1087,10 +1225,10 @@ impl<'a> Fw<'a> {
         // when its module is requested: `crate::compose::mocks` adds the edge from the
         // module to the mock.
         for l in &ti.lazy_mocks {
-            edges.push(marker(format!(
-                "mock:manual {fw_id} {} for {}",
-                self.display(&l.mock),
-                self.display(&l.module)
+            edges.push(marker(crate::compose::mocks::manual_marker(
+                fw_id,
+                &self.display(&l.mock),
+                &self.display(&l.module),
             )));
         }
     }
@@ -1373,7 +1511,7 @@ impl<'a> Fw<'a> {
                 for req in &hit.requests {
                     let r = self.resolve("js", req, dir);
                     obs.extend_from(&r.obs);
-                    if !r.succ.is_empty() {
+                    if !r.succ.is_empty() || !r.manifests.is_empty() {
                         edges.push(FwEdge {
                             kind: RefKind::Require,
                             phase: Phase::Runtime,
@@ -1384,7 +1522,10 @@ impl<'a> Fw<'a> {
                                 "{id}:{source} {spec} -> {}",
                                 turborepo_trace_core::fs::from_base(self.repo, req)
                             ),
+                            request: Some(spec.to_owned()),
+                            is_alias: !r.succ.is_empty(),
                             succ: r.succ,
+                            manifests: r.manifests,
                             links: r.links,
                             uncertainty: None,
                         });
@@ -1398,6 +1539,9 @@ impl<'a> Fw<'a> {
                         kind: RefKind::Require,
                         phase: Phase::Runtime,
                         spec: format!("{id}:haste_mock {name}"),
+                        request: Some(name.clone()),
+                        is_alias: false,
+                        manifests: Vec::new(),
                         succ: vec![self.tracer.intern(&mock)],
                         links: Vec::new(),
                         uncertainty: None,
@@ -1610,6 +1754,12 @@ impl<'a> Fw<'a> {
             cwds.sort();
             cwds.dedup();
             out.tests.push((fw.id(), cwds));
+            if fw.id() == "jest"
+                && let [pi] = matched.as_slice()
+                && l.inputs.projects[*pi].global.isolated_ts_jest
+            {
+                edges.push(marker("jest:isolated-transform".into()));
+            }
             obs.extend_from(cobs);
             // What the file does with the mock APIs is a fact of its extraction (none: it
             // uses none of them): the adapter does not scan the source for it again.
@@ -1668,7 +1818,8 @@ impl<'a> Fw<'a> {
             }
             let projects = self.js_projects_for(dir);
             if !projects.is_empty() {
-                for i in 0..a.edges.len() {
+                let groups = edge_groups(a);
+                for (i, &group) in groups.iter().enumerate() {
                     let e = &a.edges[i].edge;
                     if !matches!(
                         e.kind,
@@ -1681,18 +1832,22 @@ impl<'a> Fw<'a> {
                     {
                         continue;
                     }
-                    // A reference with several values (`a | b`: a table of module names, a
+                    // A reference with several values (a table of module names, a
                     // conditional) is mapped value by value: each one is a request the
-                    // runner's resolver sees on its own.
-                    let whole = e.spec.to_string();
+                    // runner's resolver sees on its own. Read exact literals from the
+                    // extraction when present so specifiers containing spaces, ` -> `,
+                    // or ` | ` are kept verbatim.
+                    let Some((specs, complete)) = edge_specs(a, i, group) else {
+                        continue;
+                    };
                     let unresolved = a.edges[i].succ.is_empty();
-                    let mut all_by_alias = true;
-                    for spec in whole.split(" | ") {
-                        if spec.is_empty() || spec.contains(' ') {
+                    let mut all_by_alias = complete && !specs.is_empty();
+                    for (spec, is_pattern) in specs {
+                        if spec.is_empty() || spec.contains('\n') {
                             all_by_alias = false;
                             continue;
                         }
-                        if spec.contains('*') {
+                        if is_pattern {
                             all_by_alias = false;
                             // A pattern (`'@shared/routes/' + name`, not a literal with a
                             // `*` in it) that nothing resolved, in a project with module
@@ -1701,7 +1856,6 @@ impl<'a> Fw<'a> {
                             if unresolved
                                 && !spec.starts_with(['.', '/'])
                                 && !spec.contains(':')
-                                && is_pattern_of(a, i, spec)
                                 && let Some((l, _)) = projects.iter().find(|(l, pi)| {
                                     !l.inputs.projects[*pi].resolution.aliases.is_empty()
                                 })
@@ -1719,11 +1873,10 @@ impl<'a> Fw<'a> {
                             }
                             continue;
                         }
-                        let spec = spec.to_string();
                         let mut resolved_by_alias = false;
                         for (l, pi) in projects.iter() {
                             let (es, o) = self.alias_edges(l, *pi, &spec, dir);
-                            resolved_by_alias |= es.iter().any(|x| x.spec.contains(" -> "));
+                            resolved_by_alias |= es.iter().any(|x| x.is_alias);
                             edges.extend(es);
                             obs.extend(o);
                             // A module a loader plugin of the runner compiles: what the plugin
@@ -1832,6 +1985,9 @@ impl<'a> Fw<'a> {
                         kind: RefKind::Require,
                         phase: Phase::Runtime,
                         spec: format!("{id}:require_actual {}", self.display(p)),
+                        request: None,
+                        is_alias: false,
+                        manifests: Vec::new(),
                         succ: vec![self.tracer.intern(p)],
                         links: Vec::new(),
                         uncertainty: None,
@@ -1892,8 +2048,8 @@ impl<'a> Fw<'a> {
         let file = self.tracer.intern(path);
         let first = a.edges.len();
         let mut seen = std::collections::HashSet::new();
-        for e in edges {
-            if !seen.insert((e.spec.clone(), e.succ.clone())) {
+        for e in edges.into_iter().flat_map(FwEdge::split_manifests) {
+            if !seen.insert((e.kind, e.spec.clone(), e.request.clone(), e.succ.clone())) {
                 continue;
             }
             a.edges.push(AnalyzedEdge {
@@ -1905,18 +2061,19 @@ impl<'a> Fw<'a> {
                         .map_or(Target::Unresolved, |&f| Target::File(f)),
                     kind: e.kind,
                     phase: e.phase,
-                    // `<framework>:config <path>`: loaded by the runner, not by the test.
-                    flags: if e
-                        .spec
-                        .split_once(' ')
-                        .is_some_and(|(label, _)| label.ends_with(":config"))
-                    {
-                        RefFlags::CONFIG
-                    } else {
-                        RefFlags::empty()
+                    flags: match e.spec.split_once(' ').map(|(label, _)| label) {
+                        // `<framework>:config <path>`: loaded by the runner, not by the
+                        // test.
+                        Some(label) if label.ends_with(":config") => RefFlags::CONFIG,
+                        // A crate that cargo links into the tests of the file's crate (a
+                        // dev-dependency of its unit tests): a crate that depends on the
+                        // file's crate is built without it.
+                        Some("cargo-test:linked_crate") => RefFlags::TEST,
+                        _ => RefFlags::empty(),
                     },
                     span: Span::DUMMY,
                     spec: e.spec.into(),
+                    request: e.request.map(Into::into),
                     uncertainty: e.uncertainty,
                 },
                 succ: e.succ,
@@ -1944,6 +2101,7 @@ impl<'a> Fw<'a> {
                     flags: RefFlags::empty(),
                     span: Span::DUMMY,
                     spec: format!("framework: {}", u.detail).into(),
+                    request: None,
                     uncertainty: Some(u),
                 },
                 succ: Vec::new(),
@@ -2002,9 +2160,12 @@ impl<'f, 'a> Resolver<'f, 'a> {
             // Whatever the caller does with the result, the file depends on what was found.
             let path = |f: &FileId| self.fw.tracer.path_of(*f).to_path_buf();
             let links: Vec<PathBuf> = r.links.iter().map(path).collect();
-            self.reached
-                .borrow_mut()
-                .extend(r.succ.iter().map(|f| (path(f), links.clone())));
+            self.reached.borrow_mut().extend(
+                r.succ
+                    .iter()
+                    .chain(&r.manifests)
+                    .map(|f| (path(f), links.clone())),
+            );
             self.seen
                 .borrow_mut()
                 .push((request.to_owned(), from_dir.to_path_buf()));
@@ -2029,36 +2190,94 @@ impl ModuleResolver for Resolver<'_, '_> {
 
 impl Resolver<'_, '_> {
     fn all(&self, r: &Resolved) -> Vec<PathBuf> {
+        // Mock lookup also needs manifests standing in for uninstalled packages.
         r.succ
             .iter()
+            .chain(&r.manifests)
             .map(|&f| self.fw.tracer.path_of(f).to_path_buf())
             .collect()
     }
 }
 
-/// Whether `text`, one value of the specifier of edge `edge` of `a` as
-/// displayed, is a pattern of the reference (a specifier known in part), not a
-/// literal that happens to contain `*` (a glob string a plugin of the runner
-/// expands).
-fn is_pattern_of(a: &FileAnalysis, edge: usize, text: &str) -> bool {
-    fn any(spec: &turborepo_trace_core::Specifier<'_>, text: &str) -> bool {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum EdgeGroup {
+    Ref(u32),
+    FileLevel,
+    Unassigned,
+}
+
+/// Maps each edge index in `a.edges` to its owning reference group in one
+/// linear pass so per-edge specifier lookup stays O(1).
+fn edge_groups(a: &FileAnalysis) -> Vec<EdgeGroup> {
+    let mut map = vec![EdgeGroup::Unassigned; a.edges.len()];
+    for g in a.groups.iter().rev() {
+        let kind = match g.ref_index {
+            Some(ri) => EdgeGroup::Ref(ri),
+            None => EdgeGroup::FileLevel,
+        };
+        let end = g.edges.end.min(map.len());
+        let start = g.edges.start.min(end);
+        map[start..end].fill(kind);
+    }
+    map
+}
+
+/// The individual specifiers of `a.edges[edge]`, as `(text, is_pattern)`, and
+/// whether every alternative was a known specifier (false when an alternative
+/// is `Specifier::Unknown`). Returns `None` for file-level special-case edges
+/// (`EdgeGroup::FileLevel`), which are not user import statements.
+fn edge_specs(
+    a: &FileAnalysis,
+    edge: usize,
+    group: EdgeGroup,
+) -> Option<(Vec<(String, bool)>, bool)> {
+    fn collect(
+        spec: &turborepo_trace_core::Specifier<'_>,
+        out: &mut Vec<(String, bool)>,
+        complete: &mut bool,
+    ) {
         match spec {
-            turborepo_trace_core::Specifier::Pattern(_) => spec.to_string() == text,
+            turborepo_trace_core::Specifier::Literal(s) => out.push((s.to_string(), false)),
+            turborepo_trace_core::Specifier::Pattern(_) => out.push((spec.to_string(), true)),
             turborepo_trace_core::Specifier::Alternatives(alts) => {
-                alts.iter().any(|s| any(s, text))
+                for alt in alts {
+                    collect(alt, out, complete);
+                }
             }
-            _ => false,
+            turborepo_trace_core::Specifier::Unknown => *complete = false,
         }
     }
-    let Some(ex) = a.extraction.as_ref() else {
-        return false;
-    };
-    a.groups
-        .iter()
-        .find(|g| g.edges.contains(&edge))
-        .and_then(|g| g.ref_index)
-        .and_then(|ri| ex.refs.get(ri as usize))
-        .is_some_and(|r| any(&r.spec, text))
+    let text = a.edges[edge].edge.spec.as_ref();
+    match group {
+        EdgeGroup::FileLevel => None,
+        EdgeGroup::Ref(ri) => {
+            if let Some(r) = a
+                .extraction
+                .as_ref()
+                .and_then(|ex| ex.refs.get(ri as usize))
+            {
+                if let turborepo_trace_core::Specifier::Literal(s) = &r.spec
+                    && s.as_ref() == text
+                {
+                    return Some((vec![(text.to_owned(), false)], true));
+                }
+                if r.spec.to_string() == text {
+                    let mut out = Vec::new();
+                    let mut complete = true;
+                    collect(&r.spec, &mut out, &mut complete);
+                    return Some((out, complete));
+                }
+            }
+            Some((vec![(text.to_owned(), false)], true))
+        }
+        EdgeGroup::Unassigned => {
+            let specs = text
+                .split(" | ")
+                .map(|s| (s.to_owned(), s.contains('*')))
+                .collect();
+            Some((specs, true))
+        }
+    }
 }
 
 /// The working directories a test of `project` may run in: the framework's rule
@@ -2143,6 +2362,9 @@ fn marker(spec: String) -> FwEdge {
         kind: RefKind::Manifest,
         phase: Phase::Runtime,
         spec,
+        request: None,
+        is_alias: false,
+        manifests: Vec::new(),
         succ: Vec::new(),
         links: Vec::new(),
         uncertainty: None,
@@ -2340,5 +2562,92 @@ mod tests {
         assert_eq!(package_name("lodash/fp"), "lodash");
         assert_eq!(package_name("@a/b/c"), "@a/b");
         assert_eq!(package_name("x"), "x");
+    }
+
+    #[test]
+    fn edge_specs_maps_many_groups_in_linear_time() {
+        use turborepo_trace_core::{CachedExtraction, LangId, RawRef, RefGroup, Specifier, Tracer};
+
+        let n = 20_000usize;
+        let tmp = tempfile::tempdir().unwrap();
+        let tracer = Tracer::builder().base(tmp.path()).build().unwrap();
+        let file = tracer.intern(&tmp.path().join("a.ts"));
+        let mut refs = Vec::with_capacity(n);
+        let mut edges = Vec::with_capacity(n + 1);
+        let mut groups = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let spec = if i == n - 1 { "foo -> bar" } else { "./dep" };
+            refs.push(RawRef::new(
+                RefKind::Import,
+                Specifier::literal(spec),
+                Span::new(0, 1),
+            ));
+            edges.push(AnalyzedEdge {
+                edge: Edge {
+                    from: file,
+                    to: Target::Unresolved,
+                    kind: RefKind::Import,
+                    phase: Phase::Runtime,
+                    flags: RefFlags::empty(),
+                    span: Span::new(0, 1),
+                    spec: spec.into(),
+                    request: None,
+                    uncertainty: None,
+                },
+                succ: Vec::new(),
+                links: Vec::new(),
+            });
+            groups.push(RefGroup {
+                ref_index: Some(i as u32),
+                edges: i..i + 1,
+                observations: Observations::default(),
+            });
+        }
+        edges.push(AnalyzedEdge {
+            edge: Edge {
+                from: file,
+                to: Target::Unresolved,
+                kind: RefKind::Require,
+                phase: Phase::Runtime,
+                flags: RefFlags::empty(),
+                span: Span::DUMMY,
+                spec: "prisma: schema.prisma".into(),
+                request: None,
+                uncertainty: None,
+            },
+            succ: Vec::new(),
+            links: Vec::new(),
+        });
+        groups.push(RefGroup {
+            ref_index: None,
+            edges: n..n + 1,
+            observations: Observations::default(),
+        });
+        let a = FileAnalysis {
+            path: tmp.path().join("a.ts"),
+            extraction: Some(CachedExtraction {
+                lang: LangId("js"),
+                refs,
+                ref_lines: vec![1; n],
+                diagnostics: Vec::new(),
+                diagnostic_lines: Vec::new(),
+                facts: Vec::new(),
+            }),
+            hash: None,
+            edges,
+            groups,
+            read_error: None,
+            head: None,
+        };
+
+        let map = edge_groups(&a);
+        assert_eq!(map.len(), n + 1);
+        for (i, &group) in map.iter().enumerate().take(n) {
+            let (specs, complete) = edge_specs(&a, i, group).unwrap();
+            assert!(complete);
+            let expected = if i == n - 1 { "foo -> bar" } else { "./dep" };
+            assert_eq!(specs, [(expected.to_owned(), false)]);
+        }
+        assert!(edge_specs(&a, n, map[n]).is_none());
     }
 }

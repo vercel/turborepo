@@ -9,11 +9,16 @@
 //!
 //! A `/` starts a regex literal when the previous significant token cannot end
 //! an expression ([`Lexer::regex_allowed`]): punctuators and operators,
-//! expression keywords (`return`, `typeof`, `case`, `yield`, `await`, `void`,
-//! `delete`, `instanceof`, `in`, `of`, `new`, `throw`, `else`, `do`, `extends`,
-//! `default`), the `)` of `if/while/for/with (...)` and the `}` that closes a
-//! block (as opposed to an object literal or a template substitution). Keywords
-//! used as property names (`a.return / 2`) are plain identifiers.
+//! expression keywords (`return`, `typeof`, `case`, `void`, `delete`,
+//! `instanceof`, `in`, `new`, `throw`, `else`, `do`, `extends`, `default`),
+//! the `)` of `if/while/for/with (...)` and the `}` that closes a block (as
+//! opposed to an object literal or a template substitution). `of` allows a
+//! regex only as the keyword of a `for`-`of` head; `await` and `yield` only
+//! inside an `async` function or a generator. Elsewhere they are identifiers,
+//! so a following `/` is division. A slash after `await` at the top level is
+//! ambiguous (module versus script) and is kept as division with an
+//! uncertainty, rather than swallowed into a regex. Keywords used as property
+//! names (`a.return / 2`) are plain identifiers.
 //! In TypeScript, a `!` glued to the end of an expression is the non-null
 //! assertion.
 //!
@@ -82,8 +87,14 @@ mod tests;
 use std::path::Path;
 
 pub use tables::Kw;
-use tables::{IDENT, IDENT_CLASS, IDENT_START, IDENT_START_ASCII, keyword, unicode_ws_len};
+use tables::{
+    IDENT, IDENT_CLASS, IDENT_START, IDENT_START_ASCII, is_unicode_line_terminator,
+    keyword_escaped, unicode_ws_len,
+};
+pub(crate) use tables::{ident_eq, write_decoded_ident};
 use turborepo_trace_core::{Span, Uncertainty, UncertaintyKind, lexkit::blocks::find_any3};
+
+use crate::imports::{Comment, CommentKind};
 
 /// Whether and how JSX is recognized.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -294,6 +305,40 @@ impl Token {
     }
 }
 
+/// Index of the next JavaScript line terminator at or after `from`
+/// (`\n`, `\r`, U+2028, U+2029), or `src.len()`.
+pub(crate) fn line_terminator_at(src: &[u8], from: usize) -> usize {
+    let mut i = from;
+    while i < src.len() {
+        match memchr::memchr3(b'\n', b'\r', 0xE2, &src[i..]) {
+            None => return src.len(),
+            Some(rel) => {
+                let at = i + rel;
+                if src[at] != 0xE2 || is_unicode_line_terminator(&src[at..]) {
+                    return at;
+                }
+                i = at + 1;
+            }
+        }
+    }
+    src.len()
+}
+
+/// How many JavaScript line terminators `src` contains.
+pub(crate) fn count_line_terminators(src: &[u8]) -> u32 {
+    let mut n = 0u32;
+    let mut i = 0usize;
+    while i < src.len() {
+        let at = line_terminator_at(src, i);
+        if at >= src.len() {
+            break;
+        }
+        n = n.saturating_add(1);
+        i = at + if src[at] == 0xE2 { 3 } else { 1 };
+    }
+    n
+}
+
 /// The offset just past the `*/` that closes a block comment whose body starts
 /// at `from`. A `memchr` loop: cheaper than building a `memmem` searcher for
 /// the short comments (`/*#__PURE__*/`) that fill bundles.
@@ -315,10 +360,15 @@ fn block_comment_end(src: &[u8], from: usize) -> Option<usize> {
 /// the brackets do not balance before the end of input. One forward pass: angle
 /// brackets count only outside `( [ {` (inside, they are balanced or part of
 /// `=>`), and strings, template literal types and comments are skipped.
-fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<usize> {
+fn jsx_type_args_end(
+    src: &[u8],
+    lt: usize,
+    collect_comments: bool,
+) -> Option<(usize, Vec<Comment>)> {
     let mut angle = 0u32;
     let mut nest = 0u32;
     let mut i = lt;
+    let mut comments = Vec::new();
     loop {
         let b = *src.get(i)?;
         i += 1;
@@ -327,7 +377,7 @@ fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<usize> {
             b'>' if nest == 0 => {
                 angle -= 1;
                 if angle == 0 {
-                    return Some(i);
+                    return Some((i, comments));
                 }
             }
             // `=>` of a function type.
@@ -347,8 +397,30 @@ fn jsx_type_args_end(src: &[u8], lt: usize) -> Option<usize> {
                 }
             },
             b'/' => match src.get(i) {
-                Some(b'/') => i = i + memchr::memchr(b'\n', &src[i..])?,
-                Some(b'*') => i = block_comment_end(src, i + 1)?,
+                Some(b'/') => {
+                    let start = i - 1;
+                    let end = line_terminator_at(src, i);
+                    if collect_comments {
+                        comments.push(Comment {
+                            span: Span::from_usize(start, end),
+                            content_span: Span::from_usize(start + 2, end),
+                            kind: CommentKind::Line,
+                        });
+                    }
+                    i = end;
+                }
+                Some(b'*') => {
+                    let start = i - 1;
+                    let end = block_comment_end(src, i + 1)?;
+                    if collect_comments {
+                        comments.push(Comment {
+                            span: Span::from_usize(start, end),
+                            content_span: Span::from_usize(start + 2, end.saturating_sub(2)),
+                            kind: CommentKind::Block,
+                        });
+                    }
+                    i = end;
+                }
                 _ => {}
             },
             // A statement end: these were not type arguments.
@@ -431,7 +503,24 @@ struct Ctx {
     kind: CtxKind,
     /// Open `?` count of the enclosing context, restored on pop.
     saved_ternary: u32,
+    /// This `{` is a `function` body. The saved flags are the enclosing body's.
+    fn_body: bool,
+    saved_async: bool,
+    saved_gen: bool,
+    /// `for (` / `for await (` head: 0 none, 1 before the LHS, 2 LHS seen, 3
+    /// past `of` / `in` or a C-style `;`.
+    for_phase: u8,
+    /// This frame opened the current for-head. `saved_for` is the outer one.
+    opens_for: bool,
+    saved_for: Option<u32>,
 }
+
+/// `for (` head: no binding yet.
+const FOR_START: u8 = 1;
+/// `for (` head: a binding or left-hand side has been seen.
+const FOR_LHS: u8 = 2;
+/// `for (` head: past the `of` / `in`, or a C-style `for (;;)`.
+const FOR_RHS: u8 = 3;
 
 /// The lexer. See the module documentation.
 #[derive(Debug)]
@@ -464,6 +553,10 @@ pub struct Lexer<'s> {
     /// [`Lexer::open_jsx_tag`]).
     jsx_type_args_failed: bool,
     error: Option<Uncertainty>,
+    /// Whether comments are collected while lexing.
+    collect_comments: bool,
+    /// Comments seen so far, in source order (empty unless collected).
+    comments: Vec<Comment>,
     /// The lowest context depth reached since [`Lexer::reset_low_water`].
     low_water: usize,
     /// Dynamic trigger words: bit `min(len, 15)` of entry `first byte` (see
@@ -486,6 +579,20 @@ pub struct Lexer<'s> {
     skim_short_first: turborepo_trace_core::lexkit::blocks::ByteSet,
     /// Second bytes of dynamic trigger words (a 256-bit set).
     dyn_second: [u64; 4],
+    /// `function` seen, waiting for its body. `(async, generator)`.
+    pending_fn: Option<(bool, bool)>,
+    /// The previous identifier may be followed by an expression (a regex).
+    last_expr_follows: bool,
+    /// The previous identifier is `await` outside a function: a following `/`
+    /// is division, and the file is uncertain rather than a hidden regex.
+    last_slash_ambiguous: bool,
+    /// Stack index of the innermost `for (` head. `None` outside one.
+    for_index: Option<u32>,
+    /// Innermost function body, if any: how many, and whether it is async or a
+    /// generator. Updated on push and pop, never by scanning the stack.
+    fn_depth: u32,
+    in_async: bool,
+    in_gen: bool,
 }
 
 #[cfg(test)]
@@ -502,7 +609,7 @@ impl<'s> Lexer<'s> {
             pos = 3;
         }
         if src[pos..].starts_with(b"#!") {
-            pos = memchr::memchr2(b'\n', b'\r', &src[pos..]).map_or(src.len(), |i| pos + i);
+            pos = line_terminator_at(src, pos);
         }
         Lexer {
             src,
@@ -526,6 +633,8 @@ impl<'s> Lexer<'s> {
             jsx_failed: false,
             jsx_type_args_failed: false,
             error: None,
+            collect_comments: false,
+            comments: Vec::new(),
             low_water: 0,
             dyn_filter: None,
             #[cfg(not(test))]
@@ -538,6 +647,13 @@ impl<'s> Lexer<'s> {
             skim_second: turborepo_trace_core::lexkit::blocks::ByteSet::EMPTY,
             skim_short_first: turborepo_trace_core::lexkit::blocks::ByteSet::EMPTY,
             dyn_second: [0; 4],
+            pending_fn: None,
+            last_expr_follows: false,
+            last_slash_ambiguous: false,
+            for_index: None,
+            fn_depth: 0,
+            in_async: false,
+            in_gen: false,
         }
     }
 
@@ -607,6 +723,42 @@ impl<'s> Lexer<'s> {
         self.error.take()
     }
 
+    /// Collect comments as lexing proceeds ([`Lexer::take_comments`]).
+    pub(crate) fn collect_comments(&mut self) {
+        self.collect_comments = true;
+    }
+
+    /// Takes the collected comments, in source order.
+    pub(crate) fn take_comments(&mut self) -> Vec<Comment> {
+        std::mem::take(&mut self.comments)
+    }
+
+    /// Records a line comment `start..end` (the delimiter is `//`).
+    #[inline]
+    fn record_line_comment(&mut self, start: usize, end: usize) {
+        if self.collect_comments {
+            self.comments.push(Comment {
+                span: Span::from_usize(start, end),
+                content_span: Span::from_usize(start + 2, end),
+                kind: CommentKind::Line,
+            });
+        }
+    }
+
+    /// Records a block comment `start..end`; `closed` says whether the
+    /// closing `*/` is inside the span.
+    #[inline]
+    fn record_block_comment(&mut self, start: usize, end: usize, closed: bool) {
+        if self.collect_comments {
+            let content_end = if closed { end.saturating_sub(2) } else { end };
+            self.comments.push(Comment {
+                span: Span::from_usize(start, end),
+                content_span: Span::from_usize(start + 2, content_end),
+                kind: CommentKind::Block,
+            });
+        }
+    }
+
     fn err(&mut self, start: usize, end: usize, what: &str) {
         if self.error.is_none() {
             self.error = Some(Uncertainty::new(
@@ -622,7 +774,7 @@ impl<'s> Lexer<'s> {
     pub fn regex_allowed(&self) -> bool {
         match self.last {
             TokKind::Eof => true,
-            TokKind::Ident => self.last_kw.expr_follows(),
+            TokKind::Ident => self.last_expr_follows,
             TokKind::PrivateName
             | TokKind::Number
             | TokKind::Str
@@ -651,7 +803,10 @@ impl<'s> Lexer<'s> {
             TokKind::Colon => !(self.last_colon_ternary || top == Some(CtxKind::Object)),
             TokKind::Ident => {
                 // `(): void {` is a TypeScript return type, not `void {}`.
-                !self.last_kw.object_follows() || (self.dialect.ts && self.last_kw == Kw::Void)
+                // `of` / `await` / `yield` open an object only in the role that
+                // starts an expression (`for (x of {})`, `await {}`).
+                let object = self.last_expr_follows && !matches!(self.last_kw, Kw::Do | Kw::Else);
+                !object || (self.dialect.ts && self.last_kw == Kw::Void)
             }
             // Values followed by `{`: a new statement after ASI, or a TypeScript type
             // (`(): Promise<T> {`, `(): string[] {`, `(): 'a' {`).
@@ -678,6 +833,12 @@ impl<'s> Lexer<'s> {
         self.stack.push(Ctx {
             kind,
             saved_ternary: self.ternary,
+            fn_body: false,
+            saved_async: false,
+            saved_gen: false,
+            for_phase: 0,
+            opens_for: false,
+            saved_for: None,
         });
         self.ternary = 0;
         self.jsx_top = matches!(kind, CtxKind::JsxTag | CtxKind::JsxChildren);
@@ -690,6 +851,14 @@ impl<'s> Lexer<'s> {
             self.try_depth -= 1;
         }
         self.ternary = c.saved_ternary;
+        if c.opens_for {
+            self.for_index = c.saved_for;
+        }
+        if c.fn_body {
+            self.fn_depth -= 1;
+            self.in_async = c.saved_async;
+            self.in_gen = c.saved_gen;
+        }
         // Code contexts (brackets, braces, `${`) are only pushed in code mode, so
         // popping one returns to code mode.
         self.jsx_top = matches!(
@@ -728,17 +897,134 @@ impl<'s> Lexer<'s> {
     /// it (the state part of [`Lexer::tok`]).
     #[inline(always)]
     fn commit(&mut self, kind: TokKind, kw: Kw) {
+        if kind == TokKind::Ident {
+            let (follows, ambiguous) = self.ident_role(kw);
+            self.last_expr_follows = follows;
+            self.last_slash_ambiguous = ambiguous;
+        } else {
+            self.last_slash_ambiguous = false;
+        }
+        self.note_for_head(kind, kw);
+        if kind == TokKind::Semi {
+            self.pending_fn = None;
+        }
         self.newline = false;
         self.prev_kw = self.last_kw;
         self.last = kind;
         self.last_kw = kw;
     }
 
+    /// Whether `of` here is the keyword of a `for`-`of` head (a regex may
+    /// follow it). `of` after `var` / `let` / `const` is the binding name.
+    fn of_is_keyword(&self) -> bool {
+        let Some(i) = self.for_index else {
+            return false;
+        };
+        let i = i as usize;
+        self.stack.len() == i + 1
+            && self.stack.get(i).is_some_and(|c| c.for_phase == FOR_LHS)
+            && !matches!(self.last_kw, Kw::Const | Kw::Let | Kw::Var)
+    }
+
+    /// `(expr may follow, slash is ambiguous)`.
+    fn ident_role(&self, kw: Kw) -> (bool, bool) {
+        match kw {
+            Kw::Of => (self.of_is_keyword(), false),
+            Kw::Yield => (self.fn_depth > 0 && self.in_gen, false),
+            Kw::Await => {
+                if self.fn_depth == 0 {
+                    (false, true)
+                } else {
+                    (self.in_async, false)
+                }
+            }
+            other => (other.expr_follows(), false),
+        }
+    }
+
+    fn note_for_head(&mut self, kind: TokKind, kw: Kw) {
+        let Some(i) = self.for_index else {
+            return;
+        };
+        let i = i as usize;
+        if self.stack.len() != i + 1 {
+            return;
+        }
+        let Some(phase) = self.stack.get(i).map(|c| c.for_phase) else {
+            return;
+        };
+        if phase == FOR_RHS {
+            return;
+        }
+        let next = match kind {
+            TokKind::Semi => FOR_RHS,
+            TokKind::Ident if phase == FOR_LHS && matches!(kw, Kw::Of | Kw::In) => FOR_RHS,
+            TokKind::Ident
+            | TokKind::Number
+            | TokKind::Str
+            | TokKind::Template
+            | TokKind::TemplateTail
+            | TokKind::LBracket
+            | TokKind::LBrace
+            | TokKind::Ellipsis
+            | TokKind::PrivateName
+            | TokKind::Dot
+            | TokKind::OptChain
+            | TokKind::RBracket
+            | TokKind::RBrace
+            | TokKind::RParen => FOR_LHS,
+            _ => phase,
+        };
+        self.stack[i].for_phase = next;
+    }
+
+    /// `async` immediately before the `function` at `start`, ignoring spaces.
+    fn async_before(&self, start: usize) -> bool {
+        let src = self.src;
+        let mut i = start;
+        while i > 0 && matches!(src[i - 1], b' ' | b'\t') {
+            i -= 1;
+        }
+        let n = 5;
+        i >= n && &src[i - n..i] == b"async" && (i == n || !IDENT[src[i - n - 1] as usize])
+    }
+
+    /// `*` immediately after the `function` keyword (a generator).
+    fn star_after(&self, end: usize) -> bool {
+        let src = self.src;
+        let mut i = end;
+        while matches!(src.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        src.get(i) == Some(&b'*')
+    }
+
+    fn arm_function(&mut self, start: usize, end: usize) {
+        self.pending_fn = Some((self.async_before(start), self.star_after(end)));
+    }
+
     /// Context bookkeeping for a `(` (already consumed).
     #[inline(always)]
     fn open_paren(&mut self) {
         let kind = self.paren_kind();
+        let for_head = kind == CtxKind::ParenCond
+            && (self.last_kw == Kw::For || (self.last_kw == Kw::Await && self.prev_kw == Kw::For));
         self.push(kind);
+        if for_head {
+            self.arm_for_head();
+        }
+    }
+
+    /// The paren just pushed is a `for` / `for await` head. O(1): the index is
+    /// stored, not searched.
+    pub(super) fn arm_for_head(&mut self) {
+        let idx = self.stack.len() as u32 - 1;
+        if let Some(top) = self.stack.last_mut() {
+            top.opens_for = true;
+            top.saved_for = self.for_index;
+            top.for_phase = FOR_START;
+        }
+        self.for_index = Some(idx);
     }
 
     /// The context a `(` here opens.
@@ -765,6 +1051,20 @@ impl<'s> Lexer<'s> {
             CtxKind::Object
         };
         self.push(kind);
+        if matches!(kind, CtxKind::Block | CtxKind::TryBlock)
+            && let Some((is_async, is_gen)) = self.pending_fn.take()
+        {
+            let saved_async = self.in_async;
+            let saved_gen = self.in_gen;
+            if let Some(top) = self.stack.last_mut() {
+                top.fn_body = true;
+                top.saved_async = saved_async;
+                top.saved_gen = saved_gen;
+            }
+            self.fn_depth += 1;
+            self.in_async = is_async;
+            self.in_gen = is_gen;
+        }
     }
 
     /// Ternary / `case` bookkeeping for a `:`.
@@ -870,8 +1170,9 @@ impl<'s> Lexer<'s> {
                 b'/' => match src.get(self.pos + 1) {
                     Some(b'/') => {
                         let start = self.pos;
-                        self.pos = memchr::memchr2(b'\n', b'\r', &src[start..])
-                            .map_or(src.len(), |i| start + i);
+                        let end = line_terminator_at(src, start);
+                        self.pos = end;
+                        self.record_line_comment(start, end);
                         // Only before any code: `last` is still the start-of-input marker.
                         if self.last == TokKind::Eof && src.get(start + 2) == Some(&b'/') {
                             return Some(Token {
@@ -890,13 +1191,15 @@ impl<'s> Lexer<'s> {
                         match block_comment_end(src, start + 2) {
                             Some(end) => {
                                 let body = &src[start + 2..end - 2];
-                                if memchr::memchr2(b'\n', b'\r', body).is_some() {
+                                if line_terminator_at(body, 0) < body.len() {
                                     self.newline = true;
                                 }
                                 self.pos = end;
+                                self.record_block_comment(start, end, true);
                             }
                             None => {
                                 self.pos = src.len();
+                                self.record_block_comment(start, src.len(), false);
                                 self.err(start, src.len(), "unterminated block comment");
                             }
                         }
@@ -905,7 +1208,12 @@ impl<'s> Lexer<'s> {
                 },
                 0x80.. => match unicode_ws_len(&src[self.pos..]) {
                     0 => break,
-                    n => self.pos += n,
+                    n => {
+                        if is_unicode_line_terminator(&src[self.pos..]) {
+                            self.newline = true;
+                        }
+                        self.pos += n;
+                    }
                 },
                 _ => break,
             }
@@ -1004,7 +1312,7 @@ impl<'s> Lexer<'s> {
                                 | TokKind::Number
                                 | TokKind::Bang
                         )
-                        && (self.last != TokKind::Ident || !self.last_kw.expr_follows())
+                        && (self.last != TokKind::Ident || !self.last_expr_follows)
                         && (self.last != TokKind::Bang || self.last_bang_postfix);
                     let t = self.punct(start, 1, TokKind::Bang);
                     self.last_bang_postfix = postfix;
@@ -1034,6 +1342,9 @@ impl<'s> Lexer<'s> {
                 _ => self.punct(start, 1, TokKind::Star),
             },
             b'/' => {
+                if self.last_slash_ambiguous {
+                    self.err(start, start + 1, "ambiguous slash after contextual keyword");
+                }
                 if self.regex_allowed() {
                     self.regex(start)
                 } else if src.get(start + 1) == Some(&b'=') {
@@ -1168,11 +1479,10 @@ impl<'s> Lexer<'s> {
                 if IDENT_START_ASCII[b as usize] {
                     self.pos = start + 1;
                     self.skip_ident_tail();
-                    let kw = if matches!(self.last, TokKind::Dot | TokKind::OptChain) {
-                        Kw::None
-                    } else {
-                        keyword(&src[start..self.pos])
-                    };
+                    let kw = self.ident_kw(start, self.pos);
+                    if kw == Kw::Function {
+                        self.arm_function(start, self.pos);
+                    }
                     let bit = 1u64 << kw as u8;
                     let hit = (mask & bit != 0
                         && (kw != Kw::None || self.dyn_hit(start, self.pos)))
@@ -1292,13 +1602,28 @@ impl<'s> Lexer<'s> {
     /// for longer words.
     #[inline(always)]
     fn dyn_hit(&self, start: usize, end: usize) -> bool {
+        let raw = &self.src[start..end];
+        if raw.contains(&b'\\') {
+            let mut buf = [0u8; 24];
+            let Ok(Some(n)) = tables::write_decoded_ident(raw, &mut buf) else {
+                return false;
+            };
+            return self.dyn_hit_bytes(&buf[..n]);
+        }
+        self.dyn_hit_bytes(raw)
+    }
+
+    fn dyn_hit_bytes(&self, bytes: &[u8]) -> bool {
         match &self.dyn_filter {
             None => false,
             Some(f) => {
-                let len = end - start;
-                f[self.src[start] as usize] & (1 << len.min(15)) != 0
+                let Some(&first) = bytes.first() else {
+                    return false;
+                };
+                let len = bytes.len();
+                f[first as usize] & (1 << len.min(15)) != 0
                     && (len == 1 || {
-                        let s = self.src[start + 1];
+                        let s = bytes[1];
                         self.dyn_second[s as usize / 64] & (1 << (s % 64)) != 0
                     })
             }
@@ -1306,14 +1631,31 @@ impl<'s> Lexer<'s> {
     }
 
     #[inline(always)]
+    /// Keyword of the identifier at `start..end`, after decoding escapes. An
+    /// escape that cannot be decoded records an uncertainty and is not a
+    /// keyword.
+    fn ident_kw(&mut self, start: usize, end: usize) -> Kw {
+        let decoded = match keyword_escaped(&self.src[start..end]) {
+            Ok(kw) => kw,
+            Err(()) => {
+                self.err(start, end, "undecodable identifier escape");
+                Kw::None
+            }
+        };
+        if matches!(self.last, TokKind::Dot | TokKind::OptChain) {
+            Kw::None
+        } else {
+            decoded
+        }
+    }
+
     fn ident(&mut self, start: usize) -> Token {
         self.pos = start + 1;
         self.skip_ident_tail();
-        let kw = if matches!(self.last, TokKind::Dot | TokKind::OptChain) {
-            Kw::None
-        } else {
-            keyword(&self.src[start..self.pos])
-        };
+        let kw = self.ident_kw(start, self.pos);
+        if kw == Kw::Function {
+            self.arm_function(start, self.pos);
+        }
         let mut flags = 0;
         if kw != Kw::None {
             flags = self.keyword_flags(kw);
@@ -1673,8 +2015,13 @@ impl<'s> Lexer<'s> {
         if src.get(i) != Some(&b'<') {
             return;
         }
-        match jsx_type_args_end(src, i) {
-            Some(end) => self.pos = end,
+        match jsx_type_args_end(src, i, self.collect_comments) {
+            Some((end, comments)) => {
+                self.pos = end;
+                if self.collect_comments {
+                    self.comments.extend(comments);
+                }
+            }
             // Not type arguments. The scan may have read to the end of input, so it is not
             // tried again: the total work stays linear.
             None => self.jsx_type_args_failed = true,
@@ -1732,10 +2079,20 @@ impl<'s> Lexer<'s> {
                         return self.after_jsx_element(start);
                     }
                     Some(b'/') => {
-                        self.pos =
-                            memchr::memchr(b'\n', &src[start..]).map_or(src.len(), |i| start + i);
+                        let end = line_terminator_at(src, start);
+                        self.pos = end;
+                        self.record_line_comment(start, end);
                     }
-                    Some(b'*') => self.pos = block_comment_end(src, start + 2).unwrap_or(src.len()),
+                    Some(b'*') => match block_comment_end(src, start + 2) {
+                        Some(end) => {
+                            self.pos = end;
+                            self.record_block_comment(start, end, true);
+                        }
+                        None => {
+                            self.pos = src.len();
+                            self.record_block_comment(start, src.len(), false);
+                        }
+                    },
                     _ => {
                         self.pos += 1;
                         self.jsx_fail(start, "unexpected `/` in JSX tag");

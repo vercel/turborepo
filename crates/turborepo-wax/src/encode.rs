@@ -64,21 +64,21 @@ macro_rules! nsepexpr {
 }
 
 /// Describes errors that occur when compiling a glob expression.
-///
-/// **This error only occurs when the size of the compiled program is too
-/// large.** All other compilation errors are considered internal bugs and will
-/// panic.
 #[derive(Clone, Debug, Error)]
 #[error("failed to compile glob: {kind}")]
 pub struct CompileError {
     kind: CompileErrorKind,
 }
 
-#[derive(Clone, Copy, Debug, Error)]
+#[derive(Clone, Debug, Error)]
 #[non_exhaustive]
 enum CompileErrorKind {
     #[error("oversized program")]
     OversizedProgram,
+    #[error("{0}")]
+    Syntax(String),
+    #[error("{0}")]
+    Other(String),
 }
 
 #[cfg(feature = "miette")]
@@ -87,6 +87,8 @@ impl Diagnostic for CompileError {
     fn code<'a>(&'a self) -> Option<Box<dyn 'a + Display>> {
         Some(Box::new(String::from(match self.kind {
             CompileErrorKind::OversizedProgram => "wax::glob::oversized_program",
+            CompileErrorKind::Syntax(_) => "wax::glob::syntax",
+            CompileErrorKind::Other(_) => "wax::glob::compile",
         })))
     }
 }
@@ -174,7 +176,12 @@ where
         RegexError::CompiledTooBig(_) => CompileError {
             kind: CompileErrorKind::OversizedProgram,
         },
-        _ => panic!("failed to compile glob"),
+        RegexError::Syntax(error) => CompileError {
+            kind: CompileErrorKind::Syntax(error),
+        },
+        error => CompileError {
+            kind: CompileErrorKind::Other(error.to_string()),
+        },
     })
 }
 

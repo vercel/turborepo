@@ -2,6 +2,7 @@
 
 //! Exercise the installed panic hook in a subprocess so its output and CI
 //! environment do not interfere with other tests.
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     path::PathBuf,

@@ -114,6 +114,7 @@ fn fixture(root: &std::path::Path, docker: bool) -> Result<PruneInput, Box<dyn s
             experimental_setup: true,
             ..Default::default()
         },
+        root_config: None,
     })
 }
 

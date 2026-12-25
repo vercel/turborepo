@@ -15,9 +15,6 @@
 //! - [`output`]: `list`, `json`, `dot` and `tree`.
 //! - [`patch`]: derived facts layered on a graph ([`Patched`]): per-entry edges
 //!   for references that depend on the entry that runs them, and hints.
-//! - [`audit`]: the unlikely-path audit of an `affected` selection:
-//!   plausibility signals per entry and the sources of implausible selections,
-//!   ranked by trigger.
 //!
 //! ```
 //! use turborepo_trace_graph::{Engine, MemGraph, RefKind};
@@ -42,13 +39,11 @@
 // Every public item is documented.
 #![warn(missing_docs)]
 
-pub mod attr;
-pub mod audit;
 pub mod barrel;
 pub mod change;
 mod engine;
 pub mod floor;
-pub mod glob;
+pub use turborepo_trace_core::path_glob as glob;
 mod index;
 pub mod json;
 pub mod loads;
@@ -65,7 +60,7 @@ pub mod vocab;
 pub use change::{
     AffectedOptions, AffectedReport, Cause, Change, ChangeKind, ChangeList, ChangeSet,
     ChangeSource, Disposition, EntryResult, GivenChanges, Policy, ScopedPackage, UncertainSite,
-    UncertaintyCounts, UncertaintyNote, Verdict,
+    UncertaintyCounts, UncertaintyNote, Verdict, config_consumption, runtime_data_consumption,
 };
 pub use engine::{Engine, EngineOptions, FUNCTIONS, QueryResult, Value};
 pub use floor::{

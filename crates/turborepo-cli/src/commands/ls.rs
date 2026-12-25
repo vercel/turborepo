@@ -15,13 +15,13 @@ use serde::Serialize;
 use thiserror::Error;
 use turborepo_query::affected_query::escape_graphql_string;
 use turborepo_query_api::{QueryRun, QueryServer};
-use turborepo_repository::package_graph::PackageName;
+use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_run::builder::RunBuilder;
 use turborepo_signals::{SignalHandler, listeners::get_signal};
+use turborepo_style::{BOLD, BOLD_GREEN, ColorConfig, GREY, color, cwrite, cwriteln};
 use turborepo_telemetry::events::command::CommandEventBuilder;
-use turborepo_ui::{BOLD, BOLD_GREEN, ColorConfig, GREY, color, cwrite, cwriteln};
 
-use crate::{cli, cli::OutputFormat, commands::CommandBase};
+use crate::{cli, cli::OutputFormat, commands::RunCtx};
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
@@ -49,6 +49,21 @@ fn package_details_query(packages: &[String]) -> String {
     }
     query.push_str(" }");
     query
+}
+
+/// Map a user argument to graph identities. A bare name expands to every
+/// toolchain's package of that name, JavaScript not preferred; a qualified
+/// label selects one. Unknown arguments pass through unchanged so the
+/// existing not-found diagnostic reports them.
+fn resolve_package_arg(graph: &PackageGraph, arg: &str) -> Vec<String> {
+    let matches = graph.resolve_package_selector(arg);
+    if matches.is_empty() {
+        return vec![arg.to_string()];
+    }
+    matches
+        .iter()
+        .map(|package| package.as_str().to_string())
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -91,7 +106,7 @@ struct PackageDetailsList {
 }
 
 pub async fn run(
-    base: CommandBase,
+    base: RunCtx,
     packages: Vec<String>,
     telemetry: CommandEventBuilder,
     output: Option<OutputFormat>,
@@ -126,20 +141,25 @@ pub async fn run(
     // A pure Cargo workspace has no JavaScript package manager to display.
     let package_manager_name = run
         .pkg_dep_graph()
+        .javascript()
         .package_manager()
         .map(|pm| pm.name().to_string())
         .unwrap_or_default();
+    let packages: Vec<String> = packages
+        .iter()
+        .flat_map(|package| resolve_package_arg(run.pkg_dep_graph(), package))
+        .collect();
     let filtered_pkgs = run.filtered_pkgs().clone();
     let run: Arc<dyn QueryRun> = Arc::new(run);
 
     if packages.is_empty() {
         let repo = query_packages(run, query_server, &filtered_pkgs, &package_manager_name).await?;
-        ignore_broken_pipe(print_repo_details(
-            &mut io::stdout().lock(),
+        print_repo_details(
+            &mut turborepo_stdio::stdout().lock(),
             &repo,
             color_config,
             output,
-        ))?;
+        )?;
     } else {
         match output {
             Some(OutputFormat::Json) => {
@@ -149,7 +169,7 @@ pub async fn run(
                     packages: details_list,
                 };
                 let json = serde_json::to_string_pretty(&list)?;
-                ignore_broken_pipe(writeln!(io::stdout().lock(), "{json}").map_err(Into::into))?;
+                writeln!(turborepo_stdio::stdout().lock(), "{json}")?;
             }
             Some(OutputFormat::Pretty) | None => {
                 // Preserve the existing partial-output behavior when an argument is missing:
@@ -157,7 +177,7 @@ pub async fn run(
                 let valid_count = packages
                     .iter()
                     .position(|package| {
-                        run.repo_context()
+                        run.workspace()
                             .pkg_dep_graph()
                             .package_view(&PackageName::from(package.as_str()))
                             .is_none()
@@ -167,11 +187,11 @@ pub async fn run(
                     let details =
                         query_package_details(run.clone(), query_server, &packages[..valid_count])
                             .await?;
-                    ignore_broken_pipe(print_package_details(
-                        &mut io::stdout().lock(),
+                    print_package_details(
+                        &mut turborepo_stdio::stdout().lock(),
                         &details,
                         color_config,
-                    ))?;
+                    )?;
                 }
                 if let Some(package) = packages.get(valid_count) {
                     return Err(Error::PackageNotFound {
@@ -240,7 +260,7 @@ async fn query_package_details(
 ) -> Result<Vec<PackageDetailsDisplay>, cli::Error> {
     for package in packages {
         if run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .package_view(&PackageName::from(package.as_str()))
             .is_none()
@@ -355,15 +375,6 @@ fn parse_package_detail(
         dependencies,
         dependents,
     })
-}
-
-/// Treats a closed stdout (e.g. `turbo ls | head -1`) as a quiet success
-/// instead of an error, like other Unix tools do.
-fn ignore_broken_pipe(result: Result<(), cli::Error>) -> Result<(), cli::Error> {
-    match result {
-        Err(cli::Error::QueryOutput(error)) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        other => other,
-    }
 }
 
 fn print_repo_details(

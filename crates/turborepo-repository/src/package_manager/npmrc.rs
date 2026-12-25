@@ -1,7 +1,7 @@
 use std::io;
 
 use ini::Ini;
-use turbopath::AbsoluteSystemPath;
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES};
 
 pub const NPMRC_FILENAME: &str = ".npmrc";
 
@@ -32,7 +32,7 @@ impl NpmRc {
     pub fn from_file(repo_root: &AbsoluteSystemPath) -> Result<Self, Error> {
         let npmrc_path = repo_root.join_component(NPMRC_FILENAME);
         let npmrc = npmrc_path
-            .read_existing_to_string()?
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)?
             .map(|contents| Self::from_reader(contents.as_bytes()))
             .transpose()?
             .unwrap_or_default();

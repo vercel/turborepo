@@ -6,26 +6,24 @@ use turbopath::{
     PathError, UnknownPathType,
 };
 
-use crate::{
-    CacheError,
-    cache_archive::restore_directory::{CachedDirTree, realpath_existing_prefix},
-};
+use super::Error;
+use crate::cache_archive::restore_directory::{CachedDirTree, realpath_existing_prefix};
 
 pub fn restore_symlink(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &tar::Entry<impl Read>,
-) -> Result<AnchoredSystemPathBuf, CacheError> {
+) -> Result<AnchoredSystemPathBuf, Error> {
     let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
 
     let linkname = entry
         .link_name()?
-        .ok_or_else(|| CacheError::MalformedTar(Backtrace::capture()))?;
+        .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
 
     let processed_linkname = validate_linkname(anchor, &processed_name, &linkname)?;
 
     if processed_linkname.symlink_metadata().is_err() {
-        return Err(CacheError::LinkTargetDoesNotExist(
+        return Err(Error::LinkTargetDoesNotExist(
             processed_linkname.to_string(),
             Backtrace::capture(),
         ));
@@ -46,12 +44,12 @@ pub fn restore_symlink_allow_missing_target(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &tar::Entry<impl Read>,
-) -> Result<AnchoredSystemPathBuf, CacheError> {
+) -> Result<AnchoredSystemPathBuf, Error> {
     let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
 
     let linkname = entry
         .link_name()?
-        .ok_or_else(|| CacheError::MalformedTar(Backtrace::capture()))?;
+        .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
     let processed_linkname = validate_linkname(anchor, &processed_name, &linkname)?;
 
     actually_restore_symlink(
@@ -69,16 +67,16 @@ fn validate_linkname(
     anchor: &AbsoluteSystemPath,
     processed_name: &AnchoredSystemPathBuf,
     linkname: &std::path::Path,
-) -> Result<AbsoluteSystemPathBuf, CacheError> {
+) -> Result<AbsoluteSystemPathBuf, Error> {
     let linkname_str = linkname.to_str().ok_or_else(|| {
-        CacheError::PathError(
+        Error::Path(
             PathError::InvalidUnicode(linkname.to_string_lossy().to_string()),
             Backtrace::capture(),
         )
     })?;
 
     if is_windows_absolute_path(linkname_str) {
-        return Err(CacheError::LinkOutsideOfDirectory(
+        return Err(Error::LinkOutsideOfDirectory(
             linkname_str.to_string(),
             Backtrace::capture(),
         ));
@@ -86,7 +84,7 @@ fn validate_linkname(
 
     let processed_linkname = canonicalize_linkname(anchor, processed_name, linkname)?;
     if !processed_linkname.starts_with(anchor) {
-        return Err(CacheError::LinkOutsideOfDirectory(
+        return Err(Error::LinkOutsideOfDirectory(
             linkname_str.to_string(),
             Backtrace::capture(),
         ));
@@ -97,7 +95,7 @@ fn validate_linkname(
     if let Some(real_target) = realpath_existing_prefix(&raw_linkname)?
         && !real_target.starts_with(&real_anchor)
     {
-        return Err(CacheError::LinkOutsideOfDirectory(
+        return Err(Error::LinkOutsideOfDirectory(
             linkname_str.to_string(),
             Backtrace::capture(),
         ));
@@ -110,14 +108,14 @@ fn raw_linkname_path(
     anchor: &AbsoluteSystemPath,
     processed_name: &AnchoredSystemPathBuf,
     linkname: &str,
-) -> Result<AbsoluteSystemPathBuf, CacheError> {
+) -> Result<AbsoluteSystemPathBuf, Error> {
     if Utf8Path::new(linkname).is_absolute() {
         return Ok(AbsoluteSystemPathBuf::new(linkname.to_string())?);
     }
 
     let source = anchor.resolve(processed_name);
     let Some(parent) = source.parent() else {
-        return Err(CacheError::InvalidFilePath(
+        return Err(Error::InvalidFilePath(
             source.to_string(),
             Backtrace::capture(),
         ));
@@ -138,12 +136,12 @@ fn actually_restore_symlink<'a>(
     processed_name: &'a AnchoredSystemPath,
     processed_linkname: &AbsoluteSystemPath,
     entry: &tar::Entry<impl Read>,
-) -> Result<&'a AnchoredSystemPath, CacheError> {
+) -> Result<&'a AnchoredSystemPath, Error> {
     let link_name = entry
         .link_name()?
-        .ok_or_else(|| CacheError::MalformedTar(Backtrace::capture()))?;
+        .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
     let symlink_to = link_name.to_str().ok_or_else(|| {
-        CacheError::PathError(
+        Error::Path(
             PathError::InvalidUnicode(link_name.to_string_lossy().to_string()),
             Backtrace::capture(),
         )
@@ -184,9 +182,9 @@ pub fn canonicalize_linkname(
     anchor: &AbsoluteSystemPath,
     processed_name: &AnchoredSystemPathBuf,
     linkname: &std::path::Path,
-) -> Result<AbsoluteSystemPathBuf, CacheError> {
+) -> Result<AbsoluteSystemPathBuf, Error> {
     let linkname = linkname.try_into().map_err(|_| {
-        CacheError::PathError(
+        Error::Path(
             PathError::InvalidUnicode(linkname.to_string_lossy().to_string()),
             Backtrace::capture(),
         )
@@ -229,7 +227,7 @@ pub fn canonicalize_linkname(
         UnknownPathType::Anchored(cleaned_linkname) => {
             let source = anchor.resolve(processed_name);
             let Some(parent) = source.parent() else {
-                return Err(CacheError::InvalidFilePath(
+                return Err(Error::InvalidFilePath(
                     source.to_string(),
                     Backtrace::capture(),
                 ));

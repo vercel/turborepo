@@ -484,13 +484,13 @@ pub fn pack(out: &Path, dest: &Path, opts: &PackOptions) -> Result<PackReport, A
     let head = serde_json::to_vec(&header).expect("header serializes");
     let t2 = Instant::now();
 
-    let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
     if let Some(d) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(d).map_err(io(d))?;
     }
     let write = || -> std::io::Result<u64> {
+        let mut tmp = crate::temporary_file(dest)?;
         use std::io::Write;
-        let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+        let mut f = std::io::BufWriter::with_capacity(1 << 20, tmp.as_file_mut());
         f.write_all(MAGIC)?;
         f.write_all(&(head.len() as u32).to_le_bytes())?;
         f.write_all(&head)?;
@@ -501,15 +501,11 @@ pub fn pack(out: &Path, dest: &Path, opts: &PackOptions) -> Result<PackReport, A
             n += z.len() as u64;
         }
         f.flush()?;
+        drop(f);
+        tmp.persist(dest).map_err(|e| e.error)?;
         Ok(n)
     };
-    let bytes = match write().and_then(|n| std::fs::rename(&tmp, dest).map(|()| n)) {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(ArtifactError::Io(dest.to_path_buf(), e));
-        }
-    };
+    let bytes = write().map_err(io(dest))?;
     Ok(PackReport {
         header,
         bytes,
@@ -802,29 +798,22 @@ pub fn unpack(
 
     let store = out.join("store");
     std::fs::create_dir_all(&store).map_err(io(&store))?;
-    let suffix = format!("tmp.{}", std::process::id());
     let mut written = 0u64;
 
     // The pack: every chunk decompressed and written at its offset, in parallel.
     let pack_path = store.join(shard::PACK_FILE);
-    let pack_tmp = pack_path.with_extension(&suffix);
-    let install_pack = || -> Result<(), ArtifactError> {
+    let tmp = crate::temporary_file(&pack_path).map_err(io(&pack_path))?;
+    {
         use turborepo_trace_core::os::FileExt;
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&pack_tmp)
-            .map_err(io(&pack_tmp))?;
+        let f = tmp.as_file();
         let raw_len = header.sections[pack_si].raw;
-        f.set_len(raw_len).map_err(io(&pack_tmp))?;
+        f.set_len(raw_len).map_err(io(&pack_path))?;
         let pack_jobs: Vec<&Job<'_>> = jobs.iter().filter(|j| j.section == pack_si).collect();
         if raw_len > 0 && turborepo_trace_core::debug::var_os("UNPACK_MMAP").is_some() {
             // Measurement switch: decompress into a shared mapping of the file instead of
             // into a buffer that is then written.
             // SAFETY: the file was just created under a temporary name by this process.
-            let mut map = unsafe { memmap2::MmapMut::map_mut(&f) }.map_err(io(&pack_tmp))?;
+            let mut map = unsafe { memmap2::MmapMut::map_mut(f) }.map_err(io(&pack_path))?;
             let mut rest: &mut [u8] = &mut map;
             let mut slices = Vec::with_capacity(pack_jobs.len());
             for j in &pack_jobs {
@@ -846,12 +835,11 @@ pub fn unpack(
         } else {
             pack_jobs.par_iter().try_for_each(|j| {
                 let raw = inflate(j, PACK)?;
-                f.write_all_at(&raw, j.at).map_err(io(&pack_tmp))
+                f.write_all_at(&raw, j.at).map_err(io(&pack_path))
             })?;
         }
-        drop(f);
         // A pack of exactly the manifest's shards.
-        let p = shard::Pack::read(&pack_tmp)
+        let p = shard::Pack::from_file(f)
             .ok_or_else(|| ArtifactError::Corrupt("the pack does not parse".into()))?;
         if let Some(e) = manifest.shards.iter().find(|e| !p.contains(&e.key)) {
             return Err(ArtifactError::Corrupt(format!(
@@ -861,17 +849,13 @@ pub fn unpack(
         }
         drop(p);
         if let Some(l) = moved {
-            shard::Pack::forget(&pack_tmp, &l.shards).map_err(io(&pack_tmp))?;
+            shard::Pack::forget(f, &l.shards).map_err(io(&pack_path))?;
         }
-        Ok(())
-    };
-    if let Err(e) = install_pack() {
-        let _ = std::fs::remove_file(&pack_tmp);
-        return Err(e);
     }
     // A graph that is being replaced stops being one before its shards go.
     let _ = std::fs::remove_file(out.join(MANIFEST));
-    std::fs::rename(&pack_tmp, &pack_path).map_err(io(&pack_path))?;
+    tmp.persist(&pack_path)
+        .map_err(|e| io(&pack_path)(e.error))?;
     // Shards of whatever was here before are referenced by nothing now.
     let _ = std::fs::remove_file(store.join(shard::LOG_FILE));
     written += header.sections[pack_si].raw;
@@ -881,13 +865,7 @@ pub fn unpack(
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(io(d))?;
         }
-        let tmp = path.with_extension(&suffix);
-        std::fs::write(&tmp, bytes)
-            .and_then(|()| std::fs::rename(&tmp, path))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                ArtifactError::Io(path.to_path_buf(), e)
-            })?;
+        crate::write_atomic(path, bytes).map_err(io(path))?;
         Ok(bytes.len() as u64)
     };
     if let (Some(name), Some(b)) = (&manifest.files, &files) {

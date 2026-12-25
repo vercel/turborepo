@@ -21,8 +21,9 @@
 //! [`Names::anchor`], [`Names::cwd`] and [`Names::test_path`] for the
 //! language's ways to name the file's own location, the working directory and
 //! the running test, and emit `sink.fact(names.encode())` when
-//! [`Names::is_empty`] is false. A language whose records should then be
-//! bounded by names is listed by the caller of
+//! [`Names::is_empty`] is false. The names of code that only the tests of the
+//! file's own package load go into a second fact ([`TEST_TAG`]). A language
+//! whose records should then be bounded by names is listed by the caller of
 //! `turborepo_trace_graph::AffectedOptions::named`.
 //!
 //! # What is a name
@@ -62,8 +63,9 @@
 //!
 //! # The fact
 //!
-//! `names:<anchor>,<cwd>,<test_path>,<ups>,<overflow>[,1]` (the `,1` when
-//! [`Names::moves_base`] is set) followed by one
+//! `names:<anchor>,<cwd>,<test_path>,<ups>,<overflow>[,<moves>]` (`<moves>`
+//! when not `0`: `1` when [`Names::moves_base`] is set, `3` when
+//! [`Names::chdir`] is set too) followed by one
 //! `\n<line>\t<shape>` per name, or `\n<line>\t<shape>\t<rest>` for a name with
 //! a rest; lines are 1-based, `0` is "none". Shapes and rests contain no
 //! control characters. When the plugin knows where the strings are, `<line>` is
@@ -91,17 +93,24 @@
 //! for a directory handed to a function known to read only those).
 //! [`Names::anchor`] and [`Names::cwd`] are then `None`: the entries say all
 //! there is. In the fact an entry is a line
-//! `\n@<L|C><?>\t<line>\t<rel>\t<pattern>`: `L` for the file's directory, `C`
-//! for the working directory; `?` marks an entry that only counts
+//! `\n@<L|C><?><!>\t<line>\t<rel>\t<pattern>`: `L` for the file's directory,
+//! `C` for the working directory; `?` marks an entry that only counts
 //! while the file has a counted record at that line
-//! ([`Anchored::conditional`]); `<rel>` is a normalized relative path (`` for
-//! the base itself, `../..`, `../fixtures`); `<pattern>` is `**` or a file-name
-//! glob with `*`.
+//! ([`Anchored::conditional`]); `!` marks an entry whose directory the parent
+//! steps of the file are applied to already ([`Anchored::raised`]); `<rel>` is
+//! a normalized relative path (`` for the base itself, `../..`, `../fixtures`);
+//! `<pattern>` is `**` or a file-name glob with `*`.
 
 use std::collections::{HashMap, hash_map::Entry};
 
 /// The tag of a names fact.
 pub const TAG: &str = "names:";
+/// The tag of the names fact of the code of a file that only the tests of its
+/// own package load (a Rust `#[cfg(test)]` item, a `#[test]` function, a file
+/// below `tests/`): a package that depends on the file's package is built
+/// without it. Same format ([`Names::encode_as`], [`decode_as`]). A consumer
+/// counts these names for the entries of the file's package only.
+pub const TEST_TAG: &str = "names-test:";
 /// Maximum length of a word considered.
 pub const MAX_LEN: usize = 300;
 /// Maximum length of a string or template piece considered.
@@ -183,6 +192,11 @@ pub struct Anchored {
     /// environment), and that layer's verdict on the record at the same place
     /// decides.
     pub conditional: bool,
+    /// The plugin applied the parent steps that can reach the path itself, the
+    /// ones of the code around the use: a consumer does not raise the
+    /// directory by the parent steps of the whole file ([`Names::ups`]). Only
+    /// for an entry at the file's location.
+    pub raised: bool,
 }
 
 /// The pattern of an [`Anchored`] entry that names everything at or below its
@@ -216,6 +230,12 @@ pub struct Names {
     /// consumer then does not take the climbing strings of that directory's
     /// files from the working directory ([`Name::climbs_from_cwd`]).
     pub moves_base: bool,
+    /// The file changes the working directory of the process (`os.Chdir`): the
+    /// relative paths of the files of its directory, literal ones too, can be
+    /// taken from anywhere. A consumer then lets the names of those files name
+    /// their paths anywhere, not only inside a package. Implies
+    /// [`Names::moves_base`].
+    pub chdir: bool,
     /// Where the file's location and the working directory go, when the plugin
     /// followed every use of them ([`Anchored`]).
     pub anchored: Vec<Anchored>,
@@ -231,12 +251,18 @@ impl Names {
             && self.test_path.is_none()
             && !self.overflow
             && !self.moves_base
+            && !self.chdir
     }
 
     /// The fact for [`RefSink::fact`](crate::RefSink::fact).
     pub fn encode(&self) -> String {
-        let mut out = String::with_capacity(TAG.len() + 16 + self.names.len() * 24);
-        out.push_str(TAG);
+        self.encode_as(TAG)
+    }
+
+    /// The fact with the tag `tag` ([`TAG`], [`TEST_TAG`]).
+    pub fn encode_as(&self, tag: &str) -> String {
+        let mut out = String::with_capacity(tag.len() + 16 + self.names.len() * 24);
+        out.push_str(tag);
         out.push_str(&format!(
             "{},{},{},{},{}",
             self.anchor.unwrap_or(0),
@@ -245,8 +271,10 @@ impl Names {
             self.ups,
             u8::from(self.overflow)
         ));
-        if self.moves_base {
-            out.push_str(",1");
+        // Bit 0: the base can move; bit 1: the working directory changes.
+        let moves = u8::from(self.moves_base || self.chdir) | (u8::from(self.chdir) << 1);
+        if moves != 0 {
+            out.push_str(&format!(",{moves}"));
         }
         for n in &self.names {
             out.push('\n');
@@ -274,9 +302,10 @@ impl Names {
         }
         for a in &self.anchored {
             out.push_str(&format!(
-                "\n@{}{}\t{}\t{}\t{}",
+                "\n@{}{}{}\t{}\t{}\t{}",
                 if a.cwd { 'C' } else { 'L' },
                 if a.conditional { "?" } else { "" },
+                if a.raised { "!" } else { "" },
                 a.line,
                 a.rel,
                 a.pattern
@@ -301,6 +330,8 @@ pub struct Encoded<'a> {
     pub overflow: bool,
     /// See [`Names::moves_base`].
     pub moves_base: bool,
+    /// See [`Names::chdir`].
+    pub chdir: bool,
     body: &'a str,
 }
 
@@ -338,7 +369,8 @@ impl<'a> Encoded<'a> {
                 line,
                 rel: rel.into(),
                 pattern: pattern.into(),
-                conditional: head.ends_with('?'),
+                conditional: head.contains('?'),
+                raised: head.contains('!'),
             })
         })
     }
@@ -351,6 +383,7 @@ impl<'a> Encoded<'a> {
             && self.test_path.is_none()
             && !self.overflow
             && !self.moves_base
+            && !self.chdir
     }
 }
 
@@ -426,17 +459,26 @@ pub fn line_and_span(field: &str) -> (u32, Option<(u32, u32)>) {
 
 /// Reads a fact; `None` when it is not a names fact.
 pub fn decode(fact: &str) -> Option<Encoded<'_>> {
-    let rest = fact.strip_prefix(TAG)?;
+    decode_as(fact, TAG)
+}
+
+/// Reads a names fact with the tag `tag` ([`TAG`], [`TEST_TAG`]).
+pub fn decode_as<'a>(fact: &'a str, tag: &str) -> Option<Encoded<'a>> {
+    let rest = fact.strip_prefix(tag)?;
     let (head, body) = rest.split_once('\n').unwrap_or((rest, ""));
     let mut it = head.split(',').map(|x| x.parse::<u32>().unwrap_or(0));
     let line = |x: u32| (x > 0).then_some(x);
+    let (anchor, cwd, test_path) = (line(it.next()?), line(it.next()?), line(it.next()?));
+    let (ups, overflow) = (it.next()?, it.next()? != 0);
+    let moves = it.next().unwrap_or(0);
     Some(Encoded {
-        anchor: line(it.next()?),
-        cwd: line(it.next()?),
-        test_path: line(it.next()?),
-        ups: it.next()?,
-        overflow: it.next()? != 0,
-        moves_base: it.next().is_some_and(|x| x != 0),
+        anchor,
+        cwd,
+        test_path,
+        ups,
+        overflow,
+        moves_base: moves != 0,
+        chdir: moves & 2 != 0,
         body,
     })
 }
@@ -765,12 +807,7 @@ pub fn scan_json(src: &[u8]) -> Names {
                 while i < src.len() && src[i] != b'"' {
                     match src[i] {
                         b'\\' => {
-                            // `\/` and `\\` are themselves; any other escape separates words.
-                            match src.get(i + 1) {
-                                Some(&(b'/' | b'\\')) => text.push(src[i + 1]),
-                                _ => text.push(b' '),
-                            }
-                            i += 2;
+                            i = push_escape(src, i, &mut text);
                             continue;
                         }
                         b'\n' => line += 1,
@@ -788,6 +825,73 @@ pub fn scan_json(src: &[u8]) -> Names {
         }
     }
     c.finish()
+}
+
+/// Pushes the escape at `src[i]` (a `\`) to `text` as the text a JSON reader
+/// sees, and returns the index after it. `\/` and `\\` are themselves, the
+/// character a `\u` escape denotes otherwise (a pair of surrogates as one
+/// character), so that a path written with escapes is the path the file names.
+/// Any other escape, or a surrogate that is not part of a pair, pushes a space,
+/// which separates words: none of them is a character of a path. An escape a
+/// JSON reader rejects is read only as far as its `\u`, so that its digits stay
+/// text and the closing quote of the string still ends it.
+fn push_escape(src: &[u8], i: usize, text: &mut Vec<u8>) -> usize {
+    match src.get(i + 1) {
+        Some(&c @ (b'/' | b'\\')) => {
+            text.push(c);
+            i + 2
+        }
+        // Four hex digits hold no quote, so a `\u` escape with them is read
+        // whole; without them the digits are read as text.
+        Some(b'u') => match hex4(src, i + 2) {
+            Some(high) => {
+                let (c, after) = escaped_char(src, high, i + 2);
+                match c {
+                    Some(c) => text.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                    None => text.push(b' '),
+                }
+                after
+            }
+            None => {
+                text.push(b' ');
+                i + 2
+            }
+        },
+        _ => {
+            text.push(b' ');
+            i + 2
+        }
+    }
+}
+
+/// The character the escape whose four hex digits are `high` at `at` denotes,
+/// and the index after it: a pair of surrogates is one character. `None`: a
+/// surrogate that is not part of a pair, which is no character of a path.
+fn escaped_char(src: &[u8], high: u16, at: usize) -> (Option<char>, usize) {
+    let (open, low_at) = (at + 4, at + 6);
+    if (0xd800..0xdc00).contains(&high) {
+        if src.get(open..low_at).is_some_and(|open| open == b"\\u")
+            && let Some(low) = hex4(src, low_at)
+            && (0xdc00..0xe000).contains(&low)
+        {
+            let code = 0x10000 + ((high as u32 - 0xd800) << 10) + (low as u32 - 0xdc00);
+            return (char::from_u32(code), at + 10);
+        }
+        return (None, at + 4);
+    }
+    if (0xdc00..0xe000).contains(&high) {
+        return (None, at + 4);
+    }
+    (char::from_u32(high as u32), at + 4)
+}
+
+/// The four hex digits at `at`, as a number.
+fn hex4(src: &[u8], at: usize) -> Option<u16> {
+    let digits = src.get(at..at + 4)?;
+    if !digits.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u16::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()
 }
 
 #[cfg(test)]
@@ -916,6 +1020,15 @@ mod tests {
         assert_eq!(moved.encode(), "names:0,0,0,0,0,1");
         assert!(decode("names:0,0,0,0,0,1").unwrap().moves_base);
         assert!(!decode("names:0,0,0,0,0").unwrap().moves_base);
+        let changed = Names {
+            chdir: true,
+            ..Names::default()
+        };
+        assert!(!changed.is_empty());
+        assert_eq!(changed.encode(), "names:0,0,0,0,0,3");
+        let d = decode("names:0,0,0,0,0,3").unwrap();
+        assert!(d.moves_base && d.chdir);
+        assert!(!decode("names:0,0,0,0,0,1").unwrap().chdir);
         assert_eq!(climbs_from_cwd("12"), 0);
         assert_eq!(climbs_from_cwd("12>3"), 3);
         assert_eq!(line_and_span("12>3"), (12, None));
@@ -1007,6 +1120,43 @@ mod tests {
         );
         assert_eq!(n.ups, 1);
     }
+
+    /// A string of a JSON file names the path a JSON reader sees: an escaped
+    /// letter is the letter, `\u002f` a separator, `\/` stays one, and a pair
+    /// of surrogates is one character, not text that resembles a path.
+    #[test]
+    fn data_files_decode_json_escapes() {
+        let names = |n: &Names| -> Vec<(String, u32)> {
+            n.names
+                .iter()
+                .map(|n| (n.shape.to_string(), n.line))
+                .collect()
+        };
+        let plain = scan_json(br#"{"module": "fixtures/handlers/get", "main": "dist/index.js"}"#);
+        let escaped = scan_json(
+            br#"{"module": "\u0066ixtures\u002Fhandlers\u002Fget", "main": "dist\/index.js"}"#,
+        );
+        assert_eq!(names(&escaped), names(&plain));
+        // A surrogate pair is one character no segment of a path holds, and a
+        // lone surrogate is no character: the words after it are still names.
+        let n = scan_json(br#"{"pair": "\ud83d\ude00x/a.json", "lone": "\ud800x/b.json"}"#);
+        assert_eq!(names(&n), [("x/b.json".to_owned(), 1)]);
+        // An escape a JSON reader rejects holds no character of a path, so it
+        // separates words; it is read no further than its `\u`, so its digits
+        // are text and the strings after it are still names.
+        let n = scan_json(
+            br#"{"bad": "configs\u00zz/x.json", "b": "handlers/get.sql", "c": "fixtures/c.json"}"#,
+        );
+        assert_eq!(
+            names(&n),
+            [
+                ("00zz/x.json".to_owned(), 1),
+                ("handlers/get.sql".to_owned(), 1),
+                ("fixtures/c.json".to_owned(), 1)
+            ]
+        );
+    }
+
     #[test]
     fn anchored_entries_round_trip() {
         let mut c = Collector::new();
@@ -1019,6 +1169,7 @@ mod tests {
                 rel: "../..".into(),
                 pattern: ".env*".into(),
                 conditional: false,
+                raised: false,
             },
             Anchored {
                 cwd: true,
@@ -1026,12 +1177,22 @@ mod tests {
                 rel: "".into(),
                 pattern: EVERYTHING_BELOW.into(),
                 conditional: true,
+                raised: false,
+            },
+            Anchored {
+                cwd: false,
+                line: 6,
+                rel: "../fixtures".into(),
+                pattern: EVERYTHING_BELOW.into(),
+                conditional: false,
+                raised: true,
             },
         ];
         let fact = n.encode();
         assert_eq!(
             fact,
-            "names:0,0,0,0,0\n3\tfixtures/a.json\n@L\t4\t../..\t.env*\n@C?\t5\t\t**"
+            "names:0,0,0,0,0\n3\tfixtures/a.json\n@L\t4\t../..\t.env*\n@C?\t5\t\t**\n@L!\t6\t../\
+             fixtures\t**"
         );
         let d = decode(&fact).unwrap();
         assert_eq!(
@@ -1039,6 +1200,16 @@ mod tests {
             [(3, "fixtures/a.json", None)]
         );
         assert_eq!(d.anchored().collect::<Vec<_>>(), n.anchored);
+        // The same names under the other tag.
+        let tests = n.encode_as(TEST_TAG);
+        assert!(decode(&tests).is_none());
+        assert_eq!(
+            decode_as(&tests, TEST_TAG)
+                .unwrap()
+                .anchored()
+                .collect::<Vec<_>>(),
+            n.anchored
+        );
         // Entries alone are not nothing.
         let only = Names {
             anchored: n.anchored.clone(),

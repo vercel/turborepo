@@ -672,17 +672,48 @@ fn split_placeholders(s: &str) -> Vec<(String, bool)> {
 }
 
 /// Whether a pattern segment can equal the literal `v`.
+///
+/// A `*` takes any text, the empty one included, so trying every split of one
+/// and then every shorter one re-walks offsets it has already ruled out: a URL
+/// full of placeholders against a route named for its repeated text is
+/// exponential in the placeholders. This keeps the offsets of `v` the parts so
+/// far can account for instead, one pass per part.
 fn seg_can_equal(seg: &[Part], v: &str) -> bool {
-    fn go(parts: &[Part], s: &str) -> bool {
-        match parts.first() {
-            None => s.is_empty(),
-            Some(Part::Lit(t)) => s.starts_with(t.as_str()) && go(&parts[1..], &s[t.len()..]),
-            Some(Part::Any) => (0..=s.len())
-                .filter(|&k| s.is_char_boundary(k))
-                .any(|k| go(&parts[1..], &s[k..])),
+    // `reach[o]`: the parts so far can take `v[..o]`.
+    let mut reach = vec![false; v.len() + 1];
+    let mut next = vec![false; v.len() + 1];
+    reach[0] = true;
+    for p in seg {
+        next.fill(false);
+        let mut any = false;
+        match p {
+            Part::Lit(t) => {
+                for (o, r) in reach.iter().enumerate() {
+                    if *r && v[o..].starts_with(t.as_str()) {
+                        next[o + t.len()] = true;
+                        any = true;
+                    }
+                }
+            }
+            Part::Any => {
+                // Any text: from an offset the parts so far reach, every later
+                // boundary.
+                let mut open = false;
+                for o in 0..=v.len() {
+                    open |= reach[o];
+                    if open && v.is_char_boundary(o) {
+                        next[o] = true;
+                        any = true;
+                    }
+                }
+            }
         }
+        if !any {
+            return false;
+        }
+        std::mem::swap(&mut reach, &mut next);
     }
-    go(seg, v)
+    reach[v.len()]
 }
 
 /// Sound overlap: some URL the pattern stands for is matched by the route
@@ -828,5 +859,29 @@ mod tests {
         let pre = pat(&["/x/v", "$n"]).unwrap();
         assert!(overlaps(&parse_pattern("/x/v2"), &pre));
         assert!(!overlaps(&parse_pattern("/x/w2"), &pre));
+    }
+
+    /// A URL of placeholders alternating with repeated text, traced against a
+    /// route named for that text with a suffix the URL cannot produce: every
+    /// wildcard has to try every split, which is exponential in the number of
+    /// placeholders. The answer is no, at the cost of one pass per part.
+    #[test]
+    fn wildcard_heavy_overlap_terminates() {
+        let n = 24;
+        let p = pat(&[&format!("/{}!", "{p}a".repeat(n))]).unwrap();
+        let start = std::time::Instant::now();
+        assert!(!overlaps(
+            &parse_pattern(&format!("/{}", "a".repeat(n))),
+            &p
+        ));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "overlap took {elapsed:?}: the wildcards are backtracking again"
+        );
+        assert!(overlaps(
+            &parse_pattern(&format!("/{}!", "a".repeat(n))),
+            &p
+        ));
     }
 }

@@ -133,7 +133,9 @@ fn private_homes_reach_rustup_with_ordinary_paths() {
     assert!(verbatim.to_string_lossy().starts_with(r"\\?\"));
     let homes = PrivateHomes::create(&verbatim).unwrap();
     let transport = RustupTransport::official(&fixture.policy().unwrap()).unwrap();
-    let command = homes.command(&verbatim.join("rustup.exe"), &transport);
+    let command = homes
+        .command(&verbatim.join("rustup.exe"), &transport)
+        .unwrap();
     let program = Path::new(command.get_program());
     assert!(
         !program.to_string_lossy().starts_with(r"\\?\"),
@@ -149,10 +151,10 @@ fn private_homes_reach_rustup_with_ordinary_paths() {
         assert!(!value.to_string_lossy().starts_with(r"\\?\"), "{name}");
         assert!(same_file::is_same_file(value, home).unwrap(), "{name}");
     }
-    assert_eq!(envs[OsStr::new("RUSTUP_TOOLCHAIN")], None);
+    assert!(!envs.contains_key(OsStr::new("RUSTUP_TOOLCHAIN")));
     assert_eq!(
         envs[OsStr::new("RUSTUP_AUTO_INSTALL")],
         Some(OsStr::new("0"))
     );
-    assert!(!envs.contains_key(OsStr::new("PATH")));
+    assert_eq!(envs[OsStr::new("TMP")], envs[OsStr::new("CARGO_HOME")]);
 }

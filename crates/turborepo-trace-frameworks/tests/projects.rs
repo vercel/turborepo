@@ -1,13 +1,14 @@
 //! Lists of projects (jest `projects`, vitest `test.projects` and workspace
 //! files): which paths a list names, and what a load of one asks of the file
-//! system ([`turborepo_trace_frameworks::fsx::with_log`]).
+//! system ([`turborepo_trace_core::fsx::with_log`]).
 
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_frameworks::{Framework, fsx, jest::Jest, vitest::Vitest};
+use turborepo_trace_core::fsx;
+use turborepo_trace_frameworks::{Framework, jest::Jest, vitest::Vitest};
 
 fn write(root: &Path, rel: &str, contents: &str) {
     let p = root.join(rel);

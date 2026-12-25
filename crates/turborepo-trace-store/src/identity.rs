@@ -31,6 +31,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded_bytes};
 use turborepo_trace_core::{DirCache, PackageBoundary, PackageIdentity, Tracer};
 use turborepo_trace_lockfile::Lockfile;
 
@@ -449,7 +450,8 @@ fn lockfile_hashes(root: &Path) -> Vec<(String, String)> {
     LOCKFILES
         .iter()
         .filter_map(|name| {
-            let bytes = std::fs::read(root.join(name)).ok()?;
+            let bytes =
+                read_regular_file_bounded_bytes(root.join(name), MAX_METADATA_FILE_BYTES).ok()?;
             Some((
                 name.to_string(),
                 format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&bytes)),

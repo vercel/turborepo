@@ -11,11 +11,7 @@ export interface PackageInfo {
   version: string;
 }
 
-export interface Event {
-  id: string;
-  key: string;
-  value: string;
-  package_name: string;
-  package_version: string;
-  parent_id: string | undefined;
-}
+export type {
+  TelemetryPackageEvent,
+  TelemetryPackageEvent as Event
+} from "./generated/telemetry-package-event";

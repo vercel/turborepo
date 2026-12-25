@@ -110,3 +110,17 @@ pub enum Error {
     #[error("token introspection failed: {message}")]
     IntrospectionFailed { message: String },
 }
+
+impl Error {
+    /// Whether the remote rejected the credential. This crate holds either an
+    /// API error or a bare transport error, so both are asked.
+    pub(crate) fn is_auth_rejection(&self) -> bool {
+        match self {
+            Error::APIError(error) => error.is_auth_rejection(),
+            Error::ReqwestError(error) => error
+                .status()
+                .is_some_and(turborepo_api_client::is_auth_rejection_status),
+            _ => false,
+        }
+    }
+}

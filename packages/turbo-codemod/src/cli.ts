@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 
 import picocolors from "picocolors";
-import {
-  logger,
-  createNotifyUpdate,
-  getAvailablePackageManagers
-} from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
+import { createNotifyUpdate } from "@turbo/utils/notify-update";
+import { getAvailablePackageManagers } from "@turbo/utils/managers";
 import { getWorkspaceDetails } from "@turbo/workspaces";
 import { gte } from "semver";
 import { Command } from "commander";
@@ -30,6 +28,8 @@ const notifyUpdate = createNotifyUpdate({
         return "yarn global add @turbo/codemod";
       } else if (packageManager === "pnpm") {
         return "pnpm i -g @turbo/codemod";
+      } else if (packageManager === "vlt") {
+        return "vlt install -g @turbo/codemod";
       } else if (packageManager === "nub") {
         return "nub add -g @turbo/codemod";
       } else if (packageManager === "aube") {

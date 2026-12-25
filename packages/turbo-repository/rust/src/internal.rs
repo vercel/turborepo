@@ -8,14 +8,15 @@ use thiserror::Error;
 use turbopath::{AbsoluteSystemPathBuf, PathError};
 use turborepo_lockfiles::Lockfile;
 use turborepo_repository::{
+    bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
     inference::{self, RepoMode as WorkspaceType, RepoState as WorkspaceState},
-    package_graph::{PackageGraph, PackageGraphBuilder, lockfile_closure},
+    package_graph::{PackageGraph, lockfile_closure},
     package_json::{DependencyKind, PackageJson},
     package_manager,
+    repo_files::RepoFiles,
+    repository_loader::{LoadOptions, RepositoryLoader},
 };
-use turborepo_turbo_json::{
-    RawTurboJson, TurboJson, TurboJsonPath, TurboJsonReader, load_from_path,
-};
+use turborepo_turbo_json::{TurboJson, TurboJsonPath, TurboJsonReader, load_from_path};
 
 use crate::{
     LockfileError, LockfileErrorKind, LockfilePackage, LockfilePackages, LockfilePackagesMetadata,
@@ -45,6 +46,7 @@ pub(crate) struct DirectLockfile {
     package_manager: package_manager::PackageManager,
     root_package_json: PackageJson,
     lockfile: DirectLockfileRead,
+    repo_files: RepoFiles,
 }
 
 impl DirectLockfile {
@@ -53,7 +55,9 @@ impl DirectLockfile {
         package_manager: &package_manager::PackageManager,
         package_json: &PackageJson,
     ) -> Self {
-        let lockfile = match package_manager.read_lockfile(workspace_root, package_json) {
+        let repo_files = RepoFiles::new();
+        let lockfile = package_manager.read_lockfile(workspace_root, package_json, &repo_files);
+        let lockfile = match lockfile {
             Ok(lockfile) => DirectLockfileRead::Loaded(lockfile),
             Err(package_manager::Error::LockfileMissing(_))
                 if matches!(
@@ -80,6 +84,7 @@ impl DirectLockfile {
             package_manager: package_manager.clone(),
             root_package_json: package_json.clone(),
             lockfile,
+            repo_files,
         }
     }
 
@@ -198,6 +203,7 @@ impl DirectLockfile {
                 &self.package_manager,
                 &self.root_package_json,
                 lockfile,
+                &self.repo_files,
             )
             .map_err(|error| error.to_string())
         } else {
@@ -350,17 +356,22 @@ impl Workspace {
         // `--dangerously-allow-missing-package-manager` behavior. If detection
         // also fails, surface the original declaration error below.
         if javascript.package_manager.is_err()
-            && let Ok(detected) =
-                package_manager::PackageManager::detect_package_manager(&workspace_state.root)
+            && let Ok(resolved) = JavaScriptWorkspace::resolve(
+                &workspace_state.root,
+                &javascript.package_json,
+                &RepoFiles::new(),
+                PackageManagerFallback::DetectKeepingDeclaration,
+            )
         {
             // Unresolved JavaScript workspace globs can promote the inferred
             // mode, but must not erase an already recognized native workspace.
-            if detected.get_workspace_globs(&workspace_state.root).is_ok() {
+            if resolved.workspace_globs().is_some() {
                 workspace_state.mode = WorkspaceType::MultiPackage;
             }
-            javascript.package_manager = Ok(detected);
+            javascript.package_manager = Ok(resolved.package_manager().clone());
         }
         let is_multi_package = workspace_state.mode == WorkspaceType::MultiPackage;
+        let root_package_json = javascript.package_json.clone();
         let package_manager =
             javascript
                 .package_manager
@@ -391,13 +402,14 @@ impl Workspace {
             package_manager::PackageManager::Yarn => "yarn",
             package_manager::PackageManager::Berry => "yarn",
             package_manager::PackageManager::Bun => "bun",
+            package_manager::PackageManager::Vlt => "vlt",
             package_manager::PackageManager::Nub { .. }
             | package_manager::PackageManager::Aube { .. } => {
                 unreachable!("lockfile_manager returns a concrete package manager")
             }
         }
         .to_string();
-        let initial_turbo_json = match load_from_path(
+        let turbo_json = match load_from_path(
             &TurboJsonReader::new(workspace_root.clone()),
             TurboJsonPath::Dir(workspace_root),
             true,
@@ -406,34 +418,17 @@ impl Workspace {
             Err(turborepo_turbo_json::Error::NoTurboJSON) => TurboJson::default(),
             Err(error) => return Err(error.into()),
         };
-        let future_flags = initial_turbo_json
-            .path()
-            .map(|path| workspace_root.join_component(path.as_ref()))
-            .map(|path| RawTurboJson::read(workspace_root, &path, true))
-            .transpose()?
-            .flatten()
-            .and_then(|raw| raw.future_flags.map(|flags| flags.into_inner()))
-            .unwrap_or_default();
-        let turbo_json = if initial_turbo_json.path().is_some() {
-            load_from_path(
-                &TurboJsonReader::new(workspace_root.clone()).with_future_flags(future_flags),
-                TurboJsonPath::Dir(workspace_root),
-                true,
-            )?
-        } else {
-            initial_turbo_json
-        };
-        let root_package_json = PackageJson::load(&workspace_root.join_component("package.json"))?;
         let package_manager_version = detect_package_manager_version(&root_package_json);
         let mut lockfile = DirectLockfile::new(workspace_root, package_manager, &root_package_json);
         let mut static_affectedness = None;
         let package_graph = if mode == DiscoveryMode::SkipPackageGraph {
             None
         } else {
-            let mut package_graph_builder =
-                PackageGraphBuilder::new(workspace_root, root_package_json)
-                    .with_single_package_mode(!is_multi_package)
-                    .with_package_manager(package_manager.clone());
+            let features = RepositoryLoader::new(&turbo_json.future_flags);
+            let observation = features.observe_root(workspace_root)?;
+            let mut options = LoadOptions::new()
+                .with_single_package_mode(!is_multi_package)
+                .with_package_manager(package_manager.clone());
             // Hand the already-parsed lockfile to the graph so it is not read
             // and parsed a second time. Single-package graphs skip lockfile
             // resolution entirely, so direct ownership is kept there. The
@@ -447,23 +442,14 @@ impl Workspace {
                     == *package_manager
                 && let Some(loaded) = lockfile.take_loaded()
             {
-                package_graph_builder = package_graph_builder.with_lockfile(Some(loaded));
-            }
-            if turbo_json.future_flags.experimental_cargo_workspaces {
-                package_graph_builder = package_graph_builder.with_cargo();
-            }
-            if turbo_json.future_flags.experimental_python_workspaces {
-                package_graph_builder = package_graph_builder.with_uv();
-            }
-            if turbo_json.future_flags.experimental_go_workspaces {
-                package_graph_builder = package_graph_builder.with_go();
+                options = options.with_lockfile(loaded);
             }
             Some(if mode == DiscoveryMode::Static {
-                let (graph, plan) = package_graph_builder.build_lazy().await?.into_parts();
+                let (graph, plan) = features.load_lazy(observation, options).await?.into_parts();
                 static_affectedness = Some(plan.static_affectedness(&graph).await?);
                 graph
             } else {
-                Arc::new(package_graph_builder.build().await?)
+                Arc::new(features.load(observation, options).await?)
             })
         };
 
@@ -542,10 +528,13 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use turborepo_errors::Spanned;
-    use turborepo_repository::toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+    use turborepo_repository::{
+        package_graph::PackageGraphBuilder,
+        toolchain::{
+            DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
+            DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
+            WorkspaceRoot,
+        },
     };
 
     use super::*;
@@ -565,17 +554,14 @@ mod tests {
                     vec![
                         DiscoveredPackage::package(
                             Some("custom-package".to_string()),
-                            PackageJson::default(),
                             self.root.join_components(&["custom", "package.json"]),
                         ),
                         DiscoveredPackage::package(
                             Some("native-package".to_string()),
-                            PackageJson::default(),
                             self.root.join_components(&["native", "Cargo.toml"]),
                         ),
                         DiscoveredPackage::aggregate(
                             "custom-aggregate".to_string(),
-                            PackageJson::default(),
                             self.root.join_components(&["aggregate", "package.json"]),
                         ),
                     ],
@@ -776,7 +762,7 @@ mod tests {
 
         // The graph owns the parsed lockfile...
         let graph = workspace.graph.as_ref().expect("graph built");
-        assert!(graph.lockfile().is_some());
+        assert!(graph.javascript().lockfile().is_some());
         // ...and the direct read was transferred, not duplicated.
         assert!(matches!(
             workspace.lockfile.lockfile,

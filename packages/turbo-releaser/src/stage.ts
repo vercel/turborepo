@@ -46,31 +46,6 @@ export async function prepareStage({
   ) {
     throw new Error("Refusing to publish with unupdated version.txt");
   }
-  if (
-    dependencies
-      .capture(
-        "git",
-        ["ls-remote", "--tags", "origin", `refs/tags/v${version}`],
-        root
-      )
-      .trim()
-  ) {
-    throw new Error(`Tag v${version} already exists`);
-  }
-  if (
-    dependencies
-      .capture(
-        "git",
-        ["ls-remote", "--heads", "origin", `refs/heads/${branch}`],
-        root
-      )
-      .trim()
-  ) {
-    throw new Error(
-      `Staging branch ${branch} already exists. If a previous release failed, re-run with clear-staging-branch enabled.`
-    );
-  }
-
   for (const releasePackage of releasePackages) {
     dependencies.run(
       "pnpm",

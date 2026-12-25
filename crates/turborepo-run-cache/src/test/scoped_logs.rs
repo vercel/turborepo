@@ -25,7 +25,6 @@ impl RepositoryContributor for Contributor {
             Ok(DiscoveredPackages::new(
                 vec![DiscoveredPackage::package(
                     Some(self.name.to_string()),
-                    PackageJson::default(),
                     self.root
                         .join_components(&["packages", self.directory, self.manifest]),
                 )],
@@ -181,9 +180,9 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
             assert_eq!(path.read_to_string().unwrap(), *expected);
         }
         let log_dir = root.join_components(&["packages", "app", ".turbo"]);
-        // A user-owned .log in the reserved directory must not be mistaken for
-        // a managed digest-named task log when output globs are broad.
+        let centralized_dir = root.resolve(&turborepo_types::centralized_task_log_dir());
         let notes = log_dir.join_component("notes.log");
+        notes.ensure_dir().unwrap();
         notes.create_with_contents("user artifact\n").unwrap();
         for (index, task) in tasks.iter_mut().enumerate() {
             task.save_outputs(
@@ -199,12 +198,16 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
         // Restore each archive into an empty log directory. Restoring all entries
         // together could hide an archive accidentally containing a peer's log.
         for (index, task) in tasks.iter_mut().enumerate() {
-            std::fs::remove_dir_all(log_dir.as_std_path()).unwrap();
+            if log_dir.exists() {
+                std::fs::remove_dir_all(log_dir.as_std_path()).unwrap();
+            }
+            if centralized_dir.exists() {
+                std::fs::remove_dir_all(centralized_dir.as_std_path()).unwrap();
+            }
             let (sink, mut handle) = recording_task_handle();
             assert!(
                 task.restore_outputs(
                     &mut handle,
-                    None,
                     &PackageTaskEventBuilder::new(NAMES[index], "build")
                 )
                 .await
@@ -229,7 +232,9 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
         if broad_outputs {
             continue;
         }
-        std::fs::remove_dir_all(log_dir.as_std_path()).unwrap();
+        if centralized_dir.exists() {
+            std::fs::remove_dir_all(centralized_dir.as_std_path()).unwrap();
+        }
         let mut restorations = tokio::task::JoinSet::new();
         for (index, mut task) in tasks.into_iter().enumerate() {
             let expected = contents[index].clone();
@@ -238,7 +243,6 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
                 assert!(
                     task.restore_outputs(
                         &mut handle,
-                        None,
                         &PackageTaskEventBuilder::new(NAMES[index], "build")
                     )
                     .await
@@ -314,7 +318,7 @@ async fn aliased_scope_directories_have_distinct_physical_logs() {
         .map(|task| task.log_file_path.to_realpath().unwrap())
         .collect();
     assert_eq!(physical_paths.len(), NAMES.len());
-    let physical_log_dir = root.join_components(&["packages", "app", ".turbo"]);
+    let physical_log_dir = root.resolve(&turborepo_types::centralized_task_log_dir());
     for (name, task) in NAMES.iter().zip(&tasks) {
         let physical = task.log_file_path.to_realpath().unwrap();
         assert_eq!(
@@ -327,8 +331,8 @@ async fn aliased_scope_directories_have_distinct_physical_logs() {
             .unwrap()
             .to_str()
             .unwrap();
-        assert!(turborepo_types::is_scoped_task_log_filename(filename));
-        assert!(filename.starts_with("turbo-build-"));
+        assert!(turborepo_types::is_centralized_task_log_filename(filename));
+        assert!(filename.starts_with("turbo-"));
         let digest = filename
             .strip_suffix(".log")
             .unwrap()
@@ -395,7 +399,10 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
                 .unwrap();
             let definition = TaskDefinition {
                 outputs: TaskOutputs {
-                    inclusions: vec!["logs".to_string(), format!("logs/{peer_filename}")],
+                    inclusions: vec![
+                        "logs".to_string(),
+                        format!("logs/task-logs/{peer_filename}"),
+                    ],
                     exclusions: Vec::new(),
                 },
                 ..definition
@@ -418,10 +425,10 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
             writer.flush().unwrap();
         }
         let app = root.join_components(&["packages", "app"]);
-        std::os::unix::fs::symlink(".turbo", app.join_component("logs")).unwrap();
+        std::os::unix::fs::symlink("../../.turbo", app.join_component("logs")).unwrap();
         // For the glob variant, a non-managed file proves that the symlink's
         // contents really are followed. The literal variant does not select it.
-        let notes = app.join_components(&[".turbo", "notes.log"]);
+        let notes = root.join_components(&[".turbo", "notes.log"]);
         notes.create_with_contents("user artifact\n").unwrap();
         let task = &mut tasks[0];
         let telemetry = PackageTaskEventBuilder::new(NAMES[0], "build");
@@ -438,7 +445,7 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
         std::fs::remove_file(&notes).unwrap();
         let (sink, mut handle) = recording_task_handle();
         assert!(
-            task.restore_outputs(&mut handle, None, &telemetry)
+            task.restore_outputs(&mut handle, &telemetry)
                 .await
                 .unwrap()
                 .is_some()
@@ -466,7 +473,7 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
         std::fs::remove_file(&paths[0]).unwrap();
         let (_, mut handle) = recording_task_handle();
         assert!(
-            task.restore_outputs(&mut handle, None, &telemetry)
+            task.restore_outputs(&mut handle, &telemetry)
                 .await
                 .unwrap()
                 .is_some()
@@ -523,7 +530,7 @@ impl SnapshotOutputWatcher {
                 WatchRegistration {
                     hash: task.hash.clone(),
                     inclusions: task
-                        .repo_relative_globs
+                        .user_output_globs
                         .inclusions
                         .iter()
                         .map(|glob| glob.replace('\\', "/"))
@@ -551,22 +558,22 @@ impl OutputWatcher for SnapshotOutputWatcher {
     fn get_changed_outputs(
         &self,
         hash: String,
-        output_globs: Vec<String>,
+        output_globs: PatternSet,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<HashSet<String>, OutputWatcherError>> + Send>,
     > {
         self.checks.lock().unwrap().push(hash.clone());
+        let inclusions = output_globs.inclusions();
         let changed = if hash.ends_with("-task-log") {
-            assert_eq!(output_globs.len(), 1);
+            assert_eq!(inclusions.len(), 1);
             let snapshots = self.snapshots.lock().unwrap();
             let unchanged = snapshots.get(&hash).is_some_and(|snapshot| {
-                snapshot.glob == output_globs[0]
-                    && snapshot.bytes == self.read_log(&output_globs[0])
+                snapshot.glob == inclusions[0] && snapshot.bytes == self.read_log(&inclusions[0])
             });
             if unchanged {
                 HashSet::new()
             } else {
-                output_globs.into_iter().collect()
+                inclusions.iter().cloned().collect()
             }
         } else {
             HashSet::new()
@@ -577,28 +584,29 @@ impl OutputWatcher for SnapshotOutputWatcher {
     fn notify_outputs_written(
         &self,
         hash: String,
-        output_globs: Vec<String>,
-        output_exclusion_globs: Vec<String>,
+        output_globs: PatternSet,
         _time_saved: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OutputWatcherError>> + Send>>
     {
+        let inclusions = output_globs.inclusions().to_vec();
+        let exclusions = output_globs.exclusions().to_vec();
         if hash.ends_with("-task-log") {
-            assert_eq!(output_globs.len(), 1);
-            assert!(output_exclusion_globs.is_empty());
+            assert_eq!(inclusions.len(), 1);
+            assert!(exclusions.is_empty());
             self.snapshots.lock().unwrap().insert(
                 hash.clone(),
                 LogSnapshot {
-                    glob: output_globs[0].clone(),
-                    bytes: self.read_log(&output_globs[0]),
+                    glob: inclusions[0].clone(),
+                    bytes: self.read_log(&inclusions[0]),
                 },
             );
         } else {
-            assert_eq!(output_exclusion_globs, vec!["packages/app/.turbo/**"]);
+            assert_eq!(exclusions, vec!["packages/app/.turbo/**"]);
         }
         self.registrations.lock().unwrap().push(WatchRegistration {
             hash,
-            inclusions: output_globs,
-            exclusions: output_exclusion_globs,
+            inclusions,
+            exclusions,
         });
         Box::pin(async { Ok(()) })
     }
@@ -673,7 +681,7 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
     let (sink, mut handle) = recording_task_handle();
     assert!(
         task_a
-            .restore_outputs(&mut handle, None, &telemetry)
+            .restore_outputs(&mut handle, &telemetry)
             .await
             .unwrap()
             .is_some()
@@ -692,7 +700,7 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
     let (sink, mut handle) = recording_task_handle();
     assert!(
         task_a
-            .restore_outputs(&mut handle, None, &telemetry)
+            .restore_outputs(&mut handle, &telemetry)
             .await
             .unwrap()
             .is_some()
@@ -725,7 +733,7 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
     ] {
         let (sink, mut handle) = recording_task_handle();
         assert!(
-            task.restore_outputs(&mut handle, None, &telemetry)
+            task.restore_outputs(&mut handle, &telemetry)
                 .await
                 .unwrap()
                 .is_some()
@@ -778,6 +786,7 @@ async fn unshared_root_outputs_preserve_peer_logs_and_ordinary_lookalikes() {
     let definition = TaskDefinition {
         outputs: TaskOutputs {
             inclusions: vec![
+                ".turbo/task-logs/**".to_string(),
                 "packages/app/.turbo/**".to_string(),
                 "packages/solo/.turbo/**".to_string(),
             ],
@@ -793,7 +802,6 @@ async fn unshared_root_outputs_preserve_peer_logs_and_ordinary_lookalikes() {
             hash: "root-capture",
         })
         .unwrap();
-    assert!(root_task.scoped_log_glob().is_none());
     let mut writer = root_task.output_writer(std::io::sink()).unwrap();
     writeln!(writer, "root output").unwrap();
     writer.flush().unwrap();
@@ -823,7 +831,7 @@ async fn unshared_root_outputs_preserve_peer_logs_and_ordinary_lookalikes() {
     let (_, mut handle) = recording_task_handle();
     assert!(
         root_task
-            .restore_outputs(&mut handle, None, &telemetry)
+            .restore_outputs(&mut handle, &telemetry)
             .await
             .unwrap()
             .is_some()
@@ -867,7 +875,7 @@ async fn scoped_errors_only_logs_remain_isolated_without_caching() {
         writer.flush().unwrap();
         drop(writer);
         let (sink, mut handle) = recording_task_handle();
-        task.on_error(&mut handle, None).unwrap();
+        task.on_error(&mut handle).unwrap();
         assert!(sink.output_string().contains(&format!("error from {name}")));
         assert!(task.exists().await.unwrap().is_none());
     }

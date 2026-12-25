@@ -8,7 +8,6 @@ Enforces architectural boundaries between packages. Validates that import relati
 
 ```
 turborepo-boundaries
-    ├── config/ - Boundary rules from turbo.json
     ├── tags/ - Package tag system for grouping
     ├── imports/ - Import location tracking
     └── Validation engine

@@ -1,0 +1,39 @@
+name: "Verify release staging commit"
+description: |
+  Fails unless the staging branch still points at the commit this run staged.
+
+  A later release run replaces the staging branch of a release that stopped,
+  or deletes it when it moves past that version. After that, the stopped run
+  must not publish or tag anything, even if its failed jobs are re-run.
+
+  Run this after checkout, in jobs that run before the release PR job. That
+  job is the only one that adds commits to the staging branch.
+
+inputs:
+  stage-branch:
+    description: "Staging branch of this run (staging-<version>)"
+    required: true
+  stage-sha:
+    description: "Commit this run staged"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Verify staging commit
+      shell: bash
+      env:
+        STAGE_BRANCH: ${{ inputs.stage-branch }}
+        STAGE_SHA: ${{ inputs.stage-sha }}
+      run: |
+        set -euo pipefail
+        BRANCH_HEAD=$(git ls-remote --heads origin "refs/heads/${STAGE_BRANCH}" | cut -f1)
+        if [ -z "$BRANCH_HEAD" ]; then
+          echo "::error::${STAGE_BRANCH} is gone. A later release run moved past this version, so this run must not continue."
+          exit 1
+        fi
+        if [ "$BRANCH_HEAD" != "$STAGE_SHA" ]; then
+          echo "::error::${STAGE_BRANCH} is at ${BRANCH_HEAD}, not ${STAGE_SHA}. A later release run re-staged this version, so this run must not continue."
+          exit 1
+        fi
+        echo "${STAGE_BRANCH} is at ${STAGE_SHA}."

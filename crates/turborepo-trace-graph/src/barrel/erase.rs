@@ -35,8 +35,10 @@
 //!    not such a load makes its source a *reader*, and every entry that reaches
 //!    a reader is affected:
 //!    - data reads of `f` itself (`fs.readFileSync`, asset paths, directory
-//!      listings, embeds, manifests): they see the changed text. Data reads of
-//!      other region files don't count, because those files did not change;
+//!      listings, embeds, manifests, raw-source imports such as `?raw` and
+//!      `raw-loader`): they see the changed text, comments included. An unknown
+//!      query or loader is not a module load. Data reads of other region files
+//!      don't count, because those files did not change;
 //!    - loads by something that is not the test's transform pipeline: workers,
 //!      child processes, native addons, the runner's config, global setup,
 //!      environment, custom transformers and resolvers (jest may load them
@@ -87,6 +89,85 @@ pub(crate) enum Hop {
     Other,
 }
 
+/// How a query or loader on an import specifier reads the file.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum QueryKind {
+    /// The import is the source bytes (`?raw`, `raw-loader`).
+    Bytes,
+    /// A query or loader whose effect on the text is not known.
+    Unknown,
+}
+
+fn note_query(kind: &mut Option<QueryKind>, next: QueryKind) {
+    *kind = Some(match (*kind, next) {
+        (Some(QueryKind::Unknown), _) | (_, QueryKind::Unknown) => QueryKind::Unknown,
+        _ => QueryKind::Bytes,
+    });
+}
+
+/// `?raw` / `raw-loader` are byte reads. Any other `?` query or loader prefix
+/// is unknown. `None` when the text is an ordinary module specifier.
+fn query_kind(text: &str) -> Option<QueryKind> {
+    let mut kind = None;
+    let before_query = text.split('?').next().unwrap_or(text);
+    if let Some((prefix, _)) = before_query.rsplit_once('!') {
+        let raw = prefix.split('!').any(|p| {
+            let name = p.rsplit(['/', '\\']).next().unwrap_or(p);
+            name.contains("raw")
+        });
+        note_query(
+            &mut kind,
+            if raw {
+                QueryKind::Bytes
+            } else {
+                QueryKind::Unknown
+            },
+        );
+    }
+    if let Some((_, query)) = text.split_once('?') {
+        let query = query.split(['#', ' ', '\t']).next().unwrap_or(query);
+        if query.is_empty() {
+            note_query(&mut kind, QueryKind::Unknown);
+        } else {
+            let mut raw = false;
+            let mut other = false;
+            for part in query.split('&') {
+                let name = part.split('=').next().unwrap_or(part);
+                if name == "raw" || name == "source" {
+                    raw = true;
+                } else if !name.is_empty() {
+                    other = true;
+                }
+            }
+            note_query(
+                &mut kind,
+                if other || !raw {
+                    QueryKind::Unknown
+                } else {
+                    QueryKind::Bytes
+                },
+            );
+        }
+    }
+    kind
+}
+
+/// `Data` for a raw-source import, `Other` for an unknown query or loader.
+/// `None` when the specifier is an ordinary module load.
+fn query_hop(spec: &str, request: Option<&str>) -> Option<Hop> {
+    let mut kind = None;
+    for text in [Some(spec), request].into_iter().flatten() {
+        if let Some(next) = query_kind(text) {
+            note_query(&mut kind, next);
+        }
+    }
+    match kind {
+        Some(QueryKind::Bytes) => Some(Hop::Data),
+        Some(QueryKind::Unknown) => Some(Hop::Other),
+        None => None,
+    }
+}
+
 /// Classifies an edge of the JS or non-JS file at `from`.
 pub(crate) fn hop(from: &str, e: &Edge<'_>) -> Hop {
     match e.kind() {
@@ -99,6 +180,13 @@ pub(crate) fn hop(from: &str, e: &Edge<'_>) -> Hop {
             }
             // Framework edges are labelled `<framework>:<role> <target>`; a plain module
             // specifier has no space.
+            // A query or loader reads bytes, or has semantics this pass cannot
+            // prove are a transpiled module load. Either way the change stays
+            // selected. Checked on the specifier and on the original request of
+            // an alias-labelled edge.
+            if let Some(hop) = query_hop(spec, e.request) {
+                return hop;
+            }
             match spec.split_once(' ') {
                 None => Hop::Load,
                 Some((label, _)) => match label.split_once(':') {

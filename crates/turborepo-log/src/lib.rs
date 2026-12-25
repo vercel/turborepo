@@ -68,8 +68,7 @@
 //! create a [`Logger`] directly and use [`Logger::handle()`]:
 //!
 //! ```
-//! use std::sync::Arc;
-//! use turborepo_log::{Logger, Source};
+//! use turborepo_log::{Source, Subsystem};
 //! use turborepo_log::sinks::collector::CollectorSink;
 //!
 //! let (collector, logger) = CollectorSink::with_logger();
@@ -102,6 +101,7 @@ pub mod grouping;
 mod logger;
 mod sink;
 pub mod sinks;
+mod task_event;
 
 pub use event::{
     Level, LogEvent, OutputChannel, SanitizedString, Scalar, Source, Subsystem, Value,
@@ -112,3 +112,4 @@ pub use logger::{
 };
 pub use sink::LogSink;
 pub use sinks::structured::{StructuredLogSink, StructuredTaskWriter, TeeWriter};
+pub use task_event::{CacheResult, OutputLogs, TaskEvent, TaskResult};

@@ -102,6 +102,8 @@ The `$TURBO_EXTENDS$` marker must be the first element in the array. It works wi
 
 Package Configurations can extend from other packages' `turbo.json` files, not just the root. This enables composing shared task configurations across packages.
 
+When packages share a name, `extends` uses the package from the declaring configuration's toolchain. To choose a different one, use a [toolchain prefix](/docs/reference/run#filtering-by-toolchain), such as `"extends": ["//", "javascript:config"]`. If multiple packages match and none share your toolchain, you must specify a prefix.
+
 Extend from any package by using its `name` from `package.json` in your `extends` array. For example, if you have a Next.js app at `./apps/web` with `"name": "web"` in its `package.json`:
 
 ```jsonc title="./apps/web/turbo.json"

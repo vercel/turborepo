@@ -5,39 +5,60 @@ edition = { workspace = true }
 license = "MIT"
 description = "Whole-repo graph for `turbo trace`: per-package shards, content-addressed store, incremental rebuild and composition"
 publish = false
+# The integration tests compile as the one `store` program below: a file in
+# `tests/` is a module of it, not a program of its own.
+autotests = false
+
+[package.metadata]
+concept = "The on-disk shard formats of the graph and their composition into one graph."
 
 [lib]
 name = "turborepo_trace_store"
 bench = false
 
+# Every integration test of this crate compiles into this one program. A test
+# that needs its own process gets a `[[test]]` entry of its own.
+[[test]]
+name = "store"
+path = "tests/store/main.rs"
+
 [dependencies]
 dashmap = { workspace = true }
-ignore = "0.4"
+ignore = { workspace = true }
 memchr = { workspace = true }
 memmap2 = "0.9"
 rayon = { workspace = true }
 rkyv = "0.8"
-rustc-hash = "2"
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+turbopath = { workspace = true }
+turborepo-stdio = { workspace = true }
 turborepo-trace-core = { workspace = true }
 turborepo-trace-frameworks = { workspace = true }
 turborepo-trace-graph = { workspace = true }
 turborepo-trace-lang-js = { workspace = true }
 turborepo-trace-lockfile = { workspace = true }
 turborepo-trace-tasks = { workspace = true }
-xxhash-rust = { workspace = true }
-zstd = { version = "0.13", default-features = false }
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+zstd = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
-tempfile = { workspace = true }
 # The tests cover Go and Rust packages: their adapters are on for the tests.
 turborepo-trace-frameworks = { workspace = true, features = ["go", "rust"] }
 turborepo-trace-lang-go = { workspace = true }
 turborepo-trace-lang-rust = { workspace = true }
+# `cutoff::unclaimed_python` covers a Python project's packaging task: the
+# Python task support is on for the tests.
+turborepo-trace-tasks = { workspace = true, features = ["python"] }
+turborepo-trace-testkit = { workspace = true }
 
 [lints]
 workspace = true

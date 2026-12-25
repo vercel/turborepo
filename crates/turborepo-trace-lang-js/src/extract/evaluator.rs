@@ -50,9 +50,20 @@ pub const MAX_STR: usize = 4096;
 /// Maximum expression nesting.
 const MAX_NEST: u32 = 64;
 /// Maximum length of a wildcard reason.
-const MAX_REASON: usize = 120;
+const MAX_REASON: usize = turborepo_trace_core::eval::MAX_REASON_BYTES;
+/// Bytes of reasons and nested array contents one evaluation may allocate.
+/// Past this, expansion stops as an unknown (the site stays uncertain).
+const ALLOC_BUDGET: usize = 64 * 1024;
 /// Maximum number of call arguments or array elements considered.
 const MAX_LIST: usize = 16;
+/// Nodes retained by cloning or building [`JsVal`] arrays in one evaluation.
+/// A chain `const aN = [aN-1, aN-1]` would otherwise copy the whole prefix at
+/// every declaration.
+const MAX_VALUE_NODES: u32 = 2048;
+/// Bytes of known text retained with those arrays.
+const MAX_VALUE_BYTES: u32 = 64 * 1024;
+/// Nesting of an array value. Deeper than this is unknown.
+const MAX_VALUE_DEPTH: u32 = 24;
 
 /// The [`Base::Language`] anchor of a lowered [`JsVal::Resolved`]: the
 /// specifier is the text of a [`Located`] module followed by `/<relative path>`
@@ -388,9 +399,6 @@ impl Scope<'_, '_> {
                 false => (JsVal::Obj(Obj::Require), false),
             };
         }
-        if let Some((v, env)) = self.consts.get(name) {
-            return (v.clone(), *env);
-        }
         let v = match name {
             "__dirname" => JsVal::dirname(),
             "__filename" => self.this_file(),
@@ -485,9 +493,12 @@ pub fn evaluate_with<'s>(sc: &Scope<'_, 's>, vars: Option<&Vars<'s>>, toks: &[To
         toks,
         pos: 0,
         nest: 0,
+        alloc: 0,
         env: false,
         guess: None,
         named: false,
+        retained_nodes: 0,
+        retained_bytes: 0,
     };
     match ev.expr() {
         Some(val) if ev.pos == toks.len() => Outcome {
@@ -551,9 +562,14 @@ struct Ev<'a, 's> {
     toks: &'a [Token],
     pos: usize,
     nest: u32,
+    /// Reason bytes and nested array contents allocated so far.
+    alloc: usize,
     env: bool,
     guess: Option<Box<str>>,
     named: bool,
+    /// Nodes and bytes of array values cloned or built so far.
+    retained_nodes: u32,
+    retained_bytes: u32,
 }
 
 impl<'s> Ev<'_, 's> {
@@ -589,6 +605,12 @@ impl<'s> Ev<'_, 's> {
         t.text(self.sc.src)
     }
 
+    /// Charges `n` bytes. `false` once the evaluation budget is spent.
+    fn charge(&mut self, n: usize) -> bool {
+        self.alloc = self.alloc.saturating_add(n);
+        self.alloc <= ALLOC_BUDGET
+    }
+
     fn reason(&self, a: usize) -> Box<str> {
         let b = self.pos.min(self.toks.len());
         if a >= b {
@@ -599,6 +621,87 @@ impl<'s> Ev<'_, 's> {
 
     fn unk(&self, a: usize) -> JsVal {
         JsVal::Unknown(self.reason(a))
+    }
+
+    /// A copy of `v` if retaining its arrays stays inside the evaluation
+    /// budget. Otherwise a bounded unknown: the value is not cloned.
+    fn retain(&mut self, v: &JsVal) -> JsVal {
+        if !contains_array(v) {
+            return v.clone();
+        }
+        let mut walk = 0u32;
+        match array_cost(v, 1, &mut walk) {
+            Some((nodes, bytes, depth))
+                if depth <= MAX_VALUE_DEPTH
+                    && walk <= MAX_VALUE_NODES
+                    && self.retained_nodes.saturating_add(nodes) <= MAX_VALUE_NODES
+                    && self.retained_bytes.saturating_add(bytes) <= MAX_VALUE_BYTES =>
+            {
+                self.retained_nodes += nodes;
+                self.retained_bytes += bytes;
+                v.clone()
+            }
+            _ => JsVal::unknown("value exceeds the tracing bound"),
+        }
+    }
+
+    /// Charges a newly built array. Elements already charged by
+    /// [`Self::retain`] are counted again: the cap is a ceiling, not an
+    /// exact total.
+    fn finish_array(&mut self, els: Vec<JsVal>) -> JsVal {
+        let v = JsVal::Arr(els);
+        if !contains_array(&v) {
+            return v;
+        }
+        let mut walk = 0u32;
+        match array_cost(&v, 1, &mut walk) {
+            Some((nodes, bytes, depth))
+                if depth <= MAX_VALUE_DEPTH
+                    && walk <= MAX_VALUE_NODES
+                    && self.retained_nodes.saturating_add(nodes) <= MAX_VALUE_NODES
+                    && self.retained_bytes.saturating_add(bytes) <= MAX_VALUE_BYTES =>
+            {
+                self.retained_nodes += nodes;
+                self.retained_bytes += bytes;
+                v
+            }
+            _ => JsVal::unknown("value exceeds the tracing bound"),
+        }
+    }
+
+    /// The value of `name`: an import binding, a remembered `const` or
+    /// `let`/`var`, or a builtin. Array values are copied only inside the
+    /// retain budget.
+    fn read_name(&mut self, name: &str) -> JsVal {
+        let bound = self.sc.apis.iter().any(|b| b.local == name)
+            || self.sc.loaders.iter().any(|l| l.local == name);
+        if bound {
+            let (v, env) = self.sc.lookup(name);
+            self.env |= env;
+            return v;
+        }
+        if let Some((v, env)) = self.sc.consts.get(name) {
+            self.named = true;
+            self.env |= *env;
+            return self.retain(v);
+        }
+        let (builtin, env) = self.sc.lookup(name);
+        if !matches!(builtin, JsVal::Unknown(_)) {
+            self.env |= env;
+            return builtin;
+        }
+        if let Some((x, e)) = self.vars.and_then(|m| m.get(name)) {
+            self.named = true;
+            self.env |= *e;
+            self.assume(|| {
+                format!(
+                    "`{name}` is a `let`/`var` or function-local binding; its initial value is \
+                     used (later assignments are not tracked)"
+                )
+            });
+            return self.retain(x);
+        }
+        builtin
     }
 
     fn enter(&mut self) -> Option<()> {
@@ -903,7 +1006,7 @@ impl<'s> Ev<'_, 's> {
                     match self.kind() {
                         TokKind::RBracket => {
                             self.pos += 1;
-                            return Some(JsVal::Arr(els));
+                            return Some(self.finish_array(els));
                         }
                         TokKind::Comma | TokKind::Ellipsis => return None,
                         _ => {}
@@ -911,7 +1014,13 @@ impl<'s> Ev<'_, 's> {
                     if els.len() >= MAX_LIST {
                         return None;
                     }
-                    els.push(self.expr()?);
+                    let el = self.expr()?;
+                    // Nested array contents and their reasons count toward the
+                    // allocation budget. Stop rather than keep expanding.
+                    if !self.charge(retained_bytes(&el)) {
+                        return Some(JsVal::unknown("evaluation budget"));
+                    }
+                    els.push(el);
                     match self.kind() {
                         TokKind::Comma => self.pos += 1,
                         TokKind::RBracket => {}
@@ -952,27 +1061,7 @@ impl<'s> Ev<'_, 's> {
                     let name = std::str::from_utf8(self.text(&t)).ok()?;
                     Some(match name {
                         "true" | "false" | "null" | "undefined" | "this" => JsVal::unknown(name),
-                        _ => {
-                            let (mut v, mut env) = self.sc.lookup(name);
-                            self.named |= self.sc.consts.contains_key(name);
-                            let mut mutable = false;
-                            if matches!(v, JsVal::Unknown(_))
-                                && let Some((x, e)) = self.vars.and_then(|m| m.get(name))
-                            {
-                                (v, env, mutable) = (x.clone(), *e, true);
-                                self.named = true;
-                            }
-                            self.env |= env;
-                            if mutable {
-                                self.assume(|| {
-                                    format!(
-                                        "`{name}` is a `let`/`var` or function-local binding; its \
-                                         initial value is used (later assignments are not tracked)"
-                                    )
-                                });
-                            }
-                            v
-                        }
+                        _ => self.read_name(name),
                     })
                 }
             },
@@ -1070,6 +1159,10 @@ impl<'s> Ev<'_, 's> {
     fn method(&mut self, v: JsVal, name: &str, args: Vec<JsVal>, start: usize) -> JsVal {
         match (v, name) {
             (JsVal::Arr(els), "join") => {
+                let nested: usize = els.iter().map(retained_bytes).sum();
+                if !self.charge(nested) {
+                    return self.unk(start);
+                }
                 let sep = match args.first() {
                     None => ",".to_string(),
                     Some(JsVal::Str(Value::Str(s))) => s.clone(),
@@ -1152,6 +1245,48 @@ fn maybe_number(v: &JsVal) -> bool {
     }
 }
 
+/// Whether `v` holds an array. Cloning one copies every nested element.
+fn contains_array(v: &JsVal) -> bool {
+    match v {
+        JsVal::Arr(_) => true,
+        JsVal::Alts(vs) => vs.iter().any(contains_array),
+        _ => false,
+    }
+}
+
+/// Nodes, bytes and depth of the arrays in `v`. `None` when the walk itself
+/// passes the node or depth cap, so a value already over the budget is not
+/// measured in full.
+fn array_cost(v: &JsVal, depth: u32, walk: &mut u32) -> Option<(u32, u32, u32)> {
+    *walk = walk.saturating_add(1);
+    if *walk > MAX_VALUE_NODES || depth > MAX_VALUE_DEPTH {
+        return None;
+    }
+    match v {
+        JsVal::Arr(xs) | JsVal::Alts(xs) => {
+            let mut nodes = 1u32;
+            let mut bytes = 0u32;
+            let mut deep = depth;
+            for x in xs {
+                let (n, b, d) = array_cost(x, depth + 1, walk)?;
+                nodes = nodes.saturating_add(n);
+                bytes = bytes.saturating_add(b);
+                deep = deep.max(d);
+            }
+            Some((nodes, bytes, deep))
+        }
+        JsVal::Str(Value::Str(s)) => Some((1, s.len() as u32, depth)),
+        JsVal::Path(_, val) | JsVal::Url(_, val) | JsVal::Resolved(_, val) => {
+            let b = match val {
+                Value::Str(s) => s.len() as u32,
+                _ => 0,
+            };
+            Some((1, b, depth))
+        }
+        _ => Some((1, 0, depth)),
+    }
+}
+
 /// An array element as `join` writes it: `undefined` and `null` are the empty
 /// string.
 fn join_element(v: JsVal) -> JsVal {
@@ -1194,21 +1329,58 @@ pub(crate) fn stringy_right(v: JsVal, reason: impl Fn() -> Box<str>) -> JsVal {
     }
 }
 
+/// The length of the known text of a value: a wildcard stands for at least one
+/// byte.
+fn text_len(v: &Value) -> usize {
+    match v {
+        Value::Str(s) => s.len(),
+        Value::Pattern(p) => p
+            .iter()
+            .map(|x| match x {
+                PatPart::Lit(s) => s.len(),
+                PatPart::Wild { .. } => 1,
+            })
+            .sum(),
+        Value::Alternatives(a) => a.iter().map(text_len).sum(),
+        Value::Unknown { .. } => 1,
+    }
+}
+
 fn too_long(v: &Value) -> bool {
     match v {
-        Value::Str(s) => s.len() > MAX_STR,
-        Value::Pattern(p) => {
-            p.iter()
-                .map(|x| match x {
-                    PatPart::Lit(s) => s.len(),
-                    PatPart::Wild { .. } => 1,
-                })
-                .sum::<usize>()
-                > MAX_STR
-        }
         Value::Alternatives(a) => a.iter().any(too_long),
         Value::Unknown { .. } => false,
+        v => text_len(v) > MAX_STR,
     }
+}
+
+/// Whether [`path::join`] over `args` stays within [`MAX_STR`] once a `/`
+/// between the operands is counted. A chain of helpers that passes repeated
+/// copies of its parameter to `path.join` doubles the text at every hop, and
+/// the budgets that bound an evaluation count operations, not bytes: past this
+/// the join is not built.
+fn join_fits(args: &[JsVal]) -> bool {
+    /// The text one operand contributes: the join throws on a value it does not
+    /// take, so that value contributes nothing.
+    fn len(j: &JsVal) -> usize {
+        match j {
+            JsVal::Str(v) | JsVal::Path(_, v) | JsVal::Url(_, v) | JsVal::Resolved(_, v) => {
+                text_len(v)
+            }
+            JsVal::Unknown(_) => 1,
+            JsVal::Alts(vs) => vs.iter().map(len).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    let mut total = 0usize;
+    for a in args {
+        // One for the separator in front of the operand.
+        total = total.saturating_add(1).saturating_add(len(a));
+        if total > MAX_STR {
+            return false;
+        }
+    }
+    true
 }
 
 fn starts_with_slash_or_wild(v: &Value) -> bool {
@@ -1416,6 +1588,20 @@ fn distribute(args: Vec<JsVal>, f: impl Fn(&[JsVal]) -> Option<JsVal>) -> Option
 }
 
 pub(crate) fn apply(func: Func, args: &[JsVal], sc: &Scope<'_, '_>) -> Option<JsVal> {
+    // The operations that build a path by joining their operands are bounded
+    // like a concatenation: the budgets that bound an evaluation count
+    // operations, not the bytes of the path they build.
+    if matches!(
+        func,
+        Func::PathJoin
+            | Func::PathResolve
+            | Func::GuessJoin
+            | Func::GuessResolve
+            | Func::ResolveFrom
+    ) && !join_fits(args)
+    {
+        return None;
+    }
     match func {
         Func::PathJoin => path_join(args),
         Func::PathResolve => path_resolve(args),
@@ -2081,9 +2267,110 @@ type Dropped = Option<(Box<str>, (Origin, String))>;
 
 fn reasons_of(v: &Value) -> Dropped {
     let mut rs = Vec::new();
-    wild_reasons(v, &mut rs);
+    let mut bytes = 0usize;
+    if !collect_reasons(v, &mut rs, &mut bytes) {
+        return dropped("pattern too broad".into());
+    }
     let o = origin::combine(rs.iter().map(|r| &**r));
-    Some((rs.join(", ").into(), o))
+    Some((bounded_join(&rs).into(), o))
+}
+
+/// Collects wildcard reasons, counting reason bytes and nested alternatives.
+/// `false` when the budget is exceeded (the caller must stop expanding).
+fn collect_reasons(v: &Value, out: &mut Vec<Box<str>>, bytes: &mut usize) -> bool {
+    const LIMIT: usize = 4_096;
+    if *bytes > LIMIT {
+        return false;
+    }
+    match v {
+        Value::Unknown { reason } => {
+            *bytes = bytes.saturating_add(reason.len());
+            if *bytes > LIMIT {
+                return false;
+            }
+            out.push(reason.clone());
+        }
+        Value::Pattern(p) => {
+            for x in p {
+                if let PatPart::Wild { reason } = x {
+                    *bytes = bytes.saturating_add(reason.len());
+                    if *bytes > LIMIT {
+                        return false;
+                    }
+                    out.push(reason.clone());
+                }
+            }
+        }
+        Value::Alternatives(a) => {
+            for x in a {
+                *bytes = bytes.saturating_add(1);
+                if !collect_reasons(x, out, bytes) {
+                    return false;
+                }
+            }
+        }
+        Value::Str(_) => {}
+    }
+    true
+}
+
+/// Joins reasons without allocating past a fixed bound.
+fn bounded_join(reasons: &[Box<str>]) -> String {
+    const LIMIT: usize = 512;
+    let mut out = String::new();
+    for (i, r) in reasons.iter().enumerate() {
+        let sep = if i == 0 { 0 } else { 2 };
+        if out.len().saturating_add(sep).saturating_add(r.len()) > LIMIT {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str("...");
+            break;
+        }
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(r);
+    }
+    out
+}
+
+/// Reason bytes plus nested array and alternative contents.
+fn retained_bytes(v: &JsVal) -> usize {
+    fn value_bytes(v: &Value, steps: &mut u32) -> usize {
+        if *steps == 0 {
+            return 0;
+        }
+        *steps -= 1;
+        match v {
+            Value::Str(s) => s.len(),
+            Value::Unknown { reason } => reason.len(),
+            Value::Pattern(p) => p
+                .iter()
+                .map(|x| match x {
+                    PatPart::Lit(s) => s.len(),
+                    PatPart::Wild { reason } => reason.len(),
+                })
+                .sum(),
+            Value::Alternatives(a) => a.iter().map(|x| 1 + value_bytes(x, steps)).sum(),
+        }
+    }
+    fn rec(v: &JsVal, steps: &mut u32) -> usize {
+        if *steps == 0 {
+            return 0;
+        }
+        *steps -= 1;
+        match v {
+            JsVal::Unknown(r) => r.len(),
+            JsVal::Str(v) | JsVal::Path(_, v) | JsVal::Url(_, v) | JsVal::Resolved(_, v) => {
+                value_bytes(v, steps)
+            }
+            JsVal::Arr(vs) | JsVal::Alts(vs) => vs.iter().map(|x| 1 + rec(x, steps)).sum(),
+            _ => 1,
+        }
+    }
+    let mut steps = 4_096;
+    rec(v, &mut steps)
 }
 
 fn dropped(r: Box<str>) -> Dropped {
@@ -2104,7 +2391,13 @@ fn lower_leaf(v: JsVal, rule: BaseRule) -> Result<Leaf, Dropped> {
         JsVal::Resolved(m, val) if rule == BaseRule::Module => JsVal::Resolved(m, url_path(val)),
 
         JsVal::Path(a, val) if rule == BaseRule::Module => JsVal::Path(a, cut_query(val, false)),
-        JsVal::Str(val) if rule == BaseRule::Module => JsVal::Str(module_path(val)),
+        // A literal keeps its query (`import src from './file.ts?raw'`). The
+        // resolver looks the file up without it. A pattern still drops the
+        // query: with it the pattern matches no file.
+        JsVal::Str(val) if rule == BaseRule::Module => {
+            let file_url = matches!(&val, Value::Str(s) if s.starts_with("file:"));
+            JsVal::Str(if file_url { module_path(val) } else { val })
+        }
         v => v,
     };
     match v {
@@ -2612,6 +2905,22 @@ mod tests {
         assert_eq!(m("path.join('a', '..', '..', 'b')"), "dir:../b");
         assert_eq!(m("path.join('/a', '..', '..', 'b')"), "dir:/b");
         assert_eq!(m("path.join()"), "dir:.");
+    }
+
+    #[test]
+    fn a_join_longer_than_a_path_is_unknown() {
+        // `path.join(x, x)` doubles the text of `x`, and a chain of helpers does it
+        // again at every hop: the budgets count operations, not bytes.
+        let half = "a".repeat(MAX_STR / 2);
+        let long = format!("path.join('{half}', '{half}')");
+        assert!(m(&long).starts_with('!'), "{}", m(&long));
+        assert!(m(&long.replace("join", "resolve")).starts_with('!'));
+        // One byte less and the join is a path as usual.
+        let fits = "a".repeat(MAX_STR / 2 - 1);
+        assert_eq!(
+            m(&format!("path.join('{fits}', '{fits}')")),
+            format!("dir:{fits}/{fits}")
+        );
     }
 
     #[test]

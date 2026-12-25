@@ -1,5 +1,5 @@
 import * as turboWorkspaces from "@turbo/workspaces";
-import * as turboUtils from "@turbo/utils";
+import * as managers from "@turbo/utils/managers";
 import { setupTestFixtures, spyExit } from "@turbo/test-utils";
 import { describe, it, expect, jest } from "@jest/globals";
 import { transform } from "../src/commands/transform";
@@ -49,14 +49,15 @@ describe("transform", () => {
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
     const mockGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
         yarn: undefined,
         bun: undefined,
         nub: undefined,
-        aube: undefined
+        aube: undefined,
+        vlt: undefined
       });
 
     const mockGetWorkspaceDetails = jest
@@ -103,14 +104,15 @@ describe("transform", () => {
       .spyOn(checkGitStatus, "checkGitStatus")
       .mockReturnValue(undefined);
     const mockGetAvailablePackageManagers = jest
-      .spyOn(turboUtils, "getAvailablePackageManagers")
+      .spyOn(managers, "getAvailablePackageManagers")
       .mockResolvedValue({
         pnpm: packageManagerVersion,
         npm: undefined,
         yarn: undefined,
         bun: undefined,
         nub: undefined,
-        aube: undefined
+        aube: undefined,
+        vlt: undefined
       });
 
     const mockGetWorkspaceDetails = jest

@@ -27,6 +27,7 @@
 //! ([`Resolver::environment_roots`]), and files below the module cache or a
 //! `vendor/` directory have a module identity ([`Resolver::package_identity`],
 //! [`crate::identity`]).
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     path::{Path, PathBuf},
@@ -45,6 +46,14 @@ use turborepo_trace_core::{
         assets::{computed_specifier, explain_missing, resolve_alternatives, unsupported_base},
     },
 };
+
+/// Members one package hub lists before further files share the hub and a
+/// covered uncertainty instead of another copy of the member list.
+const MAX_PACKAGE_MEMBERS: usize = 4_096;
+
+/// Keep direct relationships for small packages. Above this size the first
+/// buildable file carries the list, bounding edges per package by O(n).
+const DIRECT_PACKAGE_MEMBERS: usize = 64;
 
 use crate::{
     ASSET_RULES, GoOptions, GoRoot,
@@ -569,6 +578,24 @@ fn glob(cx: &ResolveCx<'_>, pattern: String, files: &[&PathBuf]) -> Target {
     }
 }
 
+/// The file that holds the package member list: the first file that builds,
+/// so every other file can point at it.
+fn package_hub(pf: &PackageFiles, is_test: bool) -> Option<&PathBuf> {
+    if is_test {
+        pf.tests
+            .first()
+            .or(pf.go.first())
+            .or_else(|| pf.conditional.iter().map(|c| &c.path).next())
+    } else {
+        pf.go.first().or_else(|| {
+            pf.conditional
+                .iter()
+                .find(|c| c.class != FileClass::Test)
+                .map(|c| &c.path)
+        })
+    }
+}
+
 impl Resolver for GoResolver {
     fn resolve(&self, r: &RawRef<'_>, _from: FileId, cx: &ResolveCx<'_>) -> Resolution {
         let res = self.resolve_spec(r, &r.spec, cx);
@@ -587,21 +614,50 @@ impl Resolver for GoResolver {
         }
         let is_test = name.ends_with(b"_test.go");
         let dir = cx.from_dir;
-        // The package scope: everything compiled together with this file.
+        let pf = self.package(cx.fs, dir);
+        let hub = package_hub(&pf, is_test);
+        let members = pf.go.len() + pf.tests.len() + pf.other.len() + pf.conditional.len();
+        let over = members > MAX_PACKAGE_MEMBERS;
         let r = RawRef::new(
             RefKind::Package,
             Specifier::literal("package"),
             turborepo_trace_core::Span::DUMMY,
         )
         .with_base(Base::FileDir);
-        let res = self.package_resolution(&r, dir, is_test, Some(path), cx);
         let mut out = Vec::new();
-        for t in res.targets {
-            if !matches!(t, Target::Unresolved) {
-                out.push(ExtraEdge::new(RefKind::Package, t, "package"));
+        if over {
+            out.push(
+                ExtraEdge::new(RefKind::Package, Target::Unresolved, "package").with_uncertainty(
+                    Uncertainty::new(
+                        UncertaintyKind::PatternTooBroad,
+                        turborepo_trace_core::Span::DUMMY,
+                        "package scope exceeds the expansion budget; covered by the package \
+                         directory",
+                    )
+                    .with_scope(turborepo_trace_core::UncertaintyScope {
+                        dir: dir.to_path_buf(),
+                        pattern: "*".into(),
+                    }),
+                ),
+            );
+        }
+        if let Some(hub) = hub {
+            if !over && (members <= DIRECT_PACKAGE_MEMBERS || hub.as_path() == path) {
+                let res = self.package_resolution(&r, dir, is_test, Some(path), cx);
+                for t in res.targets {
+                    if !matches!(t, Target::Unresolved) {
+                        out.push(ExtraEdge::new(RefKind::Package, t, "package"));
+                    }
+                }
+                out.extend(res.extra);
+            } else if hub.as_path() != path {
+                out.push(ExtraEdge::new(
+                    RefKind::Package,
+                    Target::File(cx.intern(hub)),
+                    "package",
+                ));
             }
         }
-        out.extend(res.extra);
         // Manifests: the module's go.mod and the context's go.sum/go.work/modules.txt.
         let mut manifests: Vec<PathBuf> = Vec::new();
         manifests.extend(self.own_go_mod(cx.fs, dir));

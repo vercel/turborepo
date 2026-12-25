@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 
 use super::{
     Error, GO_MOD, GO_WORK, GO_WORKSPACE_NAME, package_name, resolve_member_dir,
@@ -196,10 +196,11 @@ fn required_module_path<'a>(
 }
 
 fn read_manifest(path: &AbsoluteSystemPath) -> Result<String, Error> {
-    path.read_to_string().map_err(|source| Error::ManifestRead {
-        path: path.to_string(),
-        source,
-    })
+    path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+        .map_err(|source| Error::ManifestRead {
+            path: path.to_string(),
+            source,
+        })
 }
 
 /// Validate only the repository-root `go.work` syntax with the inventory

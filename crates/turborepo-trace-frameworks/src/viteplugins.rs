@@ -137,17 +137,244 @@ fn known_call(reason: &str) -> Option<Option<(&'static str, &'static [&'static s
         return Some(None);
     };
     // The call as written: `react()`, `react({ include: /\.tsx$/ })`. A truncated
-    // text (`…`) may hide options.
+    // text (`…`) may hide options. Absence of a redirecting option name in that
+    // text is not enough: an indirect, spread, or computed argument can carry
+    // one. Until the evaluated arguments are retained, only a call with no
+    // arguments, or one object of statically known keys and values, is modelled.
+    if call.contains('…') {
+        return Some(None);
+    }
     let args = call
         .split_once('(')
         .and_then(|(_, a)| a.rsplit_once(')'))
         .map(|(a, _)| a.trim());
     let harmless = match args {
-        Some("") => true,
-        Some(a) => !call.contains('…') && !REDIRECTING_OPTIONS.iter().any(|o| a.contains(o)),
+        Some(a) => static_harmless_args(a),
         None => false,
     };
     Some(harmless.then_some(known))
+}
+
+/// Whether `args` (the text inside the call parentheses) cannot redirect an
+/// import: empty, or one object whose keys and values are literals and whose
+/// keys are not [`REDIRECTING_OPTIONS`].
+fn static_harmless_args(args: &str) -> bool {
+    let args = args.trim();
+    if args.is_empty() {
+        return true;
+    }
+    let mut i = 0;
+    scan_object(args, &mut i, 0) && i == args.len()
+}
+
+fn scan_object(s: &str, i: &mut usize, depth: usize) -> bool {
+    if !eat(s, i, '{') {
+        return false;
+    }
+    loop {
+        skip_ws(s, i);
+        if eat(s, i, '}') {
+            return true;
+        }
+        if s[*i..].starts_with("...") || s[*i..].starts_with('…') {
+            return false;
+        }
+        let Some(key) = scan_key(s, i) else {
+            return false;
+        };
+        if REDIRECTING_OPTIONS.contains(&key.as_str()) {
+            return false;
+        }
+        skip_ws(s, i);
+        if !eat(s, i, ':') || !scan_value(s, i, depth + 1) {
+            return false;
+        }
+        skip_ws(s, i);
+        if eat(s, i, ',') {
+            continue;
+        }
+        return eat(s, i, '}');
+    }
+}
+
+fn scan_value(s: &str, i: &mut usize, depth: usize) -> bool {
+    skip_ws(s, i);
+    if depth > 32 || *i >= s.len() {
+        return false;
+    }
+    let rest = &s[*i..];
+    if rest.starts_with("...") || rest.starts_with('…') || rest.starts_with('`') {
+        return false;
+    }
+    if rest.starts_with('{') {
+        return scan_object(s, i, depth);
+    }
+    if rest.starts_with('[') {
+        return scan_array(s, i, depth);
+    }
+    if rest.starts_with(['\'', '"']) {
+        return scan_string(s, i);
+    }
+    if rest.starts_with('/') {
+        return scan_regex(s, i);
+    }
+    if rest.starts_with(|c: char| c.is_ascii_digit()) || rest.starts_with('-') {
+        return scan_number(s, i);
+    }
+    matches!(
+        scan_ident(s, i).as_deref(),
+        Some("true" | "false" | "null" | "undefined")
+    )
+}
+
+fn scan_array(s: &str, i: &mut usize, depth: usize) -> bool {
+    if !eat(s, i, '[') {
+        return false;
+    }
+    loop {
+        skip_ws(s, i);
+        if eat(s, i, ']') {
+            return true;
+        }
+        if !scan_value(s, i, depth + 1) {
+            return false;
+        }
+        skip_ws(s, i);
+        if eat(s, i, ',') {
+            continue;
+        }
+        return eat(s, i, ']');
+    }
+}
+
+fn scan_key(s: &str, i: &mut usize) -> Option<String> {
+    skip_ws(s, i);
+    if s[*i..].starts_with(['\'', '"']) {
+        let start = *i;
+        if !scan_string(s, i) {
+            return None;
+        }
+        let raw = &s[start + 1..*i - 1];
+        return Some(raw.replace("\\'", "'").replace("\\\"", "\""));
+    }
+    scan_ident(s, i)
+}
+
+fn scan_ident(s: &str, i: &mut usize) -> Option<String> {
+    let rest = s.get(*i..)?;
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+        return None;
+    }
+    let mut n = first.len_utf8();
+    for c in chars {
+        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
+            n += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let word = s[*i..*i + n].to_string();
+    *i += n;
+    Some(word)
+}
+
+fn scan_string(s: &str, i: &mut usize) -> bool {
+    let bytes = s.as_bytes();
+    let Some(&quote) = bytes.get(*i) else {
+        return false;
+    };
+    if quote != b'\'' && quote != b'"' {
+        return false;
+    }
+    *i += 1;
+    while *i < bytes.len() {
+        let c = bytes[*i];
+        *i += 1;
+        if c == b'\\' {
+            if *i >= bytes.len() {
+                return false;
+            }
+            *i += 1;
+            continue;
+        }
+        if c == quote {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_regex(s: &str, i: &mut usize) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.get(*i) != Some(&b'/') {
+        return false;
+    }
+    *i += 1;
+    let mut escaped = false;
+    let mut closed = false;
+    while *i < bytes.len() {
+        let c = bytes[*i];
+        *i += 1;
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if c == b'/' {
+            closed = true;
+            break;
+        }
+        if c == b'\n' {
+            return false;
+        }
+    }
+    if !closed {
+        return false;
+    }
+    while *i < bytes.len() && bytes[*i].is_ascii_alphabetic() {
+        *i += 1;
+    }
+    true
+}
+
+fn scan_number(s: &str, i: &mut usize) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.get(*i) == Some(&b'-') {
+        *i += 1;
+    }
+    let start = *i;
+    while *i < bytes.len() && matches!(bytes[*i], b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-') {
+        *i += 1;
+    }
+    *i > start && bytes[start].is_ascii_digit()
+}
+
+fn skip_ws(s: &str, i: &mut usize) {
+    while s
+        .as_bytes()
+        .get(*i)
+        .is_some_and(|c| c.is_ascii_whitespace())
+    {
+        *i += 1;
+    }
+}
+
+fn eat(s: &str, i: &mut usize, c: char) -> bool {
+    skip_ws(s, i);
+    let Some(rest) = s.get(*i..) else {
+        return false;
+    };
+    if rest.starts_with(c) {
+        *i += c.len_utf8();
+        true
+    } else {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -227,5 +454,17 @@ mod tests {
         assert_eq!(unmodelled(&v), ["not statically known: makePlugins()"]);
         let v = ConfigVal::Unknown("plugins".into());
         assert_eq!(unmodelled(&v), ["not statically known: plugins"]);
+        // Indirect, spread, or computed arguments are not safe just because a
+        // redirecting option name is absent from the call text.
+        for text in [
+            "react(opts)",
+            "react({ ...opts })",
+            "react({ [key]: 1 })",
+            "react({ include: pattern })",
+            "react({ include: /\\.tsx$/, ...rest })",
+        ] {
+            let v = ConfigVal::Arr(vec![call(text, "@vitejs/plugin-react")]);
+            assert_eq!(unmodelled(&v).len(), 1, "{text}");
+        }
     }
 }

@@ -22,6 +22,9 @@ pub use io::{
 
 pub const SCHEMA_VERSION: u32 = 0;
 pub const MAX_LOCK_BYTES: usize = 1024 * 1024;
+/// An artifact or alternate URL. rustup's channel manifests publish URLs of
+/// about 110 bytes, so every real one fits with room to spare.
+pub const MAX_SOURCE_BYTES: usize = 4096;
 const MAX_TOOLS: usize = 64;
 const MAX_PARTS: usize = 64;
 const MAX_DECLARATIONS: usize = 64;
@@ -133,7 +136,7 @@ impl Platform {
         Self::WindowsX64,
         Self::WindowsArm64,
     ];
-    fn windows(self) -> bool {
+    pub fn windows(self) -> bool {
         matches!(self, Self::WindowsX64 | Self::WindowsArm64)
     }
 }
@@ -144,6 +147,7 @@ pub enum Format {
     Binary,
     Tar,
     TarGz,
+    TarXz,
     Zip,
 }
 
@@ -304,6 +308,16 @@ impl Lock {
                 return Err(Error::Invalid("too many semantic options"));
             }
             for (key, values) in &tool.options {
+                if tool.adapter == additional::ADAPTER && key == additional::SOURCE {
+                    if !matches!(values.as_slice(), [source]
+                        if turborepo_turbo_json::registry_package(source).is_some())
+                    {
+                        return Err(Error::Invalid(
+                            "an additional tool's source must be one `<registry>:<package ID>`",
+                        ));
+                    }
+                    continue;
+                }
                 if !identifier(key)
                     || values.is_empty()
                     || values.len() > MAX_PARTS
@@ -432,14 +446,14 @@ fn declarations(values: &[Declaration]) -> Result<(), Error> {
     }
     Ok(())
 }
-fn validate_source(source: &str) -> Result<(), Error> {
+pub fn validate_source(source: &str) -> Result<(), Error> {
     // Never echo source metadata in diagnostics. Query parameters can carry
     // secrets.
     let authority = source
         .strip_prefix("https://")
         .and_then(|rest| rest.split('/').next())
         .unwrap_or_default();
-    if source.len() > 4096 || authority.is_empty() || authority.contains('@') {
+    if source.len() > MAX_SOURCE_BYTES || authority.is_empty() || authority.contains('@') {
         return Err(Error::Invalid("invalid or credential-bearing artifact URL"));
     }
     let url = Url::parse(source).map_err(|_| Error::Invalid("invalid artifact URL"))?;
@@ -471,7 +485,7 @@ fn lowercase_hex(digest: &str, length: usize) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn validate_artifact(value: &Artifact) -> Result<(), Error> {
+pub fn validate_artifact(value: &Artifact) -> Result<(), Error> {
     validate_source(&value.url)?;
     match value.digest() {
         Some(ArtifactDigest::Sha256(digest)) => validate_sha256(digest)?,

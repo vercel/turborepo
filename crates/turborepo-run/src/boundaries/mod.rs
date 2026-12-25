@@ -8,15 +8,15 @@ use std::collections::HashMap;
 use turborepo_boundaries::TurboJsonProvider;
 pub use turborepo_boundaries::{BoundariesConfig, Error};
 use turborepo_errors::Spanned;
-use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_repository::package_graph::PackageName;
+use turborepo_turbo_json::TurboJsonLoader;
 
 pub struct RunTurboJsonProvider<'a> {
-    turbo_json_loader: &'a UnifiedTurboJsonLoader,
+    turbo_json_loader: &'a TurboJsonLoader,
 }
 
 impl<'a> RunTurboJsonProvider<'a> {
-    pub fn new(turbo_json_loader: &'a UnifiedTurboJsonLoader) -> Self {
+    pub fn new(turbo_json_loader: &'a TurboJsonLoader) -> Self {
         Self { turbo_json_loader }
     }
 }

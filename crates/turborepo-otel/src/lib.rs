@@ -294,7 +294,7 @@ pub enum Error {
     )]
     ProtectedGrpcCredential,
     #[error(transparent)]
-    HttpClient(#[from] turborepo_api_client::Error),
+    HttpClient(#[from] reqwest::Error),
 }
 
 struct Instruments {
@@ -331,7 +331,7 @@ impl Handle {
 
     pub fn try_new_with_credential(
         mut config: Config,
-        credential: Option<turborepo_types::Credential>,
+        credential: Option<turborepo_secret::Credential>,
     ) -> Result<Self, Error> {
         if config.protocol == Protocol::Grpc
             && credential
@@ -507,7 +507,7 @@ fn validate_endpoint(endpoint: &str) -> Result<(), Error> {
 
 fn build_provider(
     config: &Config,
-    credential: Option<turborepo_types::Credential>,
+    credential: Option<turborepo_secret::Credential>,
 ) -> Result<SdkMeterProvider, Error> {
     let resource = build_resource(config);
 

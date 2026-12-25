@@ -1,10 +1,8 @@
 # Local development image for Turborepo.
 #
-# The pinned versions below match the factory image the agents run on
-# (apps/factory/agent/lib/factory-image.ts) and the CI setup actions
-# (.github/actions/setup-*). `apps/factory` has a test that fails when
-# this file drifts from that specification, so update them together.
-FROM mcr.microsoft.com/vscode/devcontainers/base:ubuntu-22.04
+# The pinned versions below match the CI setup actions
+# (.github/actions/setup-*). Update them together.
+FROM mcr.microsoft.com/devcontainers/base:ubuntu-24.04
 
 # Set environment variables
 ENV DEBIAN_FRONTEND=noninteractive
@@ -15,8 +13,6 @@ ENV RUST_VERSION=nightly-2026-05-22
 ENV NODE_MAJOR=24
 ENV PNPM_VERSION=10.28.0
 ENV PROTOC_VERSION=26.1
-ENV ZIG_VERSION=0.17.0
-ENV ZIG_GLOBAL_CACHE_DIR=/usr/local/zig-cache
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
@@ -25,9 +21,6 @@ RUN apt-get update && apt-get install -y \
     pkg-config \
     # LLD linker (.cargo/config.toml links with -fuse-ld=lld on Linux)
     lld \
-    # Cap'n Proto
-    capnproto \
-    libcapnp-dev \
     # Testing utilities (optional but useful)
     jq \
     zstd \
@@ -67,22 +60,6 @@ RUN arch="$(uname -m)" \
     && chmod 0755 /usr/local/bin/protoc \
     && rm /tmp/protoc.zip
 
-# Install Zig, required to build libghostty-vt for the terminal UI
-RUN arch="$(uname -m)" \
-    && case "$arch" in \
-    x86_64 | amd64) zig_arch="x86_64" ;; \
-    aarch64 | arm64) zig_arch="aarch64" ;; \
-    *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
-    esac \
-    && curl --fail --show-error --silent --location --output /tmp/zig.tar.xz \
-    "https://ziglang.org/download/${ZIG_VERSION}/zig-${zig_arch}-linux-${ZIG_VERSION}.tar.xz" \
-    && mkdir -p /usr/local/zig \
-    && tar -xJf /tmp/zig.tar.xz -C /usr/local/zig --strip-components 1 \
-    && ln -sf /usr/local/zig/zig /usr/local/bin/zig \
-    && mkdir -p "$ZIG_GLOBAL_CACHE_DIR" \
-    && chmod -R a+rwX "$ZIG_GLOBAL_CACHE_DIR" \
-    && rm /tmp/zig.tar.xz
-
 # Install Rust with the repository toolchain and components
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- \
     --default-toolchain ${RUST_VERSION} \
@@ -109,8 +86,6 @@ RUN node --version \
     && rustc --version \
     && cargo --version \
     && protoc --version \
-    && capnp --version \
-    && zig version \
     && jq --version \
     && zstd --version \
     && hyperfine --version \

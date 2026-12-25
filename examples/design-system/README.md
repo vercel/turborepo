@@ -6,7 +6,7 @@ A React design system with [Turborepo](https://turborepo.dev), [React](https://r
 
 ## Using this example
 
-Install Node.js 26.13.0 or newer and pnpm 12.18.0, then create the project:
+Install Node.js 26.15.1 or newer and pnpm 12.18.0, then create the project:
 
 ```sh
 npx create-turbo@latest -e design-system

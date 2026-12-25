@@ -1,4 +1,4 @@
-import { logger } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
 import { getCustomGenerators, runCustomGenerator } from "../utils/plop";
 import * as prompts from "../commands/run/prompts";
 import { GeneratorError } from "../utils/error";

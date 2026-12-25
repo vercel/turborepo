@@ -1,21 +1,19 @@
-use std::{
-    fmt,
-    str::FromStr as _,
-    sync::{Arc, Mutex},
-};
+use std::{fmt, str::FromStr as _};
 
-use globwalk::{ValidatedGlob, fix_glob_pattern};
+use globwalk::{
+    Matcher, PatternSet, Settings, ValidatedGlob, WalkError, WalkType, fix_glob_pattern,
+};
 use itertools::Itertools as _;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathError};
-use wax::{Any, Glob, Program as _};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Invalid workspace glob {fixed}: {err}")]
+    #[error("Invalid workspace glob {fixed}: {reason}")]
     Glob {
         fixed: String,
+        reason: String,
         #[source]
-        err: Box<wax::BuildError>,
+        err: Box<globwalk::WalkError>,
     },
     #[error("Invalid globwalk pattern {0}")]
     Globwalk(#[from] globwalk::GlobError),
@@ -30,24 +28,22 @@ pub enum Error {
 // WorkspaceGlobs is suitable for finding package.json files via globwalk
 #[derive(Clone)]
 pub struct WorkspaceGlobs {
-    directory_inclusions: Any<'static>,
-    directory_exclusions: Any<'static>,
+    directory_matcher: Matcher,
     package_json_inclusions: Vec<ValidatedGlob>,
     pub raw_inclusions: Vec<String>,
     pub raw_exclusions: Vec<String>,
     validated_exclusions: Vec<ValidatedGlob>,
 }
 
-// Inference and discovery often compile the same pattern lists independently.
-// Retain at most one successful result, keyed by exact constructor inputs, not
-// repository paths or mtimes. Configuration is still read on every call and no
-// discovered paths, symlink resolutions, or containment decisions are cached.
-static LAST_WORKSPACE_GLOBS: Mutex<Option<Arc<WorkspaceGlobs>>> = Mutex::new(None);
-
 impl Error {
-    pub fn invalid_glob(fixed: String, err: wax::BuildError) -> Self {
+    pub fn invalid_glob(fixed: String, err: WalkError) -> Self {
+        let reason = match &err {
+            WalkError::BadPattern(_, inner) => inner.to_string(),
+            _ => err.to_string(),
+        };
         Self::Glob {
             fixed,
+            reason,
             err: Box::new(err),
         }
     }
@@ -71,82 +67,47 @@ impl PartialEq for WorkspaceGlobs {
 
 impl Eq for WorkspaceGlobs {}
 
-fn glob_with_contextual_error<S: AsRef<str>>(raw: S) -> Result<Glob<'static>, Error> {
-    let raw = raw.as_ref();
-    let fixed = fix_glob_pattern(raw);
-    Glob::new(&fixed)
-        .map(|g| g.into_owned())
-        .map_err(|e| Error::invalid_glob(fixed.into_owned(), e))
-}
-
-fn any_with_contextual_error(
-    precompiled: Vec<Glob<'static>>,
-    text: Vec<String>,
-) -> Result<wax::Any<'static>, Error> {
-    wax::any(precompiled).map_err(|e| {
-        let text = text.iter().join(",");
-        Error::invalid_glob(text, e)
+fn first_invalid_directory_glob(
+    raw_inclusions: &[String],
+    raw_exclusions: &[String],
+) -> Option<Error> {
+    raw_inclusions.iter().chain(raw_exclusions).find_map(|raw| {
+        let fixed = fix_glob_pattern(raw).into_owned();
+        let single = PatternSet::new(std::slice::from_ref(&fixed), &[] as &[String]);
+        single
+            .exact_matcher()
+            .err()
+            .map(|err| Error::invalid_glob(fixed, err))
     })
 }
 
-fn compile_directory_globs(raw: &[String]) -> Result<Any<'static>, Error> {
-    let fixed: Vec<_> = raw
-        .iter()
-        .map(|pattern| fix_glob_pattern(pattern))
-        .collect();
-    match wax::any(fixed.iter().map(|pattern| pattern.as_ref())) {
-        Ok(combined) => Ok(combined.into_owned()),
-        Err(_) => {
-            // Preserve per-expression validation and error context on failure.
-            let globs = raw
-                .iter()
-                .map(glob_with_contextual_error)
-                .collect::<Result<Vec<_>, _>>()?;
-            any_with_contextual_error(globs, raw.to_vec())
-        }
-    }
+fn compile_directory_matcher(
+    raw_inclusions: &[String],
+    raw_exclusions: &[String],
+) -> Result<Matcher, Error> {
+    PatternSet::new(raw_inclusions, raw_exclusions)
+        .exact_matcher()
+        .map_err(|err| {
+            first_invalid_directory_glob(raw_inclusions, raw_exclusions).unwrap_or_else(|| {
+                let fixed = match &err {
+                    WalkError::BadPattern(pattern, _) => pattern.clone(),
+                    _ => raw_inclusions.iter().chain(raw_exclusions).join(","),
+                };
+                Error::invalid_glob(fixed, err)
+            })
+        })
 }
 
 impl WorkspaceGlobs {
     pub fn new<S: Into<String>>(inclusions: Vec<S>, exclusions: Vec<S>) -> Result<Self, Error> {
-        Self::compile_cached(
+        Self::compile(
             inclusions.into_iter().map(Into::into).collect(),
             exclusions.into_iter().map(Into::into).collect(),
-            &LAST_WORKSPACE_GLOBS,
         )
     }
 
-    fn compile_cached(
-        raw_inclusions: Vec<String>,
-        raw_exclusions: Vec<String>,
-        cache: &Mutex<Option<Arc<Self>>>,
-    ) -> Result<Self, Error> {
-        let hit = cache.lock().ok().and_then(|entry| {
-            entry
-                .as_ref()
-                .filter(|globs| {
-                    globs.raw_inclusions == raw_inclusions && globs.raw_exclusions == raw_exclusions
-                })
-                .cloned()
-        });
-        if let Some(globs) = hit {
-            // Clone outside the lock. Owned pattern vectors isolate the cache
-            // from caller mutations; regex programs themselves are shared by wax.
-            return Ok(globs.as_ref().clone());
-        }
-
-        // Compile outside the lock: unrelated repositories must not block one
-        // another on regex construction. Concurrent misses may compile twice.
-        let globs = Self::compile(raw_inclusions, raw_exclusions)?;
-        let stored = Arc::new(globs.clone());
-        let evicted = cache.lock().ok().map(|mut entry| entry.replace(stored));
-        // Release the mutex before destroying an evicted matcher. Poisoning
-        // simply disables the optimization rather than failing discovery.
-        drop(evicted);
-        Ok(globs)
-    }
-
     fn compile(raw_inclusions: Vec<String>, raw_exclusions: Vec<String>) -> Result<Self, Error> {
+        let directory_matcher = compile_directory_matcher(&raw_inclusions, &raw_exclusions)?;
         let package_json_inclusions = raw_inclusions
             .iter()
             .map(|s| {
@@ -159,18 +120,12 @@ impl WorkspaceGlobs {
                 ValidatedGlob::from_str(&s)
             })
             .collect::<Result<Vec<ValidatedGlob>, _>>()?;
-        // `wax::any` accepts expressions directly: compiling each Glob first
-        // builds regexes which the combinator immediately discards. Only compile
-        // the combined matcher on the successful path.
-        let directory_inclusions = compile_directory_globs(&raw_inclusions)?;
-        let directory_exclusions = compile_directory_globs(&raw_exclusions)?;
         let validated_exclusions = raw_exclusions
             .iter()
             .map(|e| ValidatedGlob::from_str(e))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            directory_inclusions,
-            directory_exclusions,
+            directory_matcher,
             package_json_inclusions,
             validated_exclusions,
             raw_exclusions,
@@ -189,11 +144,8 @@ impl WorkspaceGlobs {
         target: &AbsoluteSystemPath,
     ) -> Result<bool, PathError> {
         let search_value = root.anchor(target)?;
-
-        let includes = self.directory_inclusions.is_match(&search_value);
-        let excludes = self.directory_exclusions.is_match(&search_value);
-
-        Ok(includes && !excludes)
+        let search_value = search_value.to_unix();
+        Ok(self.directory_matcher.is_match(search_value.as_str()))
     }
 
     pub fn get_package_jsons(
@@ -202,12 +154,10 @@ impl WorkspaceGlobs {
     ) -> Result<impl Iterator<Item = AbsoluteSystemPathBuf> + use<>, Error> {
         let files = {
             let _span = tracing::info_span!("package_json_walk").entered();
-            globwalk::globwalk_with_settings(
+            PatternSet::new(&self.package_json_inclusions, &self.validated_exclusions).walk(
                 repo_root,
-                &self.package_json_inclusions,
-                &self.validated_exclusions,
-                globwalk::WalkType::Files,
-                globwalk::Settings::default().follow_links(),
+                WalkType::Files,
+                Settings::default().follow_links(),
             )?
         };
         let _span = tracing::info_span!("package_json_realpath_check").entered();
@@ -239,12 +189,10 @@ impl WorkspaceGlobs {
                 ))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let files = globwalk::globwalk_with_settings(
+        let files = PatternSet::new(&inclusions, &self.validated_exclusions).walk(
             repo_root,
-            &inclusions,
-            &self.validated_exclusions,
-            globwalk::WalkType::Files,
-            globwalk::Settings::default(),
+            WalkType::Files,
+            Settings::default(),
         )?;
         let real_repo_root = repo_root.to_realpath()?;
         for file in &files {
@@ -262,184 +210,126 @@ mod test {
     use super::*;
 
     #[test]
-    fn combined_directory_globs_match_precompiled_globs() {
-        for patterns in [
-            vec![],
-            vec!["packages/*"],
-            vec!["apps/*", "packages/**", "tools/{cli,web}"],
-            vec!["**/node_modules/**", "**/.git", "**/.yarn"],
-            vec!["пакеты/?", "apps/[a-z]*", "**foo"],
-            vec![".", "packages/", "literal\\*"],
+    fn directory_globs_preserve_error_context() {
+        for pattern in ["[", "{a,", "<a:0,0>"] {
+            for (inclusions, exclusions) in [
+                (vec![pattern], Vec::<&str>::new()),
+                (Vec::<&str>::new(), vec![pattern]),
+            ] {
+                let err = WorkspaceGlobs::new(inclusions, exclusions).unwrap_err();
+                assert!(
+                    matches!(err, Error::Glob { .. }),
+                    "{pattern}: expected a glob error"
+                );
+                assert!(
+                    err.to_string()
+                        .starts_with(&format!("Invalid workspace glob {pattern}: ")),
+                    "{pattern}: {err}"
+                );
+            }
+        }
+        // Repeated globstars are normalized before compilation.
+        WorkspaceGlobs::new(vec!["packages/**/**"], vec![]).unwrap();
+        WorkspaceGlobs::new(vec![], vec!["packages/**/**"]).unwrap();
+    }
+
+    #[test]
+    fn workspace_globs_preserve_directory_selection_and_exclusions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        for file in [
+            "packages/web/package.json",
+            "packages/web/Cargo.toml",
+            "packages/excluded/nested/package.json",
+            "packages/excluded/nested/Cargo.toml",
         ] {
-            let raw: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
-            let old = any_with_contextual_error(
-                raw.iter()
-                    .map(glob_with_contextual_error)
-                    .collect::<Result<_, _>>()
-                    .unwrap(),
-                raw.clone(),
-            )
-            .unwrap();
-            let new = compile_directory_globs(&raw).unwrap();
-            for path in [
-                "",
-                ".",
-                "packages",
-                "packages/",
-                "packages/web",
-                "packages/a/b",
-                "apps/cli",
-                "tools/web",
-                "пакеты/猫",
-                "x/node_modules/pkg",
-                "node_modules/",
-                ".git",
-                "foo",
-                "afoo",
-                "literal*",
-                "apps/a\nb",
-            ] {
-                assert_eq!(
-                    new.is_match(path),
-                    old.is_match(path),
-                    "{patterns:?}: {path:?}"
-                );
-            }
+            let path = root.join_components(&file.split('/').collect::<Vec<_>>());
+            path.ensure_dir().unwrap();
+            path.create_with_contents("{}").unwrap();
         }
-    }
 
-    #[test]
-    fn combined_directory_globs_preserve_errors() {
-        for pattern in ["[", "{a,", "packages/**/**", "<a:0,0>"] {
-            let raw = vec!["packages/*".to_string(), pattern.to_string()];
-            let old = raw
-                .iter()
-                .map(glob_with_contextual_error)
-                .collect::<Result<Vec<_>, _>>()
-                .and_then(|globs| any_with_contextual_error(globs, raw.clone()));
-            let new = compile_directory_globs(&raw);
-            assert_eq!(
-                new.as_ref().err().map(ToString::to_string),
-                old.as_ref().err().map(ToString::to_string),
-                "{pattern}"
-            );
-        }
-    }
+        let literal = WorkspaceGlobs::new(vec!["packages/web"], vec![]).unwrap();
+        let web = root.join_components(&["packages", "web"]);
+        assert!(literal.target_is_workspace(&root, &web).unwrap());
+        assert!(
+            !literal
+                .target_is_workspace(&root, &web.join_component("src"))
+                .unwrap(),
+            "a literal workspace glob names its own directory, not its tree"
+        );
+        assert!(
+            !literal
+                .target_is_workspace(&root, &root.join_components(&["packages", "other"]))
+                .unwrap(),
+            "negative case: unrelated directory"
+        );
 
-    #[test]
-    fn matcher_cache_preserves_exact_inputs_and_isolates_returned_clones() {
-        let cache = Mutex::new(None);
-        let inclusions = vec!["packages/*".to_string(), "apps/*".to_string()];
-        let exclusions = vec!["packages/private".to_string()];
-        let expected = WorkspaceGlobs::compile(inclusions.clone(), exclusions.clone()).unwrap();
-        for _ in 0..2 {
-            let mut cached =
-                WorkspaceGlobs::compile_cached(inclusions.clone(), exclusions.clone(), &cache)
-                    .unwrap();
-            assert_eq!(cached, expected);
-            for path in [
-                "packages/web",
-                "packages/private",
-                "apps/site",
-                "other/site",
-            ] {
-                assert_eq!(
-                    cached.directory_inclusions.is_match(path),
-                    expected.directory_inclusions.is_match(path)
-                );
-                assert_eq!(
-                    cached.directory_exclusions.is_match(path),
-                    expected.directory_exclusions.is_match(path)
-                );
-            }
-            cached.raw_inclusions.clear();
-            cached.raw_exclusions.push("apps/*".into());
-        }
-        let stored = cache.lock().unwrap().as_ref().unwrap().clone();
-        WorkspaceGlobs::compile_cached(inclusions.clone(), exclusions.clone(), &cache).unwrap();
-        assert!(Arc::ptr_eq(
-            &stored,
-            cache.lock().unwrap().as_ref().unwrap()
-        ));
+        let globs = WorkspaceGlobs::new(vec!["packages/**"], vec!["packages/excluded"]).unwrap();
+        let excluded = root.join_components(&["packages", "excluded"]);
+        assert!(!globs.target_is_workspace(&root, &excluded).unwrap());
+        assert!(
+            !globs
+                .target_is_workspace(&root, &excluded.join_component("nested"))
+                .unwrap(),
+            "a bare exclusion also excludes its subtree"
+        );
+        assert!(globs.target_is_workspace(&root, &web).unwrap());
 
-        // Exclusions and ordered raw spellings are part of the key, even if
-        // two different inclusion lists happen to match the same directories.
-        let changed = WorkspaceGlobs::compile_cached(inclusions, vec![], &cache).unwrap();
-        assert!(!changed.directory_exclusions.is_match("packages/private"));
-        let reordered = vec!["apps/*".into(), "packages/*".into(), "packages/*".into()];
-        let changed = WorkspaceGlobs::compile_cached(reordered.clone(), vec![], &cache).unwrap();
-        assert_eq!(changed.raw_inclusions, reordered);
-        assert_eq!(cache.lock().unwrap().as_deref().unwrap(), &changed);
-    }
+        let package_jsons: std::collections::HashSet<String> = globs
+            .get_package_jsons(&root)
+            .unwrap()
+            .map(|path| root.anchor(&path).unwrap().to_unix().to_string())
+            .collect();
+        assert_eq!(
+            package_jsons,
+            std::collections::HashSet::from(["packages/web/package.json".to_string()]),
+            "the ignored subtree stays out of package discovery"
+        );
 
-    #[test]
-    fn matcher_cache_does_not_store_errors() {
-        let cache = Mutex::new(None);
-        let valid =
-            WorkspaceGlobs::compile_cached(vec!["packages/*".into()], vec![], &cache).unwrap();
-        for pattern in ["[", "{a,"] {
-            let raw = vec![pattern.to_string()];
-            let cold = WorkspaceGlobs::compile(raw.clone(), vec![]).unwrap_err();
-            let warm = WorkspaceGlobs::compile_cached(raw, vec![], &cache).unwrap_err();
-            assert_eq!(cold.to_string(), warm.to_string());
-            assert_eq!(cache.lock().unwrap().as_deref().unwrap(), &valid);
-        }
-    }
-
-    #[test]
-    fn matcher_cache_poisoning_falls_back_to_compilation() {
-        let cache = Mutex::new(None);
-        let _ = std::panic::catch_unwind(|| {
-            let _guard = cache.lock().unwrap();
-            panic!("poison test cache");
-        });
-        let globs =
-            WorkspaceGlobs::compile_cached(vec!["packages/*".into()], vec![], &cache).unwrap();
-        assert!(globs.directory_inclusions.is_match("packages/app"));
-    }
-
-    #[test]
-    fn matcher_cache_handles_concurrent_different_keys() {
-        let cache = Mutex::new(None);
-        std::thread::scope(|scope| {
-            for worker in 0..4 {
-                let cache = &cache;
-                scope.spawn(move || {
-                    let pattern = format!("packages-{worker}/*");
-                    let candidate = format!("packages-{worker}/app");
-                    for _ in 0..8 {
-                        let globs =
-                            WorkspaceGlobs::compile_cached(vec![pattern.clone()], vec![], cache)
-                                .unwrap();
-                        assert_eq!(globs.raw_inclusions, vec![pattern.clone()]);
-                        assert!(globs.directory_inclusions.is_match(candidate.as_str()));
-                        assert!(!globs.directory_inclusions.is_match("other/app"));
-                    }
-                });
-            }
-        });
+        let manifests: std::collections::HashSet<String> = globs
+            .get_manifests(&root, "Cargo.toml")
+            .unwrap()
+            .map(|path| root.anchor(&path).unwrap().to_unix().to_string())
+            .collect();
+        assert_eq!(
+            manifests,
+            std::collections::HashSet::from(["packages/web/Cargo.toml".to_string()])
+        );
     }
 
     #[test]
     fn matcher_reuse_does_not_cache_workspace_configuration() {
-        use crate::package_manager::PackageManager;
+        use crate::{package_manager::PackageManager, repo_files::RepoFiles};
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
         let manifest = root.join_component("package.json");
         manifest
             .create_with_contents(r#"{"workspaces":["packages/*"]}"#)
             .unwrap();
-        let first = PackageManager::Npm.get_workspace_globs(&root).unwrap();
+        let repo_files = RepoFiles::new();
+        let first = PackageManager::Npm
+            .get_workspace_globs(&root, &repo_files)
+            .unwrap();
         assert_eq!(first.raw_inclusions, vec!["packages/*"]);
         manifest
             .create_with_contents(r#"{"workspaces":["apps/*"]}"#)
             .unwrap();
-        let second = PackageManager::Npm.get_workspace_globs(&root).unwrap();
+        let second = PackageManager::Npm
+            .get_workspace_globs(&root, &repo_files)
+            .unwrap();
         assert_eq!(second.raw_inclusions, vec!["apps/*"]);
         manifest.create_with_contents("{").unwrap();
-        assert!(PackageManager::Npm.get_workspace_globs(&root).is_err());
+        assert!(
+            PackageManager::Npm
+                .get_workspace_globs(&root, &repo_files)
+                .is_err()
+        );
         manifest.remove_file().unwrap();
-        assert!(PackageManager::Npm.get_workspace_globs(&root).is_err());
+        assert!(
+            PackageManager::Npm
+                .get_workspace_globs(&root, &repo_files)
+                .is_err()
+        );
     }
 
     #[cfg(unix)]

@@ -9,9 +9,9 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use turborepo_trace_core::fsx::PathFsx;
 
 use super::p2r::PathPattern;
-use crate::fsx::PathFsx;
 
 /// Config file names.
 pub const MFE_NAMES: &[&str] = &["microfrontends.json", "microfrontends.jsonc"];
@@ -117,11 +117,11 @@ impl Microfrontends {
     /// the app whose `package.json` name is `pkg_name`.
     pub fn load(app_root: &Path, pkg_name: Option<&str>) -> Microfrontends {
         let mut m = Microfrontends::default();
-        let Some(file) = crate::fsx::first_existing(app_root, MFE_NAMES) else {
+        let Some(file) = turborepo_trace_core::fsx::first_existing(app_root, MFE_NAMES) else {
             return m;
         };
         m.file = Some(file.clone());
-        let text = match crate::fsx::read_to_string(&file) {
+        let text = match turborepo_trace_core::fsx::read_to_string(&file) {
             Ok(t) => t,
             Err(e) => {
                 m.errors.push(e.to_string());
@@ -206,7 +206,7 @@ impl Middleware {
         let mut matcher = None;
         if let Some(f) = files.first() {
             use turborepo_trace_lang_js::extract::config::{ConfigVal, NoLoad, eval_config};
-            let src = crate::fsx::read(f).unwrap_or_default();
+            let src = turborepo_trace_core::fsx::read(f).unwrap_or_default();
             let m = eval_config(
                 &src,
                 turborepo_trace_lang_js::Dialect::from_path(f),

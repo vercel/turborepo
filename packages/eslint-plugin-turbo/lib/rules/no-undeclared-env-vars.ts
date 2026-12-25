@@ -2,15 +2,14 @@ import path from "node:path";
 import fs from "node:fs";
 import type { Rule } from "eslint";
 import type { Node, MemberExpression } from "estree";
-import {
-  type PackageJson,
-  logger,
-  searchUp,
-  clearConfigCaches
-} from "@turbo/utils";
+import type { PackageJson } from "@turbo/utils/types";
+import * as logger from "@turbo/utils/logger";
+import { searchUp } from "@turbo/utils/search-up";
+import { clearConfigCaches } from "@turbo/utils/get-turbo-configs";
 import { frameworks } from "@turbo/types";
 import { RULES } from "../constants";
 import { Project, getWorkspaceFromFilePath } from "../utils/calculate-inputs";
+import { wildcardMatcher, type Testable } from "../utils/wildcard-processing";
 
 const debug = process.env.RUNNER_DEBUG
   ? logger.info
@@ -31,7 +30,7 @@ interface CachedProject {
 }
 
 const projectCache = new Map<string, CachedProject>();
-const frameworkEnvCache = new Map<string, Set<RegExp>>();
+const frameworkEnvCache = new Map<string, Set<Testable>>();
 const packageJsonDepCache = new Map<string, Set<string>>();
 
 // ESLint creates this rule once per source file. Without coalescing, every
@@ -265,14 +264,14 @@ function validateCachedProject(cachedProject: CachedProject): void {
 /**
  * Turborepo does some nice framework detection based on the dependencies in the package.json.  This function ports that logic to this ESLint rule.
  *
- * Imagine you have a Vue app.  That means you have Vue in your `package.json` dependencies.  This function will return a list of regular expressions that match the environment variables that Vue depends on, which is information encoded into the `frameworks.json` file.  In Vue's case, it would return the regex `VUE_APP_*` since you have `@vue/cli-service` in your dependencies.
+ * Imagine you have a Vue app.  That means you have Vue in your `package.json` dependencies.  This function will return a list of matchers for the environment variables that Vue depends on, which is information encoded into the `frameworks.json` file.  In Vue's case, it would return the matcher `VUE_APP_*` since you have `@vue/cli-service` in your dependencies.
  */
-const frameworkEnvMatches = (filePath: string): Set<RegExp> => {
+const frameworkEnvMatches = (filePath: string): Set<Testable> => {
   const directory = path.dirname(filePath);
   const packageJsonDir = searchUp({ cwd: directory, target: "package.json" });
   if (!packageJsonDir) {
     logger.error(`Could not determine package for ${filePath}`);
-    return new Set<RegExp>();
+    return new Set<Testable>();
   }
 
   // Use package.json path as cache key since all files in same package share the same framework config
@@ -304,12 +303,12 @@ const frameworkEnvMatches = (filePath: string): Set<RegExp> => {
       if (hasMatch) {
         return new Set([
           ...acc,
-          ...envWildcards.map((envWildcard) => RegExp(envWildcard))
+          ...envWildcards.map((envWildcard) => wildcardMatcher(envWildcard))
         ]);
       }
       return acc;
     },
-    new Set<RegExp>()
+    new Set<Testable>()
   );
 
   frameworkEnvCache.set(cacheKey, result);
@@ -320,10 +319,10 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
   const { options } = context;
 
   const allowList: Array<string> = options[0]?.allowList || [];
-  let regexAllowList: Array<RegExp> = [];
+  const allowListMatchers: Array<Testable> = [];
   for (const allowed of allowList) {
     try {
-      regexAllowList.push(new RegExp(allowed));
+      allowListMatchers.push(new RegExp(allowed));
     } catch (err) {
       // log the error, but just move on without this allowList entry
       logger.error(`Unable to convert "${allowed}" to regex`);
@@ -334,10 +333,10 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
   debug(`Checking file: ${filename}`);
 
   const matches = frameworkEnvMatches(filename);
-  regexAllowList = [...regexAllowList, ...matches];
+  const envMatchers = [...allowListMatchers, ...matches];
   debug(
-    `Allow list: ${regexAllowList.map((r) => r.source).join(",")}, ${
-      regexAllowList.length
+    `Allow list: ${envMatchers.map((matcher) => matcher.source).join(",")}, ${
+      envMatchers.length
     }`
   );
 
@@ -397,7 +396,7 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
       return {};
     }
 
-    if (regexAllowList.some((regex) => regex.test(envKey))) {
+    if (envMatchers.some((matcher) => matcher.test(envKey))) {
       return {};
     }
 
@@ -457,10 +456,24 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
     );
   };
 
+  // Setting or deleting a key doesn't read it from the environment
+  const isWrite = (node: Rule.Node): boolean => {
+    const { parent } = node;
+    return (
+      (parent?.type === "AssignmentExpression" &&
+        parent.operator === "=" &&
+        parent.left === node) ||
+      (parent?.type === "UnaryExpression" && parent.operator === "delete")
+    );
+  };
+
   return {
     MemberExpression(node) {
       // we only care about complete process env declarations and non-computed keys
-      if (isProcessEnv(node) || isImportMetaEnv(node)) {
+      if (
+        (isProcessEnv(node) || isImportMetaEnv(node)) &&
+        !isWrite(node.parent)
+      ) {
         // we're doing something with process.env
         if (!isComputed(node)) {
           // destructuring from process.env

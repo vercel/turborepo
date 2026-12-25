@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
-    LogEvent,
+    LogEvent, TaskEvent,
     event::{Level, OutputChannel},
 };
 
@@ -43,6 +43,32 @@ pub trait LogSink: Send + Sync + 'static {
     /// Default: no-op. Sinks that don't care about task output can
     /// ignore this.
     fn task_output(&self, _task: &str, _channel: OutputChannel, _bytes: &[u8]) {}
+
+    /// Process one event in a task's lifecycle: its start, cache status,
+    /// finish, and changes to the run's task list.
+    ///
+    /// These events are dispatched when they happen. They are not held back
+    /// by grouped log order, which delays a task's output bytes until the
+    /// task ends.
+    ///
+    /// Default: no-op. Sinks that don't present task lifecycle can ignore
+    /// this.
+    fn task_event(&self, _event: &TaskEvent) {}
+
+    /// Take a task's stdin handle if this sink can deliver input to the task.
+    ///
+    /// Returning `None` means the sink kept the handle. Returning `Some`
+    /// hands it back so the caller holds it for the life of the task: a task
+    /// whose stdin is dropped sees the end of its input and can exit.
+    ///
+    /// Default: return the handle. A sink takes stdin only when it says so.
+    fn offer_stdin(
+        &self,
+        _task: &str,
+        stdin: Box<dyn std::io::Write + Send>,
+    ) -> Option<Box<dyn std::io::Write + Send>> {
+        Some(stdin)
+    }
 
     /// Called before a grouped task flush begins.
     ///
@@ -102,6 +128,18 @@ impl<T: LogSink> LogSink for Arc<T> {
 
     fn task_output(&self, task: &str, channel: OutputChannel, bytes: &[u8]) {
         (**self).task_output(task, channel, bytes)
+    }
+
+    fn task_event(&self, event: &TaskEvent) {
+        (**self).task_event(event)
+    }
+
+    fn offer_stdin(
+        &self,
+        task: &str,
+        stdin: Box<dyn std::io::Write + Send>,
+    ) -> Option<Box<dyn std::io::Write + Send>> {
+        (**self).offer_stdin(task, stdin)
     }
 
     fn begin_task_group(&self, task: &str, is_error: bool) {
