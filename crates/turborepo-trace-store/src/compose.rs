@@ -54,7 +54,7 @@ use std::{
 
 use rayon::prelude::*;
 use tables::{Interned, Inverted, Pair, TABLES_MAGIC, Tables};
-use turborepo_trace_core::timing::Span as TimeSpan;
+use turborepo_trace_core::{glob::Glob, timing::Span as TimeSpan};
 use turborepo_trace_graph::{
     Adjacency, Edge, EdgeAttr, GraphView, Membership, NodeId, PackageId, PackageInfo,
     PackageVersion, Span, Uncertainty,
@@ -912,11 +912,9 @@ impl Graph {
                                 }
                             }
                             // `output_covers` with the globs compiled once per output.
-                            let inc = pattern.as_deref().map(crate::glob::FastGlob::new);
-                            let exc: Vec<crate::glob::FastGlob> = exclude
-                                .iter()
-                                .map(|e| crate::glob::FastGlob::new(e))
-                                .collect();
+                            let inc = pattern.as_deref().map(Glob::new_lenient);
+                            let exc: Vec<Glob> =
+                                exclude.iter().map(|e| Glob::new_lenient(e)).collect();
                             let covers = |path: &str| {
                                 let rel = if path == p {
                                     ""
@@ -2000,7 +1998,7 @@ fn may_list_output(pattern: &str, rel: &str, out_pattern: Option<&str>) -> bool 
     // */b` matches `ab`), so it must be a component of `rel`, `x` or a name; and
     // the last segment's literal tail (after its last wildcard) must end the
     // candidate.
-    turborepo_trace_tasks::glob::expand_braces(pattern)
+    turborepo_trace_core::glob::expand_braces(pattern)
         .iter()
         .any(|alt| {
             let pat = alt.strip_prefix("./").unwrap_or(alt);
@@ -2030,7 +2028,7 @@ fn may_list_output(pattern: &str, rel: &str, out_pattern: Option<&str>) -> bool 
             }
             let k = rel.split('/').count();
             let fits = |n: usize| comps.is_none_or(|c| c == n);
-            if fits(k) && rel_last.ends_with(tail) && turborepo_trace_tasks::glob::matches(alt, rel)
+            if fits(k) && rel_last.ends_with(tail) && turborepo_trace_core::glob::matches(alt, rel)
             {
                 return true;
             }
@@ -2043,7 +2041,7 @@ fn may_list_output(pattern: &str, rel: &str, out_pattern: Option<&str>) -> bool 
                     buf.push_str(rel);
                     buf.push('/');
                     buf.push_str(n);
-                    if turborepo_trace_tasks::glob::matches(alt, &buf) {
+                    if turborepo_trace_core::glob::matches(alt, &buf) {
                         return true;
                     }
                 }
@@ -2054,7 +2052,7 @@ fn may_list_output(pattern: &str, rel: &str, out_pattern: Option<&str>) -> bool 
                 buf.push_str(rel);
                 buf.push_str("/x/");
                 buf.push_str(n);
-                turborepo_trace_tasks::glob::matches(alt, &buf)
+                turborepo_trace_core::glob::matches(alt, &buf)
             })
         })
 }
@@ -2066,7 +2064,7 @@ fn may_list_output(pattern: &str, rel: &str, out_pattern: Option<&str>) -> bool 
 /// of the form `<prefix>/**` (or `**`) covers the whole directory. Anything
 /// else links, as before (sound).
 fn output_may_reach(drel: &str, out_pattern: Option<&str>, exclude: &[String]) -> bool {
-    use turborepo_trace_tasks::glob::{expand_braces, matches};
+    use turborepo_trace_core::glob::{expand_braces, matches};
     let comps: Vec<&str> = if drel.is_empty() {
         Vec::new()
     } else {
@@ -2169,10 +2167,10 @@ fn output_covers(p: &str, pattern: Option<&str>, exclude: &[String], path: &str)
     } else {
         return false;
     };
-    let inc = pattern.is_none_or(|pat| turborepo_trace_tasks::glob::matches(pat, rel));
+    let inc = pattern.is_none_or(|pat| turborepo_trace_core::glob::matches(pat, rel));
     inc && !exclude
         .iter()
-        .any(|e| turborepo_trace_tasks::glob::matches(e, rel))
+        .any(|e| turborepo_trace_core::glob::matches(e, rel))
 }
 
 /// The stored index of the `unresolved_specifier` uncertainty kind.
@@ -2263,11 +2261,8 @@ fn expand_hubs(out: &Path, manifest: &Manifest, shards: &[LoadedShard]) -> Resul
             // The files below `dir` are one contiguous run of the sorted walk.
             let start = files.partition_point(|f| f.as_str() < prefix.as_str());
             let len = files[start..].partition_point(|f| f.starts_with(prefix.as_str()));
-            let pat = crate::glob::FastGlob::new(pattern);
-            let exc: Vec<crate::glob::FastGlob> = exclude
-                .iter()
-                .map(|e| crate::glob::FastGlob::new(e))
-                .collect();
+            let pat = Glob::new_lenient(pattern);
+            let exc: Vec<Glob> = exclude.iter().map(|e| Glob::new_lenient(e)).collect();
             // A repo-wide hub scans every walked file: in parallel chunks, in order.
             (start..start + len)
                 .into_par_iter()
@@ -2628,12 +2623,12 @@ mod tests {
                     .replace(['*', '?'], "x"),
             );
         }
-        if turborepo_trace_tasks::glob::matches(pattern, rel) {
+        if turborepo_trace_core::glob::matches(pattern, rel) {
             return true;
         }
         names.iter().any(|n| {
-            turborepo_trace_tasks::glob::matches(pattern, &format!("{rel}/{n}"))
-                || turborepo_trace_tasks::glob::matches(pattern, &format!("{rel}/x/{n}"))
+            turborepo_trace_core::glob::matches(pattern, &format!("{rel}/{n}"))
+                || turborepo_trace_core::glob::matches(pattern, &format!("{rel}/x/{n}"))
         })
     }
 
@@ -2789,11 +2784,11 @@ mod tests {
             "x/z/",
         ];
         for pat in patterns {
-            let g = crate::glob::FastGlob::new(pat);
+            let g = turborepo_trace_core::glob::Glob::new_lenient(pat);
             for p in paths {
                 assert_eq!(
                     g.matches(p),
-                    turborepo_trace_tasks::glob::matches(pat, p),
+                    turborepo_trace_core::glob::matches(pat, p),
                     "pattern {pat:?}, path {p:?}"
                 );
             }
