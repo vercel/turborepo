@@ -727,6 +727,13 @@ impl Tracer {
         let mut futures = JoinSet::new();
 
         let shared_self = Arc::new(self);
+        let target_paths: Arc<Vec<AbsoluteSystemPathBuf>> = Arc::new(
+            shared_self
+                .files
+                .iter()
+                .map(|(path, _)| path.to_realpath().unwrap_or_else(|_| path.to_owned()))
+                .collect(),
+        );
         let mut resolver_cache = ResolverInferenceCache::default();
         let resolver =
             Arc::new(resolver_cache.wrap(Self::create_resolver(shared_self.ts_config.as_deref())));
@@ -734,6 +741,7 @@ impl Tracer {
         for file in files {
             let file_resolver = resolver_cache.infer_shared(&file, &resolver);
             let shared_self = shared_self.clone();
+            let target_paths = target_paths.clone();
             let resolver = resolver.clone();
             futures.spawn(async move {
                 let resolver = file_resolver.as_deref().unwrap_or(&resolver);
@@ -752,25 +760,20 @@ impl Tracer {
                     return (errors, None);
                 };
 
-                for mut import in imported_files {
-                    if cfg!(windows) {
-                        match import.to_realpath() {
-                            Ok(path) => {
-                                import = path;
-                            }
-                            Err(err) => {
-                                errors.push(TraceError::PathError(Arc::new(err)));
-                                return (errors, None);
+                for import in imported_files {
+                    match import.to_realpath() {
+                        Ok(import) => {
+                            if target_paths
+                                .iter()
+                                .any(|source| import.as_path() == source.as_path())
+                            {
+                                return (errors, Some((file, seen_file)));
                             }
                         }
-                    }
-
-                    if shared_self
-                        .files
-                        .iter()
-                        .any(|(source, _)| import.as_path() == source.as_path())
-                    {
-                        return (errors, Some((file, seen_file)));
+                        Err(err) => {
+                            errors.push(TraceError::PathError(Arc::new(err)));
+                            return (errors, None);
+                        }
                     }
                 }
 
