@@ -986,7 +986,7 @@ mod tests {
         );
         require_git_cmd(&root, &["add", "."]);
         for indexed in [false, true] {
-            let index = indexed.then(|| scm.build_repo_index_eager().unwrap());
+            let index = indexed.then(|| scm.build_repo_index(16).unwrap());
             let hashes = scm
                 .get_tracked_output_hashes(
                     &turbo_root,
@@ -1034,7 +1034,7 @@ mod tests {
         assert!(output.status.success());
         require_git_cmd(&root, &["commit", "-m", "track non-UTF-8 path"]);
         let scm = SCM::new(&root);
-        let index = scm.build_repo_index_eager().unwrap();
+        let index = scm.build_repo_index(16).unwrap();
         let package = AnchoredSystemPath::new("").unwrap();
         let outputs = vec!["dist/**".to_owned()];
         let fallback = scm

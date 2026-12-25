@@ -34,6 +34,7 @@ use crate::{
 
 mod agent_guidance;
 mod args;
+mod command;
 mod configuration;
 mod error;
 pub(crate) mod flag_names;
@@ -50,6 +51,7 @@ pub use args::{
     OutputFormat, PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand,
     TraceAffectedArgs, TraceCommand, TraceWhyArgs, Verbosity,
 };
+pub(crate) use command::{CliCommand, dispatch};
 pub(crate) use configuration::{
     resolve_configuration_from_args, resolve_configuration_from_args_and_root,
 };
@@ -690,14 +692,7 @@ async fn dispatch_command(
             unreachable!("setup and the shell hook are dispatched before runtime startup")
         }
         Command::Exec { .. } => unreachable!("exec is dispatched before runtime startup"),
-        Command::Bin => {
-            CommandEventBuilder::new("bin")
-                .with_parent(root_telemetry)
-                .track_call();
-            bin::run()?;
-
-            Ok(0)
-        }
+        Command::Bin => dispatch(bin::Bin, root_telemetry, || Ok(())).await,
         Command::GetMfePort => {
             let event = CommandEventBuilder::new("get-mfe-port").with_parent(root_telemetry);
             event.track_call();
