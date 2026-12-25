@@ -893,6 +893,8 @@ impl StepsCx<'_> {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_trace_core::Fsx;
+
     use super::*;
 
     #[test]
@@ -951,6 +953,7 @@ mod tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
+            fs: &Fsx,
         };
         let tasks = Workflows.discover(&cx);
         assert_eq!(tasks.len(), 40);
