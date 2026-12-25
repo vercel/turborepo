@@ -26,7 +26,8 @@ use turborepo_repository_watcher::{
 };
 use turborepo_run as run;
 use turborepo_run::{
-    Run, RunBuilderInput, RunFrontend, builder::RunBuilder, opts::Error as OptsError,
+    RemoteCacheStatus, Run, RunBuilderInput, RunFrontend, RunSession, Workspace,
+    builder::RunBuilder, opts::Error as OptsError,
 };
 use turborepo_run_cache::{OutputWatcher, OutputWatcherError};
 use turborepo_scope::target_selector::InvalidSelectorError;
@@ -139,11 +140,14 @@ fn announce_task_list(event: turborepo_log::TaskEvent) {
 
 pub struct WatchClient {
     run: Arc<Run>,
+    /// The discovered repository kept across changes. Partial reruns plan on
+    /// it directly; only a change that can alter repository shape replaces it.
+    workspace: Workspace,
+    /// One session for every change: its cache and remote preflight stay
+    /// open while each change resolves a fresh `TaskPlan`.
+    session: RunSession,
+    remote_cache_status: RemoteCacheStatus,
     select_managed: ManagedSelector,
-    /// The package graph from the most recent full run, reused by partial
-    /// (`ChangedPackages::Some`) reruns whose changed files provably cannot
-    /// alter it. See `package_graph_invalidated`.
-    shared_pkg_graph: Option<Arc<PackageGraph>>,
     watched_packages: HashSet<PackageName>,
     // Active runs and completed-run stoppers share one lifecycle. A completed
     // task can still own persistent processes that must be stopped later.
@@ -161,6 +165,24 @@ pub struct WatchClient {
     frontend: RunFrontend,
     experimental_write_cache: bool,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+}
+
+/// The builder input for one watch run: the remote cache stays off unless the
+/// experimental flag asks for writes, and root configuration is reloaded from
+/// disk on rediscovery.
+fn watch_builder_input(
+    base: &RunBuilderInput,
+    experimental_write_cache: bool,
+    managed_environment: Option<Arc<run::ManagedRun>>,
+) -> RunBuilderInput {
+    let mut input = base.clone();
+    if !experimental_write_cache {
+        input.opts.cache_opts.cache.remote.write = false;
+        input.opts.cache_opts.cache.remote.read = false;
+    }
+    input.managed_environment = managed_environment;
+    input.root_config = None;
+    input
 }
 
 /// True when a changed file may have altered the package graph: a workspace
@@ -522,16 +544,23 @@ impl WatchClient {
         let output_watcher: Arc<dyn OutputWatcher> =
             Arc::new(InProcessOutputWatcher { glob_watcher });
 
-        let new_base = base.clone();
-        let mut run_builder =
-            RunBuilder::new(new_base, None)?.with_output_watcher(output_watcher.clone());
+        let new_base = watch_builder_input(
+            &base,
+            experimental_write_cache,
+            base.managed_environment.clone(),
+        );
+        let mut run_builder = RunBuilder::new(new_base, None)?
+            .with_output_watcher(output_watcher.clone())
+            .with_complete_graph();
         if let Some(ref qs) = query_server {
             run_builder = run_builder.with_query_server(qs.clone());
         }
         let mut frontend = RunFrontend::new(&base, subscriber, verbosity, global_warning);
 
         let (run, _analytics) = run_builder.build(&handler, telemetry.clone()).await?;
-        let shared_pkg_graph = Some(run.pkg_dep_graph_handle());
+        let workspace = run.workspace().clone();
+        let session = run.session().clone();
+        let remote_cache_status = run.remote_cache_status();
         let run = Arc::new(run);
 
         let watched_packages = run.get_relevant_packages();
@@ -540,8 +569,10 @@ impl WatchClient {
         Ok(Self {
             base,
             run,
+            workspace,
+            session,
+            remote_cache_status,
             select_managed,
-            shared_pkg_graph,
             watched_packages,
             _watching: watching,
             _package_changes_watcher: package_changes_watcher,
@@ -902,39 +933,29 @@ impl WatchClient {
                 packages,
                 changed_files,
             } => {
-                let mut opts = self.base.opts.clone();
-                if !self.experimental_write_cache {
-                    opts.cache_opts.cache.remote.write = false;
-                    opts.cache_opts.cache.remote.read = false;
-                }
-
-                let new_base = RunBuilderInput {
-                    opts,
-                    repo_root: self.base.repo_root.clone(),
-                    version: self.base.version,
-                    color_config: self.base.color_config,
-                    managed_environment: self.reselect_managed()?,
-                    root_config: None,
-                };
-
-                let signal_handler = self.handler.clone();
+                let new_base = watch_builder_input(
+                    &self.base,
+                    self.experimental_write_cache,
+                    self.reselect_managed()?,
+                );
                 let telemetry = self.telemetry.clone();
 
-                // Reuse the package graph from the previous full run when the
-                // changed files provably cannot alter it (no manifests,
-                // lockfile, or workspace-definition files). Task configuration
-                // is still reloaded per run, so package-level turbo.json
-                // changes take effect even on a shared graph.
-                let reusable_graph = self.shared_pkg_graph.clone().filter(|graph| {
-                    !package_graph_invalidated(
-                        &changed_files,
-                        graph
-                            .javascript()
-                            .package_manager()
-                            .map(|pm| pm.lockfile_name()),
-                        &graph.active_watch_spec(),
-                    )
-                });
+                let graph_invalidated = package_graph_invalidated(
+                    &changed_files,
+                    self.workspace
+                        .pkg_dep_graph
+                        .javascript()
+                        .package_manager()
+                        .map(|pm| pm.lockfile_name()),
+                    &self.workspace.pkg_dep_graph.active_watch_spec(),
+                );
+                if graph_invalidated {
+                    let workspace = RunBuilder::new(new_base.clone(), None)?
+                        .with_complete_graph()
+                        .discover_workspace(telemetry.clone())
+                        .await?;
+                    self.workspace = workspace;
+                }
 
                 let mut run_builder = RunBuilder::new(new_base, None)?
                     .with_output_watcher(self.output_watcher.clone())
@@ -943,30 +964,15 @@ impl WatchClient {
                 if let Some(ref qs) = self.query_server {
                     run_builder = run_builder.with_query_server(qs.clone());
                 }
-                let needs_fresh_graph = reusable_graph.is_none();
-                if let Some(graph) = reusable_graph {
-                    run_builder = run_builder.with_shared_package_graph(graph);
-                }
-                let (run, _analytics) = run_builder.build(&signal_handler, telemetry).await?;
-
-                // A rerun that rebuilt the graph refreshes the shared copy so
-                // later partial reruns can reuse it again. A reused snapshot
-                // that still carried inventory-only scopes was bypassed and
-                // upgraded to a complete graph by this run (watch reruns load
-                // every owner), so the shared copy is refreshed from the
-                // upgraded graph too: without this, every source-only rerun
-                // would re-run the full native discovery from the stale
-                // inventory snapshot forever. The upgraded snapshot also
-                // carries the native watch specs, so later manifest changes
-                // invalidate the shared graph correctly.
-                if needs_fresh_graph
-                    || self
-                        .shared_pkg_graph
-                        .as_deref()
-                        .is_some_and(PackageGraph::has_unloaded_scopes)
-                {
-                    self.shared_pkg_graph = Some(run.pkg_dep_graph_handle());
-                }
+                let run = run_builder
+                    .build_on_workspace(
+                        &self.workspace,
+                        &self.session,
+                        self.remote_cache_status,
+                        &self.handler,
+                        telemetry,
+                    )
+                    .await?;
 
                 let task_names = run.engine().tasks_with_command(run.pkg_dep_graph());
                 if task_names.is_empty() {
@@ -986,31 +992,34 @@ impl WatchClient {
                 })
             }
             ChangedPackages::All => {
-                let mut opts = self.base.opts.clone();
-                if !self.experimental_write_cache {
-                    opts.cache_opts.cache.remote.write = false;
-                    opts.cache_opts.cache.remote.read = false;
-                }
+                let new_base = watch_builder_input(
+                    &self.base,
+                    self.experimental_write_cache,
+                    self.reselect_managed()?,
+                );
+                let telemetry = self.telemetry.clone();
 
-                let base = RunBuilderInput {
-                    opts,
-                    repo_root: self.base.repo_root.clone(),
-                    version: self.base.version,
-                    color_config: self.base.color_config,
-                    managed_environment: self.reselect_managed()?,
-                    root_config: None,
-                };
+                let workspace = RunBuilder::new(new_base.clone(), None)?
+                    .with_complete_graph()
+                    .discover_workspace(telemetry.clone())
+                    .await?;
+                self.workspace = workspace;
 
-                let mut run_builder = RunBuilder::new(base.clone(), None)?
+                let mut run_builder = RunBuilder::new(new_base, None)?
                     .with_output_watcher(self.output_watcher.clone());
                 if let Some(ref qs) = self.query_server {
                     run_builder = run_builder.with_query_server(qs.clone());
                 }
-                let (run, _analytics) = run_builder
-                    .build(&self.handler, self.telemetry.clone())
+                let run = run_builder
+                    .build_on_workspace(
+                        &self.workspace,
+                        &self.session,
+                        self.remote_cache_status,
+                        &self.handler,
+                        telemetry,
+                    )
                     .await?;
-                self.shared_pkg_graph = Some(run.pkg_dep_graph_handle());
-                self.run = run.into();
+                self.run = Arc::new(run);
 
                 self.watched_packages = self.run.get_relevant_packages();
 
