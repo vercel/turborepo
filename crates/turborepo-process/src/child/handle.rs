@@ -4,7 +4,6 @@ use portable_pty::{Child as PtyChild, MasterPty as PtyController, native_pty_sys
 use tokio::{process::Command as TokioCommand, sync::mpsc};
 use tracing::debug;
 
-use super::process_scope::ProcessScope;
 #[cfg(unix)]
 use super::process_scope::{
     ProcessGroupScope, PtyProcessScope, TargetIdentity, capture_target_identity,
@@ -13,7 +12,9 @@ use super::process_scope::{
 use super::process_scope::{
     SharedPtyInput, SharedPtyWriter, WindowsInterrupt, WindowsProcessScope,
 };
-use super::{ChildCommand, ChildExit, ChildIO, ChildInput, ChildOutput};
+use super::{
+    ChildCommand, ChildExit, ChildIO, ChildInput, ChildOutput, process_scope::ProcessScope,
+};
 use crate::{Command, PtySize};
 
 const CHILD_POLL_INTERVAL: Duration = Duration::from_micros(50);
