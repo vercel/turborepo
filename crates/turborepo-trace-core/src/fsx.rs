@@ -85,6 +85,185 @@ fn active() -> Option<Arc<DirCache>> {
     ACTIVE.with(|a| a.borrow().clone())
 }
 
+/// The file-access handle an adapter, task source or recognizer receives in
+/// its context.
+///
+/// Each method delegates to the function of the same name in this module: it
+/// uses the shared [`DirCache`] that [`with_fs`] installed on this thread, and
+/// `std::fs` outside it. `Fsx` is a zero-sized value, so a reference to it is
+/// free to pass and to share between contexts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Fsx;
+
+impl Fsx {
+    /// The handle that delegates to this thread's active cache ([`with_fs`]).
+    pub const fn new() -> Self {
+        Fsx
+    }
+
+    /// [`local_offset`].
+    pub fn local_offset(&self, p: &Path) -> usize {
+        local_offset(p)
+    }
+
+    /// [`base`].
+    pub fn base(&self) -> Option<PathBuf> {
+        base()
+    }
+
+    /// [`local`].
+    pub fn local<'a>(&self, p: &'a Path) -> &'a Path {
+        local(p)
+    }
+
+    /// [`is_checkout_dir`].
+    pub fn is_checkout_dir(&self, p: &Path) -> bool {
+        is_checkout_dir(p)
+    }
+
+    /// [`in_node_modules`].
+    pub fn in_node_modules(&self, p: &Path) -> bool {
+        in_node_modules(p)
+    }
+
+    /// [`cache`].
+    pub fn cache(&self) -> Arc<DirCache> {
+        cache()
+    }
+
+    /// [`direct`].
+    pub fn direct<R>(&self, f: impl FnOnce(&Arc<DirCache>) -> R) -> R {
+        direct(f)
+    }
+
+    /// [`read`].
+    pub fn read(&self, p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+        read(p)
+    }
+
+    /// [`read_manifest`].
+    pub fn read_manifest(&self, p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
+        read_manifest(p)
+    }
+
+    /// [`read_to_string`].
+    pub fn read_to_string(&self, p: impl AsRef<Path>) -> io::Result<String> {
+        read_to_string(p)
+    }
+
+    /// [`is_file`].
+    pub fn is_file(&self, p: &Path) -> bool {
+        is_file(p)
+    }
+
+    /// [`is_dir`].
+    pub fn is_dir(&self, p: &Path) -> bool {
+        is_dir(p)
+    }
+
+    /// [`exists`].
+    pub fn exists(&self, p: &Path) -> bool {
+        exists(p)
+    }
+
+    /// [`dir_identity`].
+    pub fn dir_identity(&self, p: &Path) -> PathBuf {
+        dir_identity(p)
+    }
+
+    /// [`realpath`].
+    pub fn realpath(&self, p: &Path) -> Option<PathBuf> {
+        realpath(p)
+    }
+
+    /// [`is_link_to_nothing`].
+    pub fn is_link_to_nothing(&self, p: &Path) -> bool {
+        is_link_to_nothing(p)
+    }
+
+    /// [`read_dir`].
+    pub fn read_dir(&self, dir: &Path) -> Option<Vec<(PathBuf, bool)>> {
+        read_dir(dir)
+    }
+
+    /// [`read_dir_links`].
+    pub fn read_dir_links(&self, dir: &Path) -> Option<Vec<(PathBuf, bool, bool)>> {
+        read_dir_links(dir)
+    }
+
+    /// [`canonical_dir`].
+    pub fn canonical_dir(&self, p: &Path) -> PathBuf {
+        canonical_dir(p)
+    }
+
+    /// [`walk_files`].
+    pub fn walk_files(&self, root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
+        walk_files(root, f)
+    }
+
+    /// [`walk_dirs`].
+    pub fn walk_dirs(&self, root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
+        walk_dirs(root, f)
+    }
+
+    /// [`walk_real_dirs`].
+    pub fn walk_real_dirs(&self, root: &Path, f: &mut dyn FnMut(&Path)) {
+        walk_real_dirs(root, f)
+    }
+
+    /// [`walk_files_dedup`].
+    pub fn walk_files_dedup(
+        &self,
+        root: &Path,
+        prune: &mut dyn FnMut(&Path) -> bool,
+        filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
+        f: &mut dyn FnMut(&Path),
+    ) {
+        walk_files_dedup(root, prune, filter, f)
+    }
+
+    /// [`walk_dirs_dedup`].
+    pub fn walk_dirs_dedup(
+        &self,
+        root: &Path,
+        prune: &mut dyn FnMut(&Path) -> bool,
+        filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
+        f: &mut dyn FnMut(&Path),
+    ) {
+        walk_dirs_dedup(root, prune, filter, f)
+    }
+
+    /// [`walk_real_files`].
+    pub fn walk_real_files(&self, root: &Path, f: &mut dyn FnMut(&Path)) {
+        walk_real_files(root, f)
+    }
+
+    /// [`walk_files_matching`].
+    pub fn walk_files_matching(&self, root: &Path, pattern: &str, f: &mut dyn FnMut(&Path)) {
+        walk_files_matching(root, pattern, f)
+    }
+
+    /// [`expand_glob`].
+    pub fn expand_glob(&self, pattern: &str, dirs: bool, links: Links) -> Vec<PathBuf> {
+        expand_glob(pattern, dirs, links)
+    }
+
+    /// [`is_link`].
+    pub fn is_link(&self, p: &Path) -> bool {
+        is_link(p)
+    }
+
+    /// [`first_existing`].
+    pub fn first_existing(&self, dir: &Path, names: &[&str]) -> Option<PathBuf> {
+        first_existing(dir, names)
+    }
+
+    /// [`readings`].
+    pub fn readings(&self, spelled: &Path) -> Vec<(PathBuf, String)> {
+        readings(spelled)
+    }
+}
+
 /// The active cache for a query about `p`; `Err` when `p` is a host path of a
 /// confined cache: the answer is "missing", without touching the machine.
 ///
@@ -2596,5 +2775,120 @@ mod tests {
         assert_eq!(line_of_field(src, "testMatch"), 3);
         assert_eq!(line_of_field(src, "test"), 0);
         assert_eq!(line_of_field(src, "roots"), 2);
+    }
+
+    #[test]
+    fn fsx_handle_reads_and_probes_through_the_active_cache() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "a.txt");
+        touch(&t, "d/b.txt");
+        let fs = Arc::new(DirCache::with_recording());
+        let frame = crate::record::start();
+        let (out, handle_log) = with_fs(&fs, || {
+            with_log(|| {
+                let fs = Fsx;
+                let a = fs.read_to_string(t.join("a.txt")).unwrap();
+                let listed = fs.read_dir(&t.join("d")).unwrap();
+                let probe = fs.first_existing(&t.join("d"), &["missing", "b.txt"]);
+                let missing = fs.is_file(&t.join("jest.config.js"));
+                let real = fs.realpath(&t.join("a.txt"));
+                (a, listed, probe, missing, real)
+            })
+        });
+        let obs = frame.finish();
+        assert_eq!(out.0, "x");
+        assert_eq!(out.1, [(t.join("d/b.txt"), false)]);
+        assert_eq!(out.2, Some(t.join("d/b.txt")));
+        assert!(!out.3);
+        assert_eq!(out.4, Some(t.join("a.txt")));
+        assert!(obs.missing.contains(&t.join("jest.config.js")), "{obs:?}");
+        assert!(obs.reads.contains(&t.join("a.txt")), "{obs:?}");
+        // The handle makes the same accesses, in the same order, as the module
+        // functions it delegates to.
+        let (_, module_log) = with_fs(&fs, || {
+            with_log(|| {
+                let _ = read_to_string(t.join("a.txt")).unwrap();
+                let _ = read_dir(&t.join("d")).unwrap();
+                let _ = first_existing(&t.join("d"), &["missing", "b.txt"]);
+                let _ = is_file(&t.join("jest.config.js"));
+                let _ = realpath(&t.join("a.txt"));
+            })
+        });
+        assert_eq!(handle_log, module_log);
+    }
+
+    #[test]
+    fn fsx_handle_follows_a_shadowed_and_restored_cache() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let (one, two) = (t.join("one"), t.join("two"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        std::fs::write(one.join("a.txt"), "one").unwrap();
+        std::fs::write(two.join("b.txt"), "two").unwrap();
+        let (one_fs, two_fs) = (Arc::new(DirCache::new()), Arc::new(DirCache::new()));
+        one_fs.confine(&one, []);
+        two_fs.confine(&two, []);
+        with_fs(&one_fs, || {
+            assert_eq!(Fsx.read_to_string(one.join("a.txt")).unwrap(), "one");
+            assert!(!Fsx.is_file(&two.join("b.txt")));
+            with_fs(&two_fs, || {
+                assert_eq!(Fsx.read_to_string(two.join("b.txt")).unwrap(), "two");
+                assert!(!Fsx.is_file(&one.join("a.txt")));
+            });
+            assert_eq!(Fsx.read_to_string(one.join("a.txt")).unwrap(), "one");
+            assert!(!Fsx.is_file(&two.join("b.txt")));
+        });
+    }
+
+    #[test]
+    fn fsx_handle_does_not_look_up_host_paths_in_a_confined_cache() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let (repo, host) = (t.join("repo"), t.join("host"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(repo.join("a.txt"), "x").unwrap();
+        std::fs::write(host.join("h.txt"), "x").unwrap();
+        let fs = Arc::new(DirCache::with_recording());
+        fs.confine(&repo, []);
+        let frame = crate::record::start();
+        with_fs(&fs, || {
+            let fs = Fsx;
+            assert!(fs.is_file(&repo.join("a.txt")));
+            assert!(!fs.exists(&host.join("h.txt")));
+            assert!(!fs.is_file(&host.join("h.txt")));
+            assert!(fs.read(host.join("h.txt")).is_err());
+            assert!(fs.read_dir(&host).is_none());
+            assert_eq!(fs.realpath(&host.join("h.txt")), None);
+        });
+        let obs = frame.finish();
+        assert!(
+            !obs.missing
+                .iter()
+                .chain(&obs.reads)
+                .any(|p| p.starts_with(&host)),
+            "{obs:?}"
+        );
+        assert!(!obs.listings.iter().any(|(d, _)| d.starts_with(&host)));
+        // Outside `with_fs`, the handle falls back to `std::fs` like the module
+        // functions.
+        assert!(Fsx.is_file(&host.join("h.txt")));
+    }
+
+    #[test]
+    fn fsx_handle_sees_content_stand_ins() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("package.json");
+        std::fs::write(&p, "{\"scripts\":{\"build\":\"tsc\"}}").unwrap();
+        with_contents(vec![(p.clone(), br#"{"name":"p"}"#.to_vec())], || {
+            assert_eq!(Fsx.read_to_string(&p).unwrap(), r#"{"name":"p"}"#);
+            assert_eq!(Fsx.read_manifest(&p).unwrap(), read_manifest(&p).unwrap());
+        });
+        assert_eq!(
+            Fsx.read_to_string(&p).unwrap(),
+            "{\"scripts\":{\"build\":\"tsc\"}}"
+        );
     }
 }

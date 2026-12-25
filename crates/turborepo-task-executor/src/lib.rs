@@ -38,7 +38,8 @@ pub use managed::ManagedEnvironment;
 use turbopath::AbsoluteSystemPathBuf;
 pub use visitor::{Error as VisitorError, Visitor, command_invokes_turbo};
 
-type Engine = turborepo_engine::Engine<turborepo_engine::Built, turborepo_types::TaskDefinition>;
+type TaskGraph =
+    turborepo_task_graph::TaskGraph<turborepo_task_graph::Built, turborepo_types::TaskDefinition>;
 
 /// Trait for task access tracing provider.
 ///

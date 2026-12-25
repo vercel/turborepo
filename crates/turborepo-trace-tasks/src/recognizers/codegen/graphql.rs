@@ -461,7 +461,7 @@ fn require(cmd: &Command, m: &str, out: &mut TaskSpec) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use turborepo_trace_core::fsx;
+    use turborepo_trace_core::{Fsx, fsx};
 
     use super::*;
     use crate::{
@@ -503,6 +503,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &budget,
+            fs: &Fsx,
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
         let mut out = TaskSpec::default();

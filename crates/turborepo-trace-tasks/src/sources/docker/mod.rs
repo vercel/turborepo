@@ -47,7 +47,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use self::{
     dockerfile::{Args as DArgs, BuildVars, Instruction, substitute},
@@ -1588,6 +1588,7 @@ impl Cx<'_> {
                 scripts: &scripts,
                 depth: 0,
                 budget: &Budget::default(),
+                fs: &Fsx,
             };
             // Only task deps and toolchain names are kept, which no listing decides.
             let rep = turborepo_trace_core::record::pause_listings(|| {

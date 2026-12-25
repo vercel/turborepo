@@ -9,7 +9,7 @@ Shared types used across the Turborepo crate ecosystem. Provides foundational ty
 ```
 turborepo-types (foundation layer)
     │
-    ├── Used by: turborepo-engine, turborepo-task-hash, etc.
+    ├── Used by: turborepo-task-graph, turborepo-task-hash, etc.
     └── Provides:
         ├── TaskDefinition - Task configuration
         ├── EnvMode - strict/loose environment handling
