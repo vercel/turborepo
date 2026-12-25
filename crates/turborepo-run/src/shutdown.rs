@@ -86,8 +86,8 @@ impl Run {
     pub fn stopper(&self) -> RunStopper {
         RunStopper {
             manager: self.services.processes.clone(),
-            run_cache: self.services.run_cache.clone(),
-            skip_cache_writes: self.execution.opts.cache_opts.cache.skip_writes(),
+            run_cache: self.session.run_cache().clone(),
+            skip_cache_writes: self.plan.opts.cache_opts.cache.skip_writes(),
         }
     }
 
@@ -241,7 +241,7 @@ impl Run {
 
 impl Run {
     pub(crate) fn setup_cache_shutdown_handler(&self) {
-        let skip_cache_writes = self.execution.opts.cache_opts.cache.skip_writes();
+        let skip_cache_writes = self.plan.opts.cache_opts.cache.skip_writes();
         if skip_cache_writes {
             return;
         }
@@ -250,12 +250,12 @@ impl Run {
             return;
         };
 
-        let run_cache = self.services.run_cache.clone();
+        let run_cache = self.session.run_cache().clone();
         let signal_handler = self.services.signal_handler.clone();
         let force_shutdown_timeout = Self::force_shutdown_timeout();
         let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
         let color_config = self.color_config();
-        let use_tui = self.execution.opts.run_opts.output.presenter.use_tui();
+        let use_tui = self.plan.opts.run_opts.output.presenter.use_tui();
         tokio::spawn(async move {
             let Ok(guard) = subscriber.listen().await else {
                 tracing::debug!(

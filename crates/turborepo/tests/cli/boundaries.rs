@@ -174,3 +174,22 @@ fn test_boundaries_circular() -> Result<(), anyhow::Error> {
 
     Ok(())
 }
+
+#[test]
+fn boundaries_does_not_open_cache_when_task_access_is_off() -> Result<(), anyhow::Error> {
+    let tempdir = tempfile::tempdir()?;
+    let dir = tempdir.path();
+    crate::common::setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false)?;
+
+    let output = crate::common::run_turbo(dir, &["boundaries"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        crate::common::combined_output(&output)
+    );
+    assert!(
+        !dir.join(".turbo/cache").exists(),
+        "boundaries opened a cache it does not use"
+    );
+    Ok(())
+}

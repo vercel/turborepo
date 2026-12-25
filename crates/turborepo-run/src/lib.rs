@@ -12,10 +12,14 @@ mod managed;
 mod microfrontends_proxy;
 pub mod opts;
 mod plan;
+mod session;
+mod task_plan;
 
 pub use log_sinks::LogSinks;
 pub use managed::ManagedRun;
+pub use session::{CacheHandle, RunSession};
 pub use shutdown::RunStopper;
+pub use task_plan::TaskPlan;
 pub use turborepo_task_executor::ManagedEnvironment;
 pub(crate) mod scope;
 mod shutdown;
@@ -29,12 +33,10 @@ use std::{
     sync::{Arc, OnceLock, atomic::AtomicBool},
 };
 
-use chrono::{DateTime, Local};
 use shared_child::SharedChild;
 use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, instrument};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-use turborepo_api_client::APIAuth;
 
 #[derive(Clone)]
 pub struct RunBuilderInput {
@@ -52,31 +54,23 @@ pub struct RunBuilderInput {
 use turborepo_ci::Vendor;
 use turborepo_engine::{Built, Engine};
 pub use turborepo_env::EnvironmentVariableMap;
-use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
+use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_process::ProcessManager;
 use turborepo_query_api::{QueryTaskHash, QueryTaskId};
-use turborepo_repository::{
-    package_graph::{PackageGraph, PackageName, PackageNode},
-    repo_files::RepoFiles,
-};
+use turborepo_repository::package_graph::{PackageGraph, PackageName};
 pub use turborepo_run_cache::RunCache;
 use turborepo_run_context::Workspace;
-use turborepo_run_summary::{
-    GlobalEnvVarSummary, GlobalHashSummary, ObservabilityHandle, RunTracker, ScmStatePrefetch,
-    SummaryConfig,
-};
+use turborepo_run_summary::{GlobalEnvVarSummary, GlobalHashSummary, RunTracker, SummaryConfig};
 use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_scope::Selection;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
-use turborepo_task_access::TaskAccess;
 use turborepo_task_executor::{ExecConfig, Visitor};
 use turborepo_task_hash::{
     GlobalConfig, GlobalHashes, GlobalInputs, HashPlan, PackageInputsHashes, PrecomputedTask,
     TaskHasher, collect_global_file_hash_inputs, compute_external_deps_hashes,
     deferred_task_hash_message, get_internal_deps_hash, global_hash::GLOBAL_CACHE_KEY,
 };
-use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_tui::{self as tui, TuiSender};
 use turborepo_turbo_json::TurboJson;
 use turborepo_types::{TaskDefinition, UIMode};
@@ -152,34 +146,9 @@ impl PendingRepoIndex {
 }
 
 #[derive(Clone)]
-pub(crate) struct ExecutionContext {
-    pub(crate) start_at: DateTime<Local>,
-    pub(crate) opts: Arc<Opts>,
-    pub(crate) filter_selectors: Arc<[turborepo_scope::TargetSelector]>,
-    pub(crate) env_at_execution_start: EnvironmentVariableMap,
-    pub(crate) managed_environment: Option<Arc<ManagedRun>>,
-    pub(crate) filtered_pkgs: HashSet<PackageName>,
-    pub(crate) remote_cache_status: RemoteCacheStatus,
-    pub(crate) engine: Arc<Engine<Built, TaskDefinition>>,
-    pub(crate) task_access: TaskAccess,
-    pub(crate) micro_frontend_configs: Option<MicrofrontendsConfigs>,
-}
-
-#[derive(Clone)]
 pub(crate) struct RunServices {
     pub(crate) processes: ProcessManager,
-    pub(crate) run_telemetry: GenericEventBuilder,
-    // Auth is used to configure cache and analytics during build; retain the
-    // run-owned value until its lifecycle/telemetry contract is reviewed.
-    #[allow(dead_code)]
-    pub(crate) api_auth: Option<APIAuth>,
-    pub(crate) run_cache: Arc<RunCache>,
     pub(crate) signal_handler: SignalHandler,
-    pub(crate) repo_index: PendingRepoIndex,
-    /// The summary's SCM state, started during repo discovery for dry runs.
-    /// Taken by the first visitor; later visitors resolve it inline.
-    pub(crate) scm_state_prefetch: Arc<std::sync::Mutex<Option<ScmStatePrefetch>>>,
-    pub(crate) observability_handle: Option<ObservabilityHandle>,
     // CLI and watch pass this in; keep it alive for the duration of the run
     // until query-server ownership and shutdown behavior are reviewed.
     #[allow(dead_code)]
@@ -189,13 +158,10 @@ pub(crate) struct RunServices {
 
 #[derive(Clone)]
 pub struct Run {
-    workspace: Arc<Workspace>,
-    /// The run's parsed repository files, shared with graph construction.
-    repo_files: RepoFiles,
-    execution: ExecutionContext,
+    plan: Arc<TaskPlan>,
+    session: RunSession,
+    remote_cache_status: RemoteCacheStatus,
     services: RunServices,
-    /// Pre-execution hash inputs, computed on first use and shared by clones.
-    hash_inputs: Arc<tokio::sync::OnceCell<RunHashInputs>>,
 }
 
 /// Task hashes keyed by task identity, as a dry-run summary reports them.
@@ -241,39 +207,44 @@ fn summary_config(run_opts: &opts::RunOpts) -> SummaryConfig {
 
 impl RunHashInputs {
     /// Hash and hash reason for every task in the run's Task Graph.
-    fn task_hashes(&self, run: &Run) -> Result<Arc<TaskHashes>, Error> {
+    fn task_hashes(&self, plan: &TaskPlan) -> Result<Arc<TaskHashes>, Error> {
         if let Some(task_hashes) = self.task_hashes.get() {
             return Ok(task_hashes.clone());
         }
-        let task_hashes = Arc::new(self.calculate_task_hashes(run)?);
+        let task_hashes = Arc::new(self.calculate_task_hashes(plan)?);
         // Racing first callers both compute the same hashes; the first result
         // stored is kept.
         Ok(self.task_hashes.get_or_init(|| task_hashes).clone())
     }
 
-    fn calculate_task_hashes(&self, run: &Run) -> Result<TaskHashes, Error> {
-        let engine = &run.execution.engine;
-        let config = hash_config(&run.execution.opts.run_opts);
+    fn calculate_task_hashes(&self, plan: &TaskPlan) -> Result<TaskHashes, Error> {
+        let engine = &plan.engine;
+        let config = hash_config(&plan.opts.run_opts);
         let global_env_mode = config.env_mode;
         let mut task_hasher = TaskHasher::new(
             self.package_inputs_hashes.clone(),
             config,
-            &run.execution.env_at_execution_start,
+            &plan.env_at_execution_start,
             &self.global_hashes,
-            run.repo_root(),
+            plan.repo_root(),
             self.task_env.clone(),
             &self.global.env,
         );
         if let Some(external_deps_hashes) = &self.external_deps_hashes {
             task_hasher.set_external_deps_hash_cache(external_deps_hashes.clone());
         }
-        let plan = HashPlan::new(task_hasher, run.pkg_dep_graph(), run.scm(), global_env_mode);
+        let plan_hash = HashPlan::new(
+            task_hasher,
+            plan.pkg_dep_graph(),
+            plan.scm(),
+            global_env_mode,
+        );
 
         // Query reports the hashes a dry-run summary reports: a task whose
         // hash waits for a dependency is deferred with its reason.
         let mut computed = turborepo_rayon_compat::block_in_place(|| {
             let _span = tracing::info_span!("precompute_task_hashes").entered();
-            plan.compute(engine, &run.services.run_telemetry, true)
+            plan_hash.compute(engine, &plan.run_telemetry, true)
         })?;
 
         let mut hashes = HashMap::with_capacity(engine.task_ids().count());
@@ -300,6 +271,172 @@ impl RunHashInputs {
         }
 
         Ok(hashes)
+    }
+}
+
+impl TaskPlan {
+    /// The run's pre-execution hash inputs, computed on first use.
+    ///
+    /// Execution hands them to the visitor; a query hashes tasks from them.
+    /// Both need the same expensive inputs, so they are computed once per run
+    /// instead of per consumer.
+    async fn hash_inputs(&self) -> Result<&RunHashInputs, Error> {
+        self.hash_inputs
+            .get_or_try_init(|| async {
+                // Barrier for the untracked-file scan: file hashing below needs
+                // the complete index. Nothing executes before this resolves, so
+                // hash error semantics are unchanged from when `Run`
+                // construction waited.
+                let repo_index_arc = {
+                    self.repo_index
+                        .get()
+                        .instrument(tracing::info_span!("repo_index_untracked_await"))
+                        .await
+                };
+                let repo_index = repo_index_arc.as_ref().as_ref();
+
+                let is_monorepo = !self.opts.run_opts.single_package;
+
+                let internal_dep_paths = is_monorepo.then(|| {
+                    self.pkg_dep_graph()
+                        .root_internal_package_dependencies_paths()
+                });
+
+                let mut file_hash_result = None;
+                let mut internal_deps_result = None;
+                let mut global_file_result = None;
+                let mut external_deps_hashes = None;
+
+                let _hash_scope_span = tracing::info_span!("hash_scope").entered();
+                turborepo_rayon_compat::block_in_place(|| {
+                    rayon::scope(|s| {
+                        s.spawn(|_| {
+                            let _span = tracing::info_span!("calculate_file_hashes_task").entered();
+                            let needs_expanded = self.opts.run_opts.dry_run.is_some()
+                                || self.opts.run_opts.summarize
+                                || self.observability_enabled;
+                            file_hash_result = Some(PackageInputsHashes::calculate_file_hashes(
+                                self.scm(),
+                                self.engine.tasks(),
+                                self.pkg_dep_graph(),
+                                self.engine.task_definitions(),
+                                self.repo_root(),
+                                repo_index,
+                                needs_expanded,
+                            ));
+                        });
+                        s.spawn(|_| {
+                            let _span =
+                                tracing::info_span!("get_internal_deps_hash_task").entered();
+                            internal_deps_result = Some(
+                                internal_dep_paths
+                                    .map(|dep_paths| {
+                                        get_internal_deps_hash(
+                                            self.scm(),
+                                            self.repo_root(),
+                                            dep_paths,
+                                            repo_index,
+                                        )
+                                    })
+                                    .transpose(),
+                            );
+                        });
+                        s.spawn(|_| {
+                            let _span = tracing::info_span!("collect_global_file_hash_inputs_task")
+                                .entered();
+                            let resolution_file_fallback = self
+                                .pkg_dep_graph()
+                                .external_resolution_fallback_inputs()
+                                .unwrap_or_default();
+                            global_file_result = Some(collect_global_file_hash_inputs(
+                                self.repo_root(),
+                                self.pkg_dep_graph().javascript().package_manager(),
+                                &resolution_file_fallback,
+                                self.root_turbo_json().global_deps_for_hash(),
+                                &self.env_at_execution_start,
+                                &self.root_turbo_json().global_env,
+                                self.scm(),
+                                &self.repo_files,
+                            ));
+                        });
+                        if is_monorepo {
+                            s.spawn(|_| {
+                                let _span =
+                                    tracing::info_span!("compute_external_deps_hashes_task")
+                                        .entered();
+                                external_deps_hashes =
+                                    Some(compute_external_deps_hashes(self.pkg_dep_graph()));
+                            });
+                        }
+                    });
+                });
+
+                drop(_hash_scope_span);
+
+                let package_inputs_hashes =
+                    file_hash_result.ok_or(Error::FileHashTaskIncomplete)??;
+                let root_internal_dependencies_hash =
+                    internal_deps_result.ok_or(Error::InternalDepsTaskIncomplete)??;
+                let global_file_inputs =
+                    global_file_result.ok_or(Error::GlobalFileHashTaskIncomplete)??;
+                let external_deps_hashes = external_deps_hashes.transpose()?;
+
+                let root_external_dependencies_hash = if is_monorepo {
+                    let cache = external_deps_hashes.as_ref().ok_or_else(|| {
+                        turborepo_task_hash::Error::MissingExternalDependencyHash(PackageName::Root)
+                    })?;
+                    Some(
+                        cache
+                            .get(PackageName::Root.as_str())
+                            .cloned()
+                            .ok_or_else(|| {
+                                turborepo_task_hash::Error::MissingExternalDependencyHash(
+                                    PackageName::Root,
+                                )
+                            })?,
+                    )
+                } else {
+                    None
+                };
+
+                let global_cache_key = self
+                    .managed_environment
+                    .as_ref()
+                    .map(|tools| {
+                        format!(
+                            "{GLOBAL_CACHE_KEY}:turborepo.setup.execution.v1:{}",
+                            tools.snapshot().fingerprint()
+                        )
+                    })
+                    .unwrap_or_else(|| GLOBAL_CACHE_KEY.to_string());
+
+                let global = GlobalInputs::collect(
+                    global_file_inputs,
+                    root_internal_dependencies_hash,
+                    root_external_dependencies_hash,
+                    global_cache_key,
+                    GlobalConfig {
+                        root_engines: self.pkg_dep_graph().root_engines(),
+                        env: &self.root_turbo_json().global_env,
+                        pass_through_env: self.root_turbo_json().global_pass_through_env.as_deref(),
+                        env_mode: self.opts.run_opts.env_mode,
+                        framework_inference: self.opts.run_opts.framework_inference,
+                        global_configuration: self.opts.future_flags.global_configuration,
+                    },
+                );
+                let global_hashes = global.calculate_global_hashes();
+                let task_env = global.task_env(&self.env_at_execution_start)?;
+
+                Ok(RunHashInputs {
+                    package_inputs_hashes,
+                    external_deps_hashes,
+                    global,
+                    global_hashes,
+                    task_env,
+                    task_hashes: OnceLock::new(),
+                })
+            })
+            .await
     }
 }
 
@@ -461,13 +598,13 @@ impl Run {
         if should_print_version() {
             turborepo_log::info(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
-                format!("{pad}• turbo {}", self.workspace.version),
+                format!("{pad}• turbo {}", self.plan.workspace.version),
             )
             .emit();
         }
 
-        let targets_list = self.execution.opts.run_opts.tasks.join(", ");
-        if self.execution.opts.run_opts.single_package {
+        let targets_list = self.plan.opts.run_opts.tasks.join(", ");
+        if self.plan.opts.run_opts.single_package {
             turborepo_log::info(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
                 format!("{pad}• Running {targets_list}"),
@@ -475,7 +612,7 @@ impl Run {
             .emit();
         } else {
             let mut packages = self
-                .execution
+                .plan
                 .filtered_pkgs
                 .iter()
                 .map(|workspace_name| workspace_name.to_string())
@@ -490,8 +627,8 @@ impl Run {
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
                 format!(
                     "{pad}• Running {targets_list} in {package_count} {package_label}",
-                    package_count = self.execution.filtered_pkgs.len(),
-                    package_label = if self.execution.filtered_pkgs.len() == 1 {
+                    package_count = self.plan.filtered_pkgs.len(),
+                    package_label = if self.plan.filtered_pkgs.len() == 1 {
                         "package"
                     } else {
                         "packages"
@@ -502,11 +639,11 @@ impl Run {
         }
 
         let (base_msg, is_warning) = remote_cache_status_message(
-            self.execution.remote_cache_status,
-            &self.execution.opts.api_client_opts.api_url,
+            self.remote_cache_status,
+            &self.plan.opts.api_client_opts.api_url,
         );
 
-        let cache_status = if self.execution.opts.run_opts.is_shared_worktree_cache {
+        let cache_status = if self.plan.opts.run_opts.is_shared_worktree_cache {
             format!("{pad}• {base_msg}, using shared worktree cache")
         } else {
             format!("{pad}• {base_msg}")
@@ -532,110 +669,82 @@ impl Run {
         .emit();
     }
 
+    pub fn plan(&self) -> Arc<TaskPlan> {
+        self.plan.clone()
+    }
+
     pub fn turbo_json_loader(&self) -> &UnifiedTurboJsonLoader {
-        &self.workspace.turbo_json_loader
+        self.plan.turbo_json_loader()
     }
 
     pub fn opts(&self) -> &Opts {
-        &self.execution.opts
+        self.plan.opts()
     }
 
     pub fn repo_root(&self) -> &AbsoluteSystemPath {
-        &self.workspace.repo_root
+        self.plan.repo_root()
     }
 
     pub fn workspace(&self) -> &Workspace {
-        &self.workspace
+        self.plan.workspace()
     }
 
     pub fn scm(&self) -> &SCM {
-        &self.workspace.scm
+        self.plan.scm()
     }
 
     /// The run's cache (local, remote, signing and `--cache` as configured).
     pub fn run_cache(&self) -> &Arc<RunCache> {
-        &self.services.run_cache
+        self.session.run_cache()
     }
 
     pub fn root_turbo_json(&self) -> &TurboJson {
-        &self.workspace.root_turbo_json
+        self.plan.root_turbo_json()
     }
 
     // Produces the transitive closure of the filtered packages,
     // i.e. the packages relevant for this run.
     #[instrument(skip(self), ret)]
     pub fn get_relevant_packages(&self) -> HashSet<PackageName> {
-        let packages: Vec<_> = self
-            .execution
-            .filtered_pkgs
-            .iter()
-            .map(|pkg| PackageNode::Workspace(pkg.clone()))
-            .collect();
-        self.pkg_dep_graph()
-            .transitive_closure(&packages)
-            .into_iter()
-            .filter_map(|node| match node {
-                PackageNode::Root => None,
-                PackageNode::Workspace(pkg) => Some(pkg.clone()),
-            })
-            .collect()
+        self.plan.get_relevant_packages()
     }
 
     // Produces a map of tasks to the packages where they're defined.
     // Used to print a list of potential tasks to run. Obeys the `--filter` flag
     pub fn get_potential_tasks(&self) -> Result<BTreeMap<String, Vec<String>>, Error> {
-        let mut tasks = BTreeMap::new();
-        for context in self.pkg_dep_graph().package_task_contexts() {
-            let name = context.package();
-            if !self.execution.filtered_pkgs.contains(name) {
-                continue;
-            }
-            // Authored scripts and registered native tasks both come from the
-            // native-task catalog produced at repository construction.
-            for native_task in context.native_tasks().tasks() {
-                if !native_task.participates() && !native_task.registered() {
-                    continue;
-                }
-                tasks
-                    .entry(native_task.name().to_string())
-                    .or_insert_with(Vec::new)
-                    .push(name.to_string());
-            }
-        }
-
-        Ok(tasks)
+        self.plan.get_potential_tasks()
     }
 
     pub fn pkg_dep_graph(&self) -> &PackageGraph {
-        &self.workspace.pkg_dep_graph
+        self.plan.pkg_dep_graph()
     }
 
     /// The package graph as a shared handle so watch-mode partial reruns can
     /// reuse it when no graph-defining file (manifests, lockfile, workspace
     /// configuration) changed between runs.
     pub fn pkg_dep_graph_handle(&self) -> Arc<PackageGraph> {
-        self.workspace.pkg_dep_graph.clone()
+        self.plan.pkg_dep_graph_handle()
     }
 
     pub fn engine(&self) -> &Engine<Built, TaskDefinition> {
-        &self.execution.engine
+        self.plan.engine()
     }
 
     pub fn filtered_pkgs(&self) -> &HashSet<PackageName> {
-        &self.execution.filtered_pkgs
+        self.plan.filtered_pkgs()
     }
 
     pub fn color_config(&self) -> ColorConfig {
-        self.workspace.color_config
+        self.plan.color_config()
     }
 
     pub fn has_tui(&self) -> bool {
-        self.execution.opts.run_opts.output.presenter.use_tui()
+        self.plan.opts.run_opts.output.presenter.use_tui()
     }
 
     pub fn should_start_ui(&self) -> Result<bool, Error> {
-        Ok(self.execution.opts.run_opts.output.presenter.use_tui()
-            && self.execution.opts.run_opts.dry_run.is_none()
+        Ok(self.plan.opts.run_opts.output.presenter.use_tui()
+            && self.plan.opts.run_opts.dry_run.is_none()
             && tui::terminal_big_enough()?)
     }
 
@@ -643,7 +752,7 @@ impl Run {
         self: &Arc<Self>,
         terminal_sink: Arc<TerminalSink>,
     ) -> UIResult<TuiSender> {
-        match self.execution.opts.run_opts.output.presenter {
+        match self.plan.opts.run_opts.output.presenter {
             UIMode::Tui => self.start_terminal_ui(terminal_sink).await,
             UIMode::Stream | UIMode::StreamWithTimestamps => Ok(None),
         }
@@ -655,10 +764,7 @@ impl Run {
             return Ok(None);
         }
 
-        let task_names = self
-            .execution
-            .engine
-            .tasks_with_command(self.pkg_dep_graph());
+        let task_names = self.plan.engine.tasks_with_command(self.pkg_dep_graph());
         // If there aren't any tasks to run, then shouldn't start the UI
         if task_names.is_empty() {
             return Ok(None);
@@ -666,7 +772,7 @@ impl Run {
 
         let (sender, receiver) = TuiSender::new();
         let color_config = self.color_config();
-        let scrollback_len = self.execution.opts.tui_opts.scrollback_length;
+        let scrollback_len = self.plan.opts.tui_opts.scrollback_length;
         let repo_root = self.repo_root().to_owned();
         let signal_handler = self.services.signal_handler.clone();
         let interrupt = Arc::new(move || signal_handler.notify_signal());
@@ -708,185 +814,6 @@ impl Run {
         Ok(Some((sender, handle)))
     }
 
-    /// The run's pre-execution hash inputs, computed on first use.
-    ///
-    /// Execution hands them to the visitor; a query hashes tasks from them.
-    /// Both need the same expensive inputs, so they are computed once per run
-    /// instead of per consumer.
-    async fn hash_inputs(&self) -> Result<&RunHashInputs, Error> {
-        self.hash_inputs
-            .get_or_try_init(|| async {
-                // Barrier for the untracked-file scan: file hashing below needs
-                // the complete index. Nothing executes before this resolves, so
-                // hash error semantics are unchanged from when `Run`
-                // construction waited.
-                let repo_index_arc = {
-                    self.services
-                        .repo_index
-                        .get()
-                        .instrument(tracing::info_span!("repo_index_untracked_await"))
-                        .await
-                };
-                let repo_index = repo_index_arc.as_ref().as_ref();
-
-                let is_monorepo = !self.execution.opts.run_opts.single_package;
-
-                // Run four expensive operations concurrently using rayon::scope:
-                // 1. Package file hashing - walks every package's files and computes hashes
-                // 2. Internal deps hashing - walks root internal dependency packages
-                // 3. Global file hash inputs - globwalks global deps and hashes them
-                // 4. External deps hashing - hashes every package's transitive lockfile
-                //    dependencies (consumed later by the task hasher)
-                //
-                // These are completely independent and dominate the pre-execution
-                // phase. Running them in parallel can significantly reduce wall-clock
-                // time.
-                let internal_dep_paths = is_monorepo.then(|| {
-                    self.pkg_dep_graph()
-                        .root_internal_package_dependencies_paths()
-                });
-
-                let mut file_hash_result = None;
-                let mut internal_deps_result = None;
-                let mut global_file_result = None;
-                let mut external_deps_hashes = None;
-
-                let _hash_scope_span = tracing::info_span!("hash_scope").entered();
-                turborepo_rayon_compat::block_in_place(|| {
-                    rayon::scope(|s| {
-                        s.spawn(|_| {
-                            let _span = tracing::info_span!("calculate_file_hashes_task").entered();
-                            let needs_expanded = self.execution.opts.run_opts.dry_run.is_some()
-                                || self.execution.opts.run_opts.summarize
-                                || self.services.observability_handle.is_some();
-                            file_hash_result = Some(PackageInputsHashes::calculate_file_hashes(
-                                self.scm(),
-                                self.execution.engine.tasks(),
-                                self.pkg_dep_graph(),
-                                self.execution.engine.task_definitions(),
-                                self.repo_root(),
-                                repo_index,
-                                needs_expanded,
-                            ));
-                        });
-                        s.spawn(|_| {
-                            let _span =
-                                tracing::info_span!("get_internal_deps_hash_task").entered();
-                            internal_deps_result = Some(
-                                internal_dep_paths
-                                    .map(|dep_paths| {
-                                        get_internal_deps_hash(
-                                            self.scm(),
-                                            self.repo_root(),
-                                            dep_paths,
-                                            repo_index,
-                                        )
-                                    })
-                                    .transpose(),
-                            );
-                        });
-                        s.spawn(|_| {
-                            let _span = tracing::info_span!("collect_global_file_hash_inputs_task")
-                                .entered();
-                            let resolution_file_fallback = self
-                                .pkg_dep_graph()
-                                .external_resolution_fallback_inputs()
-                                .unwrap_or_default();
-                            global_file_result = Some(collect_global_file_hash_inputs(
-                                self.repo_root(),
-                                self.pkg_dep_graph().javascript().package_manager(),
-                                &resolution_file_fallback,
-                                self.root_turbo_json().global_deps_for_hash(),
-                                &self.execution.env_at_execution_start,
-                                &self.root_turbo_json().global_env,
-                                self.scm(),
-                                &self.repo_files,
-                            ));
-                        });
-                        if is_monorepo {
-                            s.spawn(|_| {
-                                let _span =
-                                    tracing::info_span!("compute_external_deps_hashes_task")
-                                        .entered();
-                                external_deps_hashes =
-                                    Some(compute_external_deps_hashes(self.pkg_dep_graph()));
-                            });
-                        }
-                    });
-                });
-
-                drop(_hash_scope_span);
-
-                let package_inputs_hashes =
-                    file_hash_result.ok_or(Error::FileHashTaskIncomplete)??;
-                let root_internal_dependencies_hash =
-                    internal_deps_result.ok_or(Error::InternalDepsTaskIncomplete)??;
-                let global_file_inputs =
-                    global_file_result.ok_or(Error::GlobalFileHashTaskIncomplete)??;
-                let external_deps_hashes = external_deps_hashes.transpose()?;
-
-                let root_external_dependencies_hash = if is_monorepo {
-                    let cache = external_deps_hashes.as_ref().ok_or_else(|| {
-                        turborepo_task_hash::Error::MissingExternalDependencyHash(PackageName::Root)
-                    })?;
-                    Some(
-                        cache
-                            .get(PackageName::Root.as_str())
-                            .cloned()
-                            .ok_or_else(|| {
-                                turborepo_task_hash::Error::MissingExternalDependencyHash(
-                                    PackageName::Root,
-                                )
-                            })?,
-                    )
-                } else {
-                    None
-                };
-
-                // Bind every task to the selected portable snapshot, never the
-                // local generation path. Preserve the exact original key when
-                // unconfigured.
-                let global_cache_key = self
-                    .execution
-                    .managed_environment
-                    .as_ref()
-                    .map(|tools| {
-                        format!(
-                            "{GLOBAL_CACHE_KEY}:turborepo.setup.execution.v1:{}",
-                            tools.snapshot().fingerprint()
-                        )
-                    })
-                    .unwrap_or_else(|| GLOBAL_CACHE_KEY.to_string());
-
-                let global = GlobalInputs::collect(
-                    global_file_inputs,
-                    root_internal_dependencies_hash,
-                    root_external_dependencies_hash,
-                    global_cache_key,
-                    GlobalConfig {
-                        root_engines: self.pkg_dep_graph().root_engines(),
-                        env: &self.root_turbo_json().global_env,
-                        pass_through_env: self.root_turbo_json().global_pass_through_env.as_deref(),
-                        env_mode: self.execution.opts.run_opts.env_mode,
-                        framework_inference: self.execution.opts.run_opts.framework_inference,
-                        global_configuration: self.execution.opts.future_flags.global_configuration,
-                    },
-                );
-                let global_hashes = global.calculate_global_hashes();
-                let task_env = global.task_env(&self.execution.env_at_execution_start)?;
-
-                Ok(RunHashInputs {
-                    package_inputs_hashes,
-                    external_deps_hashes,
-                    global,
-                    global_hashes,
-                    task_env,
-                    task_hashes: OnceLock::new(),
-                })
-            })
-            .await
-    }
-
     #[instrument(skip_all)]
     async fn execute_visitor(
         &self,
@@ -901,7 +828,7 @@ impl Run {
         // during repo discovery. Hand it to the tracker so the summary
         // doesn't spawn git after the visitor finishes.
         let scm_state_prefetch = self
-            .services
+            .plan
             .scm_state_prefetch
             .lock()
             .ok()
@@ -911,25 +838,25 @@ impl Run {
             .package_task_context(&PackageName::Root)
             .ok_or(Error::MissingRootWorkspace)?;
 
-        let hash_inputs = self.hash_inputs().await?;
+        let hash_inputs = self.plan.hash_inputs().await?;
 
-        if let Some(tools) = &self.execution.managed_environment {
+        if let Some(tools) = &self.plan.managed_environment {
             tools.revalidate().map_err(Error::ManagedTools)?;
         }
 
         let global_hash_summary =
-            summarize_global_hash(&hash_inputs.global, &self.execution.env_at_execution_start)?;
+            summarize_global_hash(&hash_inputs.global, &self.plan.env_at_execution_start)?;
 
         let run_tracker = RunTracker::new(
-            self.execution.start_at,
-            self.execution.opts.synthesize_command(),
-            self.workspace.version,
+            self.plan.start_at,
+            self.plan.opts.synthesize_command(),
+            self.plan.workspace.version,
             Vendor::get_user(),
-            self.services.observability_handle.clone(),
+            self.session.observability_handle().cloned(),
         )
         .with_scm_state_prefetch(scm_state_prefetch);
 
-        let run_opts = &self.execution.opts.run_opts;
+        let run_opts = &self.plan.opts.run_opts;
         // The task graph reads execution settings from a plain struct the run
         // builds here, not from the CLI's option type.
         let exec = ExecConfig {
@@ -950,30 +877,33 @@ impl Run {
             .filter(|_| self.services.processes.use_pty())
             .map(TuiSender::subscribe_pane_size);
 
+        let Some(task_access) = self.plan.task_access() else {
+            unreachable!("runs are built with a session cache");
+        };
         let mut visitor = Visitor::new(
-            self.workspace.as_ref(),
-            self.services.run_cache.clone(),
+            self.plan.workspace.as_ref(),
+            self.session.run_cache().clone(),
             run_tracker,
-            &self.execution.task_access,
+            task_access,
             exec,
             summary_config(run_opts),
             hash_config(run_opts),
             hash_inputs.package_inputs_hashes.clone(),
-            &self.execution.env_at_execution_start,
+            &self.plan.env_at_execution_start,
             &hash_inputs.global_hashes,
             self.services.processes.clone(),
             hash_inputs.task_env.clone(),
             &hash_inputs.global.env,
             is_watch,
-            self.execution.micro_frontend_configs.as_ref(),
+            self.plan.micro_frontend_configs.as_ref(),
             hash_inputs.external_deps_hashes.clone(),
         )
         .await?;
 
-        if let Some(tools) = &self.execution.managed_environment {
+        if let Some(tools) = &self.plan.managed_environment {
             visitor = visitor.with_managed_environment(tools.clone());
         }
-        if self.execution.opts.run_opts.dry_run.is_some() {
+        if self.plan.opts.run_opts.dry_run.is_some() {
             visitor.dry_run();
         } else if let Some(pane_size_rx) = pane_size_rx {
             spawn_pty_resize_listener(self.services.processes.clone(), pane_size_rx);
@@ -982,7 +912,7 @@ impl Run {
         debug!("running visitor");
 
         let errors = visitor
-            .visit(self.execution.engine.clone(), &self.services.run_telemetry)
+            .visit(self.plan.engine.clone(), &self.plan.run_telemetry)
             .await?;
 
         debug!("visitor completed, calculating exit code");
@@ -1019,11 +949,11 @@ impl Run {
         visitor
             .finish(
                 exit_code,
-                &self.execution.filtered_pkgs,
+                &self.plan.filtered_pkgs,
                 global_hash_summary,
-                &self.execution.engine,
-                &self.execution.env_at_execution_start,
-                self.execution.opts.scope_opts.pkg_inference_root.as_deref(),
+                &self.plan.engine,
+                &self.plan.env_at_execution_start,
+                self.plan.opts.scope_opts.pkg_inference_root.as_deref(),
             )
             .await?;
 
@@ -1046,14 +976,14 @@ impl Run {
             self.setup_process_manager_shutdown_handler();
         }
 
-        if let Some(graph_opts) = &self.execution.opts.run_opts.graph {
+        if let Some(graph_opts) = &self.plan.opts.run_opts.graph {
             let spawner = SharedChildSpawner;
             let graphviz_warning: turborepo_engine::GraphvizWarningFn =
                 Box::new(emit_graphviz_warning);
             turborepo_engine::write_graph(
                 graph_opts,
-                &self.execution.engine,
-                self.execution.opts.run_opts.single_package,
+                &self.plan.engine,
+                self.plan.opts.run_opts.single_package,
                 self.repo_root(),
                 &spawner,
                 Some(graphviz_warning),
@@ -1287,9 +1217,9 @@ fn query_boundary_diagnostic(
     }
 }
 
-impl turborepo_query_api::QueryRun for Run {
+impl turborepo_query_api::QueryRun for TaskPlan {
     fn workspace(&self) -> &Workspace {
-        &self.workspace
+        self.workspace()
     }
 
     fn package_tags(&self, package: &PackageName) -> Vec<String> {
@@ -1312,16 +1242,11 @@ impl turborepo_query_api::QueryRun for Run {
     }
 
     fn task_ids(&self) -> Vec<turborepo_query_api::QueryTaskId> {
-        self.execution
-            .engine
-            .task_ids()
-            .map(query_task_id)
-            .collect()
+        self.engine.task_ids().map(query_task_id).collect()
     }
 
     fn task_ids_for_package(&self, package: &str) -> Vec<turborepo_query_api::QueryTaskId> {
-        self.execution
-            .engine
+        self.engine
             .task_ids_for_packages(&HashSet::from([PackageName::from(package)]))
             .iter()
             .map(query_task_id)
@@ -1332,9 +1257,7 @@ impl turborepo_query_api::QueryRun for Run {
         &self,
         task_id: &turborepo_query_api::QueryTaskId,
     ) -> Option<&turborepo_types::TaskDefinition> {
-        self.execution
-            .engine
-            .task_definition(&engine_task_id(task_id))
+        self.engine.task_definition(&engine_task_id(task_id))
     }
 
     fn task_dependencies(
@@ -1342,8 +1265,7 @@ impl turborepo_query_api::QueryRun for Run {
         task_id: &turborepo_query_api::QueryTaskId,
     ) -> Vec<turborepo_query_api::QueryTaskId> {
         query_task_nodes(
-            self.execution
-                .engine
+            self.engine()
                 .dependencies(&engine_task_id(task_id))
                 .into_iter()
                 .flatten(),
@@ -1355,8 +1277,7 @@ impl turborepo_query_api::QueryRun for Run {
         task_id: &turborepo_query_api::QueryTaskId,
     ) -> Vec<turborepo_query_api::QueryTaskId> {
         query_task_nodes(
-            self.execution
-                .engine
+            self.engine()
                 .dependents(&engine_task_id(task_id))
                 .into_iter()
                 .flatten(),
@@ -1368,8 +1289,7 @@ impl turborepo_query_api::QueryRun for Run {
         task_id: &turborepo_query_api::QueryTaskId,
     ) -> Vec<turborepo_query_api::QueryTaskId> {
         query_task_nodes(
-            self.execution
-                .engine
+            self.engine()
                 .transitive_dependencies(&engine_task_id(task_id)),
         )
     }
@@ -1379,8 +1299,7 @@ impl turborepo_query_api::QueryRun for Run {
         task_id: &turborepo_query_api::QueryTaskId,
     ) -> Vec<turborepo_query_api::QueryTaskId> {
         query_task_nodes(
-            self.execution
-                .engine
+            self.engine()
                 .transitive_dependents(&engine_task_id(task_id)),
         )
     }
@@ -1390,8 +1309,7 @@ impl turborepo_query_api::QueryRun for Run {
         task_ids: &HashSet<turborepo_query_api::QueryTaskId>,
     ) -> HashSet<turborepo_query_api::QueryTaskId> {
         let task_ids = task_ids.iter().map(engine_task_id).collect();
-        self.execution
-            .engine
+        self.engine
             .collect_task_dependencies(&task_ids)
             .iter()
             .map(query_task_id)
@@ -1403,8 +1321,7 @@ impl turborepo_query_api::QueryRun for Run {
         task_ids: &HashSet<turborepo_query_api::QueryTaskId>,
     ) -> HashSet<turborepo_query_api::QueryTaskId> {
         let task_ids = task_ids.iter().map(engine_task_id).collect();
-        self.execution
-            .engine
+        self.engine
             .collect_task_dependents(&task_ids)
             .iter()
             .map(query_task_id)
@@ -1422,14 +1339,12 @@ impl turborepo_query_api::QueryRun for Run {
         >,
         turborepo_query_api::AffectedPackagesError,
     > {
-        let selection = Selection::from_scope_opts(
-            &self.execution.opts.scope_opts,
-            self.execution.filter_selectors.clone(),
-        )
-        .with_affected_range(Some((base, head)));
+        let selection =
+            Selection::from_scope_opts(&self.opts.scope_opts, self.filter_selectors.clone())
+                .with_affected_range(Some((base, head)));
         builder::RunBuilder::calculate_filtered_packages(
             self.repo_root(),
-            &self.execution.opts,
+            &self.opts,
             &selection,
             self.pkg_dep_graph(),
             self.scm(),
@@ -1465,7 +1380,7 @@ impl turborepo_query_api::QueryRun for Run {
         turborepo_query_api::AffectedPackagesError,
     > {
         turborepo_engine::match_tasks_against_changed_files(
-            &self.execution.engine,
+            self.engine(),
             self.pkg_dep_graph(),
             changed_files,
         )

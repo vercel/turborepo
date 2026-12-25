@@ -20,12 +20,12 @@ impl Run {
         )>,
         Error,
     > {
-        let Some(mfe_configs) = &self.execution.micro_frontend_configs else {
+        let Some(mfe_configs) = &self.plan.micro_frontend_configs else {
             return Ok(None);
         };
 
         if !mfe_configs.should_use_turborepo_proxy()
-            || !mfe_configs.has_dev_task(self.execution.engine.task_ids())
+            || !mfe_configs.has_dev_task(self.plan.engine.task_ids())
         {
             return Ok(None);
         }

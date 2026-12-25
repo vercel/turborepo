@@ -17,7 +17,6 @@ use turborepo_query::affected_query::escape_graphql_string;
 use turborepo_query_api::{QueryRun, QueryServer};
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_run::builder::RunBuilder;
-use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_style::{BOLD, BOLD_GREEN, ColorConfig, GREY, color, cwrite, cwriteln};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
@@ -112,9 +111,6 @@ pub async fn run(
     output: Option<OutputFormat>,
     query_server: &dyn QueryServer,
 ) -> Result<(), cli::Error> {
-    let signal = get_signal()?;
-    let handler = SignalHandler::new(signal);
-
     let color_config = base.color_config;
 
     // Git-aware filters use lockfile changes while resolving package scope.
@@ -136,7 +132,7 @@ pub async fn run(
     } else {
         run_builder.skip_external_dependencies()
     };
-    let (run, _analytics) = run_builder.build(&handler, telemetry).await?;
+    let run = run_builder.plan(telemetry).await?;
 
     // A pure Cargo workspace has no JavaScript package manager to display.
     let package_manager_name = run
