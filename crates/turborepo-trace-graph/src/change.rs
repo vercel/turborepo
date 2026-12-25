@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::{
     view::{NodeId, PackageId},
-    vocab::{EdgeAttr, Effect, Origin, RefFlags, RefKind, UncertaintyKind},
+    vocab::{EdgeAttr, Effect, Origin, ReadAssumption, RefFlags, RefKind, UncertaintyKind},
 };
 
 /// How a path changed.
@@ -364,14 +364,14 @@ pub struct AffectedOptions {
     pub python_declared: bool,
     /// Whether a read below a temporary directory that the code writes out
     /// (`/tmp/…`) is taken to name no file of the repository
-    /// ([`crate::output::TEMP_READ_NOTE`]): its record is ignored. `false`
+    /// ([`ReadAssumption::Temp`]): its record is ignored. `false`
     /// (`TURBO_TRACE_DEBUG_TEMP_READS=0`): the record is open, as
     /// under [`strict`](AffectedOptions::strict).
     pub temp_reads: bool,
     /// Whether a read whose path has a computed directory directly below a
     /// place the repository may be mounted at (`` `/app/${dir}/x.json` ``)
     /// is taken to name no directory of the repository
-    /// ([`crate::output::MOUNT_READ_NOTE`]): its record is ignored. `false`
+    /// ([`crate::ReadAssumption::Mount`]): its record is ignored. `false`
     /// (`TURBO_TRACE_DEBUG_MOUNT_READS=0`): the record is open, as under
     /// [`strict`](AffectedOptions::strict).
     pub mount_reads: bool,
@@ -550,14 +550,14 @@ impl AffectedOptions {
             }
             // A read below a temporary directory, with the assumption about it off.
             UncertaintyKind::GeneratedFile
-                if !self.temp_reads && u.detail.ends_with(crate::output::TEMP_READ_NOTE) =>
+                if !self.temp_reads && u.assumption == Some(ReadAssumption::Temp) =>
             {
                 Disposition::Open
             }
             // A read with a computed directory directly below a mount point, with the
             // assumption about it off.
             UncertaintyKind::GeneratedFile
-                if !self.mount_reads && u.detail.ends_with(crate::output::MOUNT_READ_NOTE) =>
+                if !self.mount_reads && u.assumption == Some(ReadAssumption::Mount) =>
             {
                 Disposition::Open
             }
@@ -750,6 +750,9 @@ pub struct UncertaintyNote {
     pub line: u32,
     /// Detail.
     pub detail: String,
+    /// For a `generated_file` record with an assumption, which assumption it
+    /// is.
+    pub assumption: Option<ReadAssumption>,
     /// `(dir, pattern)` for a record covered by a scope; `None` otherwise.
     pub scope: Option<(String, String)>,
     /// How the policy treats it: scoped, probed or ignored.

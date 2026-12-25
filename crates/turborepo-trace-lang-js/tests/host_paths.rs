@@ -357,7 +357,7 @@ fn a_host_glob_is_not_expanded_and_counts_nothing() {
         details[0].starts_with("generated_file: ")
             && details[0].ends_with(&format!(
                 "/host/*/stat {}",
-                turborepo_trace_core::output::MOUNT_READ_NOTE
+                turborepo_trace_core::ReadAssumption::Mount.note()
             )),
         "{details:?}"
     );

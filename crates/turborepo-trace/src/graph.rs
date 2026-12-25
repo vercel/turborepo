@@ -8,8 +8,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use turborepo_trace_core::Externals;
 use turborepo_trace_graph::GraphView;
-use turborepo_trace_store::{ClosedTable, Externals, Graph, GraphOptions, Manifest};
+use turborepo_trace_store::{ClosedTable, Graph, GraphOptions, Manifest};
 
 use crate::{ExitCode, langs};
 
@@ -37,7 +38,7 @@ pub struct GraphLoc {
 pub struct BuildOpts {
     /// Third-party packages: `stop` keeps one opaque node per name@version
     /// (default); `follow` traces into them.
-    pub externals: GraphExternals,
+    pub externals: Externals,
     /// Resolution conditions, comma separated (JS `exports`).
     pub conditions: Vec<String>,
     /// Also resolve every other `exports` condition.
@@ -60,7 +61,7 @@ pub struct BuildOpts {
 impl Default for BuildOpts {
     fn default() -> Self {
         BuildOpts {
-            externals: GraphExternals::Stop,
+            externals: Externals::Stop,
             conditions: Default::default(),
             all_conditions: Default::default(),
             target: Default::default(),
@@ -71,15 +72,6 @@ impl Default for BuildOpts {
             lang: Default::default(),
         }
     }
-}
-
-/// What the graph does with third-party packages.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum GraphExternals {
-    /// One opaque node per name@version.
-    Stop,
-    /// Traced into.
-    Follow,
 }
 
 /// `graph build`.
@@ -159,10 +151,7 @@ impl BuildOpts {
             root: root.to_path_buf(),
             out: Some(out.to_path_buf()),
             cache_dir: cache_dir.map(Path::to_path_buf),
-            externals: match self.externals {
-                GraphExternals::Stop => Externals::Opaque,
-                GraphExternals::Follow => Externals::Follow,
-            },
+            externals: self.externals,
             conditions: self.conditions.clone(),
             all_conditions: self.all_conditions,
             target: self.target.clone(),
@@ -199,11 +188,7 @@ pub(crate) fn graph_options(
         root: root.to_path_buf(),
         out: Some(out.to_path_buf()),
         cache_dir: cache_dir.map(Path::to_path_buf),
-        externals: if m.externals == "follow" {
-            Externals::Follow
-        } else {
-            Externals::Opaque
-        },
+        externals: Externals::parse(&m.externals).unwrap_or(Externals::Stop),
         conditions: m.conditions.clone(),
         all_conditions: m.all_conditions,
         target: m.target.clone(),

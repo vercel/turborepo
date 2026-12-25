@@ -772,6 +772,7 @@ pub(crate) fn pending(old: &ArchivedShard, fi: u32, file_ix: &HashMap<&str, u32>
                     span: u.span,
                     detail: old.details[u.detail as usize].to_string(),
                     origin: u.origin,
+                    assumption: u.assumption,
                 },
                 u.scope,
                 u.effect,

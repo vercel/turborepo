@@ -55,7 +55,8 @@ use std::{
 
 use rayon::prelude::*;
 use turborepo_trace_core::{
-    AnalyzeInput, DirCache, FileAnalysis, Language, PackageBoundary, Tracer, Uncertainty,
+    AnalyzeInput, DirCache, Externals, FileAnalysis, Language, PackageBoundary, Tracer,
+    Uncertainty,
     glob::Glob,
     timing::{Span, mark},
 };
@@ -63,7 +64,7 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::{
     CacheWrites, Error, GraphOptions,
-    convert::{cached_extraction, edge_attr, extraction_rec_in, unc_rec},
+    convert::{cached_extraction, edge_attr, edge_mark_index, extraction_rec_in, unc_rec},
     hash::{HashCache, join, split},
     identity::{Identities, load_lockfiles_deferred},
     manifest::{Manifest, ShardEntry},
@@ -76,26 +77,6 @@ use crate::{
     workspace::{PackageDef, Workspace},
     write_atomic,
 };
-
-/// Third-party policy for graph builds.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Externals {
-    /// One opaque node per `name@version` (default).
-    #[default]
-    Opaque,
-    /// Trace into third-party packages, one shard per `name@version`.
-    Follow,
-}
-
-impl Externals {
-    /// Stable name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Externals::Opaque => "opaque",
-            Externals::Follow => "follow",
-        }
-    }
-}
 
 /// What a build did.
 #[derive(Debug, Default)]
@@ -2864,7 +2845,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     // from the lockfile (nothing installed) stay opaque in both modes.
     type Ids = (BTreeMap<(String, String), String>, Vec<(String, String)>);
     let (traced_roots, opaque_ids): Ids = match opts.externals {
-        Externals::Opaque => (BTreeMap::new(), links.keys().cloned().collect()),
+        Externals::Stop | Externals::List => (BTreeMap::new(), links.keys().cloned().collect()),
         Externals::Follow => {
             let mut t = BTreeMap::new();
             let mut o = Vec::new();
@@ -4262,6 +4243,7 @@ pub(crate) fn assemble(
                             attr,
                             span,
                             spec: spec_of(e),
+                            mark: edge_mark_index(e.edge.mark),
                             request: request_of(e),
                             target: t,
                         });
@@ -4288,6 +4270,7 @@ pub(crate) fn assemble(
                         attr,
                         span,
                         spec: spec_of(e),
+                        mark: edge_mark_index(e.edge.mark),
                         request: request_of(e),
                         target: TargetRec::None,
                     });
@@ -4326,6 +4309,7 @@ pub(crate) fn assemble(
                         attr,
                         span,
                         spec: spec_of(e),
+                        mark: edge_mark_index(e.edge.mark),
                         request: request_of(e),
                         target: tcx.classify(&path, &links, &mut acc),
                     });
@@ -4506,6 +4490,7 @@ pub(crate) fn assemble(
                     scope,
                     effect,
                     origin: u.origin,
+                    assumption: u.assumption,
                 }
             })
             .collect();

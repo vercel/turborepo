@@ -1,6 +1,10 @@
 //! Trace options shared by the tracer, languages and resolvers.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use crate::{PhaseFilter, platform::Platform};
 
@@ -8,15 +12,63 @@ use crate::{PhaseFilter, platform::Platform};
 pub const DEFAULT_MAX_GLOB: usize = 1000;
 
 /// What to do with third-party dependencies.
+///
+/// One declaration shared by the tracer, the graph store, and the graph build
+/// command.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Externals {
-    /// Trace into dependencies (deployment tracing). Default.
+    /// Trace into dependencies (deployment tracing). Default for a trace.
     #[default]
     Follow,
-    /// Stop at dependency boundaries. Not yet implemented.
+    /// Stop at dependency boundaries. A graph build keeps one opaque node per
+    /// package (its default).
     Stop,
-    /// Stop at boundaries and list the packages. Not yet implemented.
+    /// Stop at boundaries and list the packages. A graph build treats it as
+    /// [`Externals::Stop`].
     List,
+}
+
+impl Externals {
+    /// Every value, in declaration order.
+    pub const ALL: [Externals; 3] = [Externals::Follow, Externals::Stop, Externals::List];
+
+    /// Stable name used in manifests and options digests.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Externals::Follow => "follow",
+            Externals::Stop => "stop",
+            Externals::List => "list",
+        }
+    }
+
+    /// Parses a stable name ([`Externals::as_str`]).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.as_str() == s)
+    }
+
+    /// All stable names, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(|e| e.as_str())
+    }
+}
+
+impl fmt::Display for Externals {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Externals {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value).ok_or_else(|| {
+            format!(
+                "unknown externals policy {value:?}: use {}",
+                Self::names().collect::<Vec<_>>().join(", ")
+            )
+        })
+    }
 }
 
 /// Options for one [`crate::Tracer`]. Languages and resolvers read them through
@@ -131,5 +183,21 @@ impl TraceOptions {
         self.platform
             .or_else(|| self.target.as_deref().and_then(Platform::parse))
             .unwrap_or_else(Platform::host)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn externals_names_round_trip_and_default_follows() {
+        for (i, e) in Externals::ALL.into_iter().enumerate() {
+            assert_eq!(e as usize, i);
+            assert_eq!(Externals::parse(e.as_str()), Some(e));
+            assert_eq!(e.as_str().parse::<Externals>().unwrap(), e);
+        }
+        assert_eq!(Externals::default(), Externals::Follow);
+        assert_eq!(Externals::parse("opaque"), None);
     }
 }

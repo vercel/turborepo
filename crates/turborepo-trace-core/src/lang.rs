@@ -11,7 +11,7 @@ use std::{
 use smallvec::SmallVec;
 
 use crate::{
-    Base, FileId, RawRef, RefKind, Target, TraceOptions, Uncertainty, fs::DirCache,
+    Base, EdgeMark, FileId, RawRef, RefKind, Target, TraceOptions, Uncertainty, fs::DirCache,
     intern::PathInterner,
 };
 
@@ -414,9 +414,11 @@ pub struct ExtraEdge {
     pub kind: RefKind,
     /// Where it points.
     pub target: Target,
-    /// Display form for reports, such as `special-case bindings:
-    /// build/Release/*.node`.
+    /// Display form for reports, such as `bindings: build/Release/*.node`,
+    /// without [`ExtraEdge::mark`]'s prefix.
     pub spec: Box<str>,
+    /// The typed kind of display label, if `spec` is not a source specifier.
+    pub mark: EdgeMark,
     /// Why this edge is uncertain, if it is.
     pub uncertainty: Option<Uncertainty>,
     /// Qualifiers. For an edge of a reference they are added to the reference's
@@ -439,10 +441,22 @@ impl ExtraEdge {
             kind,
             target,
             spec: spec.into(),
+            mark: EdgeMark::None,
             uncertainty: None,
             flags: crate::RefFlags::empty(),
             phase: None,
         }
+    }
+
+    /// A package special-case edge whose specifier is `label`.
+    pub fn special_case(kind: RefKind, target: Target, label: impl fmt::Display) -> Self {
+        Self::new(kind, target, label.to_string()).with_mark(EdgeMark::SpecialCase)
+    }
+
+    /// Sets the typed mark of the edge's display specifier.
+    pub fn with_mark(mut self, mark: EdgeMark) -> Self {
+        self.mark = mark;
+        self
     }
 
     /// Attaches an uncertainty record.

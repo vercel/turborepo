@@ -328,7 +328,7 @@ impl Input<'_> {
         } else {
             first
         };
-        let spec = e.specifier.filter(|s| !s.is_empty());
+        let spec = e.display_specifier().filter(|s| !s.is_empty());
         let spec = spec.map(|s| format!(" {s:?}")).unwrap_or_default();
         let line = match e.line {
             0 => String::new(),

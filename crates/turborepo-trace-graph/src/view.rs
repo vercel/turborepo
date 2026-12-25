@@ -1,10 +1,15 @@
 //! The read-only graph interface the query engine runs on.
 
+use std::borrow::Cow;
+
 use turborepo_trace_core::glob::Glob;
 
 use crate::{
     set::NodeSet,
-    vocab::{EdgeAttr, Effect, Origin, Phase, RefFlags, RefKind, UncertaintyKind},
+    vocab::{
+        EdgeAttr, EdgeMark, Effect, Origin, Phase, ReadAssumption, RefFlags, RefKind,
+        UncertaintyKind,
+    },
 };
 
 /// A dense file-node id, `0..node_count`.
@@ -76,8 +81,12 @@ pub struct Edge<'a> {
     pub line: u32,
     /// Byte span of the reference, if known.
     pub span: Option<Span>,
-    /// The specifier as written, if recorded.
+    /// The specifier or display label as written, without [`Edge::mark`]'s
+    /// prefix.
     pub specifier: Option<&'a str>,
+    /// The typed kind of display label, if [`Edge::specifier`] is not a source
+    /// specifier.
+    pub mark: EdgeMark,
     /// The original module request when [`Edge::specifier`] is a human-readable
     /// label (such as `<runner>:<source> <spec> -> <rewritten>` or
     /// `<runner>:<role> <request>`). `None` when [`Edge::specifier`] itself is
@@ -86,6 +95,14 @@ pub struct Edge<'a> {
 }
 
 impl Edge<'_> {
+    /// The specifier as displayed in reports, with its mark's prefix.
+    pub fn display_specifier(&self) -> Option<Cow<'_, str>> {
+        let spec = self.specifier?;
+        Some(match self.mark {
+            EdgeMark::None => Cow::Borrowed(spec),
+            mark => Cow::Owned(format!("{}{}", mark.prefix(), spec)),
+        })
+    }
     /// Reference kind.
     pub fn kind(&self) -> RefKind {
         self.attr.kind()
@@ -111,6 +128,9 @@ pub struct Uncertainty<'a> {
     pub span: Option<Span>,
     /// Human-readable detail.
     pub detail: &'a str,
+    /// For a `generated_file` record with an assumption, which assumption it
+    /// is.
+    pub assumption: Option<ReadAssumption>,
     /// The scope of a *covered* uncertainty: every file the reference can read
     /// lies below `scope.dir` and matches `scope.pattern`, and it reads
     /// only their contents. `None` is an *open* uncertainty. A covered

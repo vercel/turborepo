@@ -10,7 +10,10 @@ use crate::{
         Adjacency, Edge, GraphView, Membership, NodeId, PackageId, PackageInfo, PackageVersion,
         Span, Uncertainty,
     },
-    vocab::{EdgeAttr, Effect, Origin, Phase, RefFlags, RefKind, UncertaintyKind},
+    vocab::{
+        EdgeAttr, EdgeMark, Effect, Origin, Phase, ReadAssumption, RefFlags, RefKind,
+        UncertaintyKind,
+    },
 };
 
 const NONE: u32 = u32::MAX;
@@ -29,6 +32,7 @@ struct EdgeDetail {
     span_start: u32,
     span_end: u32,
     spec: u32,
+    mark: EdgeMark,
     request: u32,
 }
 
@@ -51,6 +55,9 @@ struct UncRec {
     scope: Option<(Box<str>, Box<str>)>,
     effect: Effect,
     origin: Origin,
+    /// For a `generated_file` record with an assumption, which assumption it
+    /// is.
+    assumption: Option<ReadAssumption>,
     /// See [`Uncertainty::loading_file`].
     loading_file: Option<u32>,
 }
@@ -151,8 +158,10 @@ pub struct EdgeSpec {
     pub line: u32,
     /// Byte span.
     pub span: Option<Span>,
-    /// Specifier as written.
+    /// Specifier or display label without [`EdgeSpec::mark`]'s prefix.
     pub specifier: Option<String>,
+    /// Typed mark of the display label.
+    pub mark: EdgeMark,
     /// Original module request, when `specifier` is a human-readable label.
     pub request: Option<String>,
 }
@@ -168,6 +177,7 @@ impl EdgeSpec {
             line: 0,
             span: None,
             specifier: None,
+            mark: EdgeMark::None,
             request: None,
         }
     }
@@ -193,6 +203,12 @@ impl EdgeSpec {
     /// Sets the specifier.
     pub fn specifier(mut self, s: impl Into<String>) -> Self {
         self.specifier = Some(s.into());
+        self
+    }
+
+    /// Sets the typed mark of the display specifier.
+    pub fn mark(mut self, mark: EdgeMark) -> Self {
+        self.mark = mark;
         self
     }
 
@@ -359,6 +375,9 @@ impl GraphBuilder {
             edge.span,
             edge.specifier.as_deref(),
         );
+        if edge.mark != EdgeMark::None {
+            self.edge_mark(edge.mark);
+        }
         if let Some(req) = edge.request.as_deref() {
             self.edge_request(req);
         }
@@ -397,8 +416,17 @@ impl GraphBuilder {
             span_start: span.map_or(NONE, |s| s.start),
             span_end: span.map_or(NONE, |s| s.end),
             spec,
+            mark: EdgeMark::None,
             request: NONE,
         });
+        self
+    }
+
+    /// Sets [`Edge::mark`] on the edge most recently added to this builder.
+    pub fn edge_mark(&mut self, mark: EdgeMark) -> &mut Self {
+        if let Some(d) = self.e_detail.last_mut() {
+            d.mark = mark;
+        }
         self
     }
 
@@ -429,9 +457,18 @@ impl GraphBuilder {
                 scope: None,
                 effect: Effect::None,
                 origin: Origin::Unknown,
+                assumption: None,
                 loading_file: None,
             },
         ));
+        self
+    }
+
+    /// Sets the most recently recorded uncertainty's read assumption.
+    pub fn uncertainty_assumption(&mut self, assumption: ReadAssumption) -> &mut Self {
+        if let Some((_, u)) = self.uncs.last_mut() {
+            u.assumption = Some(assumption);
+        }
         self
     }
 
@@ -477,6 +514,7 @@ impl GraphBuilder {
                 scope: Some((normalize(dir).into(), pattern.into())),
                 effect: Effect::None,
                 origin: Origin::Unknown,
+                assumption: None,
                 loading_file: None,
             },
         ));
@@ -572,6 +610,7 @@ impl GraphBuilder {
                 span_start: NONE,
                 span_end: NONE,
                 spec: NONE,
+                mark: EdgeMark::None,
                 request: NONE,
             };
             m
@@ -696,6 +735,7 @@ impl GraphView for MemGraph {
                     line: d.line,
                     span: d.span(),
                     specifier: spec(d),
+                    mark: d.mark,
                     request: req(d),
                 });
         let unresolved = self.unresolved.get(n).iter().map(move |(attr, d)| Edge {
@@ -704,6 +744,7 @@ impl GraphView for MemGraph {
             line: d.line,
             span: d.span(),
             specifier: spec(d),
+            mark: d.mark,
             request: req(d),
         });
         resolved.chain(unresolved)
@@ -715,6 +756,7 @@ impl GraphView for MemGraph {
             line: u.line,
             span: u.span,
             detail: &u.detail,
+            assumption: u.assumption,
             scope: u
                 .scope
                 .as_ref()

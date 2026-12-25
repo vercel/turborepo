@@ -621,6 +621,7 @@ mod tests {
             line: 0,
             span: None,
             specifier: Some("vitest:resolve.alias foo -> bar -> packages/x/stub.ts"),
+            mark: turborepo_trace_graph::EdgeMark::None,
             request: Some("foo -> bar"),
         };
         assert_eq!(edge_request(&aliased), Request::Exact("foo -> bar"));
@@ -632,6 +633,7 @@ mod tests {
             line: 1,
             span: Some(turborepo_trace_graph::Span { start: 0, end: 20 }),
             specifier: Some("virtual:ns -> target"),
+            mark: turborepo_trace_graph::EdgeMark::None,
             request: None,
         };
         assert_eq!(

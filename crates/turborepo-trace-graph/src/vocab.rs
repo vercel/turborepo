@@ -12,7 +12,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
-pub use turborepo_trace_core::{Origin, Phase, RefKind, UncertaintyKind};
+pub use turborepo_trace_core::{EdgeMark, Origin, Phase, ReadAssumption, RefKind, UncertaintyKind};
 
 macro_rules! str_enum {
     (

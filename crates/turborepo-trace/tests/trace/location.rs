@@ -1033,13 +1033,13 @@ fn a_repository_whose_paths_leave_it_is_the_same_at_every_place() {
     for (target, said) in [
         (
             "docs/notes.txt",
-            "elsewhere /app/docs/notes.txt, an absolute path: it names docs/notes.txt if the \
-             repository is mounted at /app",
+            "/app/docs/notes.txt, an absolute path: it names docs/notes.txt if the repository is \
+             mounted at /app",
         ),
         (
             "data/abs.json",
-            "elsewhere /workspace/data/abs.json, an absolute path: it names data/abs.json if the \
-             repository is mounted at /workspace",
+            "/workspace/data/abs.json, an absolute path: it names data/abs.json if the repository \
+             is mounted at /workspace",
         ),
     ] {
         let (from, to) = (node("packages/a/src/abs.js"), node(target));
@@ -1048,6 +1048,7 @@ fn a_repository_whose_paths_leave_it_is_the_same_at_every_place() {
                 e["from"].as_u64() == Some(from)
                     && e["to"].as_u64() == Some(to)
                     && e["specifier"].as_str() == Some(said)
+                    && e["mark"].as_str() == Some("elsewhere")
             }),
             "no edge from packages/a/src/abs.js to {target}"
         );
@@ -1917,7 +1918,7 @@ fn a_computed_name_at_the_mount_point_and_a_read_below_a_temporary_directory() {
         details("src/tmp.test.js"),
         [format!(
             "generated_file /tmp/fixtures/x.json {}",
-            turborepo_trace_core::output::TEMP_READ_NOTE
+            turborepo_trace_core::ReadAssumption::Temp.note()
         )]
     );
     // A directory computed directly below the mount point: read as mounted at `/`
@@ -1927,9 +1928,26 @@ fn a_computed_name_at_the_mount_point_and_a_read_below_a_temporary_directory() {
         details("src/mid.test.js"),
         [format!(
             "generated_file /app/*/x.json {}",
-            turborepo_trace_core::output::MOUNT_READ_NOTE
+            turborepo_trace_core::ReadAssumption::Mount.note()
         )]
     );
+    let assumptions = |file: &str| -> Vec<String> {
+        let ix = export["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|f| f["path"] == file)
+            .unwrap() as u64;
+        export["uncertainties"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|u| u["file"].as_u64() == Some(ix))
+            .filter_map(|u| u["assumption"].as_str().map(str::to_owned))
+            .collect()
+    };
+    assert_eq!(assumptions("src/tmp.test.js"), ["temp"]);
+    assert_eq!(assumptions("src/mid.test.js"), ["mount"]);
     // By default: the directory the deeper path names, and nothing for the others
     // (their records are bounded by names, or ignored).
     assert_eq!(run(&[], None, "data/x.json"), ["src/deep.test.js"]);
@@ -1985,10 +2003,6 @@ fn a_computed_name_at_the_mount_point_and_a_read_below_a_temporary_directory() {
         ),
         "{explain}"
     );
-    assert_eq!(
-        turborepo_trace_graph::output::MOUNT_READ_NOTE,
-        turborepo_trace_core::output::MOUNT_READ_NOTE
-    );
     let explain = harness(
         place,
         &[
@@ -2008,10 +2022,6 @@ fn a_computed_name_at_the_mount_point_and_a_read_below_a_temporary_directory() {
              time (--strict does not assume it)"
         ),
         "{explain}"
-    );
-    assert_eq!(
-        turborepo_trace_graph::output::TEMP_READ_NOTE,
-        turborepo_trace_core::output::TEMP_READ_NOTE
     );
 }
 
@@ -2327,13 +2337,33 @@ fn a_config_that_computes_from_its_location_is_the_same_at_every_place() {
 }
 
 /// The graph store writes the reading of a path that leaves the repository into
-/// the specifier of its edges, and `--explain` finds it there: one text in both
-/// crates.
+/// the specifier of its edges, with the typed mark the query reads.
 #[test]
 fn the_store_and_the_query_agree_on_how_a_reading_is_marked() {
-    assert_eq!(
-        turborepo_trace_graph::output::ELSEWHERE_PREFIX,
-        turborepo_trace_core::output::ELSEWHERE_PREFIX
+    let lab = Lab::new("elsewhere-mark");
+    let place = &lab.places[0];
+    write(
+        &place.dir,
+        "package.json",
+        r#"{"name":"m","version":"1.0.0"}"#,
+    );
+    write(&place.dir, "data/x.json", "{}\n");
+    write(&place.dir, "app.js", "require('/app/data/x.json');\n");
+    harness(place, &["graph", "build"]);
+    let export: Value = serde_json::from_str(&harness(
+        place,
+        &["graph", "export", "--no-refresh", "--format", "json"],
+    ))
+    .unwrap();
+    let edges = export["edges"].as_array().unwrap();
+    assert!(
+        edges.iter().any(|e| {
+            e["specifier"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("/app/data/x.json, an absolute path"))
+                && e["mark"].as_str() == Some("elsewhere")
+        }),
+        "{edges:?}"
     );
 }
 

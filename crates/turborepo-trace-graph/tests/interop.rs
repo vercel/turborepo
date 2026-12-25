@@ -301,3 +301,34 @@ fn edge_request_survives_json_and_ndjson_round_trip() {
         .unwrap();
     assert_eq!(edge_line["request"], "foo -> bar");
 }
+
+/// The typed edge mark and read assumption survive JSON export and import.
+#[test]
+fn json_round_trip_keeps_typed_edge_mark_and_read_assumption() {
+    use turborepo_trace_graph::{EdgeMark, ReadAssumption, RefKind, UncertaintyKind};
+    let mut b = turborepo_trace_graph::MemGraph::builder();
+    let a = b.file("src/a.ts");
+    let c = b.file("src/c.ts");
+    b.add_edge(
+        a,
+        turborepo_trace_graph::EdgeSpec::new(Some(c), RefKind::Require)
+            .specifier("/app/data/x.json, an absolute path")
+            .mark(EdgeMark::Elsewhere),
+    );
+    b.uncertainty(
+        a,
+        UncertaintyKind::GeneratedFile,
+        1,
+        "/tmp/x is below a temporary directory",
+    )
+    .uncertainty_assumption(ReadAssumption::Temp);
+    let g = b.build().unwrap();
+    let json = g.to_json_string();
+    let reloaded = turborepo_trace_graph::MemGraph::from_json_str(&json).unwrap();
+    assert_eq!(reloaded.to_json_string(), json);
+    let e = reloaded.out_edges(a).next().unwrap();
+    assert_eq!(e.mark, EdgeMark::Elsewhere);
+    assert_eq!(e.specifier, Some("/app/data/x.json, an absolute path"));
+    let u = reloaded.uncertainties(a).next().unwrap();
+    assert_eq!(u.assumption, Some(ReadAssumption::Temp));
+}

@@ -312,6 +312,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
                         kind: u.kind,
                         line: u.line,
                         detail: u.detail.to_owned(),
+                        assumption: u.assumption,
                         scope,
                         disposition,
                     });

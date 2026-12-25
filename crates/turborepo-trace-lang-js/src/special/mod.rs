@@ -32,8 +32,8 @@
 //! optional dependencies, another package's directory), the loader packages,
 //! node-pre-gyp's `binary` config and Prisma's generated client.
 //!
-//! Every edge's spec starts with
-//! [`SPECIAL_CASE_PREFIX`](turborepo_trace_core::output::SPECIAL_CASE_PREFIX)
+//! Every edge is marked
+//! [`EdgeMark::SpecialCase`](turborepo_trace_core::EdgeMark::SpecialCase)
 //! so `--format summary` can list hits. Platform-dependent choices use
 //! [`Platform`] (the tracer's `--target`, default host) in Node names.
 
@@ -47,7 +47,7 @@ use turborepo_trace_core::{
     fs::normalize,
     resolve_path::{
         GlobOut,
-        assets::{keep_all, pattern_parts, special_spec as spec},
+        assets::{keep_all, pattern_parts},
         special::{self as shared, CaseConfig},
     },
 };
@@ -426,10 +426,10 @@ impl Special {
             }
             matched += found.matches.len();
             let truncated = found.truncated;
-            let mut e = ExtraEdge::new(
+            let mut e = ExtraEdge::special_case(
                 RefKind::NativeAddon,
                 found.into_target(cx),
-                spec(format!("{loader}: {g}")),
+                format!("{loader}: {g}"),
             );
             if truncated {
                 e = e.with_uncertainty(Uncertainty::new(
@@ -448,18 +448,18 @@ impl Special {
                 continue;
             }
             matched += g.matches.len();
-            out.push(ExtraEdge::new(
+            out.push(ExtraEdge::special_case(
                 RefKind::NativeAddon,
                 g.into_target(cx),
-                spec(format!("{loader}: optional package {name}")),
+                format!("{loader}: optional package {name}"),
             ));
         }
         if matched == 0 {
             out.push(
-                ExtraEdge::new(
+                ExtraEdge::special_case(
                     RefKind::NativeAddon,
                     Target::Unresolved,
-                    spec(format!("{loader}: native addon")),
+                    format!("{loader}: native addon"),
                 )
                 .with_uncertainty(Uncertainty::new(
                     UncertaintyKind::UnresolvedSpecifier,
@@ -657,10 +657,10 @@ impl Special {
             .filter(|n| n.starts_with("libquery_engine-") || n.starts_with("query_engine-"))
             .collect();
         let schema = cx.from_dir.join("schema.prisma");
-        out.push(ExtraEdge::new(
+        out.push(ExtraEdge::special_case(
             RefKind::Asset,
             Target::File(cx.intern(&schema)),
-            spec("prisma: schema.prisma"),
+            "prisma: schema.prisma",
         ));
         if engines.is_empty() {
             return;
@@ -686,10 +686,10 @@ impl Special {
             .collect();
         if wanted.is_empty() {
             out.push(
-                ExtraEdge::new(
+                ExtraEdge::special_case(
                     RefKind::NativeAddon,
                     Target::Unresolved,
-                    spec("prisma: query engine"),
+                    "prisma: query engine",
                 )
                 .with_uncertainty(Uncertainty::new(
                     UncertaintyKind::UnresolvedSpecifier,
@@ -706,10 +706,10 @@ impl Special {
             return;
         }
         for n in wanted {
-            out.push(ExtraEdge::new(
+            out.push(ExtraEdge::special_case(
                 RefKind::NativeAddon,
                 Target::File(cx.intern(&cx.from_dir.join(n))),
-                spec(format!("prisma: {n}")),
+                format!("prisma: {n}"),
             ));
         }
     }
