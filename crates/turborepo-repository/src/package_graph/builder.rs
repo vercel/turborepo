@@ -2178,7 +2178,7 @@ mod test {
     };
 
     use turbopath::AnchoredSystemPath;
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
 
     use super::*;
     use crate::{

@@ -14,7 +14,7 @@ use biome_deserialize::{
 use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
-use turborepo_errors::{Spanned, WithMetadata};
+use turborepo_spanned::{Spanned, WithMetadata};
 
 use super::additional_tools::{identifier, portable_path};
 use crate::error::Error;

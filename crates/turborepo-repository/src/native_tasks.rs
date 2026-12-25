@@ -7,7 +7,7 @@ use std::{
     ffi::OsString,
 };
 
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 
 use crate::{
     knowledge::RepositoryKnowledge,

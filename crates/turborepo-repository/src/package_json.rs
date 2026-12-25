@@ -4,7 +4,7 @@ use anyhow::Result;
 use miette::Diagnostic;
 use serde::Serialize;
 use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES, RelativeUnixPathBuf};
-use turborepo_errors::{ParseDiagnostic, Spanned};
+use turborepo_spanned::{ParseDiagnostic, Spanned};
 use turborepo_lockfiles::BerryResolutionMap;
 
 pub use crate::relationships::DependencyKind;

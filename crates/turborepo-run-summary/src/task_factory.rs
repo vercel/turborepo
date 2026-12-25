@@ -514,7 +514,7 @@ mod tests {
             },
             env: vec!["API_URL".to_string()],
             pass_through_env: Some(vec!["SECRET_TOKEN".to_string()]),
-            topological_dependencies: vec![turborepo_errors::Spanned::new(
+            topological_dependencies: vec![turborepo_spanned::Spanned::new(
                 turborepo_task_id::TaskName::from("build"),
             )],
             ..Default::default()
@@ -887,7 +887,7 @@ mod tests {
                 inclusions: vec!["api".into()],
                 ..Default::default()
             },
-            topological_dependencies: vec![turborepo_errors::Spanned::new(
+            topological_dependencies: vec![turborepo_spanned::Spanned::new(
                 turborepo_task_id::TaskName::from("build"),
             )],
             ..Default::default()

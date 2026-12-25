@@ -19,7 +19,7 @@ use miette::{NamedSource, SourceSpan};
 use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
-use turborepo_errors::{Spanned, WithMetadata};
+use turborepo_spanned::{Spanned, WithMetadata};
 
 use super::registries::{SetupRegistry, registry_package};
 use crate::error::Error;

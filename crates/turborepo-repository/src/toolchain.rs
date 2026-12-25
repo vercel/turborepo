@@ -52,7 +52,7 @@ use std::{
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_lockfiles::Lockfile;
 
 use crate::{

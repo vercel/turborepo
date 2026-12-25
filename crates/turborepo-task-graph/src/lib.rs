@@ -46,7 +46,7 @@ use petgraph::{
     visit::{DfsEvent, NodeIndexable, Reversed, depth_first_search},
 };
 use thiserror::Error;
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_repository::package_graph::PackageName;
 use turborepo_task_id::TaskId;
 use turborepo_types::{EngineInfo, TaskDefinition};

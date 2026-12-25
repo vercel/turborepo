@@ -2000,7 +2000,7 @@ mod origins_match_tests {
             package_jsons.insert(
                 root.join_components(&["packages", package, "package.json"]),
                 PackageJson {
-                    name: Some(turborepo_errors::Spanned::new(package.to_string())),
+                    name: Some(turborepo_spanned::Spanned::new(package.to_string())),
                     dependencies: (!deps.is_empty()).then(|| {
                         deps.into_iter()
                             .collect::<std::collections::BTreeMap<_, _>>()
@@ -2256,7 +2256,7 @@ mod origins_match_tests {
             .with_package_jsons(Some(HashMap::from([(
                 js_package_path,
                 PackageJson {
-                    name: Some(turborepo_errors::Spanned::new(js_name.to_string())),
+                    name: Some(turborepo_spanned::Spanned::new(js_name.to_string())),
                     ..Default::default()
                 },
             )])))

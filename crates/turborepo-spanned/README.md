@@ -1,4 +1,4 @@
-# turborepo-errors
+# turborepo-spanned
 
 ## Purpose
 
@@ -7,7 +7,7 @@ Diagnostic utilities for preserving source locations in error messages. Works wi
 ## Architecture
 
 ```
-turborepo-errors
+turborepo-spanned
     └── Spanned<T>
         ├── Value of type T
         ├── Source file path

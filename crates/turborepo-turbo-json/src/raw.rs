@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
-use turborepo_errors::{Spanned, WithMetadata};
+use turborepo_spanned::{Spanned, WithMetadata};
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
 use turborepo_task_id::TaskName;
 use turborepo_types::{EnvMode, ExperimentalCIConfig, OutputLogsMode, UIMode};

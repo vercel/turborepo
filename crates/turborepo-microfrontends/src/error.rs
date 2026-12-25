@@ -1,4 +1,4 @@
-use turborepo_errors::{MAX_PARSE_DIAGNOSTICS, ParseDiagnostic};
+use turborepo_spanned::{MAX_PARSE_DIAGNOSTICS, ParseDiagnostic};
 
 use crate::SUPPORTED_VERSIONS;
 

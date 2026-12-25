@@ -11,7 +11,7 @@ use std::{
 
 use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_fixed_map::FixedMap;
 use turborepo_repository::package_graph::PackageName;
 use turborepo_task_id::TaskName;

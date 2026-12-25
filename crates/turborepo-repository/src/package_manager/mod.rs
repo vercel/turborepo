@@ -24,7 +24,7 @@ use npm::NpmDetector;
 use regex::Regex;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPath};
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_lockfiles::Lockfile;
 use turborepo_package_manager::{EntryError, Family, Spec, parse_entry, parse_spec};
 

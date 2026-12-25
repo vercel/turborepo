@@ -123,7 +123,7 @@ fn colocated_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     let manifests = HashMap::from([(
         javascript,
         PackageJson {
-            name: Some(turborepo_errors::Spanned::new("@repo/lib".to_string())),
+            name: Some(turborepo_spanned::Spanned::new("@repo/lib".to_string())),
             ..PackageJson::default()
         },
     )]);

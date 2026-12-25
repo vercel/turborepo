@@ -8,7 +8,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use test_case::test_case;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_lockfiles::Lockfile;
 use turborepo_repository::{
     native_tasks::{

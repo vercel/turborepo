@@ -400,7 +400,7 @@ mod test {
     use std::collections::BTreeMap;
 
     use turbopath::AbsoluteSystemPath;
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
     use turborepo_repository::{
         bootstrap::Registry, discovery::WorkspaceData, package_graph::PackageGraph,
         package_json::PackageJson, package_manager::PackageManager,

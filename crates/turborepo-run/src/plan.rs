@@ -12,7 +12,7 @@ use std::{
 
 use turbopath::AbsoluteSystemPath;
 use turborepo_env::EnvironmentVariableMap;
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_repository::{
     bootstrap::{EcosystemDescriptor, Registry, ecosystem_descriptors},
     change_mapper::PackageInclusionReason,

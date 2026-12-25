@@ -13,7 +13,7 @@ use biome_deserialize_macros::Deserializable;
 use miette::{NamedSource, SourceSpan};
 use schemars::JsonSchema;
 use serde::Serialize;
-use turborepo_errors::{Spanned, WithMetadata};
+use turborepo_spanned::{Spanned, WithMetadata};
 
 use crate::error::Error;
 

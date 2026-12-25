@@ -3,7 +3,7 @@
 use biome_json_parser::JsonParserOptions;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
-use turborepo_errors::json::deserialize_from_json_str;
+use turborepo_spanned::json::deserialize_from_json_str;
 
 #[cfg(test)]
 use crate::bootstrap::javascript::JavaScriptBootstrap;

@@ -398,7 +398,7 @@ mod tests {
         for name in packages {
             let path = repo_root.join_components(&["packages", name, "package.json"]);
             let pkg = PackageJson {
-                name: Some(turborepo_errors::Spanned::new(name.to_string())),
+                name: Some(turborepo_spanned::Spanned::new(name.to_string())),
                 ..Default::default()
             };
             pkgs.insert(path, pkg);
@@ -1026,7 +1026,7 @@ mod tests {
     }
 
     async fn task_paths_run(root: &AbsoluteSystemPath) -> Arc<MockQueryRun> {
-        use turborepo_errors::Spanned;
+        use turborepo_spanned::Spanned;
         use turborepo_types::ExperimentalCIConfig;
 
         let packages = ["web", "api", "real"]
@@ -1217,10 +1217,10 @@ mod tests {
                 (
                     root.join_components(&["packages", name, "package.json"]),
                     PackageJson {
-                        name: Some(turborepo_errors::Spanned::new(name.to_string())),
+                        name: Some(turborepo_spanned::Spanned::new(name.to_string())),
                         scripts: std::collections::BTreeMap::from([(
                             "build".to_string(),
-                            turborepo_errors::Spanned::new("echo build".to_string()),
+                            turborepo_spanned::Spanned::new("echo build".to_string()),
                         )]),
                         ..Default::default()
                     },
@@ -1263,9 +1263,9 @@ mod tests {
         );
         let config = |tags: &[&str]| {
             let mut config = TurboJson::default();
-            config.tags = Some(turborepo_errors::Spanned::new(
+            config.tags = Some(turborepo_spanned::Spanned::new(
                 tags.iter()
-                    .map(|tag| turborepo_errors::Spanned::new(tag.to_string()))
+                    .map(|tag| turborepo_spanned::Spanned::new(tag.to_string()))
                     .collect(),
             ));
             config
@@ -1315,9 +1315,9 @@ mod tests {
         );
         let config = |tags: &[&str]| {
             let mut config = TurboJson::default();
-            config.tags = Some(turborepo_errors::Spanned::new(
+            config.tags = Some(turborepo_spanned::Spanned::new(
                 tags.iter()
-                    .map(|tag| turborepo_errors::Spanned::new(tag.to_string()))
+                    .map(|tag| turborepo_spanned::Spanned::new(tag.to_string()))
                     .collect(),
             ));
             config
@@ -1702,12 +1702,12 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let mut scripts = std::collections::BTreeMap::from([(
             "unused".to_string(),
-            turborepo_errors::Spanned::new("x".repeat(1024 * 1024)),
+            turborepo_spanned::Spanned::new("x".repeat(1024 * 1024)),
         )]);
         for index in 0..TASKS {
             scripts.insert(
                 format!("task{index:05}"),
-                turborepo_errors::Spanned::new("echo hi".to_string()),
+                turborepo_spanned::Spanned::new("echo hi".to_string()),
             );
         }
         let graph = PackageGraph::builder(root, PackageJson::default())
@@ -1715,7 +1715,7 @@ mod tests {
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["packages", "app", "package.json"]),
                 PackageJson {
-                    name: Some(turborepo_errors::Spanned::new("app".to_string())),
+                    name: Some(turborepo_spanned::Spanned::new("app".to_string())),
                     scripts,
                     ..Default::default()
                 },
@@ -1861,7 +1861,7 @@ mod tests {
             pkgs.insert(
                 path,
                 PackageJson {
-                    name: Some(turborepo_errors::Spanned::new(name.to_string())),
+                    name: Some(turborepo_spanned::Spanned::new(name.to_string())),
                     ..Default::default()
                 },
             );
@@ -3012,10 +3012,10 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let js_path = root.join_components(&["packages", "web", "package.json"]);
         let js = PackageJson {
-            name: Some(turborepo_errors::Spanned::new("web".into())),
+            name: Some(turborepo_spanned::Spanned::new("web".into())),
             scripts: [(
                 "lint".into(),
-                turborepo_errors::Spanned::new("eslint .".into()),
+                turborepo_spanned::Spanned::new("eslint .".into()),
             )]
             .into(),
             ..Default::default()

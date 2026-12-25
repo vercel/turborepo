@@ -6,7 +6,7 @@ use std::{collections::HashMap, sync::Arc};
 use serde_json::json;
 use tempfile::TempDir;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_repository::{
     native_tasks::{
         NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,

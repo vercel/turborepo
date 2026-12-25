@@ -1394,7 +1394,7 @@ mod tests {
 
     use serde_json::json;
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
     use turborepo_repository::{
         cargo, go,
         native_tasks::{

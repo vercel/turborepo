@@ -9,7 +9,7 @@ use serde::Deserialize;
 use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPathBuf, PathRelation};
 use turborepo_cache::AsyncCache;
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_gitignore::ensure_turbo_is_gitignored;
 use turborepo_repository::native_tasks::ScopeNativeTasks;
 use turborepo_run_cache::ConfigCache;
@@ -403,7 +403,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use tempfile::tempdir;
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
     use turborepo_repository::native_tasks::{ScopeNativeTasks, observation_from_scripts};
 
     use super::*;

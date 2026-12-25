@@ -3,7 +3,7 @@ use biome_json_parser::JsonParserOptions;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
 use turbopath::RelativeUnixPath;
-use turborepo_errors::{Spanned, json::deserialize_from_json_str};
+use turborepo_spanned::{Spanned, json::deserialize_from_json_str};
 use turborepo_turbo_json::{FutureFlags, RawTaskDefinition, TaskConfig, raw::RawTaskInput};
 use turborepo_types::{TaskDefinition, TaskInputs, TaskOutputs};
 

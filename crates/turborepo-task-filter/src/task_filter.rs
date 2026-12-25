@@ -705,7 +705,7 @@ mod tests {
             let path = repo_root.join_components(&["packages", name, "package.json"]);
             path.ensure_dir().unwrap();
             let pkg = PackageJson {
-                name: Some(turborepo_errors::Spanned::new(name.to_string())),
+                name: Some(turborepo_spanned::Spanned::new(name.to_string())),
                 ..Default::default()
             };
             pkgs.insert(path, pkg);
@@ -1039,7 +1039,7 @@ version = "0.1.0""#
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["js", "package.json"]),
                 PackageJson {
-                    name: Some(turborepo_errors::Spanned::new("app".to_string())),
+                    name: Some(turborepo_spanned::Spanned::new("app".to_string())),
                     ..Default::default()
                 },
             )])))
@@ -2670,7 +2670,7 @@ version = "0.1.0""#
     }
 
     fn def_with_siblings(siblings: &[&str]) -> TaskDefinition {
-        use turborepo_errors::Spanned;
+        use turborepo_spanned::Spanned;
         use turborepo_task_id::TaskName;
 
         TaskDefinition {

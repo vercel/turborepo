@@ -5,7 +5,7 @@ use std::{
 
 use miette::NamedSource;
 use tracing::info_span;
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_repository::package_graph::{PackageName, PackageNode};
 
 use crate::{

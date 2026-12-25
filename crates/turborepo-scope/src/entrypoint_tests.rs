@@ -4,7 +4,7 @@ use std::{
 };
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_repository::{
     change_mapper::PackageInclusionReason,
     discovery::{DiscoveryResponse, WorkspaceData},

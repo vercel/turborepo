@@ -10,7 +10,7 @@ use std::backtrace;
 
 use miette::{Diagnostic, NamedSource, SourceSpan};
 use thiserror::Error;
-use turborepo_errors::ParseDiagnostic;
+use turborepo_spanned::ParseDiagnostic;
 
 /// Error type for turbo.json parsing failures
 #[derive(Debug, Error, Diagnostic)]

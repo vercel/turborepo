@@ -6,7 +6,7 @@
 
 use camino::Utf8Path;
 use turbopath::RelativeUnixPath;
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_task_id::TaskName;
 use turborepo_unescape::UnescapedString;
 

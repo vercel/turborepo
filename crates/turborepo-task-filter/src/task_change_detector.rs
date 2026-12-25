@@ -326,7 +326,7 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
     use turborepo_repository::{
         change_mapper::ChangedResolutionFile,
         discovery::{DiscoveryResponse, WorkspaceData},

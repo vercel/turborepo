@@ -796,7 +796,7 @@ mod test {
     use tempfile::TempDir;
     use test_case::test_case;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPathBuf};
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
     use turborepo_repository::{
         change_mapper::{AllPackageChangeReason, PackageInclusionReason},
         package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
