@@ -1,10 +1,10 @@
 use turborepo_style::{BOLD, BOLD_GREEN, BOLD_RED, color};
 use turborepo_telemetry::{config::TelemetryConfig, events::command::CommandEventBuilder};
 
-use super::CommandBase;
+use super::ConfigCtx;
 use crate::cli::TelemetryCommand;
 
-fn log_status(config: TelemetryConfig, base: &CommandBase) {
+fn log_status(config: TelemetryConfig, base: &ConfigCtx) {
     let status = config.is_enabled();
     match status {
         true => {
@@ -30,7 +30,7 @@ fn log_status(config: TelemetryConfig, base: &CommandBase) {
     turborepo_stdio::stdoutln!("Learn more: https://turborepo.dev/docs/telemetry");
 }
 
-fn log_error(message: &str, error: &str, base: &CommandBase) {
+fn log_error(message: &str, error: &str, base: &ConfigCtx) {
     turborepo_stdio::stdoutln!(
         "{}: {}",
         color!(base.color_config, BOLD_RED, "{}", message),
@@ -40,7 +40,7 @@ fn log_error(message: &str, error: &str, base: &CommandBase) {
 
 pub fn configure(
     command: &Option<TelemetryCommand>,
-    base: &mut CommandBase,
+    base: &ConfigCtx,
     telemetry: CommandEventBuilder,
 ) {
     let config = TelemetryConfig::with_default_config_path();

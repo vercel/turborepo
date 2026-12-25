@@ -98,3 +98,29 @@ fn test_logout_can_skip_invalidation() {
         fs::read_to_string(turbo_config_path(config_dir.path())).expect("expected config file");
     assert_eq!(config, "{}");
 }
+
+#[test]
+fn test_logout_does_not_validate_run_options() {
+    let config_dir = tempfile::tempdir().unwrap();
+    mock_turbo_config(config_dir.path());
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let mut cmd = turbo_command(tempdir.path());
+    cmd.env("TURBO_CONFIG_DIR_PATH", config_dir.path())
+        .env("TURBO_CONCURRENCY", "invalid")
+        .args(["logout", "--invalidate=false"]);
+
+    let output = cmd.output().expect("failed to execute turbo");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("Logged out"),
+        "expected 'Logged out', got: {stdout}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+}

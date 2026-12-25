@@ -21,7 +21,7 @@ use turborepo_trace::{
 
 use crate::{
     cli::{self, Args, TraceAffectedArgs, TraceCommand, TraceWhyArgs},
-    commands::{CommandBase, exec},
+    commands::{RunCtx, exec},
 };
 
 /// The environment variable that enables `turbo trace`.
@@ -185,7 +185,7 @@ fn why_request(args: &TraceWhyArgs, scm_base: Option<&str>, scm_head: Option<&st
 /// Runs `turbo trace <command>` after the gate. With `affected --exit-code`
 /// every error becomes exit code 2 (turbo's `--exit-code` contract).
 pub async fn run(
-    base: CommandBase,
+    base: RunCtx,
     args: &Args,
     telemetry: CommandEventBuilder,
     command: Option<TraceCommand>,
@@ -207,7 +207,7 @@ pub async fn run(
 }
 
 async fn run_inner(
-    base: CommandBase,
+    base: RunCtx,
     args: &Args,
     telemetry: CommandEventBuilder,
     command: Option<TraceCommand>,
