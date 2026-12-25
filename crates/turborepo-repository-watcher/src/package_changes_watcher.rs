@@ -518,7 +518,7 @@ fn classify_changed_files(
     }
 }
 
-fn path_is_under_prefix(path: &AnchoredSystemPath, prefix: &str) -> bool {
+pub(crate) fn path_is_under_prefix(path: &AnchoredSystemPath, prefix: &str) -> bool {
     let path = path.to_unix();
     path.as_str() == prefix
         || path
@@ -740,6 +740,8 @@ impl Subscriber {
         };
 
         publish_watch_spec(&pkg_dep_graph, &self.watch_spec, &self.watch_spec_ready);
+        self.hash_watcher
+            .set_ignore_prefixes(pkg_dep_graph.active_watch_spec().ignore_prefixes);
 
         self.repository_discovery_tx.send_replace(Some(Arc::new(
             pkg_dep_graph.repository_discovery_snapshot(),
@@ -928,10 +930,11 @@ impl Subscriber {
         RescanDiff::Files(Box::new(trie))
     }
 
-    /// Reinitialize repo state and announce rediscovery before refreshing
-    /// baselines. Announcing first lets persistent writers stop before hashing,
-    /// while the new baselines are still installed before this subscriber
-    /// resumes processing ordinary events.
+    /// Reinitialize repo state, refresh hash baselines, then announce
+    /// rediscovery. Baselines are refreshed before the full rerun starts so
+    /// later ordinary events do not recover changes rediscovery already
+    /// acknowledged. Byproduct prefixes are excluded from the hash watcher so
+    /// persistent output writers do not delay the refresh.
     async fn rediscover_and_reinit(
         &self,
     ) -> Option<(RepoState, HashMap<PackageName, PackageHashBaseline>)> {
@@ -1325,7 +1328,7 @@ mod test {
         package_graph::{PackageGraph, PackageGraphBuilder, PackageName, PackageTaskContextKind},
         package_json::PackageJson,
         repository_loader::RepositoryLoader,
-        toolchain::WatchSpec,
+        toolchain::{ProbeEnv, WatchSpec},
     };
     use turborepo_scm::{GitHashes, SCM};
     use turborepo_turbo_json::FutureFlags;
@@ -3394,6 +3397,86 @@ mod test {
             }
             other => panic!("expected the root package to change, got {other:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rediscovery_is_not_blocked_by_ignored_byproduct_writes() {
+        let (_tmp, repo_root) = setup_git_repo();
+        write_cargo_workspace(&repo_root);
+        let turbo_json = repo_root.join_component("turbo.json");
+        turbo_json
+            .create_with_contents(
+                br#"{"futureFlags":{"experimentalCargoWorkspaces":true,"watchUsingTaskInputs":true},"tasks":{"build":{}}}"#,
+            )
+            .unwrap();
+        let progress = repo_root.join_components(&["target", "progress.log"]);
+        progress.ensure_dir().unwrap();
+        progress.create_with_contents(b"v1").unwrap();
+
+        let mut handle = create_test_watcher_with_graph_features(
+            &repo_root,
+            false,
+            false,
+            RepositoryLoader::new(&FutureFlags {
+                experimental_cargo_workspaces: true,
+                ..FutureFlags::default()
+            })
+            .with_probe_env(ProbeEnv::from_managed_overrides([(
+                "CARGO_TARGET_DIR".to_string(),
+                repo_root.join_component("target").to_string(),
+            )])),
+        );
+        let TestWatcherHandle {
+            watcher,
+            hash_events_tx,
+            file_events_tx,
+            ..
+        } = &mut handle;
+        let rx = &mut watcher.package_change_events_rx;
+        assert!(matches!(
+            recv_event(rx, Duration::from_secs(10)).await,
+            Some(PackageChangeEvent::Rediscover)
+        ));
+
+        // Keep the root package's hash debouncer busy with a byproduct write.
+        for _ in 0..6 {
+            hash_events_tx
+                .send(Ok(make_notify_event_from(&[&progress])))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        turbo_json
+            .create_with_contents(
+                br#"{"futureFlags":{"experimentalCargoWorkspaces":true,"watchUsingTaskInputs":true},"tasks":{"build":{},"lint":{}}}"#,
+            )
+            .unwrap();
+        file_events_tx
+            .send(Ok(make_notify_event_from(&[&turbo_json])))
+            .await
+            .unwrap();
+
+        let mut tries = 0;
+        let event = loop {
+            tokio::select! {
+                event = rx.recv() => break event.ok(),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                    tries += 1;
+                    if tries > 400
+                        || hash_events_tx
+                            .send(Ok(make_notify_event_from(&[&progress])))
+                            .await
+                            .is_err()
+                    {
+                        break None;
+                    }
+                }
+            }
+        };
+        assert!(
+            matches!(event, Some(PackageChangeEvent::Rediscover)),
+            "rediscovery must not wait for ignored byproduct writes: {event:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]
