@@ -144,12 +144,14 @@ struct ScannedToken {
     start: usize,
     end: usize,
     line_breaks: usize,
+    has_error: bool,
 }
 
 struct FormatScanner<'a> {
     scanner: Scanner<'a>,
     text: &'a str,
     last_end: usize,
+    failed: bool,
 }
 
 impl<'a> FormatScanner<'a> {
@@ -158,10 +160,14 @@ impl<'a> FormatScanner<'a> {
             scanner: Scanner::new(text),
             text,
             last_end: 0,
+            failed: false,
         }
     }
 
     fn next_token(&mut self, keep_lines: bool) -> ScannedToken {
+        if self.failed {
+            return self.eof(keep_lines);
+        }
         match self.scanner.scan() {
             Ok(Some(token)) => {
                 let start = self.scanner.token_start();
@@ -188,19 +194,50 @@ impl<'a> FormatScanner<'a> {
                     start,
                     end,
                     line_breaks,
+                    has_error: false,
                 }
             }
-            _ => {
+            Ok(None) => self.eof(keep_lines),
+            Err(_) => {
+                // The slice can end inside a multiline block comment. Report
+                // the comment as a token with an error, as the TypeScript
+                // scanner does, so formatting skips the truncated comment
+                // instead of deleting its opener.
+                let start = self.scanner.token_start();
                 let end = self.text.len();
-                let line_breaks = count_line_breaks(self.text, self.last_end, end, keep_lines);
+                let line_breaks = count_line_breaks(self.text, self.last_end, start, keep_lines);
                 self.last_end = end;
+                self.failed = true;
+                let kind = if self
+                    .text
+                    .get(start..)
+                    .is_some_and(|rest| rest.starts_with("/*"))
+                {
+                    FormatToken::BlockComment
+                } else {
+                    FormatToken::Unknown
+                };
                 ScannedToken {
-                    kind: FormatToken::Eof,
-                    start: end,
+                    kind,
+                    start,
                     end,
                     line_breaks,
+                    has_error: true,
                 }
             }
+        }
+    }
+
+    fn eof(&mut self, keep_lines: bool) -> ScannedToken {
+        let end = self.text.len();
+        let line_breaks = count_line_breaks(self.text, self.last_end, end, keep_lines);
+        self.last_end = end;
+        ScannedToken {
+            kind: FormatToken::Eof,
+            start: end,
+            end,
+            line_breaks,
+            has_error: false,
         }
     }
 }
@@ -280,12 +317,12 @@ fn format(
     };
 
     let mut scanner = FormatScanner::new(format_text);
-    let mut has_error = false;
     let mut edit_operations: Vec<TextEdit> = Vec::new();
     let mut indent_level: i32 = 0;
 
     let mut first = scanner.next_token(keep_lines);
     let mut number_line_breaks = first.line_breaks;
+    let mut has_error = first.has_error;
 
     if keep_lines && number_line_breaks > 0 {
         add_edit(
@@ -318,6 +355,7 @@ fn format(
         let mut first_token_end = first.end + format_text_start;
         let mut second = scanner.next_token(keep_lines);
         number_line_breaks = second.line_breaks;
+        has_error = second.has_error;
         let mut replace_content = String::new();
         let mut needs_line_break = false;
 
@@ -349,6 +387,7 @@ fn format(
             };
             second = scanner.next_token(keep_lines);
             number_line_breaks = second.line_breaks;
+            has_error = second.has_error;
         }
 
         if second.kind == FormatToken::CloseBrace {

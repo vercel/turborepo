@@ -86,4 +86,18 @@ describe("editTurboJson", () => {
     );
     assert.equal(text, `{ "tasks": [ }`);
   });
+  it("keeps multiline block comments and comments before commas", () => {
+    assert.equal(
+      editTurboJson(`{ "tasks": {} /* note\n more */ }`, [
+        { kind: "set", path: ["ui"], valueJson: '"tui"' }
+      ]),
+      `{\n "tasks": {},\n "ui": "tui" /* note\n more */ }`
+    );
+    assert.equal(
+      editTurboJson(`{"experimentalUI":true /* note */, "tasks":{}}`, [
+        { kind: "delete", path: ["experimentalUI"] }
+      ]),
+      `{ "tasks":{}}`
+    );
+  });
 });

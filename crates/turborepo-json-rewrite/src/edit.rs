@@ -497,11 +497,13 @@ fn first_line_break_outside_comments(text: &str) -> isize {
 fn comma_at(text: &str, offset: usize) -> Option<usize> {
     let slice = text.get(offset..)?;
     let mut scanner = Scanner::new(slice);
-    let token = scanner.scan().ok()??;
-    if !matches!(token, Token::Comma) {
-        return None;
+    loop {
+        match scanner.scan().ok()? {
+            Some(Token::CommentLine(_) | Token::CommentBlock(_)) => {}
+            Some(Token::Comma) => return Some(offset + scanner.token_start()),
+            _ => return None,
+        }
     }
-    Some(offset + scanner.token_start())
 }
 
 fn trailing_line_end(text: &str, offset: usize) -> usize {
@@ -1138,6 +1140,35 @@ setting explanation */ }"#
                 }]
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn preserves_a_multiline_block_comment_after_an_insert() {
+        assert_str_eq!(
+            set(
+                "{ \"tasks\": {} /* note\n more */ }",
+                vec![key("ui")],
+                "\"tui\""
+            ),
+            "{\n \"tasks\": {},\n \"ui\": \"tui\" /* note\n more */ }"
+        );
+    }
+
+    #[test]
+    fn delete_skips_comments_before_the_comma() {
+        assert_str_eq!(
+            delete(
+                r#"{"experimentalUI":true /* note */, "tasks":{}}"#,
+                vec![key("experimentalUI")]
+            ),
+            r#"{ "tasks":{}}"#
+        );
+        assert_str_eq!(
+            delete(
+                r#"{ "items": [1 /* one */, 2] }"#,
+                vec![key("items"), index(0)]
+            ),
+            r#"{ "items": [ 2] }"#
         );
     }
 }
