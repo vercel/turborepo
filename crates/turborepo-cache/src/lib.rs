@@ -168,19 +168,13 @@ pub struct CacheOpts {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteCacheOpts {
-    unused_team_id: Option<String>,
     signature: bool,
     enforce_signature_key_length: bool,
 }
 
 impl RemoteCacheOpts {
-    pub fn new(
-        unused_team_id: Option<String>,
-        signature: bool,
-        enforce_signature_key_length: bool,
-    ) -> Self {
+    pub fn new(signature: bool, enforce_signature_key_length: bool) -> Self {
         Self {
-            unused_team_id,
             signature,
             enforce_signature_key_length,
         }
