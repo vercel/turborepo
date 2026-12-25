@@ -3,7 +3,7 @@
 //! `turbo trace` reads `turbo.json` itself (`turborepo-trace-tasks`,
 //! `sources/turbo.rs`) to know which task's outputs a test may read. Its
 //! `dependsOn` and `outputs` must cover what turbo resolves for every task
-//! (`Engine::task_definition`, as `turbo run --dry=json` prints it under
+//! (`TaskGraph::task_definition`, as `turbo run --dry=json` prints it under
 //! `resolvedTaskDefinition`), on every integration fixture turbo can plan:
 //! equal where one definition of the root `turbo.json` applies, and a superset
 //! where a package `turbo.json` or a root `<package>#<task>` adds to it (the

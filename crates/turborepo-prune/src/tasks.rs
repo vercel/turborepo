@@ -2,8 +2,8 @@
 
 use std::{cell::RefCell, collections::HashSet};
 
-use turborepo_engine::{BuilderError, EngineBuilder, TurboJsonLoader as EngineTurboJsonLoader};
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PruneDependencyMode};
+use turborepo_task_graph::{BuilderError, EngineBuilder, TurboJsonLoader as EngineTurboJsonLoader};
 use turborepo_turbo_json::{TurboJson, TurboJsonLoader, TurboJsonReader};
 
 use super::{Error, PruneInput};
