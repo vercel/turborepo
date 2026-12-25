@@ -213,6 +213,73 @@ fn in_package_targets_still_narrow() {
 }
 
 #[test]
+fn workspace_path_entries_affect_consumers_and_explicit_readers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(
+        &root,
+        "crates/app/tests/manifest.rs",
+        "#[test] fn manifest() { assert!(!include_str!(\"../../../Cargo.toml\").is_empty()); }\n",
+    );
+    commit(&root, "base");
+    change(
+        &root,
+        "Cargo.toml",
+        "\n[workspace.dependencies]\nlib-a = { path = 'crates/lib-a' }\n",
+    );
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([(
+            "app".to_owned(),
+            CargoTests::Integration(["manifest".to_owned()].into())
+        )]))
+    );
+    write(
+        &root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = \
+         '2021'\n[dependencies]\nlib-a.workspace = true\n",
+    );
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([("app".to_owned(), CargoTests::Package)]))
+    );
+    change(&root, "Cargo.toml", "\n[profile.test]\nopt-level = 1\n");
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn adopting_a_workspace_dependency_can_enable_tests_in_an_unchanged_member() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n[features]\nextra = []\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() {}\n#[test] fn defaults() { assert!(!cfg!(feature = \"extra\")); }\n",
+    );
+    commit(&root, "base");
+    change(
+        &root,
+        "Cargo.toml",
+        "\n[workspace.dependencies]\nlib-a = { path = 'crates/lib-a' }\n",
+    );
+    write(
+        &root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\nlib-a = { \
+         workspace = true, features = ['extra'] }\n",
+    );
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
 fn an_example_does_not_disable_narrowing() {
     let (_tmp, root) = temp_repo();
     workspace(
