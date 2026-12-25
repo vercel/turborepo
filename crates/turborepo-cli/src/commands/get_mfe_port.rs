@@ -8,8 +8,12 @@ use turborepo_repository::{
     package_graph::PackageGraph,
     repository_loader::{LoadOptions, RepositoryLoader},
 };
+use turborepo_telemetry::events::command::CommandEventBuilder;
 
-use crate::commands::CommandBase;
+use crate::{
+    cli::{CliCommand, Error as CliError},
+    commands::RunCtx,
+};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -27,21 +31,29 @@ pub enum Error {
     PortResolution(#[from] PortResolutionError),
 }
 
-pub async fn run(base: &CommandBase) -> Result<(), Error> {
-    let port = get_port_for_current_package(base).await?;
+/// Prints the development port for the current package.
+pub(crate) struct GetMfePort;
 
-    // Output just the port number
-    turborepo_stdio::stdoutln!("{}", port);
+impl CliCommand for GetMfePort {
+    type Context = RunCtx;
+    const NAME: &'static str = "get-mfe-port";
 
-    Ok(())
+    async fn run(self, base: RunCtx, _event: CommandEventBuilder) -> Result<i32, CliError> {
+        let port = get_port_for_current_package(&base).await?;
+
+        // Output just the port number
+        turborepo_stdio::stdoutln!("{}", port);
+
+        Ok(0)
+    }
 }
 
-async fn get_port_for_current_package(base: &CommandBase) -> Result<u16, Error> {
+async fn get_port_for_current_package(base: &RunCtx) -> Result<u16, Error> {
     let cwd = AbsoluteSystemPathBuf::cwd()?;
     get_port_for_current_package_at(base, &cwd).await
 }
 
-async fn build_package_graph(base: &CommandBase) -> Result<PackageGraph, Error> {
+async fn build_package_graph(base: &RunCtx) -> Result<PackageGraph, Error> {
     let repo_root = &base.repo_root;
     let features = RepositoryLoader::new(&base.opts().future_flags);
     let observation = features.observe_root(repo_root)?;
@@ -57,7 +69,7 @@ async fn build_package_graph(base: &CommandBase) -> Result<PackageGraph, Error> 
 }
 
 fn load_microfrontends_configs(
-    base: &CommandBase,
+    base: &RunCtx,
     package_graph: &PackageGraph,
 ) -> Result<MicrofrontendsConfigs, Error> {
     MicrofrontendsConfigs::from_disk(&base.repo_root, package_graph)?
@@ -65,7 +77,7 @@ fn load_microfrontends_configs(
 }
 
 async fn get_port_for_current_package_at(
-    base: &CommandBase,
+    base: &RunCtx,
     cwd: &AbsoluteSystemPath,
 ) -> Result<u16, Error> {
     let package_graph = build_package_graph(base).await?;
@@ -82,7 +94,6 @@ async fn get_port_for_current_package_at(
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use turborepo_run::opts::{Ambient, Opts};
     use turborepo_style::ColorConfig;
 
     use super::*;
@@ -113,17 +124,19 @@ mod tests {
         repo_root
     }
 
-    fn create_command_base(repo_root: AbsoluteSystemPathBuf) -> CommandBase {
+    fn create_run_ctx(repo_root: AbsoluteSystemPathBuf) -> RunCtx {
         let config = TurborepoConfigBuilder::new(&repo_root).build().unwrap();
-        let opts = Opts::new(&repo_root, &Default::default(), config, Ambient::default()).unwrap();
 
-        CommandBase::from_opts(
-            opts,
+        RunCtx::from_config(
+            &crate::Args::default(),
             repo_root,
             "test-version",
             ColorConfig::new(false),
-            crate::Env::capture(),
+            &crate::Env::default(),
+            &config,
+            None,
         )
+        .unwrap()
     }
 
     #[tokio::test]
@@ -142,7 +155,7 @@ mod tests {
                 r#"{"version":"1","applications":{"web":{"development":{"local":3001}}}}"#,
             )
             .unwrap();
-        let base = create_command_base(repo_root);
+        let base = create_run_ctx(repo_root);
 
         assert_eq!(
             get_port_for_current_package_at(&base, &app_dir.join_component("src"))

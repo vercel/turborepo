@@ -25,8 +25,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-use crate::fsx;
+use turborepo_trace_core::fsx;
 
 /// Which bundler produced the build.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

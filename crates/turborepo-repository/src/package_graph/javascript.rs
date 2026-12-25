@@ -500,6 +500,7 @@ mod tests {
                 definition_path: root.join_components(&[name, "package.json"]),
                 toolchain: ToolchainId::JAVASCRIPT,
                 scope_kind: ScopeKind::Package,
+                task_contract: crate::task_contracts::ScopeTaskContract::javascript(),
             });
         RepositoryKnowledge::build(
             root,

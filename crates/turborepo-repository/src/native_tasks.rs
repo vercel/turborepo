@@ -685,6 +685,7 @@ mod tests {
                 definition_path: root.join_components(&["apps", "web", "package.json"]),
                 toolchain: ToolchainId::JAVASCRIPT,
                 scope_kind: ScopeKind::Package,
+                task_contract: crate::task_contracts::ScopeTaskContract::javascript(),
             }],
             &[WorkspaceRootObservation::new(
                 WorkspaceRoot::new("npm", root.clone()),

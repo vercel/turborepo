@@ -43,8 +43,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
-use turborepo_trace_core::{DirCache, UncertaintyKind};
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{DirCache, UncertaintyKind, fsx};
 
 use self::npm::Found;
 use crate::{
@@ -170,10 +169,11 @@ impl<K: std::hash::Hash + Eq, V: Clone> RecMemo<K, V> {
     }
 }
 
-/// Memo key: the dir cache's address and a path.
-type MemoKey = (usize, PathBuf);
+/// Memo key: the dir cache's address, a path, and a caller-supplied tag.
+type MemoKey = (usize, PathBuf, u128);
 
-/// Values computed once per dir cache (see [`link_cache`]) and path.
+/// Values computed once per dir cache (see [`link_cache`]) and path, for one
+/// tag.
 pub(crate) struct Memo<V> {
     map: Mutex<HashMap<MemoKey, (Weak<DirCache>, V)>>,
 }
@@ -185,11 +185,11 @@ impl<V: Clone> Memo<V> {
         }
     }
 
-    /// The memoized value for `key`, or `f()` (run under the lock). The flag
-    /// tells whether the value was memoized.
-    pub(crate) fn get_or(&self, key: &Path, f: impl FnOnce() -> V) -> (V, bool) {
+    /// The memoized value for `(key, tag)`, or `f()` (run under the lock). The
+    /// flag tells whether the value was memoized.
+    pub(crate) fn get_or(&self, key: &Path, tag: u128, f: impl FnOnce() -> V) -> (V, bool) {
         let (cache, _) = link_cache();
-        let k = (Arc::as_ptr(&cache) as usize, key.to_path_buf());
+        let k = (Arc::as_ptr(&cache) as usize, key.to_path_buf(), tag);
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((w, v)) = map.get(&k)
             && w.upgrade().is_some_and(|c| Arc::ptr_eq(&c, &cache))
@@ -219,7 +219,7 @@ fn scan_memo(file: &Path, pkg_dir: &Path) -> wrapper::Scan {
     }
     static M: OnceLock<Memo<wrapper::Scan>> = OnceLock::new();
     M.get_or_init(Memo::new)
-        .get_or(file, || wrapper::scan(file, pkg_dir))
+        .get_or(file, 0, || wrapper::scan(file, pkg_dir))
         .0
 }
 

@@ -130,29 +130,109 @@ pub trait QueryRun: Send + Sync + 'static {
     fn check_boundaries(&self, show_progress: bool) -> BoundariesFuture<'_>;
 }
 
-#[derive(Debug, Error)]
+/// Why the affected-package calculation could not finish.
+#[derive(Debug, Error, miette::Diagnostic)]
 pub enum AffectedPackagesError {
+    /// Package selection could not be resolved.
     #[error(transparent)]
-    Other(Box<dyn std::error::Error + Send + Sync>),
+    Selection(Box<turborepo_scope::ResolutionError>),
+    /// A filter named a package in an ecosystem whose workspace support is
+    /// disabled. `help` is that ecosystem's opt-in diagnostic.
+    #[error("No package found with name '{name}' in workspace")]
+    #[diagnostic(help("{help}"))]
+    PackageInDisabledEcosystem { name: String, help: String },
+    /// Source control change detection failed.
+    #[error(transparent)]
+    Scm(Box<turborepo_scm::Error>),
+    /// An engine task could not be matched against the changed files.
+    #[error(transparent)]
+    Affectedness(Box<turborepo_task_graph::AffectednessError>),
+}
+
+impl From<turborepo_scope::ResolutionError> for AffectedPackagesError {
+    fn from(error: turborepo_scope::ResolutionError) -> Self {
+        Self::Selection(Box::new(error))
+    }
+}
+
+impl From<turborepo_scm::Error> for AffectedPackagesError {
+    fn from(error: turborepo_scm::Error) -> Self {
+        Self::Scm(Box::new(error))
+    }
+}
+
+impl From<turborepo_task_graph::AffectednessError> for AffectedPackagesError {
+    fn from(error: turborepo_task_graph::AffectednessError) -> Self {
+        Self::Affectedness(Box::new(error))
+    }
+}
+
+/// Why a run's inputs or task hashes could not be calculated.
+#[derive(Debug, Error)]
+pub enum TaskHashError {
+    #[error(transparent)]
+    TaskHash(Box<turborepo_task_hash::Error>),
+    #[error(transparent)]
+    GlobalHash(Box<turborepo_task_hash::global_hash::Error>),
+    #[error(transparent)]
+    Env(Box<turborepo_env::Error>),
+    #[error("Task Graph is missing an entry for a task being hashed")]
+    MissingTaskGraphEntry,
+    #[error("File hash task did not complete")]
+    FileHashTaskIncomplete,
+    #[error("Internal dependency hash task did not complete")]
+    InternalDepsTaskIncomplete,
+    #[error("Global file hash task did not complete")]
+    GlobalFileHashTaskIncomplete,
+}
+
+impl From<turborepo_task_hash::Error> for TaskHashError {
+    fn from(error: turborepo_task_hash::Error) -> Self {
+        Self::TaskHash(Box::new(error))
+    }
+}
+
+impl From<turborepo_task_hash::global_hash::Error> for TaskHashError {
+    fn from(error: turborepo_task_hash::global_hash::Error) -> Self {
+        Self::GlobalHash(Box::new(error))
+    }
+}
+
+impl From<turborepo_env::Error> for TaskHashError {
+    fn from(error: turborepo_env::Error) -> Self {
+        Self::Env(Box::new(error))
+    }
 }
 
 #[derive(Error, Debug, miette::Diagnostic)]
 pub enum Error {
     #[error(transparent)]
-    Boundaries(Box<dyn std::error::Error + Send + Sync>),
+    Boundaries(Box<turborepo_boundaries::Error>),
     #[error("Failed to start GraphQL server.")]
     Server(#[from] io::Error),
     #[error(transparent)]
     Path(#[from] turbopath::PathError),
     #[error("Failed to calculate affected packages: {0}")]
+    #[diagnostic(transparent)]
     AffectedPackages(#[from] AffectedPackagesError),
     #[error("Failed to calculate task hashes: {0}")]
-    TaskHash(Box<dyn std::error::Error + Send + Sync>),
+    TaskHash(#[from] TaskHashError),
     #[error(transparent)]
     SignalListener(#[from] turborepo_signals::listeners::Error),
-    /// Opaque error from the query implementation crate.
-    #[error(transparent)]
-    Query(Box<dyn std::error::Error + Send + Sync>),
+    #[error("No signal handler.")]
+    NoSignalHandler,
+    #[error("File `{0}` not found.")]
+    FileNotFound(String),
+    #[error("File `{0}` is outside the repository root.")]
+    FileOutsideRepository(String),
+    #[error("Package not found: {0}")]
+    PackageNotFound(PackageName),
+    #[error("Failed to serialize result: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("Failed to parse file: {0}")]
+    Parse(String),
+    #[error("Failed to determine affected tasks.")]
+    AffectedTasks,
 }
 
 /// An error with source location information from a GraphQL query.
@@ -203,3 +283,103 @@ const _: () = {
     fn _assert_query_run_object_safe(_: &dyn QueryRun) {}
     fn _assert_query_server_object_safe(_: &dyn QueryServer) {}
 };
+
+#[cfg(test)]
+mod tests {
+    use miette::Diagnostic;
+    use turbopath::{AbsoluteSystemPathBuf, PathError};
+    use turborepo_repository::package_graph::PackageName;
+    use turborepo_scope::ResolutionError;
+    use turborepo_task_graph::AffectednessError;
+
+    use super::{AffectedPackagesError, Error, TaskHashError};
+
+    fn test_root() -> AbsoluteSystemPathBuf {
+        let root = if cfg!(windows) { "C:/repo" } else { "/repo" };
+        AbsoluteSystemPathBuf::new(root).expect("test path is absolute")
+    }
+
+    #[test]
+    fn affected_packages_errors_keep_their_display_text() {
+        let selection = Error::AffectedPackages(AffectedPackagesError::from(
+            ResolutionError::NoPackagesMatched,
+        ));
+        assert_eq!(
+            selection.to_string(),
+            "Failed to calculate affected packages: No packages matched the provided filter"
+        );
+
+        let scm = Error::AffectedPackages(AffectedPackagesError::from(
+            turborepo_scm::Error::InvalidGitRef("--all".to_string()),
+        ));
+        assert_eq!(
+            scm.to_string(),
+            "Failed to calculate affected packages: Invalid git ref `--all`: refs must not begin \
+             with `-`"
+        );
+
+        let affectedness = Error::AffectedPackages(AffectedPackagesError::from(
+            AffectednessError::UnknownTaskPackage(PackageName::from("missing")),
+        ));
+        assert_eq!(
+            affectedness.to_string(),
+            "Failed to calculate affected packages: engine task refers to unknown package missing"
+        );
+    }
+
+    #[test]
+    fn affected_packages_error_forwards_the_disabled_ecosystem_help() {
+        let error = Error::AffectedPackages(AffectedPackagesError::PackageInDisabledEcosystem {
+            name: "api".to_string(),
+            help: "enable experimentalGoWorkspaces".to_string(),
+        });
+
+        assert_eq!(
+            error.to_string(),
+            "Failed to calculate affected packages: No package found with name 'api' in workspace"
+        );
+        assert_eq!(
+            Diagnostic::help(&error)
+                .map(|help| help.to_string())
+                .as_deref(),
+            Some("enable experimentalGoWorkspaces")
+        );
+    }
+
+    #[test]
+    fn task_hash_errors_keep_their_display_text() {
+        let cycle = Error::TaskHash(TaskHashError::from(
+            turborepo_task_hash::Error::TaskGraphCycle,
+        ));
+        assert_eq!(
+            cycle.to_string(),
+            "Failed to calculate task hashes: The task graph contains a cycle."
+        );
+
+        let global = Error::TaskHash(TaskHashError::from(
+            turborepo_task_hash::global_hash::Error::Path(PathError::MalformedPath(
+                "bad".to_string(),
+            )),
+        ));
+        assert_eq!(
+            global.to_string(),
+            "Failed to calculate task hashes: path is malformed: bad"
+        );
+
+        let incomplete = Error::TaskHash(TaskHashError::MissingTaskGraphEntry);
+        assert_eq!(
+            incomplete.to_string(),
+            "Failed to calculate task hashes: Task Graph is missing an entry for a task being \
+             hashed"
+        );
+    }
+
+    #[test]
+    fn boundaries_errors_keep_their_display_text() {
+        let root = test_root();
+        let error = Error::Boundaries(Box::new(turborepo_boundaries::Error::FileNotFound(
+            root.clone(),
+        )));
+        assert_eq!(error.to_string(), format!("failed to read file: {root}"));
+    }
+}

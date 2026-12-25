@@ -21,7 +21,6 @@ path-clean = { workspace = true }
 # TODO: Make this a crate feature
 serde = { workspace = true }
 thiserror = { workspace = true }
-wax = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

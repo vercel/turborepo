@@ -52,6 +52,7 @@ use std::{
     path::Path,
 };
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_frameworks::inputs::{Alias, FrameworkInputs, ResolutionOverrides};
 use turborepo_trace_graph::{Cause, Change, ChangeKind, Engine, GraphView, NodeId, NodeSet};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
@@ -400,7 +401,7 @@ fn alias_edit(
     if inlines {
         return Err("the config may run dependencies through vite".to_owned());
     }
-    let head = fw.load(&abs);
+    let head = fw.load(&abs, &Fsx);
     // The same for every other config file the adapter read (a base config it
     // merges).
     let others = head
@@ -419,9 +420,9 @@ fn alias_edit(
             return Err("a config it loads may run dependencies through vite".to_owned());
         }
     }
-    let base = turborepo_trace_frameworks::fsx::with_contents(
+    let base = turborepo_trace_core::fsx::with_contents(
         vec![(abs.clone(), old.as_bytes().to_vec())],
-        || fw.load(&abs),
+        || fw.load(&abs, &Fsx),
     );
     Ok((base, head))
 }
@@ -523,7 +524,7 @@ pub fn effects(
         // was not looked at: it stays selected.
         let abs = root.join(&c.path);
         let (governed, merged): (Vec<NodeId>, Vec<NodeId>) = tests.iter().partition(|t| {
-            fw.config_for(&root.join(g.path(**t)))
+            fw.config_for(&root.join(g.path(**t)), &Fsx)
                 .is_some_and(|cf| cf == abs)
         });
         let (selected, files) = reaching(engine, &governed, &changed);

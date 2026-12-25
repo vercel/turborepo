@@ -2281,6 +2281,7 @@ mod tests {
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
         package_manager::JsPackageManager,
+        test_support::StaticPackageDiscovery,
     };
 
     fn go_available() -> bool {
@@ -5489,13 +5490,13 @@ mod tests {
         // collide with the unversioned JavaScript name.
         let javascript = root.join_components(&["packages", "js-pkg", "package.json"]);
         let lib_javascript = root.join_components(&["packages", "lib", "package.json"]);
-        let response = DiscoveryResponse {
+        let response = StaticPackageDiscovery::from(DiscoveryResponse {
             package_manager: JsPackageManager::npm(),
             workspaces: vec![
                 crate::discovery::WorkspaceData::new(javascript.clone(), None).unwrap(),
                 crate::discovery::WorkspaceData::new(lib_javascript.clone(), None).unwrap(),
             ],
-        };
+        });
         let manifests = HashMap::from([
             (
                 javascript.clone(),
@@ -5507,10 +5508,7 @@ mod tests {
             ),
         ]);
         let graph = PackageGraph::builder(&root, PackageJson::default())
-            .with_package_discovery(move || {
-                let response = response.clone();
-                async move { Ok(response) }
-            })
+            .with_package_discovery(response)
             .with_package_json_loader(move |path: &AbsoluteSystemPath| {
                 manifests.get(path).cloned().ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "missing fixture manifest")
@@ -5607,22 +5605,19 @@ mod tests {
             prune: None,
         };
         let javascript = root.join_components(&["packages", "js-pkg", "package.json"]);
-        let response = DiscoveryResponse {
+        let response = StaticPackageDiscovery::from(DiscoveryResponse {
             package_manager: JsPackageManager::npm(),
             workspaces: vec![
                 crate::discovery::WorkspaceData::new(javascript.clone(), None).unwrap(),
             ],
-        };
+        });
         let manifests = HashMap::from([(
             javascript.clone(),
             PackageJson::from_value(serde_json::json!({ "name": "js-pkg" })).unwrap(),
         )]);
 
         let graph = PackageGraph::builder(&root, PackageJson::default())
-            .with_package_discovery(move || {
-                let response = response.clone();
-                async move { Ok(response) }
-            })
+            .with_package_discovery(response)
             .with_package_json_loader(move |path: &AbsoluteSystemPath| {
                 manifests.get(path).cloned().ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "missing fixture manifest")

@@ -13,10 +13,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_frameworks::{
-    fsx,
-    iniconf::{IniValue, toml_table_limited},
-};
+use turborepo_trace_core::fsx;
+use turborepo_trace_frameworks::iniconf::{IniValue, toml_table_limited};
 
 use crate::{registry::RecognizeCx, spec::Command};
 

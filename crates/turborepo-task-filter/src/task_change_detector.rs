@@ -2,7 +2,7 @@
 //! `affectedUsingTaskInputs` future flag and `turbo watch` with
 //! `watchUsingTaskInputs`.
 //!
-//! The core matching logic lives in `turborepo_engine::affected` and is
+//! The core matching logic lives in `turborepo_task_graph::affected` and is
 //! shared with `turbo query { affectedTasks }`. This module adds the
 //! global-change fast path (root config files, global deps, root internal
 //! dependencies) before delegating to the shared function, and seeds the tasks
@@ -21,7 +21,7 @@ use turborepo_repository::{
 };
 use turborepo_task_id::TaskId;
 
-use crate::Engine;
+use crate::TaskGraph;
 
 /// Result of resolving which tasks are affected by file changes in watch mode
 /// with `watchUsingTaskInputs`.
@@ -33,7 +33,7 @@ pub struct WatchTaskFilterResult {
     pub directly_affected: HashSet<TaskId<'static>>,
     /// Tasks that would execute in watch mode, including dependents and
     /// cacheable dependencies. Persistent non-interruptible tasks are omitted.
-    /// Matches what `Engine::retain_watch_affected_tasks` keeps.
+    /// Matches what `TaskGraph::retain_watch_affected_tasks` keeps.
     pub execution_tasks: HashSet<TaskId<'static>>,
 }
 
@@ -43,7 +43,7 @@ pub struct WatchTaskFilterResult {
 /// Both `stop_impacted_tasks` and `RunBuilder` engine pruning must call this
 /// function so they stay aligned.
 pub fn resolve_watch_task_filter(
-    engine: &Engine,
+    engine: &TaskGraph,
     pkg_dep_graph: &PackageGraph,
     repo_root: &AbsoluteSystemPath,
     changed_files: &HashSet<AnchoredSystemPathBuf>,
@@ -128,7 +128,7 @@ pub fn filter_existing_changed_files(
     global_deps = global_deps.len(),
 ))]
 pub fn affected_task_ids(
-    engine: &Engine,
+    engine: &TaskGraph,
     pkg_dep_graph: &PackageGraph,
     changed_files: &HashSet<AnchoredSystemPathBuf>,
     global_deps: &[String],
@@ -164,7 +164,7 @@ pub fn affected_task_ids(
 /// typically from `ChangedFilesDetector::lockfile_contents`. It is only
 /// invoked when a resolution file is among the changed files.
 pub fn affected_task_ids_with_managed_setup(
-    engine: &Engine,
+    engine: &TaskGraph,
     pkg_dep_graph: &PackageGraph,
     changed_files: &turborepo_types::TaskInputChanges,
     global_deps: &[String],
@@ -183,7 +183,7 @@ pub fn affected_task_ids_with_managed_setup(
     }
 
     let mut affected: HashSet<TaskId<'static>> =
-        match turborepo_engine::match_tasks_against_changed_files(
+        match turborepo_task_graph::match_tasks_against_changed_files(
             engine,
             pkg_dep_graph,
             changed_files,
@@ -312,7 +312,7 @@ fn is_global_change(
         // A matcher compilation failure is conservative: select all tasks.
         if global_deps_matcher
             .as_ref()
-            .map_or(true, |matcher| matcher.is_match(file_str))
+            .map_or(true, |matcher| matcher.is_match(file))
         {
             return true;
         }
@@ -423,8 +423,8 @@ mod tests {
     fn make_engine(
         tasks: &[(TaskId<'static>, TaskDefinition)],
         edges: &[(TaskId<'static>, TaskId<'static>)],
-    ) -> Engine {
-        let mut engine: Engine<Building> = Engine::new();
+    ) -> TaskGraph {
+        let mut engine: TaskGraph<Building> = TaskGraph::new();
 
         for (task_id, def) in tasks {
             engine.get_index(task_id);

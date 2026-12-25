@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     registry::{Budget, Recognition, RecognizeCx, registry},
     shell,
@@ -35,7 +36,9 @@ fn recognize(script: &str) -> (Recognition, TaskSpec) {
     let dir = PathBuf::from(REPO);
     let env = BTreeMap::new();
     let cmd = shell::parse(script, &dir, &env).commands.remove(0);
+    let __ws_37 = turborepo_trace_tasks::sources::Workspace::from_roots(&dir, Vec::<String>::new());
     let cx = RecognizeCx {
+        workspace: &__ws_37,
         repo_root: &dir,
         package_root: &dir,
         env: &env,
@@ -43,6 +46,7 @@ fn recognize(script: &str) -> (Recognition, TaskSpec) {
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
+        fs: &Fsx,
     };
     let mut out = TaskSpec::default();
     let rep = registry().recognize(&cmd, &cx, &mut out);

@@ -18,8 +18,8 @@
 
 use std::{collections::HashSet, path::Path};
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::{Framework, FrameworkInputs, Target as FwTarget, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
+use turborepo_trace_frameworks::{Framework, FrameworkInputs, Target as FwTarget};
 
 use crate::{
     recognizers::{
@@ -241,7 +241,7 @@ impl Recognizer for Jest {
         };
         match config {
             Some(c) => {
-                let fi = turborepo_trace_frameworks::jest::Jest.load(&c);
+                let fi = turborepo_trace_frameworks::jest::Jest.load(&c, &Fsx);
                 if add_framework_inputs(&fi, out) {
                     Recognition::Full
                 } else {
@@ -340,7 +340,7 @@ impl Recognizer for Vitest {
         }
         match config {
             Some(c) => {
-                let fi = turborepo_trace_frameworks::vitest::Vitest.load(&c);
+                let fi = turborepo_trace_frameworks::vitest::Vitest.load(&c, &Fsx);
                 let complete = add_framework_inputs(&fi, out);
                 if let Some(d) = opt(&args, &["--dir"]) {
                     out.test_run("vitest", cmd.path(d));
@@ -536,7 +536,7 @@ impl Recognizer for Playwright {
         let mut complete = true;
         match &config {
             Some(c) => {
-                let fi = turborepo_trace_frameworks::playwright::Playwright.load(c);
+                let fi = turborepo_trace_frameworks::playwright::Playwright.load(c, &Fsx);
                 complete = add_framework_inputs(&fi, out);
             }
             None => {

@@ -1,0 +1,26 @@
+{
+  // Root schema comment
+  "$schema": "https://turborepo.dev/schema.json",
+  // Global env comment
+  "globalEnv": [
+    // Keep this note
+    "ROOT_*_ENV",
+    "!ROOT_ENV"
+  ],
+  "globalPassThroughEnv": ["ROOT_PASS*"],
+  "pipeline": {
+    // Build task comment
+    "build": {
+      "env": [
+        // Keep build note
+        "BUILD_*",
+        "PLAIN"
+      ],
+      "passThroughEnv": ["BUILD_PASS*"],
+      // Build outputs comment
+      "outputs": ["dist/**"]
+    },
+    "lint": {}
+  },
+  "ui": "tui"
+}

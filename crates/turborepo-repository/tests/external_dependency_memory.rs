@@ -14,11 +14,9 @@ use std::{
 use serde_json::json;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::{
-    discovery::{DiscoveryResponse, Error as DiscoveryError, PackageDiscovery},
-    external_resolution::ExternalPackageIdentity,
-    package_graph::PackageGraph,
-    package_json::PackageJson,
-    package_manager::JsPackageManager,
+    external_resolution::ExternalPackageIdentity, package_graph::PackageGraph,
+    package_json::PackageJson, package_manager::JsPackageManager,
+    test_support::StaticPackageDiscovery,
 };
 
 const WORKSPACES: usize = 500;
@@ -83,21 +81,6 @@ fn measure<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let value = work();
     let peak = PEAK.load(Ordering::Relaxed).saturating_sub(before);
     (value, peak)
-}
-
-struct NoDiscovery;
-
-impl PackageDiscovery for NoDiscovery {
-    async fn discover_packages(&self) -> Result<DiscoveryResponse, DiscoveryError> {
-        Ok(DiscoveryResponse {
-            package_manager: JsPackageManager::npm(),
-            workspaces: vec![],
-        })
-    }
-
-    async fn discover_packages_blocking(&self) -> Result<DiscoveryResponse, DiscoveryError> {
-        self.discover_packages().await
-    }
 }
 
 /// Resolves every `ext-<n>` the synthetic root package declares.
@@ -169,7 +152,7 @@ async fn wide_repository() -> PackageGraph {
         PackageJson::from_value(json!({ "name": "root", "dependencies": root_dependencies }))
             .unwrap(),
     )
-    .with_package_discovery(NoDiscovery)
+    .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
     .with_package_jsons(Some(package_jsons))
     .with_lockfile(Some(Box::new(WideLockfile)))
     .build()

@@ -39,8 +39,7 @@ use std::{
 };
 
 use serde_json::Value;
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::add_glob,
@@ -894,6 +893,8 @@ impl StepsCx<'_> {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_trace_core::Fsx;
+
     use super::*;
 
     #[test]
@@ -952,6 +953,7 @@ mod tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
+            fs: &Fsx,
         };
         let tasks = Workflows.discover(&cx);
         assert_eq!(tasks.len(), 40);

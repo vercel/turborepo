@@ -7,6 +7,8 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::{
     fmt::Write,
     path::{Path, PathBuf},
@@ -14,10 +16,7 @@ use std::{
 
 use turborepo_trace_tasks::{
     Options, TaskSet, discover,
-    sources::{
-        Workspace,
-        make::{self, parse},
-    },
+    sources::make::{self, parse},
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -63,7 +62,7 @@ fn render(set: &TaskSet, root: &Path) -> String {
 
 fn run(name: &str) -> (TaskSet, String) {
     let root = fixture(name);
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     let s = render(&set, &root);
     (set, s)

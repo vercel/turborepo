@@ -105,11 +105,13 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{
+    Fsx, UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 
 use crate::{
-    Framework, ModuleResolver, fsx,
-    fsx::PathFsx,
+    Framework, ModuleResolver,
     inputs::{
         EdgeKind, FrameworkInputs, FrameworkUncertainty, GlobalInputs, ImplicitEdge, InputRef,
         InputRole, MembershipSpec, Project, SnapshotPolicy, Target, TestDiscovery, TestInputs,
@@ -1289,11 +1291,11 @@ impl Framework for NodeTest {
         CONFIG_NAMES
     }
 
-    fn is_config_file(&self, path: &Path) -> bool {
+    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
         path.file_name().is_some_and(|n| n == "package.json") && !manifest_runs(path).is_empty()
     }
 
-    fn discover(&self, root: &Path) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         fsx::walk_files_matching(root, "**/package.json", &mut |p| {
             if !manifest_runs(p).is_empty() {
@@ -1304,11 +1306,11 @@ impl Framework for NodeTest {
         out
     }
 
-    fn config_for(&self, test: &Path) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
         manifest_above(test.parent()?)
     }
 
-    fn load(&self, config: &Path) -> FrameworkInputs {
+    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
         let dir = config.parent().unwrap_or(Path::new("/"));
         let projects = governing_runs(dir)
             .iter()
@@ -1328,6 +1330,7 @@ impl Framework for NodeTest {
         test: &Path,
         src: &[u8],
         _resolver: &dyn ModuleResolver,
+        _fs: &Fsx,
     ) -> TestInputs {
         let mut out = TestInputs {
             test: test.to_path_buf(),
@@ -1902,17 +1905,33 @@ mod tests {
             ..Project::default()
         };
         let resolver = crate::SimpleResolver::default();
-        let plain_in =
-            NodeTest.test_inputs(&project, &plain, &std::fs::read(&plain).unwrap(), &resolver);
+        let plain_in = NodeTest.test_inputs(
+            &project,
+            &plain,
+            &std::fs::read(&plain).unwrap(),
+            &resolver,
+            &Fsx,
+        );
         assert!(
             plain_in.uncertainties.is_empty(),
             "{:?}",
             plain_in.uncertainties
         );
-        let local_in =
-            NodeTest.test_inputs(&project, &local, &std::fs::read(&local).unwrap(), &resolver);
+        let local_in = NodeTest.test_inputs(
+            &project,
+            &local,
+            &std::fs::read(&local).unwrap(),
+            &resolver,
+            &Fsx,
+        );
         assert!(!local_in.uncertainties.is_empty(), "{local_in:?}");
-        let via_in = NodeTest.test_inputs(&project, &via, &std::fs::read(&via).unwrap(), &resolver);
+        let via_in = NodeTest.test_inputs(
+            &project,
+            &via,
+            &std::fs::read(&via).unwrap(),
+            &resolver,
+            &Fsx,
+        );
         assert!(!via_in.uncertainties.is_empty(), "{via_in:?}");
         std::fs::remove_dir_all(&dir).expect("removed");
     }

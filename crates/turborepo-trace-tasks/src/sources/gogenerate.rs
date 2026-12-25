@@ -17,8 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use crate::{
     recognizers::codegen::golang::{
@@ -169,6 +168,8 @@ fn walk(cx: &SourceCx<'_>, root: &Path, out: &mut Vec<PathBuf>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_trace_core::Fsx;
+
     use super::*;
     use crate::{
         recognizers::codegen::golang::MAX_GENERATE_BYTES,
@@ -200,6 +201,7 @@ mod tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
+            fs: &Fsx,
         };
         let tasks = GoGenerateSource.discover(&cx);
         let lines: usize = tasks

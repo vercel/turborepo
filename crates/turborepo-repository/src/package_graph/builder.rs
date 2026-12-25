@@ -38,7 +38,7 @@ use crate::{
     },
 };
 
-pub struct PackageGraphBuilder<'a, T> {
+pub struct PackageGraphBuilder<'a> {
     repo_root: &'a AbsoluteSystemPath,
     /// The calling invocation's parsed repository files, shared by discovery,
     /// lockfile reading, and dependency splitting.
@@ -53,7 +53,7 @@ pub struct PackageGraphBuilder<'a, T> {
     package_json_loader: Option<Arc<dyn PackageJsonLoader>>,
     lockfile: Option<Arc<dyn Lockfile>>,
     load_lockfile: bool,
-    package_discovery: T,
+    package_discovery: PackageDiscoveryStrategy,
     package_manager: Option<JsPackageManager>,
     resolved_javascript: Option<ResolvedJavaScript>,
     /// Toolchains registered in addition to JavaScript (e.g. Cargo when
@@ -70,6 +70,31 @@ pub struct PackageGraphBuilder<'a, T> {
     prefetch_contributors: bool,
     /// Managed-tool overrides passed to each contributor's toolchain probes.
     probe_env: ProbeEnv,
+}
+
+enum PackageDiscoveryStrategy {
+    Local(Box<LocalPackageDiscoveryBuilder>),
+    Supplied(Box<dyn PackageDiscovery + Send + Sync>),
+}
+
+impl PackageDiscoveryStrategy {
+    fn with_resolved_javascript(self, resolved: Option<ResolvedJavaScript>) -> Self {
+        match self {
+            Self::Local(builder) => {
+                Self::Local(Box::new((*builder).with_resolved_javascript(resolved)))
+            }
+            Self::Supplied(discovery) => Self::Supplied(discovery),
+        }
+    }
+
+    fn build(
+        self,
+    ) -> Result<Box<dyn PackageDiscovery + Send + Sync>, crate::package_manager::Error> {
+        match self {
+            Self::Local(builder) => Ok(Box::new((*builder).build()?)),
+            Self::Supplied(discovery) => Ok(discovery),
+        }
+    }
 }
 
 #[derive(Debug, Diagnostic, thiserror::Error)]
@@ -237,7 +262,7 @@ impl From<crate::knowledge::Error> for Error {
     }
 }
 
-impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
+impl<'a> PackageGraphBuilder<'a> {
     pub fn new(repo_root: &'a AbsoluteSystemPath, root_package_json: PackageJson) -> Self {
         Self::new_optional(repo_root, Some(root_package_json))
     }
@@ -260,7 +285,7 @@ impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
         package_discovery.with_turbo_json_discovery(false);
 
         Self {
-            package_discovery,
+            package_discovery: PackageDiscoveryStrategy::Local(Box::new(package_discovery)),
             repo_root,
             repo_files: RepoFiles::new(),
             root_package_json,
@@ -281,15 +306,17 @@ impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
     }
 
     pub fn with_allow_no_package_manager(mut self, allow_no_package_manager: bool) -> Self {
-        self.package_discovery
-            .with_allow_no_package_manager(allow_no_package_manager);
+        if let PackageDiscoveryStrategy::Local(builder) = &mut self.package_discovery {
+            builder.with_allow_no_package_manager(allow_no_package_manager);
+        }
         self
     }
 
     pub fn with_package_manager(mut self, package_manager: JsPackageManager) -> Self {
-        self.package_manager = Some(package_manager);
-        self.package_discovery
-            .with_package_manager(Some(package_manager));
+        self.package_manager = Some(package_manager.clone());
+        if let PackageDiscoveryStrategy::Local(builder) = &mut self.package_discovery {
+            builder.with_package_manager(Some(package_manager));
+        }
         self
     }
 
@@ -297,12 +324,14 @@ impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
     /// and with workspace discovery.
     pub fn with_repo_files(mut self, repo_files: RepoFiles) -> Self {
         self.repo_files = repo_files.clone();
-        self.package_discovery.with_repo_files(repo_files);
+        if let PackageDiscoveryStrategy::Local(builder) = &mut self.package_discovery {
+            builder.with_repo_files(repo_files);
+        }
         self
     }
 }
 
-impl<'a, P> PackageGraphBuilder<'a, P> {
+impl<'a> PackageGraphBuilder<'a> {
     /// Use the workspace resolution already performed for this repository
     /// instead of resolving its package manager and workspace configuration
     /// again.
@@ -450,38 +479,16 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
     /// Set the package discovery strategy to use. Note that whatever strategy
     /// selected here will be wrapped in a `CachingPackageDiscovery` to
     /// prevent unnecessary work during building.
-    pub fn with_package_discovery<P2: PackageDiscoveryBuilder>(
-        self,
-        discovery: P2,
-    ) -> PackageGraphBuilder<'a, P2> {
-        PackageGraphBuilder {
-            repo_root: self.repo_root,
-            repo_files: self.repo_files,
-            root_package_json: self.root_package_json,
-            is_single_package: self.is_single_package,
-            package_jsons: self.package_jsons,
-            package_json_loader: self.package_json_loader,
-            lockfile: self.lockfile,
-            load_lockfile: self.load_lockfile,
-            package_discovery: discovery,
-            package_manager: self.package_manager,
-            resolved_javascript: self.resolved_javascript,
-            extra_contributors: self.extra_contributors,
-            extra_resolution_diffs: self.extra_resolution_diffs,
-            bootstrap_registries: self.bootstrap_registries,
-            bootstrap_plans: self.bootstrap_plans,
-            prefetch_contributors: self.prefetch_contributors,
-            probe_env: self.probe_env,
-        }
+    pub fn with_package_discovery(
+        mut self,
+        discovery: impl PackageDiscovery + Send + Sync + 'static,
+    ) -> Self {
+        self.package_discovery = PackageDiscoveryStrategy::Supplied(Box::new(discovery));
+        self
     }
 }
 
-impl<T> PackageGraphBuilder<'_, T>
-where
-    T: PackageDiscoveryBuilder,
-    T::Output: Send + Sync + 'static,
-    T::Error: Into<crate::package_manager::Error>,
-{
+impl PackageGraphBuilder<'_> {
     /// Build the `PackageGraph`.
     #[tracing::instrument(skip(self))]
     pub async fn build(mut self) -> Result<PackageGraph, Error> {
@@ -537,9 +544,7 @@ where
     /// loading requests and yields immutable completed graphs that own no
     /// toolchains.
     #[tracing::instrument(skip(self))]
-    pub async fn build_lazy(
-        mut self,
-    ) -> Result<LazyPackageGraph<CachingPackageDiscovery<T::Output>>, Error> {
+    pub async fn build_lazy(mut self) -> Result<LazyPackageGraph, Error> {
         self.register_bootstrap_contributors()?;
         self.is_single_package &= self.extra_contributors.is_empty();
         if self.is_single_package {
@@ -683,12 +688,12 @@ where
 /// The plan is construction-scoped: [`LazyPackageGraph::into_parts`] splits
 /// them, [`LazyPlan::load`] fulfills loading requests, and every completed
 /// [`PackageGraph`] is immutable and retains no contributor.
-pub struct LazyPackageGraph<P> {
+pub struct LazyPackageGraph {
     graph: Arc<PackageGraph>,
-    plan: LazyPlan<P>,
+    plan: LazyPlan,
 }
 
-impl<P> LazyPackageGraph<P> {
+impl LazyPackageGraph {
     /// The inventory graph: JavaScript is authoritative; every other
     /// contributor's scopes are inventory-only (no tasks, edges, or
     /// contracts). Package-level identity and directory queries are exact;
@@ -702,7 +707,7 @@ impl<P> LazyPackageGraph<P> {
     ///
     /// The graph is returned as a uniquely owned `Arc` so callers such as
     /// `--parallel` may mutate it before loading.
-    pub fn into_parts(self) -> (Arc<PackageGraph>, LazyPlan<P>) {
+    pub fn into_parts(self) -> (Arc<PackageGraph>, LazyPlan) {
         (self.graph, self.plan)
     }
 }
@@ -781,14 +786,14 @@ impl ContributorObservation {
 /// authoritative loading. Contributors are held only here; completed graphs
 /// own none, so a shared graph snapshot never retains live toolchains at
 /// runtime.
-pub struct LazyPlan<P> {
+pub struct LazyPlan {
     repo_root: AbsoluteSystemPathBuf,
     repo_files: RepoFiles,
     root_package_json: Option<PackageJson>,
     load_lockfile: bool,
     package_manager: Option<JsPackageManager>,
     resolved_javascript: Option<ResolvedJavaScript>,
-    javascript: Option<Arc<JavaScriptContributor<P>>>,
+    javascript: Option<Arc<JavaScriptContributor>>,
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     extra_resolution_diffs: Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>>,
     /// One observation per contributor, JavaScript first when present.
@@ -797,7 +802,7 @@ pub struct LazyPlan<P> {
     observations: Vec<(ToolchainId, ContributorObservation)>,
 }
 
-impl<P> LazyPlan<P> {
+impl LazyPlan {
     /// Read manifest-only dependency inputs without promoting any owner to
     /// authoritative discovery or retaining contributors in the result.
     pub async fn static_affectedness(
@@ -855,7 +860,7 @@ impl<P> LazyPlan<P> {
     }
 }
 
-impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
+impl LazyPlan {
     /// The toolchains whose observations are authoritative for the current
     /// generation. JavaScript is present whenever the repository has a
     /// JavaScript project; inventory-only contributors are absent until
@@ -941,7 +946,7 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
     }
 }
 
-struct BuildState<'a, S, T> {
+struct BuildState<'a, S> {
     repo_root: &'a AbsoluteSystemPath,
     repo_files: RepoFiles,
     single: bool,
@@ -968,7 +973,7 @@ struct BuildState<'a, S, T> {
     /// lockfile serve dependency splitting and the changed-lockfile comparison
     /// — documented debt, see `crate::toolchain` module docs. Absent for a
     /// pure Cargo workspace, where there is no JavaScript project.
-    javascript: Option<Arc<JavaScriptContributor<T>>>,
+    javascript: Option<Arc<JavaScriptContributor>>,
     /// Additional package contributors. JavaScript is kept typed above so
     /// pre-parsed manifest input cannot be routed through an open ID.
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
@@ -998,7 +1003,6 @@ struct PackageGraphAssembler {
 
 struct PackageGraphAssembly {
     workspace_graph: Graph<PackageNode, DependencyKind>,
-    root_node_index: NodeIndex,
     root_workspace_index: NodeIndex,
     node_lookup: HashMap<PackageNode, NodeIndex>,
 }
@@ -1118,7 +1122,6 @@ impl PackageGraphAssembler {
     fn finish(self) -> PackageGraphAssembly {
         PackageGraphAssembly {
             workspace_graph: self.workspace_graph,
-            root_node_index: self.root_node_index,
             root_workspace_index: self.root_workspace_index,
             node_lookup: self.node_lookup,
         }
@@ -1134,16 +1137,10 @@ enum ResolvedWorkspaces {}
 // Allows us to collect all transitive deps
 enum ResolvedLockfile {}
 
-impl<'a, T> BuildState<'a, ResolvedPackageManager, T>
-where
-    T: PackageDiscoveryBuilder,
-    T::Output: Send + Sync + 'static,
-    T::Error: Into<crate::package_manager::Error>,
-{
+impl<'a> BuildState<'a, ResolvedPackageManager> {
     fn new(
-        builder: PackageGraphBuilder<'a, T>,
-    ) -> Result<BuildState<'a, ResolvedPackageManager, CachingPackageDiscovery<T::Output>>, Error>
-    {
+        builder: PackageGraphBuilder<'a>,
+    ) -> Result<BuildState<'a, ResolvedPackageManager>, Error> {
         let PackageGraphBuilder {
             repo_root,
             repo_files,
@@ -1216,8 +1213,8 @@ where
 /// The typed JavaScript contributor (when a root `package.json` exists) plus
 /// the additional registered contributors, as produced by
 /// [`build_contributors`].
-type ContributorPair<D> = (
-    Option<Arc<JavaScriptContributor<CachingPackageDiscovery<D>>>>,
+type ContributorPair = (
+    Option<Arc<JavaScriptContributor>>,
     Vec<Arc<dyn RepositoryContributor>>,
 );
 
@@ -1225,10 +1222,10 @@ type ContributorPair<D> = (
 /// exists) plus the additional contributors, rejecting duplicate toolchain
 /// ids. Shared by eager construction and lazy (re)computation.
 #[expect(clippy::too_many_arguments)]
-fn build_contributors<T>(
+fn build_contributors(
     repo_root: &AbsoluteSystemPath,
     root_package_json: &Option<PackageJson>,
-    package_discovery: T,
+    package_discovery: PackageDiscoveryStrategy,
     package_manager: Option<JsPackageManager>,
     resolved_javascript: Option<ResolvedJavaScript>,
     package_json_loader: Option<Arc<dyn PackageJsonLoader>>,
@@ -1236,12 +1233,7 @@ fn build_contributors<T>(
     repo_files: RepoFiles,
     load_lockfile: bool,
     lockfile: Option<Arc<dyn Lockfile>>,
-) -> Result<ContributorPair<T::Output>, Error>
-where
-    T: PackageDiscoveryBuilder,
-    T::Output: Send + Sync + 'static,
-    T::Error: Into<crate::package_manager::Error>,
-{
+) -> Result<ContributorPair, Error> {
     // Pure Cargo workspace: with no root package.json there is no JavaScript
     // project, so the typed JavaScript contributor is neither constructed nor
     // queried for a package manager. The graph is built entirely from the
@@ -1250,7 +1242,7 @@ where
         None
     } else {
         let mut contributor = JavaScriptContributor::new(
-            CachingPackageDiscovery::new(package_discovery.build().map_err(Into::into)?),
+            CachingPackageDiscovery::from_boxed(package_discovery.build()?),
             repo_root.to_owned(),
             package_manager,
             root_package_json.clone(),
@@ -1279,7 +1271,7 @@ where
     Ok((javascript, additional_contributors))
 }
 
-impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManager, T> {
+impl<'a> BuildState<'a, ResolvedPackageManager> {
     /// Workspace manifests for the JavaScript scopes in `knowledge`, keyed by
     /// graph identity.
     ///
@@ -1320,7 +1312,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
         } = package.into_parts();
         // Producer-resolved external identities are contributed to the
         // resolution generation separately.
-        let task_contract =
+        let mut task_contract =
             task_contract.unwrap_or_else(crate::task_contracts::ScopeTaskContract::empty);
         if let Some(contract_toolchain) = task_contract.toolchain()
             && contract_toolchain != &toolchain
@@ -1329,12 +1321,15 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                 "scope task contract belongs to {contract_toolchain}, not {toolchain}"
             )));
         }
+        if matches!(scope_kind, DiscoveredScopeKind::Aggregate) {
+            task_contract = task_contract.without_package_json_scope();
+        }
         let native_task_observation =
             name.clone()
                 .map(|identity| crate::native_tasks::NativeTaskObservation {
                     scope: identity,
                     tasks: native_tasks.unwrap_or_default(),
-                    task_contract,
+                    task_contract: task_contract.clone(),
                 });
         let observation = PackageScopeObservation {
             identity: name.clone(),
@@ -1345,6 +1340,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                 DiscoveredScopeKind::Package => ScopeKind::Package,
                 DiscoveredScopeKind::Aggregate => ScopeKind::Aggregate,
             },
+            task_contract,
         };
         let native_relationships = name.clone().map(|name| (name, native_relationships));
         if name.is_none() {
@@ -1362,7 +1358,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
 
     // need our own type
     #[tracing::instrument(skip(self))]
-    async fn parse_package_jsons(mut self) -> Result<BuildState<'a, ResolvedWorkspaces, T>, Error> {
+    async fn parse_package_jsons(mut self) -> Result<BuildState<'a, ResolvedWorkspaces>, Error> {
         let mut discovered: Vec<(ToolchainId, DiscoveredPackage)> = Vec::new();
         let mut workspace_roots = Vec::new();
         // Scope observations contributed by inventory-only observations. They
@@ -1443,15 +1439,25 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                             self.unloaded_scopes
                                 .insert(PackageName::Other(name), id.clone());
                         }
+                        let scope_kind = scope.scope_kind();
+                        let task_contract = if matches!(scope_kind, DiscoveredScopeKind::Package)
+                            && scope.is_package_json_scope()
+                        {
+                            crate::task_contracts::ScopeTaskContract::empty()
+                                .with_package_json_scope()
+                        } else {
+                            crate::task_contracts::ScopeTaskContract::empty()
+                        };
                         let observation = PackageScopeObservation {
                             identity,
                             name_source: None,
                             definition_path: scope.manifest_path().to_owned(),
                             toolchain: id.clone(),
-                            scope_kind: match scope.scope_kind() {
+                            scope_kind: match scope_kind {
                                 DiscoveredScopeKind::Package => ScopeKind::Package,
                                 DiscoveredScopeKind::Aggregate => ScopeKind::Aggregate,
                             },
+                            task_contract,
                         };
                         inventory_scopes.push(observation);
                     }
@@ -1615,7 +1621,6 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
         )?);
         let PackageGraphAssembly {
             workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
         } = assembler.finish();
@@ -1712,7 +1717,6 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
 
         Ok(PackageGraph {
             graph: workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
             javascript: JavaScriptFacts {
@@ -1740,7 +1744,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
     }
 }
 
-impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T> {
+impl<'a> BuildState<'a, ResolvedWorkspaces> {
     #[tracing::instrument(skip(self, lockfile))]
     fn connect_internal_dependencies(
         &mut self,
@@ -1900,7 +1904,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
     }
 
     #[tracing::instrument(skip(self))]
-    async fn resolve_lockfile(mut self) -> Result<BuildState<'a, ResolvedLockfile, T>, Error> {
+    async fn resolve_lockfile(mut self) -> Result<BuildState<'a, ResolvedLockfile>, Error> {
         // Since we've already performed package discovery, this should just be
         // a cache hit. A pure Cargo workspace has no JavaScript toolchain and
         // therefore no package manager or lockfile.
@@ -1982,7 +1986,7 @@ fn build_failure(error: Error) -> discovery::Error {
     discovery::Error::Failed(Box::new(error))
 }
 
-impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
+impl BuildState<'_, ResolvedLockfile> {
     #[tracing::instrument(skip(self))]
     async fn build_inner(mut self) -> Result<PackageGraph, discovery::Error> {
         // External resolution is produced during repository construction and
@@ -2049,7 +2053,6 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
         }
         let PackageGraphAssembly {
             workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
         } = assembler.finish();
@@ -2142,7 +2145,6 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
 
         Ok(PackageGraph {
             graph: workspace_graph,
-            root_node_index,
             root_workspace_index,
             node_lookup,
             javascript: JavaScriptFacts {
@@ -2179,9 +2181,12 @@ mod test {
     use turborepo_errors::Spanned;
 
     use super::*;
-    use crate::toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackageScope,
-        DiscoveredPackageScopes, DiscoveredPackages, WorkspaceRoot,
+    use crate::{
+        test_support::StaticPackageDiscovery,
+        toolchain::{
+            DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackageScope,
+            DiscoveredPackageScopes, DiscoveredPackages, WorkspaceRoot,
+        },
     };
 
     #[tokio::test]
@@ -2190,10 +2195,10 @@ mod test {
         let root = AbsoluteSystemPath::from_std_path(dir.path()).unwrap();
         let selected = root.join_components(&["apps", "selected", "package.json"]);
         let undiscovered = root.join_components(&["apps", "undiscovered", "package.json"]);
-        let response = crate::discovery::DiscoveryResponse {
+        let response = StaticPackageDiscovery::from(crate::discovery::DiscoveryResponse {
             package_manager: JsPackageManager::pnpm6(),
             workspaces: vec![crate::discovery::WorkspaceData::new(selected.clone(), None).unwrap()],
-        };
+        });
         let manifests = HashMap::from([
             (
                 selected,
@@ -2211,13 +2216,7 @@ mod test {
             ),
         ]);
         let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery({
-                let response = response.clone();
-                move || {
-                    let response = response.clone();
-                    async move { Ok(response) }
-                }
-            })
+            .with_package_discovery(response.clone())
             .with_package_json_loader(move |path: &AbsoluteSystemPath| {
                 manifests.get(path).cloned().ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "missing fixture manifest")
@@ -2244,10 +2243,7 @@ mod test {
         );
 
         let error = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(move || {
-                let response = response.clone();
-                async move { Ok(response) }
-            })
+            .with_package_discovery(response)
             .with_package_json_loader(|_path: &AbsoluteSystemPath| {
                 Err(
                     std::io::Error::new(std::io::ErrorKind::NotFound, "missing fixture manifest")
@@ -2263,44 +2259,6 @@ mod test {
             Error::PackageJson(crate::package_json::Error::Io(ref io))
                 if io.kind() == std::io::ErrorKind::NotFound
         ));
-    }
-
-    struct MockDiscovery;
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<crate::discovery::DiscoveryResponse, crate::discovery::Error> {
-            Ok(crate::discovery::DiscoveryResponse {
-                package_manager: crate::package_manager::JsPackageManager::npm(),
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<crate::discovery::DiscoveryResponse, crate::discovery::Error> {
-            self.discover_packages().await
-        }
-    }
-
-    #[derive(Clone)]
-    struct ManagerDiscovery(JsPackageManager);
-
-    impl PackageDiscovery for ManagerDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<crate::discovery::DiscoveryResponse, crate::discovery::Error> {
-            Ok(crate::discovery::DiscoveryResponse {
-                package_manager: self.0,
-                workspaces: Vec::new(),
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<crate::discovery::DiscoveryResponse, crate::discovery::Error> {
-            self.discover_packages().await
-        }
     }
 
     #[tokio::test]
@@ -2323,7 +2281,7 @@ mod test {
         .unwrap();
         let error = PackageGraph::builder(root, PackageJson::load(&manifest).unwrap())
             .with_package_manager(JsPackageManager::bun())
-            .with_package_discovery(ManagerDiscovery(JsPackageManager::bun()))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::bun()))
             .with_package_jsons(Some(HashMap::new()))
             .with_lockfile(Some(Box::new(lockfile)))
             .build()
@@ -2394,7 +2352,7 @@ mod test {
         let graph =
             PackageGraphBuilder::new(&root, manifest(serde_json::json!({ "name": "root" })))
                 .with_single_package_mode(false)
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(package_jsons))
                 .with_lockfile(Some(Box::new(lockfile)))
                 .build()
@@ -2666,7 +2624,7 @@ mod test {
                 .with_bootstrap_registry(&registry)
                 // This must work even when set after registry registration.
                 .without_external_dependencies()
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .build_lazy()
                 .await
                 .unwrap();
@@ -2743,7 +2701,7 @@ mod test {
         let root =
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
         let mut builder = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery);
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()));
         let owners = [ToolchainId::GO, ToolchainId::PYTHON, ToolchainId::RUST];
         for id in &owners {
             let dir = root.join_components(&[id.as_str()]);
@@ -2786,7 +2744,7 @@ mod test {
         );
 
         let lazy = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_contributor(Arc::new(contributor))
             .build_lazy()
             .await
@@ -2845,7 +2803,7 @@ mod test {
                 contributor.full_calls.clone(),
             );
             let result = PackageGraphBuilder::new(&root, PackageJson::default())
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_contributor(Arc::new(contributor))
                 .with_contributor_prefetch(prefetch)
                 .build_lazy()
@@ -2870,7 +2828,7 @@ mod test {
         let full_calls = contributor.full_calls.clone();
 
         let (graph, mut plan) = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_contributor(Arc::new(contributor))
             .build_lazy()
             .await
@@ -2908,6 +2866,93 @@ mod test {
         );
     }
 
+    struct MockDiscovery;
+    impl PackageDiscovery for MockDiscovery {
+        fn discover_packages(&self) -> crate::discovery::DiscoveryFuture<'_> {
+            Box::pin(async {
+                Ok(crate::discovery::DiscoveryResponse {
+                    package_manager: crate::package_manager::JsPackageManager::npm(),
+                    workspaces: vec![],
+                })
+            })
+        }
+
+        fn discover_packages_blocking(&self) -> crate::discovery::DiscoveryFuture<'_> {
+            self.discover_packages()
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_inventory_preserves_package_json_contract_classification() {
+        for declares_package_json in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+            let root_json = PackageJson::from_value(serde_json::json!({
+                "name": "root",
+                "dependencies": { "bridge": "workspace:*" }
+            }))
+            .unwrap();
+            let manifest = root.join_components(&["packages", "bridge", "package.json"]);
+            let mut bridge = DiscoveredPackage::package(Some("bridge".to_string()), manifest);
+            if declares_package_json {
+                bridge = bridge.with_task_contract(
+                    crate::task_contracts::ScopeTaskContract::empty().with_package_json_scope(),
+                );
+            }
+            let contributor = Arc::new(PackageContributor {
+                id: ToolchainId::new("contract-inventory"),
+                root: root.clone(),
+                packages: vec![bridge],
+            });
+            let owner = ToolchainId::new("contract-inventory");
+            let builder = || {
+                PackageGraphBuilder::new(&root, root_json.clone())
+                    .with_package_discovery(MockDiscovery)
+                    .with_package_jsons(Some(HashMap::new()))
+                    .with_contributor(contributor.clone())
+                    .without_external_dependencies()
+            };
+            let snapshot = |graph: &PackageGraph| {
+                let members = graph
+                    .repository_knowledge()
+                    .package_json_packages()
+                    .map(|(identity, _)| identity.to_string())
+                    .collect::<Vec<_>>();
+                let mut root_closure = graph
+                    .transitive_closure(Some(&PackageNode::Workspace(PackageName::Root)))
+                    .into_iter()
+                    .map(|node| format!("{node:?}"))
+                    .collect::<Vec<_>>();
+                root_closure.sort();
+                (members, root_closure)
+            };
+
+            let eager = builder().build().await.unwrap();
+            let eager_snapshot = snapshot(&eager);
+            assert_eq!(
+                eager_snapshot.0.iter().any(|member| member == "bridge"),
+                declares_package_json
+            );
+            assert_eq!(
+                eager_snapshot.1.iter().any(|node| node.contains("bridge")),
+                declares_package_json
+            );
+
+            let (inventory, mut plan) = builder().build_lazy().await.unwrap().into_parts();
+            let inventory_snapshot = snapshot(&inventory);
+            assert_eq!(
+                inventory_snapshot, eager_snapshot,
+                "lazy inventory must agree with eager discovery"
+            );
+            let loaded = plan.load(&HashSet::from([owner])).await.unwrap();
+            assert_eq!(
+                snapshot(&loaded),
+                eager_snapshot,
+                "loading the owner must not change membership or dependency edges"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn lazy_load_is_monotone() {
         let root =
@@ -2921,7 +2966,7 @@ mod test {
         let full_calls = contributor.full_calls.clone();
 
         let (_graph, mut plan) = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_contributor(Arc::new(contributor))
             .build_lazy()
             .await
@@ -2954,7 +2999,7 @@ mod test {
         };
 
         let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_contributor(Arc::new(toolchain))
             .build()
             .await
@@ -3032,7 +3077,7 @@ mod test {
                 ..Default::default()
             },
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(package_jsons))
         .with_contributor(Arc::new(native))
         .build()
@@ -3138,7 +3183,7 @@ mod test {
                 ..Default::default()
             },
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(package_jsons))
         .with_lockfile(Some(Box::new(LinkedLockfile)))
         .build()
@@ -3171,7 +3216,7 @@ mod test {
                 packages: vec![custom_package(&root, "//").with_native_relationships(Vec::new())],
             };
             let result = PackageGraphBuilder::new_optional(&root, mixed.then(PackageJson::default))
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_contributor(Arc::new(toolchain))
                 .build()
                 .await;
@@ -3217,7 +3262,7 @@ mod test {
             };
 
             let graph = PackageGraphBuilder::new(&root, root_package_json)
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(package_jsons))
                 .build()
                 .await
@@ -3385,7 +3430,7 @@ mod test {
             },
         )
         .with_single_package_mode(true)
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .build()
         .await
         .unwrap();
@@ -3512,7 +3557,7 @@ mod test {
             },
         )
         .with_single_package_mode(false)
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(package_jsons))
         .build()
         .await
@@ -3717,7 +3762,7 @@ mod test {
             },
         )
         .with_single_package_mode(false)
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some({
             let mut package_jsons = HashMap::new();
             package_jsons.insert(
@@ -3792,7 +3837,7 @@ mod test {
             },
         )
         .with_single_package_mode(false)
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some({
             let mut package_jsons = HashMap::new();
             package_jsons.insert(
@@ -3873,7 +3918,7 @@ mod test {
             },
         )
         .with_single_package_mode(false)
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some({
             let mut package_jsons = HashMap::new();
             package_jsons.insert(
@@ -3960,7 +4005,7 @@ mod test {
             },
         )
         .with_single_package_mode(false)
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some({
             let mut package_jsons = HashMap::new();
             package_jsons.insert(
@@ -4035,7 +4080,7 @@ mod test {
             },
         )
         .with_single_package_mode(false)
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some({
             let mut package_jsons = HashMap::new();
             package_jsons.insert(
@@ -4088,7 +4133,7 @@ mod test {
             },
         )
         .with_single_package_mode(false)
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some({
             let mut package_jsons = HashMap::new();
             package_jsons.insert(
@@ -4150,7 +4195,7 @@ mod test {
             },
         )
         .with_single_package_mode(false)
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some({
             let mut package_jsons = HashMap::new();
             package_jsons.insert(
@@ -4230,7 +4275,7 @@ mod test {
                 ..Default::default()
             },
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some({
             let mut map = HashMap::new();
             map.insert(
@@ -4279,7 +4324,7 @@ mod test {
         })
         .unwrap();
         let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(
                 outside.clone(),
                 PackageJson {
@@ -4319,7 +4364,7 @@ mod test {
         .unwrap();
         let definition = root.join_components(&["packages", "escaped", "package.json"]);
         let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(
                 definition.clone(),
                 PackageJson {
@@ -4345,7 +4390,7 @@ mod test {
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
         let graph = PackageGraphBuilder::new(&root, PackageJson::default())
             .with_package_manager(JsPackageManager::npm())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .with_single_package_mode(true)
             .with_contributor(Arc::new(RootObservingContributor {
@@ -4370,7 +4415,7 @@ mod test {
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
         let id = ToolchainId::new("duplicate");
         let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(RootObservingContributor {
                 id: id.clone(),
@@ -4388,7 +4433,7 @@ mod test {
         );
 
         let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_contributor(Arc::new(RootObservingContributor {
                 id: ToolchainId::JAVASCRIPT,
                 roots: Vec::new(),
@@ -4409,7 +4454,7 @@ mod test {
         let second = root.join_component("second");
 
         let duplicate = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(RootObservingContributor {
                 id: ToolchainId::new("future-one"),
@@ -4433,7 +4478,7 @@ mod test {
         ));
 
         let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(RootObservingContributor {
                 id: ToolchainId::new("future-two"),
@@ -4456,7 +4501,7 @@ mod test {
         let first = ToolchainId::new("future-first");
         let second = ToolchainId::new("future-second");
         let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(RootObservingContributor {
                 id: first.clone(),
@@ -4484,7 +4529,7 @@ mod test {
         let root =
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
         let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(PackageWithoutRootContributor {
                 root: root.clone(),
@@ -4501,7 +4546,7 @@ mod test {
         // the package producer, even when its kind and path would otherwise be
         // accepted.
         let cross_producer = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(RootObservingContributor {
                 id: ToolchainId::new("spoof-attempt"),
@@ -4519,7 +4564,7 @@ mod test {
         ));
 
         PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(RootObservingContributor {
                 id: ToolchainId::new("empty-no-op"),
@@ -4536,7 +4581,7 @@ mod test {
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
         let mismatch = PackageGraphBuilder::new(&root, PackageJson::default())
             .with_package_manager(JsPackageManager::npm())
-            .with_package_discovery(ManagerDiscovery(JsPackageManager::pnpm9()))
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::pnpm9()))
             .build()
             .await;
         assert!(matches!(
@@ -4551,8 +4596,8 @@ mod test {
             (JsPackageManager::berry(), JsPackageManager::yarn(), "yarn"),
         ] {
             let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-                .with_package_manager(authoritative)
-                .with_package_discovery(ManagerDiscovery(discovered))
+                .with_package_manager(authoritative.clone())
+                .with_package_discovery(StaticPackageDiscovery::empty(discovered))
                 .build()
                 .await
                 .unwrap();
@@ -4571,7 +4616,7 @@ mod test {
         let root =
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
         let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(RootObservingContributor {
                 id: ToolchainId::new("future-cargo-adapter"),
@@ -4600,7 +4645,7 @@ mod test {
         std::os::unix::fs::symlink(physical.as_std_path(), alias.as_std_path()).unwrap();
 
         let graph = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(RootObservingContributor {
                 id: ToolchainId::new("future-symlink"),
@@ -4634,7 +4679,7 @@ mod test {
         let unresolved_root = alias.join_component("not-created");
 
         let result = PackageGraphBuilder::new(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(RootObservingContributor {
                 id: ToolchainId::new("future-symlink-escape"),

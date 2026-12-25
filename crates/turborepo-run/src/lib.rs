@@ -1,7 +1,3 @@
-// Run orchestration returns rich, shared errors through 28 production methods.
-// Narrow annotations would duplicate this API-wide decision; revisit error
-// layout separately before changing its size or introducing allocations.
-#![allow(clippy::result_large_err)]
 pub mod affected_tests;
 pub mod boundaries;
 pub mod builder;
@@ -49,11 +45,10 @@ pub struct RunBuilderInput {
 }
 
 use turborepo_ci::Vendor;
-use turborepo_engine::{Built, Engine};
 pub use turborepo_env::EnvironmentVariableMap;
-use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
+use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_process::ProcessManager;
-use turborepo_query_api::{QueryTaskHash, QueryTaskId};
+use turborepo_query_api::{QueryTaskHash, QueryTaskId, TaskHashError};
 use turborepo_repository::{
     package_graph::{PackageGraph, PackageName, PackageNode},
     repo_files::RepoFiles,
@@ -70,6 +65,7 @@ use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
 use turborepo_task_access::TaskAccess;
 use turborepo_task_executor::{ExecConfig, Visitor};
+use turborepo_task_graph::{Built, TaskGraph};
 use turborepo_task_hash::{
     GlobalConfig, GlobalHashes, GlobalInputs, HashPlan, PackageInputsHashes, PrecomputedTask,
     TaskHasher, collect_global_file_hash_inputs, compute_external_deps_hashes,
@@ -77,11 +73,13 @@ use turborepo_task_hash::{
 };
 use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_tui::{self as tui, TuiSender};
-use turborepo_turbo_json::TurboJson;
+use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
 use turborepo_types::{TaskDefinition, UIMode};
 use turborepo_ui::TerminalSink;
 
-pub use crate::error::Error;
+pub use crate::error::{
+    CacheError, ConfigurationError, Error, ExecutionError, GraphError, IoError, RepositoryError,
+};
 use crate::opts::{Opts, RemoteCacheDisabledReason};
 
 /// Whether the `• turbo <version>` line should be shown. Disabled in CI and
@@ -159,7 +157,7 @@ pub(crate) struct ExecutionContext {
     pub(crate) managed_environment: Option<Arc<ManagedRun>>,
     pub(crate) filtered_pkgs: HashSet<PackageName>,
     pub(crate) remote_cache_status: RemoteCacheStatus,
-    pub(crate) engine: Arc<Engine<Built, TaskDefinition>>,
+    pub(crate) engine: Arc<TaskGraph<Built, TaskDefinition>>,
     pub(crate) task_access: TaskAccess,
     pub(crate) micro_frontend_configs: Option<MicrofrontendsConfigs>,
 }
@@ -240,7 +238,7 @@ fn summary_config(run_opts: &opts::RunOpts) -> SummaryConfig {
 
 impl RunHashInputs {
     /// Hash and hash reason for every task in the run's Task Graph.
-    fn task_hashes(&self, run: &Run) -> Result<Arc<TaskHashes>, Error> {
+    fn task_hashes(&self, run: &Run) -> Result<Arc<TaskHashes>, TaskHashError> {
         if let Some(task_hashes) = self.task_hashes.get() {
             return Ok(task_hashes.clone());
         }
@@ -250,7 +248,7 @@ impl RunHashInputs {
         Ok(self.task_hashes.get_or_init(|| task_hashes).clone())
     }
 
-    fn calculate_task_hashes(&self, run: &Run) -> Result<TaskHashes, Error> {
+    fn calculate_task_hashes(&self, run: &Run) -> Result<TaskHashes, TaskHashError> {
         let engine = &run.execution.engine;
         let config = hash_config(&run.execution.opts.run_opts);
         let global_env_mode = config.env_mode;
@@ -277,7 +275,9 @@ impl RunHashInputs {
 
         let mut hashes = HashMap::with_capacity(engine.task_ids().count());
         for task_id in engine.task_ids() {
-            let precomputed = computed.take(task_id).ok_or(Error::MissingTaskGraphEntry)?;
+            let precomputed = computed
+                .take(task_id)
+                .ok_or(TaskHashError::MissingTaskGraphEntry)?;
             let hash = match precomputed {
                 PrecomputedTask::Ready(facts) => QueryTaskHash {
                     hash: Some(facts.hash),
@@ -286,7 +286,7 @@ impl RunHashInputs {
                 PrecomputedTask::Deferred => {
                     let definition = engine
                         .task_definition(task_id)
-                        .ok_or(Error::MissingTaskGraphEntry)?;
+                        .ok_or(TaskHashError::MissingTaskGraphEntry)?;
                     QueryTaskHash {
                         hash: None,
                         hash_reason: Some(
@@ -531,7 +531,7 @@ impl Run {
         .emit();
     }
 
-    pub fn turbo_json_loader(&self) -> &UnifiedTurboJsonLoader {
+    pub fn turbo_json_loader(&self) -> &TurboJsonLoader {
         &self.workspace.turbo_json_loader
     }
 
@@ -616,7 +616,7 @@ impl Run {
         self.workspace.pkg_dep_graph.clone()
     }
 
-    pub fn engine(&self) -> &Engine<Built, TaskDefinition> {
+    pub fn engine(&self) -> &TaskGraph<Built, TaskDefinition> {
         &self.execution.engine
     }
 
@@ -712,7 +712,7 @@ impl Run {
     /// Execution hands them to the visitor; a query hashes tasks from them.
     /// Both need the same expensive inputs, so they are computed once per run
     /// instead of per consumer.
-    async fn hash_inputs(&self) -> Result<&RunHashInputs, Error> {
+    async fn hash_inputs(&self) -> Result<&RunHashInputs, TaskHashError> {
         self.hash_inputs
             .get_or_try_init(|| async {
                 // Barrier for the untracked-file scan: file hashing below needs
@@ -817,25 +817,31 @@ impl Run {
                 drop(_hash_scope_span);
 
                 let package_inputs_hashes =
-                    file_hash_result.ok_or(Error::FileHashTaskIncomplete)??;
+                    file_hash_result.ok_or(TaskHashError::FileHashTaskIncomplete)??;
                 let root_internal_dependencies_hash =
-                    internal_deps_result.ok_or(Error::InternalDepsTaskIncomplete)??;
+                    internal_deps_result.ok_or(TaskHashError::InternalDepsTaskIncomplete)??;
                 let global_file_inputs =
-                    global_file_result.ok_or(Error::GlobalFileHashTaskIncomplete)??;
+                    global_file_result.ok_or(TaskHashError::GlobalFileHashTaskIncomplete)??;
                 let external_deps_hashes = external_deps_hashes.transpose()?;
 
                 let root_external_dependencies_hash = if is_monorepo {
                     let cache = external_deps_hashes.as_ref().ok_or_else(|| {
-                        turborepo_task_hash::Error::MissingExternalDependencyHash(PackageName::Root)
+                        TaskHashError::TaskHash(Box::new(
+                            turborepo_task_hash::Error::MissingExternalDependencyHash(
+                                PackageName::Root,
+                            ),
+                        ))
                     })?;
                     Some(
                         cache
                             .get(PackageName::Root.as_str())
                             .cloned()
                             .ok_or_else(|| {
-                                turborepo_task_hash::Error::MissingExternalDependencyHash(
-                                    PackageName::Root,
-                                )
+                                TaskHashError::TaskHash(Box::new(
+                                    turborepo_task_hash::Error::MissingExternalDependencyHash(
+                                        PackageName::Root,
+                                    ),
+                                ))
                             })?,
                     )
                 } else {
@@ -1047,9 +1053,9 @@ impl Run {
 
         if let Some(graph_opts) = &self.execution.opts.run_opts.graph {
             let spawner = SharedChildSpawner;
-            let graphviz_warning: turborepo_engine::GraphvizWarningFn =
+            let graphviz_warning: turborepo_task_graph::GraphvizWarningFn =
                 Box::new(emit_graphviz_warning);
-            turborepo_engine::write_graph(
+            turborepo_task_graph::write_graph(
                 graph_opts,
                 &self.execution.engine,
                 self.execution.opts.run_opts.single_package,
@@ -1110,7 +1116,7 @@ fn spawn_pty_resize_listener(
 /// Implementation of `ChildSpawner` for graph visualizer using `SpawnedChild`.
 struct SharedChildSpawner;
 
-impl turborepo_engine::ChildSpawner for SharedChildSpawner {
+impl turborepo_task_graph::ChildSpawner for SharedChildSpawner {
     type Child = SharedChildWrapper;
 
     fn spawn(&self, command: Command) -> Result<Self::Child, io::Error> {
@@ -1121,7 +1127,7 @@ impl turborepo_engine::ChildSpawner for SharedChildSpawner {
 /// Wrapper around `SpawnedChild` to implement `ChildProcess` trait.
 struct SharedChildWrapper(turborepo_process::SpawnedChild);
 
-impl turborepo_engine::ChildProcess for SharedChildWrapper {
+impl turborepo_task_graph::ChildProcess for SharedChildWrapper {
     fn take_stdin(&self) -> Option<Box<dyn Write + Send>> {
         self.0
             .take_stdin()
@@ -1144,13 +1150,13 @@ fn engine_task_id(
 }
 
 fn query_task_nodes<'a>(
-    nodes: impl IntoIterator<Item = &'a turborepo_engine::TaskNode>,
+    nodes: impl IntoIterator<Item = &'a turborepo_task_graph::TaskNode>,
 ) -> Vec<turborepo_query_api::QueryTaskId> {
     nodes
         .into_iter()
         .filter_map(|node| match node {
-            turborepo_engine::TaskNode::Root => None,
-            turborepo_engine::TaskNode::Task(task_id) => Some(query_task_id(task_id)),
+            turborepo_task_graph::TaskNode::Root => None,
+            turborepo_task_graph::TaskNode::Task(task_id) => Some(query_task_id(task_id)),
         })
         .collect()
 }
@@ -1436,7 +1442,17 @@ impl turborepo_query_api::QueryRun for Run {
             &self.repo_files,
         )
         .map(|(packages, _, _)| packages)
-        .map_err(|e| turborepo_query_api::AffectedPackagesError::Other(Box::new(e)))
+        .map_err(|error| match error {
+            plan::SelectionError::Resolution(error) => {
+                turborepo_query_api::AffectedPackagesError::Selection(error)
+            }
+            plan::SelectionError::PackageInDisabledEcosystem { name, help } => {
+                turborepo_query_api::AffectedPackagesError::PackageInDisabledEcosystem {
+                    name,
+                    help,
+                }
+            }
+        })
     }
 
     fn changed_files(
@@ -1445,7 +1461,7 @@ impl turborepo_query_api::QueryRun for Run {
         head: Option<&str>,
     ) -> Result<turborepo_types::TaskInputChanges, turborepo_query_api::AffectedPackagesError> {
         match plan::changed_files_for_affected_range(self.scm(), self.repo_root(), base, head)
-            .map_err(|e| turborepo_query_api::AffectedPackagesError::Other(Box::new(e)))?
+            .map_err(|e| turborepo_query_api::AffectedPackagesError::Scm(Box::new(e)))?
         {
             Ok(files) => Ok(files),
             Err(_invalid_range) => {
@@ -1463,7 +1479,7 @@ impl turborepo_query_api::QueryRun for Run {
         std::collections::HashMap<turborepo_query_api::QueryTaskId, String>,
         turborepo_query_api::AffectedPackagesError,
     > {
-        turborepo_engine::match_tasks_against_changed_files(
+        turborepo_task_graph::match_tasks_against_changed_files(
             &self.execution.engine,
             self.pkg_dep_graph(),
             changed_files,
@@ -1474,18 +1490,13 @@ impl turborepo_query_api::QueryRun for Run {
                 .map(|(task_id, file)| (query_task_id(&task_id), file))
                 .collect()
         })
-        .map_err(|error| turborepo_query_api::AffectedPackagesError::Other(Box::new(error)))
+        .map_err(|error| turborepo_query_api::AffectedPackagesError::Affectedness(Box::new(error)))
     }
 
     fn task_hashes(&self) -> turborepo_query_api::TaskHashesFuture<'_> {
         Box::pin(async move {
-            let inputs = self
-                .hash_inputs()
-                .await
-                .map_err(|error| turborepo_query_api::Error::TaskHash(Box::new(error)))?;
-            inputs
-                .task_hashes(self)
-                .map_err(|error| turborepo_query_api::Error::TaskHash(Box::new(error)))
+            let inputs = self.hash_inputs().await?;
+            Ok(inputs.task_hashes(self)?)
         })
     }
 

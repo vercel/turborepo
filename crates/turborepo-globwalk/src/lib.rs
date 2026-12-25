@@ -20,7 +20,10 @@ use path_slash::PathExt;
 use rayon::prelude::*;
 use regex::regex;
 use tracing::debug;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathError, RelativeUnixPath};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
+    PathError, RelativeUnixPath, RelativeUnixPathBuf,
+};
 use wax::{
     BuildError, Glob, Program,
     walk::{FileIterator, FilterAny, LinkBehavior, WalkBehavior},
@@ -532,6 +535,14 @@ fn needs_path_cleaning(s: &str) -> bool {
     false
 }
 
+/// The literal path prefix of `pattern` after [`fix_glob_pattern`], the path
+/// up to the first token that can match more than one path.
+pub fn literal_prefix(pattern: &str) -> Result<PathBuf, WalkError> {
+    let fixed = fix_glob_pattern(pattern);
+    let glob = glob_with_contextual_error(fixed.as_ref())?;
+    Ok(glob.partition().0)
+}
+
 /// Returns true if the pattern contains glob metacharacters (*, ?, [, {).
 /// Literal file paths return false.
 pub fn is_glob_pattern(pattern: &str) -> bool {
@@ -697,7 +708,17 @@ impl PatternSet {
 
     /// The disk-free reading of the set, for paths the caller already has.
     pub fn matcher(&self) -> Result<Matcher, WalkError> {
-        Matcher::compile(&self.include, &self.exclude)
+        Matcher::compile(&self.include, &self.exclude, IncludeLiteral::Tree)
+    }
+
+    /// The reading for a pattern set whose inclusions name individual paths,
+    /// such as a workspace glob naming a package directory. A literal
+    /// inclusion matches only the spelling it has after [`fix_glob_pattern`],
+    /// without the walker's normalization or directory-tree widening that
+    /// [`PatternSet::matcher`] applies. Exclusions keep the walker's rule that
+    /// `X` also excludes `X/**`.
+    pub fn exact_matcher(&self) -> Result<Matcher, WalkError> {
+        Matcher::compile(&self.include, &self.exclude, IncludeLiteral::Path)
     }
 
     /// The include patterns, after [`fix_glob_pattern`].
@@ -737,6 +758,61 @@ fn normalize_matcher_pattern(pattern: &str) -> Cow<'_, str> {
     }
 }
 
+/// A path a [`Matcher`] tests, normalized to the repo-root-relative,
+/// Unix-separated spelling the matcher compiles its patterns for.
+///
+/// Text is read as that spelling already. The `turbopath` types are normalized
+/// here, so callers pass the typed path they hold instead of converting it.
+/// Absolute paths are not accepted: a matcher tests a path relative to the
+/// selection's root and has no root with which to make an absolute path
+/// relative.
+pub trait MatchPath {
+    fn match_path(&self) -> Cow<'_, str>;
+}
+
+impl MatchPath for str {
+    fn match_path(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self)
+    }
+}
+
+impl MatchPath for String {
+    fn match_path(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self.as_str())
+    }
+}
+
+impl MatchPath for RelativeUnixPath {
+    fn match_path(&self) -> Cow<'_, str> {
+        Cow::Borrowed(self.as_str())
+    }
+}
+
+impl MatchPath for RelativeUnixPathBuf {
+    fn match_path(&self) -> Cow<'_, str> {
+        MatchPath::match_path(&**self)
+    }
+}
+
+impl MatchPath for AnchoredSystemPath {
+    fn match_path(&self) -> Cow<'_, str> {
+        #[cfg(windows)]
+        {
+            Cow::Owned(self.to_unix().into_inner())
+        }
+        #[cfg(not(windows))]
+        {
+            Cow::Borrowed(self.as_str())
+        }
+    }
+}
+
+impl MatchPath for AnchoredSystemPathBuf {
+    fn match_path(&self) -> Cow<'_, str> {
+        MatchPath::match_path(&**self)
+    }
+}
+
 /// Tests whether a repo-root-relative, Unix-separated path is selected by a
 /// [`PatternSet`], without reading the disk. A path [`PatternSet::walk`]
 /// yields is always matched.
@@ -750,28 +826,54 @@ fn normalize_matcher_pattern(pattern: &str) -> Cow<'_, str> {
 pub struct Matcher {
     include: Vec<MatcherPattern>,
     exclude: Vec<MatcherPattern>,
+    single_inclusion_invariant: bool,
+}
+
+#[derive(Clone, Copy)]
+enum IncludeLiteral {
+    Tree,
+    Path,
 }
 
 impl Matcher {
-    fn compile(include: &[String], exclude: &[String]) -> Result<Self, WalkError> {
+    fn compile(
+        include: &[String],
+        exclude: &[String],
+        include_literal: IncludeLiteral,
+    ) -> Result<Self, WalkError> {
         let mut include_patterns = Vec::with_capacity(include.len() * 2);
+        let mut single_inclusion_invariant = include.len() == 1;
+        let mut tree_widened = false;
         for pattern in include {
             // `PatternSet::new` has already fixed the stored pattern once; the
-            // walker fixes it again in `preprocess_paths_and_globs`, so the
-            // matcher applies the same second pass before compiling.
+            // walker fixes it again in `preprocess_paths_and_globs`, so a
+            // walker-shaped matcher applies the same second pass before
+            // compiling. An exact matcher compiles the spelling as stored.
             let fixed = fix_glob_pattern(pattern);
-            let pattern = normalize_matcher_pattern(&fixed);
-            include_patterns.push(MatcherPattern::compile(&pattern)?);
-            if let Some(tree) = directory_inclusion_tree(&pattern) {
+            let normalized = match include_literal {
+                IncludeLiteral::Tree => normalize_matcher_pattern(&fixed),
+                IncludeLiteral::Path => Cow::Borrowed(pattern.as_str()),
+            };
+            let compiled = MatcherPattern::compile(&normalized)?;
+            single_inclusion_invariant &= compiled.is_invariant();
+            include_patterns.push(compiled);
+            if matches!(include_literal, IncludeLiteral::Tree)
+                && let Some(tree) = directory_inclusion_tree(&normalized)
+            {
+                tree_widened = true;
                 include_patterns.push(MatcherPattern::compile(&tree)?);
             }
         }
+        let single_inclusion_invariant = single_inclusion_invariant && !tree_widened;
 
         let mut exclude_patterns = Vec::with_capacity(exclude.len() * 2);
         for pattern in exclude {
             let fixed = fix_glob_pattern(pattern);
-            let pattern = normalize_matcher_pattern(&fixed);
-            for variant in walk_exclusion_patterns(&pattern) {
+            let normalized = match include_literal {
+                IncludeLiteral::Tree => normalize_matcher_pattern(&fixed),
+                IncludeLiteral::Path => Cow::Borrowed(pattern.as_str()),
+            };
+            for variant in walk_exclusion_patterns(&normalized) {
                 exclude_patterns.push(MatcherPattern::compile(&variant)?);
             }
         }
@@ -779,17 +881,29 @@ impl Matcher {
         Ok(Self {
             include: include_patterns,
             exclude: exclude_patterns,
+            single_inclusion_invariant,
         })
     }
 
+    /// Whether the set has exactly one inclusion, and that inclusion names a
+    /// single path that the walker reads with one `stat` instead of walking.
+    /// Only [`PatternSet::exact_matcher`] keeps a literal inclusion from being
+    /// widened to its directory tree, so the path stays a single path.
+    pub fn is_invariant(&self) -> bool {
+        self.single_inclusion_invariant
+    }
+
     /// Whether the set excludes `path`, regardless of its inclusions.
-    pub fn is_excluded(&self, path: &str) -> bool {
-        self.exclude.iter().any(|pattern| pattern.is_match(path))
+    pub fn is_excluded(&self, path: &(impl MatchPath + ?Sized)) -> bool {
+        let path = path.match_path();
+        self.exclude.iter().any(|pattern| pattern.is_match(&path))
     }
 
     /// Whether the set selects `path`.
-    pub fn is_match(&self, path: &str) -> bool {
-        !self.is_excluded(path) && self.include.iter().any(|pattern| pattern.is_match(path))
+    pub fn is_match(&self, path: &(impl MatchPath + ?Sized)) -> bool {
+        let path = path.match_path();
+        !self.exclude.iter().any(|pattern| pattern.is_match(&path))
+            && self.include.iter().any(|pattern| pattern.is_match(&path))
     }
 }
 
@@ -819,6 +933,13 @@ impl MatcherPattern {
             });
         }
         glob_with_contextual_error(pattern).map(Self::Glob)
+    }
+
+    fn is_invariant(&self) -> bool {
+        match self {
+            Self::Glob(glob) => glob.variance().is_invariant(),
+            Self::Tree(_) | Self::Segment { .. } => false,
+        }
     }
 
     fn is_match(&self, path: &str) -> bool {
@@ -5074,7 +5195,7 @@ mod pattern_set_test {
 
     use path_slash::PathExt as _;
     use tempfile::TempDir;
-    use turbopath::AbsoluteSystemPathBuf;
+    use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPathBuf};
 
     use crate::{PatternSet, Settings, WalkError, WalkType, globwalk_with_settings};
 
@@ -5180,7 +5301,7 @@ mod pattern_set_test {
             let matcher = patterns.matcher().unwrap();
             let matched: HashSet<String> = candidates
                 .iter()
-                .filter(|path| matcher.is_match(path))
+                .filter(|path| matcher.is_match(path.as_str()))
                 .cloned()
                 .collect();
             let walked = walked(&patterns, &root, WalkType::All);
@@ -5218,6 +5339,45 @@ mod pattern_set_test {
                 }
             }
         }
+    }
+
+    #[test]
+    fn typed_paths_match_the_same_as_text() {
+        let tmp = setup();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let patterns = PatternSet::new(
+            &["pkg/**/*"],
+            &["**/node_modules/**", "pkg/src/inner", "pkg/src/.turbo"],
+        );
+        let matcher = patterns.matcher().unwrap();
+        let walked = walked(&patterns, &root, WalkType::All);
+
+        for path in entries(tmp.path()) {
+            let anchored =
+                AnchoredSystemPathBuf::from_raw(path.replace('/', std::path::MAIN_SEPARATOR_STR))
+                    .unwrap();
+            let unix = RelativeUnixPathBuf::new(path.clone()).unwrap();
+            let expected = walked.contains(&path);
+            assert_eq!(matcher.is_match(path.as_str()), expected, "text {path:?}");
+            assert_eq!(matcher.is_match(&unix), expected, "unix {path:?}");
+            assert_eq!(matcher.is_match(&anchored), expected, "anchored {path:?}");
+        }
+
+        let excluded = AnchoredSystemPathBuf::from_raw(
+            ["pkg", "src", "inner", "util.ts"].join(std::path::MAIN_SEPARATOR_STR),
+        )
+        .unwrap();
+        let outside = RelativeUnixPathBuf::new("other/src/index.ts").unwrap();
+        assert!(matcher.is_excluded(&excluded));
+        assert!(!matcher.is_match(&excluded));
+        assert!(!matcher.is_match(&outside));
+        assert!(!matcher.is_excluded(&outside));
+
+        let cased = AnchoredSystemPathBuf::from_raw(
+            ["PKG", "src", "index.ts"].join(std::path::MAIN_SEPARATOR_STR),
+        )
+        .unwrap();
+        assert_eq!(matcher.is_match(&cased), cfg!(windows));
     }
 
     #[test]
@@ -5261,7 +5421,11 @@ mod pattern_set_test {
         for include in [&["."][..], &[""][..]] {
             let patterns = PatternSet::new(include, &[]);
             let matcher = patterns.matcher().unwrap();
-            assert!(candidates.iter().all(|path| matcher.is_match(path)));
+            assert!(
+                candidates
+                    .iter()
+                    .all(|path| matcher.is_match(path.as_str()))
+            );
             assert_eq!(
                 walked(&patterns, &root, WalkType::Files),
                 files,
@@ -5288,6 +5452,95 @@ mod pattern_set_test {
             patterns.matcher(),
             Err(WalkError::BadPattern(_, _))
         ));
+        assert!(matches!(
+            patterns.exact_matcher(),
+            Err(WalkError::BadPattern(_, _))
+        ));
+    }
+
+    #[test]
+    fn exact_matcher_matches_wax_for_directory_globs() {
+        use wax::Program as _;
+
+        use crate::fix_glob_pattern;
+
+        for patterns in [
+            vec!["packages/*"],
+            vec!["apps/*", "packages/**", "tools/{cli,web}"],
+            vec!["**/node_modules/**", "**/.git", "**/.yarn"],
+            vec!["пакеты/?", "apps/[a-z]*", "**foo"],
+            vec![".", "packages/", "literal\\*"],
+        ] {
+            let raw: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
+            let fixed: Vec<_> = raw
+                .iter()
+                .map(|pattern| fix_glob_pattern(pattern))
+                .collect();
+            let wax_any = wax::any(fixed.iter().map(|pattern| pattern.as_ref())).unwrap();
+            let exact = PatternSet::new(&raw, &[] as &[String])
+                .exact_matcher()
+                .unwrap();
+            for path in [
+                "",
+                ".",
+                "packages",
+                "packages/",
+                "packages/web",
+                "packages/a/b",
+                "apps/cli",
+                "tools/web",
+                "пакеты/猫",
+                "x/node_modules/pkg",
+                "node_modules/",
+                ".git",
+                "foo",
+                "afoo",
+                "literal*",
+                "apps/a\nb",
+            ] {
+                assert_eq!(
+                    exact.is_match(path),
+                    wax_any.is_match(path),
+                    "{patterns:?}: {path:?}"
+                );
+            }
+        }
+        let empty = PatternSet::new(&[] as &[&str], &[] as &[&str])
+            .exact_matcher()
+            .unwrap();
+        assert!(
+            !empty.is_match(""),
+            "an empty inclusion list selects nothing"
+        );
+    }
+
+    #[test]
+    fn exact_matcher_keeps_literal_inclusions_exact_and_widens_exclusions() {
+        let literal = PatternSet::new(&["packages/web"], &[] as &[&str])
+            .exact_matcher()
+            .unwrap();
+        assert!(literal.is_match("packages/web"));
+        assert!(
+            !literal.is_match("packages/web/src"),
+            "a literal workspace glob names its own directory, not its tree"
+        );
+        assert!(!literal.is_match("packages/other"), "negative case");
+        assert_eq!(
+            literal.is_match("Packages/Web"),
+            cfg!(windows),
+            "literal casing follows wax's platform rules"
+        );
+
+        let set = PatternSet::new(&["packages/**"], &["packages/excluded"])
+            .exact_matcher()
+            .unwrap();
+        assert!(set.is_match("packages/web/src"));
+        assert!(!set.is_match("packages/excluded"));
+        assert!(
+            !set.is_match("packages/excluded/nested"),
+            "a bare excluded directory also excludes its subtree"
+        );
+        assert!(set.is_match("packages/excluded-other"));
     }
 
     #[test]
@@ -5305,6 +5558,53 @@ mod pattern_set_test {
             .expect("walk rewrites the stored pattern");
         assert!(walked.contains(&root.join_components(&["src", "generated", "x.ts"])));
         assert!(matcher.is_match("src/generated/x.ts"));
+    }
+
+    #[test]
+    fn exact_matcher_reports_a_single_invariant_inclusion() {
+        let literal = PatternSet::new(&["pkg/src/index.ts"], &[] as &[&str])
+            .exact_matcher()
+            .unwrap();
+        assert!(literal.is_invariant());
+        assert!(literal.is_match("pkg/src/index.ts"));
+        assert!(!literal.is_match("pkg/src/index.tsx"));
+
+        let glob = PatternSet::new(&["pkg/src/**"], &[] as &[&str])
+            .exact_matcher()
+            .unwrap();
+        assert!(!glob.is_invariant());
+
+        let tree = PatternSet::new(&["pkg/src/index.ts"], &[] as &[&str])
+            .matcher()
+            .unwrap();
+        assert!(
+            !tree.is_invariant(),
+            "a walker-shaped matcher widens a literal to its tree"
+        );
+    }
+
+    #[test]
+    fn literal_prefix_stops_before_the_first_wildcard() {
+        assert_eq!(
+            crate::literal_prefix("packages/*")
+                .unwrap()
+                .to_slash_lossy(),
+            "packages"
+        );
+        assert_eq!(
+            crate::literal_prefix("packages/**/**")
+                .unwrap()
+                .to_slash_lossy(),
+            "packages"
+        );
+        assert_eq!(
+            crate::literal_prefix("dist").unwrap().to_slash_lossy(),
+            "dist"
+        );
+        assert!(matches!(
+            crate::literal_prefix("packages/{["),
+            Err(WalkError::BadPattern(_, _))
+        ));
     }
 
     #[test]

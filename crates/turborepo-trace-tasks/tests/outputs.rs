@@ -7,6 +7,8 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod common;
+
 use std::{
     fmt::Write,
     path::{Path, PathBuf},
@@ -14,7 +16,6 @@ use std::{
 
 use turborepo_trace_tasks::{
     Options, Task, TaskSet, discover,
-    sources::Workspace,
     spec::{OutputKind, TaskId},
 };
 
@@ -29,7 +30,7 @@ fn fixture() -> PathBuf {
 
 fn set() -> (PathBuf, TaskSet) {
     let root = fixture();
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     (root, set)
 }
@@ -197,7 +198,7 @@ fn declared_outputs_are_scoped_to_their_package() {
         .join("../turborepo-trace-testkit/fixtures/tasks/turbo-scope")
         .canonicalize()
         .expect("fixture dir");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     let producers = |f: &str| -> Vec<String> {
         set.producers_of(&root.join(f))
@@ -302,7 +303,7 @@ fn tsc_build_outputs_belong_to_their_project() {
         .join("../turborepo-trace-testkit/fixtures/tasks/tsc-solution")
         .canonicalize()
         .expect("fixture dir");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     let part = |p: &str| Some(p.to_string());
     let icons = part("packages/icons/tsconfig.json");
@@ -489,7 +490,7 @@ fn opaque_root_task_keeps_its_outputs() {
         .join("../turborepo-trace-testkit/fixtures/tasks/tsc-root-opaque")
         .canonicalize()
         .expect("fixture dir");
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     let t = task(&set, "task:.#build");
     assert!(t.spec.parts.is_empty(), "{:?}", t.spec.parts);
@@ -567,7 +568,7 @@ const banner = fs.readFileSync(require("path").join(__dirname, "notes/banner.txt
 fs.writeFileSync("dist/index.js", banner);
 "#,
     );
-    let ws = Workspace::discover(&root);
+    let ws = common::workspace(&root);
     let set = discover(&ws, &Options::default());
     let t = task(&set, "task:packages/lib#build");
     let outs = linking_outputs(&set, &root, "task:packages/lib#build");

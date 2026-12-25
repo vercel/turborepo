@@ -7,9 +7,9 @@
 //!   reasons;
 //! - the compiled-in plugin traits [`Language`] and [`Resolver`] ([`lang`]);
 //! - shared infrastructure: the concurrent [`PathInterner`], the read-once
-//!   [`DirCache`] ([`fs`]), `--ignore` globs ([`glob`]), graph-mode observation
-//!   recording ([`record`]) and memoized lookups that replay their observations
-//!   ([`memo`]);
+//!   [`DirCache`] ([`fs`]), file access through [`fsx`], path globs ([`glob`]),
+//!   graph-mode observation recording ([`record`]) and memoized lookups that
+//!   replay their observations ([`memo`]);
 //! - shared language building blocks: the target [`Platform`] ([`platform`]),
 //!   package boundaries ([`boundary`]) and the API-table format ([`api`]);
 //! - [`Tracer`] and graph mode ([`Tracer::analyze`]: per-file analysis without
@@ -47,7 +47,9 @@ pub mod debug;
 pub mod env;
 pub mod eval;
 pub mod fs;
+pub mod fsx;
 pub mod glob;
+pub mod glob_regex;
 pub mod intern;
 pub mod lang;
 pub mod lexkit;
@@ -69,6 +71,7 @@ mod trace;
 pub use analyze::{AnalyzeInput, AnalyzedEdge, CachedExtraction, FILE_HEAD_BYTES, FileAnalysis};
 pub use boundary::PackageBoundary;
 pub use fs::DirCache;
+pub use fsx::Fsx;
 pub use intern::PathInterner;
 pub use lang::{
     EnvRoot, ExtraEdge, ExtractCx, LangId, Language, LanguageSet, PackageIdentity, ProjectCx,

@@ -21,8 +21,7 @@
 
 use std::path::Path;
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use super::{
@@ -462,7 +461,7 @@ fn require(cmd: &Command, m: &str, out: &mut TaskSpec) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use turborepo_trace_frameworks::fsx;
+    use turborepo_trace_core::{Fsx, fsx};
 
     use super::*;
     use crate::{
@@ -496,7 +495,9 @@ mod tests {
             .commands
             .remove(0);
         let budget = Budget::new();
+        let __ws_497 = crate::sources::Workspace::from_roots(&root, Vec::<String>::new());
         let cx = RecognizeCx {
+            workspace: &__ws_497,
             repo_root: &root,
             package_root: &root,
             env: &env,
@@ -504,6 +505,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &budget,
+            fs: &Fsx,
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
         let mut out = TaskSpec::default();

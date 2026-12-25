@@ -33,6 +33,7 @@ fn remove(root: &Path, rel: &str) {
 fn opts(root: &Path, out: &Path) -> GraphOptions {
     GraphOptions {
         root: root.to_path_buf(),
+        members: crate::support::members(root),
         out: Some(out.to_path_buf()),
         externals: Externals::Opaque,
         threads: 2,

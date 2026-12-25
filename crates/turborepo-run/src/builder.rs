@@ -17,14 +17,11 @@ use turborepo_analytics::{AnalyticsHandle, start_analytics};
 use turborepo_api_client::{APIAuth, APIClient, CacheClient, SharedHttpClient};
 use turborepo_build_info::TurboState;
 use turborepo_cache::AsyncCache;
-#[cfg(test)]
-use turborepo_engine::Engine;
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_process::ProcessManager;
 #[cfg(test)]
 use turborepo_repository::{bootstrap::Registry, change_mapper::PackageInclusionReason};
 use turborepo_repository::{
-    discovery::{CachingPackageDiscovery, LocalPackageDiscovery},
     package_graph::{LazyPlan, PackageGraph, PackageName},
     package_json,
     repo_files::RepoFiles,
@@ -39,6 +36,8 @@ use turborepo_scope::{GitRange, TargetSelector, filter::ResolutionError, parse_t
 use turborepo_secret::Credential;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
+#[cfg(test)]
+use turborepo_task_graph::TaskGraph;
 #[cfg(test)]
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_telemetry::events::{
@@ -84,7 +83,7 @@ struct RepoDiscovery {
     /// the watcher coordinator's async future size.
     workspace: Box<Workspace>,
     task_access_enabled: bool,
-    lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
+    lazy_plan: Option<LazyPlan>,
     scm_state_prefetch: Option<ScmStatePrefetch>,
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
     repo_index: PendingRepoIndex,
@@ -101,11 +100,11 @@ fn resolved_single_package(requested: bool, graph: &PackageGraph) -> bool {
 
 struct ExecutionContextInput<'a> {
     pkg_dep_graph: Arc<PackageGraph>,
-    lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
+    lazy_plan: Option<LazyPlan>,
     scm: &'a SCM,
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
-    turbo_json_loader: &'a UnifiedTurboJsonLoader,
+    turbo_json_loader: &'a TurboJsonLoader,
     root_turbo_json: &'a TurboJson,
     task_access_enabled: bool,
     async_cache: AsyncCache,
@@ -301,10 +300,10 @@ struct BuiltRunServices {
     analytics_handle: Option<AnalyticsHandle>,
 }
 
-use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
+use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_task_access::TaskAccess;
-use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonReader};
+use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonLoader, TurboJsonReader};
 
 use crate::{
     ExecutionContext, PendingRepoIndex, RemoteCacheStatus, RemoteCacheUnavailableReason, Run,
@@ -488,7 +487,6 @@ impl RunBuilder {
     /// one from disk. Only sound when workspace manifests, the lockfile, and
     /// workspace configuration are unchanged; used by watch-mode partial
     /// reruns where the watcher proves that from the changed-file set.
-    /// Ignored for `--parallel`, which mutates the graph after construction.
     pub fn with_shared_package_graph(mut self, graph: Arc<PackageGraph>) -> Self {
         self.shared_pkg_graph = Some(graph);
         self
@@ -746,6 +744,7 @@ impl RunBuilder {
                         to_commit,
                         include_uncommitted,
                         merge_base,
+                        with_status: false,
                     }
                 },
             )
@@ -913,9 +912,7 @@ impl RunBuilder {
             self.http_client.activate();
         }
 
-        // --parallel removes inter-package dependencies from the graph after
-        // construction, so a graph shared with other runs cannot be reused for
-        // it. A shared graph that still carries inventory-only scopes has no
+        // A shared graph that still carries inventory-only scopes has no
         // construction plan attached (snapshots never retain live toolchains),
         // so this run re-inventories instead of reusing it; only complete
         // snapshots are reusable — a generic property of the graph, with no
@@ -924,9 +921,7 @@ impl RunBuilder {
             .shared_pkg_graph
             .as_ref()
             .is_some_and(|graph| !graph.has_unloaded_scopes());
-        let shared_pkg_graph = if self.opts.run_opts.parallel {
-            None
-        } else if self.shared_pkg_graph.is_some() && !shared_is_reusable {
+        let shared_pkg_graph = if self.shared_pkg_graph.is_some() && !shared_is_reusable {
             tracing::debug!(
                 "bypassing shared package graph: inventory-only scopes require re-inventorying"
             );
@@ -965,8 +960,6 @@ impl RunBuilder {
 
                 match graph {
                     Ok(graph) => {
-                        // Take unique ownership of the graph so `--parallel`
-                        // can mutate it; the plan owns none of it.
                         let (graph, plan) = graph.into_parts();
                         lazy_plan = Some(plan);
                         graph
@@ -1032,7 +1025,7 @@ impl RunBuilder {
             match MicrofrontendsConfigs::from_disk(&self.repo_root, &pkg_dep_graph) {
                 Ok(configs) => configs,
                 Err(err) => {
-                    return Err(Error::MicroFrontends(err));
+                    return Err(err.into());
                 }
             }
         };
@@ -1202,7 +1195,7 @@ impl RunBuilder {
         has_root_package_json: bool,
         is_single_package: bool,
         micro_frontend_configs: &Option<MicrofrontendsConfigs>,
-    ) -> Result<(UnifiedTurboJsonLoader, bool), Error> {
+    ) -> Result<(TurboJsonLoader, bool), Error> {
         let root_turbo_json_path = self.opts.repo_opts.root_turbo_json_path.clone();
         let root_native_tasks = pkg_dep_graph
             .package_task_context(&PackageName::Root)
@@ -1225,11 +1218,7 @@ impl RunBuilder {
                 let root_scripts = root_native_tasks
                     .map(|tasks| tasks.script_names())
                     .unwrap_or_default();
-                UnifiedTurboJsonLoader::task_access(
-                    reader,
-                    root_turbo_json_path.clone(),
-                    root_scripts,
-                )
+                TurboJsonLoader::task_access(reader, root_turbo_json_path.clone(), root_scripts)
             } else if is_single_package {
                 let root_scripts = pkg_dep_graph
                     .package_task_context(&PackageName::Root)
@@ -1243,11 +1232,7 @@ impl RunBuilder {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default();
-                UnifiedTurboJsonLoader::single_package(
-                    reader,
-                    root_turbo_json_path.clone(),
-                    root_scripts,
-                )
+                TurboJsonLoader::single_package(reader, root_turbo_json_path.clone(), root_scripts)
             } else if self.root_config.is_none()
                 && !root_turbo_json_path.exists()
                 &&
@@ -1268,21 +1253,28 @@ impl RunBuilder {
                         Ok((package, scripts))
                     })
                     .collect::<Result<_, Error>>()?;
-                UnifiedTurboJsonLoader::workspace_no_turbo_json(
-                    reader,
-                    pkg_dep_graph.package_scope_directories(),
-                    package_scripts,
-                    micro_frontend_configs.clone(),
-                )
+                match micro_frontend_configs.clone() {
+                    Some(micro_frontends) => TurboJsonLoader::workspace_no_turbo_json_with_updater(
+                        reader,
+                        pkg_dep_graph.package_scope_directories(),
+                        package_scripts,
+                        micro_frontends,
+                    ),
+                    None => TurboJsonLoader::workspace_no_turbo_json(
+                        reader,
+                        pkg_dep_graph.package_scope_directories(),
+                        package_scripts,
+                    ),
+                }
             } else if let Some(micro_frontends) = &micro_frontend_configs {
-                UnifiedTurboJsonLoader::workspace_with_microfrontends(
+                TurboJsonLoader::workspace_with_updater(
                     reader,
                     root_turbo_json_path.clone(),
                     pkg_dep_graph.package_scope_directories(),
                     micro_frontends.clone(),
                 )
             } else {
-                UnifiedTurboJsonLoader::workspace(
+                TurboJsonLoader::workspace(
                     reader,
                     root_turbo_json_path.clone(),
                     pkg_dep_graph.package_scope_directories(),
@@ -1979,42 +1971,17 @@ mod origins_match_tests {
     use std::sync::{Arc, Mutex};
 
     use turbopath::AnchoredSystemPathBuf;
-    use turborepo_engine::Building;
     use turborepo_repository::{
-        discovery::PackageDiscovery, package_graph::PackageGraph, package_json::PackageJson,
-        package_manager::JsPackageManager,
+        package_graph::PackageGraph, package_json::PackageJson, package_manager::JsPackageManager,
+        test_support::StaticPackageDiscovery,
     };
+    use turborepo_task_graph::Building;
 
     use super::*;
     use crate::opts::{Ambient, RunInvocation};
 
     fn parsed<S: AsRef<str>>(patterns: &[S]) -> Vec<TargetSelector> {
         parse_target_selectors(patterns).unwrap()
-    }
-
-    struct MockDiscovery;
-
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            Ok(turborepo_repository::discovery::DiscoveryResponse {
-                package_manager: JsPackageManager::npm(),
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            self.discover_packages().await
-        }
     }
 
     fn package_graph_with_dependencies(
@@ -2049,7 +2016,7 @@ mod origins_match_tests {
             .unwrap();
         rt.block_on(
             PackageGraph::builder(root, Default::default())
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_package_jsons(Some(package_jsons))
                 .build(),
         )
@@ -2146,7 +2113,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2212,7 +2179,7 @@ mod origins_match_tests {
             version: "test",
             scm: SCM::Manual(turborepo_scm::FileHashMode::ContentOnly),
             pkg_dep_graph,
-            turbo_json_loader: UnifiedTurboJsonLoader::noop(HashMap::from([(
+            turbo_json_loader: TurboJsonLoader::noop(HashMap::from([(
                 PackageName::Root,
                 TurboJson::default(),
             )])),
@@ -2285,7 +2252,7 @@ mod origins_match_tests {
 
         let js_package_path = repo_root.join_components(&["packages", "web", "package.json"]);
         PackageGraph::builder_optional(repo_root, Some(PackageJson::default()))
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
             .with_package_jsons(Some(HashMap::from([(
                 js_package_path,
                 PackageJson {
@@ -2412,7 +2379,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2454,10 +2421,14 @@ mod origins_match_tests {
         };
 
         assert!(matches!(
-            error,
-            Error::Scope(ResolutionError::InvalidSelector(
-                turborepo_scope::InvalidSelectorError::EmptyTag
-            ))
+            &error,
+            Error::Graph(crate::GraphError::Scope(scope))
+                if matches!(
+                    scope.as_ref(),
+                    ResolutionError::InvalidSelector(
+                        turborepo_scope::InvalidSelectorError::EmptyTag
+                    )
+                )
         ));
     }
 
@@ -2465,7 +2436,7 @@ mod origins_match_tests {
         definitions: &[(TaskId<'static>, TaskDefinition)],
         edges: &[(TaskId<'static>, TaskId<'static>)],
     ) -> RunEngine {
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         for (task_id, definition) in definitions {
             engine.get_index(task_id);
             engine.add_definition(task_id.clone(), definition.clone());
@@ -2501,7 +2472,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2565,7 +2536,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2587,7 +2558,7 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageInDisabledEcosystem { ref name, .. } if name == "api"
+            crate::plan::SelectionError::PackageInDisabledEcosystem { ref name, .. } if name == "api"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Go support has an opt-in hint")
@@ -2608,7 +2579,7 @@ mod origins_match_tests {
         let mut opts = Opts::new(
             &repo_root,
             &RunInvocation::default(),
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2630,7 +2601,7 @@ mod origins_match_tests {
 
         assert!(matches!(
             error,
-            Error::PackageInDisabledEcosystem { ref name, .. } if name == "py-app"
+            crate::plan::SelectionError::PackageInDisabledEcosystem { ref name, .. } if name == "py-app"
         ));
         let hint = miette::Diagnostic::help(&error)
             .expect("disabled Python support has an opt-in hint")
@@ -2712,7 +2683,7 @@ mod origins_match_tests {
         let opts = Opts::new(
             &repo_root,
             &invocation,
-            turborepo_config::ConfigurationOptions::default(),
+            turborepo_config::ResolvedConfig::default(),
             Ambient::default(),
         )
         .unwrap();
@@ -2731,7 +2702,7 @@ mod origins_match_tests {
 
         let app_build = TaskId::new("app", "build").into_owned();
         let lib_build = TaskId::new("lib", "build").into_owned();
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         let app_index = engine.get_index(&app_build);
         let lib_index = engine.get_index(&lib_build);
         engine.add_definition(

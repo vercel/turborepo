@@ -57,7 +57,7 @@ fn inputs(
     expanded: bool,
 ) -> PackageInputsHashes {
     let scm = SCM::new(root);
-    let index = indexed.then(|| scm.build_repo_index_eager().unwrap());
+    let index = indexed.then(|| scm.build_repo_index(16).unwrap());
     let tasks: Vec<_> = definitions.keys().cloned().map(TaskNode::Task).collect();
     PackageInputsHashes::calculate_file_hashes(
         &scm,
@@ -83,7 +83,7 @@ async fn tracked_outputs_preserve_executable_hashes_before_union() {
     let package = AnchoredSystemPathBuf::from_raw("packages/app").unwrap();
     let output = RelativeUnixPathBuf::new("dist/LICENSE").unwrap();
     for mode in [FileHashMode::ContentOnly, FileHashMode::ExecutableBit] {
-        for backend in ["git", "index", "subprocess-index", "manual"] {
+        for backend in ["git", "index", "manual"] {
             let scm = if backend == "manual" {
                 SCM::Manual(mode)
             } else {
@@ -102,11 +102,7 @@ async fn tracked_outputs_preserve_executable_hashes_before_union() {
                     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(permissions))
                         .unwrap();
                     let index = match backend {
-                        "index" => Some(scm.build_repo_index_eager().unwrap()),
-                        "subprocess-index" => Some(
-                            scm.build_repo_index_from_subprocesses(&[package.to_unix()])
-                                .unwrap(),
-                        ),
+                        "index" => Some(scm.build_repo_index(16).unwrap()),
                         _ => None,
                     };
                     let hashes = PackageInputsHashes::calculate_file_hashes(

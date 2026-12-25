@@ -26,12 +26,12 @@ use turbopath::{
     RelativeUnixPathBuf,
 };
 use turborepo_cache::CacheHitMetadata;
-use turborepo_engine::TaskNode;
 use turborepo_env::{BySource, DetailedMap, EnvironmentVariableMap, WildcardMapCache};
 use turborepo_frameworks::{Framework, Slug as FrameworkSlug, infer_framework};
 use turborepo_hash::{FileHashes, TaskHashable, TurboHash};
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageTaskContext};
 use turborepo_scm::{OidHash, RepoGitIndex, SCM};
+use turborepo_task_graph::TaskNode;
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::task::PackageTaskEventBuilder;
 use turborepo_types::{
@@ -1266,33 +1266,14 @@ mod test {
     /// A monorepo with a Next.js package `web` and a plain package `other`.
     async fn nextjs_graph_at(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
         use turborepo_repository::{
-            discovery::{DiscoveryResponse, PackageDiscovery},
-            package_manager::JsPackageManager,
+            package_manager::JsPackageManager, test_support::StaticPackageDiscovery,
         };
-
-        struct InjectedDiscovery;
-        impl PackageDiscovery for InjectedDiscovery {
-            async fn discover_packages(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                Ok(DiscoveryResponse {
-                    package_manager: JsPackageManager::npm(),
-                    workspaces: vec![],
-                })
-            }
-
-            async fn discover_packages_blocking(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                self.discover_packages().await
-            }
-        }
 
         PackageGraph::builder(
             repo_root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(InjectedDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
         .with_package_jsons(Some(HashMap::from([
             (
                 repo_root.join_components(&["apps", "web", "package.json"]),
@@ -2234,6 +2215,7 @@ mod test {
             !graph
                 .package_task_context(&PackageName::Root)
                 .unwrap()
+                .task_contract()
                 .is_package_json_scope()
         );
         let task_id = TaskId::new("//", "build");
@@ -2966,7 +2948,7 @@ mod test {
 
     #[tokio::test]
     async fn hash_plan_compute_and_resolve_surface_task_facts() {
-        use turborepo_engine::{Building, Engine};
+        use turborepo_task_graph::{Building, TaskGraph};
         use turborepo_telemetry::events::generic::GenericEventBuilder;
 
         let tmp = tempdir().unwrap();
@@ -2995,7 +2977,7 @@ mod test {
         };
         let dependent_def = TaskDefinition::default();
 
-        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        let mut engine: TaskGraph<Building, TaskDefinition> = TaskGraph::new();
         engine.get_index(&eager_id);
         let deferred_idx = engine.get_index(&deferred_id);
         let dependent_idx = engine.get_index(&dependent_id);

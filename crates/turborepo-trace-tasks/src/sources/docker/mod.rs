@@ -47,8 +47,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use self::{
     dockerfile::{Args as DArgs, BuildVars, Instruction, substitute},
@@ -1582,6 +1581,7 @@ impl Cx<'_> {
         for cmd in &parsed.commands {
             let mut scratch = TaskSpec::default();
             let rcx = RecognizeCx {
+                workspace: self.ws,
                 repo_root: &self.ws.root,
                 package_root: &pkg.dir,
                 env: &env,
@@ -1589,6 +1589,7 @@ impl Cx<'_> {
                 scripts: &scripts,
                 depth: 0,
                 budget: &Budget::default(),
+                fs: &Fsx,
             };
             // Only task deps and toolchain names are kept, which no listing decides.
             let rep = turborepo_trace_core::record::pause_listings(|| {
@@ -2089,8 +2090,8 @@ fn build_command(
         out.membership(ctx, "**", "docker build context");
         return Recognition::Partial;
     }
-    let ws = workspace_for(cx);
-    let inferred = analyze(&ws, &file, None, None, &BuildVars::new());
+    let ws = cx.workspace;
+    let inferred = analyze(ws, &file, None, None, &BuildVars::new());
     if inferred.stopped {
         return docker_cycle(out, &file, &ctx, &inferred);
     }
@@ -2100,7 +2101,7 @@ fn build_command(
     let a = if same {
         inferred
     } else {
-        analyze(&ws, &file, None, Some(&ctx), &bargs)
+        analyze(ws, &file, None, Some(&ctx), &bargs)
     };
     if a.stopped {
         return docker_cycle(out, &file, &ctx, &a);
@@ -2148,41 +2149,6 @@ fn build_command(
             Recognition::Full
         }
     }
-}
-
-/// The workspace for analysis inside a recognizer (`RUN` deps resolve by
-/// package directory): the JS workspace packages plus the current package.
-///
-/// Discovery re-reads every manifest, so inside a shared dir cache the result
-/// is memoized per cache and package root (one docker build after another in a
-/// large repo), and what discovery observed is replayed into the caller's
-/// recording frame on every use.
-fn workspace_for(cx: &RecognizeCx<'_>) -> std::sync::Arc<Workspace> {
-    use std::sync::{Arc, OnceLock};
-
-    use crate::recognizers::bins::RecMemo;
-    static D: OnceLock<RecMemo<PathBuf, Arc<Workspace>>> = OnceLock::new();
-    static M: OnceLock<RecMemo<(PathBuf, PathBuf), Arc<Workspace>>> = OnceLock::new();
-    let discovered = D
-        .get_or_init(RecMemo::new)
-        .get_or(cx.repo_root.to_path_buf(), || {
-            Arc::new(Workspace::discover(cx.repo_root))
-        });
-    let rel =
-        crate::sources::norm_rel(&crate::sources::make::rel_of(cx.repo_root, cx.package_root));
-    if discovered.packages.iter().any(|p| p.rel == rel) {
-        // Adding a package that is already there rebuilds the same workspace from the
-        // same manifests (whose reads discovery recorded).
-        return discovered;
-    }
-    M.get_or_init(RecMemo::new).get_or(
-        (cx.repo_root.to_path_buf(), cx.package_root.to_path_buf()),
-        || {
-            let mut rels: Vec<String> = discovered.packages.iter().map(|p| p.rel.clone()).collect();
-            rels.push(rel);
-            Arc::new(Workspace::from_roots(cx.repo_root, rels))
-        },
-    )
 }
 
 fn compose_command(
@@ -2298,12 +2264,12 @@ fn compose_command(
     } else {
         pos.get(1).copied().into_iter().collect()
     };
-    let ws = workspace_for(cx);
+    let ws = cx.workspace;
     let mut partial = false;
     for f in &files {
         let rel = crate::sources::make::rel_of(cx.repo_root, f);
         out.config(f.clone());
-        let tasks = compose::tasks(&ws, f);
+        let tasks = compose::tasks(ws, f);
         if !discoverable(cx.repo_root, f, is_compose_name) {
             // No `docker:` task for this file: inline the services' analysis.
             for t in tasks {

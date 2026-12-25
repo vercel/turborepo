@@ -4,7 +4,7 @@ import { describe, it, expect } from "@jest/globals";
 import {
   transformer,
   migrateConfig
-} from "../src/transforms/set-default-outputs";
+} from "../src/transforms/v1/set-default-outputs";
 
 describe("set-default-outputs", () => {
   const { useFixture } = setupTestFixtures({

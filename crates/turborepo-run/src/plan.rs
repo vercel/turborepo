@@ -11,14 +11,11 @@ use std::{
 };
 
 use turbopath::AbsoluteSystemPath;
-use turborepo_engine::{Built, Engine, EngineBuilder, task_has_command, task_participates};
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_errors::Spanned;
-use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_repository::{
     bootstrap::{EcosystemDescriptor, Registry, ecosystem_descriptors},
     change_mapper::PackageInclusionReason,
-    discovery::{CachingPackageDiscovery, LocalPackageDiscovery},
     package_graph::{LazyPlan, PackageGraph, PackageName, TaskEntrypointPreference},
     repo_files::RepoFiles,
     toolchain::ToolchainId,
@@ -28,8 +25,9 @@ use turborepo_scope::{
     ChangedFilesDetector, GitChangeDetector, GitRange, Selection, TargetSelector,
     filter::ResolutionError,
 };
+use turborepo_task_graph::{Built, EngineBuilder, TaskGraph, task_has_command, task_participates};
 use turborepo_task_id::{TaskId, TaskName};
-use turborepo_turbo_json::{FutureFlags, TurboJson};
+use turborepo_turbo_json::{FutureFlags, TurboJson, TurboJsonLoader};
 use turborepo_types::{FilterMode, ScopeOpts, TaskDefinition};
 
 use crate::{Error, engine_loader::EngineTurboJsonLoader, opts::Opts, scope};
@@ -232,7 +230,7 @@ impl SelectionStrategy {
     }
 }
 
-pub(crate) type RunEngine = Engine<Built, TaskDefinition>;
+pub(crate) type RunEngine = TaskGraph<Built, TaskDefinition>;
 
 type FilteredPackages = (
     HashMap<PackageName, PackageInclusionReason>,
@@ -267,8 +265,8 @@ struct PassEngineContext<'a> {
 
 struct SettleInput<'a> {
     pkg_dep_graph: Arc<PackageGraph>,
-    lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
-    turbo_json_loader: &'a UnifiedTurboJsonLoader,
+    lazy_plan: Option<LazyPlan>,
+    turbo_json_loader: &'a TurboJsonLoader,
     root_turbo_json: &'a TurboJson,
     env_at_execution_start: &'a EnvironmentVariableMap,
     scm: &'a SCM,
@@ -284,8 +282,8 @@ pub(crate) struct TaskPlanningInput<'a> {
     pub(crate) add_all_tasks: bool,
     pub(crate) should_validate_engine: bool,
     pub(crate) pkg_dep_graph: Arc<PackageGraph>,
-    pub(crate) lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
-    pub(crate) turbo_json_loader: &'a UnifiedTurboJsonLoader,
+    pub(crate) lazy_plan: Option<LazyPlan>,
+    pub(crate) turbo_json_loader: &'a TurboJsonLoader,
     pub(crate) root_turbo_json: &'a TurboJson,
     pub(crate) env_at_execution_start: &'a EnvironmentVariableMap,
     pub(crate) scm: &'a SCM,
@@ -407,6 +405,33 @@ pub(crate) fn selectors_require_complete_graph(selectors: &[TargetSelector]) -> 
     })
 }
 
+/// Why package selection could not be resolved.
+#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+pub(crate) enum SelectionError {
+    #[error(transparent)]
+    Resolution(Box<ResolutionError>),
+    #[error("No package found with name '{name}' in workspace")]
+    #[diagnostic(help("{help}"))]
+    PackageInDisabledEcosystem { name: String, help: String },
+}
+
+impl From<ResolutionError> for SelectionError {
+    fn from(error: ResolutionError) -> Self {
+        Self::Resolution(Box::new(error))
+    }
+}
+
+impl From<SelectionError> for Error {
+    fn from(error: SelectionError) -> Self {
+        match error {
+            SelectionError::Resolution(error) => Error::from(*error),
+            SelectionError::PackageInDisabledEcosystem { name, help } => {
+                Error::PackageInDisabledEcosystem { name, help }
+            }
+        }
+    }
+}
+
 /// Resolve the set of packages that should participate in this run.
 ///
 /// Starts with the result of scope resolution (which handles `--filter`
@@ -433,7 +458,7 @@ pub(crate) fn calculate_filtered_packages(
     scm: &SCM,
     root_turbo_json: &TurboJson,
     repo_files: &RepoFiles,
-) -> Result<FilteredPackages, Error> {
+) -> Result<FilteredPackages, SelectionError> {
     let change_detector = scope::change_detector(
         &opts.scope_opts,
         selection,
@@ -460,7 +485,7 @@ pub(crate) fn calculate_filtered_packages_with_change_detector<D: GitChangeDetec
     pkg_dep_graph: &PackageGraph,
     change_detector: D,
     root_turbo_json: &TurboJson,
-) -> Result<FilteredPackages, Error> {
+) -> Result<FilteredPackages, SelectionError> {
     let (mut filtered_pkgs, filter_mode) = scope::resolve_packages_with_change_detector(
         selection,
         repo_root,
@@ -844,14 +869,16 @@ fn map_scope_error(
     repo_root: &AbsoluteSystemPath,
     future_flags: &FutureFlags,
     error: ResolutionError,
-) -> Error {
+) -> SelectionError {
     match error {
         ResolutionError::NoPackagesMatchedWithName(name) => {
-            disabled_ecosystem_error(repo_root, future_flags, &name).unwrap_or(Error::Scope(
-                ResolutionError::NoPackagesMatchedWithName(name),
-            ))
+            disabled_ecosystem_error(repo_root, future_flags, &name).unwrap_or_else(|| {
+                SelectionError::Resolution(Box::new(ResolutionError::NoPackagesMatchedWithName(
+                    name,
+                )))
+            })
         }
-        error => Error::Scope(error),
+        error => SelectionError::Resolution(Box::new(error)),
     }
 }
 
@@ -861,9 +888,9 @@ fn map_task_filter_error(
     error: turborepo_task_filter::Error,
 ) -> Error {
     match error {
-        turborepo_task_filter::Error::Scm(error) => Error::Scm(error),
+        turborepo_task_filter::Error::Scm(error) => Error::from(error),
         turborepo_task_filter::Error::Scope(error) => {
-            map_scope_error(repo_root, future_flags, *error)
+            map_scope_error(repo_root, future_flags, *error).into()
         }
     }
 }
@@ -872,7 +899,7 @@ fn disabled_ecosystem_error(
     repo_root: &AbsoluteSystemPath,
     future_flags: &FutureFlags,
     name: &str,
-) -> Option<Error> {
+) -> Option<SelectionError> {
     let enabled = Registry::from_flags(future_flags);
     ecosystem_descriptors()
         .iter()
@@ -880,7 +907,7 @@ fn disabled_ecosystem_error(
             !enabled.is_enabled(&descriptor.id()) && descriptor.defines_root(repo_root)
         })
         .and_then(EcosystemDescriptor::disabled_package_help)
-        .map(|help| Error::PackageInDisabledEcosystem {
+        .map(|help| SelectionError::PackageInDisabledEcosystem {
             name: name.to_owned(),
             help,
         })
@@ -1123,7 +1150,7 @@ impl<'a> TaskPlanner<'a> {
                 Vec::new()
             };
             let (built_engine, demands) = self.build_pass_engine(
-                &mut pkg_dep_graph,
+                &pkg_dep_graph,
                 &pass,
                 &all_pkgs,
                 &filtered_pkgs,
@@ -1193,67 +1220,34 @@ impl<'a> TaskPlanner<'a> {
         }
     }
 
-    /// Builds one settlement pass's engine, rebuilding it without package
-    /// dependencies for `--parallel`, and returns the owners it demanded.
+    /// Builds one settlement pass's engine and returns the owners it demanded.
     fn build_pass_engine(
         &self,
-        pkg_dep_graph: &mut Arc<PackageGraph>,
+        pkg_dep_graph: &PackageGraph,
         pass: &PassEngineContext<'_>,
         all_pkgs: &[PackageName],
         filtered_pkgs: &HashMap<PackageName, PackageInclusionReason>,
         entrypoint_exclusions: &HashSet<TaskId<'static>>,
     ) -> Result<(RunEngine, HashSet<ToolchainId>), Error> {
-        let needs_all_packages = pass.needs_all_packages;
-        let engine_pkgs: Box<dyn Iterator<Item = &PackageName>> = if needs_all_packages {
+        let engine_pkgs: Box<dyn Iterator<Item = &PackageName>> = if pass.needs_all_packages {
             Box::new(all_pkgs.iter())
         } else {
             Box::new(filtered_pkgs.keys())
         };
 
-        let (mut engine, mut demands) = self.build_engine(
+        self.build_engine(
             pkg_dep_graph,
             pass.root_turbo_json,
             engine_pkgs,
             entrypoint_exclusions,
             pass.engine_loader,
             pass.env_at_execution_start,
-        )?;
-
-        // --parallel removes inter-package dependencies from the package
-        // graph, requiring a fresh engine build. Affected filtering runs
-        // once afterward rather than on both engines to avoid a
-        // redundant SCM query.
-        if self.opts.run_opts.parallel {
-            // A --parallel run never reuses a shared package graph (watch
-            // graph sharing opts out for parallel), so this Arc is uniquely
-            // owned here.
-            let Some(graph) = Arc::get_mut(pkg_dep_graph) else {
-                unreachable!("--parallel runs never reuse a shared package graph");
-            };
-            graph.remove_package_dependencies();
-            let engine_pkgs: Box<dyn Iterator<Item = &PackageName>> = if needs_all_packages {
-                Box::new(all_pkgs.iter())
-            } else {
-                Box::new(filtered_pkgs.keys())
-            };
-            let (rebuilt_engine, rebuilt_demands) = self.build_engine(
-                pkg_dep_graph,
-                pass.root_turbo_json,
-                engine_pkgs,
-                entrypoint_exclusions,
-                pass.engine_loader,
-                pass.env_at_execution_start,
-            )?;
-            engine = rebuilt_engine;
-            demands.extend(rebuilt_demands);
-        }
-
-        Ok((engine, demands))
+        )
     }
 
     /// Owners demanded by engine construction that the plan has not loaded.
     fn newly_demanded_owners(
-        lazy_plan: Option<&LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
+        lazy_plan: Option<&LazyPlan>,
         demands: &HashSet<ToolchainId>,
     ) -> HashSet<ToolchainId> {
         match lazy_plan {
@@ -1282,7 +1276,7 @@ impl<'a> TaskPlanner<'a> {
         settled: SettledEngine,
         selection: SelectionStrategy,
         root_turbo_json: &TurboJson,
-        turbo_json_loader: &UnifiedTurboJsonLoader,
+        turbo_json_loader: &TurboJsonLoader,
         scm: &SCM,
     ) -> Result<SettledEngine, Error> {
         let SettledEngine {
@@ -1508,7 +1502,7 @@ impl<'a> TaskPlanner<'a> {
         root_turbo_json: &TurboJson,
         filtered_pkgs: impl Iterator<Item = &'pkg PackageName>,
         entrypoint_exclusions: &HashSet<TaskId<'static>>,
-        turbo_json_loader: &impl turborepo_engine::TurboJsonLoader,
+        turbo_json_loader: &impl turborepo_task_graph::TurboJsonLoader,
         environment: &EnvironmentVariableMap,
     ) -> Result<(RunEngine, HashSet<ToolchainId>), Error> {
         let tasks = requested_tasks(pkg_dep_graph, &self.opts.run_opts.tasks)
@@ -1522,7 +1516,7 @@ impl<'a> TaskPlanner<'a> {
         };
         let task_io_environment =
             project_task_io_environment(pkg_dep_graph.task_io_env_vars_by_domain(), environment)
-                .map_err(Error::Env)?;
+                .map_err(Error::from)?;
         let mut builder = EngineBuilder::new(
             self.repo_root,
             pkg_dep_graph,
@@ -1545,6 +1539,10 @@ impl<'a> TaskPlanner<'a> {
 
         if self.add_all_tasks {
             builder = builder.add_all_tasks();
+        }
+
+        if self.opts.run_opts.parallel {
+            builder = builder.ignore_package_dependencies();
         }
 
         if !self.should_validate_engine {
