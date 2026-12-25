@@ -12,10 +12,10 @@ use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_trace_graph::{EdgeAttr, GraphView, NodeSet, Patch, Phase, RefFlags, RefKind};
 
 use super::{
-    Error, Framework, Repo, Run, host_defaults, repo_command, scm_changes, selection, supported,
+    ChangeInput, Error, Framework, Repo, host_defaults, run_selection, scm_source, supported,
     unsupported_config,
 };
-use crate::affected::Entries;
+use crate::{affected::Entries, selection::Run};
 
 /// A `--test` filter suppresses all other target kinds, including doctests.
 /// Any selected root that cannot be named this way needs the whole package.
@@ -53,13 +53,22 @@ pub fn affected_cargo_packages(
         return Ok(None);
     }
     host_defaults();
-    let mut cmd = repo_command(repo);
-    cmd.tests = vec![Framework::CargoTest.as_str().to_owned()];
-    if scm_changes(repo, &mut cmd, base.as_deref(), head.as_deref()).unwrap_or(0) == 0 {
+    let Ok((source, changed)) = scm_source(repo, base.as_deref(), head.as_deref()) else {
+        return Ok(None);
+    };
+    if changed == 0 {
         return Ok(None);
     }
     let plan = TestPlan::load(repo.root.as_std_path(), members, probe_env)?;
-    let doc = selection(cmd, Some(&plan))?;
+    let Ok(doc) = crate::commands::finish_anyhow(run_selection(
+        repo,
+        ChangeInput::Source(source),
+        vec![Framework::CargoTest.as_str().to_owned()],
+        false,
+        Some(&plan),
+    )) else {
+        return Ok(None);
+    };
     if doc.run == Run::All {
         return Ok(None);
     }

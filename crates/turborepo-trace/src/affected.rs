@@ -225,34 +225,10 @@ fn untracked_among(
         .collect()
 }
 
-/// The selection document of an `affected` run, handed over in process.
-pub(crate) type SelectionSink =
-    std::sync::Arc<std::sync::Mutex<Option<crate::selection::Document>>>;
-
-/// A host that calls `affected` in process (`turbo trace`): it says what the
-/// base is itself, and takes the selection document from `sink` (when set)
-/// instead of reading it as JSON.
-#[derive(Clone, Default)]
-pub(crate) struct Host<'a> {
-    pub(crate) cargo: Option<&'a crate::api::cargo::TestPlan>,
-    pub(crate) sink: Option<SelectionSink>,
-}
-
-/// Writes the selection document `doc` to `sink`, else as JSON to `out`.
-fn emit_selection(
-    doc: crate::selection::Document,
-    sink: Option<&SelectionSink>,
-    out: &mut dyn Write,
-) -> Result<()> {
-    match sink {
-        Some(sink) => {
-            *sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(doc);
-        }
-        None => {
-            serde_json::to_writer_pretty(&mut *out, &doc)?;
-            writeln!(out)?;
-        }
-    }
+/// Writes the selection document `doc` as JSON to `out`.
+fn emit_selection(doc: crate::selection::Document, out: &mut dyn Write) -> Result<()> {
+    serde_json::to_writer_pretty(&mut *out, &doc)?;
+    writeln!(out)?;
     Ok(())
 }
 
@@ -664,7 +640,7 @@ pub(crate) fn selection_options(root: &Path, runtime_only: bool, policy: Policy)
 /// base commit, no repository): the selection document names it apart from
 /// other errors.
 #[derive(Debug)]
-struct DiffUnreadable;
+pub(crate) struct DiffUnreadable;
 
 impl std::fmt::Display for DiffUnreadable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -742,15 +718,12 @@ fn write_notes_once(
 }
 
 pub fn cmd_affected(cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
-    cmd_affected_for(cmd, out, None)
+    cmd_affected_for(cmd, out)
 }
 
-/// [`cmd_affected`] for a `host` in process.
-pub(crate) fn cmd_affected_for(
-    cmd: AffectedCmd,
-    out: &mut dyn Write,
-    host: Option<&Host<'_>>,
-) -> Result<ExitCode> {
+/// The option set of `affected`, through the selection document's fail-open
+/// contract.
+fn cmd_affected_for(cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
     if cmd.format != AffectedFormat::Selection {
         if cmd.mode.is_some()
             || !cmd.run_all_if_changed.is_empty()
@@ -763,7 +736,7 @@ pub(crate) fn cmd_affected_for(
                  need --format selection"
             );
         }
-        return affected(cmd, out, host);
+        return affected(cmd, out);
     }
     // The selection document: whatever fails, the caller gets a document that says
     // the full set runs and why.
@@ -774,9 +747,8 @@ pub(crate) fn cmd_affected_for(
     let base = cmd.since.clone().filter(|s| !s.is_empty());
     let frameworks = cmd.tests.clone();
     let fail_open = !cmd.no_fail_open;
-    let sink = host.and_then(|h| h.sink.clone());
     let mut buf: Vec<u8> = Vec::new();
-    match affected(cmd, &mut buf, host) {
+    match affected(cmd, &mut buf) {
         Ok(code) => {
             out.write_all(&buf)?;
             Ok(code)
@@ -795,7 +767,7 @@ pub(crate) fn cmd_affected_for(
                 base,
                 frameworks,
             );
-            emit_selection(doc, sink.as_ref(), out)?;
+            emit_selection(doc, out)?;
             if fail_open {
                 turborepo_stdio::stderrln!(
                     "turbo trace: the selection failed, the full set runs: {e:#}"
@@ -1902,7 +1874,6 @@ struct ReportInput<'a, 'e, 'g> {
     why: Option<&'a crate::witness::WhyOpts>,
     explain: &'a [String],
     format: AffectedFormat,
-    sink: Option<&'a SelectionSink>,
     out: &'a mut dyn Write,
 }
 
@@ -1945,7 +1916,6 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
         why,
         explain,
         format,
-        sink,
         out,
     } = input;
     let SelectOutput {
@@ -2149,7 +2119,7 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
         match format {
             AffectedFormat::Selection => {
                 let doc = document.context("--format selection produced no document")?;
-                emit_selection(doc, sink, out)?;
+                emit_selection(doc, out)?;
             }
             AffectedFormat::List => {
                 let mut all: Vec<&str> = affected.clone();
@@ -2275,11 +2245,69 @@ fn report<'a: 'e, 'e, 'g>(input: ReportInput<'a, 'e, 'g>) -> Result<ReportOutput
     })
 }
 
-fn affected(
-    mut cmd: AffectedCmd,
-    out: &mut dyn Write,
-    host: Option<&Host<'_>>,
-) -> Result<ExitCode> {
+struct EngineSetup {
+    opts: EngineOptions,
+    aopts: AffectedOptions,
+    patch: turborepo_trace_graph::Patch,
+    cargo_entries: Option<Entries>,
+    #[cfg(feature = "rust")]
+    cargo_spared: Vec<(String, Vec<NodeId>)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_engine(
+    root: &Path,
+    g: &mut Graph,
+    git: Option<&Git>,
+    changes: &[Change],
+    policy: Policy,
+    runtime_only: bool,
+    strict: bool,
+    strict_eval: bool,
+    no_refresh: bool,
+    stats: bool,
+    cargo: Option<&crate::api::cargo::TestPlan>,
+) -> Result<EngineSetup> {
+    let mut opts = selection_options(root, runtime_only, policy);
+    opts.affected = opts.affected.strict_eval(strict_eval).strict(strict);
+    let aopts = opts.affected.clone();
+    // Under --strict a working-directory path keeps its reading from the repository
+    // root (`turborepo_trace_store::Graph::set_cwd_root_always`), and a read whose
+    // directory cannot be bounded is not resolved with the test that reaches it
+    // (`turborepo_trace_store::Graph::set_cwd_strict`).
+    g.set_cwd_root_always(strict);
+    g.set_cwd_strict(strict);
+    // Working-directory-relative references resolved per test (same node ids as
+    // `g`).
+    let mut patch = crate::graph::derived_patch(g, stats)?;
+    let cargo_entries = cargo
+        .map(|plan| {
+            let inventory = turborepo_trace_graph::NodeSet::from_iter_in(
+                g.node_count(),
+                g.tests(Some("cargo-test")),
+            );
+            #[cfg(feature = "rust")]
+            plan.feature_inputs(root, git, g, changes, &mut patch);
+            plan.apply(g, &inventory, &mut patch)
+        })
+        .transpose()?;
+    #[cfg(feature = "rust")]
+    let cargo_spared = if no_refresh || strict || !crate::configdiff::enabled() {
+        Vec::new()
+    } else {
+        crate::cargodiff::spare(root, g, changes, git, cargo_entries.is_some(), &mut patch)
+    };
+    Ok(EngineSetup {
+        opts,
+        aopts,
+        patch,
+        cargo_entries,
+        #[cfg(feature = "rust")]
+        cargo_spared,
+    })
+}
+
+fn affected(mut cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
     let t0 = Instant::now();
     // The test `why` explains is an entry, as one of `--explain` is.
     if let Some(test) = cmd.why.as_ref().and_then(|w| w.test.clone()) {
@@ -2318,10 +2346,9 @@ fn affected(
         ),
         None => None,
     };
-    // (A host in process, `turbo trace`, says nothing about the base here.)
     if let Some(g) = git
         .as_ref()
-        .filter(|g| !g.exact && cmd.change_source.is_none() && host.is_none())
+        .filter(|g| !g.exact && cmd.change_source.is_none())
     {
         turborepo_stdio::stderrln!("turbo trace: {}", g.describe());
     }
@@ -2391,46 +2418,26 @@ fn affected(
         OnUncertain::Unknown => Policy::Unknown,
         OnUncertain::Ignore => Policy::Ignore,
     };
-    let mut opts = selection_options(&root, cmd.runtime_only, policy);
-    opts.affected = opts
-        .affected
-        .strict_eval(cmd.strict_eval)
-        .strict(cmd.strict);
-    let aopts = opts.affected.clone();
-    // Under --strict a working-directory path keeps its reading from the repository
-    // root (`turborepo_trace_store::Graph::set_cwd_root_always`), and a read whose
-    // directory cannot be bounded is not resolved with the test that reaches it
-    // (`turborepo_trace_store::Graph::set_cwd_strict`).
-    g.set_cwd_root_always(cmd.strict);
-    g.set_cwd_strict(cmd.strict);
-    // Working-directory-relative references resolved per test (same node ids as
-    // `g`).
-    let mut patch = crate::graph::derived_patch(&g, cmd.stats)?;
-    let cargo_entries = host
-        .and_then(|h| h.cargo)
-        .map(|plan| {
-            let inventory = turborepo_trace_graph::NodeSet::from_iter_in(
-                g.node_count(),
-                g.tests(Some("cargo-test")),
-            );
-            #[cfg(feature = "rust")]
-            plan.feature_inputs(&root, git.as_ref(), &g, &changes, &mut patch);
-            plan.apply(&g, &inventory, &mut patch)
-        })
-        .transpose()?;
-    #[cfg(feature = "rust")]
-    let cargo_spared = if cmd.no_refresh || cmd.strict || !crate::configdiff::enabled() {
-        Vec::new()
-    } else {
-        crate::cargodiff::spare(
-            &root,
-            &g,
-            &changes,
-            git.as_ref(),
-            cargo_entries.is_some(),
-            &mut patch,
-        )
-    };
+    let EngineSetup {
+        opts,
+        aopts,
+        patch,
+        cargo_entries,
+        #[cfg(feature = "rust")]
+        cargo_spared,
+    } = prepare_engine(
+        &root,
+        &mut g,
+        git.as_ref(),
+        &changes,
+        policy,
+        cmd.runtime_only,
+        cmd.strict,
+        cmd.strict_eval,
+        cmd.no_refresh,
+        cmd.stats,
+        None,
+    )?;
     let dg = turborepo_trace_graph::Patched::new(&g, patch);
     turborepo_trace_core::timing::mark("affected: derived layer");
     let engine = Engine::with_options(&dg, opts);
@@ -2658,7 +2665,6 @@ fn affected(
         why: cmd.why.as_ref(),
         explain: &cmd.explain,
         format: cmd.format,
-        sink: host.and_then(|h| h.sink.as_ref()),
         out,
     })?;
     turborepo_trace_core::timing::mark("affected: output");
@@ -2667,6 +2673,273 @@ fn affected(
         return Ok(exit_code);
     }
     Ok(why_code)
+}
+
+/// What a product run asks of the stages.
+pub(crate) enum ProductMode {
+    /// The selection document (`--format selection --mode enforce`).
+    Selection,
+    /// The readable explanation of these entries.
+    Explain(Vec<String>),
+    /// The witnesses of one entry, or the summary (`why`).
+    Why(crate::witness::WhyOpts),
+}
+
+/// The typed request of the product API (`turbo trace` and `turbo run`): the
+/// stages the command and the harness share, without the harness's options.
+pub(crate) struct ProductInput<'a> {
+    pub(crate) loc: GraphLoc,
+    pub(crate) cache_dirs: Vec<PathBuf>,
+    pub(crate) changed: Vec<String>,
+    pub(crate) change_source: Option<std::sync::Arc<dyn turborepo_trace_graph::ChangeSource>>,
+    pub(crate) tests: Vec<String>,
+    pub(crate) strict: bool,
+    pub(crate) mode: ProductMode,
+    pub(crate) cargo: Option<&'a crate::api::cargo::TestPlan>,
+}
+
+/// What a product run produces: the selection document, or the rendered exit
+/// code of `--explain` and `why`.
+pub(crate) enum ProductOutput {
+    Selection(Box<crate::selection::Document>),
+    ExitCode(ExitCode),
+}
+
+/// Runs the typed stages for the product API, without a command-line option
+/// structure or an in-process document hand-off.
+pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<ProductOutput> {
+    let ProductInput {
+        loc,
+        cache_dirs,
+        changed,
+        change_source,
+        tests,
+        strict,
+        mode,
+        cargo,
+    } = input;
+    let (format, mut explain, why) = match mode {
+        ProductMode::Selection => (AffectedFormat::Selection, Vec::new(), None),
+        ProductMode::Explain(explain) => (AffectedFormat::List, explain, None),
+        ProductMode::Why(why) => (AffectedFormat::List, Vec::new(), Some(why)),
+    };
+    if let Some(test) = why.as_ref().and_then(|w| w.test.clone()) {
+        explain = vec![test];
+    }
+    turborepo_trace_core::timing::mark("affected: start");
+    let (root, _) = loc.resolve()?;
+    let root = std::fs::canonicalize(&root).unwrap_or(root);
+    if tests.is_empty() && explain.is_empty() && why.is_none() {
+        bail!(
+            "no entries: pass files or globs, --entries-from <file>, --tests <framework> or \
+             --tasks <glob>"
+        );
+    }
+    let source_base = change_source.as_ref().and_then(|s| s.base());
+    let since = if change_source.is_some() {
+        source_base.as_deref()
+    } else {
+        None
+    };
+    let git = match since {
+        Some(rev) => Some(
+            Git::new(&root, rev, lockdiff::exact_base(false))
+                .map_err(|e| e.context(DiffUnreadable))?,
+        ),
+        None => None,
+    };
+    let since_given = since;
+    let since = git.as_ref().map(|g| g.rev.as_str());
+    let explicit = !changed.is_empty() || change_source.is_some();
+    if !explicit && git.is_none() {
+        bail!("no changes: pass --changed, --changed-from or --since");
+    }
+    let cwd = cwd()?;
+
+    let OpenedGraph {
+        graph: mut g,
+        report,
+    } = open_graph(OpenGraph {
+        loc: &loc,
+        no_refresh: false,
+        stats: false,
+    })?;
+    turborepo_trace_core::timing::mark("affected: refresh + load");
+    let ChangesOutput {
+        changes,
+        bare,
+        pre,
+        steer,
+        steering_changes,
+    } = changes(ChangesInput {
+        root: &root,
+        cwd: &cwd,
+        loc: &loc,
+        graph: &g,
+        report: report.as_ref(),
+        git: git.as_ref(),
+        tracked: None,
+        changed: &changed,
+        changed_from: &[],
+        change_source: change_source.as_ref(),
+        cache_dirs: &cache_dirs,
+        steering: &[],
+        no_steering: false,
+    })?;
+    turborepo_trace_core::timing::mark("affected: changes");
+
+    let policy = Policy::Affected;
+    let EngineSetup {
+        opts,
+        aopts,
+        patch,
+        cargo_entries,
+        #[cfg(feature = "rust")]
+        cargo_spared,
+    } = prepare_engine(
+        &root,
+        &mut g,
+        git.as_ref(),
+        &changes,
+        policy,
+        false,
+        strict,
+        false,
+        false,
+        false,
+        cargo,
+    )?;
+    let dg = turborepo_trace_graph::Patched::new(&g, patch);
+    turborepo_trace_core::timing::mark("affected: derived layer");
+    let engine = Engine::with_options(&dg, opts);
+
+    let EvaluateOutput {
+        fx,
+        cfx,
+        tsfx,
+        cs,
+        entries,
+        task_entries,
+        report,
+        pruned,
+        mut alone,
+        export_notes,
+        pruning_json,
+        barrel_candidates,
+        barrel_rejected,
+        steering_reach,
+        steering_only,
+        eval_opts,
+        ..
+    } = evaluate(EvaluateInput {
+        root: &root,
+        loc: &loc,
+        graph: &g,
+        view: &dg,
+        engine: &engine,
+        git: &git,
+        changes: &changes,
+        bare: &bare,
+        pre,
+        steer: &steer,
+        steering_changes: &steering_changes,
+        cargo_entries,
+        #[cfg(feature = "rust")]
+        cargo_spared,
+        policy,
+        aopts: &aopts,
+        strict,
+        no_workflows: false,
+        no_refresh: false,
+        why: why.is_some(),
+        names_report: None,
+        entry_specs: &[],
+        entries_opt: &[],
+        entries_from: &[],
+        tests: &tests,
+        tasks: &[],
+        all_tasks: false,
+        explain: &explain,
+    })?;
+    turborepo_trace_core::timing::mark("affected: steering + workflow runs");
+    alone.no_change(|| {
+        let none = ChangeSet::new();
+        crate::barrel::evaluate(
+            &engine,
+            &root,
+            &none,
+            &entries.set,
+            &eval_opts,
+            None,
+            None,
+            None,
+        )
+        .report
+    });
+    let missing_verdict = Some(Verdict::Affected);
+    let selection = select(SelectInput {
+        root: &root,
+        graph: &g,
+        report: &report,
+        entries: &entries,
+        task_entries: &task_entries,
+        changes: &changes,
+        missing_verdict,
+        why: why.is_some(),
+        format,
+        mode: (format == AffectedFormat::Selection).then_some(crate::selection::Mode::Enforce),
+        since_given,
+        since,
+        merge_bases: git.as_ref().map_or(&[][..], |g| g.bases.as_slice()),
+        entry_specs: &[],
+        entries_opt: &[],
+        entries_from: &[],
+        tests: &tests,
+        explain: &explain,
+        not_tests: &[],
+        run_all_if_changed: &[],
+        full_package: &[],
+    })?;
+    if format == AffectedFormat::Selection {
+        let doc = selection
+            .document
+            .context("--format selection produced no document")?;
+        turborepo_trace_core::timing::mark("affected: output");
+        return Ok(ProductOutput::Selection(Box::new(doc)));
+    }
+    let ReportOutput { why_code, .. } = self::report(ReportInput {
+        root: &root,
+        cwd: &cwd,
+        graph: &g,
+        view: &dg,
+        report: &report,
+        alone: &alone,
+        entries: &entries,
+        changes: &changes,
+        engine: &engine,
+        aopts: &aopts,
+        pruned: &pruned,
+        export_notes: &export_notes,
+        cfx: &cfx,
+        tsfx: &tsfx,
+        steering_changes: &steering_changes,
+        steering_reach: &steering_reach,
+        steering_only,
+        fx: &fx,
+        cs: &cs,
+        git: &git,
+        barrel_candidates: &barrel_candidates,
+        barrel_rejected: &barrel_rejected,
+        pruning_json: &pruning_json,
+        selection,
+        missing_verdict,
+        why: why.as_ref(),
+        explain: &explain,
+        format,
+        out,
+    })?;
+    turborepo_trace_core::timing::mark("affected: output");
+    Ok(ProductOutput::ExitCode(why_code))
 }
 
 /// For every changed turbo config (`turbo.json`, `turbo.jsonc`), the sections
