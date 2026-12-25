@@ -1186,54 +1186,6 @@ impl APIAuth {
     }
 }
 
-// Anon Client
-#[derive(Clone)]
-pub struct AnonAPIClient {
-    client: reqwest::Client,
-    base_url: String,
-    user_agent: String,
-}
-
-impl AnonAPIClient {
-    fn make_url(&self, endpoint: &str) -> String {
-        format!("{}{}", self.base_url, endpoint)
-    }
-
-    pub fn new(base_url: impl AsRef<str>, timeout: u64, version: &str) -> Result<Self> {
-        let client_build = if timeout != 0 {
-            reqwest::Client::builder()
-                .timeout(Duration::from_secs(timeout))
-                .build()
-        } else {
-            reqwest::Client::builder().build()
-        };
-
-        let client = client_build.map_err(Error::TlsError)?;
-
-        let user_agent = build_user_agent(version);
-        Ok(AnonAPIClient {
-            client,
-            base_url: base_url.as_ref().to_string(),
-            user_agent,
-        })
-    }
-
-    /// Creates an AnonAPIClient using a pre-built `reqwest::Client`, avoiding
-    /// redundant TLS initialization.
-    pub fn new_with_client(
-        client: reqwest::Client,
-        base_url: impl AsRef<str>,
-        version: &str,
-    ) -> Self {
-        let user_agent = build_user_agent(version);
-        AnonAPIClient {
-            client,
-            base_url: base_url.as_ref().to_string(),
-            user_agent,
-        }
-    }
-}
-
 pub(crate) fn add_ai_agent_header(builder: RequestBuilder) -> RequestBuilder {
     match turborepo_ai_agents::get_agent() {
         Some(agent) => builder.header("x-ai-agent", agent),
@@ -1264,8 +1216,9 @@ mod test {
     use url::Url;
 
     use crate::{
-        APIAuth, APIClient, AnonAPIClient, CacheClient, CachingStatus, Client, Credential, Error,
-        Rejection, TokenClient, TokenKind, telemetry::TelemetryClient,
+        APIAuth, APIClient, CacheClient, CachingStatus, Client, Credential, Error, Rejection,
+        SharedHttpClient, TokenClient, TokenKind,
+        telemetry::{DeferredTelemetryClient, TelemetryClient},
     };
 
     #[tokio::test]
@@ -1950,7 +1903,7 @@ mod test {
 
         let base_url = format!("http://localhost:{port}");
 
-        let client = AnonAPIClient::new(&base_url, 10, "2.0.0")?;
+        let client = DeferredTelemetryClient::new(SharedHttpClient::new(), &base_url, "2.0.0");
 
         let events = vec![
             TelemetryEvent::Generic(TelemetryGenericEvent {
@@ -1992,7 +1945,7 @@ mod test {
 
         let base_url = format!("http://localhost:{port}");
 
-        let client = AnonAPIClient::new(&base_url, 10, "2.0.0")?;
+        let client = DeferredTelemetryClient::new(SharedHttpClient::new(), &base_url, "2.0.0");
 
         let events = vec![];
 
@@ -2021,7 +1974,7 @@ mod test {
 
         let base_url = format!("http://localhost:{port}");
 
-        let client = AnonAPIClient::new(&base_url, 10, "2.0.0")?;
+        let client = DeferredTelemetryClient::new(SharedHttpClient::new(), &base_url, "2.0.0");
 
         let events = vec![TelemetryEvent::Generic(TelemetryGenericEvent {
             id: "generic-id".to_string(),
@@ -2370,33 +2323,6 @@ mod test {
                 None,
             )
             .await?;
-
-        handle.abort();
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn test_anon_client_no_timeout() -> Result<()> {
-        let port = turborepo_vercel_api_mock::request_open_port().unwrap();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
-        tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
-
-        let base_url = format!("http://localhost:{port}");
-        // timeout=0 means no timeout
-        let client = AnonAPIClient::new(&base_url, 0, "2.0.0")?;
-
-        let events = vec![TelemetryEvent::Generic(TelemetryGenericEvent {
-            id: "no-timeout-id".to_string(),
-            key: "key".to_string(),
-            value: "value".to_string(),
-            parent_id: None,
-        })];
-
-        let result = client
-            .record_telemetry(events, "test-id", "test-session")
-            .await;
-        assert!(result.is_ok());
 
         handle.abort();
         Ok(())
