@@ -2,7 +2,7 @@ import path from "node:path";
 import fs from "fs-extra";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect } from "@jest/globals";
-import { transformer, fixGlobPattern } from "../src/transforms/clean-globs";
+import { transformer, fixGlobPattern } from "../src/transforms/v1/clean-globs";
 
 describe("clean-globs", () => {
   const { useFixture } = setupTestFixtures({

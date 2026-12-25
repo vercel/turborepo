@@ -3,11 +3,11 @@ import fs from "fs-extra";
 import type { PackageJson } from "@turbo/utils/types";
 import { resolveTurboConfigPath } from "@turbo/utils/get-turbo-configs";
 import type { Schema } from "@turbo/types";
-import type { TransformerResults } from "../runner";
-import { getTransformerHelpers } from "../utils/get-transformer-helpers";
-import { loadTurboJson } from "../utils/load-turbo-json";
-import { assertWritablePath } from "../utils/assert-writable-path";
-import type { Transformer, TransformerArgs } from "../types";
+import type { TransformerResults } from "../../runner";
+import { getTransformerHelpers } from "../../utils/get-transformer-helpers";
+import { loadTurboJson } from "../../utils/load-turbo-json";
+import { assertWritablePath } from "../../utils/assert-writable-path";
+import type { Transformer, TransformerArgs } from "../../types";
 
 // transformer details
 const TRANSFORMER = "create-turbo-config";

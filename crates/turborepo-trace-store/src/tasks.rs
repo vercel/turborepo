@@ -38,10 +38,9 @@ use std::{
 
 use turborepo_trace_core::{
     AnalyzedEdge, Edge, FileAnalysis, Phase, RefFlags, RefKind, Span, Target, Tracer, Uncertainty,
-    UncertaintyKind,
+    UncertaintyKind, fsx,
     record::{self, Observations},
 };
-use turborepo_trace_frameworks::fsx;
 use turborepo_trace_tasks::{
     Options, Task,
     registry::Recognition,

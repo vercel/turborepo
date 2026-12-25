@@ -16,8 +16,7 @@
 //!   [`SourceCx::find_files`], which skips nested packages and `node_modules`,
 //!   for sources whose files can live in subdirectories (Dockerfiles,
 //!   workflows).
-//! - Read files only through [`turborepo_trace_frameworks::fsx`] (shared
-//!   `DirCache`).
+//! - Read files only through [`turborepo_trace_core::fsx`] (shared `DirCache`).
 //! - The defining files (the `package.json`, `turbo.json`, `Makefile`) go into
 //!   [`DiscoveredTask::files`]; they are config inputs of the task.
 //! - [`Contribution::Augments`] adds to a task another source defines and is
@@ -50,7 +49,7 @@ use std::{
 };
 
 use serde::Serialize;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::fsx;
 
 use crate::{
     registry::Recognizer,

@@ -262,6 +262,7 @@ pub struct PackageGraphNodeView<'a> {
     directory: Option<&'a AnchoredSystemPath>,
     definition_path: Option<&'a AnchoredSystemPath>,
     toolchain: Option<&'a crate::toolchain::ToolchainId>,
+    task_contract: Option<&'a crate::task_contracts::ScopeTaskContract>,
 }
 
 /// Identity-bearing execution context for a Turbo task namespace.
@@ -385,17 +386,6 @@ impl<'a> PackageTaskContext<'a> {
             .unwrap_or_default()
     }
 
-    /// Whether this real package/root scope is defined by package.json.
-    pub fn is_package_json_scope(&self) -> bool {
-        is_package_json_definition(
-            matches!(
-                self.kind,
-                PackageTaskContextKind::Root | PackageTaskContextKind::Package
-            ),
-            self.definition_path,
-        )
-    }
-
     pub fn external_declarations(&self) -> PackageExternalDeclarations<'_> {
         self.external_declarations
             .for_package(self.package.as_str())
@@ -420,7 +410,7 @@ impl<'a> PackageTaskContext<'a> {
     pub fn root_dependency_inputs(&self) -> RootDependencyInputs {
         RootDependencyInputs::for_namespace(
             self.kind == PackageTaskContextKind::Root,
-            self.toolchain,
+            Some(&self.task_contract),
         )
     }
 }
@@ -442,29 +432,13 @@ impl<'a> PackageGraphNodeView<'a> {
         self.definition_path
     }
 
-    /// Whether this real package/root scope is defined by package.json.
-    pub fn is_package_json_scope(&self) -> bool {
-        is_package_json_definition(
-            matches!(
-                self.kind,
-                PackageGraphNodeKind::Package | PackageGraphNodeKind::RootJavaScript
-            ),
-            self.definition_path,
-        )
-    }
-
     pub fn toolchain(&self) -> Option<&'a crate::toolchain::ToolchainId> {
         self.toolchain
     }
-}
 
-fn is_package_json_definition(
-    is_package_scope: bool,
-    definition_path: Option<&AnchoredSystemPath>,
-) -> bool {
-    is_package_scope
-        && definition_path
-            .is_some_and(|path| path.as_path().file_name() == Some("package.json".as_ref()))
+    pub fn task_contract(&self) -> Option<&'a crate::task_contracts::ScopeTaskContract> {
+        self.task_contract
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1037,6 +1011,7 @@ impl PackageGraph {
                 directory: None,
                 definition_path: None,
                 toolchain: None,
+                task_contract: None,
             }),
             PackageNode::Workspace(package) => self.package_view(package),
         }
@@ -1055,6 +1030,7 @@ impl PackageGraph {
                     directory: Some(self.knowledge.repository_directory()),
                     definition_path: Some(scope.definition_path()),
                     toolchain: Some(scope.toolchain()),
+                    task_contract: Some(scope.task_contract()),
                 })
             }
             PackageName::Other(name) => {
@@ -1069,6 +1045,7 @@ impl PackageGraph {
                     directory: Some(scope.directory()),
                     definition_path: Some(scope.definition_path()),
                     toolchain: Some(scope.toolchain()),
+                    task_contract: Some(scope.task_contract()),
                 })
             }
         }
@@ -1162,6 +1139,7 @@ impl PackageGraph {
                     directory: Some(scope.directory()),
                     definition_path: Some(scope.definition_path()),
                     toolchain: Some(scope.toolchain()),
+                    task_contract: Some(scope.task_contract()),
                 };
                 (node, Some(view))
             }))
@@ -2289,25 +2267,36 @@ mod test {
     #[test]
     fn package_json_scope_is_independent_of_toolchain_provenance() {
         let custom_toolchain = crate::toolchain::ToolchainId::new("custom");
-        let package_json = AnchoredSystemPath::new("packages/app/package.json").unwrap();
+        let package_json_contract =
+            crate::task_contracts::ScopeTaskContract::empty().with_package_json_scope();
         let custom_view = PackageGraphNodeView {
             kind: PackageGraphNodeKind::Package,
             name_source: None,
             directory: None,
-            definition_path: Some(package_json),
+            definition_path: None,
             toolchain: Some(&custom_toolchain),
+            task_contract: Some(&package_json_contract),
         };
-        assert!(custom_view.is_package_json_scope());
+        assert!(
+            custom_view
+                .task_contract()
+                .is_some_and(crate::task_contracts::ScopeTaskContract::is_package_json_scope)
+        );
 
-        let cargo_toml = AnchoredSystemPath::new("packages/app/Cargo.toml").unwrap();
+        let native_contract = crate::task_contracts::ScopeTaskContract::empty();
         let javascript_view = PackageGraphNodeView {
             kind: PackageGraphNodeKind::Package,
             name_source: None,
             directory: None,
-            definition_path: Some(cargo_toml),
+            definition_path: None,
             toolchain: Some(&crate::toolchain::ToolchainId::JAVASCRIPT),
+            task_contract: Some(&native_contract),
         };
-        assert!(!javascript_view.is_package_json_scope());
+        assert!(
+            !javascript_view
+                .task_contract()
+                .is_some_and(crate::task_contracts::ScopeTaskContract::is_package_json_scope)
+        );
     }
 
     struct MockDiscovery;
@@ -4840,7 +4829,7 @@ version = "0.1.0"
         );
         assert_eq!(root_context.kind(), PackageTaskContextKind::Root);
         assert_eq!(root_context.toolchain(), None);
-        assert!(!root_context.is_package_json_scope());
+        assert!(!root_context.task_contract().is_package_json_scope());
         assert_eq!(pkg_graph.package_definition_path(&PackageName::Root), None);
         assert_eq!(pkg_graph.package_toolchain(&PackageName::Root), None);
         assert!(
