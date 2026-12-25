@@ -189,14 +189,11 @@ pub fn validate_with_has_no_topo(_validator: &Validator, turbo_json: &TurboJson)
         .tasks
         .values()
         .flat_map(|definition| {
-            definition.with.iter().flatten().filter_map(|with_task| {
-                if with_task.starts_with(TOPOLOGICAL_PIPELINE_DELIMITER) {
-                    let (span, text) = with_task.span_and_text("turbo.json");
-                    Some(Error::InvalidTaskWith { span, text })
-                } else {
-                    None
-                }
-            })
+            definition
+                .with
+                .iter()
+                .flatten()
+                .filter_map(|with_task| crate::processed::parse_with_entry(with_task.clone()).err())
         })
         .collect()
 }
@@ -464,5 +461,20 @@ mod tests {
         let turbo_json = TurboJson::try_from(RawTurboJson::from(raw)).unwrap();
         let errors = Validator::new().validate_turbo_json(&PackageName::from("web"), &turbo_json);
         assert!(errors.is_empty(), "got: {errors:?}");
+    }
+
+    #[test]
+    fn test_with_topological_prefix_rejected_for_unselected_tasks() {
+        let raw = crate::RawRootTurboJson::parse(
+            r#"{"tasks":{"build":{},"dev":{"with":["^build"]}}}"#,
+            "turbo.json",
+        )
+        .unwrap();
+        let turbo_json = TurboJson::try_from(RawTurboJson::try_from(raw).unwrap()).unwrap();
+        let errors = Validator::new().validate_turbo_json(&PackageName::Root, &turbo_json);
+        assert!(
+            matches!(errors.as_slice(), [Error::InvalidTaskWith { .. }]),
+            "got: {errors:?}"
+        );
     }
 }

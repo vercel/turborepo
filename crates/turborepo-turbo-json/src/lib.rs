@@ -102,13 +102,11 @@ impl TryFrom<RawTurboJson> for TurboJson {
             return Err(Error::PipelineField { span, text });
         }
 
-        // `futureFlags` and `setup` keys are only allowed in root turbo.json
-        let is_workspace_config = raw_turbo.extends.is_some();
-        if is_workspace_config && let Some(future_flags) = raw_turbo.future_flags {
-            let (span, text) = future_flags.span_and_text("turbo.json");
-            return Err(Error::FutureFlagsInPackage { span, text });
-        }
-        if is_workspace_config && let Some(setup) = raw_turbo.setup {
+        // `setup` is only allowed in root turbo.json. `futureFlags` is
+        // rejected by the package parser before reaching this conversion.
+        if raw_turbo.extends.is_some()
+            && let Some(setup) = raw_turbo.setup
+        {
             let (span, text) = setup.span_and_text("turbo.json");
             return Err(Error::SetupInPackage { span, text });
         }
@@ -613,34 +611,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_future_flags_not_allowed_in_workspace() {
-        let json = r#"{
-            "extends": ["//"],
-            "tasks": {
-                "build": {}
-            },
-            "futureFlags": {
-                "experimentalSetup": true
-            }
-        }"#;
-
-        let (deserialized, _) = deserialize_from_json_str(
-            json,
-            JsonParserOptions::default().with_allow_comments(),
-            "turbo.json",
-        );
-        let raw_turbo_json: RawTurboJson = deserialized.unwrap();
-
-        // Try to convert to TurboJson - this should fail
-        let turbo_json_result = TurboJson::try_from(raw_turbo_json);
-        assert!(turbo_json_result.is_err());
-
-        let error = turbo_json_result.unwrap_err();
-        let error_str = error.to_string();
-        assert!(
-            error_str.contains("The \"futureFlags\" key can only be used in the root turbo.json")
-        );
+    #[test_case(r#"{"globalEnv":["$SECRET"]}"#, "globalEnv" ; "globalEnv")]
+    #[test_case(r#"{"globalPassThroughEnv":["$SECRET"]}"#, "globalPassThroughEnv" ; "globalPassThroughEnv")]
+    #[test_case(r#"{"futureFlags":{"globalConfiguration":true},"global":{"env":["$SECRET"]}}"#, "globalEnv" ; "global env block")]
+    #[test_case(r#"{"futureFlags":{"globalConfiguration":true},"global":{"passThroughEnv":["$SECRET"]}}"#, "globalPassThroughEnv" ; "global passThroughEnv block")]
+    fn test_global_env_lists_reject_pipeline_delimiter(json: &str, expected_key: &str) {
+        let raw: RawTurboJson = RawRootTurboJson::parse(json, "turbo.json")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let err = TurboJson::try_from(raw).unwrap_err();
+        let Error::InvalidEnvPrefix(err) = err else {
+            panic!("expected InvalidEnvPrefix, got: {err:?}");
+        };
+        assert_eq!(err.key, expected_key);
+        assert_eq!(err.value, "$SECRET");
+        assert!(err.span.is_some());
+        assert_eq!(err.text.name(), "turbo.json");
     }
 
     #[test]
