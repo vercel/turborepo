@@ -199,7 +199,10 @@ function deleteValue(text: string, edit: DeleteEdit): string {
 function leadingSkip(between: string): number {
   const lineBreak = firstLineBreakOutsideComments(between);
   if (lineBreak !== -1) {
-    return lineBreak + (between[lineBreak] === "\r" && between[lineBreak + 1] === "\n" ? 2 : 1);
+    return (
+      lineBreak +
+      (between[lineBreak] === "\r" && between[lineBreak + 1] === "\n" ? 2 : 1)
+    );
   }
   const commentEnd = between.lastIndexOf("*/");
   return commentEnd === -1 ? 0 : commentEnd + 2;
@@ -209,7 +212,11 @@ function firstLineBreakOutsideComments(text: string): number {
   let index = 0;
   while (index < text.length) {
     if (text.startsWith("//", index)) {
-      while (index < text.length && text[index] !== "\n" && text[index] !== "\r") {
+      while (
+        index < text.length &&
+        text[index] !== "\n" &&
+        text[index] !== "\r"
+      ) {
         index += 1;
       }
       return index < text.length ? index : -1;
