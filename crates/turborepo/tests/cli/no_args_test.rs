@@ -439,3 +439,19 @@ mod picker_pty_tests {
         assert_eq!(extract_dry_run_task_ids(&text), vec!["my-app#build"]);
     }
 }
+
+#[test]
+fn test_no_task_help_path_does_not_open_cache() {
+    for args in [vec!["run"], vec!["watch"]] {
+        let tempdir = tempfile::tempdir().unwrap();
+        let dir = tempdir.path();
+        setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();
+
+        let output = run_turbo(dir, &args);
+        assert!(!output.status.success());
+        assert!(
+            !dir.join(".turbo/cache").exists(),
+            "{args:?} opened a cache it does not use"
+        );
+    }
+}
