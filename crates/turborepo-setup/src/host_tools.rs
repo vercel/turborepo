@@ -977,14 +977,28 @@ fn run_probe_with_env(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> Result<String, String> {
-    let output = Command::new(executable)
-        .args(args)
-        .envs(envs.iter().copied())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("failed to execute: {e}"))?;
+    let mut attempts = 0u32;
+    let output = loop {
+        match Command::new(executable)
+            .args(args)
+            .envs(envs.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            Ok(output) => break output,
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(
+                    10 * u64::from(attempts),
+                ));
+            }
+            Err(e) => return Err(format!("failed to execute: {e}")),
+        }
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
