@@ -92,7 +92,7 @@ impl TurboRunner for TurboCliRunner<'_> {
         };
         let discovers = discovers_only(args.command.as_ref());
         let base =
-            crate::commands::CommandBase::new(args, root.to_owned(), get_version(), ui, self.env)?;
+            crate::commands::CommandBase::new(&args, root.to_owned(), get_version(), ui, self.env)?;
         // Without a probe that needs a managed tool, routing is unchanged.
         if discovers && !crate::commands::managed::discovery_probes_tools(&base.opts.future_flags) {
             return Ok(None);

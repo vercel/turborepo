@@ -79,7 +79,7 @@ fn input(f: &Fixture, mode: &str) -> turborepo_run::RunBuilderInput {
     .unwrap();
     let root = turbopath::AbsoluteSystemPathBuf::try_from(f.owned.root()).unwrap();
     let mut input = CommandBase::new(
-        args,
+        &args,
         root,
         "managed-fixture",
         turborepo_style::ColorConfig::new(true),

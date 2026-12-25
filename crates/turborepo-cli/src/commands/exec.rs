@@ -68,13 +68,7 @@ pub fn run(
     color_config: ColorConfig,
     env: &Env,
 ) -> Result<i32, cli::Error> {
-    let base = CommandBase::new(
-        args.clone(),
-        repo_root.to_owned(),
-        get_version(),
-        color_config,
-        env,
-    )?;
+    let base = CommandBase::new(args, repo_root.to_owned(), get_version(), color_config, env)?;
     if !base.opts.future_flags.experimental_setup {
         return Err(Error::Disabled.into());
     }
@@ -102,13 +96,7 @@ pub fn print_env(
     color_config: ColorConfig,
     env: &Env,
 ) -> Result<i32, cli::Error> {
-    let base = CommandBase::new(
-        args.clone(),
-        repo_root.to_owned(),
-        get_version(),
-        color_config,
-        env,
-    )?;
+    let base = CommandBase::new(args, repo_root.to_owned(), get_version(), color_config, env)?;
     if !base.opts.future_flags.experimental_setup {
         return Err(Error::Disabled.into());
     }
