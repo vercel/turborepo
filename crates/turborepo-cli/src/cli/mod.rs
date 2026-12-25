@@ -752,11 +752,15 @@ async fn dispatch_command(
             query,
             docs_version,
         } => {
-            let event = CommandEventBuilder::new("docs").with_parent(root_telemetry);
-            event.track_call();
-
-            docs::run(query, docs_version.as_deref()).await?;
-            Ok(0)
+            dispatch(
+                docs::Docs {
+                    query: query.clone(),
+                    docs_version: docs_version.clone(),
+                },
+                root_telemetry,
+                || Ok(()),
+            )
+            .await
         }
         Command::Generate {
             tag,

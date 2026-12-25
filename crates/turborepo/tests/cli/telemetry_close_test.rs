@@ -4,6 +4,8 @@ use std::{fs, net::TcpListener, path::Path};
 
 use serde_json::Value;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::common::docs_upstream::{CA_PATH, DocsUpstream};
 use crate::common::{setup, turbo_command};
 
 /// Variables that would let `maintain_agent_guidance` write a file into the
@@ -33,10 +35,19 @@ struct TelemetryRun {
 /// outside the repository, debug output of every flushed event, and a local
 /// proxy that accepts connections but never answers.
 fn run_with_telemetry(repo: &Path, args: &[&str], env: &[(&str, &str)]) -> TelemetryRun {
-    let config = tempfile::tempdir().expect("create telemetry config directory");
     let proxy = TcpListener::bind("127.0.0.1:0").expect("bind telemetry proxy");
     proxy.set_nonblocking(true).expect("nonblocking proxy");
     let proxy_url = format!("http://{}", proxy.local_addr().expect("proxy address"));
+    run_with_telemetry_proxy(repo, args, env, &proxy_url)
+}
+
+fn run_with_telemetry_proxy(
+    repo: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+    proxy_url: &str,
+) -> TelemetryRun {
+    let config = tempfile::tempdir().expect("create telemetry config directory");
     let mut command = turbo_command(repo);
     command
         .env("HOME", config.path())
@@ -45,9 +56,9 @@ fn run_with_telemetry(repo: &Path, args: &[&str], env: &[(&str, &str)]) -> Telem
         .env("VERCEL_CONFIG_DIR_PATH", config.path())
         .env("DO_NOT_TRACK", "0")
         .env("TURBO_TELEMETRY_DEBUG", "1")
-        .env("HTTP_PROXY", &proxy_url)
-        .env("HTTPS_PROXY", &proxy_url)
-        .env("ALL_PROXY", &proxy_url)
+        .env("HTTP_PROXY", proxy_url)
+        .env("HTTPS_PROXY", proxy_url)
+        .env("ALL_PROXY", proxy_url)
         .env("NO_PROXY", "")
         .args(args);
     for variable in AGENT_ENV {
@@ -490,4 +501,91 @@ fn telemetry_closes_when_daemon_context_fails() {
         run.stdout
     );
     assert!(has_command_call(&run, "daemon"), "{}", run.stdout);
+}
+
+#[test]
+fn telemetry_closes_after_docs_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_with_telemetry(
+        dir.path(),
+        &[
+            "--skip-infer",
+            "docs",
+            "configuration",
+            "--docs-version",
+            "2.7.4",
+        ],
+        &[],
+    );
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr
+            .contains("Version '2.7.4' is too old. Minimum supported version is 2.7.5"),
+        "expected version error, got: {}",
+        run.stderr
+    );
+    assert!(!run.stdout.contains("Found "), "{}", run.stdout);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "docs"), "{}", run.stdout);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn telemetry_closes_after_docs_succeeds() {
+    let upstream = DocsUpstream::new(
+        r#"[{"content":"Configuration","url":"/reference/configuration","type":"page"}]"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_with_telemetry_proxy(
+        dir.path(),
+        &[
+            "--skip-infer",
+            "docs",
+            "configuration",
+            "--docs-version",
+            "2.7.5",
+        ],
+        &[("SSL_CERT_FILE", CA_PATH)],
+        upstream.proxy(),
+    );
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("Found 1 result for 'configuration':"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "docs"), "{}", run.stdout);
+    assert_eq!(upstream.requests(), 1);
 }
