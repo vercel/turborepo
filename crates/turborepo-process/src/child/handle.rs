@@ -4,86 +4,25 @@ use portable_pty::{Child as PtyChild, MasterPty as PtyController, native_pty_sys
 use tokio::{process::Command as TokioCommand, sync::mpsc};
 use tracing::debug;
 
+use super::process_scope::ProcessScope;
 #[cfg(unix)]
 use super::process_scope::{
-    ProcessGroupScope, ProcessScope, PtyProcessScope, TargetIdentity, capture_target_identity,
+    ProcessGroupScope, PtyProcessScope, TargetIdentity, capture_target_identity,
+};
+#[cfg(windows)]
+use super::process_scope::{
+    SharedPtyInput, SharedPtyWriter, WindowsInterrupt, WindowsProcessScope,
 };
 use super::{ChildCommand, ChildExit, ChildIO, ChildInput, ChildOutput};
 use crate::{Command, PtySize};
 
 const CHILD_POLL_INTERVAL: Duration = Duration::from_micros(50);
-#[cfg(any(unix, windows))]
 const PROCESS_TREE_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
-#[cfg(windows)]
-const WINDOWS_DESCENDANT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct ChildHandle {
     pid: Option<u32>,
     imp: ChildHandleImpl,
-    #[cfg(unix)]
     scope: Box<dyn ProcessScope>,
-    #[cfg(windows)]
-    _job: Option<crate::job_object::JobObject>,
-    #[cfg(windows)]
-    root_identity: Option<std::sync::Arc<crate::job_object::ProcessIdentity>>,
-    /// Shared handle to the ConPTY input pipe, used to deliver a Ctrl-C
-    /// keystroke during graceful shutdown. ConPTY children are attached to a
-    /// pseudoconsole rather than turbo's console, so console Ctrl-C events
-    /// never reach them on their own.
-    #[cfg(windows)]
-    pty_input: Option<SharedPtyInput>,
-    /// Whether the npm wrapper owns Ctrl-C, so Windows children need a
-    /// synthesized console event during graceful shutdown.
-    #[cfg(windows)]
-    wrapper_ctrl_c: bool,
-}
-
-#[cfg(windows)]
-type SharedPtyInput = std::sync::Arc<std::sync::Mutex<Box<dyn io::Write + Send>>>;
-
-/// A `Write` handle to the ConPTY input pipe that shares ownership with
-/// `ChildHandle::pty_input` so the shutdown path can inject a Ctrl-C while
-/// stdin forwarding holds the writer.
-#[cfg(windows)]
-struct SharedPtyWriter(SharedPtyInput);
-
-#[cfg(windows)]
-impl io::Write for SharedPtyWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .flush()
-    }
-}
-
-#[cfg(windows)]
-fn run_child_console_helper(pid: u32, command: &str) -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-
-    std::process::Command::new(exe)
-        .arg("__internal_windows_ctrl_c")
-        .arg(command)
-        .arg(pid.to_string())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[cfg(windows)]
-fn send_ctrl_c_to_child_console(pid: u32) -> bool {
-    run_child_console_helper(pid, "ctrl_c")
 }
 
 enum ChildHandleImpl {
@@ -96,20 +35,14 @@ enum ChildHandleImpl {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum StopTarget {
     Child,
-    #[cfg(unix)]
     Scope,
-    #[cfg(windows)]
-    WindowsTree,
 }
 
 impl StopTarget {
     fn description(self) -> &'static str {
         match self {
             Self::Child => "child",
-            #[cfg(unix)]
             Self::Scope => "process scope",
-            #[cfg(windows)]
-            Self::WindowsTree => "Windows process tree",
         }
     }
 }
@@ -237,20 +170,21 @@ impl ChildHandle {
             .take()
             .ok_or_else(|| io::Error::other("child process must be started with piped stderr"))?;
 
+        #[cfg(unix)]
+        let scope: Box<dyn ProcessScope> = Box::new(ProcessGroupScope::new(pid, target_identity));
+        #[cfg(windows)]
+        let scope: Box<dyn ProcessScope> = Box::new(WindowsProcessScope::new(
+            pid,
+            job,
+            root_identity.clone(),
+            WindowsInterrupt::new(pid, wrapper_ctrl_c, None),
+        ));
+
         Ok(SpawnResult {
             handle: Self {
                 pid,
                 imp: ChildHandleImpl::Tokio(Some(child)),
-                #[cfg(unix)]
-                scope: Box::new(ProcessGroupScope::new(pid, target_identity)),
-                #[cfg(windows)]
-                _job: job,
-                #[cfg(windows)]
-                root_identity: root_identity.clone(),
-                #[cfg(windows)]
-                pty_input: None,
-                #[cfg(windows)]
-                wrapper_ctrl_c,
+                scope,
             },
             io: ChildIO {
                 stdin,
@@ -374,7 +308,8 @@ impl ChildHandle {
         let (stdin, pty_input) = match stdin {
             Some(writer) => {
                 let shared: SharedPtyInput = std::sync::Arc::new(std::sync::Mutex::new(writer));
-                let writer: Box<dyn io::Write + Send> = Box::new(SharedPtyWriter(shared.clone()));
+                let writer: Box<dyn io::Write + Send> =
+                    Box::new(SharedPtyWriter::new(shared.clone()));
                 (Some(writer), Some(shared))
             }
             None => (None, None),
@@ -386,24 +321,25 @@ impl ChildHandle {
             None
         };
 
+        #[cfg(unix)]
+        let scope: Box<dyn ProcessScope> = Box::new(PtyProcessScope::new(
+            pid,
+            target_identity,
+            pty_controller_fd,
+        ));
+        #[cfg(windows)]
+        let scope: Box<dyn ProcessScope> = Box::new(WindowsProcessScope::new(
+            pid,
+            job,
+            root_identity.clone(),
+            WindowsInterrupt::new(pid, wrapper_ctrl_c, pty_input),
+        ));
+
         Ok(SpawnResult {
             handle: Self {
                 pid,
                 imp: ChildHandleImpl::Pty(child),
-                #[cfg(unix)]
-                scope: Box::new(PtyProcessScope::new(
-                    pid,
-                    target_identity,
-                    pty_controller_fd,
-                )),
-                #[cfg(windows)]
-                _job: job,
-                #[cfg(windows)]
-                root_identity: root_identity.clone(),
-                #[cfg(windows)]
-                pty_input,
-                #[cfg(windows)]
-                wrapper_ctrl_c,
+                scope,
             },
             io: ChildIO { stdin, output },
             controller: Some(controller),
@@ -418,12 +354,10 @@ impl ChildHandle {
         self.pid
     }
 
-    #[cfg(unix)]
     pub(super) fn interrupt_process_scope(&mut self) {
         self.scope.interrupt();
     }
 
-    #[cfg(unix)]
     pub(super) fn interrupt_scope_survivors(&mut self) {
         self.scope.interrupt_survivors();
     }
@@ -477,8 +411,7 @@ impl ChildHandle {
                 Ok(_exit_code) => ChildExit::Interrupted,
                 Err(_) => ChildExit::Failed,
             }),
-            #[cfg(any(unix, windows))]
-            _ => {
+            StopTarget::Scope => {
                 tokio::time::sleep(PROCESS_TREE_DRAIN_POLL_INTERVAL).await;
                 None
             }
@@ -491,20 +424,13 @@ impl ChildHandle {
                 Ok(_) => ChildExit::Killed,
                 Err(_) => ChildExit::Failed,
             },
-            #[cfg(unix)]
             StopTarget::Scope => {
                 self.scope.kill();
-                ChildExit::Killed
-            }
-            #[cfg(windows)]
-            StopTarget::WindowsTree => {
-                self.terminate_windows_process_tree();
                 ChildExit::Killed
             }
         }
     }
 
-    #[cfg(unix)]
     pub(super) async fn wait_for_process_scope_exit(
         &mut self,
         deadline: Option<tokio::time::Instant>,
@@ -516,137 +442,6 @@ impl ChildHandle {
                 .next_stop(StopTarget::Scope, command_rx, command_rx_open, deadline)
                 .await
             {
-                return exit;
-            }
-        }
-
-        ChildExit::Interrupted
-    }
-
-    /// Attempt to deliver a Ctrl-C to a ConPTY child by writing ETX to the
-    /// pseudoconsole's input pipe. ConPTY translates the keystroke into a
-    /// CTRL_C_EVENT for the attached process tree, mirroring what happens
-    /// when a user types Ctrl-C in a real console. Returns whether the
-    /// keystroke was written.
-    ///
-    /// When the npm package wrapper captures Ctrl-C in raw mode, Windows does
-    /// not generate the console event. In that case, synthesize it here so
-    /// non-ConPTY children still receive the same event as direct `turbo` use.
-    #[cfg(windows)]
-    pub(super) fn send_graceful_interrupt(&self) -> bool {
-        let Some(pty_input) = &self.pty_input else {
-            if self.wrapper_ctrl_c
-                && let Some(pid) = self.pid
-            {
-                let sent = send_ctrl_c_to_child_console(pid);
-                if sent {
-                    debug!("generated console Ctrl-C for child console {pid}");
-                } else {
-                    debug!("failed to generate console Ctrl-C for child console {pid}");
-                }
-                return sent;
-            }
-            return false;
-        };
-
-        let mut writer = pty_input
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match writer.write_all(b"\x03").and_then(|()| writer.flush()) {
-            Ok(()) => {
-                debug!("wrote Ctrl-C to ConPTY input for child {:?}", self.pid);
-                true
-            }
-            Err(err) => {
-                debug!("failed to write Ctrl-C to ConPTY input: {err}");
-                false
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    fn has_active_windows_job(&self) -> bool {
-        self._job
-            .as_ref()
-            .is_some_and(|job| match job.active_processes() {
-                Ok(active_processes) => active_processes > 0,
-                Err(err) => {
-                    debug!("failed to query job object: {err}");
-                    false
-                }
-            })
-    }
-
-    #[cfg(windows)]
-    fn has_running_windows_descendants(&self) -> bool {
-        match &self.root_identity {
-            Some(identity) => match crate::job_object::has_descendant_processes(identity) {
-                Ok(has_descendants) => has_descendants,
-                Err(err) => {
-                    debug!("failed to query descendant processes: {err}");
-                    false
-                }
-            },
-            None => false,
-        }
-    }
-
-    #[cfg(windows)]
-    fn terminate_windows_process_tree(&self) {
-        if let Some(job) = &self._job
-            && let Err(err) = job.terminate()
-        {
-            debug!("failed to terminate job object: {err}");
-        }
-
-        if let Some(identity) = &self.root_identity
-            && let Err(err) = crate::job_object::terminate_descendant_processes(identity)
-        {
-            debug!("failed to terminate descendant process tree: {err}");
-        }
-    }
-
-    #[cfg(windows)]
-    pub(super) async fn wait_for_job_exit(
-        &mut self,
-        deadline: Option<tokio::time::Instant>,
-        command_rx: &mut mpsc::UnboundedReceiver<ChildCommand>,
-        command_rx_open: &mut bool,
-    ) -> ChildExit {
-        // PID snapshots are only a fallback for runners where Job Object
-        // assignment fails. After the parent exits they can match unrelated
-        // reused PIDs, so never let that path wait forever.
-        let descendant_drain_deadline = self
-            ._job
-            .is_none()
-            .then(|| tokio::time::Instant::now() + WINDOWS_DESCENDANT_DRAIN_TIMEOUT);
-
-        loop {
-            let has_active_job = self.has_active_windows_job();
-            let has_descendants = self._job.is_none() && self.has_running_windows_descendants();
-
-            if !has_active_job && !has_descendants {
-                break;
-            }
-
-            let stop = tokio::select! {
-                stop = self.next_stop(
-                    StopTarget::WindowsTree,
-                    command_rx,
-                    command_rx_open,
-                    deadline,
-                ) => stop,
-                _ = async {
-                    if let Some(deadline) = descendant_drain_deadline {
-                        tokio::time::sleep_until(deadline).await;
-                    }
-                }, if has_descendants && descendant_drain_deadline.is_some() => {
-                    debug!("timed out waiting for Windows descendant process tree after direct child exit");
-                    break;
-                }
-            };
-
-            if let Some(exit) = stop {
                 return exit;
             }
         }
@@ -706,7 +501,6 @@ impl ChildHandle {
     }
 
     pub(super) async fn kill(&mut self) -> io::Result<()> {
-        #[cfg(unix)]
         self.scope.kill();
 
         match &mut self.imp {
