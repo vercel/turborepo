@@ -879,12 +879,11 @@ impl CompiledOutputGlobs {
             }
         }
 
-        let matcher = PatternSet::new(&inclusions, &exclusions)
-            .matcher()
+        let matcher = output_matcher(&inclusions, &exclusions)
             .or_else(|_| {
                 let inclusions = valid_output_patterns(inclusions, false);
                 let exclusions = valid_output_patterns(exclusions, true);
-                PatternSet::new(&inclusions, &exclusions).matcher()
+                output_matcher(&inclusions, &exclusions)
             })
             .ok();
         Self { matcher }
@@ -897,14 +896,34 @@ impl CompiledOutputGlobs {
     }
 }
 
+/// Output globs are matched against package-relative paths, which may climb
+/// with `..` to a parent directory. Compile them with
+/// [`PatternSet::exact_matcher`] so those paths keep their declared scope
+/// instead of being normalized as base-relative walker patterns, and add the
+/// directory tree variant for literal inclusions the way the walker does.
+fn output_matcher(
+    inclusions: &[String],
+    exclusions: &[String],
+) -> Result<Matcher, globwalk::WalkError> {
+    let patterns = PatternSet::new(inclusions, exclusions);
+    let mut expanded = Vec::with_capacity(patterns.inclusions().len() * 2);
+    for inclusion in patterns.inclusions() {
+        expanded.push(inclusion.clone());
+        if let Some(tree) = globwalk::directory_inclusion_tree(inclusion) {
+            expanded.push(tree);
+        }
+    }
+    PatternSet::new(&expanded, patterns.exclusions()).exact_matcher()
+}
+
 fn valid_output_patterns(patterns: Vec<String>, exclusion: bool) -> Vec<String> {
     patterns
         .into_iter()
         .filter(|pattern| {
             let valid = if exclusion {
-                PatternSet::new(&[] as &[&str], &[pattern.as_str()]).matcher()
+                PatternSet::new(&[] as &[&str], &[pattern.as_str()]).exact_matcher()
             } else {
-                PatternSet::new(&[pattern.as_str()], &[] as &[&str]).matcher()
+                PatternSet::new(&[pattern.as_str()], &[] as &[&str]).exact_matcher()
             };
             valid.is_ok()
         })
@@ -1024,6 +1043,21 @@ mod compiled_output_globs_tests {
         assert!(globs.matches("dist/generated.txt"));
         assert!(!globs.matches("dist/cache/tmp.txt"));
         assert!(!globs.matches("dist/cache"));
+    }
+
+    #[test]
+    fn parent_relative_outputs_keep_their_declared_scope() {
+        let globs = CompiledOutputGlobs::new(&[
+            "../shared/**".to_owned(),
+            "!../shared/cache/**".to_owned(),
+        ]);
+        assert!(globs.matches("../shared/file.js"));
+        assert!(!globs.matches("../shared/cache/item.js"));
+        assert!(!globs.matches("../other/file.js"));
+
+        let literal = CompiledOutputGlobs::new(&["../shared".to_owned()]);
+        assert!(literal.matches("../shared/file.js"));
+        assert!(!literal.matches("../other/file.js"));
     }
 
     #[test]
