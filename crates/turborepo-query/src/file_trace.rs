@@ -473,8 +473,12 @@ impl Tracer {
                     };
                     file_dir
                 }
-                Base::Cwd | Base::ProjectRoot => cwd,
+                Base::ProjectRoot => cwd,
                 _ => {
+                    // `Base::Cwd` depends on the runtime working directory and
+                    // language anchors such as `require.resolve('pkg')` need
+                    // resolver-specific handling; neither maps to a path from
+                    // the repository root.
                     debug!(
                         "skipping {} in {} with anchor {:?}",
                         import, file_path, base
@@ -925,6 +929,36 @@ mod tests {
         let tracer = Tracer::new(root, vec![target], None);
         let dependents = tracer.reverse_trace().await;
         assert!(dependents.errors.is_empty(), "{:?}", dependents.errors);
+    }
+
+    #[tokio::test]
+    async fn cwd_dependent_imports_are_not_resolved_from_the_repository_root() {
+        let (_tmp, root, dir) = temp_root();
+        let target = write(&dir, "src/routes.js", "module.exports = 1;\n");
+        let existing = write(
+            &dir,
+            "packages/api/index.js",
+            "require(process.cwd() + '/src/routes');\n",
+        );
+        let missing = write(
+            &dir,
+            "packages/api/missing.js",
+            "require(process.cwd() + '/src/missing');\n",
+        );
+
+        let tracer = Tracer::new(root.clone(), vec![existing], None);
+        let traced = tracer.trace(None).await;
+        assert!(traced.errors.is_empty(), "{:?}", traced.errors);
+        assert_eq!(paths(&traced).len(), 1, "{:?}", paths(&traced));
+
+        let tracer = Tracer::new(root.clone(), vec![missing], None);
+        let traced = tracer.trace(None).await;
+        assert!(traced.errors.is_empty(), "{:?}", traced.errors);
+
+        let tracer = Tracer::new(root, vec![target], None);
+        let dependents = tracer.reverse_trace().await;
+        assert!(dependents.errors.is_empty(), "{:?}", dependents.errors);
+        assert!(dependents.files.is_empty(), "{:?}", paths(&dependents));
     }
 
     #[tokio::test]
