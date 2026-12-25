@@ -6,17 +6,20 @@ use std::{
 
 use camino::Utf8Path;
 use miette::{NamedSource, SourceSpan};
-use oxc_ast::ast::{Comment, Statement};
-use oxc_span::Span;
+use oxc_ast::ast::Statement;
+use oxc_resolver::{
+    EnforceExtension, Resolution, ResolveError, ResolveOptions, Resolver, TsconfigDiscovery,
+    TsconfigOptions, TsconfigReferences,
+};
 use tracing::debug;
-use turbo_trace::{ImportKind, Tracer};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, PathRelation, RelativeUnixPath};
 use turborepo_errors::Spanned;
 use turborepo_repository::{
     external_resolution::PackageExternalDeclarations,
     package_graph::{PackageName, PackageNode},
 };
-use unrs_resolver::{Resolution, ResolveError, Resolver};
+use turborepo_trace_core::Span;
+use turborepo_trace_lang_js::Comment;
 
 use crate::{BoundariesChecker, BoundariesDiagnostic, Error, line_number};
 
@@ -35,12 +38,61 @@ pub(crate) struct PackageResolver<'a> {
     tsconfig_error: Option<ResolveError>,
 }
 
+fn typescript_extension_aliases() -> Vec<(String, Vec<String>)> {
+    vec![
+        (
+            ".js".to_string(),
+            vec![
+                ".ts".to_string(),
+                ".tsx".to_string(),
+                ".d.ts".to_string(),
+                ".js".to_string(),
+                ".jsx".to_string(),
+            ],
+        ),
+        (
+            ".mjs".to_string(),
+            vec![".mts".to_string(), ".d.mts".to_string(), ".mjs".to_string()],
+        ),
+        (
+            ".cjs".to_string(),
+            vec![".cts".to_string(), ".d.cts".to_string(), ".cjs".to_string()],
+        ),
+    ]
+}
+
+fn resolver_options(tsconfig: Option<&AbsoluteSystemPath>) -> ResolveOptions {
+    let mut options = ResolveOptions::default()
+        .with_builtin_modules(true)
+        .with_force_extension(EnforceExtension::Disabled)
+        .with_extension(".ts")
+        .with_extension(".tsx")
+        .with_extension(".jsx")
+        .with_extension(".d.ts")
+        .with_extension(".mjs")
+        .with_extension(".cjs")
+        .with_main_field("module")
+        .with_main_field("types")
+        .with_condition_names(&["import", "require", "node", "types", "default"])
+        // A dependency of the tree is declared in package.json, not in the
+        // machine's NODE_PATH.
+        .with_node_path(false);
+    if let Some(tsconfig) = tsconfig {
+        options.tsconfig = Some(TsconfigDiscovery::Manual(TsconfigOptions {
+            config_file: tsconfig.as_std_path().to_path_buf(),
+            references: TsconfigReferences::Auto,
+        }));
+        options.extension_alias = typescript_extension_aliases();
+    }
+    options
+}
+
 impl<'a> PackageResolver<'a> {
     pub(crate) fn new(
         tsconfig: Option<&AbsoluteSystemPath>,
         is_gitignored: &'a (dyn Fn(&Path) -> bool + Sync),
     ) -> Self {
-        let resolver = Tracer::create_resolver(tsconfig);
+        let resolver = Resolver::new(resolver_options(tsconfig));
         // This is the same load `resolve` performs. On success the resolver
         // caches the tsconfig, so later resolutions reuse it as before.
         let tsconfig_error =
@@ -248,7 +300,7 @@ pub struct DependencyLocations<'a> {
 
 impl<'a> DependencyLocations<'a> {
     /// Go through all the possible places a package could be declared to see if
-    /// it's a valid import. We don't use `unrs_resolver` because there are some
+    /// it's a valid import. We don't use `oxc_resolver` because there are some
     /// cases where you can resolve a package that isn't declared properly.
     fn is_dependency(&self, package_name: &PackageNode) -> bool {
         // The containing package's name. We allow a package to import itself per
@@ -410,7 +462,7 @@ pub(crate) fn check_import(
     package_name: &PackageName,
     package_root: &AbsoluteSystemPath,
     import: &str,
-    import_kind: ImportKind,
+    is_type_only: bool,
     span: &Span,
     statement_span: &Span,
     file_path: &AbsoluteSystemPath,
@@ -487,7 +539,7 @@ pub(crate) fn check_import(
         if BoundariesChecker::is_potential_package_name(import) {
             check_package_import(
                 import,
-                import_kind,
+                is_type_only,
                 span,
                 statement,
                 file_path,
@@ -607,7 +659,7 @@ pub(crate) fn get_package_name(import: &str) -> &str {
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn check_package_import(
     import: &str,
-    import_kind: ImportKind,
+    is_type_only: bool,
     span: SourceSpan,
     statement_span: SourceSpan,
     file_path: &AbsoluteSystemPath,
@@ -617,7 +669,7 @@ pub(crate) fn check_package_import(
 ) -> Option<BoundariesDiagnostic> {
     let package_name = get_package_name(import);
 
-    if package_name.starts_with("@types/") && import_kind.is_value() {
+    if package_name.starts_with("@types/") && !is_type_only {
         return Some(BoundariesDiagnostic::NotTypeOnlyImport {
             path: file_path.to_owned(),
             import: import.to_string(),
@@ -644,15 +696,13 @@ pub(crate) fn check_package_import(
         let is_types_dependency = dependency_locations.is_dependency(&types_package_node);
 
         if is_types_dependency {
-            return import_kind
-                .is_value()
-                .then(|| BoundariesDiagnostic::NotTypeOnlyImport {
-                    path: file_path.to_owned(),
-                    import: import.to_string(),
-                    span,
-                    statement_span,
-                    text: NamedSource::new(file_path.as_str(), file_content.clone()),
-                });
+            return (!is_type_only).then(|| BoundariesDiagnostic::NotTypeOnlyImport {
+                path: file_path.to_owned(),
+                import: import.to_string(),
+                span,
+                statement_span,
+                text: NamedSource::new(file_path.as_str(), file_content.clone()),
+            });
         }
 
         // A workspace package is declared, not an ambient one: check that first
@@ -682,7 +732,6 @@ mod test {
     use std::collections::BTreeMap;
 
     use test_case::test_case;
-    use turbo_trace::Tracer;
     use turborepo_repository::{
         external_resolution::ExternalDeclaration, package_json::PackageJson,
     };
@@ -1002,7 +1051,7 @@ mod test {
         let span = SourceSpan::new(0.into(), file_content.len());
         let result = check_package_import(
             "bun",
-            ImportKind::StaticValue,
+            false,
             span,
             span,
             &file_path,
@@ -1053,7 +1102,7 @@ mod test {
         let span = SourceSpan::new(0.into(), file_content.len());
         let result = check_package_import(
             "vscode",
-            ImportKind::StaticValue,
+            false,
             span,
             span,
             &file_path,
@@ -1106,15 +1155,10 @@ mod test {
         };
 
         let span = SourceSpan::new(0.into(), file_content.len());
-        for (import_kind, expect_diagnostic) in [
-            (ImportKind::StaticValue, true),
-            (ImportKind::DynamicValue, true),
-            (ImportKind::Require, true),
-            (ImportKind::TypeOnly, false),
-        ] {
+        for (is_type_only, expect_diagnostic) in [(false, true), (true, false)] {
             let result = check_package_import(
                 import,
-                import_kind,
+                is_type_only,
                 span,
                 span,
                 &file_path,
@@ -1126,10 +1170,10 @@ mod test {
             if expect_diagnostic {
                 assert!(
                     matches!(result, Some(BoundariesDiagnostic::NotTypeOnlyImport { .. })),
-                    "{import} as {import_kind:?}"
+                    "{import} as type_only={is_type_only}"
                 );
             } else {
-                assert!(result.is_none(), "{import} as {import_kind:?}");
+                assert!(result.is_none(), "{import} as type_only={is_type_only}");
             }
         }
     }
@@ -1171,7 +1215,7 @@ mod test {
         let package_resolver = test_resolver(Some(&tsconfig));
         assert!(package_resolver.tsconfig_error.is_some());
 
-        let expected = Tracer::create_resolver(Some(&tsconfig))
+        let expected = Resolver::new(resolver_options(Some(&tsconfig)))
             .resolve(root, specifier)
             .map(Resolution::into_path_buf);
         let actual = package_resolver
@@ -1193,10 +1237,13 @@ mod test {
         let package_resolver = test_resolver(Some(&tsconfig));
         assert!(package_resolver.tsconfig_error.is_none());
 
-        let expected = Tracer::create_resolver(Some(&tsconfig))
+        let expected = Resolver::new(resolver_options(Some(&tsconfig)))
             .resolve(root, "@/utils/helper")
             .map(Resolution::into_path_buf);
-        assert!(expected.is_ok());
+        assert_eq!(
+            expected.as_deref(),
+            Ok(root.join_components(&["utils", "helper.ts"]).as_std_path())
+        );
         let actual = package_resolver
             .resolve(root, "@/utils/helper")
             .map(Resolution::into_path_buf);
@@ -1454,7 +1501,7 @@ mod test {
         // \\?\ prefix on Windows which breaks path comparison.
         let root = dunce::canonicalize(tmp.path()).unwrap();
 
-        // Create a package.json so unrs_resolver can find it during resolution
+        // Create a package.json so oxc_resolver can find it during resolution
         std::fs::write(
             root.join("package.json"),
             r#"{ "name": "test-pkg", "version": "1.0.0" }"#,
@@ -1782,7 +1829,7 @@ mod test {
         for import in ["undeclared-a", "undeclared-b"] {
             if let Some(diag) = check_package_import(
                 import,
-                ImportKind::StaticValue,
+                false,
                 SourceSpan::new(0.into(), 0),
                 SourceSpan::new(0.into(), 0),
                 &file_path,

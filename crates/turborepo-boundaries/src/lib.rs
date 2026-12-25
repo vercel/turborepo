@@ -18,14 +18,10 @@ use std::{
 use globwalk::{Settings, ValidatedGlob};
 use indicatif::ProgressBar;
 use miette::{Diagnostic, NamedSource, Report, SourceSpan};
-use oxc_ast::ast::Comment;
-use oxc_span::Span;
-use oxc_syntax::module_record::ModuleRecord;
 use rayon::prelude::*;
 pub use tags::{ProcessedPermissions, ProcessedRule, ProcessedRulesMap};
 use thiserror::Error;
 use tracing::{debug_span, info_span};
-use turbo_trace::{ImportKind, ImportResult, ImportTraceType, find_imports};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_errors::Spanned;
 use turborepo_log::Subsystem;
@@ -36,6 +32,8 @@ use turborepo_repository::{
 };
 use turborepo_scm::{GitCli, IgnoreSnapshot};
 use turborepo_style::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
+use turborepo_trace_core::{Language, Span};
+use turborepo_trace_lang_js::{Comment, Imports, JsLanguage};
 pub use turborepo_turbo_json::{BoundariesConfig, Permissions, Rule, RulesMap};
 
 use crate::imports::{AmbientModules, DependencyLocations, PackageResolver};
@@ -455,56 +453,17 @@ impl BoundariesResult {
     }
 }
 
-fn find_dynamic_imports(module_record: &ModuleRecord, source: &str) -> Vec<ImportResult> {
-    module_record
-        .dynamic_imports
-        .iter()
-        .filter_map(|dynamic_import| {
-            let request_span = dynamic_import.module_request;
-            let request = source.get(request_span.start as usize..request_span.end as usize)?;
-            let allocator = oxc_allocator::Allocator::default();
-            let parsed =
-                oxc_parser::Parser::new(&allocator, request, oxc_span::SourceType::default())
-                    .parse();
-            let literal = &parsed.program.directives.first()?.expression;
-
-            Some(ImportResult {
-                specifier: literal.value.display().to_string(),
-                span: Span::new(
-                    request_span.start + literal.span.start,
-                    request_span.start + literal.span.end,
-                ),
-                statement_span: dynamic_import.span,
-                import_kind: ImportKind::DynamicValue,
-            })
-        })
-        .collect()
-}
-
-/// Parse a file with oxc, returning both imports and comments.
+/// Extracts a file's imports and comments with the shared import model.
 ///
-/// We parse directly here (rather than using `turbo_trace::parse_file`) because
-/// we need access to the comment list for `@boundaries-ignore` detection.
-fn parse_with_comments(
-    file_path: &AbsoluteSystemPath,
-    source: &str,
-) -> Option<(Vec<turbo_trace::ImportResult>, Vec<Comment>)> {
-    let _span = debug_span!("parse_file", path = %file_path).entered();
-    let allocator = oxc_allocator::Allocator::default();
-    let mut source_type =
-        oxc_span::SourceType::from_path(file_path.as_std_path()).unwrap_or_default();
-    // JSX is also valid in JavaScript files without a .jsx extension.
-    if source_type.is_javascript() {
-        source_type = source_type.with_jsx(true);
-    }
-    let ret = oxc_parser::Parser::new(&allocator, source, source_type).parse();
-    if ret.fatal_error {
-        return None;
-    }
-    let mut imports = find_imports(&ret.module_record, &ret.program.body, ImportTraceType::All);
-    imports.extend(find_dynamic_imports(&ret.module_record, source));
-    let comments: Vec<Comment> = ret.program.comments.iter().cloned().collect();
-    Some((imports, comments))
+/// Imports whose specifier is not a literal (a pattern, alternatives or
+/// unknown) are left out: a boundaries rule checks a concrete specifier.
+fn extract_imports<'a>(file_path: &AbsoluteSystemPath, source: &'a str) -> Imports<'a> {
+    let _span = debug_span!("extract_imports", path = %file_path).entered();
+    let mut found = turborepo_trace_lang_js::imports(source.as_bytes(), file_path.as_std_path());
+    found
+        .imports
+        .retain(|import| import.specifier.as_literal().is_some());
+    found
 }
 
 pub struct BoundariesChecker;
@@ -542,7 +501,7 @@ impl BoundariesChecker {
     pub(crate) fn get_ignored_comment(
         comments: &[Comment],
         source_text: &str,
-        import_span: oxc_span::Span,
+        import_span: Span,
     ) -> Option<String> {
         // Walk backwards through comments that end before the import. We check
         // multiple because there may be stacked comments before an import:
@@ -572,7 +531,7 @@ impl BoundariesChecker {
                 break;
             }
 
-            let content_span = comment.content_span();
+            let content_span = comment.content_span;
             let text = &source_text[content_span.start as usize..content_span.end as usize];
             if let Some(reason) = text.trim().strip_prefix("@boundaries-ignore") {
                 return Some(reason.to_string());
@@ -859,18 +818,12 @@ impl BoundariesChecker {
 
         let mut files = {
             let _span = info_span!("globwalk", package = %package_name).entered();
-            let include_patterns: [ValidatedGlob; 10] = [
-                "**/*.js".parse()?,
-                "**/*.jsx".parse()?,
-                "**/*.ts".parse()?,
-                "**/*.tsx".parse()?,
-                "**/*.d.mts".parse()?,
-                "**/*.d.cts".parse()?,
-                "**/*.cjs".parse()?,
-                "**/*.mjs".parse()?,
-                "**/*.svelte".parse()?,
-                "**/*.vue".parse()?,
-            ];
+            let mut include_patterns: Vec<ValidatedGlob> = Vec::new();
+            for extension in JsLanguage.extensions() {
+                include_patterns.push(format!("**/*.{extension}").parse()?);
+            }
+            include_patterns.push("**/*.svelte".parse()?);
+            include_patterns.push("**/*.vue".parse()?);
             let exclude_patterns: [ValidatedGlob; 2] =
                 ["node_modules/**".parse()?, "**/node_modules/**".parse()?];
 
@@ -1004,24 +957,19 @@ impl BoundariesChecker {
             .map_err(|_| Error::FileNotFound(file_path.to_owned()))?
             .into();
 
-        let (imports, comments) = match parse_with_comments(file_path, &file_content) {
-            Some(result) => result,
-            None => {
-                return Ok((
-                    vec![BoundariesDiagnostic::ParseError(
-                        file_path.to_owned(),
-                        "parser panicked".to_string(),
-                    )],
-                    Vec::new(),
-                ));
-            }
-        };
+        let Imports {
+            imports: file_imports,
+            comments,
+        } = extract_imports(file_path, &file_content);
 
         let mut diagnostics = Vec::new();
         let mut warnings = Vec::new();
         let newline_offsets = newline_offsets(&file_content);
 
-        for import_result in &imports {
+        for import in &file_imports {
+            let Some(specifier) = import.specifier.as_literal() else {
+                continue;
+            };
             imports::check_import(
                 &comments,
                 &file_content,
@@ -1030,10 +978,10 @@ impl BoundariesChecker {
                 &mut warnings,
                 package_name,
                 package_root,
-                &import_result.specifier,
-                import_result.import_kind,
-                &import_result.span,
-                &import_result.statement_span,
+                specifier,
+                import.is_type_only(),
+                &import.specifier_span,
+                &import.statement_span,
                 file_path,
                 &file_content,
                 dependency_locations,
@@ -1067,18 +1015,23 @@ mod tests {
              Greeting = () => <div>{helper()}</div>;"
         };
 
-        let (imports, comments) = parse_with_comments(&path, source).unwrap();
+        let imports = extract_imports(&path, source);
 
-        assert_eq!(imports.len(), 1);
-        assert_eq!(imports[0].specifier, "./helper.js");
+        assert_eq!(imports.imports.len(), 1);
+        let import = &imports.imports[0];
+        assert_eq!(import.specifier.as_literal(), Some("./helper.js"));
         assert_eq!(
-            &source[imports[0].span.start as usize..imports[0].span.end as usize],
+            &source[import.specifier_span.start as usize..import.specifier_span.end as usize],
             "'./helper.js'",
             "a diagnostic labels the specifier, whether it arrived by import or by require"
         );
         assert_eq!(
-            BoundariesChecker::get_ignored_comment(&comments, source, imports[0].statement_span)
-                .as_deref(),
+            BoundariesChecker::get_ignored_comment(
+                &imports.comments,
+                source,
+                import.statement_span
+            )
+            .as_deref(),
             Some(" example")
         );
     }
@@ -1129,6 +1082,41 @@ mod tests {
         }
     }
 
+    #[test_case::test_case("mts" ; "typescript module")]
+    #[test_case::test_case("cts" ; "typescript commonjs")]
+    fn check_boundaries_checks_the_shared_javascript_extensions(extension: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        let package_name = PackageName::Other("app".into());
+        let package_directory = repo_root.join_components(&["packages", "app"]);
+        package_directory.create_dir_all().unwrap();
+        package_directory
+            .join_component(&format!("greeting.{extension}"))
+            .create_with_contents("import { helper } from 'undeclared-dependency';")
+            .unwrap();
+
+        let graph = MockGraph::new(vec![package_name.clone()]);
+        let filtered = HashSet::from([package_name]);
+        let result = BoundariesChecker::check_boundaries(
+            &BoundariesContext {
+                repo_root,
+                pkg_dep_graph: &graph,
+                turbo_json_provider: &MockTurboJson,
+                root_boundaries_config: None,
+                filtered_pkgs: &filtered,
+            },
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(result.files_checked, 1);
+        assert!(matches!(
+            result.diagnostics.as_slice(),
+            [BoundariesDiagnostic::PackageNotFound { name, .. }]
+                if name == "undeclared-dependency"
+        ));
+    }
+
     #[test_case::test_case("ts" ; "typescript")]
     #[test_case::test_case("mts" ; "typescript module")]
     #[test_case::test_case("cts" ; "typescript commonjs")]
@@ -1139,10 +1127,13 @@ mod tests {
             .join_component(&format!("index.{extension}"));
         let source = "import { value } from './helper.js'; export const result = <number>value;";
 
-        let (imports, _) = parse_with_comments(&path, source).unwrap();
+        let imports = extract_imports(&path, source);
 
-        assert_eq!(imports.len(), 1);
-        assert_eq!(imports[0].specifier, "./helper.js");
+        assert_eq!(imports.imports.len(), 1);
+        assert_eq!(
+            imports.imports[0].specifier.as_literal(),
+            Some("./helper.js")
+        );
     }
 
     #[test]
@@ -1157,53 +1148,57 @@ mod tests {
             .unwrap()
             .join_component("index.ts");
 
-        let (imports, _) = parse_with_comments(&path, source).unwrap();
+        let imports = extract_imports(&path, source);
         let specifiers: HashSet<_> = imports
+            .imports
             .iter()
-            .map(|import| import.specifier.as_str())
+            .filter_map(|import| import.specifier.as_literal())
             .collect();
 
-        assert_eq!(imports.len(), 2);
+        assert_eq!(imports.imports.len(), 2);
         assert!(specifiers.contains("../package-b/index.ts"));
         assert!(specifiers.contains("@repo/package-b"));
         assert!(
             imports
+                .imports
                 .iter()
-                .all(|import| import.import_kind == ImportKind::DynamicValue)
+                .all(|import| import.kind == turborepo_trace_core::RefKind::DynamicImport)
         );
     }
 
-    fn ignored_comment_parts(
-        source: &str,
-    ) -> (Vec<turbo_trace::ImportResult>, Vec<Comment>, String) {
+    fn extract_at(source: &str) -> Imports<'_> {
         let tmp = tempfile::tempdir().unwrap();
         let path = AbsoluteSystemPath::new(tmp.path().to_str().unwrap())
             .unwrap()
             .join_component("index.ts");
-        let (imports, comments) = parse_with_comments(&path, source).unwrap();
-        (imports, comments, source.to_string())
+        extract_imports(&path, source)
     }
 
     #[test]
     fn stacked_comments_before_an_import_are_walked_backwards() {
-        let (imports, comments, source) = ignored_comment_parts(
-            "// @ts-ignore\n// @boundaries-ignore implicit dependency\nimport { foo } from \
-             \"bar\";\n",
+        let source = "// @ts-ignore\n// @boundaries-ignore implicit dependency\nimport { foo } \
+                      from \"bar\";\n";
+        let imports = extract_at(source);
+        assert_eq!(imports.imports.len(), 1);
+        let reason = BoundariesChecker::get_ignored_comment(
+            &imports.comments,
+            source,
+            imports.imports[0].statement_span,
         );
-        assert_eq!(imports.len(), 1);
-        let reason =
-            BoundariesChecker::get_ignored_comment(&comments, &source, imports[0].statement_span);
         assert_eq!(reason.as_deref(), Some(" implicit dependency"));
     }
 
     #[test]
     fn blank_line_between_comment_and_import_stops_the_walk() {
-        let (imports, comments, source) = ignored_comment_parts(
-            "// @boundaries-ignore separated by a blank line\n\nimport { foo } from \"bar\";\n",
+        let source =
+            "// @boundaries-ignore separated by a blank line\n\nimport { foo } from \"bar\";\n";
+        let imports = extract_at(source);
+        assert_eq!(imports.imports.len(), 1);
+        let reason = BoundariesChecker::get_ignored_comment(
+            &imports.comments,
+            source,
+            imports.imports[0].statement_span,
         );
-        assert_eq!(imports.len(), 1);
-        let reason =
-            BoundariesChecker::get_ignored_comment(&comments, &source, imports[0].statement_span);
         assert_eq!(reason, None);
     }
 
@@ -1217,23 +1212,28 @@ mod tests {
         let source = format!(
             "// @boundaries-ignore nearest comment\nimport {{ foo }} from \"bar\";\n{trailing}"
         );
-        let (imports, comments, source) = ignored_comment_parts(&source);
-        assert_eq!(imports.len(), 1);
-        assert_eq!(comments.len(), 51);
-        let reason =
-            BoundariesChecker::get_ignored_comment(&comments, &source, imports[0].statement_span);
+        let imports = extract_at(&source);
+        assert_eq!(imports.imports.len(), 1);
+        assert_eq!(imports.comments.len(), 51);
+        let reason = BoundariesChecker::get_ignored_comment(
+            &imports.comments,
+            &source,
+            imports.imports[0].statement_span,
+        );
         assert_eq!(reason.as_deref(), Some(" nearest comment"));
     }
 
     #[test]
     fn blank_line_between_stacked_comments_stops_the_walk() {
-        let (imports, comments, source) = ignored_comment_parts(
-            "// @boundaries-ignore too far away\n// stacked comment\n\nimport { foo } from \
-             \"bar\";\n",
+        let source = "// @boundaries-ignore too far away\n// stacked comment\n\nimport { foo } \
+                      from \"bar\";\n";
+        let imports = extract_at(source);
+        assert_eq!(imports.imports.len(), 1);
+        let reason = BoundariesChecker::get_ignored_comment(
+            &imports.comments,
+            source,
+            imports.imports[0].statement_span,
         );
-        assert_eq!(imports.len(), 1);
-        let reason =
-            BoundariesChecker::get_ignored_comment(&comments, &source, imports[0].statement_span);
         assert_eq!(reason, None);
     }
 
