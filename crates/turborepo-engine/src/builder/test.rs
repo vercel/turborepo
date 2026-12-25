@@ -17,7 +17,7 @@ use turborepo_repository::{
     },
     package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
     package_json::{DependencyKind, PackageJson},
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     relationships::Relationship,
     toolchain::{
         DerivedInputSafety, DerivedOutputs, DerivedTaskIO, DiscoverPackageScopesFuture,
@@ -109,7 +109,7 @@ impl PackageDiscovery for MockDiscovery {
         turborepo_repository::discovery::Error,
     > {
         Ok(turborepo_repository::discovery::DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: vec![], // we don't care about this
         })
     }

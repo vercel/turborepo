@@ -238,7 +238,7 @@ mod tests {
         discovery::{self, PackageDiscovery},
         package_graph::{PackageGraphBuilder, WorkspacePackage},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
     };
 
     #[allow(dead_code)]
@@ -249,7 +249,7 @@ mod tests {
             &self,
         ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
             Ok(discovery::DiscoveryResponse {
-                package_manager: PackageManager::Npm,
+                package_manager: JsPackageManager::npm(),
                 workspaces: vec![],
             })
         }
@@ -281,7 +281,7 @@ mod tests {
                 &self,
             ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
                 Ok(discovery::DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
+                    package_manager: JsPackageManager::npm(),
                     // Parent first reproduces the observation order that used
                     // to make it incorrectly claim the child's files.
                     workspaces: vec![
@@ -354,7 +354,7 @@ mod tests {
                 &self,
             ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
                 Ok(discovery::DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
+                    package_manager: JsPackageManager::npm(),
                     workspaces: vec![
                         discovery::WorkspaceData::new(
                             self.root.join_component("package.json"),
@@ -665,7 +665,7 @@ mod tests {
                     ) -> Result<discovery::DiscoveryResponse, discovery::Error>
                     {
                         Ok(discovery::DiscoveryResponse {
-                            package_manager: PackageManager::Npm,
+                            package_manager: JsPackageManager::npm(),
                             workspaces: vec![discovery::WorkspaceData::new(self.0.clone(), None)?],
                         })
                     }
@@ -946,7 +946,7 @@ mod tests {
                 &self,
             ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
                 Ok(discovery::DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
+                    package_manager: JsPackageManager::npm(),
                     workspaces: vec![discovery::WorkspaceData::new(self.0.clone(), None)?],
                 })
             }

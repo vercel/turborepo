@@ -17,7 +17,7 @@ use turborepo_dirs::ConfigDirs;
 use turborepo_repository::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
     inference::{RepoMode, RepoState},
-    package_manager::PackageManager,
+    package_manager::{Family, JsPackageManager, LockfileFormat},
     repo_files::RepoFiles,
 };
 use turborepo_style::ColorConfig;
@@ -508,7 +508,7 @@ fn apply_config_dirs(command: &mut process::Command, config_dirs: &ConfigDirs) {
     config_dirs.apply_to_command(command);
 }
 
-fn package_manager_for_download(repo_state: &RepoState) -> PackageManager {
+fn package_manager_for_download(repo_state: &RepoState) -> JsPackageManager {
     let package_json = repo_state
         .javascript
         .as_ref()
@@ -522,26 +522,25 @@ fn package_manager_for_download(repo_state: &RepoState) -> PackageManager {
         PackageManagerFallback::DetectOrNpm,
     )
     .map(|resolved| resolved.into_package_manager())
-    .unwrap_or(PackageManager::Npm)
+    .unwrap_or(JsPackageManager::npm())
 }
 
 fn turbo_download_command(
-    package_manager: &PackageManager,
+    package_manager: &JsPackageManager,
     turbo_version: &str,
 ) -> (&'static str, Vec<String>) {
     let package = format!("turbo@{turbo_version}");
-    match package_manager {
+    match (package_manager.family(), package_manager.lockfile_format()) {
         // Yarn Classic has no dlx command, so retain the npx fallback.
-        PackageManager::Npm | PackageManager::Yarn => ("npx", vec!["-y".into(), package]),
-        PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => {
-            ("pnpm", vec!["dlx".into(), package])
-        }
-        PackageManager::Berry => ("yarn", vec!["dlx".into(), package]),
-        PackageManager::Bun => ("bun", vec!["x".into(), package]),
+        (Family::Npm, _) => ("npx", vec!["-y".into(), package]),
+        (Family::Pnpm, _) => ("pnpm", vec!["dlx".into(), package]),
+        (Family::Yarn, LockfileFormat::Berry) => ("yarn", vec!["dlx".into(), package]),
+        (Family::Yarn, _) => ("npx", vec!["-y".into(), package]),
+        (Family::Bun, _) => ("bun", vec!["x".into(), package]),
         // vlx reads flags as its own until a `--`
-        PackageManager::Vlt => ("vlx", vec!["--yes".into(), "--".into(), package]),
-        PackageManager::Nub { .. } => ("nubx", vec![package]),
-        PackageManager::Aube { .. } => ("aubx", vec![package]),
+        (Family::Vlt, _) => ("vlx", vec!["--yes".into(), "--".into(), package]),
+        (Family::Nub, _) => ("nubx", vec![package]),
+        (Family::Aube, _) => ("aubx", vec![package]),
     }
 }
 
@@ -658,9 +657,10 @@ fn try_check_for_updates(
     args: &ShimArgs,
     current_version: &str,
     config: &ShimConfigurationOptions,
-    package_manager: Option<&PackageManager>,
+    package_manager: Option<&JsPackageManager>,
 ) {
-    let package_manager = package_manager.unwrap_or(&PackageManager::Npm);
+    let npm = JsPackageManager::npm();
+    let package_manager = package_manager.unwrap_or(&npm);
 
     if args.should_check_for_update() {
         let footer = "Follow @turborepo for updates: https://x.com/turborepo";
@@ -1147,28 +1147,16 @@ mod tests {
     #[test]
     fn test_download_runners() {
         for (manager, executable, prefix) in [
-            (PackageManager::Npm, "npx", vec!["-y"]),
-            (PackageManager::Yarn, "npx", vec!["-y"]),
-            (PackageManager::Berry, "yarn", vec!["dlx"]),
-            (PackageManager::Pnpm, "pnpm", vec!["dlx"]),
-            (PackageManager::Pnpm6, "pnpm", vec!["dlx"]),
-            (PackageManager::Pnpm9, "pnpm", vec!["dlx"]),
-            (PackageManager::Bun, "bun", vec!["x"]),
-            (PackageManager::Vlt, "vlx", vec!["--yes", "--"]),
-            (
-                PackageManager::Nub {
-                    lockfile: Box::new(PackageManager::Npm),
-                },
-                "nubx",
-                vec![],
-            ),
-            (
-                PackageManager::Aube {
-                    lockfile: Box::new(PackageManager::Npm),
-                },
-                "aubx",
-                vec![],
-            ),
+            (JsPackageManager::npm(), "npx", vec!["-y"]),
+            (JsPackageManager::yarn(), "npx", vec!["-y"]),
+            (JsPackageManager::berry(), "yarn", vec!["dlx"]),
+            (JsPackageManager::pnpm(), "pnpm", vec!["dlx"]),
+            (JsPackageManager::pnpm6(), "pnpm", vec!["dlx"]),
+            (JsPackageManager::pnpm9(), "pnpm", vec!["dlx"]),
+            (JsPackageManager::bun(), "bun", vec!["x"]),
+            (JsPackageManager::vlt(), "vlx", vec!["--yes", "--"]),
+            (JsPackageManager::nub(LockfileFormat::Npm), "nubx", vec![]),
+            (JsPackageManager::aube(LockfileFormat::Npm), "aubx", vec![]),
         ] {
             let (actual_executable, args) = turbo_download_command(&manager, "2.0.3");
             assert_eq!(actual_executable, executable);
@@ -1192,7 +1180,7 @@ mod tests {
             root.join_component("bun.lock")
                 .create_with_contents(b"{}")?;
             let repo = RepoState::infer(&root)?;
-            assert_eq!(package_manager_for_download(&repo), PackageManager::Bun);
+            assert_eq!(package_manager_for_download(&repo), JsPackageManager::bun());
             assert_eq!(
                 turbo_download_command(&package_manager_for_download(&repo), "2.0.3"),
                 ("bun", vec!["x".into(), "turbo@2.0.3".into()])
@@ -1211,7 +1199,7 @@ mod tests {
             mode: RepoMode::SinglePackage,
             javascript: Some(JavaScriptRoot {
                 package_json: Default::default(),
-                package_manager: Ok(PackageManager::Bun),
+                package_manager: Ok(JsPackageManager::bun()),
             }),
         };
         for (version, expected) in [
@@ -1248,7 +1236,8 @@ mod tests {
                 anon_profile: None,
                 heap: None,
             };
-            let (executable, runner_args) = turbo_download_command(&PackageManager::Bun, version);
+            let (executable, runner_args) =
+                turbo_download_command(&JsPackageManager::bun(), version);
             let mut command = process::Command::new(executable);
             command.args(runner_args);
             configure_downloaded_turbo(&mut command, &repo, version, &mut args)?;

@@ -431,7 +431,7 @@ mod tests {
         use turborepo_repository::{
             discovery::{DiscoveryResponse, PackageDiscovery},
             package_graph::{PackageGraph, PackageName},
-            package_manager::PackageManager,
+            package_manager::JsPackageManager,
         };
 
         struct Discovery;
@@ -440,7 +440,7 @@ mod tests {
                 &self,
             ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
                 Ok(DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
+                    package_manager: JsPackageManager::npm(),
                     workspaces: vec![],
                 })
             }

@@ -16,7 +16,7 @@ use crate::{
     discovery::{CachingPackageDiscovery, LocalPackageDiscovery, LocalPackageDiscoveryBuilder},
     package_graph::{self, LazyPackageGraph, PackageGraph, PackageGraphBuilder},
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     repo_files::RepoFiles,
     toolchain::{ProbeEnv, ToolchainId},
 };
@@ -29,7 +29,7 @@ pub struct LoadOptions {
     allow_no_package_manager: bool,
     skip_external_dependencies: bool,
     prefetch_contributors: bool,
-    package_manager: Option<PackageManager>,
+    package_manager: Option<JsPackageManager>,
     lockfile: Option<Box<dyn Lockfile>>,
 }
 
@@ -63,7 +63,7 @@ impl LoadOptions {
         self
     }
 
-    pub fn with_package_manager(mut self, package_manager: PackageManager) -> Self {
+    pub fn with_package_manager(mut self, package_manager: JsPackageManager) -> Self {
         self.package_manager = Some(package_manager);
         self
     }
@@ -628,7 +628,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             graph.javascript().package_manager(),
-            Some(&crate::package_manager::PackageManager::Npm)
+            Some(&crate::package_manager::JsPackageManager::npm())
         );
         assert!(
             graph

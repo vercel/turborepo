@@ -18,7 +18,7 @@ use turborepo_repository::{
     external_resolution::ExternalPackageIdentity,
     package_graph::PackageGraph,
     package_json::PackageJson,
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
 };
 
 const WORKSPACES: usize = 500;
@@ -90,7 +90,7 @@ struct NoDiscovery;
 impl PackageDiscovery for NoDiscovery {
     async fn discover_packages(&self) -> Result<DiscoveryResponse, DiscoveryError> {
         Ok(DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: vec![],
         })
     }

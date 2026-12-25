@@ -456,7 +456,7 @@ mod test {
                 .collect();
 
             Ok(DiscoveryResponse {
-                package_manager: turborepo_repository::package_manager::PackageManager::Pnpm,
+                package_manager: turborepo_repository::package_manager::JsPackageManager::pnpm(),
                 workspaces,
             })
         }

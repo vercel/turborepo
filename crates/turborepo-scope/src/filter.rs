@@ -804,7 +804,7 @@ mod test {
         discovery::PackageDiscovery,
         package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         relationships::{DependencyKind, Relationship, RelationshipTarget},
         toolchain::{
             DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackages, RepositoryContributor,
@@ -858,7 +858,7 @@ mod test {
             turborepo_repository::discovery::Error,
         > {
             Ok(turborepo_repository::discovery::DiscoveryResponse {
-                package_manager: PackageManager::Pnpm6,
+                package_manager: JsPackageManager::pnpm6(),
                 workspaces: vec![], // we don't care about this
             })
         }

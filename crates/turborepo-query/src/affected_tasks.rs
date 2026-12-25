@@ -381,7 +381,7 @@ mod tests {
         discovery::{DiscoveryResponse, PackageDiscovery},
         package_graph::{ExternalDependencyChange, PackageGraph, PackageName, WorkspacePackage},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
     };
     use turborepo_run_context::Workspace;
     use turborepo_scm::SCM;
@@ -400,7 +400,7 @@ mod tests {
             &self,
         ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
             Ok(DiscoveryResponse {
-                package_manager: PackageManager::Npm,
+                package_manager: JsPackageManager::npm(),
                 workspaces: vec![],
             })
         }
@@ -2023,7 +2023,7 @@ mod tests {
         let app_manifest = root.join_components(&["packages", "app", "package.json"]);
         let lib_manifest = root.join_components(&["packages", "lib", "package.json"]);
         let response = DiscoveryResponse {
-            package_manager: PackageManager::Npm,
+            package_manager: JsPackageManager::npm(),
             workspaces: [app_manifest.clone(), lib_manifest.clone()]
                 .into_iter()
                 .map(|path| WorkspaceData::new(path, None).unwrap())

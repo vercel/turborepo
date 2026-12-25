@@ -1267,7 +1267,7 @@ mod test {
     async fn nextjs_graph_at(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
         use turborepo_repository::{
             discovery::{DiscoveryResponse, PackageDiscovery},
-            package_manager::PackageManager,
+            package_manager::JsPackageManager,
         };
 
         struct InjectedDiscovery;
@@ -1276,7 +1276,7 @@ mod test {
                 &self,
             ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
                 Ok(DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
+                    package_manager: JsPackageManager::npm(),
                     workspaces: vec![],
                 })
             }

@@ -539,7 +539,7 @@ mod test {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{
         discovery::{DiscoveryResponse, PackageDiscovery},
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
     };
 
     use super::compare_versions;
@@ -623,7 +623,7 @@ mod test {
             turborepo_repository::discovery::Error,
         > {
             Ok(DiscoveryResponse {
-                package_manager: PackageManager::Yarn,
+                package_manager: JsPackageManager::yarn(),
                 workspaces: vec![],
             })
         }

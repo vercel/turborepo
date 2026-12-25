@@ -1402,7 +1402,7 @@ mod tests {
         },
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         prune_knowledge::{PruneDomain, PruneDomainId, PruneOptions, PrunePlan},
         relationships::{DependencyKind, Relationship},
         task_contracts::{PrunePackageMode, ScopeTaskContract},
@@ -1521,7 +1521,7 @@ mod tests {
             &self,
         ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
             Ok(DiscoveryResponse {
-                package_manager: PackageManager::Npm,
+                package_manager: JsPackageManager::npm(),
                 workspaces: vec![],
             })
         }

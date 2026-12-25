@@ -62,7 +62,7 @@ use crate::{
     external_resolution::ExternalResolutionDomain,
     package_graph::dep_splitter::classify_manifests,
     package_json::{FileSystemPackageJsonLoader, PackageJson, PackageJsonLoader},
-    package_manager::PackageManager,
+    package_manager::JsPackageManager,
     prune_knowledge::PruneDomain,
     relationships::Relationship,
 };
@@ -939,7 +939,7 @@ pub(crate) fn directory_source_globs(directory: &str) -> [String; 4] {
 pub struct JavaScriptContributor<P> {
     discovery: P,
     repo_root: AbsoluteSystemPathBuf,
-    known_package_manager: Option<PackageManager>,
+    known_package_manager: Option<JsPackageManager>,
     resolved_javascript: Option<ResolvedJavaScript>,
     package_json_loader: Arc<dyn PackageJsonLoader>,
     root_package_json: Option<PackageJson>,
@@ -973,7 +973,7 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
     pub fn new(
         discovery: P,
         repo_root: AbsoluteSystemPathBuf,
-        known_package_manager: Option<PackageManager>,
+        known_package_manager: Option<JsPackageManager>,
         root_package_json: Option<PackageJson>,
     ) -> Self {
         Self {
@@ -1062,9 +1062,9 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
     /// Known debt (see module docs): dependency splitting and the changed
     /// lockfile comparison in the package graph builder are not yet trait
     /// concerns, so they reach into the JavaScript toolchain directly for this.
-    pub async fn package_manager(&self) -> Result<PackageManager, discovery::Error> {
+    pub async fn package_manager(&self) -> Result<JsPackageManager, discovery::Error> {
         match self.known_package_manager.as_ref() {
-            Some(package_manager) => Ok(package_manager.clone()),
+            Some(package_manager) => Ok(*package_manager),
             None => Ok(self.discovery.discover_packages().await?.package_manager),
         }
     }
@@ -1083,7 +1083,7 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         if !self.resolve_external_dependencies || self.injected_lockfile.is_some() {
             return None;
         }
-        let package_manager = self.known_package_manager.clone()?;
+        let package_manager = self.known_package_manager?;
         let root_package_json = self.root_package_json.clone()?;
         let repo_root = self.repo_root.clone();
         let repo_files = self.repo_files.clone();
@@ -1110,7 +1110,7 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
     /// `None` when the lockfile could not be read or parsed.
     fn resolve_lockfile(
         &self,
-        package_manager: &PackageManager,
+        package_manager: &JsPackageManager,
         pending: Option<std::thread::JoinHandle<LockfileRead>>,
     ) -> Option<Arc<dyn Lockfile>> {
         if !self.resolve_external_dependencies {
@@ -1157,7 +1157,7 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
     /// for the graph's external-version computation.
     fn finish_observation(
         &self,
-        package_manager: &PackageManager,
+        package_manager: &JsPackageManager,
         packages: Vec<DiscoveredPackage>,
         pending_lockfile: Option<std::thread::JoinHandle<LockfileRead>>,
     ) -> DiscoveredPackages {
@@ -1178,7 +1178,7 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         &self,
         knowledge: &crate::knowledge::RepositoryKnowledge,
         relationships: &crate::knowledge::RelationshipKnowledge,
-        package_manager: &PackageManager,
+        package_manager: &JsPackageManager,
     ) -> Result<ExternalResolutionDomain, crate::package_graph::javascript::ResolutionError> {
         let definition_source = AnchoredSystemPathBuf::from_raw(package_manager.lockfile_name())
             .map_err(|error| {
@@ -1201,12 +1201,10 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
     /// `scripts` become its native tasks.
     fn packages_from_manifests(
         &self,
-        package_manager: &PackageManager,
+        package_manager: &JsPackageManager,
         manifests: Vec<(AbsoluteSystemPathBuf, PackageJson, String)>,
     ) -> Vec<DiscoveredPackage> {
-        let package_manager = package_manager
-            .clone()
-            .with_resolved_nub_lockfile(&self.repo_root);
+        let package_manager = package_manager.with_resolved_nub_lockfile(&self.repo_root);
         let (link_workspace_packages, catalogs) = match &self.resolved_javascript {
             Some(resolved) => {
                 let settings = resolved.pnpm_settings();
@@ -1413,7 +1411,7 @@ fn forwarded_command(
 
 #[cfg(windows)]
 pub(crate) fn package_manager_command(
-    package_manager: &PackageManager,
+    package_manager: &JsPackageManager,
     package_manager_binary: &std::path::Path,
 ) -> (OsString, Vec<OsString>) {
     // A managed environment's bin has a forwarder to the package manager, not
@@ -1425,17 +1423,14 @@ pub(crate) fn package_manager_command(
     };
 
     if leading.is_empty()
-        && package_manager == &PackageManager::Npm
+        && package_manager.family() == turborepo_package_manager::Family::Npm
         && let Some((node, npm_cli)) = npm_direct_command(binary)
     {
         return (node.into_os_string(), vec![npm_cli]);
     }
 
     if leading.is_empty()
-        && matches!(
-            package_manager,
-            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9
-        )
+        && package_manager.family() == turborepo_package_manager::Family::Pnpm
         && let Some((program, args)) = pnpm_direct_command(binary)
     {
         return (program.into_os_string(), args);
@@ -1456,7 +1451,7 @@ pub(crate) fn package_manager_command(
 
 #[cfg(not(windows))]
 pub(crate) fn package_manager_command(
-    _package_manager: &PackageManager,
+    _package_manager: &JsPackageManager,
     package_manager_binary: &std::path::Path,
 ) -> (OsString, Vec<OsString>) {
     (package_manager_binary.as_os_str().to_owned(), Vec::new())
@@ -1487,8 +1482,8 @@ impl<P: PackageDiscovery + Send + Sync> RepositoryContributor for JavaScriptCont
                     ))
                     .into());
                 }
-                Some(known) => known.clone(),
-                None => response.package_manager.clone(),
+                Some(known) => *known,
+                None => response.package_manager,
             };
             // Parse manifests in parallel; manifest parsing dominates discovery
             // time on large repositories. A handful of manifests parse faster on
@@ -1649,7 +1644,7 @@ mod tests {
         let toolchain = JavaScriptContributor::new(
             StubDiscovery(discovery::DiscoveryResponse {
                 workspaces: vec![discovery::WorkspaceData::new(package_json, None).unwrap()],
-                package_manager: PackageManager::Pnpm6,
+                package_manager: JsPackageManager::pnpm6(),
             }),
             repo_root.clone(),
             None,
@@ -1697,7 +1692,7 @@ mod tests {
                     discovery::WorkspaceData::new(app_json, None).unwrap(),
                     discovery::WorkspaceData::new(lib_json, None).unwrap(),
                 ],
-                package_manager: PackageManager::Pnpm6,
+                package_manager: JsPackageManager::pnpm6(),
             }),
             repo_root.clone(),
             None,
@@ -1770,7 +1765,7 @@ mod tests {
         let command = crate::native_tasks::resolve_task_command(
             &context,
             context.native_tasks().get("build").expect("build task"),
-            Some(&PackageManager::Npm),
+            Some(&JsPackageManager::npm()),
             which::which("npm").ok().as_deref(),
             None,
             Some(&["--watch".to_string()]),
@@ -1865,7 +1860,7 @@ mod tests {
         std::fs::create_dir_all(npm_cli.parent().unwrap()).unwrap();
         std::fs::write(&npm_cli, "").unwrap();
 
-        let (program, args) = package_manager_command(&PackageManager::Npm, &npm_cmd);
+        let (program, args) = package_manager_command(&JsPackageManager::npm(), &npm_cmd);
 
         assert_eq!(program, node.into_os_string());
         assert_eq!(args, vec![npm_cli.into_os_string()]);
@@ -1878,7 +1873,7 @@ mod tests {
         let npm_cmd = tempdir.path().join("npm.cmd");
         std::fs::write(&npm_cmd, "").unwrap();
 
-        let (program, args) = package_manager_command(&PackageManager::Npm, &npm_cmd);
+        let (program, args) = package_manager_command(&JsPackageManager::npm(), &npm_cmd);
 
         assert_eq!(program, npm_cmd.into_os_string());
         assert!(args.is_empty());
@@ -1923,7 +1918,7 @@ mod tests {
         // files are not.
         std::fs::write(bin.join("node.exe"), "").unwrap();
 
-        let (program, args) = package_manager_command(&PackageManager::Npm, &npm_cmd);
+        let (program, args) = package_manager_command(&JsPackageManager::npm(), &npm_cmd);
 
         assert_eq!(program, node.into_os_string());
         assert_eq!(args, vec![npm_cli.into_os_string()]);
@@ -1945,19 +1940,19 @@ mod tests {
 
         // pnpm as a JavaScript entry point on the managed Node.js.
         let pnpm_cmd = forwarder(&bin, "pnpm.cmd", &[&node, &pnpm_cli]);
-        let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+        let (program, args) = package_manager_command(&JsPackageManager::pnpm(), &pnpm_cmd);
         assert_eq!(program, node.clone().into_os_string());
         assert_eq!(args, vec![pnpm_cli.clone().into_os_string()]);
 
         // Native pnpm.
         let pnpm_cmd = forwarder(&bin, "pnpm.cmd", &[&pnpm_exe]);
-        let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+        let (program, args) = package_manager_command(&JsPackageManager::pnpm(), &pnpm_cmd);
         assert_eq!(program, pnpm_exe.into_os_string());
         assert!(args.is_empty());
 
         // Every package manager, not only the ones with their own shims.
         let yarn_cmd = forwarder(&bin, "yarn.cmd", &[&node, &yarn_js]);
-        let (program, args) = package_manager_command(&PackageManager::Berry, &yarn_cmd);
+        let (program, args) = package_manager_command(&JsPackageManager::berry(), &yarn_cmd);
         assert_eq!(program, node.into_os_string());
         assert_eq!(args, vec![yarn_js.into_os_string()]);
     }
@@ -1991,7 +1986,7 @@ mod tests {
             let yarn_cmd = tempdir.path().join("yarn.cmd");
             std::fs::write(&yarn_cmd, &script).unwrap();
 
-            let (program, args) = package_manager_command(&PackageManager::Berry, &yarn_cmd);
+            let (program, args) = package_manager_command(&JsPackageManager::berry(), &yarn_cmd);
 
             assert_eq!(program, yarn_cmd.into_os_string(), "{script}");
             assert!(args.is_empty(), "{script}");
@@ -2022,7 +2017,7 @@ mod tests {
         std::fs::create_dir_all(pnpm_cli.parent().unwrap()).unwrap();
         std::fs::write(&pnpm_cli, "").unwrap();
 
-        let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+        let (program, args) = package_manager_command(&JsPackageManager::pnpm(), &pnpm_cmd);
 
         assert_eq!(program, node.into_os_string());
         assert_eq!(args, vec![pnpm_cli.into_os_string()]);
@@ -2032,10 +2027,10 @@ mod tests {
     #[test]
     fn pnpm_cmd_unwraps_npm_installation() {
         for (package_manager, shim_name, with_node, line_ending) in [
-            (PackageManager::Pnpm, "pnpm.cmd", false, "\n"),
-            (PackageManager::Pnpm6, "pnpm.CMD", true, "\r\n"),
-            (PackageManager::Pnpm9, "pnpm.cmd", true, "\n"),
-            (PackageManager::Pnpm, "pnpm.CMD", false, "\r\n"),
+            (JsPackageManager::pnpm(), "pnpm.cmd", false, "\n"),
+            (JsPackageManager::pnpm6(), "pnpm.CMD", true, "\r\n"),
+            (JsPackageManager::pnpm9(), "pnpm.cmd", true, "\n"),
+            (JsPackageManager::pnpm(), "pnpm.CMD", false, "\r\n"),
         ] {
             let tempdir = tempfile::tempdir().unwrap();
             let prefix = tempdir.path().join("First Last");
@@ -2081,7 +2076,7 @@ mod tests {
             std::fs::write(&pnpm_cmd, shim).unwrap();
             std::fs::write(&pnpm_exe, "").unwrap();
 
-            let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+            let (program, args) = package_manager_command(&JsPackageManager::pnpm(), &pnpm_cmd);
 
             assert_eq!(program, pnpm_cmd.into_os_string());
             assert!(args.is_empty());
@@ -2108,7 +2103,7 @@ mod tests {
             }
             assert!(std::fs::read_to_string(&pnpm_cmd).is_err());
 
-            let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+            let (program, args) = package_manager_command(&JsPackageManager::pnpm(), &pnpm_cmd);
 
             assert_eq!(program, pnpm_cmd.into_os_string());
             assert!(args.is_empty());
@@ -2128,7 +2123,7 @@ mod tests {
         std::fs::write(&pnpm_cmd, include_str!("fixtures/pnpm-native.cmd")).unwrap();
         std::fs::create_dir_all(&pnpm_exe).unwrap();
 
-        let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+        let (program, args) = package_manager_command(&JsPackageManager::pnpm(), &pnpm_cmd);
 
         assert_eq!(program, pnpm_cmd.into_os_string());
         assert!(args.is_empty());
@@ -2141,7 +2136,7 @@ mod tests {
         let pnpm_cmd = tempdir.path().join("pnpm.cmd");
         std::fs::write(&pnpm_cmd, "").unwrap();
 
-        let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+        let (program, args) = package_manager_command(&JsPackageManager::pnpm(), &pnpm_cmd);
 
         assert_eq!(program, pnpm_cmd.into_os_string());
         assert!(args.is_empty());

@@ -3214,7 +3214,7 @@ mod origins_match_tests {
     use turborepo_engine::Building;
     use turborepo_repository::{
         discovery::PackageDiscovery, package_graph::PackageGraph, package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
     };
 
     use super::*;
@@ -3234,7 +3234,7 @@ mod origins_match_tests {
             turborepo_repository::discovery::Error,
         > {
             Ok(turborepo_repository::discovery::DiscoveryResponse {
-                package_manager: PackageManager::Npm,
+                package_manager: JsPackageManager::npm(),
                 workspaces: vec![],
             })
         }

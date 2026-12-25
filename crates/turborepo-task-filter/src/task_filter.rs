@@ -690,7 +690,7 @@ mod tests {
         discovery::{DiscoveryResponse, PackageDiscovery},
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
         toolchain::ToolchainId,
     };
     use turborepo_scope::{ChangedFilesDetector, GitRange, TargetSelector};
@@ -706,7 +706,7 @@ mod tests {
             &self,
         ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
             Ok(DiscoveryResponse {
-                package_manager: PackageManager::Npm,
+                package_manager: JsPackageManager::npm(),
                 workspaces: vec![],
             })
         }

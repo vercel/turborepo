@@ -140,7 +140,7 @@ mod tests {
         discovery::{DiscoveryResponse, PackageDiscovery},
         package_graph::PackageGraph,
         package_json::PackageJson,
-        package_manager::PackageManager,
+        package_manager::JsPackageManager,
     };
     use turborepo_task_id::TaskId;
     use turborepo_types::{TaskDefinition, TaskInputs};
@@ -155,7 +155,7 @@ mod tests {
             &self,
         ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
             Ok(DiscoveryResponse {
-                package_manager: PackageManager::Npm,
+                package_manager: JsPackageManager::npm(),
                 workspaces: vec![],
             })
         }
