@@ -137,20 +137,21 @@ pub async fn discover_turbo_config_path(
     .map_err(|error| Error::Failed(Box::new(error)))
 }
 
+/// The future returned by a [`PackageDiscovery`] call.
+pub type DiscoveryFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<DiscoveryResponse, Error>> + Send + 'a>,
+>;
+
 /// Defines a strategy for discovering packages on the filesystem.
 pub trait PackageDiscovery {
     // desugar to assert that the future is Send
     /// Discover packages on the filesystem. In the event that this would block,
     /// some strategies may return `Err(Error::Unavailable)`. If you want to
     /// wait, use `discover_packages_blocking` which will wait for the result.
-    fn discover_packages(
-        &self,
-    ) -> impl std::future::Future<Output = Result<DiscoveryResponse, Error>> + Send;
+    fn discover_packages(&self) -> DiscoveryFuture<'_>;
 
     /// Discover packages on the filesystem, blocking until the result is ready.
-    fn discover_packages_blocking(
-        &self,
-    ) -> impl std::future::Future<Output = Result<DiscoveryResponse, Error>> + Send;
+    fn discover_packages_blocking(&self) -> DiscoveryFuture<'_>;
 }
 
 /// A closure is a discovery strategy when both discovery modes can return the
@@ -160,18 +161,14 @@ pub trait PackageDiscovery {
 impl<F, Fut> PackageDiscovery for F
 where
     F: Fn() -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = Result<DiscoveryResponse, Error>> + Send,
+    Fut: std::future::Future<Output = Result<DiscoveryResponse, Error>> + Send + 'static,
 {
-    fn discover_packages(
-        &self,
-    ) -> impl std::future::Future<Output = Result<DiscoveryResponse, Error>> + Send {
-        self()
+    fn discover_packages(&self) -> DiscoveryFuture<'_> {
+        Box::pin(self())
     }
 
-    fn discover_packages_blocking(
-        &self,
-    ) -> impl std::future::Future<Output = Result<DiscoveryResponse, Error>> + Send {
-        self()
+    fn discover_packages_blocking(&self) -> DiscoveryFuture<'_> {
+        self.discover_packages()
     }
 }
 
@@ -335,86 +332,88 @@ impl PackageDiscovery for LocalPackageDiscovery {
         clippy::expect_used,
         reason = "globbed package.json paths have a parent directory"
     )]
-    async fn discover_packages(&self) -> Result<DiscoveryResponse, Error> {
-        tracing::debug!("discovering packages using local strategy");
+    fn discover_packages(&self) -> DiscoveryFuture<'_> {
+        Box::pin(async move {
+            tracing::debug!("discovering packages using local strategy");
 
-        let glob_span = tracing::info_span!("workspace_glob_walk").entered();
-        let package_paths = match self.resolved.as_ref().map(ResolvedJavaScript::globs) {
-            Some(Ok(globs)) => match globs.get_package_jsons(&self.repo_root) {
-                Ok(packages) => packages.collect::<Vec<_>>(),
-                Err(error) => {
-                    return Err(Error::Failed(Box::new(
-                        package_manager::Error::WorkspaceGlob(error),
-                    )));
-                }
-            },
-            Some(Err(error)) => match error.as_ref() {
-                // if there is not a list of workspaces, it is not necessarily an error. just report
-                // no workspaces
-                package_manager::Error::Workspace(_) => {
-                    return Ok(DiscoveryResponse {
-                        workspaces: vec![],
-                        package_manager: self.package_manager.clone(),
-                    });
-                }
-                _ => {
-                    return Err(Error::Failed(Box::new(SharedPackageManagerError(
-                        std::sync::Arc::clone(error),
-                    ))));
-                }
-            },
-            None => match self
-                .package_manager
-                .get_package_jsons(&self.repo_root, &self.repo_files)
-            {
-                Ok(packages) => packages.collect::<Vec<_>>(),
-                Err(package_manager::Error::Workspace(_)) => {
-                    return Ok(DiscoveryResponse {
-                        workspaces: vec![],
-                        package_manager: self.package_manager.clone(),
-                    });
-                }
-                Err(e) => return Err(Error::Failed(Box::new(e))),
-            },
-        };
+            let glob_span = tracing::info_span!("workspace_glob_walk").entered();
+            let package_paths = match self.resolved.as_ref().map(ResolvedJavaScript::globs) {
+                Some(Ok(globs)) => match globs.get_package_jsons(&self.repo_root) {
+                    Ok(packages) => packages.collect::<Vec<_>>(),
+                    Err(error) => {
+                        return Err(Error::Failed(Box::new(
+                            package_manager::Error::WorkspaceGlob(error),
+                        )));
+                    }
+                },
+                Some(Err(error)) => match error.as_ref() {
+                    // if there is not a list of workspaces, it is not necessarily an error. just
+                    // report no workspaces
+                    package_manager::Error::Workspace(_) => {
+                        return Ok(DiscoveryResponse {
+                            workspaces: vec![],
+                            package_manager: self.package_manager.clone(),
+                        });
+                    }
+                    _ => {
+                        return Err(Error::Failed(Box::new(SharedPackageManagerError(
+                            std::sync::Arc::clone(error),
+                        ))));
+                    }
+                },
+                None => match self
+                    .package_manager
+                    .get_package_jsons(&self.repo_root, &self.repo_files)
+                {
+                    Ok(packages) => packages.collect::<Vec<_>>(),
+                    Err(package_manager::Error::Workspace(_)) => {
+                        return Ok(DiscoveryResponse {
+                            workspaces: vec![],
+                            package_manager: self.package_manager.clone(),
+                        });
+                    }
+                    Err(e) => return Err(Error::Failed(Box::new(e))),
+                },
+            };
 
-        drop(glob_span);
+            drop(glob_span);
 
-        if !self.discover_turbo_json {
-            return Ok(DiscoveryResponse {
-                workspaces: package_paths
-                    .into_iter()
-                    .map(|package_json| WorkspaceData::new(package_json, None))
-                    .collect::<Result<_, _>>()?,
+            if !self.discover_turbo_json {
+                return Ok(DiscoveryResponse {
+                    workspaces: package_paths
+                        .into_iter()
+                        .map(|package_json| WorkspaceData::new(package_json, None))
+                        .collect::<Result<_, _>>()?,
+                    package_manager: self.package_manager.clone(),
+                });
+            }
+
+            // `buffered` keeps discovery order deterministic while letting the
+            // per-workspace config discovery run concurrently — sequentially these
+            // per-workspace syscalls cost ~20ms on large monorepos.
+            futures::stream::iter(package_paths.into_iter().map(|path| async move {
+                let package_dir = path.parent().expect("non-root");
+                let turbo_json = discover_turbo_config_path(package_dir).await?;
+
+                WorkspaceData::new(path, turbo_json)
+            }))
+            .buffered(64)
+            .collect::<Vec<Result<WorkspaceData, Error>>>()
+            .instrument(tracing::info_span!("turbo_json_stat_stream"))
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map(|workspaces| DiscoveryResponse {
+                workspaces,
                 package_manager: self.package_manager.clone(),
-            });
-        }
-
-        // `buffered` keeps discovery order deterministic while letting the
-        // per-workspace config discovery run concurrently — sequentially these
-        // per-workspace syscalls cost ~20ms on large monorepos.
-        futures::stream::iter(package_paths.into_iter().map(|path| async move {
-            let package_dir = path.parent().expect("non-root");
-            let turbo_json = discover_turbo_config_path(package_dir).await?;
-
-            WorkspaceData::new(path, turbo_json)
-        }))
-        .buffered(64)
-        .collect::<Vec<Result<WorkspaceData, Error>>>()
-        .instrument(tracing::info_span!("turbo_json_stat_stream"))
-        .await
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()
-        .map(|workspaces| DiscoveryResponse {
-            workspaces,
-            package_manager: self.package_manager.clone(),
+            })
         })
     }
 
     // there is no notion of waiting for upstream deps here, so this is the same as
     // the non-blocking
-    async fn discover_packages_blocking(&self) -> Result<DiscoveryResponse, Error> {
-        self.discover_packages().await
+    fn discover_packages_blocking(&self) -> DiscoveryFuture<'_> {
+        self.discover_packages()
     }
 }
 
@@ -427,13 +426,17 @@ impl<T: PackageDiscovery> PackageDiscoveryBuilder for T {
     }
 }
 
-pub struct CachingPackageDiscovery<P: PackageDiscovery> {
-    primary: P,
+pub struct CachingPackageDiscovery {
+    primary: Box<dyn PackageDiscovery + Send + Sync>,
     data: async_once_cell::OnceCell<DiscoveryResponse>,
 }
 
-impl<P: PackageDiscovery> CachingPackageDiscovery<P> {
-    pub fn new(primary: P) -> Self {
+impl CachingPackageDiscovery {
+    pub fn new<P: PackageDiscovery + Send + Sync + 'static>(primary: P) -> Self {
+        Self::from_boxed(Box::new(primary))
+    }
+
+    pub fn from_boxed(primary: Box<dyn PackageDiscovery + Send + Sync>) -> Self {
         Self {
             primary,
             data: Default::default(),
@@ -441,27 +444,31 @@ impl<P: PackageDiscovery> CachingPackageDiscovery<P> {
     }
 }
 
-impl<P: PackageDiscovery + Send + Sync> PackageDiscovery for CachingPackageDiscovery<P> {
-    async fn discover_packages(&self) -> Result<DiscoveryResponse, Error> {
-        tracing::debug!("discovering packages using caching strategy");
-        self.data
-            .get_or_try_init(async {
-                tracing::debug!("discovering packages using primary strategy");
-                self.primary.discover_packages().await
-            })
-            .await
-            .map(ToOwned::to_owned)
+impl PackageDiscovery for CachingPackageDiscovery {
+    fn discover_packages(&self) -> DiscoveryFuture<'_> {
+        Box::pin(async move {
+            tracing::debug!("discovering packages using caching strategy");
+            self.data
+                .get_or_try_init(async {
+                    tracing::debug!("discovering packages using primary strategy");
+                    self.primary.discover_packages().await
+                })
+                .await
+                .map(ToOwned::to_owned)
+        })
     }
 
-    async fn discover_packages_blocking(&self) -> Result<DiscoveryResponse, Error> {
-        tracing::debug!("discovering packages using caching strategy");
-        self.data
-            .get_or_try_init(async {
-                tracing::debug!("discovering packages using primary strategy");
-                self.primary.discover_packages_blocking().await
-            })
-            .await
-            .map(ToOwned::to_owned)
+    fn discover_packages_blocking(&self) -> DiscoveryFuture<'_> {
+        Box::pin(async move {
+            tracing::debug!("discovering packages using caching strategy");
+            self.data
+                .get_or_try_init(async {
+                    tracing::debug!("discovering packages using primary strategy");
+                    self.primary.discover_packages_blocking().await
+                })
+                .await
+                .map(ToOwned::to_owned)
+        })
     }
 }
 
@@ -562,49 +569,26 @@ mod local_tests {
 
 #[cfg(test)]
 mod caching_tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use tokio::runtime::Runtime;
 
     use super::*;
-
-    struct MockPackageDiscovery {
-        call_count: AtomicUsize,
-    }
-
-    impl PackageDiscovery for MockPackageDiscovery {
-        async fn discover_packages(&self) -> Result<DiscoveryResponse, Error> {
-            self.call_count.fetch_add(1, Ordering::SeqCst);
-            // Simulate successful package discovery
-            Ok(DiscoveryResponse {
-                package_manager: PackageManager::Npm,
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<crate::discovery::DiscoveryResponse, crate::discovery::Error> {
-            self.discover_packages().await
-        }
-    }
+    use crate::test_support::StaticPackageDiscovery;
 
     #[test]
     fn test_caching_package_discovery() {
         let rt = Runtime::new().unwrap();
         rt.block_on(async {
-            let primary = MockPackageDiscovery {
-                call_count: Default::default(),
-            };
-            let mut discovery = CachingPackageDiscovery::new(primary);
+            let primary = StaticPackageDiscovery::empty(PackageManager::Npm);
+            let observed = primary.clone();
+            let discovery = CachingPackageDiscovery::new(primary);
 
             // First call should use primary discovery
             let _first_result = discovery.discover_packages().await.unwrap();
-            assert_eq!(*discovery.primary.call_count.get_mut(), 1);
+            assert_eq!(observed.calls(), 1);
 
             // Second call should use cached data and not increase call count
             let _second_result = discovery.discover_packages().await.unwrap();
-            assert_eq!(*discovery.primary.call_count.get_mut(), 1);
+            assert_eq!(observed.calls(), 1);
         });
     }
 }

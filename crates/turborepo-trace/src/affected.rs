@@ -1077,9 +1077,24 @@ fn affected(
                 g.node_count(),
                 g.tests(Some("cargo-test")),
             );
+            #[cfg(feature = "rust")]
+            plan.feature_inputs(&root, git.as_ref(), &g, &changes, &mut patch);
             plan.apply(&g, &inventory, &mut patch)
         })
         .transpose()?;
+    #[cfg(feature = "rust")]
+    let cargo_spared = if cmd.no_refresh || cmd.strict || !crate::configdiff::enabled() {
+        Vec::new()
+    } else {
+        crate::cargodiff::spare(
+            &root,
+            &g,
+            &changes,
+            git.as_ref(),
+            cargo_entries.is_some(),
+            &mut patch,
+        )
+    };
     let dg = turborepo_trace_graph::Patched::new(&g, patch);
     turborepo_trace_core::timing::mark("affected: derived layer");
     let engine = Engine::with_options(&dg, opts);
@@ -1241,6 +1256,12 @@ fn affected(
     cs.seeds.extend(cfx.seeds.iter().cloned());
     // Readers of a changed manifest that got the same of it at both revisions.
     cs.spared.extend(cfx.spared.iter().cloned());
+    #[cfg(feature = "rust")]
+    for (path, mut readers) in cargo_spared {
+        // A derived input (e.g. a cwd-relative read) still observes the file.
+        readers.retain(|&n| dg.inputs(n).filter(|p| *p == path).count() == 1);
+        cs.spared.push((path, readers));
+    }
     cs.seeds.extend(next_seeds);
     cs.seeds.extend(alias_seeds);
     cs.seeds.extend(tsfx.seeds.iter().cloned());
@@ -1272,6 +1293,18 @@ fn affected(
         aopts.clone()
     };
 
+    #[cfg(feature = "rust")]
+    if !cmd.strict
+        && !cmd.no_refresh
+        && cmd
+            .tests
+            .iter()
+            .any(|t| matches!(t.as_str(), "cargo-test" | "all"))
+        && let Some(base) = git.as_ref()
+    {
+        crate::rustnames::scope_test_edits(&root, &engine, base, &mut cs);
+    }
+
     // 4. Entries and evaluation.
     let t_lock = t0.elapsed() - t_changes;
     let mut specs = cmd.entries.clone();
@@ -1291,7 +1324,9 @@ fn affected(
     let t_entries = t_entries0.elapsed();
     turborepo_trace_core::timing::mark("affected: entries");
     let t_eval0 = Instant::now();
-    // What was traced with each file: the mock calls.
+    // With a base revision, modified files that only reach entries through barrels
+    // whose names they don't provide are skipped (crate::barrel).
+    let relations = crate::barrel::Relations::new(engine.graph(), &root);
     let graph_facts = crate::barrel::GraphFacts {
         mock_files: &|| {
             g.map_facts(turborepo_trace_lang_js::mocks::MOCK_FACT_TAG, &|n, _| {
@@ -1318,8 +1353,13 @@ fn affected(
             })
         },
     };
-    // With a base revision, modified files that only reach entries through barrels
-    // whose names they don't provide are skipped (crate::barrel).
+    let source = crate::barrel::query_source(
+        engine.graph(),
+        &root,
+        &cs,
+        eval_opts.strict,
+        Some((&relations, graph_facts)),
+    );
     let outcome = crate::barrel::evaluate(
         &engine,
         &root,
@@ -1328,7 +1368,7 @@ fn affected(
         &eval_opts,
         git.as_ref(),
         None,
-        Some(graph_facts),
+        Some(&source),
     );
     // Erased-equal files and per-entry edge modes (crate::erase,
     // query::barrel::modes).
@@ -1517,6 +1557,8 @@ fn affected(
         {
             also = Some((&p.set, &mut p.named));
         }
+        let name_source = (!cmd.no_refresh && !aopts.strict && crate::barrel::enabled("BARRELS"))
+            .then_some(&source as &dyn turborepo_trace_graph::barrel::ModuleSource);
         let added = crate::names::apply(
             &g,
             &engine,
@@ -1529,6 +1571,7 @@ fn affected(
             also,
             &cmd.tests,
             graph_facts,
+            name_source,
         );
         if let Some(r) = alone.layer(&report) {
             crate::names::apply(
@@ -1543,6 +1586,7 @@ fn affected(
                 None,
                 &cmd.tests,
                 graph_facts,
+                name_source,
             );
         }
         format!(

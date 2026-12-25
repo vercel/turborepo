@@ -1396,9 +1396,7 @@ mod tests {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_errors::Spanned;
     use turborepo_repository::{
-        cargo,
-        discovery::{DiscoveryResponse, PackageDiscovery},
-        go,
+        cargo, go,
         native_tasks::{
             NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
         },
@@ -1408,6 +1406,7 @@ mod tests {
         prune_knowledge::{PruneDomain, PruneDomainId, PruneOptions, PrunePlan},
         relationships::{DependencyKind, Relationship},
         task_contracts::{PrunePackageMode, ScopeTaskContract},
+        test_support::StaticPackageDiscovery,
         toolchain::{
             DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
             DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
@@ -1421,8 +1420,6 @@ mod tests {
         PruneSelectionPlan, finalized_path_is_contained, plan_domains, resolve_prune_targets,
         sync_prune_finalize_files,
     };
-
-    struct MockDiscovery;
 
     #[test]
     fn finalized_files_are_synchronized_nonfatally() {
@@ -1516,23 +1513,6 @@ mod tests {
             fs::read_to_string(internal_source_copy.as_std_path()).unwrap(),
             "stale"
         );
-    }
-
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-            Ok(DiscoveryResponse {
-                package_manager: PackageManager::Npm,
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-            self.discover_packages().await
-        }
     }
 
     #[derive(Debug)]
@@ -1714,7 +1694,7 @@ mod tests {
                 }))
                 .unwrap(),
             )
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["packages", "js-pkg", "package.json"]),
                 PackageJson::from_value(json!({ "name": "js-pkg" })).unwrap(),
@@ -1932,7 +1912,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["packages", "app", "package.json"]),
@@ -2096,7 +2076,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(manifests))
         .with_contributor(Arc::new(NativePruneObservation {
             root: root.clone(),
@@ -2263,7 +2243,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["packages", "pkg-a", "package.json"]),
@@ -2334,7 +2314,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(HashMap::from([(
             workspace_dir.join_component("package.json"),
             PackageJson::from_value(json!({ "name": "web" })).unwrap(),
@@ -2442,7 +2422,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["apps", "web", "package.json"]),
@@ -2521,7 +2501,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["packages", "pkg-b", "package.json"]),
@@ -2601,7 +2581,7 @@ mod tests {
             }))
             .unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(HashMap::from([
             (
                 root.join_components(&["packages", "pkg-b", "package.json"]),

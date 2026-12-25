@@ -14,6 +14,7 @@ turborepo-repository = { workspace = true }
 
 [dev-dependencies]
 test-case = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true
