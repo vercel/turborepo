@@ -314,12 +314,11 @@ fn change_list(files: Vec<ChangedFile>) -> ChangeList {
     let mut changes = Vec::new();
     let mut links = BTreeSet::new();
     for f in files {
-        // SCM returns native paths. Graph keys and Git tree paths use `/`.
-        let path = f.path.to_unix().into_inner();
+        let path = f.path.to_unix().to_string();
         if f.is_symlink_at_base {
             links.insert(path.clone());
         }
-        changes.push(Change::new(trace_kind(f.status), path));
+        changes.push(Change::new(trace_kind(f.status), &path));
     }
     changes.sort();
     changes.dedup();
@@ -707,8 +706,14 @@ mod tests {
             graph: None,
             members: Default::default(),
         };
-        let (_, report) = crate::graph::open_report(&loc, false, false).unwrap();
-        let report = report.unwrap();
+        let report = crate::graph::open_graph(crate::graph::OpenGraph {
+            loc: &loc,
+            no_refresh: false,
+            stats: false,
+        })
+        .unwrap()
+        .report
+        .unwrap();
         let g = crate::lockdiff::Git::new(root, base, false).unwrap();
         let mut c = g.tracked_changes().unwrap();
         c.extend(

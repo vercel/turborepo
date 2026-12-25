@@ -19,11 +19,11 @@ use tokio::sync::oneshot;
 use tracing::{Instrument, error};
 use turbopath::AnchoredSystemPathBuf;
 use turborepo_cache::CacheHitMetadata;
-use turborepo_engine::{TaskError, TaskWarning};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_process::{ChildExit, ChildStdin, Command, ProcessManager};
 use turborepo_run_cache::TaskCache;
 use turborepo_run_summary::TaskTracker;
+use turborepo_task_graph::{TaskError, TaskWarning};
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
 use turborepo_types::{ContinueMode, StopExecution};
@@ -934,7 +934,7 @@ mod tests {
         assert_eq!(collected[0].task_id(), "web#build");
         assert!(matches!(
             collected[0].cause(),
-            turborepo_engine::TaskErrorCause::Spawn { .. }
+            turborepo_task_graph::TaskErrorCause::Spawn { .. }
         ));
         assert_eq!(collected[1].exit_code(), Some(2));
         assert!(errors.take().is_empty(), "taking drains the list");
