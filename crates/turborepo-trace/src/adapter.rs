@@ -693,8 +693,14 @@ mod tests {
             graph: None,
             members: Default::default(),
         };
-        let (_, report) = crate::graph::open_report(&loc, false, false).unwrap();
-        let report = report.unwrap();
+        let report = crate::graph::open_graph(crate::graph::OpenGraph {
+            loc: &loc,
+            no_refresh: false,
+            stats: false,
+        })
+        .unwrap()
+        .report
+        .unwrap();
         let g = crate::lockdiff::Git::new(root, base, false).unwrap();
         let mut c = g.tracked_changes().unwrap();
         c.extend(
