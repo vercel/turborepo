@@ -564,25 +564,63 @@ async fn run_main(
     // track args
     cli_args.track(&root_telemetry);
 
+    // The command result is not propagated with `?`: telemetry ends and
+    // closes after every command, including one that fails.
+    let cli_result = dispatch_command(
+        cli_args,
+        &root_telemetry,
+        repo_root,
+        version,
+        color_config,
+        query_server,
+        env,
+        logger,
+        handoff,
+        http_client,
+    )
+    .await;
+
+    root_telemetry.track_end();
+    match telemetry_handle {
+        Some(handle) => handle.close_with_timeout().await,
+        None => debug!("Skipping telemetry close - not initialized"),
+    }
+
+    cli_result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_command(
+    cli_args: Args,
+    root_telemetry: &GenericEventBuilder,
+    repo_root: AbsoluteSystemPathBuf,
+    version: &'static str,
+    color_config: ColorConfig,
+    query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    env: &Env,
+    logger: &TurboSubscriber,
+    handoff: &Handoff,
+    http_client: SharedHttpClient,
+) -> Result<i32, Error> {
     let Some(command) = cli_args.command.as_ref() else {
         return Err(Error::NoCommand);
     };
 
-    let cli_result = match command {
+    match command {
         Command::Setup { .. } | Command::Hook { .. } => {
             unreachable!("setup and the shell hook are dispatched before runtime startup")
         }
         Command::Exec { .. } => unreachable!("exec is dispatched before runtime startup"),
         Command::Bin => {
             CommandEventBuilder::new("bin")
-                .with_parent(&root_telemetry)
+                .with_parent(root_telemetry)
                 .track_call();
             bin::run()?;
 
             Ok(0)
         }
         Command::GetMfePort => {
-            let event = CommandEventBuilder::new("get-mfe-port").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("get-mfe-port").with_parent(root_telemetry);
             event.track_call();
 
             let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
@@ -591,7 +629,7 @@ async fn run_main(
             Ok(0)
         }
         Command::Boundaries { ignore, reason, .. } => {
-            let event = CommandEventBuilder::new("boundaries").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("boundaries").with_parent(root_telemetry);
             let ignore = *ignore;
             let reason = reason.clone();
 
@@ -601,7 +639,7 @@ async fn run_main(
             Ok(boundaries::run(base, event, ignore, reason).await?)
         }
         Command::Trace { command } => {
-            let event = CommandEventBuilder::new("trace").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("trace").with_parent(root_telemetry);
             let command = command.clone();
 
             event.track_call();
@@ -615,7 +653,7 @@ async fn run_main(
             idle_time,
             turbo_json_path,
         } => {
-            let event = CommandEventBuilder::new("daemon").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("daemon").with_parent(root_telemetry);
             event.track_call();
             let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.output.presenter);
@@ -632,7 +670,7 @@ async fn run_main(
             Ok(0)
         }
         Command::Devtools { port, no_open } => {
-            let event = CommandEventBuilder::new("devtools").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("devtools").with_parent(root_telemetry);
             event.track_call();
 
             crate::commands::devtools::run(repo_root, cli_args.clone(), *port, *no_open, env)
@@ -643,7 +681,7 @@ async fn run_main(
             query,
             docs_version,
         } => {
-            let event = CommandEventBuilder::new("docs").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("docs").with_parent(root_telemetry);
             event.track_call();
 
             docs::run(query, docs_version.as_deref()).await?;
@@ -657,7 +695,7 @@ async fn run_main(
             args,
             command,
         } => {
-            let event = CommandEventBuilder::new("generate").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("generate").with_parent(root_telemetry);
             event.track_call();
             let tag = tag.clone().unwrap_or_else(|| get_version().to_string());
             // build GeneratorCustomArgs struct
@@ -672,7 +710,7 @@ async fn run_main(
             Ok(exit_code)
         }
         Command::Info => {
-            let event = CommandEventBuilder::new("info").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("info").with_parent(root_telemetry);
 
             event.track_call();
             let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
@@ -682,7 +720,7 @@ async fn run_main(
             Ok(0)
         }
         Command::Telemetry { command } => {
-            let event = CommandEventBuilder::new("telemetry").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("telemetry").with_parent(root_telemetry);
             event.track_call();
             let mut base =
                 CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
@@ -692,14 +730,14 @@ async fn run_main(
             Ok(0)
         }
         Command::Scan => {
-            let event = CommandEventBuilder::new("scan").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("scan").with_parent(root_telemetry);
             event.track_call();
             warn!("`turbo scan` is deprecated and will be removed in a future major version.");
             Ok(1)
         }
         Command::Config => {
             CommandEventBuilder::new("config")
-                .with_parent(&root_telemetry)
+                .with_parent(root_telemetry)
                 .track_call();
             config::run(repo_root, cli_args, env).await?;
             Ok(0)
@@ -710,7 +748,7 @@ async fn run_main(
             let Some(ref query_server) = query_server else {
                 return Err(error::Error::QueryNotAvailable);
             };
-            let event = CommandEventBuilder::new("ls").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("ls").with_parent(root_telemetry);
 
             event.track_call();
             let output = *output;
@@ -726,7 +764,7 @@ async fn run_main(
             scope,
             yes,
         } => {
-            let event = CommandEventBuilder::new("link").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("link").with_parent(root_telemetry);
             event.track_call();
 
             if cli_args.team.is_some() {
@@ -749,7 +787,7 @@ async fn run_main(
             Ok(0)
         }
         Command::Logout { invalidate } => {
-            let event = CommandEventBuilder::new("logout").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("logout").with_parent(root_telemetry);
             event.track_call();
             let invalidate = *invalidate;
 
@@ -766,7 +804,7 @@ async fn run_main(
             force,
             manual,
         } => {
-            let event = CommandEventBuilder::new("login").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("login").with_parent(root_telemetry);
             event.track_call();
             if cli_args.test_run {
                 turborepo_stdio::stdoutln!("Login test run successful");
@@ -786,7 +824,7 @@ async fn run_main(
             Ok(0)
         }
         Command::Unlink => {
-            let event = CommandEventBuilder::new("unlink").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("unlink").with_parent(root_telemetry);
             event.track_call();
             if cli_args.test_run {
                 turborepo_stdio::stdoutln!("Unlink test run successful");
@@ -804,7 +842,7 @@ async fn run_main(
             run_args,
             execution_args,
         } => {
-            let event = CommandEventBuilder::new("run").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("run").with_parent(root_telemetry);
             event.track_call();
 
             let mut base = {
@@ -901,7 +939,7 @@ async fn run_main(
             let query = query.clone();
             let variables = variables.clone();
             let schema = *schema;
-            let event = CommandEventBuilder::new("query").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("query").with_parent(root_telemetry);
             event.track_call();
 
             let base = CommandBase::new(cli_args, repo_root, version, color_config, env)?;
@@ -924,7 +962,7 @@ async fn run_main(
             execution_args,
             experimental_write_cache,
         } => {
-            let event = CommandEventBuilder::new("watch").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("watch").with_parent(root_telemetry);
             event.track_call();
             let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config, env)?;
             event.track_ui_mode(base.opts.run_opts.output.presenter);
@@ -970,7 +1008,7 @@ async fn run_main(
                 logger.restore_stderr();
                 turborepo_stdio::stdoutln!("Verbose logs written to {path}");
             }
-            return Ok(0);
+            Ok(0)
         }
         Command::Prune {
             scope,
@@ -980,7 +1018,7 @@ async fn run_main(
             output_dir,
             use_gitignore,
         } => {
-            let event = CommandEventBuilder::new("prune").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("prune").with_parent(root_telemetry);
             event.track_call();
             let scope = scope_arg
                 .as_ref()
@@ -1008,20 +1046,12 @@ async fn run_main(
         }
         Command::Completion { shell } => {
             CommandEventBuilder::new("completion")
-                .with_parent(&root_telemetry)
+                .with_parent(root_telemetry)
                 .track_call();
             turborepo_stdio::stdout!("{}", Args::completion_script((*shell).into()));
             Ok(0)
         }
-    };
-
-    root_telemetry.track_end();
-    match telemetry_handle {
-        Some(handle) => handle.close_with_timeout().await,
-        None => debug!("Skipping telemetry close - not initialized"),
     }
-
-    cli_result
 }
 
 fn finalize_chrome_profile(logger: &TurboSubscriber, version: &str) {
