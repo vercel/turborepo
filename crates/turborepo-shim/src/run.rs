@@ -16,7 +16,7 @@ use turborepo_dirs::ConfigDirs;
 use turborepo_repository::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
     inference::{RepoMode, RepoState},
-    package_manager::{Family, JsPackageManager, LockfileFormat},
+    package_manager::JsPackageManager,
     repo_files::RepoFiles,
 };
 use turborepo_style::ColorConfig;
@@ -543,18 +543,8 @@ fn turbo_download_command(
     turbo_version: &str,
 ) -> (&'static str, Vec<String>) {
     let package = format!("turbo@{turbo_version}");
-    match (package_manager.family(), package_manager.lockfile_format()) {
-        // Yarn Classic has no dlx command, so retain the npx fallback.
-        (Family::Npm, _) => ("npx", vec!["-y".into(), package]),
-        (Family::Pnpm, _) => ("pnpm", vec!["dlx".into(), package]),
-        (Family::Yarn, LockfileFormat::Berry) => ("yarn", vec!["dlx".into(), package]),
-        (Family::Yarn, _) => ("npx", vec!["-y".into(), package]),
-        (Family::Bun, _) => ("bun", vec!["x".into(), package]),
-        // vlx reads flags as its own until a `--`
-        (Family::Vlt, _) => ("vlx", vec!["--yes".into(), "--".into(), package]),
-        (Family::Nub, _) => ("nubx", vec![package]),
-        (Family::Aube, _) => ("aubx", vec![package]),
-    }
+    let registry = package_manager.registry_command();
+    (registry.executable, registry.args_for(&package))
 }
 
 fn configure_downloaded_turbo(
@@ -632,7 +622,7 @@ fn is_turbo_binary_path_set() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_repository::inference::JavaScriptRoot;
+    use turborepo_repository::{inference::JavaScriptRoot, package_manager::LockfileFormat};
 
     use super::*;
 
@@ -1021,8 +1011,8 @@ mod tests {
     #[test]
     fn test_download_runners() {
         for (manager, executable, prefix) in [
-            (JsPackageManager::npm(), "npx", vec!["-y"]),
-            (JsPackageManager::yarn(), "npx", vec!["-y"]),
+            (JsPackageManager::npm(), "npx", vec!["--yes"]),
+            (JsPackageManager::yarn(), "npx", vec!["--yes"]),
             (JsPackageManager::berry(), "yarn", vec!["dlx"]),
             (JsPackageManager::pnpm(), "pnpm", vec!["dlx"]),
             (JsPackageManager::pnpm6(), "pnpm", vec!["dlx"]),

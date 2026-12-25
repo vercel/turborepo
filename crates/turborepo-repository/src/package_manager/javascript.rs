@@ -1294,6 +1294,7 @@ mod tests {
         for case in cases {
             let manager = case.manager;
             assert_eq!(manager.name(), case.name, "{manager:?}");
+            assert_eq!(manager.variant().as_str(), case.name, "{manager:?}");
             assert_eq!(manager.command(), case.command, "{manager:?}");
             assert_eq!(
                 manager.get_default_exclusions().collect::<Vec<_>>(),

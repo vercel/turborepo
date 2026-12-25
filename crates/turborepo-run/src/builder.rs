@@ -331,8 +331,14 @@ impl RunBuilder {
         self
     }
 
+    /// Whether the invocation prints the task graph and exits without opening
+    /// a run session.
+    pub fn graph_requested(&self) -> bool {
+        self.opts.run_opts.graph.is_some()
+    }
+
     fn will_execute_tasks(&self) -> bool {
-        self.opts.run_opts.dry_run.is_none() && self.opts.run_opts.graph.is_none()
+        self.opts.run_opts.dry_run.is_none() && !self.graph_requested()
     }
 
     /// The scan prefix for untracked-file discovery: the repo root anchored

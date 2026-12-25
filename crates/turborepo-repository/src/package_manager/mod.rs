@@ -23,7 +23,9 @@ use miette::{Diagnostic, NamedSource, SourceSpan};
 use node_semver::{SemverError, Version};
 use npm::NpmDetector;
 use regex::Regex;
+use serde::Serialize;
 use thiserror::Error;
+use ts_rs::TS;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPath};
 use turborepo_lockfiles::Lockfile;
 pub use turborepo_package_manager::Family;
@@ -56,6 +58,74 @@ pub enum PackageManagerFallback {
     DetectKeepingDeclaration,
     /// Any declaration error falls back to lockfile detection, then to npm.
     DetectOrNpm,
+}
+
+/// The resolved variant of a JavaScript package manager, combining its family
+/// with the lockfile format it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "../../../packages/turbo-utils/src/generated/repo-description.ts")]
+pub enum PackageManagerVariant {
+    Npm,
+    Pnpm,
+    Pnpm6,
+    Pnpm9,
+    Yarn,
+    Berry,
+    Bun,
+    Vlt,
+    Nub,
+    Aube,
+}
+
+impl PackageManagerVariant {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Npm => "npm",
+            Self::Pnpm => "pnpm",
+            Self::Pnpm6 => "pnpm6",
+            Self::Pnpm9 => "pnpm9",
+            Self::Yarn => "yarn",
+            Self::Berry => "berry",
+            Self::Bun => "bun",
+            Self::Vlt => "vlt",
+            Self::Nub => "nub",
+            Self::Aube => "aube",
+        }
+    }
+}
+
+/// The command that runs a package from the registry.
+///
+/// `args` are the arguments placed before the package specifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[ts(export_to = "../../../packages/turbo-utils/src/generated/repo-description.ts")]
+pub struct RegistryCommand {
+    /// The package manager binary or wrapper executable to run.
+    pub executable: &'static str,
+    /// Arguments placed before the package specifier.
+    pub args: &'static [&'static str],
+}
+
+impl RegistryCommand {
+    /// The arguments for running `package`, including the package specifier.
+    pub fn args_for(&self, package: &str) -> Vec<String> {
+        self.args
+            .iter()
+            .copied()
+            .chain(std::iter::once(package))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// A shell-style command line for running `package`.
+    pub fn command_line(&self, package: &str) -> String {
+        std::iter::once(self.executable)
+            .chain(self.args.iter().copied())
+            .chain(std::iter::once(package))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
 }
 
 #[derive(Debug)]
@@ -278,19 +348,72 @@ impl JsPackageManager {
         &SUPPORTED
     }
 
-    pub fn name(&self) -> &'static str {
+    /// The resolved manager variant, combining its family and lockfile format.
+    pub fn variant(&self) -> PackageManagerVariant {
         match (self.family(), self.lockfile_format()) {
-            (Family::Pnpm, LockfileFormat::Pnpm(pnpm::PnpmVersion::Pnpm6)) => "pnpm6",
-            (Family::Pnpm, LockfileFormat::Pnpm(pnpm::PnpmVersion::Pnpm9)) => "pnpm9",
-            (Family::Pnpm, _) => "pnpm",
-            (Family::Yarn, LockfileFormat::Berry) => "berry",
-            (Family::Yarn, _) => "yarn",
-            (family, _) => family.name(),
+            (Family::Npm, _) => PackageManagerVariant::Npm,
+            (Family::Pnpm, LockfileFormat::Pnpm(pnpm::PnpmVersion::Pnpm6)) => {
+                PackageManagerVariant::Pnpm6
+            }
+            (Family::Pnpm, LockfileFormat::Pnpm(pnpm::PnpmVersion::Pnpm9)) => {
+                PackageManagerVariant::Pnpm9
+            }
+            (Family::Pnpm, _) => PackageManagerVariant::Pnpm,
+            (Family::Yarn, LockfileFormat::Berry) => PackageManagerVariant::Berry,
+            (Family::Yarn, _) => PackageManagerVariant::Yarn,
+            (Family::Bun, _) => PackageManagerVariant::Bun,
+            (Family::Vlt, _) => PackageManagerVariant::Vlt,
+            (Family::Nub, _) => PackageManagerVariant::Nub,
+            (Family::Aube, _) => PackageManagerVariant::Aube,
         }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.variant().as_str()
     }
 
     pub fn command(&self) -> &'static str {
         self.family().name()
+    }
+
+    /// The command that runs a package from the registry.
+    pub fn registry_command(&self) -> RegistryCommand {
+        match (self.family(), self.lockfile_format()) {
+            (Family::Npm, _) => RegistryCommand {
+                executable: "npx",
+                args: &["--yes"],
+            },
+            (Family::Pnpm, _) => RegistryCommand {
+                executable: "pnpm",
+                args: &["dlx"],
+            },
+            (Family::Yarn, LockfileFormat::Berry) => RegistryCommand {
+                executable: "yarn",
+                args: &["dlx"],
+            },
+            // Yarn Classic has no dlx command, so retain the npx fallback.
+            (Family::Yarn, _) => RegistryCommand {
+                executable: "npx",
+                args: &["--yes"],
+            },
+            (Family::Bun, _) => RegistryCommand {
+                executable: "bun",
+                args: &["x"],
+            },
+            // vlx reads flags as its own until a `--`
+            (Family::Vlt, _) => RegistryCommand {
+                executable: "vlx",
+                args: &["--yes", "--"],
+            },
+            (Family::Nub, _) => RegistryCommand {
+                executable: "nubx",
+                args: &[],
+            },
+            (Family::Aube, _) => RegistryCommand {
+                executable: "aubx",
+                args: &[],
+            },
+        }
     }
 
     /// Returns the set of globs for the workspace.

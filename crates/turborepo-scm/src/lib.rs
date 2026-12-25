@@ -38,6 +38,7 @@ mod oid_hash;
 pub mod package_deps;
 mod repo_index;
 pub mod slowest_files;
+pub mod source_view;
 mod status;
 pub mod worktree;
 

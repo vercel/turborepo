@@ -1,6 +1,13 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-use crate::common::setup;
+use crate::common::{run_turbo_with_env, setup};
+
+fn output_text(output: &std::process::Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
 
 fn run_daemon_status(dir: &std::path::Path, env_val: &str, extra_args: &[&str]) -> String {
     let config_dir = tempfile::tempdir().unwrap();
@@ -71,4 +78,75 @@ fn test_package_specific_verbosity_preserved_with_v_flag() {
         output.contains("daemon is not running"),
         "expected daemon not running message"
     );
+}
+
+#[test]
+fn daemon_status_returns_early_when_no_daemon_is_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_turbo_with_env(dir.path(), &["daemon", "status"], &[]);
+    let (stdout, stderr) = output_text(&output);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("daemon is not running"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn daemon_status_json_reports_not_running_without_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_turbo_with_env(dir.path(), &["daemon", "status", "--json"], &[]);
+    let (stdout, stderr) = output_text(&output);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        value["error"],
+        "daemon is not running, run `turbo daemon start` to start it"
+    );
+    assert!(stderr.is_empty(), "{stderr}");
+}
+
+#[test]
+fn daemon_reports_an_invalid_idle_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_turbo_with_env(dir.path(), &["daemon", "--idle-time=invalid"], &[]);
+    let (stdout, stderr) = output_text(&output);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("invalid timeout specified"),
+        "expected invalid timeout error, got: {stderr}"
+    );
+}
+
+#[test]
+fn daemon_status_does_not_resolve_run_options() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run_turbo_with_env(
+        dir.path(),
+        &["daemon", "status"],
+        &[("TURBO_CONCURRENCY", "invalid")],
+    );
+    let (stdout, stderr) = output_text(&output);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("daemon is not running"), "{stdout}");
+    assert!(stderr.is_empty(), "{stderr}");
 }

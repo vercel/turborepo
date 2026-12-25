@@ -7,19 +7,18 @@ use std::{
     fs,
     path::{Component, Path},
     process::Command,
-    time::Duration,
 };
 
 use turborepo_trace_graph::{Change, GraphView, Patch};
 
-use super::{TestPlan, UnitGraph};
+use super::{TestPlan, UnitGraph, cargo_relative};
 use crate::lockdiff::Git;
 
 /// Compare the features of each test's complete compilation graph, including
 /// build dependencies and third-party crates. The same source can appear in
 /// several modes, so keep one entry per unit and ignore Cargo's unit order.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct FeatureUnit<'a>(String, &'a str, &'a str, &'a BTreeSet<String>);
+struct FeatureUnit<'a>(&'a Path, &'a str, &'a str, &'a BTreeSet<String>);
 
 impl UnitGraph {
     fn by_root<'a>(&'a self, root: &Path) -> Option<BTreeMap<String, Vec<FeatureUnit<'a>>>> {
@@ -31,7 +30,7 @@ impl UnitGraph {
         let mut pending = Vec::new();
         for &i in &self.roots {
             let src = Path::new(&self.units.get(i)?.target.src_path);
-            let key = relative_graph_path(src, root)?;
+            let key = turborepo_trace_core::fs::graph_path(cargo_relative(src, root)?).into_owned();
             let features = out.entry(key).or_default();
             pending.push(i);
             while let Some(index) = pending.pop() {
@@ -42,10 +41,8 @@ impl UnitGraph {
                 let unit = self.units.get(index)?;
                 if !unit.features.is_empty() {
                     let src = Path::new(&unit.target.src_path);
-                    let rel = relative_graph_path(src, root)
-                        .unwrap_or_else(|| turborepo_trace_core::fs::graph_path(src).into_owned());
                     features.push(FeatureUnit(
-                        rel,
+                        cargo_relative(src, root).unwrap_or(src),
                         &unit.target.name,
                         &unit.mode,
                         &unit.features,
@@ -63,18 +60,6 @@ impl UnitGraph {
 
 impl TestPlan {
     fn feature_changes(&self, root: &Path, git: &Git) -> Option<BTreeSet<String>> {
-        for attempt in 0..3 {
-            if let Some(changed) = self.try_feature_changes(root, git) {
-                return Some(changed);
-            }
-            if attempt < 2 {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-        None
-    }
-
-    fn try_feature_changes(&self, root: &Path, git: &Git) -> Option<BTreeSet<String>> {
         let tmp = base_manifests(root, git)?;
         let dir = tmp.path().canonicalize().ok()?;
         let old = UnitGraph::load(root, &dir.join("Cargo.toml"), &self.probe_env).ok()?;
@@ -118,33 +103,6 @@ impl TestPlan {
             }
         }
     }
-}
-
-/// A Cargo target path relative to the workspace root it was loaded under,
-/// as a graph path. Cargo keeps the spelling it was given, while the root used
-/// to compare it may carry Windows' verbatim prefix or different casing.
-fn relative_graph_path(path: &Path, root: &Path) -> Option<String> {
-    if let Ok(rel) = path.strip_prefix(root) {
-        return Some(turborepo_trace_core::fs::graph_path(rel).into_owned());
-    }
-    #[cfg(windows)]
-    {
-        let strip = |p: &Path| {
-            let s = p.to_string_lossy().replace('/', "\\");
-            let s = s.strip_prefix(r"\\?\").unwrap_or(&s).trim_end_matches('\\');
-            s.to_owned()
-        };
-        let path_s = strip(path);
-        let root_s = strip(root);
-        if path_s.len() > root_s.len()
-            && path_s.as_bytes()[..root_s.len()].eq_ignore_ascii_case(root_s.as_bytes())
-            && matches!(path_s.as_bytes().get(root_s.len()), Some(b'\\'))
-        {
-            return Some(path_s[root_s.len() + 1..].replace('\\', "/"));
-        }
-    }
-    let _ = root;
-    None
 }
 
 fn base_manifests(root: &Path, git: &Git) -> Option<tempfile::TempDir> {
@@ -194,4 +152,35 @@ fn base_manifests(root: &Path, git: &Git) -> Option<tempfile::TempDir> {
         fs::write(tmp.path().join(path), read(path)?).ok()?;
     }
     Some(tmp)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_windows_unit_paths_keep_the_same_feature_graph() {
+        // Cargo can discover lib-a through app's path dependency before
+        // visiting it as a workspace member, even within one unit graph.
+        let graph: UnitGraph = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "roots": [0, 1],
+            "units": [
+                {"pkg_id": "app", "mode": "test", "features": [],
+                 "dependencies": [{"index": 1}],
+                 "target": {"name": "app", "kind": ["bin"],
+                            "src_path": r"\\?\C:\repo\app\src\main.rs"}},
+                {"pkg_id": "lib-a", "mode": "test", "features": ["extra"],
+                 "dependencies": [],
+                 "target": {"name": "lib_a", "kind": ["lib"],
+                            "src_path": r"C:\repo\lib-a\src\lib.rs"}}
+            ]
+        }))
+        .unwrap();
+        let plain = graph.by_root(Path::new(r"C:\repo")).unwrap();
+        let verbatim = graph.by_root(Path::new(r"\\?\C:\repo")).unwrap();
+        assert!(plain == verbatim);
+        assert_eq!(plain["app/src/main.rs"][0].0, Path::new("lib-a/src/lib.rs"));
+        assert!(graph.by_root(Path::new(r"C:\rep")).is_none());
+    }
 }
