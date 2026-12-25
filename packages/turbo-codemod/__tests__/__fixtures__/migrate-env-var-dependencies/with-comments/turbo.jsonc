@@ -1,0 +1,51 @@
+{
+  // Root schema comment
+  "$schema": "https://turborepo.dev/schema.json",
+  // Global dependencies comment
+  "globalDependencies": [
+    "$NEXT_PUBLIC_API_KEY",
+    // keep global note
+    ".env",
+    "$STRIPE_API_KEY"
+  ],
+  // Existing global env comment
+  "globalEnv": [
+    // keep global env note
+    "EXISTING_GLOBAL"
+  ],
+  "pipeline": {
+    // Build task comment
+    "build": {
+      // Build outputs comment
+      "outputs": ["dist/**"],
+      // Build depends comment
+      "dependsOn": [
+        // keep build dep note
+        "^build",
+        "$PROD_API_KEY", // move build env note
+        "lint"
+      ],
+      // Build env comment
+      "env": [
+        // keep build env note
+        "EXISTING_BUILD"
+      ]
+    },
+    // Lint task comment
+    "lint": {
+      "dependsOn": ["$IS_CI"],
+      "outputs": []
+    },
+    "test": {
+      "outputs": [],
+      "dependsOn": ["$IS_CI", "test"]
+    },
+    "dev": {
+      "cache": false
+    },
+    // Env-only task comment
+    "docs": {
+      "env": ["EXISTING_DOCS"]
+    }
+  }
+}
