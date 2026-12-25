@@ -1335,7 +1335,11 @@ impl Framework for NodeTest {
             ..TestInputs::default()
         };
         // (Asked for a preload module too: it has no snapshot.)
-        if !project.discovery.matcher().is_test(test) {
+        let matcher = match fs.base() {
+            Some(repo) => project.discovery.matcher().rooted(&repo),
+            None => project.discovery.matcher(),
+        };
+        if !matcher.is_test(test) {
             return out;
         }
         let mut name = test.as_os_str().to_owned();
@@ -1873,6 +1877,45 @@ mod tests {
         assert_eq!(inside.len(), 1, "{inside:?}");
         assert!(inside[0].cwd.starts_with(&pkg), "{:?}", inside[0].cwd);
         std::fs::remove_dir_all(&dir).expect("removed");
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_checkout_below_node_modules_keeps_snapshot_inputs() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let app = t.path().join("node_modules/app");
+        let tests = app.join("tests");
+        std::fs::create_dir_all(&tests).expect("created");
+        let test = tests.join("foo.test.js");
+        std::fs::write(&test, "const test = require('node:test');\n").expect("written");
+        let snapshot = tests.join("foo.test.js.snapshot");
+        std::fs::write(&snapshot, "snapshot").expect("written");
+        let cache = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+        cache.confine(&app, []);
+        let fs = Fsx::new(cache);
+        let project = Project {
+            root_dir: app.clone(),
+            discovery: TestDiscovery {
+                roots: vec![app.clone()],
+                include: vec![TestPattern::Glob("**/*.test.js".into())],
+                glob_base: Some(app.clone()),
+                ..TestDiscovery::default()
+            },
+            ..Project::default()
+        };
+        let out = NodeTest.test_inputs(
+            &project,
+            &test,
+            &std::fs::read(&test).unwrap(),
+            &crate::SimpleResolver::default(),
+            &fs,
+        );
+        assert!(
+            out.edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Snapshot && e.to == snapshot),
+            "{out:?}"
+        );
     }
 
     #[test]
