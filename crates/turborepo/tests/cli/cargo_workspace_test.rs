@@ -2681,6 +2681,45 @@ fn test_inferred_workspace_test_ignores_unrelated_tool_junction() {
     );
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn test_inferred_workspace_test_tracks_relative_directory_symlinks() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    let data = dir.join("shared/data.txt");
+    fs::create_dir_all(data.parent().unwrap()).unwrap();
+    fs::write(&data, "before").unwrap();
+    fs::create_dir(app.join("fixtures")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("../../../shared", app.join("fixtures/alias")).unwrap();
+    #[cfg(windows)]
+    if let Err(err) =
+        std::os::windows::fs::symlink_dir("../../../shared", app.join("fixtures/alias"))
+    {
+        // ERROR_PRIVILEGE_NOT_HELD on hosts without Developer Mode.
+        if err.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("could not create fixture symlink: {err}");
+    }
+    fs::write(
+        app.join("src/main.rs"),
+        r#"fn main() {}
+#[test] fn fixture() { std::fs::read_to_string("fixtures/alias/data.txt").unwrap(); }"#,
+    )
+    .unwrap();
+    commit_changes(dir);
+    for text in ["after", "changed again"] {
+        fs::write(&data, text).unwrap();
+        assert_eq!(
+            workspace_test_command(dir),
+            "cargo test --workspace --locked --exclude lib-a"
+        );
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn test_inferred_workspace_test_falls_back_for_fixture_junctions() {
