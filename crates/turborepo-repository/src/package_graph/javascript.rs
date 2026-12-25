@@ -616,9 +616,11 @@ mod tests {
     fn lockfile_read_errors_report_their_source_file() {
         let repo_root = AbsoluteSystemPathBuf::new("/my-project").unwrap();
         let berry = JsPackageManager::berry();
-        let yarnrc_error = crate::package_manager::Error::Yarnrc(
-            crate::package_manager::yarnrc::Error::Io(std::io::Error::other("invalid yarnrc")),
-        );
+        let yarnrc_error =
+            crate::package_manager::Error::Yarnrc(crate::package_manager::yarnrc::Error::Io {
+                operation: "test",
+                source: std::io::Error::other("invalid yarnrc"),
+            });
         assert_eq!(
             lockfile_error_path(&yarnrc_error, &berry, &repo_root),
             repo_root.join_component(crate::package_manager::yarnrc::YARNRC_FILENAME)

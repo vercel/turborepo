@@ -481,18 +481,42 @@ impl PreparedArtifact {
         destination: &Path,
     ) -> Result<(), turborepo_tool_install::Error> {
         if tool != &self.tool
-            || fs::read_dir(destination)?.next().is_some()
-            || fs::symlink_metadata(destination)?.file_type().is_symlink()
+            || fs::read_dir(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .next()
+                .is_some()
+            || fs::symlink_metadata(destination)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                })?
+                .file_type()
+                .is_symlink()
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
         match &self.payload {
-            Payload::Archive(tree) => move_tree(&tree.root_path(), destination)?,
+            Payload::Archive(tree) => {
+                move_tree(&tree.root_path(), destination).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "stage",
+                        source,
+                    }
+                })?
+            }
             Payload::Binary { bytes, path } => {
                 // Lock paths use `/`; never join them unsplit onto a Windows
                 // verbatim destination.
                 let path: std::path::PathBuf = path.split('/').collect();
-                write_executable(&destination.join(path), bytes.as_bytes())?;
+                write_executable(&destination.join(path), bytes.as_bytes()).map_err(|source| {
+                    turborepo_tool_install::Error::Io {
+                        operation: "stage",
+                        source,
+                    }
+                })?;
             }
         }
         Ok(())

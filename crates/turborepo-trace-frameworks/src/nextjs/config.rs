@@ -34,7 +34,7 @@ use std::{
 };
 
 use serde::Serialize;
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{ConfigHost, ConfigModule, ConfigNote, ConfigVal, NoteKind, eval_config},
@@ -165,8 +165,8 @@ pub struct NextConfig {
 }
 
 /// The `next.config.*` in `dir`, if any.
-pub fn find_config(dir: &Path) -> Option<PathBuf> {
-    fsx::first_existing(dir, CONFIG_NAMES)
+pub fn find_config(fs: &Fsx, dir: &Path) -> Option<PathBuf> {
+    fs.first_existing(dir, CONFIG_NAMES)
 }
 
 #[derive(Default)]
@@ -180,22 +180,39 @@ struct Host<'a> {
     dir: PathBuf,
     depth_left: u32,
     state: &'a RefCell<State>,
+    fs: &'a Fsx,
 }
 
 impl ConfigHost for Host<'_> {
     fn load(&mut self, spec: &str) -> Result<ConfigModule, String> {
         let base = fsx::join(&self.dir, spec);
-        let file = jsconfig::resolve_local(&base).ok_or_else(|| "not found".to_string())?;
+        let file =
+            jsconfig::resolve_local(self.fs, &base).ok_or_else(|| "not found".to_string())?;
         self.state.borrow_mut().files.push(file.clone());
         if self.depth_left == 0 {
             return Err("helper depth limit".into());
         }
-        let src = turborepo_trace_core::fsx::read(&file).map_err(|e| format!("unreadable: {e}"))?;
-        Ok(eval_file(&file, &src, self.depth_left - 1, self.state))
+        let src = self
+            .fs
+            .read(&file)
+            .map_err(|e| format!("unreadable: {e}"))?;
+        Ok(eval_file(
+            self.fs,
+            &file,
+            &src,
+            self.depth_left - 1,
+            self.state,
+        ))
     }
 }
 
-fn eval_file(file: &Path, src: &[u8], depth_left: u32, state: &RefCell<State>) -> ConfigModule {
+fn eval_file(
+    fs: &Fsx,
+    file: &Path,
+    src: &[u8],
+    depth_left: u32,
+    state: &RefCell<State>,
+) -> ConfigModule {
     let is_json = file.extension().is_some_and(|e| e == "json");
     if !is_json {
         state.borrow_mut().code_files.push(file.to_path_buf());
@@ -204,6 +221,7 @@ fn eval_file(file: &Path, src: &[u8], depth_left: u32, state: &RefCell<State>) -
         dir: file.parent().unwrap_or(Path::new("/")).to_path_buf(),
         depth_left,
         state,
+        fs,
     };
     let path = file.to_string_lossy().into_owned();
     let mut m = if is_json {
@@ -300,9 +318,9 @@ fn named<'m>(m: &'m ConfigModule, n: &str) -> Option<&'m ConfigVal> {
 
 impl NextConfig {
     /// Loads `next.config.*` from `dir` (defaults if there is none).
-    pub fn load(dir: &Path) -> NextConfig {
-        match find_config(dir) {
-            Some(f) => NextConfig::load_file(&f),
+    pub fn load(fs: &Fsx, dir: &Path) -> NextConfig {
+        match find_config(fs, dir) {
+            Some(f) => NextConfig::load_file(fs, &f),
             None => NextConfig {
                 rules_complete: true,
                 rules_source: "none",
@@ -312,7 +330,7 @@ impl NextConfig {
     }
 
     /// Loads one config file.
-    pub fn load_file(file: &Path) -> NextConfig {
+    pub fn load_file(fs: &Fsx, file: &Path) -> NextConfig {
         let mut out = NextConfig {
             file: Some(file.to_path_buf()),
             files: vec![file.to_path_buf()],
@@ -320,7 +338,7 @@ impl NextConfig {
             rules_source: "config",
             ..NextConfig::default()
         };
-        let src = match turborepo_trace_core::fsx::read(file) {
+        let src = match fs.read(file) {
             Ok(s) => s,
             Err(e) => {
                 out.rules_complete = false;
@@ -352,7 +370,7 @@ impl NextConfig {
             probe.extend_from_slice(format!("export const __dt_cand_{n} = {n};\n").as_bytes());
         }
         let state = RefCell::new(State::default());
-        let m = eval_file(file, &probe, 2, &state);
+        let m = eval_file(fs, file, &probe, 2, &state);
         let cfg = named(&m, "__dt_cfg").cloned().unwrap_or(ConfigVal::Null);
         let mut target = "__dt_default".to_string();
         if matches!(cfg, ConfigVal::Function(_)) {
@@ -403,7 +421,7 @@ impl NextConfig {
             .as_bytes(),
         );
         let state = RefCell::new(State::default());
-        let m = eval_file(file, &full, 2, &state);
+        let m = eval_file(fs, file, &full, 2, &state);
         let st = state.into_inner();
         for f in st.files.iter().chain(&st.code_files) {
             if !out.files.contains(f) {
@@ -598,8 +616,8 @@ impl NextConfig {
     /// Reads the evaluated rules of a build (`routes-manifest.json`) into
     /// `self`, replacing the rules from the config file. Dev-only rules
     /// that proxy to `localhost` are dropped.
-    pub fn use_routes_manifest(&mut self, manifest: &Path) -> Result<(), String> {
-        let bytes = turborepo_trace_core::fsx::read(manifest).map_err(|e| e.to_string())?;
+    pub fn use_routes_manifest(&mut self, fs: &Fsx, manifest: &Path) -> Result<(), String> {
+        let bytes = fs.read(manifest).map_err(|e| e.to_string())?;
         let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let conv = |list: Option<&serde_json::Value>| -> Vec<Rule> {
             list.and_then(|l| l.as_array())

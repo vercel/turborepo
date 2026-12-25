@@ -172,7 +172,7 @@ pub enum Error {
     #[error(transparent)]
     Dependencies(#[from] dependencies::Error),
     #[error(transparent)]
-    Io(#[from] std::io::Error),
+    Io(turbopath::IoError),
     #[error(transparent)]
     #[diagnostic(transparent)]
     Root(#[from] root::Error),
@@ -252,8 +252,18 @@ pub fn run_with_telemetry(
         color: color_config,
     });
     let mut report = telemetry::Report::default();
-    let result = run_observed(args, setup_args, Arc::new(GitCli), &mut report, &console)
-        .and_then(|completed| Ok(console.final_line(&completed, started.elapsed())?));
+    let result = run_observed(args, setup_args, Arc::new(GitCli), &mut report, &console).and_then(
+        |completed| {
+            console
+                .final_line(&completed, started.elapsed())
+                .map_err(|source| {
+                    crate::commands::setup::Error::Io(turbopath::IoError::new(
+                        "run_with_telemetry",
+                        source,
+                    ))
+                })
+        },
+    );
     telemetry::record(&report, &result, started.elapsed(), color_config);
     result
 }
@@ -595,7 +605,12 @@ fn run_reporting_with_host(
     report.downloaded_bytes = tools.downloaded_bytes;
     report.tools_installed = tools.installed();
     report.tools_reused = tools.reused();
-    console.tools(&tools)?;
+    console.tools(&tools).map_err(|source| {
+        crate::commands::setup::Error::Io(turbopath::IoError::new(
+            "run_reporting_with_host",
+            source,
+        ))
+    })?;
     // Until turbo.lock is committed, every run repeats what the run that wrote
     // it said. --no-lock ignores turbo.lock, so it never asks for a commit.
     let lock = tools.lock_written.or_else(|| {
@@ -610,11 +625,21 @@ fn run_reporting_with_host(
     let deps = match dependencies.install(root, ecosystems, tool_store, console) {
         Ok(deps) => deps,
         Err(error) => {
-            console.lock_reminder(lock.as_ref())?;
+            console.lock_reminder(lock.as_ref()).map_err(|source| {
+                crate::commands::setup::Error::Io(turbopath::IoError::new(
+                    "run_reporting_with_host",
+                    source,
+                ))
+            })?;
             return Err(error.into());
         }
     };
-    console.skips(&deps)?;
+    console.skips(&deps).map_err(|source| {
+        crate::commands::setup::Error::Io(turbopath::IoError::new(
+            "run_reporting_with_host",
+            source,
+        ))
+    })?;
     Ok(output::Completed::Provisioned { deps, lock })
 }
 
@@ -709,7 +734,16 @@ pub fn install_tools_for_tests(
     let tools = turborepo_tool_install::Selection::new(tools).map_err(|e| e.to_string())?;
     user_store
         .begin_setup(&root, turborepo_tool_install::Reuse::Sealed)
-        .and_then(|session| session.ensure(&tools, stage, |env| Ok(trust.publish(env, selection)?)))
+        .and_then(|session| {
+            session.ensure(&tools, stage, |env| {
+                trust
+                    .publish(env, selection)
+                    .map_err(|source| turborepo_tool_install::Error::Io {
+                        operation: "install_tools_for_tests",
+                        source,
+                    })
+            })
+        })
         .map_err(|e| e.to_string())?;
     Ok(trust.path())
 }

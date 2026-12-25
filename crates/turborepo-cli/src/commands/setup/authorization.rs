@@ -30,8 +30,12 @@ pub(crate) enum Error {
          turbo.lock: {0}"
     )]
     Sources(#[from] turborepo_setup::lock::StorageError),
-    #[error("cannot validate private setup user state; run turbo setup: {0}")]
-    State(#[from] std::io::Error),
+    #[error("cannot validate private setup user state; run turbo setup: {source}")]
+    State {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error(transparent)]
     Store(#[from] turborepo_tool_install::Error),
     #[error(transparent)]
@@ -198,18 +202,46 @@ impl Authorization {
         requested: HostToolSet,
         clone_local: bool,
     ) -> Result<Self, Error> {
-        let root = root.canonicalize()?;
+        let root = root.canonicalize().map_err(|source| {
+            crate::commands::setup::authorization::Error::State {
+                operation: "authorize",
+                source,
+            }
+        })?;
         let sources = Snapshot::capture_with(&root, ecosystems)?;
         if context.musl() {
             return Err(turborepo_setup::activation::Error::MuslHost.into());
         }
         let store = super::trust::existing_user_store(store, &root)?.ok_or(Error::Untrusted)?;
-        let trust = TrustStore::new(&store, &root)?;
-        trust.preflight()?;
-        let host_tools = trust.recorded_host_tools()?;
+        let trust = TrustStore::new(&store, &root).map_err(|source| {
+            crate::commands::setup::authorization::Error::State {
+                operation: "authorize",
+                source,
+            }
+        })?;
+        trust.preflight().map_err(|source| {
+            crate::commands::setup::authorization::Error::State {
+                operation: "authorize",
+                source,
+            }
+        })?;
+        let host_tools = trust.recorded_host_tools().map_err(|source| {
+            crate::commands::setup::authorization::Error::State {
+                operation: "authorize",
+                source,
+            }
+        })?;
         if !requested.is_empty() {
             let active_lock = if clone_local {
-                let recorded = trust.clone_local_selection()?.ok_or(Error::Untrusted)?;
+                let recorded = trust
+                    .clone_local_selection()
+                    .map_err(
+                        |source| crate::commands::setup::authorization::Error::State {
+                            operation: "authorize",
+                            source,
+                        },
+                    )?
+                    .ok_or(Error::Untrusted)?;
                 Some(
                     turborepo_setup::native_baseline::NativeRecord::decode(&recorded)
                         .map_err(|_| turborepo_setup::activation::Error::InvalidSelection)?
@@ -251,7 +283,15 @@ impl Authorization {
         host_tools: &HostTools,
     ) -> Result<ActivationPlan, Error> {
         Ok(if clone_local {
-            let recorded = trust.clone_local_selection()?.ok_or(Error::Untrusted)?;
+            let recorded = trust
+                .clone_local_selection()
+                .map_err(
+                    |source| crate::commands::setup::authorization::Error::State {
+                        operation: "plan",
+                        source,
+                    },
+                )?
+                .ok_or(Error::Untrusted)?;
             ActivationPlan::clone_local_with_host(sources, context, &recorded, host_tools)?
         } else {
             ActivationPlan::captured_with_host(sources, context, host_tools)?
@@ -273,7 +313,12 @@ impl Authorization {
     ) -> Result<T, Error> {
         self.sources.ensure_current()?;
         let sources = Snapshot::capture_with(&self.root, self.ecosystems)?;
-        let recorded_host = self.trust.recorded_host_tools()?;
+        let recorded_host = self.trust.recorded_host_tools().map_err(|source| {
+            crate::commands::setup::authorization::Error::State {
+                operation: "with_current",
+                source,
+            }
+        })?;
         if recorded_host != self.host_tools {
             return Err(Error::Changed);
         }

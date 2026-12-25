@@ -191,7 +191,10 @@ fn coordinate(
     mut check: impl FnMut() -> std::io::Result<()>,
     publish: bool,
 ) -> Result<Outcome, Error> {
-    check().map_err(StorageError::from)?;
+    check().map_err(|source| StorageError::Io {
+        operation: "coordinate",
+        source,
+    })?;
     snapshot.check_native_coverage(None)?;
     snapshot.ensure_current()?;
     let current = snapshot.declarations();
@@ -299,11 +302,17 @@ fn coordinate(
     }
     // Every complete candidate, including unchanged/removal-only selections,
     // must pass the consumer's host/plan validation BEFORE any writer exists.
-    validate(&candidate).map_err(StorageError::from)?;
+    validate(&candidate).map_err(|source| StorageError::Io {
+        operation: "coordinate",
+        source,
+    })?;
     let publication = match mode {
         Mode::Local | Mode::Refresh if publish => Some(snapshot.commit_checked(&candidate, check)?),
         Mode::Local | Mode::Refresh | Mode::Frozen | Mode::NoLock => {
-            check().map_err(StorageError::from)?;
+            check().map_err(|source| StorageError::Io {
+                operation: "coordinate",
+                source,
+            })?;
             snapshot.ensure_current()?;
             None
         }

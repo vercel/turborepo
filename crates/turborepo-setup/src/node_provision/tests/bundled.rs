@@ -196,11 +196,11 @@ async fn bundled_native_resolution_publication_execution_and_one_owner_generatio
             store
                 .reconcile(&desired, |tool, path| {
                     assert_eq!(tool.id, "fixture");
-                    fs::create_dir(path.join("bin"))?;
+                    fs::create_dir(path.join("bin")).map_err(|source| turborepo_tool_install::Error::Io { operation: "bundled_native_resolution_publication_execution_and_one_owner_generation", source })?;
                     use std::os::unix::fs::PermissionsExt;
                     let executable = path.join("bin/fixture");
-                    fs::write(&executable, "#!/bin/sh\nexit 0\n")?;
-                    fs::set_permissions(executable, fs::Permissions::from_mode(0o755))?;
+                    fs::write(&executable, "#!/bin/sh\nexit 0\n").map_err(|source| turborepo_tool_install::Error::Io { operation: "bundled_native_resolution_publication_execution_and_one_owner_generation", source })?;
+                    fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).map_err(|source| turborepo_tool_install::Error::Io { operation: "bundled_native_resolution_publication_execution_and_one_owner_generation", source })?;
                     Ok(())
                 })
                 .unwrap(),

@@ -19,10 +19,7 @@ use std::{
     rc::Rc,
 };
 
-use turborepo_trace_core::{
-    UncertaintyKind,
-    fsx::{self, PathFsx},
-};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{
@@ -148,6 +145,7 @@ struct Cx<'a> {
     state: &'a RefCell<State>,
     externals: &'a dyn Fn(&str, &[String]) -> Option<ConfigVal>,
     follow_factories: bool,
+    fs: &'a Fsx,
 }
 
 struct FsHost<'a> {
@@ -158,7 +156,7 @@ struct FsHost<'a> {
 
 impl ConfigHost for FsHost<'_> {
     fn load(&mut self, spec: &str) -> Result<ConfigModule, String> {
-        let file = resolve_local(&real(&fsx::join(&self.dir, spec)));
+        let file = resolve_local(self.cx.fs, &real(&fsx::join(&self.dir, spec)));
         self.load_recorded(spec, file.ok_or_else(|| "not found".to_string()))
     }
 
@@ -167,7 +165,10 @@ impl ConfigHost for FsHost<'_> {
     }
 
     fn realpath(&mut self, path: &str) -> Option<String> {
-        fsx::realpath(&real(Path::new(path))).map(|p| seen(&p).to_string_lossy().into_owned())
+        self.cx
+            .fs
+            .realpath(&real(Path::new(path)))
+            .map(|p| seen(&p).to_string_lossy().into_owned())
     }
 
     fn load_package(&mut self, spec: &str) -> Option<Result<ConfigModule, String>> {
@@ -184,7 +185,7 @@ impl ConfigHost for FsHost<'_> {
 
     fn module_id(&mut self, spec: &str) -> Option<String> {
         let path = if crate::common::is_path_request(spec) {
-            resolve_local(&real(&fsx::join(&self.dir, spec)))?
+            resolve_local(self.cx.fs, &real(&fsx::join(&self.dir, spec)))?
         } else if self.cx.follow_factories {
             self.workspace_module(spec)?.ok()?
         } else {
@@ -198,7 +199,7 @@ impl ConfigHost for FsHost<'_> {
             return None;
         }
         let file = if crate::common::is_path_request(spec) {
-            resolve_local(&real(&fsx::join(&self.dir, spec)))?
+            resolve_local(self.cx.fs, &real(&fsx::join(&self.dir, spec)))?
         } else {
             self.workspace_module(spec)?.ok()?
         };
@@ -209,7 +210,7 @@ impl ConfigHost for FsHost<'_> {
             }
             st.factory_calls += 1;
         }
-        let src = fsx::read(&file).ok()?;
+        let src = self.cx.fs.read(&file).ok()?;
         // The module is evaluated again, with the call: its values are not kept between
         // evaluations, and its notes are the same ones.
         let mut host = FsHost {
@@ -269,7 +270,11 @@ impl FsHost<'_> {
             self.cx.state.borrow_mut().files.push(file);
             return Err("helper evaluation budget".into());
         }
-        let src = fsx::read(&file).map_err(|e| format!("unreadable: {e}"))?;
+        let src = self
+            .cx
+            .fs
+            .read(&file)
+            .map_err(|e| format!("unreadable: {e}"))?;
         if self
             .cx
             .state
@@ -305,10 +310,10 @@ impl FsHost<'_> {
         let root = {
             let mut st = self.cx.state.borrow_mut();
             st.root
-                .get_or_insert_with(|| repo_root(&self.dir))
+                .get_or_insert_with(|| repo_root(self.cx.fs, &self.dir))
                 .clone()?
         };
-        workspace_module(&self.dir, spec, &root)
+        workspace_module(self.cx.fs, &self.dir, spec, &root)
     }
 }
 
@@ -413,13 +418,13 @@ const OUTPUT_DIRS: &[&str] = &["dist", "build", "lib", "out"];
 
 /// The repository of `dir`: the nearest ancestor with a `.git` entry, else the
 /// outermost ancestor with a `package.json`.
-pub(crate) fn repo_root(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn repo_root(fs: &Fsx, dir: &Path) -> Option<PathBuf> {
     let mut outermost = None;
     for d in dir.ancestors() {
-        if d.join(".git").fx_exists() {
+        if fs.exists(&d.join(".git")) {
             return Some(d.to_path_buf());
         }
-        if d.join("package.json").fx_is_file() {
+        if fs.is_file(&d.join("package.json")) {
             outermost = Some(d.to_path_buf());
         }
     }
@@ -460,16 +465,17 @@ fn split_package_spec(spec: &str) -> Option<(&str, &str)> {
 /// else the conventional source of a missing build output (`./dist/a/b.js` is
 /// `./src/a/b.ts`): a checkout has no `dist/`.
 pub fn workspace_module(
+    fs: &Fsx,
     from_dir: &Path,
     spec: &str,
     root: &Path,
 ) -> Option<Result<PathBuf, String>> {
     let (name, subpath) = split_package_spec(spec)?;
-    let real_root = fsx::realpath(root)?;
+    let real_root = fs.realpath(root)?;
     let mut found = None;
     for d in from_dir.ancestors() {
         let cand = d.join("node_modules").join(name);
-        if cand.fx_is_dir() {
+        if fs.is_dir(&cand) {
             found = Some(cand);
             break;
         }
@@ -477,14 +483,14 @@ pub fn workspace_module(
             break;
         }
     }
-    let real = fsx::realpath(&found?)?;
-    if fsx::in_node_modules(&real) {
+    let real = fs.realpath(&found?)?;
+    if fs.in_node_modules(&real) {
         return None;
     }
     // In terms of `root` as the caller names it (it may itself be reached through a
     // link).
     let pkg = root.join(real.strip_prefix(&real_root).ok()?);
-    Some(package_source(&pkg, subpath).ok_or_else(|| {
+    Some(package_source(fs, &pkg, subpath).ok_or_else(|| {
         format!(
             "no source file in the workspace package {}",
             pkg.strip_prefix(root).unwrap_or(&pkg).display()
@@ -494,9 +500,10 @@ pub fn workspace_module(
 
 /// The file of `subpath` (`""`: the package itself) in the package directory
 /// `pkg`; see [`workspace_module`].
-fn package_source(pkg: &Path, subpath: &str) -> Option<PathBuf> {
+fn package_source(fs: &Fsx, pkg: &Path, subpath: &str) -> Option<PathBuf> {
     // The entry points are fields of the manifest's resolution view.
-    let json: serde_json::Value = fsx::read_manifest(pkg.join("package.json"))
+    let json: serde_json::Value = fs
+        .read_manifest(pkg.join("package.json"))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or(serde_json::Value::Null);
@@ -538,14 +545,14 @@ fn package_source(pkg: &Path, subpath: &str) -> Option<PathBuf> {
     };
     // A runtime target that exists.
     for (t, _) in targets.iter().filter(|(_, types)| !types) {
-        if let Some(f) = resolve_local(&fsx::join(pkg, t)) {
+        if let Some(f) = resolve_local(fs, &fsx::join(pkg, t)) {
             return Some(f);
         }
     }
     // A `types` target that is source.
     for (t, _) in targets.iter().filter(|(_, types)| *types) {
         let f = fsx::join(pkg, t);
-        if is_ts(t) && !is_declaration(t) && f.fx_is_file() {
+        if is_ts(t) && !is_declaration(t) && fs.is_file(&f) {
             return Some(f);
         }
     }
@@ -577,7 +584,7 @@ fn package_source(pkg: &Path, subpath: &str) -> Option<PathBuf> {
             }
             for ext in ["ts", "tsx", "mts", "cts"] {
                 let f = dir.join(format!("{stem}.{ext}"));
-                if f.fx_is_file() {
+                if fs.is_file(&f) {
                     return Some(f);
                 }
             }
@@ -650,20 +657,20 @@ fn export_targets(exports: &serde_json::Value, key: &str, out: &mut Vec<(String,
 }
 
 /// `base` as a file: exact, with an extension, or `index.<ext>`.
-pub fn resolve_local(base: &Path) -> Option<PathBuf> {
-    if base.fx_is_file() {
+pub fn resolve_local(fs: &Fsx, base: &Path) -> Option<PathBuf> {
+    if fs.is_file(base) {
         return Some(base.to_path_buf());
     }
     let s = base.to_string_lossy();
     for e in HELPER_EXTS {
         let p = PathBuf::from(format!("{s}.{e}"));
-        if p.fx_is_file() {
+        if fs.is_file(&p) {
             return Some(p);
         }
     }
     for e in HELPER_EXTS {
         let p = base.join(format!("index.{e}"));
-        if p.fx_is_file() {
+        if fs.is_file(&p) {
             return Some(p);
         }
     }
@@ -718,8 +725,8 @@ fn eval_file(
 }
 
 /// Loads the config file `path`.
-pub fn load(path: &Path, opts: LoadOptions<'_>) -> Loaded {
-    let src = match fsx::read(path) {
+pub fn load(fs: &Fsx, path: &Path, opts: LoadOptions<'_>) -> Loaded {
+    let src = match fs.read(path) {
         Ok(s) => s,
         Err(e) => {
             return Loaded {
@@ -749,6 +756,7 @@ pub fn load(path: &Path, opts: LoadOptions<'_>) -> Loaded {
                 state: &state,
                 externals: opts.externals,
                 follow_factories: opts.follow_factories,
+                fs,
             },
         )
     });
@@ -822,6 +830,7 @@ mod tests {
     #[test]
     fn repeated_helper_spellings_keep_the_value() {
         let d = tempfile::tempdir().unwrap();
+        let fs = Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()));
         let dir = d.path();
         std::fs::write(
             dir.join("base.js"),
@@ -834,7 +843,7 @@ mod tests {
              ...a, ...b, displayName: 'n' };",
         )
         .unwrap();
-        let loaded = load(&dir.join("jest.config.js"), LoadOptions::default());
+        let loaded = load(&fs, &dir.join("jest.config.js"), LoadOptions::default());
         let v = loaded.value.expect("config");
         assert_eq!(
             v.field("displayName")

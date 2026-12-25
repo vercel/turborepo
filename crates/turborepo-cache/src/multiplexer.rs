@@ -1197,10 +1197,11 @@ mod tests {
                     );
                 })
                 .map_err(|err| {
-                    CacheError::Local(crate::fs::Error::IO(
-                        err,
-                        std::backtrace::Backtrace::capture(),
-                    ))
+                    CacheError::Local(crate::fs::Error::IO {
+                        operation: "put",
+                        source: err,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    })
                 });
             Box::pin(std::future::ready(result))
         }

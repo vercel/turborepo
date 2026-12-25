@@ -57,8 +57,18 @@ fn repo(dir: &Path, flagged: bool, store: Option<&Path>) -> Option<PathBuf> {
     let system32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
     let installed = common::setup::install_tools(&root, store, vec![node], None, |_, tree| {
         // A real PE image stands in for node.exe so running it is observable.
-        fs::copy(system32.join("cmd.exe"), tree.join("node.exe"))?;
-        fs::write(tree.join("npm.cmd"), "@echo managed-npm %*\r\n")?;
+        fs::copy(system32.join("cmd.exe"), tree.join("node.exe")).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "install_tools",
+                source,
+            }
+        })?;
+        fs::write(tree.join("npm.cmd"), "@echo managed-npm %*\r\n").map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "install_tools",
+                source,
+            }
+        })?;
         Ok(())
     });
     // cmd.exe cannot run forwarders or PATH entries under `\\?\`.

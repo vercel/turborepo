@@ -346,7 +346,10 @@ async fn run_inner(
                 )?;
                 if !args.explain.is_empty() {
                     turborepo_trace::explain(&repo, &request, &args.explain, &mut out)?;
-                    out.flush().map_err(turborepo_trace::Error::Io)?;
+                    out.flush().map_err(|source| turborepo_trace::Error::Io {
+                        operation: "trace_command",
+                        source,
+                    })?;
                     return Ok(0);
                 }
                 let tests = turborepo_trace::affected(&repo, &request)?;
@@ -360,7 +363,10 @@ async fn run_inner(
                 };
                 out.write_all(rendered.as_bytes())
                     .and_then(|()| out.flush())
-                    .map_err(turborepo_trace::Error::Io)?;
+                    .map_err(|source| turborepo_trace::Error::Io {
+                        operation: "trace_command",
+                        source,
+                    })?;
                 Ok(if args.exit_code { tests.exit_code() } else { 0 })
             }
             TraceCommand::Why(args) => {
@@ -369,12 +375,18 @@ async fn run_inner(
                     &why_request(&args, scm_base.as_deref(), scm_head.as_deref())?,
                     &mut out,
                 )?;
-                out.flush().map_err(turborepo_trace::Error::Io)?;
+                out.flush().map_err(|source| turborepo_trace::Error::Io {
+                    operation: "trace_command",
+                    source,
+                })?;
                 Ok(code)
             }
             TraceCommand::Lint { json } => {
                 let code = turborepo_trace::lint(&repo, &LintRequest { json }, &mut out)?;
-                out.flush().map_err(turborepo_trace::Error::Io)?;
+                out.flush().map_err(|source| turborepo_trace::Error::Io {
+                    operation: "trace_command",
+                    source,
+                })?;
                 Ok(code)
             }
         }

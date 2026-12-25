@@ -105,10 +105,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{
-    Fsx, UncertaintyKind,
-    fsx::{self, PathFsx},
-};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     Framework, ModuleResolver,
@@ -310,6 +307,7 @@ fn unmapped(why: impl Into<String>) -> Parsed {
 /// value of a `NODE_OPTIONS` assignment in front of it, started in `cwd`. See
 /// the module docs for what is a run and what is mapped.
 pub fn parse(
+    fs: &Fsx,
     program: &str,
     args: &[(&str, bool)],
     node_options: Option<&str>,
@@ -485,7 +483,7 @@ pub fn parse(
         if !glob_is_exact(p) {
             return unmapped(format!("the glob `{w}` is not translated exactly"));
         }
-        if p.ends_with('/') || (!crate::pattern::is_glob(p) && fsx::is_dir(&cwd.join(p))) {
+        if p.ends_with('/') || (!crate::pattern::is_glob(p) && fs.is_dir(&cwd.join(p))) {
             return unmapped(format!(
                 "the argument `{w}` is a directory, which Node versions read differently"
             ));
@@ -672,7 +670,7 @@ fn base_name(word: &str) -> &str {
 /// The runs a script's text starts in `dir` (the directory of its
 /// `package.json`), with exactly known files and preloads (module docs,
 /// "Scripts").
-pub fn script_runs(dir: &Path, text: &str) -> Vec<Run> {
+pub fn script_runs(fs: &Fsx, dir: &Path, text: &str) -> Vec<Run> {
     let mut out: Vec<Run> = Vec::new();
     // The runs the script starts that are not mapped, as far as their command
     // lines are read, and whether their working directory is known. The task
@@ -769,7 +767,7 @@ pub fn script_runs(dir: &Path, text: &str) -> Vec<Run> {
             .map(|(w, d)| (w.as_str(), *d))
             .collect();
         let at = cwd.as_deref().unwrap_or(dir);
-        let Parsed::Run(mut run) = parse(base_name(&cmd.words[i].0), &args, node_options, at)
+        let Parsed::Run(mut run) = parse(fs, base_name(&cmd.words[i].0), &args, node_options, at)
         else {
             continue;
         };
@@ -784,7 +782,7 @@ pub fn script_runs(dir: &Path, text: &str) -> Vec<Run> {
         match wrapper_env {
             Some(files) if known_cwd && !cmd.complex && !resolution && !environment_changed => {
                 run.env_files.extend(files);
-                if reads_only_what_is_modelled(&run) {
+                if reads_only_what_is_modelled(fs, &run) {
                     out.push(run);
                 } else {
                     refused.push((run, true));
@@ -933,14 +931,14 @@ impl Unrecorded {
 /// runs ([`manifest_scripts`]). Only a regular file of at most [`READ_LIMIT`]
 /// bytes is read: a script names these paths, and a device or a pipe has no
 /// end.
-fn read_unrecorded(path: &Path) -> Unrecorded {
+fn read_unrecorded(fs: &Fsx, path: &Path) -> Unrecorded {
     turborepo_trace_core::record::pause(|| {
         if let Ok(meta) = std::fs::metadata(path)
             && (!meta.is_file() || meta.len() > READ_LIMIT)
         {
             return Unrecorded::Refused;
         }
-        match fsx::read(path) {
+        match fs.read(path) {
             Ok(bytes) if bytes.len() as u64 > READ_LIMIT => Unrecorded::Refused,
             Ok(bytes) => Unrecorded::Bytes(bytes),
             Err(_) => Unrecorded::Absent,
@@ -953,9 +951,9 @@ fn read_unrecorded(path: &Path) -> Unrecorded {
 /// preload file (or a file it imports by a relative path) moves the snapshot
 /// files (`snapshot.setResolveSnapshotPath`). A file that is not read
 /// ([`Unrecorded::Refused`]) may do either.
-fn reads_only_what_is_modelled(run: &Run) -> bool {
+fn reads_only_what_is_modelled(fs: &Fsx, run: &Run) -> bool {
     for e in &run.env_files {
-        let file = read_unrecorded(&run.cwd.join(&e.path));
+        let file = read_unrecorded(fs, &run.cwd.join(&e.path));
         let text = match &file {
             Unrecorded::Absent => continue,
             Unrecorded::Refused => return false,
@@ -992,7 +990,7 @@ fn reads_only_what_is_modelled(run: &Run) -> bool {
     let mut queued: std::collections::HashSet<PathBuf> = todo.iter().cloned().collect();
     let mut bytes_read = 0u64;
     while let Some(file) = todo.pop() {
-        let read = read_unrecorded(&file);
+        let read = read_unrecorded(fs, &file);
         let text = match &read {
             Unrecorded::Absent => continue,
             Unrecorded::Refused => return false,
@@ -1048,7 +1046,7 @@ const MAX_SNAPSHOT_HELPER_BYTES: u64 = 2 << 20;
 /// Whether `test` (source `src`) or a helper it loads by a relative path calls
 /// [`SNAPSHOT_RESOLVER`]. A file that is not read, or a walk that exceeds the
 /// budget, counts as yes.
-fn custom_snapshot_resolution(test: &Path, src: &[u8]) -> bool {
+fn custom_snapshot_resolution(fs: &Fsx, test: &Path, src: &[u8]) -> bool {
     let text = String::from_utf8_lossy(src);
     if text.contains(SNAPSHOT_RESOLVER) {
         return true;
@@ -1061,7 +1059,7 @@ fn custom_snapshot_resolution(test: &Path, src: &[u8]) -> bool {
     }
     let mut bytes_read = 0u64;
     while let Some(file) = todo.pop() {
-        let read = read_unrecorded(&file);
+        let read = read_unrecorded(fs, &file);
         let text = match &read {
             Unrecorded::Absent => continue,
             Unrecorded::Refused => return true,
@@ -1120,9 +1118,9 @@ fn enqueue_relatives(
 /// Whether an `.npmrc` that governs the package at `dir` (in the directory or
 /// above it, up to the repository root) sets `node-options`: npm and pnpm pass
 /// it to every script as `NODE_OPTIONS`, which is not read.
-fn npmrc_sets_node_options(dir: &Path) -> bool {
+fn npmrc_sets_node_options(fs: &Fsx, dir: &Path) -> bool {
     for d in dir.ancestors() {
-        let npmrc = read_unrecorded(&d.join(".npmrc"));
+        let npmrc = read_unrecorded(fs, &d.join(".npmrc"));
         if matches!(npmrc, Unrecorded::Refused)
             || npmrc.text().is_some_and(|text| {
                 text.lines()
@@ -1131,7 +1129,7 @@ fn npmrc_sets_node_options(dir: &Path) -> bool {
         {
             return true;
         }
-        if turborepo_trace_core::record::pause(|| fsx::exists(&d.join(".git"))) {
+        if turborepo_trace_core::record::pause(|| fs.exists(&d.join(".git"))) {
             break;
         }
     }
@@ -1140,12 +1138,12 @@ fn npmrc_sets_node_options(dir: &Path) -> bool {
 
 /// The mapped runs of each script of the `package.json` at `manifest`, by
 /// script name.
-pub fn manifest_scripts(manifest: &Path) -> Vec<(String, Vec<Run>)> {
+pub fn manifest_scripts(fs: &Fsx, manifest: &Path) -> Vec<(String, Vec<Run>)> {
     // Not recorded as a read: a manifest changes with every dependency entry, and
     // only its runs matter here. Whoever keeps what is computed from them keys it
     // by the runs themselves (the graph store: the first-party key of the packages
     // the manifest governs).
-    let Unrecorded::Bytes(bytes) = read_unrecorded(manifest) else {
+    let Unrecorded::Bytes(bytes) = read_unrecorded(fs, manifest) else {
         return Vec::new();
     };
     // (Most manifests start no test runner: the text says so without a parse.)
@@ -1159,13 +1157,13 @@ pub fn manifest_scripts(manifest: &Path) -> Vec<(String, Vec<Run>)> {
         return Vec::new();
     };
     let dir = manifest.parent().unwrap_or(Path::new("/"));
-    if npmrc_sets_node_options(dir) {
+    if npmrc_sets_node_options(fs, dir) {
         return Vec::new();
     }
     scripts
         .iter()
         .filter_map(|(name, text)| {
-            let runs = script_runs(dir, text.as_str()?);
+            let runs = script_runs(fs, dir, text.as_str()?);
             (!runs.is_empty()).then(|| (name.clone(), runs))
         })
         .collect()
@@ -1174,9 +1172,9 @@ pub fn manifest_scripts(manifest: &Path) -> Vec<(String, Vec<Run>)> {
 /// The runs of the scripts of the `package.json` at `manifest`, each with the
 /// name of its script. Runs that are equal (a `test` and a `test:watch` script)
 /// are listed once.
-pub fn manifest_runs(manifest: &Path) -> Vec<(String, Run)> {
+pub fn manifest_runs(fs: &Fsx, manifest: &Path) -> Vec<(String, Run)> {
     let mut out: Vec<(String, Run)> = Vec::new();
-    for (name, runs) in manifest_scripts(manifest) {
+    for (name, runs) in manifest_scripts(fs, manifest) {
         for run in runs {
             if !out.iter().any(|(_, r)| *r == run) {
                 out.push((name.clone(), run));
@@ -1188,17 +1186,17 @@ pub fn manifest_runs(manifest: &Path) -> Vec<(String, Run)> {
 
 /// The nearest `package.json` in `dir` or above it whose scripts start a run,
 /// up to the repository of `dir`.
-fn manifest_above(dir: &Path) -> Option<PathBuf> {
-    manifest_above_until(dir, crate::jsconfig::repo_root(dir).as_deref())
+fn manifest_above(fs: &Fsx, dir: &Path) -> Option<PathBuf> {
+    manifest_above_until(fs, dir, crate::jsconfig::repo_root(fs, dir).as_deref())
 }
 
 /// The nearest `package.json` in `dir` or above it whose scripts start a run,
 /// stopping at `stop` (the repository root, when it is known).
-fn manifest_above_until(dir: &Path, stop: Option<&Path>) -> Option<PathBuf> {
+fn manifest_above_until(fs: &Fsx, dir: &Path, stop: Option<&Path>) -> Option<PathBuf> {
     dir.ancestors()
         .take_while(|d| stop.is_none_or(|stop| d.starts_with(stop)))
         .map(|d| d.join("package.json"))
-        .find(|m| m.fx_is_file() && !manifest_runs(m).is_empty())
+        .find(|m| fs.is_file(m) && !manifest_runs(fs, m).is_empty())
 }
 
 /// The runs that can take a file below `dir` as a test: those of the nearest
@@ -1206,12 +1204,12 @@ fn manifest_above_until(dir: &Path, stop: Option<&Path>) -> Option<PathBuf> {
 /// script can name the files of a package below it), up to the repository of
 /// `dir`. A run whose `cd` leaves the repository is not one of them: its tests
 /// are not files of this checkout. What [`NodeTest`] loads for that manifest.
-pub fn governing_runs(dir: &Path) -> Vec<(PathBuf, String, Run)> {
-    let stop = crate::jsconfig::repo_root(dir);
+pub fn governing_runs(fs: &Fsx, dir: &Path) -> Vec<(PathBuf, String, Run)> {
+    let stop = crate::jsconfig::repo_root(fs, dir);
     let mut out = Vec::new();
-    let mut at = manifest_above_until(dir, stop.as_deref());
+    let mut at = manifest_above_until(fs, dir, stop.as_deref());
     while let Some(manifest) = at {
-        for (name, run) in manifest_runs(&manifest) {
+        for (name, run) in manifest_runs(fs, &manifest) {
             if stop
                 .as_deref()
                 .is_some_and(|stop| !run.cwd.starts_with(stop))
@@ -1223,7 +1221,7 @@ pub fn governing_runs(dir: &Path) -> Vec<(PathBuf, String, Run)> {
         at = manifest
             .parent()
             .and_then(Path::parent)
-            .and_then(|dir| manifest_above_until(dir, stop.as_deref()));
+            .and_then(|dir| manifest_above_until(fs, dir, stop.as_deref()));
     }
     out
 }
@@ -1237,7 +1235,7 @@ fn module(request: &str, cwd: &Path) -> Target {
     }
 }
 
-fn project(name: &str, run: &Run) -> Project {
+fn project(fs: &Fsx, name: &str, run: &Run) -> Project {
     let mut global = GlobalInputs::default();
     for p in &run.preloads {
         global.entries.push(InputRef {
@@ -1253,7 +1251,7 @@ fn project(name: &str, run: &Run) -> Project {
     }
     for e in &run.env_files {
         let p = fsx::normalize(&run.cwd.join(&e.path));
-        if p.fx_is_file() {
+        if fs.is_file(&p) {
             global.reads.push(p);
         } else {
             global.probes.push(p);
@@ -1291,14 +1289,14 @@ impl Framework for NodeTest {
         CONFIG_NAMES
     }
 
-    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
-        path.file_name().is_some_and(|n| n == "package.json") && !manifest_runs(path).is_empty()
+    fn is_config_file(&self, path: &Path, fs: &Fsx) -> bool {
+        path.file_name().is_some_and(|n| n == "package.json") && !manifest_runs(fs, path).is_empty()
     }
 
-    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        fsx::walk_files_matching(root, "**/package.json", &mut |p| {
-            if !manifest_runs(p).is_empty() {
+        fs.walk_files_matching(root, "**/package.json", &mut |p| {
+            if !manifest_runs(fs, p).is_empty() {
                 out.push(p.to_path_buf());
             }
         });
@@ -1306,15 +1304,15 @@ impl Framework for NodeTest {
         out
     }
 
-    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
-        manifest_above(test.parent()?)
+    fn config_for(&self, test: &Path, fs: &Fsx) -> Option<PathBuf> {
+        manifest_above(fs, test.parent()?)
     }
 
-    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
+    fn load(&self, config: &Path, fs: &Fsx) -> FrameworkInputs {
         let dir = config.parent().unwrap_or(Path::new("/"));
-        let projects = governing_runs(dir)
+        let projects = governing_runs(fs, dir)
             .iter()
-            .map(|(_, name, run)| project(name, run))
+            .map(|(_, name, run)| project(fs, name, run))
             .collect();
         FrameworkInputs {
             framework: ID,
@@ -1330,20 +1328,24 @@ impl Framework for NodeTest {
         test: &Path,
         src: &[u8],
         _resolver: &dyn ModuleResolver,
-        _fs: &Fsx,
+        fs: &Fsx,
     ) -> TestInputs {
         let mut out = TestInputs {
             test: test.to_path_buf(),
             ..TestInputs::default()
         };
         // (Asked for a preload module too: it has no snapshot.)
-        if !project.discovery.matcher().is_test(test) {
+        let matcher = match fs.base() {
+            Some(repo) => project.discovery.matcher().rooted(&repo),
+            None => project.discovery.matcher(),
+        };
+        if !matcher.is_test(test) {
             return out;
         }
         let mut name = test.as_os_str().to_owned();
         name.push(".snapshot");
         let snapshot = PathBuf::from(name);
-        if snapshot.fx_is_file() {
+        if fs.is_file(&snapshot) {
             out.edges.push(ImplicitEdge {
                 kind: EdgeKind::Snapshot,
                 to: snapshot,
@@ -1355,7 +1357,7 @@ impl Framework for NodeTest {
         // A resolver in the test or a helper it loads writes snapshots somewhere
         // the default path does not name. The test stays uncertain so enforced
         // selection cannot skip a failing snapshot change.
-        if custom_snapshot_resolution(test, src) {
+        if custom_snapshot_resolution(fs, test, src) {
             out.uncertainties.push(FrameworkUncertainty {
                 kind: UncertaintyKind::UnsupportedSyntax,
                 file: test.to_path_buf(),
@@ -1379,9 +1381,13 @@ impl Framework for NodeTest {
 mod tests {
     use super::*;
 
+    fn fs() -> Fsx {
+        Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+    }
+
     fn run_of(program: &str, args: &[&str]) -> Parsed {
         let args: Vec<(&str, bool)> = args.iter().map(|a| (*a, a.contains('$'))).collect();
-        parse(program, &args, None, Path::new("/r/pkg"))
+        parse(&fs(), program, &args, None, Path::new("/r/pkg"))
     }
 
     fn patterns(p: Parsed) -> Vec<String> {
@@ -1406,7 +1412,7 @@ mod tests {
         };
         manifest(&repo);
         manifest(t.path());
-        let runs = governing_runs(&repo.join("pkg"));
+        let runs = governing_runs(&fs(), &repo.join("pkg"));
         assert!(
             runs.iter().any(|(m, _, _)| m == &repo.join("package.json")),
             "{runs:?}"
@@ -1475,6 +1481,7 @@ mod tests {
     #[test]
     fn preloads_and_env_files() {
         let Parsed::Run(r) = parse(
+            &fs(),
             "node",
             &[
                 ("--import=./setup.mjs", false),
@@ -1541,6 +1548,7 @@ mod tests {
         ));
         assert!(matches!(
             parse(
+                &fs(),
                 "node",
                 &[("--test", false)],
                 Some("--import \"./a b.mjs\""),
@@ -1553,7 +1561,7 @@ mod tests {
     #[test]
     fn scripts() {
         let dir = Path::new("/r/pkg");
-        let runs = |text: &str| script_runs(dir, text);
+        let runs = |text: &str| script_runs(&fs(), dir, text);
         let one = |text: &str| {
             let mut r = runs(text);
             assert_eq!(r.len(), 1, "{text}");
@@ -1679,7 +1687,7 @@ mod tests {
             "node --test a.test.js; cd \"$DIR\" && node --test a.test.js",
             "node --test a.test.js && pnpm --dir \"$PWD\" exec node --test a.test.js",
         ] {
-            assert!(script_runs(&dir, text).is_empty(), "{text}");
+            assert!(script_runs(&fs(), &dir, text).is_empty(), "{text}");
         }
         // Another command line is another run: the mapped one stays.
         for text in [
@@ -1688,7 +1696,7 @@ mod tests {
             "node --test a.test.js && node --env-file=.env.preload --test b.test.js",
             "node --env-file=.env.plain --test a.test.js",
         ] {
-            let runs = script_runs(&dir, text);
+            let runs = script_runs(&fs(), &dir, text);
             assert_eq!(runs.len(), 1, "{text}");
             assert_eq!(runs[0].patterns, ["a.test.js"], "{text}");
         }
@@ -1712,26 +1720,26 @@ mod tests {
                 format!("node --env-file-if-exists={file} --test a.test.js"),
                 format!("dotenv -e {file} -- node --test a.test.js"),
             ] {
-                assert!(script_runs(&dir, &text).is_empty(), "{text}");
+                assert!(script_runs(&fs(), &dir, &text).is_empty(), "{text}");
             }
         }
         // Neither is a preload file, an `.npmrc` or the manifest itself.
         std::os::unix::fs::symlink("/dev/zero", dir.join("pre.mjs")).expect("linked");
-        assert!(script_runs(&dir, "node --import ./pre.mjs --test a.test.js").is_empty());
+        assert!(script_runs(&fs(), &dir, "node --import ./pre.mjs --test a.test.js").is_empty());
         assert_eq!(
-            script_runs(&dir, "node --env-file=.env.plain --test a.test.js").len(),
+            script_runs(&fs(), &dir, "node --env-file=.env.plain --test a.test.js").len(),
             1
         );
         let manifest = dir.join("package.json");
         std::fs::write(&manifest, r#"{"scripts":{"test":"node --test a.test.js"}}"#)
             .expect("written");
-        assert_eq!(manifest_scripts(&manifest).len(), 1);
+        assert_eq!(manifest_scripts(&fs(), &manifest).len(), 1);
         std::os::unix::fs::symlink("/dev/zero", dir.join(".npmrc")).expect("linked");
-        assert!(manifest_scripts(&manifest).is_empty());
+        assert!(manifest_scripts(&fs(), &manifest).is_empty());
         std::fs::remove_file(dir.join(".npmrc")).expect("removed");
         std::fs::remove_file(&manifest).expect("removed");
         std::os::unix::fs::symlink("/dev/zero", &manifest).expect("linked");
-        assert!(manifest_scripts(&manifest).is_empty());
+        assert!(manifest_scripts(&fs(), &manifest).is_empty());
         std::fs::remove_dir_all(&dir).expect("removed");
     }
 
@@ -1743,20 +1751,20 @@ mod tests {
         // One file named many times is one file.
         std::fs::write(dir.join("pre.mjs"), "import './hook.mjs';\n".repeat(50_000))
             .expect("written");
-        assert_eq!(script_runs(&dir, script).len(), 1);
+        assert_eq!(script_runs(&fs(), &dir, script).len(), 1);
         // More files than the walk takes: one of them may move the snapshots.
         let many: String = (0..MAX_PRELOAD_PATHS / 7 + 1)
             .map(|i| format!("import './hooks/h{i}.mjs';\n"))
             .collect();
         std::fs::write(dir.join("pre.mjs"), many).expect("written");
-        assert!(script_runs(&dir, script).is_empty());
+        assert!(script_runs(&fs(), &dir, script).is_empty());
         // A preload named without its extension is read too.
         std::fs::write(
             dir.join("setup.js"),
             "require('node:test').snapshot.setResolveSnapshotPath((p) => p + '.snap');\n",
         )
         .expect("written");
-        assert!(script_runs(&dir, "node --require ./setup --test a.test.js").is_empty());
+        assert!(script_runs(&fs(), &dir, "node --require ./setup --test a.test.js").is_empty());
         // More bytes than are read.
         std::fs::write(
             dir.join("pre.mjs"),
@@ -1767,7 +1775,7 @@ mod tests {
             let file = std::fs::File::create(dir.join(name)).expect("created");
             file.set_len(READ_LIMIT).expect("sized");
         }
-        assert_eq!(script_runs(&dir, script).len(), 1);
+        assert_eq!(script_runs(&fs(), &dir, script).len(), 1);
         let more: String = (0..MAX_PRELOAD_BYTES / READ_LIMIT + 1)
             .map(|i| format!("import './big{i}.mjs';\n"))
             .collect();
@@ -1776,7 +1784,7 @@ mod tests {
             let file = std::fs::File::create(dir.join(format!("big{i}.mjs"))).expect("created");
             file.set_len(READ_LIMIT).expect("sized");
         }
-        assert!(script_runs(&dir, script).is_empty());
+        assert!(script_runs(&fs(), &dir, script).is_empty());
         std::fs::remove_dir_all(&dir).expect("removed");
     }
 
@@ -1862,13 +1870,52 @@ mod tests {
         let dir = scratch("parent-cwd");
         let pkg = dir.join("pkg");
         std::fs::create_dir(&pkg).expect("created");
-        assert!(script_runs(&pkg, "cd .. && node --test").is_empty());
-        assert!(script_runs(&pkg, "node --test ../sib.test.js").is_empty());
-        assert_eq!(script_runs(&pkg, "node --test a.test.js").len(), 1);
-        let inside = script_runs(&pkg, "cd tests && node --test");
+        assert!(script_runs(&fs(), &pkg, "cd .. && node --test").is_empty());
+        assert!(script_runs(&fs(), &pkg, "node --test ../sib.test.js").is_empty());
+        assert_eq!(script_runs(&fs(), &pkg, "node --test a.test.js").len(), 1);
+        let inside = script_runs(&fs(), &pkg, "cd tests && node --test");
         assert_eq!(inside.len(), 1, "{inside:?}");
         assert!(inside[0].cwd.starts_with(&pkg), "{:?}", inside[0].cwd);
         std::fs::remove_dir_all(&dir).expect("removed");
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_checkout_below_node_modules_keeps_snapshot_inputs() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let app = t.path().join("node_modules/app");
+        let tests = app.join("tests");
+        std::fs::create_dir_all(&tests).expect("created");
+        let test = tests.join("foo.test.js");
+        std::fs::write(&test, "const test = require('node:test');\n").expect("written");
+        let snapshot = tests.join("foo.test.js.snapshot");
+        std::fs::write(&snapshot, "snapshot").expect("written");
+        let cache = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+        cache.confine(&app, []);
+        let fs = Fsx::new(cache);
+        let project = Project {
+            root_dir: app.clone(),
+            discovery: TestDiscovery {
+                roots: vec![app.clone()],
+                include: vec![TestPattern::Glob("**/*.test.js".into())],
+                glob_base: Some(app.clone()),
+                ..TestDiscovery::default()
+            },
+            ..Project::default()
+        };
+        let out = NodeTest.test_inputs(
+            &project,
+            &test,
+            &std::fs::read(&test).unwrap(),
+            &crate::SimpleResolver::default(),
+            &fs,
+        );
+        assert!(
+            out.edges
+                .iter()
+                .any(|e| e.kind == EdgeKind::Snapshot && e.to == snapshot),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -1910,7 +1957,7 @@ mod tests {
             &plain,
             &std::fs::read(&plain).unwrap(),
             &resolver,
-            &Fsx,
+            &fs(),
         );
         assert!(
             plain_in.uncertainties.is_empty(),
@@ -1922,7 +1969,7 @@ mod tests {
             &local,
             &std::fs::read(&local).unwrap(),
             &resolver,
-            &Fsx,
+            &fs(),
         );
         assert!(!local_in.uncertainties.is_empty(), "{local_in:?}");
         let via_in = NodeTest.test_inputs(
@@ -1930,7 +1977,7 @@ mod tests {
             &via,
             &std::fs::read(&via).unwrap(),
             &resolver,
-            &Fsx,
+            &fs(),
         );
         assert!(!via_in.uncertainties.is_empty(), "{via_in:?}");
         std::fs::remove_dir_all(&dir).expect("removed");

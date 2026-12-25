@@ -7,8 +7,12 @@ pub const NPMRC_FILENAME: &str = ".npmrc";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Encountered error reading .npmrc: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("Encountered error reading .npmrc: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Encountered error parsing .npmrc: {0}")]
     Ini(#[from] ini::Error),
 }
@@ -32,7 +36,11 @@ impl NpmRc {
     pub fn from_file(repo_root: &AbsoluteSystemPath) -> Result<Self, Error> {
         let npmrc_path = repo_root.join_component(NPMRC_FILENAME);
         let npmrc = npmrc_path
-            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)?
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| crate::package_manager::npmrc::Error::Io {
+                operation: "from_file",
+                source,
+            })?
             .map(|contents| Self::from_reader(contents.as_bytes()))
             .transpose()?
             .unwrap_or_default();

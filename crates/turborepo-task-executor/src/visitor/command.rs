@@ -141,7 +141,7 @@ mod test {
         .unwrap();
 
         let package_json = PackageJson {
-            name: Some(turborepo_errors::Spanned::new("web".to_owned())),
+            name: Some(turborepo_spanned::Spanned::new("web".to_owned())),
             dependencies: Some(
                 vec![(MICROFRONTENDS_PACKAGE.to_owned(), "1.0.0".to_owned())]
                     .into_iter()

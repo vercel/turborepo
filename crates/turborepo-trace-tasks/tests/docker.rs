@@ -16,7 +16,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     Options, TaskSet, discover,
     sources::{
@@ -24,6 +23,10 @@ use turborepo_trace_tasks::{
         docker::{self, dockerfile},
     },
 };
+
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -66,7 +69,14 @@ fn render(set: &TaskSet, root: &Path) -> String {
 }
 
 fn runs(ws: &Workspace, root: &Path, dockerfile: &str) -> String {
-    let a = docker::analyze(ws, &root.join(dockerfile), None, None, &BTreeMap::new());
+    let a = docker::analyze(
+        test_fs(),
+        ws,
+        &root.join(dockerfile),
+        None,
+        None,
+        &BTreeMap::new(),
+    );
     let mut out = format!(
         "## RUN commands of {dockerfile} (context {})\n",
         rel(a.context.display().to_string(), root)
@@ -200,7 +210,7 @@ fn run_coverage() {
         let cx = turborepo_trace_tasks::sources::SourceCx {
             workspace: &ws,
             package: p,
-            fs: &Fsx,
+            fs: test_fs(),
         };
         files.extend(cx.find_files(8, &docker::is_dockerfile_name));
     }
@@ -210,7 +220,7 @@ fn run_coverage() {
     let mut stages = 0;
     let mut contexts: BTreeMap<String, usize> = BTreeMap::new();
     for f in &files {
-        let a = docker::analyze(&ws, f, None, None, &BTreeMap::new());
+        let a = docker::analyze(test_fs(), &ws, f, None, None, &BTreeMap::new());
         let own = f.parent().unwrap();
         *contexts
             .entry(
@@ -330,6 +340,7 @@ fn parser_never_panics() {
         }
         let _ = dockerfile::parse(&s);
         let a = docker::analyze(
+            test_fs(),
             &ws,
             path,
             Some(&s),

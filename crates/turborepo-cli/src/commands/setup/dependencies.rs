@@ -71,8 +71,12 @@ pub enum Error {
     Activation(#[from] turborepo_setup::activation::Error),
     #[error(transparent)]
     Sources(#[from] turborepo_setup::lock::StorageError),
-    #[error("dependency setup I/O failed: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("dependency setup I/O failed: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 /// What setup does with one eligible toolchain's dependencies.
@@ -197,7 +201,12 @@ impl Adapter {
         match self {
             Self::Javascript { frozen, .. } => {
                 let program = env.program(frozen.program())?;
-                let stdio = step.stdio()?;
+                let stdio = step.stdio().map_err(|source| {
+                    crate::commands::setup::dependencies::Error::Io {
+                        operation: "execute",
+                        source,
+                    }
+                })?;
                 let status = frozen.run(&program, &run.command[1..], root, vars, |command| {
                     super::installer::status(stdio.apply(command))
                 })?;
@@ -205,7 +214,12 @@ impl Adapter {
             }
             Self::Uv => {
                 let uv = env.program("uv")?;
-                let stdio = step.stdio()?;
+                let stdio = step.stdio().map_err(|source| {
+                    crate::commands::setup::dependencies::Error::Io {
+                        operation: "execute",
+                        source,
+                    }
+                })?;
                 match (UvSync {
                     uv: &uv,
                     root,
@@ -471,8 +485,12 @@ impl Dependencies {
                 .collect();
             return Ok(report);
         }
-        let store =
-            super::trust::user_store(tool_store.as_deref(), root).map_err(std::io::Error::other)?;
+        let store = super::trust::user_store(tool_store.as_deref(), root)
+            .map_err(std::io::Error::other)
+            .map_err(|source| crate::commands::setup::dependencies::Error::Io {
+                operation: "install",
+                source,
+            })?;
         // The lock and installation that provisioning just published.
         let sources = Snapshot::capture_with(root, ecosystems)?;
         let lock = sources
@@ -496,7 +514,12 @@ impl Dependencies {
             |(id, adapter, run)| {
                 let mut step = console.step((*id).clone(), run.command[0], run.display());
                 let exit = adapter.execute(run, root, &env, &mut step)?;
-                Ok::<_, Error>(step.finish(exit)?)
+                step.finish(exit).map_err(|source| {
+                    crate::commands::setup::dependencies::Error::Io {
+                        operation: "install",
+                        source,
+                    }
+                })
             },
             |outcome| match outcome {
                 Ok(step) => matches!(step.result, StepResult::Failed { .. }) && !self.offline,
@@ -680,8 +703,18 @@ impl Environment {
         store: &turborepo_tool_install::UserStore,
     ) -> Result<Self, Error> {
         let context = crate::commands::managed::context().map_err(Error::Host)?;
-        let trust = super::trust::TrustStore::new(store, root)?;
-        let host_tools = trust.recorded_host_tools()?;
+        let trust = super::trust::TrustStore::new(store, root).map_err(|source| {
+            crate::commands::setup::dependencies::Error::Io {
+                operation: "recorded",
+                source,
+            }
+        })?;
+        let host_tools = trust.recorded_host_tools().map_err(|source| {
+            crate::commands::setup::dependencies::Error::Io {
+                operation: "recorded",
+                source,
+            }
+        })?;
         if !host_tools.is_empty() {
             host_tools
                 .verify_all()
@@ -691,13 +724,22 @@ impl Environment {
         let activation = match trust.authorize_with_host(&plan, &host_tools) {
             Ok(Some(activation)) => activation,
             Ok(None) => return Err(Error::Untrusted),
-            Err(error) => return Err(Error::Io(std::io::Error::other(error))),
+            Err(error) => {
+                return Err(Error::Io {
+                    operation: "authorize_activation",
+                    source: std::io::Error::other(error),
+                });
+            }
         };
         let cargo_home = trust.cargo_home();
         let mut vars = activation.vars().clone();
         let path = activation
             .path(std::env::var_os("PATH").as_deref())
-            .map_err(std::io::Error::other)?;
+            .map_err(std::io::Error::other)
+            .map_err(|source| crate::commands::setup::dependencies::Error::Io {
+                operation: "recorded",
+                source,
+            })?;
         vars.insert("PATH".into(), path);
         Ok(Self {
             bin: activation.bin().to_owned(),

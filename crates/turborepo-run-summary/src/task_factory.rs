@@ -421,8 +421,13 @@ mod tests {
             })
             .with_package_json_loader(move |path: &turbopath::AbsoluteSystemPath| {
                 manifests.get(path).cloned().ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing injected manifest")
-                        .into()
+                    turborepo_repository::package_json::Error::Io {
+                        operation: "manifest_loader",
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "missing injected manifest",
+                        ),
+                    }
                 })
             })
             .without_external_dependencies()
@@ -514,7 +519,7 @@ mod tests {
             },
             env: vec!["API_URL".to_string()],
             pass_through_env: Some(vec!["SECRET_TOKEN".to_string()]),
-            topological_dependencies: vec![turborepo_errors::Spanned::new(
+            topological_dependencies: vec![turborepo_spanned::Spanned::new(
                 turborepo_task_id::TaskName::from("build"),
             )],
             ..Default::default()
@@ -887,7 +892,7 @@ mod tests {
                 inclusions: vec!["api".into()],
                 ..Default::default()
             },
-            topological_dependencies: vec![turborepo_errors::Spanned::new(
+            topological_dependencies: vec![turborepo_spanned::Spanned::new(
                 turborepo_task_id::TaskName::from("build"),
             )],
             ..Default::default()
@@ -1352,9 +1357,12 @@ mod tests {
                         }))
                         .unwrap()
                     })
-                    .ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::NotFound, "unknown JS manifest")
-                            .into()
+                    .ok_or_else(|| turborepo_repository::package_json::Error::Io {
+                        operation: "manifest_loader",
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "unknown JS manifest",
+                        ),
                     })
             })
             .with_contributor(Arc::new(PythonContributor(python)))

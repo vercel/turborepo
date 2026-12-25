@@ -21,7 +21,6 @@ use tokio::{sync::mpsc, task::JoinError};
 use tracing::{Instrument, Span, debug};
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
-use turborepo_errors::TURBO_SITE;
 use turborepo_log::grouping::{GroupingLayer, GroupingMode};
 use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_process::ProcessManager;
@@ -32,6 +31,7 @@ use turborepo_run_summary::{
     self as summary, GlobalHashSummary, RunTracker, SummaryConfig, TaskTracker,
 };
 use turborepo_scm::OidHash;
+use turborepo_spanned::TURBO_SITE;
 use turborepo_task_graph::{ExecuteError, ExecutionOptions, Message, TaskError};
 use turborepo_task_hash::{
     ComputedHashes, DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig,
@@ -926,12 +926,12 @@ mod recursive_script_tests {
     use std::collections::{BTreeMap, HashMap};
 
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_errors::Spanned;
     use turborepo_repository::{
         package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
         package_json::PackageJson,
         package_manager::JsPackageManager,
     };
+    use turborepo_spanned::Spanned;
     use turborepo_task_id::TaskId;
 
     use super::recursive_root_script;

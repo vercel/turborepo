@@ -217,31 +217,69 @@ fn assert_runs_tree_trap(export: &Path) {
 fn stage(tool: &Tool, root: &Path) -> Result<(), turborepo_tool_install::Error> {
     for path in tool.tree_files() {
         let path = root.join(path);
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(&path, "#!/bin/sh\ntouch activation-was-probed\nexit 99\n")?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        fs::create_dir_all(path.parent().unwrap()).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })?;
+        fs::write(&path, "#!/bin/sh\ntouch activation-was-probed\nexit 99\n").map_err(
+            |source| turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            },
+        )?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })?;
     }
     if tool.id == "node" && tool.executables.contains_key("npm") {
         let npm = root.join("lib/node_modules/npm");
-        fs::create_dir_all(npm.join("bin"))?;
+        fs::create_dir_all(npm.join("bin")).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            }
+        })?;
         fs::write(
             npm.join("package.json"),
             r#"{"name":"npm","version":"11.0.0","bin":{"npm":"bin/npm-cli.js","npx":"bin/npx-cli.js"}}"#,
-        )?;
+        ).map_err(|source| turborepo_tool_install::Error::Io { operation: "stage", source })?;
         for name in ["npm", "npx"] {
             let cli = format!("bin/{name}-cli.js");
-            fs::rename(root.join(format!("bin/{name}")), npm.join(&cli))?;
+            fs::rename(root.join(format!("bin/{name}")), npm.join(&cli)).map_err(|source| {
+                turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source,
+                }
+            })?;
             symlink(
                 format!("../lib/node_modules/npm/{cli}"),
                 root.join(format!("bin/{name}")),
-            )?;
+            )
+            .map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "stage",
+                source,
+            })?;
         }
     }
-    fs::create_dir_all(root.join("resources"))?;
+    fs::create_dir_all(root.join("resources")).map_err(|source| {
+        turborepo_tool_install::Error::Io {
+            operation: "stage",
+            source,
+        }
+    })?;
     fs::write(
         root.join("resources/template.json"),
         "adjacent runtime resource",
-    )?;
+    )
+    .map_err(|source| turborepo_tool_install::Error::Io {
+        operation: "stage",
+        source,
+    })?;
     Ok(())
 }
 

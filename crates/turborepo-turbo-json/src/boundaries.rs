@@ -4,7 +4,7 @@ use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
-use turborepo_errors::{Spanned, WithMetadata};
+use turborepo_spanned::{Spanned, WithMetadata};
 
 /// Configuration for `turbo boundaries` that is specific to this package
 #[derive(Serialize, Default, Debug, Clone, Deserializable, PartialEq, JsonSchema, TS)]

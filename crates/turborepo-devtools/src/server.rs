@@ -46,8 +46,12 @@ pub enum ServerError {
         source: std::io::Error,
     },
 
-    #[error("Server error: {0}")]
-    Server(#[from] std::io::Error),
+    #[error("Server error: {source}")]
+    Server {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 
     #[error("Failed to build package graph: {0}")]
     PackageGraph(String),
@@ -174,7 +178,12 @@ impl<T: RepositoryGraphBuilder + 'static> DevtoolsServer<T> {
 
         info!("Devtools server listening on ws://{}", addr);
 
-        axum::serve(listener, app).await?;
+        axum::serve(listener, app)
+            .await
+            .map_err(|source| crate::server::ServerError::Server {
+                operation: "run",
+                source,
+            })?;
 
         Ok(())
     }

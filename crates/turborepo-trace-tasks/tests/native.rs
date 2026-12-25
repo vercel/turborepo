@@ -7,7 +7,6 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::fsx;
 use turborepo_trace_tasks::{
     Options, TaskSet, discover,
     sources::Workspace,
@@ -35,7 +34,9 @@ fn repo(name: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 fn tasks(root: &Path, rels: &[&str]) -> TaskSet {
-    discover(&Workspace::from_roots(root, rels), &Options::default())
+    let mut ws = Workspace::from_roots(root, rels);
+    ws.model = turborepo_trace_testkit::repo_model(root);
+    discover(&ws, &Options::default())
 }
 
 fn names(set: &TaskSet, rel: &str) -> Vec<String> {
@@ -58,7 +59,7 @@ const CARGO_TURBO: &str = r#"{
   "futureFlags": { "experimentalCargoWorkspaces": true },
   "tasks": {
     "build": { "dependsOn": ["^build"], "outputs": ["dist/**"] },
-    "app#build": { "outputs": ["out/**"] },
+    "app#build": { "dependsOn": ["^build"], "outputs": ["dist/**", "out/**"] },
     "test": {}
   }
 }"#;
@@ -153,6 +154,7 @@ fn cargo_task_discovery_respects_the_hosts_resolved_members() {
         &root,
         [".", "crates/app", "crates/lib-a", "crates/app/fixtures"],
     );
+    ws.model = turborepo_trace_testkit::repo_model(&root);
     ws.cargo_members = Some(["crates/app".to_owned(), "crates/lib-a".to_owned()].into());
     let set = discover(&ws, &Options::default());
     assert!(names(&set, "crates/app/fixtures").is_empty());
@@ -362,7 +364,7 @@ fn go_modules_have_the_tasks_turbo_derives() {
         &[
             (
                 "turbo.json",
-                r#"{ "futureFlags": { "experimentalGoWorkspaces": true }, "tasks": { "build": { "outputs": ["dist/**"] }, "api#build": { "dependsOn": ["^build"] } } }"#,
+                r#"{ "futureFlags": { "experimentalGoWorkspaces": true }, "tasks": { "build": { "outputs": ["dist/**"] }, "api#build": { "dependsOn": ["^build"], "outputs": ["dist/**"] } } }"#,
             ),
             (
                 "go.work",
@@ -392,9 +394,7 @@ fn go_modules_have_the_tasks_turbo_derives() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(root.join("packages/lib/cmd"), root.join("apps/api/linked"))
         .unwrap();
-    let set = fsx::with_fs(&fsx::cache(), || {
-        tasks(&root, &[".", "apps/api", "packages/lib", "tools/other"])
-    });
+    let set = tasks(&root, &[".", "apps/api", "packages/lib", "tools/other"]);
     assert_eq!(
         names(&set, "apps/api"),
         ["build", "dev", "format", "lint", "test"]

@@ -5,7 +5,7 @@
 //! configuration after validation and normalization.
 
 use turbopath::RelativeUnixPath;
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 use turborepo_task_id::TaskName;
 use turborepo_types::{TaskDefinition, TaskInputs};
 use turborepo_unescape::UnescapedString;
@@ -613,6 +613,7 @@ impl TaskConfig {
             // Never from turbo.json: the run adds them to an inferred command.
             added_args: Vec::new(),
             cargo_test_binaries: Default::default(),
+            cargo_test_libraries: Default::default(),
         })
     }
 
@@ -697,7 +698,7 @@ mod tests {
     use std::assert_matches;
 
     use test_case::test_case;
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
     use turborepo_types::ExperimentalCIConfig;
     use turborepo_unescape::UnescapedString;
 

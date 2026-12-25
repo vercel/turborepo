@@ -38,7 +38,7 @@ use std::{
 
 use turborepo_trace_core::{
     AnalyzedEdge, Edge, FileAnalysis, Phase, RefFlags, RefKind, Span, Target, Tracer, Uncertainty,
-    UncertaintyKind, fsx,
+    UncertaintyKind,
     glob::{Glob, is_glob, matches},
     record::{self, Observations},
 };
@@ -77,6 +77,7 @@ impl TaskGraph {
         repo: &Path,
         ws: &Workspace,
         manifests: &crate::smallfiles::SmallFiles,
+        model: turborepo_trace_core::repo::Model,
     ) -> Self {
         // Unrecorded: each package's own manifest is part of its key, and what other
         // manifests contribute to task resolution is keyed explicitly (dependency
@@ -85,8 +86,9 @@ impl TaskGraph {
         let read = |p: &Path| -> Option<serde_json::Value> {
             serde_json::from_slice(&manifests.read(p)?).ok()
         };
-        let ws =
+        let mut ws =
             TaskWorkspace::from_roots_with(repo, ws.packages.iter().map(|p| p.root.clone()), &read);
+        ws.model = model;
         let mut by_name = HashMap::new();
         for (i, p) in ws.packages.iter().enumerate() {
             if let Some(n) = &p.name {
@@ -586,9 +588,9 @@ impl<'a> Tasks<'a> {
             return out;
         };
         let frame = record::start();
-        let tasks: Vec<Task> = fsx::with_fs(self.tracer.fs_arc(), || {
-            turborepo_trace_tasks::analyze_package(self.ws, pkg, &Options::default())
-        });
+        let fs = turborepo_trace_core::Fsx::new(std::sync::Arc::clone(self.tracer.fs_arc()));
+        let tasks: Vec<Task> =
+            turborepo_trace_tasks::analyze_package_with_fs(&fs, self.ws, pkg, &Options::default());
         let shared_obs = frame.finish();
         // Discovery re-keys the shard. Putting these in each task's `key` would
         // incorrectly make task discovery a TypeScript project observation.
@@ -725,7 +727,7 @@ impl<'a> Tasks<'a> {
                 if self.host(i) {
                     continue;
                 }
-                if fsx::exists(i) {
+                if self.tracer.fs().exists(i) {
                     let id = self.tracer.intern(i);
                     let e = self.edge(
                         &path,
@@ -745,7 +747,7 @@ impl<'a> Tasks<'a> {
                 if self.host(c) {
                     continue;
                 }
-                if fsx::is_file(c) {
+                if self.tracer.fs().is_file(c) {
                     obs.reads.push(c.clone());
                 } else {
                     obs.missing.push(c.clone());
@@ -855,7 +857,7 @@ impl<'a> Tasks<'a> {
                 for e in self.by_place(&t.spec.entries, |e| e.path.as_path()) {
                     let named = self.named(&e.path, written);
                     for (p, reading) in named.paths {
-                        if fsx::exists(&p) {
+                        if self.tracer.fs().exists(&p) {
                             let id = self.tracer.intern(&p);
                             edges.push(self.edge(
                                 &path,
@@ -889,7 +891,7 @@ impl<'a> Tasks<'a> {
                 for (i, data) in self.in_place_order(&t.spec.inputs, &t.spec.data_inputs) {
                     let named = self.named(i, written);
                     for (p, reading) in named.paths {
-                        if fsx::exists(&p) {
+                        if self.tracer.fs().exists(&p) {
                             let id = self.tracer.intern(&p);
                             let e = self.edge(
                                 &path,
@@ -927,7 +929,7 @@ impl<'a> Tasks<'a> {
                 for c in self.by_place(&t.spec.configs, |c| c.as_path()) {
                     let named = self.named(c, written);
                     for (p, _) in named.paths {
-                        if fsx::is_file(&p) {
+                        if self.tracer.fs().is_file(&p) {
                             obs.reads.push(p);
                         } else {
                             obs.missing.push(p);
@@ -1228,9 +1230,14 @@ impl<'a> Tasks<'a> {
                     for p in &self.ws.packages {
                         let pj = p.dir.join("package.json");
                         obs.reads.push(pj.clone());
-                        let has = turborepo_trace_tasks::sources::read_json(&pj)
-                            .and_then(|m| m.get("scripts").and_then(|s| s.get(name)).map(|_| ()))
-                            .is_some();
+                        let has = turborepo_trace_tasks::sources::read_json(
+                            &turborepo_trace_core::Fsx::new(std::sync::Arc::clone(
+                                self.tracer.fs_arc(),
+                            )),
+                            &pj,
+                        )
+                        .and_then(|m| m.get("scripts").and_then(|s| s.get(name)).map(|_| ()))
+                        .is_some();
                         if has {
                             out.insert(TaskId::script(p.rel.clone(), name.clone()));
                         }

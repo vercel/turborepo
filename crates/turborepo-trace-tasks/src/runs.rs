@@ -46,7 +46,7 @@
 
 use std::{cell::Cell, path::Path};
 
-use turborepo_trace_core::fsx;
+use turborepo_trace_core::Fsx;
 
 use crate::{
     registry::{CommandReport, Recognition, RecognizeCx},
@@ -169,7 +169,11 @@ pub fn launch_word(text: &str) -> Option<(&'static str, Launch)> {
 /// A turbo pipeline task named on a line with `turbo` that runs a test task
 /// (its `dependsOn` closure in the root config has a task with `test` in its
 /// name): `turbo ci:verify`.
-fn turbo_test_task(text: &str, repo_root: &Path) -> Option<String> {
+fn turbo_test_task(
+    text: &str,
+    repo_root: &Path,
+    model: &turborepo_trace_core::repo::Model,
+) -> Option<String> {
     for line in text.lines().filter(|l| has_word(l, "turbo")) {
         let words = line
             .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, ':' | '_' | '-' | '#')))
@@ -177,7 +181,7 @@ fn turbo_test_task(text: &str, repo_root: &Path) -> Option<String> {
             .take(32);
         for w in words {
             let name = w.rsplit('#').next().unwrap_or(w);
-            if turbo_pipeline(repo_root, name)
+            if turbo_pipeline(repo_root, model, name)
                 .iter()
                 .any(|(_, n, _)| n.contains("test"))
             {
@@ -189,12 +193,20 @@ fn turbo_test_task(text: &str, repo_root: &Path) -> Option<String> {
 }
 
 /// Scans `text` (shown as `what`) for a launch word and records what it found.
-pub fn scan_text(text: &str, what: &str, repo_root: &Path, out: &mut TaskSpec) {
+pub fn scan_text(
+    fs: &Fsx,
+    text: &str,
+    what: &str,
+    repo_root: &Path,
+    model: &turborepo_trace_core::repo::Model,
+    out: &mut TaskSpec,
+) {
+    let _ = fs;
     match launch_word(text) {
         Some((_, Launch::Framework(fw))) => out.test_run(fw, repo_root),
         Some((w, Launch::Any)) => out.runs_unknown(format!("{what} names `{w}` with a test task")),
         None => {
-            if let Some(task) = turbo_test_task(text, repo_root) {
+            if let Some(task) = turbo_test_task(text, repo_root, model) {
                 out.runs_unknown(format!("{what} names the turbo task `{task}`"));
             }
         }
@@ -234,7 +246,13 @@ fn js_code(path: &Path, text: &str) -> Option<String> {
 
 /// Scans the parts of a command line the shell parser does not model: command
 /// substitutions (`$(…)`, backticks) and `eval`.
-pub fn scan_unsupported_shell(line: &str, repo_root: &Path, out: &mut TaskSpec) {
+pub fn scan_unsupported_shell(
+    fs: &Fsx,
+    line: &str,
+    repo_root: &Path,
+    model: &turborepo_trace_core::repo::Model,
+    out: &mut TaskSpec,
+) {
     let b = line.as_bytes();
     let mut hidden = String::new();
     let mut i = 0;
@@ -277,7 +295,7 @@ pub fn scan_unsupported_shell(line: &str, repo_root: &Path, out: &mut TaskSpec) 
         }
     }
     if !hidden.is_empty() {
-        scan_text(&hidden, "a command substitution", repo_root, out);
+        scan_text(fs, &hidden, "a command substitution", repo_root, model, out);
     }
 }
 
@@ -285,21 +303,17 @@ pub fn scan_unsupported_shell(line: &str, repo_root: &Path, out: &mut TaskSpec) 
 /// `dependsOn` closure in the root turbo config. `true` marks names reached
 /// through another package (`^x`), which then run in other packages than the
 /// selected ones; `pkg#x` entries name their package.
-fn turbo_pipeline(repo_root: &Path, name: &str) -> Vec<(Option<String>, String, bool)> {
+fn turbo_pipeline(
+    repo_root: &Path,
+    model: &turborepo_trace_core::repo::Model,
+    name: &str,
+) -> Vec<(Option<String>, String, bool)> {
     // Not recorded: every task of a turbo repository is keyed by the root config
     // already.
-    let Some((_, Some(doc))) =
-        turborepo_trace_core::record::pause(|| crate::sources::turbo::read_turbo(repo_root))
-    else {
+    let root = model.get().turbo_root(repo_root);
+    if root.error.is_some() {
         return Vec::new();
-    };
-    let Some(tasks) = doc
-        .get("tasks")
-        .or_else(|| doc.get("pipeline"))
-        .and_then(|t| t.as_object())
-    else {
-        return Vec::new();
-    };
+    }
     let mut out: Vec<(Option<String>, String, bool)> = Vec::new();
     let mut todo: Vec<(String, bool)> = vec![(name.to_string(), false)];
     let mut seen: Vec<(String, bool)> = Vec::new();
@@ -309,28 +323,24 @@ fn turbo_pipeline(repo_root: &Path, name: &str) -> Vec<(Option<String>, String, 
         }
         seen.push((n.clone(), up));
         // The definition for every package, and any package-specific one (`web#build`).
-        for (key, def) in tasks {
-            let applies = key == &n || key.rsplit_once('#').is_some_and(|(_, k)| k == n);
+        for entry in &root.entries {
+            let key = entry.name.as_str();
+            let applies = key == n || key.rsplit_once('#').is_some_and(|(_, k)| k == n);
             if !applies {
                 continue;
             }
-            let Some(deps) = def.get("dependsOn").and_then(|d| d.as_array()) else {
-                continue;
-            };
-            for d in deps.iter().filter_map(|d| d.as_str()) {
-                if d.starts_with('$') {
-                    continue;
-                }
-                if let Some(x) = d.strip_prefix('^') {
-                    out.push((None, x.to_string(), true));
-                    todo.push((x.to_string(), true));
-                } else if let Some((p, x)) = d.split_once('#') {
+            for x in &entry.topological_dependencies {
+                out.push((None, x.clone(), true));
+                todo.push((x.clone(), true));
+            }
+            for d in &entry.task_dependencies {
+                if let Some((p, x)) = d.split_once('#') {
                     let p = if p == "//" { "." } else { p };
                     out.push((Some(p.to_string()), x.to_string(), up));
                     todo.push((x.to_string(), true));
                 } else {
-                    out.push((None, d.to_string(), up));
-                    todo.push((d.to_string(), up));
+                    out.push((None, d.clone(), up));
+                    todo.push((d.clone(), up));
                 }
             }
         }
@@ -441,7 +451,7 @@ pub fn observe(
             out.runs_task(target.clone());
         }
         if recognizer == "turbo" {
-            for (pkg, n, upstream) in turbo_pipeline(cx.repo_root, &name) {
+            for (pkg, n, upstream) in turbo_pipeline(cx.repo_root, &cx.workspace.model, &name) {
                 let t = match (pkg, &target) {
                     (Some(package), _) => TaskRef::Package { package, name: n },
                     (None, TaskRef::Package { package, .. }) if !upstream && !all => {
@@ -484,7 +494,7 @@ pub fn observe(
                 continue;
             }
             // Recorded: the script's text decides what the task runs.
-            if let Ok(text) = fsx::read_to_string(&p) {
+            if let Ok(text) = cx.fs.read_to_string(&p) {
                 // A comment starts nothing.
                 let code = (lang == EntryLang::Js || EntryLang::of(&p) == EntryLang::Js)
                     .then(|| js_code(&p, &text))
@@ -495,7 +505,14 @@ pub fn observe(
                     .unwrap_or(&p)
                     .to_string_lossy()
                     .replace('\\', "/");
-                scan_text(&text, &format!("script {shown}"), cx.repo_root, out);
+                scan_text(
+                    cx.fs,
+                    &text,
+                    &format!("script {shown}"),
+                    cx.repo_root,
+                    &cx.workspace.model,
+                    out,
+                );
             }
         }
     }
@@ -517,9 +534,11 @@ pub fn observe(
         || only_computed;
     if opaque {
         scan_text(
+            cx.fs,
             &rep.text,
             &format!("`{}`", rep.text.trim()),
             cx.repo_root,
+            &cx.workspace.model,
             out,
         );
     }
@@ -615,14 +634,22 @@ mod tests {
     fn substitutions() {
         let mut out = TaskSpec::default();
         scan_unsupported_shell(
+            crate::test_fs(),
             "X=$(pnpm --silent test:list)\necho $X",
             Path::new("/r"),
+            &turborepo_trace_core::repo::Model::default(),
             &mut out,
         );
         assert_eq!(out.runs.len(), 1);
         assert!(is_unknown(&out.runs[0]));
         let mut out = TaskSpec::default();
-        scan_unsupported_shell("X=$(date +%s)\necho $((1 + 2))", Path::new("/r"), &mut out);
+        scan_unsupported_shell(
+            crate::test_fs(),
+            "X=$(date +%s)\necho $((1 + 2))",
+            Path::new("/r"),
+            &turborepo_trace_core::repo::Model::default(),
+            &mut out,
+        );
         assert!(out.runs.is_empty());
     }
 }

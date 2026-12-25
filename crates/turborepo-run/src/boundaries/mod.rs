@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use turborepo_boundaries::TurboJsonProvider;
 pub use turborepo_boundaries::{BoundariesConfig, Error};
-use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::PackageName;
+use turborepo_spanned::Spanned;
 use turborepo_turbo_json::TurboJsonLoader;
 
 pub struct RunTurboJsonProvider<'a> {

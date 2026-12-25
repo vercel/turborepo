@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_frameworks::nextjs::build::{
     diff::{CssMode, diff},
     fingerprint::{Fingerprint, FingerprintOptions, fingerprint},
@@ -24,6 +25,10 @@ use turborepo_trace_frameworks::nextjs::build::{
     manifest::NextBuild,
 };
 
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
+
 const BUILD_ID: &str = "Al-SShdjXUxDRuupQCSZm";
 
 fn lab() -> PathBuf {
@@ -32,7 +37,7 @@ fn lab() -> PathBuf {
 
 fn load() -> NextBuild {
     let p = lab();
-    NextBuild::load_dist(&p, &p.join("dot-next")).expect("fixture build")
+    NextBuild::load_dist(&new_fs(), &p, &p.join("dot-next")).expect("fixture build")
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -127,7 +132,7 @@ impl Copy {
     }
 
     fn fingerprint(&self) -> Fingerprint {
-        let b = NextBuild::load_dist(&self.project, &self.dist).unwrap();
+        let b = NextBuild::load_dist(&new_fs(), &self.project, &self.dist).unwrap();
         fingerprint(&b, &FingerprintOptions::default())
     }
 }
@@ -404,7 +409,7 @@ fn volatile_values_are_not_content() {
         ) >= 1
     );
     let fp = |c: &Copy, value: &str| {
-        let b = NextBuild::load_dist(&c.project, &c.dist).unwrap();
+        let b = NextBuild::load_dist(&new_fs(), &c.project, &c.dist).unwrap();
         fingerprint(
             &b,
             &FingerprintOptions {

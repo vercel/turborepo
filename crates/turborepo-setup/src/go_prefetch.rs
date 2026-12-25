@@ -39,7 +39,11 @@ pub enum Error {
         stderr: String,
     },
     #[error("Go module prefetch I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 pub struct Prefetch<'a> {
@@ -55,11 +59,19 @@ pub struct Prefetch<'a> {
 
 impl Prefetch<'_> {
     pub fn run(&self) -> Result<(), Error> {
-        let root = canonical(self.root)?;
+        let root = canonical(self.root).map_err(|source| crate::go_prefetch::Error::Io {
+            operation: "run",
+            source,
+        })?;
         // Capture root files before running anything that could change them.
         let mut protected = BTreeMap::new();
         for name in ["go.work", "go.work.sum", "go.mod", "go.sum"] {
-            snapshot(&mut protected, root.join(name))?;
+            snapshot(&mut protected, root.join(name)).map_err(|source| {
+                crate::go_prefetch::Error::Io {
+                    operation: "run",
+                    source,
+                }
+            })?;
         }
         let modules = self.go(
             &root,
@@ -71,19 +83,47 @@ impl Prefetch<'_> {
             for line in String::from_utf8_lossy(&output.stdout).lines() {
                 let module = PathBuf::from(line.trim());
                 if module.is_absolute() {
-                    let module = canonical(&module)?;
-                    snapshot(&mut protected, module.with_file_name("go.sum"))?;
-                    snapshot(&mut protected, module)?;
+                    let module =
+                        canonical(&module).map_err(|source| crate::go_prefetch::Error::Io {
+                            operation: "run",
+                            source,
+                        })?;
+                    snapshot(&mut protected, module.with_file_name("go.sum")).map_err(
+                        |source| crate::go_prefetch::Error::Io {
+                            operation: "run",
+                            source,
+                        },
+                    )?;
+                    snapshot(&mut protected, module).map_err(|source| {
+                        crate::go_prefetch::Error::Io {
+                            operation: "run",
+                            source,
+                        }
+                    })?;
                 }
             }
             self.go(&root, "mod download", &["mod", "download"])?
         });
         let mut changed = Vec::new();
         for (path, before) in &protected {
-            if read(path)? != *before {
+            if read(path).map_err(|source| crate::go_prefetch::Error::Io {
+                operation: "run",
+                source,
+            })? != *before
+            {
                 match before {
-                    Some(bytes) => fs::write(path, bytes)?,
-                    None => fs::remove_file(path)?,
+                    Some(bytes) => {
+                        fs::write(path, bytes).map_err(|source| crate::go_prefetch::Error::Io {
+                            operation: "run",
+                            source,
+                        })?
+                    }
+                    None => {
+                        fs::remove_file(path).map_err(|source| crate::go_prefetch::Error::Io {
+                            operation: "run",
+                            source,
+                        })?
+                    }
                 }
                 let relative = path.strip_prefix(&root).unwrap_or(path);
                 changed.push(relative.display().to_string());
@@ -117,7 +157,12 @@ impl Prefetch<'_> {
         if self.offline {
             process.envs(OFFLINE_ENV.iter().copied());
         }
-        let output = process.output()?;
+        let output = process
+            .output()
+            .map_err(|source| crate::go_prefetch::Error::Io {
+                operation: "go",
+                source,
+            })?;
         if output.status.success() {
             return Ok(Ok(output));
         }

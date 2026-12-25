@@ -6,7 +6,8 @@
 //! It contributes:
 //!
 //! - [`NextApp::load`]: route table ([`routes`]), `next.config` ([`config`]),
-//!   microfrontends and middleware ([`mfe`]), Tailwind ([`tailwind`]);
+//!   microfrontends (from the host) and middleware ([`mfe`]), Tailwind
+//!   ([`tailwind`]);
 //! - [`NextApp::matcher`]: URL / URL pattern → routes with Next's precedence
 //!   ([`matcher`]);
 //! - [`NextApp::framework_inputs`]: the global inputs as a [`FrameworkInputs`]
@@ -40,7 +41,6 @@ use mfe::{Microfrontends, Middleware};
 use routes::RouteTable;
 use serde::Serialize;
 use tailwind::TailwindInfo;
-use turborepo_trace_core::fsx::PathFsx;
 
 use crate::inputs::{FrameworkInputs, GlobalInputs, MembershipSpec, Project, TestDiscovery};
 
@@ -113,11 +113,16 @@ pub struct LoadOptions {
     pub routes_manifest: Option<PathBuf>,
     /// Extra page extensions (united with the config's).
     pub page_extensions: Vec<String>,
+    /// The microfrontends configuration, loaded by the host.
+    pub microfrontends: Option<turborepo_trace_core::repo::MicrofrontendsConfig>,
 }
 
 /// A loaded Next.js app.
 #[derive(Clone, Debug, Serialize)]
 pub struct NextApp {
+    /// File access.
+    #[serde(skip)]
+    fs: turborepo_trace_core::Fsx,
     /// App root (the directory of `next.config.*` / `package.json`).
     pub root: PathBuf,
     /// `package.json` name.
@@ -137,9 +142,9 @@ pub struct NextApp {
 }
 
 /// Loads the apps at `roots`, side by side, in the order of `roots`.
-pub fn load_apps(roots: &[PathBuf]) -> Vec<NextApp> {
+pub fn load_apps(fs: &turborepo_trace_core::Fsx, roots: &[PathBuf]) -> Vec<NextApp> {
     use rayon::prelude::*;
-    roots.par_iter().map(|r| NextApp::load(r)).collect()
+    roots.par_iter().map(|r| NextApp::load(fs, r)).collect()
 }
 
 const CODE_EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
@@ -152,28 +157,28 @@ fn with_exts(root: &Path, base: &str) -> Vec<PathBuf> {
 }
 
 /// Whether `dir` looks like a Next app root.
-pub fn is_next_app(dir: &Path) -> bool {
-    if config::find_config(dir).is_some() {
+pub fn is_next_app(fs: &turborepo_trace_core::Fsx, dir: &Path) -> bool {
+    if config::find_config(fs, dir).is_some() {
         return true;
     }
-    let (a, p) = routes::router_dirs(dir);
+    let (a, p) = routes::router_dirs(fs, dir);
     if a.is_none() && p.is_none() {
         return false;
     }
-    turborepo_trace_core::fsx::read_to_string(dir.join("package.json"))
+    fs.read_to_string(dir.join("package.json"))
         .is_ok_and(|s| s.contains("\"next\""))
 }
 
 /// Every Next app root under `root`.
-pub fn detect(root: &Path) -> Vec<PathBuf> {
+pub fn detect(fs: &turborepo_trace_core::Fsx, root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut visit = |d: &Path| {
-        if d.join("package.json").fx_is_file() && is_next_app(d) {
+        if fs.is_file(&d.join("package.json")) && is_next_app(fs, d) {
             out.push(d.to_path_buf());
         }
     };
-    if !turborepo_trace_core::fsx::walk_dirs(root, &mut visit) {
-        turborepo_trace_core::fsx::walk_real_dirs(root, &mut visit);
+    if !fs.walk_dirs(root, &mut visit) {
+        fs.walk_real_dirs(root, &mut visit);
         out.sort();
         out.dedup();
     }
@@ -182,20 +187,21 @@ pub fn detect(root: &Path) -> Vec<PathBuf> {
 
 impl NextApp {
     /// Loads the app at `root`.
-    pub fn load(root: &Path) -> NextApp {
-        NextApp::load_with(root, &LoadOptions::default())
+    pub fn load(fs: &turborepo_trace_core::Fsx, root: &Path) -> NextApp {
+        NextApp::load_with(fs, root, &LoadOptions::default())
     }
 
     /// Loads with options.
-    pub fn load_with(root: &Path, opts: &LoadOptions) -> NextApp {
+    pub fn load_with(fs: &turborepo_trace_core::Fsx, root: &Path, opts: &LoadOptions) -> NextApp {
         let root = root.to_path_buf();
-        let package_name = turborepo_trace_core::fsx::read_to_string(root.join("package.json"))
+        let package_name = fs
+            .read_to_string(root.join("package.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(String::from));
-        let mut config = NextConfig::load(&root);
+        let mut config = NextConfig::load(fs, &root);
         if let Some(m) = &opts.routes_manifest
-            && let Err(e) = config.use_routes_manifest(m)
+            && let Err(e) = config.use_routes_manifest(fs, m)
         {
             config
                 .uncertainties
@@ -213,9 +219,12 @@ impl NextApp {
                 exts.push(e.clone());
             }
         }
-        let table = RouteTable::scan(&root, &exts);
-        let mfe = Microfrontends::load(&root, package_name.as_deref());
-        let middleware = Middleware::load(&root);
+        let table = RouteTable::scan(fs, &root, &exts);
+        let mfe = match &opts.microfrontends {
+            Some(config) => Microfrontends::from_config(config, package_name.as_deref()),
+            None => Microfrontends::default(),
+        };
+        let middleware = Middleware::load(fs, &root);
         let mut css = Vec::new();
         for d in [
             table.app_dir.as_deref(),
@@ -231,14 +240,15 @@ impl NextApp {
                     css.push(p.to_path_buf());
                 }
             };
-            if !turborepo_trace_core::fsx::walk_files(&root.join(d), &mut visit) {
-                turborepo_trace_core::fsx::walk_real_files(&root.join(d), &mut visit);
+            if !fs.walk_files(&root.join(d), &mut visit) {
+                fs.walk_real_files(&root.join(d), &mut visit);
             }
         }
         css.sort();
         css.dedup();
-        let tailwind = TailwindInfo::detect(&root, &css);
+        let tailwind = TailwindInfo::detect(fs, &root, &css);
         let mut app = NextApp {
+            fs: fs.clone(),
             root,
             package_name,
             config,
@@ -248,11 +258,11 @@ impl NextApp {
             tailwind,
             globals: GlobalSet::default(),
         };
-        app.globals = app.compute_globals();
+        app.globals = app.compute_globals(fs);
         app
     }
 
-    fn compute_globals(&self) -> GlobalSet {
+    fn compute_globals(&self, fs: &turborepo_trace_core::Fsx) -> GlobalSet {
         let mut g = GlobalSet::default();
         let root = &self.root;
         let mut add = |file: PathBuf, why: GlobalWhy, code: bool, routing: bool| {
@@ -285,7 +295,7 @@ impl NextApp {
             "src/instrumentation-client",
         ] {
             for p in with_exts(root, base) {
-                if p.fx_is_file() {
+                if fs.is_file(&p) {
                     add(p, GlobalWhy::Instrumentation, true, false);
                 }
             }
@@ -310,7 +320,7 @@ impl NextApp {
             add(f.clone(), GlobalWhy::TailwindConfig, true, false);
         }
         for p in with_exts(root, "postcss.config") {
-            if p.fx_is_file() {
+            if fs.is_file(&p) {
                 add(p, GlobalWhy::PostCss, true, false);
             }
         }
@@ -322,7 +332,7 @@ impl NextApp {
             ("jsconfig.json", GlobalWhy::Tsconfig, false),
         ] {
             let p = root.join(n);
-            if p.fx_is_file() {
+            if fs.is_file(&p) {
                 add(p, why, code, false);
             }
         }
@@ -333,7 +343,7 @@ impl NextApp {
         }
         probes.extend(mfe::MFE_NAMES.iter().map(|n| root.join(n)));
         probes.extend(config::CONFIG_NAMES.iter().map(|n| root.join(n)));
-        probes.retain(|p| !p.fx_exists());
+        probes.retain(|p| !fs.exists(p));
         g.probes = probes;
         g.memberships.push(MembershipSpec {
             dir: root.join("public"),
@@ -374,8 +384,8 @@ impl NextApp {
     /// A matcher over this app.
     pub fn matcher(&self) -> Matcher<'_> {
         let public = self.root.join("public");
-        Matcher::new(&self.table, &self.config, &self.mfe, &self.middleware, None)
-            .with_public(public)
+        Matcher::new(&self.table, &self.config, &self.mfe, &self.middleware)
+            .with_public(&self.fs, public)
     }
 
     /// The adapter's contribution in the shared shape: one project whose global

@@ -571,7 +571,7 @@ pub(crate) fn hash_file_as_git_blob(
     }
 
     let target = path.to_realpath().map_err(|error| match error {
-        turbopath::PathError::IO(error) => error,
+        turbopath::PathError::IO { source: error, .. } => error,
         error => std::io::Error::other(error),
     })?;
     let real_root = root.to_realpath().map_err(std::io::Error::other)?;
@@ -627,10 +627,26 @@ pub(crate) fn manual_hash_file_maybe_normalized(
     path: &AbsoluteSystemPath,
     attr: TextAttr,
 ) -> Result<OidHash, crate::Error> {
-    let mut file = path.open()?;
-    let metadata = file.metadata()?;
-    validate_file_type(path, &metadata)?;
-    Ok(hash_file_for_cache(path, &mut file, metadata.len(), attr)?)
+    let mut file = path.open().map_err(|source| crate::Error::Io {
+        operation: "manual_hash_file_maybe_normalized",
+        source,
+        backtrace: std::backtrace::Backtrace::capture(),
+    })?;
+    let metadata = file.metadata().map_err(|source| crate::Error::Io {
+        operation: "manual_hash_file_maybe_normalized",
+        source,
+        backtrace: std::backtrace::Backtrace::capture(),
+    })?;
+    validate_file_type(path, &metadata).map_err(|source| crate::Error::Io {
+        operation: "manual_hash_file_maybe_normalized",
+        source,
+        backtrace: std::backtrace::Backtrace::capture(),
+    })?;
+    hash_file_for_cache(path, &mut file, metadata.len(), attr).map_err(|source| crate::Error::Io {
+        operation: "manual_hash_file_maybe_normalized",
+        source,
+        backtrace: std::backtrace::Backtrace::capture(),
+    })
 }
 
 #[cfg(test)]

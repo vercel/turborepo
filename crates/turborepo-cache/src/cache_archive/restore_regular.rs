@@ -40,13 +40,23 @@ pub fn restore_regular(
             .is_some_and(|expected| !expected.is_dir && !expected.is_symlink)
         && manifest.file_matches(key.as_str(), &resolved_path)
     {
-        io::copy(entry, &mut io::sink())?;
+        io::copy(entry, &mut io::sink()).map_err(|source| crate::cache_archive::Error::IO {
+            operation: "restore_regular",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         return Ok((dest_path.to_owned(), RegularRestore::Skipped));
     }
 
     #[cfg(any(unix, windows))]
     let metadata = {
-        let mode = sanitized_mode(entry.header().mode()?);
+        let mode = sanitized_mode(entry.header().mode().map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "restore_regular",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?);
         let destination = dir_cache.destination(dest_path)?;
         let metadata = destination.write_regular(entry, mode)?;
         dir_cache.forget_symlink(dest_path)?;

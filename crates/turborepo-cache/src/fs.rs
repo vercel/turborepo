@@ -24,8 +24,14 @@ const MAX_IN_PLACE_MANIFEST_BYTES: u64 = 256 * 1024;
 /// it installs, and the `-meta.json` sidecar it writes beside each archive.
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("IO error: {0}")]
-    IO(#[from] std::io::Error, #[backtrace] Backtrace),
+    #[error("IO error: {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+        #[backtrace]
+        backtrace: Backtrace,
+    },
     #[error("Invalid cache metadata file")]
     InvalidMetadata(serde_json::Error, #[backtrace] Backtrace),
     #[error("Failed to write cache metadata file")]
@@ -71,8 +77,16 @@ struct CacheMetadata {
 
 impl CacheMetadata {
     fn read(path: &AbsoluteSystemPath) -> Result<CacheMetadata, Error> {
-        serde_json::from_str(&path.read_to_string_bounded(turbopath::MAX_CONFIG_FILE_BYTES)?)
-            .map_err(|e| Error::InvalidMetadata(e, Backtrace::capture()))
+        serde_json::from_str(
+            &path
+                .read_to_string_bounded(turbopath::MAX_CONFIG_FILE_BYTES)
+                .map_err(|source| crate::fs::Error::IO {
+                    operation: "read",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?,
+        )
+        .map_err(|e| Error::InvalidMetadata(e, Backtrace::capture()))
     }
 }
 
@@ -96,7 +110,13 @@ impl FSCache {
         );
         let cache_directory = Self::resolve_cache_dir(repo_root, cache_dir);
         debug!("FSCache resolved cache_directory={}", cache_directory);
-        cache_directory.create_dir_all()?;
+        cache_directory
+            .create_dir_all()
+            .map_err(|source| crate::fs::Error::IO {
+                operation: "new",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         Ok(FSCache {
             cache_directory: Arc::new(cache_directory),
@@ -220,7 +240,7 @@ impl FSCache {
 
         let mut cache_reader = match CacheReader::open(&cache_path) {
             Ok(reader) => reader,
-            Err(crate::cache_archive::Error::IO(ref e, _))
+            Err(crate::cache_archive::Error::IO { source: ref e, .. })
                 if e.kind() == std::io::ErrorKind::NotFound =>
             {
                 self.log_fetch(analytics::CacheEvent::Miss, hash, 0);
@@ -308,10 +328,27 @@ impl FSCache {
         let mut temp_metadata_file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(temp_metadata_path.as_path())?;
-        std::io::Write::write_all(&mut temp_metadata_file, meta_json.as_bytes())?;
+            .open(temp_metadata_path.as_path())
+            .map_err(|source| crate::fs::Error::IO {
+                operation: "write_sidecars",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+        std::io::Write::write_all(&mut temp_metadata_file, meta_json.as_bytes()).map_err(
+            |source| crate::fs::Error::IO {
+                operation: "write_sidecars",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            },
+        )?;
         drop(temp_metadata_file);
-        temp_metadata_path.rename(&metadata_path)?;
+        temp_metadata_path
+            .rename(&metadata_path)
+            .map_err(|source| crate::fs::Error::IO {
+                operation: "write_sidecars",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         Ok(())
     }
@@ -383,15 +420,36 @@ impl FSCache {
         // publication semantics of CacheWriter::create.
         let temp_path = generate_temp_path(&cache_path);
         {
-            let file = temp_path.create()?;
+            let file = temp_path.create().map_err(|source| crate::fs::Error::IO {
+                operation: "put_archive",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
             // Match the 1 MiB flush granularity of CacheWriter::create so the
             // copy does not turn into per-8-KiB write syscalls.
             let mut buffered = std::io::BufWriter::with_capacity(2usize.pow(20), file);
-            artifact.body().copy_to(&mut buffered)?;
+            artifact
+                .body()
+                .copy_to(&mut buffered)
+                .map_err(|source| crate::fs::Error::IO {
+                    operation: "put_archive",
+                    source,
+                    backtrace: std::backtrace::Backtrace::capture(),
+                })?;
             // Flush explicitly; BufWriter's Drop would ignore the error.
-            std::io::Write::flush(&mut buffered)?;
+            std::io::Write::flush(&mut buffered).map_err(|source| crate::fs::Error::IO {
+                operation: "put_archive",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         }
-        temp_path.rename(&cache_path)?;
+        temp_path
+            .rename(&cache_path)
+            .map_err(|source| crate::fs::Error::IO {
+                operation: "put_archive",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         self.write_sidecars(paths, artifact.manifest(), duration, sha, dirty_hash)?;
 
@@ -446,11 +504,11 @@ impl ArtifactStore for FSCache {
                         return Box::pin(std::future::ready(Ok(None)));
                     }
                     Err(err) => {
-                        return Box::pin(std::future::ready(Err(Error::IO(
-                            err,
-                            Backtrace::capture(),
-                        )
-                        .into())));
+                        return Box::pin(std::future::ready(Err(CacheError::from(Error::IO {
+                            operation: "open_cache_archive",
+                            source: err,
+                            backtrace: Backtrace::capture(),
+                        }))));
                     }
                 };
                 let meta = match CacheMetadata::read(&paths.meta()) {

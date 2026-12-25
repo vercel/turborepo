@@ -186,7 +186,9 @@ impl JavaScriptBootstrap {
     ) -> Result<Option<JavaScriptWorkspace>, package_json::Error> {
         match Self::observe(dir, repo_files) {
             Ok(workspace) => Ok(Some(workspace)),
-            Err(package_json::Error::Io(io)) if io.kind() == ErrorKind::NotFound => Ok(None),
+            Err(package_json::Error::Io { source: io, .. }) if io.kind() == ErrorKind::NotFound => {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }

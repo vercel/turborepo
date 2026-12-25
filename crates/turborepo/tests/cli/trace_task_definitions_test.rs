@@ -82,7 +82,7 @@ fn tasks_of(v: &serde_json::Value) -> Vec<String> {
 
 fn read_jsonc(p: &Path) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(p).ok()?;
-    turborepo_trace_tasks::sources::turbo::parse_jsonc(&text)
+    turborepo_trace_core::jsonc::parse(&text)
 }
 
 /// The task names of every `turbo.json` of the workspace.
@@ -259,7 +259,9 @@ fn trace_workspace(root: &Path) -> Workspace {
     }
     let mut rels = js_workspace_members(root);
     walk(root, root, &mut rels);
-    Workspace::from_roots(root, rels)
+    let mut ws = Workspace::from_roots(root, rels);
+    ws.model = turborepo_trace::DiskModel::default().model();
+    ws
 }
 
 /// What the trace reads a task's commands to write (absolute): the outputs of
@@ -279,11 +281,12 @@ fn trace_side(
 ) {
     let mut out = BTreeMap::new();
     let mut tasks = BTreeMap::new();
+    let fs = Fsx::default();
     for pkg in &ws.packages {
         let cx = SourceCx {
             workspace: ws,
             package: pkg,
-            fs: &Fsx,
+            fs: &fs,
         };
         for t in analyze_package(ws, pkg, &Options::default()) {
             tasks.insert(

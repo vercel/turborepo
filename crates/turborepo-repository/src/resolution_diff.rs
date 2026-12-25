@@ -211,7 +211,10 @@ mod test {
                 .root()
                 .join_component(GLEAM_LOCK)
                 .read_to_string()
-                .map_err(crate::package_manager::Error::Io)?;
+                .map_err(|source| crate::package_manager::Error::Io {
+                    operation: "changed_packages",
+                    source,
+                })?;
             if previous == current {
                 return Ok(Vec::new());
             }

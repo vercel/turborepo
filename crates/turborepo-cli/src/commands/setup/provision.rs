@@ -243,7 +243,11 @@ pub(super) fn storage(root: &Path) -> Result<(), Error> {
             }
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(crate::commands::setup::Error::Io(turbopath::IoError::new(
+                    "storage", e,
+                )));
+            }
         }
     }
     Ok(())
@@ -751,8 +755,12 @@ pub(super) fn run(
         revalidate(discovery)?;
         storage(root)?;
         let store = super::trust::user_store(tool_store.as_deref(), root)?;
-        let trust = super::trust::TrustStore::new(&store, root)?;
-        trust.preflight()?;
+        let trust = super::trust::TrustStore::new(&store, root).map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+        })?;
+        trust.preflight().map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+        })?;
         Ok(trust)
     };
     let mut trust = None;
@@ -762,7 +770,9 @@ pub(super) fn run(
         use turborepo_setup::lock::{WriteOutcome, reconcile};
         let trust = trust.insert(open_trust()?);
         let check = || {
-            trust.preflight()?;
+            trust.preflight().map_err(|source| {
+                crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+            })?;
             preflight()?;
             revalidate(discovery)?;
             storage(root)?;
@@ -781,7 +791,10 @@ pub(super) fn run(
             .unwrap_or_else(|| Transports::official(&policy, discovery.policy().mirrors()))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build()?;
+            .build()
+            .map_err(|source| {
+                crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+            })?;
         if let Some(action) = lock_action {
             let tools = snapshot.declarations().keys().map(String::as_str);
             lock_status(Some(&super::output::lock_message(action, tools)));
@@ -933,7 +946,10 @@ pub(super) fn run(
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
+        .build()
+        .map_err(|source| {
+            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+        })?;
     // The store decides reuse: a sealed tree is reused, re-hashed first under
     // --force or --offline, and anything else is prepared from verified
     // artifacts.
@@ -1052,7 +1068,9 @@ pub(super) fn run(
     preflight()?;
     revalidate(discovery)?;
     snapshot.check_guard(&guard)?;
-    trust.preflight()?;
+    trust.preflight().map_err(|source| {
+        crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+    })?;
     let prepared_rust = match (&rust, &rustup) {
         (Some(plan), Some(rustup)) => {
             let scratch = session.scratch("rustup-")?;
@@ -1123,12 +1141,43 @@ pub(super) fn run(
     let ensured = session.ensure(&selection, stage, |env| {
         // The record binds this repository to the environment only once the
         // lock, sources and policy it was planned from are still current.
-        trust.preflight()?;
-        storage(root).map_err(io::Error::other)?;
-        preflight().map_err(io::Error::other)?;
-        revalidate(discovery).map_err(io::Error::other)?;
-        snapshot.check_guard(&guard).map_err(io::Error::other)?;
-        Ok(trust.publish_with_host(env, None, &host_tools)?)
+        trust
+            .preflight()
+            .map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "run",
+                source,
+            })?;
+        storage(root).map_err(io::Error::other).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "run",
+                source,
+            }
+        })?;
+        preflight().map_err(io::Error::other).map_err(|source| {
+            turborepo_tool_install::Error::Io {
+                operation: "run",
+                source,
+            }
+        })?;
+        revalidate(discovery)
+            .map_err(io::Error::other)
+            .map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "run",
+                source,
+            })?;
+        snapshot
+            .check_guard(&guard)
+            .map_err(io::Error::other)
+            .map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "run",
+                source,
+            })?;
+        trust
+            .publish_with_host(env, None, &host_tools)
+            .map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "run",
+                source,
+            })
     })?;
     cleanup::after_growth(
         trust.store(),

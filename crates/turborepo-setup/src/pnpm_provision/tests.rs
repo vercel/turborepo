@@ -150,15 +150,28 @@ fn plans(value: &Value) -> (NodePlan, PnpmPlan) {
 }
 fn node_stage(_: &Tool, destination: &Path) -> Result<(), turborepo_tool_install::Error> {
     use std::os::unix::fs::PermissionsExt;
-    fs::create_dir(destination.join("bin"))?;
+    fs::create_dir(destination.join("bin")).map_err(|source| {
+        turborepo_tool_install::Error::Io {
+            operation: "node_stage",
+            source,
+        }
+    })?;
     fs::write(
         destination.join("bin/node"),
         "#!/bin/sh\nprintf 'managed-node\\n'\nprintf '<%s>\\n' \"$@\"\nexit 19\n",
-    )?;
+    )
+    .map_err(|source| turborepo_tool_install::Error::Io {
+        operation: "node_stage",
+        source,
+    })?;
     fs::set_permissions(
         destination.join("bin/node"),
         fs::Permissions::from_mode(0o755),
-    )?;
+    )
+    .map_err(|source| turborepo_tool_install::Error::Io {
+        operation: "node_stage",
+        source,
+    })?;
     Ok(())
 }
 fn seeded(repo: &Path, node: &NodePlan) -> TestStore {

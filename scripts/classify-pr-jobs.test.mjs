@@ -31,7 +31,7 @@ test("computeNapiCratePrefixes includes direct and transitive turborepo-napi wor
     "crates/turborepo-repository/",
     "crates/turborepo-scm/",
     "crates/turborepo-turbo-json/",
-    "crates/turborepo-errors/",
+    "crates/turborepo-spanned/",
     "crates/turborepo-types/"
   ]) {
     assert.ok(

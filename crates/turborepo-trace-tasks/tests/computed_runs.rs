@@ -15,12 +15,15 @@ use std::{
     },
 };
 
-use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     registry::{Budget, Recognition, RecognizeCx, registry},
     shell,
     spec::{TaskSpec, TestRun},
 };
+
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
 
 /// Computed task arguments in one script line: about 15 kB of `package.json`
 /// text, which is what turns a copy of the command per reference into tens of
@@ -100,7 +103,7 @@ fn recognize(script: &str) -> (Recognition, TaskSpec, usize) {
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
-        fs: &Fsx,
+        fs: test_fs(),
     };
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);

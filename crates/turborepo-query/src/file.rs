@@ -33,7 +33,10 @@ impl File {
     }
 
     fn parse_file(&self) -> Result<serde_json::Value, Error> {
-        let contents = self.path.read_to_string()?;
+        let contents = self.path.read_to_string().map_err(|source| Error::Server {
+            operation: "parse_file",
+            source,
+        })?;
         crate::file_trace::parse_ast(&self.path, &contents).map_err(Error::Parse)
     }
 }
@@ -161,7 +164,10 @@ impl From<ImportType> for ImportTraceType {
 #[Object]
 impl File {
     async fn contents(&self) -> Result<String, Error> {
-        let contents = self.path.read_to_string()?;
+        let contents = self.path.read_to_string().map_err(|source| Error::Server {
+            operation: "contents",
+            source,
+        })?;
         Ok(contents)
     }
 

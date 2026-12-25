@@ -40,6 +40,7 @@
 #![warn(missing_docs)]
 
 mod checks;
+mod repo;
 mod rng;
 mod snapshot;
 /// The stub language: a trivial language for end-to-end tests of the tracer.
@@ -52,6 +53,7 @@ pub use checks::{
 };
 #[doc(hidden)]
 pub use insta as __insta;
+pub use repo::repo_model;
 pub use rng::XorShift;
 pub use snapshot::{fixture_json, redact_base};
 pub use turborepo_trace_core::Language;

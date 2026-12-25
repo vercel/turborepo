@@ -204,6 +204,8 @@ pub struct Prerender {
 /// A loaded build output.
 #[derive(Clone, Debug)]
 pub struct NextBuild {
+    /// File access.
+    pub(crate) fs: turborepo_trace_core::Fsx,
     /// The dist dir (`.next`).
     pub dist: PathBuf,
     /// The project dir (where `next build` ran).
@@ -267,11 +269,17 @@ fn rel_str(p: &Path) -> String {
         .join("/")
 }
 
-fn walk(dir: &Path, rel: &str, depth: usize, out: &mut BTreeSet<String>) {
+fn walk(
+    fs: &turborepo_trace_core::Fsx,
+    dir: &Path,
+    rel: &str,
+    depth: usize,
+    out: &mut BTreeSet<String>,
+) {
     if depth > 64 {
         return;
     }
-    let Some(entries) = fsx::read_dir(dir) else {
+    let Some(entries) = fs.read_dir(dir) else {
         return;
     };
     for (p, is_dir) in entries {
@@ -287,7 +295,7 @@ fn walk(dir: &Path, rel: &str, depth: usize, out: &mut BTreeSet<String>) {
             if rel.is_empty() && SKIP_TOP.contains(&name) {
                 continue;
             }
-            walk(&p, &r, depth + 1, out);
+            walk(fs, &p, &r, depth + 1, out);
         } else if !name.ends_with(".map") && !(rel.is_empty() && SKIP_TOP.contains(&name)) {
             out.insert(r);
         }
@@ -363,15 +371,20 @@ fn strs(v: Option<&Value>) -> Vec<String> {
 
 impl NextBuild {
     /// Loads the build in `<project>/.next`.
-    pub fn load(project: &Path) -> Result<NextBuild, String> {
-        NextBuild::load_dist(project, &project.join(".next"))
+    pub fn load(fs: &turborepo_trace_core::Fsx, project: &Path) -> Result<NextBuild, String> {
+        NextBuild::load_dist(fs, project, &project.join(".next"))
     }
 
     /// Loads the build output in `dist`, built from `project`.
-    pub fn load_dist(project: &Path, dist: &Path) -> Result<NextBuild, String> {
+    pub fn load_dist(
+        fs: &turborepo_trace_core::Fsx,
+        project: &Path,
+        dist: &Path,
+    ) -> Result<NextBuild, String> {
         let project = fsx::normalize(project);
         let dist = fsx::normalize(dist);
-        let build_id = fsx::read_to_string(dist.join("BUILD_ID"))
+        let build_id = fs
+            .read_to_string(dist.join("BUILD_ID"))
             .map_err(|e| {
                 format!(
                     "{}: no BUILD_ID ({e}); not a production build",
@@ -381,8 +394,9 @@ impl NextBuild {
             .trim()
             .to_string();
         let mut files = BTreeSet::new();
-        walk(&dist, "", 0, &mut files);
+        walk(fs, &dist, "", 0, &mut files);
         let mut b = NextBuild {
+            fs: fs.clone(),
             dist,
             project,
             build_id,
@@ -417,7 +431,7 @@ impl NextBuild {
 
     /// Reads a dist-relative file.
     pub fn read(&self, rel: &str) -> Option<Vec<u8>> {
-        fsx::read(self.dist.join(rel)).ok()
+        self.fs.read(self.dist.join(rel)).ok()
     }
 
     fn json_opt(&self, rel: &str) -> Option<Value> {

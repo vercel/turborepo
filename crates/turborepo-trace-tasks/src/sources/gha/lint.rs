@@ -16,7 +16,7 @@
 use std::{collections::BTreeSet, path::Path};
 
 use serde::Serialize;
-use turborepo_trace_core::fsx;
+use turborepo_trace_core::Fsx;
 
 use super::{PATHS_IGNORE_REASON, PATHS_REASON, event_filters};
 use crate::{
@@ -114,7 +114,7 @@ fn sample(dir: &str, pattern: &str) -> String {
 
 /// Lints every `gha:` job of `set` whose workflow has `paths` / `paths-ignore`
 /// filters.
-pub fn lint_paths(set: &TaskSet) -> Vec<PathsFinding> {
+pub fn lint_paths(fs: &Fsx, set: &TaskSet) -> Vec<PathsFinding> {
     let root = set.root.as_path();
     let mut out = Vec::new();
     for t in set.tasks.iter().filter(|t| t.id.kind() == "gha") {
@@ -122,7 +122,8 @@ pub fn lint_paths(set: &TaskSet) -> Vec<PathsFinding> {
         let Some((wf, _)) = short.rsplit_once('#') else {
             continue;
         };
-        let Some(doc) = fsx::read_to_string(root.join(wf))
+        let Some(doc) = fs
+            .read_to_string(root.join(wf))
             .ok()
             .and_then(|s| parse_yaml(&s))
         else {
@@ -147,7 +148,7 @@ pub fn lint_paths(set: &TaskSet) -> Vec<PathsFinding> {
                 if let Some(r) = rel(root, p)
                     && !r.is_empty()
                     && !r.starts_with(".github/")
-                    && fsx::is_file(p)
+                    && fs.is_file(p)
                 {
                     files.insert(r);
                 }

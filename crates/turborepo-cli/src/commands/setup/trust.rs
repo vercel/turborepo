@@ -493,21 +493,52 @@ impl TrustStore {
         plan: &turborepo_setup::activation::ActivationPlan,
         host_tools: &HostTools,
     ) -> Result<Option<Activation>, super::authorization::Error> {
-        let Some(record) = self.load()? else {
+        let Some(record) =
+            self.load().map_err(
+                |source| crate::commands::setup::authorization::Error::State {
+                    operation: "authorize_with_host",
+                    source,
+                },
+            )?
+        else {
             return Ok(None);
         };
-        let lock = read(&self.root.join("turbo.lock"), false)?;
+        let lock = read(&self.root.join("turbo.lock"), false).map_err(|source| {
+            crate::commands::setup::authorization::Error::State {
+                operation: "authorize_with_host",
+                source,
+            }
+        })?;
         if !record.resolves(lock.as_deref())
             || &record.env != plan.selection().key()
             || record.host_tools != *host_tools.as_map()
-            || !self.same_directory(&record)?
+            || !self.same_directory(&record).map_err(|source| {
+                crate::commands::setup::authorization::Error::State {
+                    operation: "authorize_with_host",
+                    source,
+                }
+            })?
         {
             return Ok(None);
         }
         let activation = self.store.activate(&self.root, &record.env)?;
         // Nothing changed underneath the check.
-        if read(&self.root.join("turbo.lock"), false)? != lock
-            || self.load()?.as_ref() != Some(&record)
+        if read(&self.root.join("turbo.lock"), false).map_err(|source| {
+            crate::commands::setup::authorization::Error::State {
+                operation: "authorize_with_host",
+                source,
+            }
+        })? != lock
+            || self
+                .load()
+                .map_err(
+                    |source| crate::commands::setup::authorization::Error::State {
+                        operation: "authorize_with_host",
+                        source,
+                    },
+                )?
+                .as_ref()
+                != Some(&record)
         {
             return Ok(None);
         }

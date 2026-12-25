@@ -315,7 +315,10 @@ impl Installed {
     }
     fn current(&self) -> Result<Option<Current>, turborepo_tool_install::Error> {
         let installed = super::recorded_installation_for_tests(&self.root, self.store.root())
-            .map_err(|e| turborepo_tool_install::Error::Io(std::io::Error::other(e)))?;
+            .map_err(|e| turborepo_tool_install::Error::Io {
+                operation: "current",
+                source: std::io::Error::other(e),
+            })?;
         Ok(installed.map(|installed| Current {
             tools: installed.tools,
             bin: installed.bin,

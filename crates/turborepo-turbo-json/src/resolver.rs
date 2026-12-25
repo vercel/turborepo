@@ -7,8 +7,8 @@ use std::{
 
 use miette::{Diagnostic, NamedSource, SourceSpan};
 use thiserror::Error;
-use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
+use turborepo_spanned::Spanned;
 use turborepo_task_id::{TaskId, TaskName};
 
 use crate::{

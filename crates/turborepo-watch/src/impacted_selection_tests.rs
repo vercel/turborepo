@@ -105,8 +105,9 @@ async fn mixed_toolchain_watch_selects_impacted_tasks_and_partial_reruns_without
         .with_package_json_loader(move |path: &turbopath::AbsoluteSystemPath| {
             (path == web_manifest.as_ref())
                 .then(|| PackageJson::from_value(json!({"name": "web"})).unwrap())
-                .ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "unknown manifest").into()
+                .ok_or_else(|| turborepo_repository::package_json::Error::Io {
+                    operation: "manifest_loader",
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "unknown manifest"),
                 })
         });
     for (toolchain, package, manifest) in [

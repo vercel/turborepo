@@ -2178,7 +2178,7 @@ mod test {
     };
 
     use turbopath::AnchoredSystemPath;
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
 
     use super::*;
     use crate::{
@@ -2218,10 +2218,16 @@ mod test {
         let graph = PackageGraph::builder(root, PackageJson::default())
             .with_package_discovery(response.clone())
             .with_package_json_loader(move |path: &AbsoluteSystemPath| {
-                manifests.get(path).cloned().ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing fixture manifest")
-                        .into()
-                })
+                manifests
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| crate::package_json::Error::Io {
+                        operation: "manifest_loader",
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "missing fixture manifest",
+                        ),
+                    })
             })
             .without_external_dependencies()
             .build()
@@ -2245,10 +2251,13 @@ mod test {
         let error = PackageGraph::builder(root, PackageJson::default())
             .with_package_discovery(response)
             .with_package_json_loader(|_path: &AbsoluteSystemPath| {
-                Err(
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing fixture manifest")
-                        .into(),
-                )
+                Err(crate::package_json::Error::Io {
+                    operation: "manifest_loader",
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "missing fixture manifest",
+                    ),
+                })
             })
             .without_external_dependencies()
             .build()
@@ -2256,7 +2265,7 @@ mod test {
             .unwrap_err();
         assert!(matches!(
             error,
-            Error::PackageJson(crate::package_json::Error::Io(ref io))
+            Error::PackageJson(crate::package_json::Error::Io { source: ref io, .. })
                 if io.kind() == std::io::ErrorKind::NotFound
         ));
     }

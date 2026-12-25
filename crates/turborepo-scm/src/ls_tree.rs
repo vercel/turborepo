@@ -42,7 +42,12 @@ impl GitRepo {
             .args(["ls-tree", "-r", "-z", "HEAD"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|source| crate::Error::Io {
+                operation: "git_ls_tree",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let stdout = git
             .stdout
@@ -69,7 +74,12 @@ impl GitRepo {
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?;
+            .spawn()
+            .map_err(|source| crate::Error::Io {
+                operation: "git_ls_files",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
 
         let stdout = git
             .stdout
@@ -89,7 +99,15 @@ impl GitRepo {
 fn read_ls_tree<R: Read>(reader: R, hashes: &mut GitHashes) -> Result<(), Error> {
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut buffer = Vec::new();
-    while reader.read_until(b'\0', &mut buffer)? != 0 {
+    while reader
+        .read_until(b'\0', &mut buffer)
+        .map_err(|source| crate::Error::Io {
+            operation: "read_ls_tree",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
+        != 0
+    {
         let entry = parse_ls_tree(&buffer)?;
         let hash = std::str::from_utf8(entry.hash)
             .map_err(|e| Error::git_error(format!("invalid utf8 in ls-tree hash: {e}")))?;
@@ -106,7 +124,15 @@ fn read_null_terminated_paths_with_unsupported<R: Read>(
 ) -> Result<(), Error> {
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut buffer = Vec::new();
-    while reader.read_until(b'\0', &mut buffer)? != 0 {
+    while reader
+        .read_until(b'\0', &mut buffer)
+        .map_err(|source| crate::Error::Io {
+            operation: "read_null_terminated_paths_with_unsupported",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
+        != 0
+    {
         // Trim trailing null
         if buffer.last() == Some(&b'\0') {
             buffer.pop();

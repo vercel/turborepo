@@ -211,10 +211,11 @@ mod tests {
                  https://vercel.com/docs/accounts/team-members-and-roles/access-roles/team-level-roles?resource=Remote+Cache+Artifact",
             ),
             (
-                CacheError::from(fs::Error::IO(
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
-                    Backtrace::capture(),
-                )),
+                CacheError::from(fs::Error::IO {
+                    operation: "display_error",
+                    source: std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+                    backtrace: Backtrace::capture(),
+                }),
                 "IO error: missing",
             ),
             (

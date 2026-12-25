@@ -35,6 +35,8 @@
 
 use std::path::Path;
 
+use turborepo_trace_core::Fsx;
+
 use crate::{
     registry::{RecognizeCx, strip_wrappers},
     shell,
@@ -98,8 +100,8 @@ enum ScriptBody {
     Opaque,
 }
 
-fn script_body(dir: &Path, name: &str) -> ScriptBody {
-    let Some(manifest) = read_json(&dir.join("package.json")) else {
+fn script_body(fs: &Fsx, dir: &Path, name: &str) -> ScriptBody {
+    let Some(manifest) = read_json(fs, &dir.join("package.json")) else {
         return ScriptBody::Absent;
     };
     let Some(scripts) = manifest.get("scripts").and_then(|s| s.as_object()) else {
@@ -121,7 +123,7 @@ fn script_formats_in_place_at(dir: &Path, name: &str, cx: &RecognizeCx<'_>, dept
     if !hooks_format_only(dir, name, cx, depth) {
         return false;
     }
-    match script_body(dir, name) {
+    match script_body(cx.fs, dir, name) {
         ScriptBody::Text(text) => format_only_at(&text, dir, cx, depth),
         _ => false,
     }
@@ -133,7 +135,7 @@ fn script_formats_in_place_at(dir: &Path, name: &str, cx: &RecognizeCx<'_>, dept
 fn hooks_format_only(dir: &Path, name: &str, cx: &RecognizeCx<'_>, depth: usize) -> bool {
     for prefix in ["pre", "post"] {
         let hook = format!("{prefix}{name}");
-        match script_body(dir, &hook) {
+        match script_body(cx.fs, dir, &hook) {
             ScriptBody::Absent => {}
             ScriptBody::Opaque => return false,
             ScriptBody::Text(text) if !format_only_at(&text, dir, cx, depth) => return false,
@@ -147,7 +149,10 @@ fn format_only_at(line: &str, dir: &Path, cx: &RecognizeCx<'_>, depth: usize) ->
     if depth > MAX_DEPTH {
         return false;
     }
-    let parsed = shell::parse(line, dir, cx.env);
+    let mut parsed = shell::parse(line, dir, cx.env);
+    for c in &mut parsed.commands {
+        c.repo_root = Some(cx.repo_root.to_path_buf());
+    }
     if !parsed.uncertainties.is_empty() || parsed.commands.is_empty() {
         return false;
     }
@@ -158,7 +163,7 @@ fn format_only_at(line: &str, dir: &Path, cx: &RecognizeCx<'_>, depth: usize) ->
         // The script of the same package that a package-manager command runs, before
         // wrappers are stripped (`pnpm fmt:all` is not a wrapper around a program).
         if let Some(name) = local_script(c)
-            && !matches!(script_body(dir, name), ScriptBody::Absent)
+            && !matches!(script_body(cx.fs, dir, name), ScriptBody::Absent)
         {
             return !c.args().any(is_check_flag)
                 && script_formats_in_place_at(dir, name, cx, depth + 1);
@@ -190,8 +195,8 @@ fn local_script(cmd: &Command) -> Option<&str> {
 }
 
 /// The command line of script `name` in the package at `dir`.
-pub fn script_text(dir: &Path, name: &str) -> Option<String> {
-    match script_body(dir, name) {
+pub fn script_text(fs: &Fsx, dir: &Path, name: &str) -> Option<String> {
+    match script_body(fs, dir, name) {
         ScriptBody::Text(s) => Some(s),
         _ => None,
     }
@@ -208,7 +213,6 @@ pub fn drop_in_place_deps(spec: &mut TaskSpec) {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_core::Fsx;
 
     use super::*;
     use crate::{registry::Budget, shell::Env};
@@ -227,7 +231,7 @@ mod tests {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         format_only(line, root, &cx)
     }
@@ -306,7 +310,7 @@ mod tests {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         assert!(script_formats_in_place(&root, "fmt", &cx));
         assert!(script_formats_in_place(&root, "wrap", &cx));

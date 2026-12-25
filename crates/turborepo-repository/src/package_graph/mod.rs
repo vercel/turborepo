@@ -256,7 +256,7 @@ pub enum PackageGraphNodeKind {
 #[derive(Debug, Clone, Copy)]
 pub struct PackageGraphNodeView<'a> {
     kind: PackageGraphNodeKind,
-    name_source: Option<&'a turborepo_errors::Spanned<()>>,
+    name_source: Option<&'a turborepo_spanned::Spanned<()>>,
     directory: Option<&'a AnchoredSystemPath>,
     definition_path: Option<&'a AnchoredSystemPath>,
     toolchain: Option<&'a crate::toolchain::ToolchainId>,
@@ -418,7 +418,7 @@ impl<'a> PackageGraphNodeView<'a> {
         self.kind
     }
 
-    pub fn name_source(&self) -> Option<&'a turborepo_errors::Spanned<()>> {
+    pub fn name_source(&self) -> Option<&'a turborepo_spanned::Spanned<()>> {
         self.name_source
     }
 
@@ -2241,7 +2241,7 @@ mod test {
 
     use serde_json::json;
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
 
     use super::*;
     use crate::{

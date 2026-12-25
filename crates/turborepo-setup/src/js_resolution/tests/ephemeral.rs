@@ -51,13 +51,22 @@ fn populate(tool: &InstalledTool, tree: &Path) -> Result<(), turborepo_tool_inst
             std::os::unix::fs::symlink(
                 format!("../lib/node_modules/npm/bin/{name}-cli.js"),
                 tree.join(format!("bin/{name}")),
-            )?;
+            )
+            .map_err(|source| turborepo_tool_install::Error::Io {
+                operation: "populate",
+                source,
+            })?;
         }
-        fs::write(package.join("package.json"), json!({"name":"npm","version":"11.6.1","bin":{"npm":"bin/npm-cli.js","npx":"bin/npx-cli.js"}}).to_string())?;
+        fs::write(package.join("package.json"), json!({"name":"npm","version":"11.6.1","bin":{"npm":"bin/npm-cli.js","npx":"bin/npx-cli.js"}}).to_string()).map_err(|source| turborepo_tool_install::Error::Io { operation: "populate", source })?;
     } else if tool.id == "pnpm" {
-        fs::write(tree.join("package.json"), json!({"name":"pnpm","version":tool.version,"bin":{"pnpm":"bin/pnpm.cjs","pnpx":"bin/pnpx.cjs"}}).to_string())?;
+        fs::write(tree.join("package.json"), json!({"name":"pnpm","version":tool.version,"bin":{"pnpm":"bin/pnpm.cjs","pnpx":"bin/pnpx.cjs"}}).to_string()).map_err(|source| turborepo_tool_install::Error::Io { operation: "populate", source })?;
     }
-    fs::write(tree.join("resource"), b"adjacent resource")?;
+    fs::write(tree.join("resource"), b"adjacent resource").map_err(|source| {
+        turborepo_tool_install::Error::Io {
+            operation: "populate",
+            source,
+        }
+    })?;
     Ok(())
 }
 fn assert_installed(store: &TestStore, root: &Path) {
@@ -85,7 +94,11 @@ fn publish(
     let outcome = store
         .reconcile(next.desired(), |tool, tree| {
             populate(tool, tree)?;
-            Ok(next.verify(tool, tree)?)
+            next.verify(tool, tree)
+                .map_err(|source| turborepo_tool_install::Error::Io {
+                    operation: "publish",
+                    source,
+                })
         })
         .unwrap();
     *record = Some(next.selection_bytes().to_vec());

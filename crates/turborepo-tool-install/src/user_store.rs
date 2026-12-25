@@ -69,7 +69,10 @@ impl UserStore {
         if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
             return Err(unsafe_store());
         }
-        let repo = fs::canonicalize(repo)?;
+        let repo = fs::canonicalize(repo).map_err(|source| crate::Error::Io {
+            operation: "open",
+            source,
+        })?;
         // Resolve the existing ancestor, so the containment check runs before
         // anything is created. A dangling link is never a new component.
         let mut existing = path;
@@ -78,7 +81,10 @@ impl UserStore {
             missing.push(existing.file_name().ok_or_else(unsafe_store)?.to_owned());
             existing = existing.parent().ok_or_else(unsafe_store)?;
         }
-        let base = fs::canonicalize(existing)?;
+        let base = fs::canonicalize(existing).map_err(|source| crate::Error::Io {
+            operation: "open",
+            source,
+        })?;
         let mut root = base.clone();
         root.extend(missing.iter().rev());
         if root.starts_with(&repo) || repo.starts_with(&root) {
@@ -97,7 +103,11 @@ impl UserStore {
             Err(Error::UnsafePath) => return Err(unsafe_store()),
             result => result?,
         }
-        if fs::canonicalize(path)? != root {
+        if fs::canonicalize(path).map_err(|source| crate::Error::Io {
+            operation: "open",
+            source,
+        })? != root
+        {
             return Err(unsafe_store());
         }
         // Environments embed absolute store paths in `.cmd` forwarders, which
@@ -170,7 +180,10 @@ fn data_dir() -> Option<PathBuf> {
 
 fn create_private(path: &Path) -> Result<(), Error> {
     match create_private_directory(path) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e.into()),
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(crate::Error::Io {
+            operation: "create_private",
+            source: e,
+        }),
         _ => Ok(()),
     }
 }

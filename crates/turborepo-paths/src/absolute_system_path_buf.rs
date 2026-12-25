@@ -103,7 +103,12 @@ impl AbsoluteSystemPathBuf {
     }
 
     pub fn cwd() -> Result<Self, PathError> {
-        Ok(Self(Utf8PathBuf::try_from(std::env::current_dir()?)?))
+        Ok(Self(Utf8PathBuf::try_from(
+            std::env::current_dir().map_err(|source| crate::PathError::IO {
+                operation: "cwd",
+                source,
+            })?,
+        )?))
     }
 
     /// Anchors `path` at `self`.
@@ -179,15 +184,29 @@ impl AbsoluteSystemPathBuf {
     }
 
     pub fn set_readonly(&self) -> Result<(), PathError> {
-        let metadata = fs::symlink_metadata(self)?;
+        let metadata = fs::symlink_metadata(self).map_err(|source| crate::PathError::IO {
+            operation: "set_readonly",
+            source,
+        })?;
         let mut perms = metadata.permissions();
         perms.set_readonly(true);
-        fs::set_permissions(self.0.as_path(), perms)?;
+        fs::set_permissions(self.0.as_path(), perms).map_err(|source| crate::PathError::IO {
+            operation: "set_readonly",
+            source,
+        })?;
         Ok(())
     }
 
     pub fn is_readonly(&self) -> Result<bool, PathError> {
-        Ok(self.0.symlink_metadata()?.permissions().readonly())
+        Ok(self
+            .0
+            .symlink_metadata()
+            .map_err(|source| crate::PathError::IO {
+                operation: "is_readonly",
+                source,
+            })?
+            .permissions()
+            .readonly())
     }
 
     pub fn as_str(&self) -> &str {

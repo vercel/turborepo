@@ -9,11 +9,11 @@ use serde::Deserialize;
 use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPathBuf, PathRelation};
 use turborepo_cache::AsyncCache;
-use turborepo_errors::Spanned;
 use turborepo_gitignore::ensure_turbo_is_gitignored;
 use turborepo_repository::native_tasks::ScopeNativeTasks;
 use turborepo_run_cache::ConfigCache;
 use turborepo_scm::{LazyGitState, SCM};
+use turborepo_spanned::Spanned;
 use turborepo_task_executor::TaskAccessProvider;
 use turborepo_task_id::TaskName;
 use turborepo_turbo_json::{Pipeline, RawTaskDefinition, RawTurboJson, TASK_ACCESS_CONFIG_PATH};
@@ -31,8 +31,12 @@ const TURBO_CONFIG_FILE: &str = "turbo.json";
 pub enum ToFileError {
     #[error("Unable to serialize traced config: {0}")]
     Serialize(#[from] serde_json::Error),
-    #[error("Unable to write traced config: {0}")]
-    IO(#[from] std::io::Error),
+    #[error("Unable to write traced config: {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Unable to cache traced config: {0}")]
     Cache(#[from] turborepo_cache::CacheError),
 }
@@ -369,9 +373,18 @@ impl TaskAccess {
                 // convert the traced_config to json and write the file to disk
                 let traced_config_json = serde_json::to_string_pretty(&traced_config)?;
                 let file_path = self.repo_root.join_components(&TASK_ACCESS_CONFIG_PATH);
-                let mut file = File::create(file_path)?;
-                write!(file, "{traced_config_json}")?;
-                file.flush()?;
+                let mut file = File::create(file_path).map_err(|source| ToFileError::IO {
+                    operation: "to_file",
+                    source,
+                })?;
+                write!(file, "{traced_config_json}").map_err(|source| ToFileError::IO {
+                    operation: "to_file",
+                    source,
+                })?;
+                file.flush().map_err(|source| ToFileError::IO {
+                    operation: "to_file",
+                    source,
+                })?;
                 config_cache.save().await?;
             }
         }
@@ -403,8 +416,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use tempfile::tempdir;
-    use turborepo_errors::Spanned;
     use turborepo_repository::native_tasks::{ScopeNativeTasks, observation_from_scripts};
+    use turborepo_spanned::Spanned;
 
     use super::*;
 

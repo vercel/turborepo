@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::{Args, add_glob, find_up, opt, positionals},
@@ -173,7 +173,7 @@ pub fn node_like(
             }
             "-r" | "--require" | "--import" | "--loader" | "--experimental-loader" => {
                 if let Some(v) = value {
-                    module_entry(cmd, v, out);
+                    module_entry(cx.fs, cmd, v, out);
                 }
             }
             "--env-file" | "--env-file-if-exists" => {
@@ -192,7 +192,7 @@ pub fn node_like(
     if matches!(
         prog.as_str(),
         "ts-node" | "ts-node-esm" | "ts-node-dev" | "tsnd" | "tsx"
-    ) && let Some(t) = find_up(&cmd.cwd, "tsconfig.json", Some(cx.repo_root))
+    ) && let Some(t) = find_up(cx.fs, &cmd.cwd, "tsconfig.json", Some(cx.repo_root))
     {
         out.config(t);
     }
@@ -204,12 +204,14 @@ pub fn node_like(
             .collect();
         if rest.is_empty() {
             add_glob(
+                cx.fs,
                 &cmd.cwd,
                 "**/{test,test-*,*.test,*-test,*_test}.{js,mjs,cjs,ts,mts,cts}",
                 "node --test default pattern",
                 out,
             );
             add_glob(
+                cx.fs,
                 &cmd.cwd,
                 "**/test/**/*.{js,mjs,cjs,ts,mts,cts}",
                 "node --test default pattern",
@@ -218,7 +220,7 @@ pub fn node_like(
         }
         for r in rest {
             if !r.starts_with('-') {
-                entry_or_glob(cmd, r, out);
+                entry_or_glob(cx.fs, cmd, r, out);
             }
         }
         return result;
@@ -240,11 +242,11 @@ pub fn node_like(
         cx.whole_package(out, "computed script");
         return Recognition::Partial;
     }
-    let p = crate::recognizers::util::resolve_js_file(&cmd.cwd, script);
+    let p = crate::recognizers::util::resolve_js_file(cx.fs, &cmd.cwd, script);
     out.entry(p, EntryLang::Js);
     // Arguments of the script that name files: inputs (a generator's schema
     // argument).
-    crate::recognizers::util::add_existing_files(cmd, &words[i..], out);
+    crate::recognizers::util::add_existing_files(cx.fs, cmd, &words[i..], out);
     result
 }
 
@@ -267,10 +269,10 @@ pub fn npm_package_of(bin: &str) -> &str {
 
 /// `-r x` / `--import x`: a local file is an entry, a package is a toolchain
 /// package.
-fn module_entry(cmd: &Command, v: &str, out: &mut TaskSpec) {
+fn module_entry(fs: &Fsx, cmd: &Command, v: &str, out: &mut TaskSpec) {
     if v.starts_with('.') || v.starts_with('/') {
         out.entry(
-            crate::recognizers::util::resolve_js_file(&cmd.cwd, v),
+            crate::recognizers::util::resolve_js_file(fs, &cmd.cwd, v),
             EntryLang::Js,
         );
     } else {
@@ -290,12 +292,12 @@ pub fn package_name(spec: &str) -> &str {
     cut.map_or(spec, |i| &spec[..i])
 }
 
-fn entry_or_glob(cmd: &Command, a: &str, out: &mut TaskSpec) {
+fn entry_or_glob(fs: &Fsx, cmd: &Command, a: &str, out: &mut TaskSpec) {
     if crate::glob::is_glob(a) {
-        add_glob(&cmd.cwd, a, "test files", out);
+        add_glob(fs, &cmd.cwd, a, "test files", out);
     } else {
         let p = cmd.path(a);
-        if fsx::is_dir(&p) {
+        if fs.is_dir(&p) {
             out.membership(p, "**", "test files");
         } else {
             out.entry(p.clone(), EntryLang::of(&p));
@@ -316,7 +318,7 @@ impl Recognizer for Deno {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("system", "deno");
         for n in ["deno.json", "deno.jsonc"] {
-            if let Some(p) = find_up(&cmd.cwd, n, Some(cx.repo_root)) {
+            if let Some(p) = find_up(cx.fs, &cmd.cwd, n, Some(cx.repo_root)) {
                 out.config(p);
             }
         }
@@ -377,7 +379,7 @@ impl Recognizer for Deno {
                     );
                 }
                 for p in pos {
-                    entry_or_glob(cmd, p, out);
+                    entry_or_glob(cx.fs, cmd, p, out);
                 }
                 Recognition::Full
             }
@@ -463,7 +465,7 @@ impl Recognizer for Python {
                 f => {
                     let p = cmd.path(f);
                     out.entry(p, EntryLang::Python);
-                    crate::recognizers::util::add_existing_files(cmd, &words[i..], out);
+                    crate::recognizers::util::add_existing_files(cx.fs, cmd, &words[i..], out);
                     return Recognition::Full;
                 }
             }
@@ -485,7 +487,7 @@ fn python_module(
     // Delegate known tool modules to their recognizers: `python -m pytest`.
     let mut as_cmd = rest.clone();
     as_cmd.argv.insert(0, crate::spec::Word::lit(m));
-    if let Some(r) = crate::registry::registry().find(&as_cmd)
+    if let Some(r) = crate::registry::registry().find_with(cx.fs, &as_cmd)
         && r.id() != "python"
     {
         return r.recognize(&as_cmd, cx, out);
@@ -493,7 +495,7 @@ fn python_module(
     let rel = m.replace('.', "/");
     for cand in [format!("{rel}.py"), format!("{rel}/__main__.py")] {
         let p = cmd.path(&cand);
-        if fsx::is_file(&p) {
+        if cx.fs.is_file(&p) {
             out.entry(p, EntryLang::Python);
             return Recognition::Full;
         }
@@ -501,7 +503,7 @@ fn python_module(
     // Also look under src/ layouts.
     for cand in [format!("src/{rel}.py"), format!("src/{rel}/__main__.py")] {
         let p = cx.package_root.join(&cand);
-        if fsx::is_file(&p) {
+        if cx.fs.is_file(&p) {
             out.entry(p, EntryLang::Python);
             return Recognition::Full;
         }
@@ -534,7 +536,7 @@ impl Recognizer for GoRun {
     fn programs(&self) -> &'static [&'static str] {
         &["go"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         cmd.program_name() == Some("go")
             && matches!(
                 cmd.args().next(),
@@ -557,7 +559,7 @@ impl Recognizer for GoRun {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("system", "go");
         let sub = cmd.args().next().unwrap_or("");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         match sub {
             "run" | "build" | "install" | "vet" | "fmt" | "list" => {
                 let args = Args::new(
@@ -605,13 +607,13 @@ impl Recognizer for GoRun {
 }
 
 /// `go.mod`, `go.sum`, `go.work` above `dir`.
-pub fn go_module_configs(dir: &Path, repo_root: &Path, out: &mut TaskSpec) {
-    if let Some(m) = find_up(dir, "go.mod", Some(repo_root)) {
+pub fn go_module_configs(fs: &Fsx, dir: &Path, repo_root: &Path, out: &mut TaskSpec) {
+    if let Some(m) = find_up(fs, dir, "go.mod", Some(repo_root)) {
         let d = m.parent().unwrap_or(dir).to_path_buf();
         out.config(m);
         out.config(d.join("go.sum"));
     }
-    if let Some(w) = find_up(dir, "go.work", Some(repo_root)) {
+    if let Some(w) = find_up(fs, dir, "go.work", Some(repo_root)) {
         out.config(w);
     }
 }
@@ -649,8 +651,6 @@ pub fn go_package_arg(base: &Path, p: &str, out: &mut TaskSpec) -> bool {
 mod tests {
     use std::path::Path;
 
-    use turborepo_trace_core::Fsx;
-
     use super::*;
     use crate::{
         registry::Budget,
@@ -675,7 +675,7 @@ mod tests {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         for opt in NODE_VALUE_OPTS {
             let line = format!("node --test {opt}");

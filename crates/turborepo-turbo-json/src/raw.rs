@@ -10,8 +10,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
-use turborepo_errors::{Spanned, WithMetadata};
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
+use turborepo_spanned::{Spanned, WithMetadata};
 use turborepo_task_id::TaskName;
 use turborepo_types::{EnvMode, ExperimentalCIConfig, OutputLogsMode, UIMode};
 use turborepo_unescape::UnescapedString;
@@ -1382,7 +1382,13 @@ impl RawTurboJson {
         path: &AbsoluteSystemPath,
         is_root: impl FnOnce() -> bool,
     ) -> Result<Option<RawTurboJson>, Error> {
-        let Some(contents) = path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)? else {
+        let Some(contents) = path
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| Error::Io {
+                operation: "read_with_root_check",
+                source,
+            })?
+        else {
             return Ok(None);
         };
 
@@ -1479,7 +1485,13 @@ impl RootConfig {
         repo_root: &AbsoluteSystemPath,
         path: &AbsoluteSystemPath,
     ) -> Result<Option<RootConfig>, Error> {
-        let Some(contents) = path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)? else {
+        let Some(contents) = path
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| Error::Io {
+                operation: "read",
+                source,
+            })?
+        else {
             return Ok(None);
         };
         Self::load(repo_root, path, &contents).map(Some)

@@ -27,20 +27,46 @@ fn tool(id: &str) -> Tool {
 fn write_script(path: &Path, script: &str) -> Result<(), Error> {
     let stub = tempfile::Builder::new()
         .prefix("tool")
-        .tempfile_in(path.parent().unwrap())?
+        .tempfile_in(path.parent().unwrap())
+        .map_err(|source| crate::Error::Io {
+            operation: "write_script",
+            source,
+        })?
         .into_temp_path();
-    fs::write(&stub, script)?;
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
-    stub.persist(path).map_err(|error| error.error)?;
+    fs::write(&stub, script).map_err(|source| crate::Error::Io {
+        operation: "write_script",
+        source,
+    })?;
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).map_err(|source| {
+        crate::Error::Io {
+            operation: "write_script",
+            source,
+        }
+    })?;
+    stub.persist(path)
+        .map_err(|error| error.error)
+        .map_err(|source| crate::Error::Io {
+            operation: "write_script",
+            source,
+        })?;
     Ok(())
 }
 
 fn populate(tool: &Tool, root: &Path) -> Result<(), Error> {
-    fs::create_dir(root.join("bin"))?;
+    fs::create_dir(root.join("bin")).map_err(|source| crate::Error::Io {
+        operation: "populate",
+        source,
+    })?;
     let script = "#!/bin/sh\necho \"$GOTOOLCHAIN|$CARGO_HOME|$*\"\n";
     write_script(&root.join("bin/tool"), script)?;
-    fs::write(root.join("resource"), &tool.id)?;
-    symlink("tool", root.join("bin/alias"))?;
+    fs::write(root.join("resource"), &tool.id).map_err(|source| crate::Error::Io {
+        operation: "populate",
+        source,
+    })?;
+    symlink("tool", root.join("bin/alias")).map_err(|source| crate::Error::Io {
+        operation: "populate",
+        source,
+    })?;
     Ok(())
 }
 

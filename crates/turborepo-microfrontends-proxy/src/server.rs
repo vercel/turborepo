@@ -114,7 +114,10 @@ impl ProxyServer {
 
     #[doc(hidden)]
     pub async fn run_with_listener(self, listener: TcpListener) -> Result<(), ProxyError> {
-        let addr = listener.local_addr()?;
+        let addr = listener.local_addr().map_err(|source| ProxyError::Io {
+            operation: "run_with_listener",
+            source,
+        })?;
 
         info!(
             "Turborepo microfrontends proxy listening on http://{}",
@@ -149,7 +152,8 @@ impl ProxyServer {
                     return Ok(());
                 }
                 result = listener.accept() => {
-                    let (stream, remote_addr) = result?;
+                    let (stream, remote_addr) = result
+                        .map_err(|source| ProxyError::Io { operation: "run_with_listener", source })?;
                     let io = TokioIo::new(stream);
 
                     let router = self.router.clone();

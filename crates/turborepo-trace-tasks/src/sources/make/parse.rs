@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{DirCache, Fsx, UncertaintyKind, fsx};
 
 use super::eval::{
     Exp, Glob, Issue, Origin, Var, Vars, find_top, has_unknown, pattern_match, subst_stem, words,
@@ -89,6 +89,8 @@ pub struct TargetVar {
 /// A parsed makefile.
 #[derive(Clone, Debug, Default)]
 pub struct Db {
+    /// File access.
+    pub fs: Fsx,
     /// The top makefile.
     pub path: PathBuf,
     /// Its directory (make's working directory).
@@ -124,7 +126,7 @@ impl Db {
     /// The default goal: `.DEFAULT_GOAL` if set, else the first target.
     pub fn default_goal(&self) -> Option<String> {
         if let Some(v) = self.vars.get(".DEFAULT_GOAL") {
-            let mut e = Exp::new(&self.vars, &self.dir);
+            let mut e = Exp::new(&self.fs, &self.vars, &self.dir);
             let g = e.expand(&v.value);
             if let Some(w) = words(&g).next()
                 && !has_unknown(w)
@@ -195,9 +197,10 @@ struct Frame {
 }
 
 /// Parses the makefile at `path` (read through `fsx`).
-pub fn parse_file(path: &Path) -> Db {
+pub fn parse_file(fs: &Fsx, path: &Path) -> Db {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut db = Db {
+        fs: fs.clone(),
         path: path.to_path_buf(),
         dir: dir.clone(),
         suffixes: DEFAULT_SUFFIXES.iter().map(|s| s.to_string()).collect(),
@@ -225,6 +228,7 @@ pub fn parse_file(path: &Path) -> Db {
 pub fn parse_str(path: &Path, src: &str) -> Db {
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut db = Db {
+        fs: Fsx::new(std::sync::Arc::new(DirCache::new())),
         path: path.to_path_buf(),
         dir,
         suffixes: DEFAULT_SUFFIXES.iter().map(|s| s.to_string()).collect(),
@@ -310,7 +314,7 @@ impl Parser<'_> {
             self.note_incomplete("make include limit");
             return true;
         }
-        let Ok(bytes) = fsx::read(path) else {
+        let Ok(bytes) = self.db.fs.read(path) else {
             if !top {
                 self.remember_probe(path);
             }
@@ -478,7 +482,7 @@ impl Parser<'_> {
                     self.cur_rules.clear();
                     let (_, w, r) = strip_modifiers(t);
                     let n = if w == "undefine" { r } else { rest };
-                    let mut e = Exp::new(&self.db.vars, &self.db.dir);
+                    let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
                     let n = e.expand(n.trim());
                     self.db.vars.remove(n.trim());
                     continue;
@@ -519,7 +523,7 @@ impl Parser<'_> {
                     self.cur_rules.clear();
                     if mods.iter().any(|m| m == "export" || m == "unexport") {
                         // `export VAR1 VAR2`.
-                        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+                        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
                         let names = e.expand(body);
                         let export = mods.iter().any(|m| m == "export");
                         for n in words(&names) {
@@ -532,7 +536,7 @@ impl Parser<'_> {
                         continue;
                     }
                     // A bare function call (`$(eval …)`, `$(info …)`) or garbage.
-                    let mut e = Exp::new(&self.db.vars, &self.db.dir);
+                    let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
                     let out = e.expand(body);
                     let (issues, globs) =
                         (std::mem::take(&mut e.issues), std::mem::take(&mut e.globs));
@@ -650,7 +654,7 @@ impl Parser<'_> {
         let desc = format!("{word} {}", short(rest.trim()));
         let rest = rest.trim();
         let mut malformed = false;
-        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
         let r = match word {
             "ifdef" | "ifndef" => {
                 let name = e.expand(rest);
@@ -712,7 +716,7 @@ impl Parser<'_> {
     }
 
     fn include_directive(&mut self, word: &str, rest: &str, depth: usize, ctx: &[Issue]) {
-        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
         let names = e.expand(rest);
         let issues = e.issues;
         let mut globs = e.globs;
@@ -734,7 +738,7 @@ impl Parser<'_> {
                 continue;
             }
             let paths: Vec<PathBuf> = if crate::glob::is_glob(&w) {
-                let (found, g, limited) = super::eval::wildcard_word(&self.db.dir, &w);
+                let (found, g, limited) = super::eval::wildcard_word(&self.db.fs, &self.db.dir, &w);
                 if limited {
                     self.note_incomplete("make wildcard walk exceeded its budget");
                 }
@@ -763,7 +767,7 @@ impl Parser<'_> {
         ctx: Vec<Issue>,
         is_define: bool,
     ) {
-        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
         let name = e.expand(name_raw.trim());
         let name = name.trim().to_string();
         let mut issues = e.issues;
@@ -784,7 +788,7 @@ impl Parser<'_> {
         issues.extend(ctx);
         let mut var = match op {
             ":=" | "::=" | ":::=" => {
-                let mut e = Exp::new(&self.db.vars, &self.db.dir);
+                let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
                 let v = e.expand(&value);
                 issues.extend(e.issues);
                 Var {
@@ -811,7 +815,7 @@ impl Parser<'_> {
             }
             "+=" => match self.db.vars.get(&name).cloned() {
                 Some(old) if !old.recursive => {
-                    let mut e = Exp::new(&self.db.vars, &self.db.dir);
+                    let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
                     let v = e.expand(&value);
                     issues.extend(e.issues);
                     let mut globs = old.globs.clone();
@@ -847,7 +851,7 @@ impl Parser<'_> {
             push_issue(&mut var.issues, i);
         }
         if name == ".RECIPEPREFIX" {
-            let mut e = Exp::new(&self.db.vars, &self.db.dir);
+            let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
             let v = e.expand(&var.value);
             self.prefix = v.chars().next().unwrap_or('\t');
         }
@@ -858,7 +862,7 @@ impl Parser<'_> {
         let targets_raw = &line[..colon];
         let rest = &line[colon + if double { 2 } else { 1 }..];
         let mut issues = ctx;
-        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
         let texp = e.expand(targets_raw);
         let mut globs = std::mem::take(&mut e.globs);
         issues.extend(std::mem::take(&mut e.issues));
@@ -908,7 +912,7 @@ impl Parser<'_> {
         };
         // Static pattern rule: `targets: target-pattern: prereq-patterns`.
         let static_split = find_rule_colon(prq_raw);
-        let mut e = Exp::new(&self.db.vars, &self.db.dir);
+        let mut e = Exp::new(&self.db.fs, &self.db.vars, &self.db.dir);
         let (tpat, prq_exp) = match static_split {
             Some(c) => {
                 let tp = e.expand(&prq_raw[..c]);
@@ -944,7 +948,7 @@ impl Parser<'_> {
             }
             // Make expands wildcards in prerequisites (not in pattern prerequisites).
             let expanded: Vec<String> = if crate::glob::is_glob(w) && !w.contains('%') {
-                let (found, g, limited) = super::eval::wildcard_word(&self.db.dir, w);
+                let (found, g, limited) = super::eval::wildcard_word(&self.db.fs, &self.db.dir, w);
                 if limited {
                     push_issue(
                         &mut issues,
@@ -1314,7 +1318,7 @@ mod tests {
     }
 
     fn val(d: &Db, name: &str) -> String {
-        let mut e = Exp::new(&d.vars, &d.dir);
+        let mut e = Exp::new(&d.fs, &d.vars, &d.dir);
         e.var(name)
     }
 

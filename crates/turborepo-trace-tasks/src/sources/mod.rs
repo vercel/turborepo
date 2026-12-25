@@ -50,7 +50,7 @@ use std::{
 
 use serde::Serialize;
 pub use turborepo_trace_core::Fsx;
-use turborepo_trace_core::fsx;
+use turborepo_trace_core::{DirCache, fsx};
 
 use crate::{
     registry::Recognizer,
@@ -130,7 +130,7 @@ impl DiscoveredTask {
 /// leads to nothing has no real path and is a link of the record itself (where
 /// it would lead is what a store compares). Without recording into the caller's
 /// frame: what the way adds is only for the key.
-pub fn with_decided_by(f: impl FnOnce() -> Vec<DiscoveredTask>) -> Vec<DiscoveredTask> {
+pub fn with_decided_by(fs: &Fsx, f: impl FnOnce() -> Vec<DiscoveredTask>) -> Vec<DiscoveredTask> {
     let mut nowhere: Vec<PathBuf> = Vec::new();
     let (mut tasks, log) = fsx::with_log(|| {
         let (tasks, log) = fsx::with_log(f);
@@ -145,10 +145,10 @@ pub fn with_decided_by(f: impl FnOnce() -> Vec<DiscoveredTask>) -> Vec<Discovere
                     }
                     let mut at = Some(p.as_path());
                     while let Some(a) = at {
-                        if fsx::realpath(a).is_some() {
+                        if fs.realpath(a).is_some() {
                             break;
                         }
-                        if fsx::is_link_to_nothing(a) {
+                        if fs.is_link_to_nothing(a) {
                             nowhere.push(a.to_path_buf());
                         }
                         at = a.parent();
@@ -191,6 +191,9 @@ pub struct Workspace {
     /// Cargo task owners when the host has resolved workspace membership.
     #[serde(skip)]
     pub cargo_members: Option<std::collections::BTreeSet<String>>,
+    /// The host's repository configuration model.
+    #[serde(skip)]
+    pub model: turborepo_trace_core::repo::Model,
     /// Lookup tables over [`Workspace::packages`], built on first use.
     #[serde(skip)]
     index: OnceLock<PackageIndex>,
@@ -216,7 +219,17 @@ impl Workspace {
     /// for the root), reading each `package.json` for its name and
     /// dependencies.
     pub fn from_roots<S: AsRef<str>>(root: &Path, rels: impl IntoIterator<Item = S>) -> Workspace {
-        Self::from_roots_inner(root, rels, None)
+        let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
+        Self::from_roots_with_fs(&fs, root, rels)
+    }
+
+    /// [`Workspace::from_roots`] with a caller-provided file-access handle.
+    pub fn from_roots_with_fs<S: AsRef<str>>(
+        fs: &Fsx,
+        root: &Path,
+        rels: impl IntoIterator<Item = S>,
+    ) -> Workspace {
+        Self::from_roots_inner(fs, root, rels, None)
     }
 
     /// [`Workspace::from_roots`] with the manifests (`<dir>/package.json`,
@@ -227,10 +240,12 @@ impl Workspace {
         rels: impl IntoIterator<Item = S>,
         read: &ManifestReader<'_>,
     ) -> Workspace {
-        Self::from_roots_inner(root, rels, Some(read))
+        let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
+        Self::from_roots_inner(&fs, root, rels, Some(read))
     }
 
     fn from_roots_inner<S: AsRef<str>>(
+        fs: &Fsx,
         root: &Path,
         rels: impl IntoIterator<Item = S>,
         read: Option<&ManifestReader<'_>>,
@@ -277,7 +292,7 @@ impl Workspace {
                         .collect()
                 })
             }
-            None => read_manifests(&rels, &dir_of),
+            None => read_manifests(fs, &rels, &dir_of),
         };
         for (r, manifest) in rels.into_iter().zip(manifests) {
             let dir = dir_of(&r);
@@ -319,6 +334,7 @@ impl Workspace {
             root: root.to_path_buf(),
             packages,
             cargo_members: None,
+            model: turborepo_trace_core::repo::Model::default(),
             index: OnceLock::new(),
             membership: OnceLock::new(),
         }
@@ -426,8 +442,8 @@ pub fn norm_rel(s: &str) -> String {
 
 /// Reads and parses a JSON file (through the shared cache); `None` when missing
 /// or invalid.
-pub fn read_json(p: &Path) -> Option<serde_json::Value> {
-    let s = fsx::read(p).ok()?;
+pub fn read_json(fs: &Fsx, p: &Path) -> Option<serde_json::Value> {
+    let s = fs.read(p).ok()?;
     serde_json::from_slice(&s).ok()
 }
 
@@ -604,20 +620,18 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
 /// [`Workspace::from_roots`]); otherwise on this thread through [`read_json`]
 /// (recorded, shared cache).
 fn read_manifests(
+    fs: &Fsx,
     rels: &[String],
     dir_of: &(dyn Fn(&str) -> PathBuf + Sync),
 ) -> Vec<Option<serde_json::Value>> {
-    let unobserved = !turborepo_trace_core::record::is_recording() && {
-        let (a, b) = (fsx::cache(), fsx::cache());
-        !std::sync::Arc::ptr_eq(&a, &b)
-    };
+    let unobserved = !turborepo_trace_core::record::is_recording() && !fs.cache().records();
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(8);
     if !unobserved || rels.len() < 64 || threads < 2 {
         return rels
             .iter()
-            .map(|r| read_json(&dir_of(r).join("package.json")))
+            .map(|r| read_json(fs, &dir_of(r).join("package.json")))
             .collect();
     }
     let chunk = rels.len().div_ceil(threads);
@@ -625,11 +639,12 @@ fn read_manifests(
         let handles: Vec<_> = rels
             .chunks(chunk)
             .map(|c| {
+                let fs = fs.clone();
                 (
                     c.len(),
                     s.spawn(move || {
                         c.iter()
-                            .map(|r| read_json(&dir_of(r).join("package.json")))
+                            .map(|r| read_json(&fs, &dir_of(r).join("package.json")))
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -646,7 +661,7 @@ fn read_manifests(
 mod discovery_walk_tests {
     use std::{fs, os::unix::fs::symlink};
 
-    use super::{Fsx, SourceCx, Workspace};
+    use super::{SourceCx, Workspace};
 
     #[test]
     fn linked_root_still_finds_files_under_an_in_package_link() {
@@ -663,7 +678,7 @@ mod discovery_walk_tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let (files, incomplete) = cx.find_files_capped(4, &|n| n == "marker.txt");
         assert!(
@@ -688,7 +703,7 @@ mod discovery_walk_tests {
         let cx = SourceCx {
             workspace: &ws,
             package: &ws.packages[0],
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let (files, incomplete) = cx.find_files_capped(4, &|name| name == "project.json");
         assert!(!incomplete);
@@ -709,7 +724,7 @@ mod discovery_walk_tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let (files, incomplete) = cx.find_files_capped(4, &|n| n.ends_with(".txt"));
         assert!(!incomplete);
@@ -738,7 +753,7 @@ mod discovery_walk_tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let (files, incomplete) = cx.find_files_capped(4, &|n| n.ends_with(".txt"));
         assert!(incomplete);

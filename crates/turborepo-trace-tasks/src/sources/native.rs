@@ -71,9 +71,9 @@ use std::{
     path::Path,
 };
 
-use turborepo_trace_core::fsx;
+use turborepo_trace_core::Fsx;
 
-use crate::sources::{DiscoveredTask, SourceCx, TaskSource, taskfile::repo_rel, turbo::read_turbo};
+use crate::sources::{DiscoveredTask, SourceCx, TaskSource, taskfile::repo_rel};
 
 /// Task sources of this module.
 pub fn sources() -> Vec<&'static dyn TaskSource> {
@@ -91,39 +91,35 @@ struct Flags {
     go: bool,
 }
 
-fn flags(root: &Path) -> Flags {
-    let Some((_, Some(v))) = read_turbo(root) else {
-        return Flags::default();
-    };
-    let on =
-        |k: &str| v.get("futureFlags").and_then(|f| f.get(k)) == Some(&serde_json::json!(true));
+fn flags(model: &turborepo_trace_core::repo::Model, root: &Path) -> Flags {
+    let flags = model.get().turbo_root(root).future_flags;
     Flags {
-        cargo: on("experimentalCargoWorkspaces"),
-        python: on("experimentalPythonWorkspaces"),
-        go: on("experimentalGoWorkspaces"),
+        cargo: flags.cargo,
+        python: flags.python,
+        go: flags.go,
     }
 }
 
-fn read_toml(p: &Path) -> Option<toml::Table> {
-    toml::from_str(&fsx::read_to_string(p).ok()?).ok()
+fn read_toml(fs: &Fsx, p: &Path) -> Option<toml::Table> {
+    toml::from_str(&fs.read_to_string(p).ok()?).ok()
 }
 
 /// The crate in `dir`, if it is a native package: its name and manifest.
-fn crate_at(root: &Path, dir: &Path) -> Option<(String, toml::Table)> {
-    if !fsx::is_file(&root.join("Cargo.toml")) {
+fn crate_at(fs: &Fsx, root: &Path, dir: &Path) -> Option<(String, toml::Table)> {
+    if !fs.is_file(&root.join("Cargo.toml")) {
         return None;
     }
-    let m = read_toml(&dir.join("Cargo.toml"))?;
+    let m = read_toml(fs, &dir.join("Cargo.toml"))?;
     let name = m.get("package")?.get("name")?.as_str()?.to_owned();
     Some((name, m))
 }
 
 /// The uv project in `dir`, if it is a native package: its name and manifest.
-fn project_at(root: &Path, dir: &Path) -> Option<(String, toml::Table)> {
-    if !fsx::is_file(&root.join("pyproject.toml")) {
+fn project_at(fs: &Fsx, root: &Path, dir: &Path) -> Option<(String, toml::Table)> {
+    if !fs.is_file(&root.join("pyproject.toml")) {
         return None;
     }
-    let m = read_toml(&dir.join("pyproject.toml"))?;
+    let m = read_toml(fs, &dir.join("pyproject.toml"))?;
     let name = m.get("project")?.get("name")?.as_str()?.to_owned();
     Some((name, m))
 }
@@ -179,18 +175,18 @@ fn go_work_members(text: &str) -> std::sync::Arc<std::collections::HashSet<Strin
 }
 
 /// The module in `dir`, if it is a native package: its module path.
-fn module_at(root: &Path, dir: &Path) -> Option<String> {
+fn module_at(fs: &Fsx, root: &Path, dir: &Path) -> Option<String> {
     // A directory without a `go.mod` is no module, whatever the workspace file
     // says: it is not read for it.
-    if !fsx::is_file(&dir.join("go.mod")) {
+    if !fs.is_file(&dir.join("go.mod")) {
         return None;
     }
-    let work = fsx::read_to_string(root.join("go.work")).ok()?;
+    let work = fs.read_to_string(root.join("go.work")).ok()?;
     let rel = repo_rel(root, dir);
     if !go_work_members(&work).contains(&rel) {
         return None;
     }
-    let m = fsx::read_to_string(dir.join("go.mod")).ok()?;
+    let m = fs.read_to_string(dir.join("go.mod")).ok()?;
     m.lines().find_map(|l| {
         let rest = l.trim().strip_prefix("module")?;
         let path = rest.trim().trim_matches('"');
@@ -231,9 +227,9 @@ fn binary_name(import: &str) -> String {
 }
 
 /// The main packages of the module in `dir` (`.` or `./<rel>`), sorted.
-fn main_packages(dir: &Path) -> Vec<String> {
-    fn walk(module: &Path, d: &Path, out: &mut Vec<String>) {
-        let Some(entries) = fsx::read_dir(d) else {
+fn main_packages(fs: &Fsx, dir: &Path) -> Vec<String> {
+    fn walk(fs: &Fsx, module: &Path, d: &Path, out: &mut Vec<String>) {
+        let Some(entries) = fs.read_dir(d) else {
             return;
         };
         let mut main = false;
@@ -242,18 +238,20 @@ fn main_packages(dir: &Path) -> Vec<String> {
             if *is_dir {
                 if name.starts_with(['.', '_'])
                     || matches!(name, "testdata" | "vendor")
-                    || fsx::is_file(&p.join("go.mod"))
+                    || fs.is_file(&p.join("go.mod"))
                     // `./...` does not follow a symbolic link to a directory.
-                    || fsx::is_link(p)
+                    || fs.is_link(p)
                 {
                     continue;
                 }
-                walk(module, p, out);
+                walk(fs, module, p, out);
             } else if !main
                 && name.ends_with(".go")
                 && !name.ends_with("_test.go")
                 && !name.starts_with(['.', '_'])
-                && fsx::read_to_string(p).is_ok_and(|src| package_clause(&src) == Some("main"))
+                && fs
+                    .read_to_string(p)
+                    .is_ok_and(|src| package_clause(&src) == Some("main"))
             {
                 main = true;
             }
@@ -269,7 +267,7 @@ fn main_packages(dir: &Path) -> Vec<String> {
         }
     }
     let mut out = Vec::new();
-    walk(dir, dir, &mut out);
+    walk(fs, dir, dir, &mut out);
     out.sort();
     out
 }
@@ -313,7 +311,7 @@ fn package_clause(src: &str) -> Option<&str> {
 /// The tasks turbo derives for the Go module `module` in `dir`.
 fn go_tasks(cx: &SourceCx<'_>, dir: &Path, module: &str) -> Vec<DiscoveredTask> {
     let manifest = dir.join("go.mod");
-    let mains = main_packages(dir);
+    let mains = main_packages(cx.fs, dir);
     let target = (mains.len() == 1).then(|| mains[0].clone());
     let task = |name: &str, line: String| {
         let mut t = DiscoveredTask::new(cx.script_id(name), name, dir);
@@ -350,18 +348,23 @@ fn go_tasks(cx: &SourceCx<'_>, dir: &Path, module: &str) -> Vec<DiscoveredTask> 
 /// turbo's name of the native package in `dir` (the crate's or the project's
 /// name), when the root `turbo.json` turns its kind on and `dir` has no
 /// `package.json`.
-pub fn package_name(root: &Path, dir: &Path) -> Option<String> {
-    if fsx::is_file(&dir.join("package.json")) {
+pub fn package_name(
+    fs: &Fsx,
+    model: &turborepo_trace_core::repo::Model,
+    root: &Path,
+    dir: &Path,
+) -> Option<String> {
+    if fs.is_file(&dir.join("package.json")) {
         return None;
     }
-    let f = flags(root);
+    let f = flags(model, root);
     f.cargo
-        .then(|| crate_at(root, dir))
+        .then(|| crate_at(fs, root, dir))
         .flatten()
-        .or_else(|| f.python.then(|| project_at(root, dir)).flatten())
+        .or_else(|| f.python.then(|| project_at(fs, root, dir)).flatten())
         .map(|(name, _)| name)
         .or_else(|| {
-            f.go.then(|| module_at(root, dir))
+            f.go.then(|| module_at(fs, root, dir))
                 .flatten()
                 .map(|m| go_package_name(&m))
         })
@@ -369,12 +372,12 @@ pub fn package_name(root: &Path, dir: &Path) -> Option<String> {
 
 /// Whether the crate in `dir` has a binary target (`src/main.rs`, `src/bin/`,
 /// a `[[bin]]` table).
-fn has_binary(dir: &Path, m: &toml::Table) -> bool {
+fn has_binary(fs: &Fsx, dir: &Path, m: &toml::Table) -> bool {
     m.get("bin")
         .and_then(|b| b.as_array())
         .is_some_and(|b| !b.is_empty())
-        || fsx::is_file(&dir.join("src/main.rs"))
-        || fsx::is_dir(&dir.join("src/bin"))
+        || fs.is_file(&dir.join("src/main.rs"))
+        || fs.is_dir(&dir.join("src/bin"))
 }
 
 /// The normalized names of the dependencies a pyproject declares itself: its
@@ -564,22 +567,20 @@ impl TaskSource for Native {
         "native"
     }
 
-    /// None: discovery lists no directory. What it reads (the root
-    /// `turbo.json`, the package's manifest) and the paths it finds missing
-    /// (`src/main.rs`, `src/bin`) are its observations, so a change to them
-    /// discovers the package's tasks again; without the future flags it
-    /// observes nothing beyond the root `turbo.json`, which the
-    /// `turbo.json` source reads too.
+    /// None: discovery lists no directory. What it reads (the package's
+    /// manifest) and the paths it finds missing (`src/main.rs`, `src/bin`) are
+    /// its observations, so a change to them discovers the package's tasks
+    /// again. The root `turbo.json` is observed by the `turbo.json` source.
     fn config_file_names(&self) -> &'static [&'static str] {
         &[]
     }
 
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         let (root, dir) = (&cx.workspace.root, &cx.package.dir);
-        if fsx::is_file(&dir.join("package.json")) && dir != root {
+        if cx.fs.is_file(&dir.join("package.json")) && dir != root {
             return Vec::new();
         }
-        let f = flags(root);
+        let f = flags(&cx.workspace.model, root);
         if !(f.cargo || f.python || f.go) {
             return Vec::new();
         }
@@ -591,7 +592,7 @@ impl TaskSource for Native {
             t.files.push(file.to_path_buf());
             out.push(t);
         };
-        let no_package_json = !fsx::is_file(&dir.join("package.json"));
+        let no_package_json = !cx.fs.is_file(&dir.join("package.json"));
         if f.cargo
             && no_package_json
             && cx
@@ -599,7 +600,7 @@ impl TaskSource for Native {
                 .cargo_members
                 .as_ref()
                 .is_none_or(|members| members.contains(&cx.package.rel))
-            && let Some((name, m)) = crate_at(root, dir)
+            && let Some((name, m)) = crate_at(cx.fs, root, dir)
         {
             let manifest = dir.join("Cargo.toml");
             for (task_name, sub) in [
@@ -621,7 +622,7 @@ impl TaskSource for Native {
                 &manifest,
                 dir,
             );
-            if has_binary(dir, &m) {
+            if has_binary(cx.fs, dir, &m) {
                 for task_name in ["run", "dev"] {
                     task(
                         task_name,
@@ -634,18 +635,18 @@ impl TaskSource for Native {
         }
         if f.go
             && no_package_json
-            && let Some(module) = module_at(root, dir)
+            && let Some(module) = module_at(cx.fs, root, dir)
         {
             // The scan's listings and reads key the tasks and are no input of them.
             let found = turborepo_trace_core::record::pause(|| {
-                super::with_decided_by(|| go_tasks(cx, dir, &module))
+                super::with_decided_by(cx.fs, || go_tasks(cx, dir, &module))
             });
             go = found;
         }
         if f.python {
             let manifest = dir.join("pyproject.toml");
             let pytest = |m: &toml::Table| declared(m).iter().any(|d| d == "pytest");
-            let root_manifest = (dir == root).then(|| read_toml(&manifest)).flatten();
+            let root_manifest = (dir == root).then(|| read_toml(cx.fs, &manifest)).flatten();
             let workspace_root = root_manifest.as_ref().is_some_and(|m| {
                 m.get("tool")
                     .and_then(|t| t.get("uv"))
@@ -664,7 +665,7 @@ impl TaskSource for Native {
                     );
                 }
             } else if no_package_json
-                && let Some((name, m)) = project_at(root, dir)
+                && let Some((name, m)) = project_at(cx.fs, root, dir)
                 && pytest(&m)
             {
                 let name = normalize_project_name(&name);

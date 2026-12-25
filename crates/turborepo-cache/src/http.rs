@@ -40,8 +40,14 @@ use crate::{
 /// archive that arrives in it.
 #[derive(Debug, Error)]
 pub enum Error {
-    #[error("IO error: {0}")]
-    IO(#[from] std::io::Error, #[backtrace] Backtrace),
+    #[error("IO error: {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+        #[backtrace]
+        backtrace: Backtrace,
+    },
     #[error("failed to contact remote cache: {0}")]
     ApiClient(Box<turborepo_api_client::Error>, #[backtrace] Backtrace),
     #[error(
@@ -78,7 +84,7 @@ impl Error {
         match self {
             Error::Connect | Error::Timeout(_) => true,
             Error::ApiClient(err, _) => err.is_outage(),
-            Error::IO(_, _)
+            Error::IO { .. }
             | Error::ArtifactTagMissing(_)
             | Error::InvalidTag(_)
             | Error::Signature(_, _)
@@ -962,7 +968,13 @@ impl HTTPCache {
                 if let Some(tag) = &mut streaming_tag {
                     tag.update(&chunk);
                 }
-                spool.write_all(&chunk)?;
+                spool
+                    .write_all(&chunk)
+                    .map_err(|source| crate::http::Error::IO {
+                        operation: "download",
+                        source,
+                        backtrace: std::backtrace::Backtrace::capture(),
+                    })?;
             }
         }
 
@@ -975,7 +987,13 @@ impl HTTPCache {
                 // The body length was not known up front, so verify from the
                 // spooled bytes now that the total is known.
                 None => {
-                    spool.seek(SeekFrom::Start(0))?;
+                    spool
+                        .seek(SeekFrom::Start(0))
+                        .map_err(|source| crate::http::Error::IO {
+                            operation: "download",
+                            source,
+                            backtrace: std::backtrace::Backtrace::capture(),
+                        })?;
                     signer_verifier.validate_reader(
                         hash.as_bytes(),
                         &mut spool,
@@ -990,8 +1008,18 @@ impl HTTPCache {
             }
         }
 
-        spool.seek(SeekFrom::Start(0))?;
-        let body = ArtifactBody::from_spool(spool)?;
+        spool
+            .seek(SeekFrom::Start(0))
+            .map_err(|source| crate::http::Error::IO {
+                operation: "download",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
+        let body = ArtifactBody::from_spool(spool).map_err(|source| crate::http::Error::IO {
+            operation: "download",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         Ok(Some(DownloadedArtifact {
             duration,
             sha,

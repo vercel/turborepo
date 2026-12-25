@@ -46,13 +46,18 @@ fn tool() -> Tool {
 }
 
 fn populate(root: &Path) -> Result<(), Error> {
-    fs::create_dir(root.join("bin"))?;
+    let io = |source| crate::Error::Io {
+        operation: "populate",
+        source,
+    };
+    fs::create_dir(root.join("bin")).map_err(io)?;
     let system = std::env::var_os("SystemRoot").expect("SystemRoot");
     fs::copy(
         Path::new(&system).join("System32").join("whoami.exe"),
         root.join("bin").join("tool.exe"),
-    )?;
-    fs::write(root.join("resource"), "resource")?;
+    )
+    .map_err(io)?;
+    fs::write(root.join("resource"), "resource").map_err(io)?;
     Ok(())
 }
 
@@ -110,10 +115,14 @@ fn archive_tool() -> Tool {
 fn install(f: &Fixture, tool: Tool) -> PathBuf {
     let selection = Selection::new(vec![tool]).unwrap();
     let stage = |_: &Tool, root: &Path| {
+        let io = |source| crate::Error::Io {
+            operation: "install",
+            source,
+        };
         populate(root)?;
-        fs::write(root.join("bin").join("probe.exe"), IN_PLACE_PROBE)?;
-        fs::write(root.join("bin").join("data.txt"), "data")?;
-        fs::write(root.join("bin").join("helper.cmd"), "@exit /b 0\r\n")?;
+        fs::write(root.join("bin").join("probe.exe"), IN_PLACE_PROBE).map_err(io)?;
+        fs::write(root.join("bin").join("data.txt"), "data").map_err(io)?;
+        fs::write(root.join("bin").join("helper.cmd"), "@exit /b 0\r\n").map_err(io)?;
         Ok(())
     };
     let session = f.store.begin_setup(f.repo.path(), Reuse::Sealed).unwrap();

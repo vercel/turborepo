@@ -22,6 +22,7 @@ use turbopath::{
     RelativeUnixPathBuf,
 };
 
+mod anchored_path;
 pub(crate) mod crlf;
 mod env_local;
 mod file_hash_mode;
@@ -53,6 +54,7 @@ mod symlink_inputs_tests;
 #[cfg(test)]
 mod test_utils;
 
+pub use anchored_path::{GitPath, PackagePath, RepoPath};
 pub use file_hash_mode::FileHashMode;
 pub use git_cli::GitCli;
 pub use git_state::{GitState, LazyGitState};
@@ -75,8 +77,14 @@ pub enum Error {
     GitRequired(AbsoluteSystemPathBuf),
     #[error("Git command failed due to unsupported version. Upgrade to git 2.18 or newer: {0}")]
     GitVersion(String),
-    #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error, #[backtrace] backtrace::Backtrace),
+    #[error("I/O error: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+        #[backtrace]
+        backtrace: backtrace::Backtrace,
+    },
     #[error("I/O error while hashing {path}: {source}")]
     HashFile {
         path: AbsoluteSystemPathBuf,
@@ -158,7 +166,7 @@ impl Error {
     /// many open files) where a fallback to manual hashing would also fail.
     pub fn is_resource_exhaustion(&self) -> bool {
         match self {
-            Error::Io(e, _) => is_os_resource_error(e),
+            Error::Io { source: e, .. } => is_os_resource_error(e),
             Error::HashFile { source, .. } => is_os_resource_error(source),
             Error::Walk(e) => walk_error_is_resource_exhaustion(e),
             _ => false,
@@ -235,7 +243,11 @@ pub(crate) fn wait_for_success<R: Read, T>(
     }
     // TODO: if we've successfully parsed the output, but the command is hanging for
     // some reason, we will currently block forever.
-    let exit_status = child.wait()?;
+    let exit_status = child.wait().map_err(|source| crate::Error::Io {
+        operation: "wait_for_success",
+        source,
+        backtrace: std::backtrace::Backtrace::capture(),
+    })?;
     if exit_status.success() {
         return parse_result;
     }

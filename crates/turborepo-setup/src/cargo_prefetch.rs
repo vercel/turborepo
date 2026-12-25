@@ -38,7 +38,11 @@ pub enum Error {
     #[error("unsafe private CARGO_HOME; remove {0} and rerun turbo setup")]
     UnsafeHome(PathBuf),
     #[error("Cargo dependency setup I/O failed")]
-    Io(#[from] io::Error),
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 /// Creates the repository's private Cargo home if missing: the one
@@ -50,10 +54,19 @@ pub fn cargo_home(home: &Path) -> Result<PathBuf, Error> {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     match builder.create(&home) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => {
+            return Err(crate::cargo_prefetch::Error::Io {
+                operation: "cargo_home",
+                source: e,
+            });
+        }
         _ => {}
     }
-    let metadata = fs::symlink_metadata(&home)?;
+    let metadata =
+        fs::symlink_metadata(&home).map_err(|source| crate::cargo_prefetch::Error::Io {
+            operation: "cargo_home",
+            source,
+        })?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(Error::UnsafeHome(home));
     }
@@ -64,14 +77,27 @@ fn read_lock(root: &Path) -> Result<Option<Vec<u8>>, Error> {
     let path = root.join("Cargo.lock");
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(crate::cargo_prefetch::Error::Io {
+                operation: "read_lock",
+                source: e,
+            });
+        }
         Ok(metadata) if !metadata.is_file() => return Err(Error::MissingLock),
         Ok(_) => {}
     }
     let mut bytes = Vec::new();
-    fs::File::open(path)?
+    fs::File::open(path)
+        .map_err(|source| crate::cargo_prefetch::Error::Io {
+            operation: "read_lock",
+            source,
+        })?
         .take(MAX_LOCK_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .map_err(|source| crate::cargo_prefetch::Error::Io {
+            operation: "read_lock",
+            source,
+        })?;
     Ok(Some(bytes))
 }
 
@@ -118,17 +144,41 @@ pub fn prefetch_to(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = command.spawn()?;
+    let mut child = command
+        .spawn()
+        .map_err(|source| crate::cargo_prefetch::Error::Io {
+            operation: "prefetch_to",
+            source,
+        })?;
     let mut diagnostics = Vec::new();
     if let Some(mut stderr) = child.stderr.take() {
         (&mut stderr)
             .take(MAX_DIAGNOSTIC_BYTES)
-            .read_to_end(&mut diagnostics)?;
+            .read_to_end(&mut diagnostics)
+            .map_err(|source| crate::cargo_prefetch::Error::Io {
+                operation: "prefetch_to",
+                source,
+            })?;
         // Keep draining so a chatty cargo can never block on a full pipe.
-        io::copy(&mut stderr, &mut io::sink())?;
+        io::copy(&mut stderr, &mut io::sink()).map_err(|source| {
+            crate::cargo_prefetch::Error::Io {
+                operation: "prefetch_to",
+                source,
+            }
+        })?;
     }
-    let status = child.wait()?;
-    diagnostics_out.write_all(&diagnostics)?;
+    let status = child
+        .wait()
+        .map_err(|source| crate::cargo_prefetch::Error::Io {
+            operation: "prefetch_to",
+            source,
+        })?;
+    diagnostics_out
+        .write_all(&diagnostics)
+        .map_err(|source| crate::cargo_prefetch::Error::Io {
+            operation: "prefetch_to",
+            source,
+        })?;
     if read_lock(root)?.as_ref() != Some(&before) {
         return Err(Error::LockChanged);
     }

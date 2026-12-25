@@ -29,6 +29,7 @@ fn workspace_diagnostic_report() -> Result<(), String> {
     let report = check_workspace(&workspace_root())?;
     report.evaluate(CheckPolicy {
         enforce_missing_diagnostic_forwarding: true,
+        enforce_bare_io_from: true,
         ..CheckPolicy::report_only()
     })?;
 
@@ -737,6 +738,36 @@ fn evaluate_respects_report_only_and_each_enforcement_flag() -> Result<(), Strin
     };
     assert!(msg.contains("policy_crate::ViolatingEnum::BareIo"));
 
+    Ok(())
+}
+
+#[test]
+fn enforcing_bare_io_accepts_operation_context_wrapper() -> Result<(), String> {
+    let sources = vec![source(
+        "io_crate",
+        "io_crate/src/lib.rs",
+        &[],
+        r#"
+        use thiserror::Error;
+
+        #[derive(Debug, Error)]
+        pub enum OperationError {
+            #[error("failed to read manifest")]
+            Read {
+                operation: &'static str,
+                #[source]
+                source: std::io::Error,
+            },
+        }
+        "#,
+    )];
+
+    let report = check_sources(&sources)?;
+    assert!(report.bare_io_from_variants.is_empty());
+    report.evaluate(CheckPolicy {
+        enforce_bare_io_from: true,
+        ..CheckPolicy::report_only()
+    })?;
     Ok(())
 }
 

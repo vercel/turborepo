@@ -47,7 +47,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use turborepo_trace_core::fsx;
+use turborepo_trace_core::Fsx;
 
 use crate::{
     nextjs::{
@@ -218,8 +218,8 @@ struct Probe {
 
 /// Reads every recording under `dir` (recursively). Other JSON files are
 /// ignored, except build fingerprints, which are listed.
-pub fn load_dir(dir: &Path) -> Result<Loaded, String> {
-    if !fsx::is_dir(dir) {
+pub fn load_dir(fs: &Fsx, dir: &Path) -> Result<Loaded, String> {
+    if !fs.is_dir(dir) {
         return Err(format!("{}: not a directory", dir.display()));
     }
     let mut files: Vec<PathBuf> = Vec::new();
@@ -229,14 +229,14 @@ pub fn load_dir(dir: &Path) -> Result<Loaded, String> {
             files.push(p.to_path_buf());
         }
     };
-    if !fsx::walk_files(dir, &mut visit) {
-        fsx::walk_real_files(dir, &mut visit);
+    if !fs.walk_files(dir, &mut visit) {
+        fs.walk_real_files(dir, &mut visit);
     }
     files.sort();
     files.dedup();
     let mut out = Loaded::default();
     for f in files {
-        let Ok(bytes) = fsx::read(&f) else {
+        let Ok(bytes) = fs.read(&f) else {
             out.problems.push((f, "unreadable".to_string()));
             continue;
         };
@@ -1366,7 +1366,8 @@ mod tests {
         w("other.json", r#"{"hello":1}"#);
         w("broken.json", "{");
         w("notes.txt", "not json");
-        let l = load_dir(d.path()).unwrap();
+        let fs = Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()));
+        let l = load_dir(&fs, d.path()).unwrap();
         assert_eq!(l.recordings.len(), 1);
         let kinds: Vec<RequestKind> = l.recordings[0].requests.iter().map(|r| r.kind).collect();
         // A kind a newer recorder wrote is kept as `Other` (and maps to nothing).
@@ -1376,7 +1377,7 @@ mod tests {
         assert!(l.fingerprints[0].ends_with("fingerprint.json"));
         assert_eq!(l.problems.len(), 1);
         assert!(l.problems[0].1.contains("newer"));
-        assert!(load_dir(&d.path().join("missing")).is_err());
+        assert!(load_dir(&fs, &d.path().join("missing")).is_err());
     }
 
     #[test]

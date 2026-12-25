@@ -287,7 +287,7 @@ mod broken {
         fn programs(&self) -> &'static [&'static str] {
             &["broken"]
         }
-        fn matches(&self, cmd: &Command) -> bool {
+        fn matches(&self, cmd: &Command, _fs: &turborepo_trace_core::Fsx) -> bool {
             matches!(cmd.program_name(), Some("broken" | "undeclared"))
         }
         fn recognize(

@@ -14,10 +14,22 @@ pub fn restore_symlink(
     anchor: &AbsoluteSystemPath,
     entry: &tar::Entry<impl Read>,
 ) -> Result<AnchoredSystemPathBuf, Error> {
-    let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
+    let processed_name =
+        AnchoredSystemPathBuf::from_system_path(&entry.path().map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "restore_symlink",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?)?;
 
     let linkname = entry
-        .link_name()?
+        .link_name()
+        .map_err(|source| crate::cache_archive::Error::IO {
+            operation: "restore_symlink",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
         .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
 
     let processed_linkname = validate_linkname(anchor, &processed_name, &linkname)?;
@@ -45,10 +57,22 @@ pub fn restore_symlink_allow_missing_target(
     anchor: &AbsoluteSystemPath,
     entry: &tar::Entry<impl Read>,
 ) -> Result<AnchoredSystemPathBuf, Error> {
-    let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
+    let processed_name =
+        AnchoredSystemPathBuf::from_system_path(&entry.path().map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "restore_symlink_allow_missing_target",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?)?;
 
     let linkname = entry
-        .link_name()?
+        .link_name()
+        .map_err(|source| crate::cache_archive::Error::IO {
+            operation: "restore_symlink_allow_missing_target",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
         .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
     let processed_linkname = validate_linkname(anchor, &processed_name, &linkname)?;
 
@@ -138,7 +162,12 @@ fn actually_restore_symlink<'a>(
     entry: &tar::Entry<impl Read>,
 ) -> Result<&'a AnchoredSystemPath, Error> {
     let link_name = entry
-        .link_name()?
+        .link_name()
+        .map_err(|source| crate::cache_archive::Error::IO {
+            operation: "actually_restore_symlink",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?
         .ok_or_else(|| Error::MalformedTar(Backtrace::capture()))?;
     let symlink_to = link_name.to_str().ok_or_else(|| {
         Error::Path(

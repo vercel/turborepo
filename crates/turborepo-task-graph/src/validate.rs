@@ -1,7 +1,7 @@
 //! Validation utilities for task names and definitions.
 
 use thiserror::Error;
-use turborepo_errors::Spanned;
+use turborepo_spanned::Spanned;
 
 use crate::InvalidTaskNameError;
 
@@ -35,7 +35,7 @@ pub fn validate_task_name(task: Spanned<&str>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use test_case::test_case;
-    use turborepo_errors::Spanned;
+    use turborepo_spanned::Spanned;
 
     use super::validate_task_name;
 

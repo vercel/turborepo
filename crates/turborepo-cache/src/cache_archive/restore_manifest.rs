@@ -168,7 +168,12 @@ impl RestoreManifest {
         meta: &std::fs::Metadata,
     ) -> Result<(), Error> {
         let mtime_nanos = meta
-            .modified()?
+            .modified()
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "record_file_metadata",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?
             .duration_since(UNIX_EPOCH)
             .map_err(|e| Error::InvalidManifest(e.to_string()))?
             .as_nanos() as i128;
@@ -321,13 +326,28 @@ impl RestoreManifest {
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(tmp_path.as_path())?;
+            .open(tmp_path.as_path())
+            .map_err(|source| crate::cache_archive::Error::IO {
+                operation: "write_atomic",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let mut writer = BufWriter::new(file);
         serde_json::to_writer(&mut writer, self)
             .map_err(|e| Error::InvalidManifest(e.to_string()))?;
-        std::io::Write::flush(&mut writer)?;
+        std::io::Write::flush(&mut writer).map_err(|source| crate::cache_archive::Error::IO {
+            operation: "write_atomic",
+            source,
+            backtrace: std::backtrace::Backtrace::capture(),
+        })?;
         drop(writer);
-        std::fs::rename(tmp_path.as_path(), path.as_path())?;
+        std::fs::rename(tmp_path.as_path(), path.as_path()).map_err(|source| {
+            crate::cache_archive::Error::IO {
+                operation: "write_atomic",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            }
+        })?;
         Ok(())
     }
 }

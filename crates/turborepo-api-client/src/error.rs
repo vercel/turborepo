@@ -9,8 +9,12 @@ use crate::CachingStatus;
 pub enum Error {
     #[error("Refusing to send saved Vercel credentials outside https://vercel.com:443 or https://api.vercel.com:443. Use --token or TURBO_TOKEN for a custom cache credential; --api does not authorize saved Vercel credentials.")]
     SavedVercelCredentialDestination,
-    #[error("Error reading from disk: {0}")]
-    ReadError(#[from] std::io::Error),
+    #[error("Error reading from disk: {source}")]
+    ReadError {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Error making HTTP request: {0}")]
     ReqwestError(#[from] reqwest::Error),
     #[error("Skipping HTTP Request. Too many failures have occurred.\nLast error: {0}")]

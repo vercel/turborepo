@@ -134,7 +134,12 @@ impl CatalogTransport {
                 match std::fs::metadata(file) {
                     Ok(metadata) if metadata.permissions().mode() & 0o100 != 0 => {}
                     Ok(_) => return all(Err(Unavailable::NotExecutable((*path).to_owned()))),
-                    Err(error) => return all(Err(unpack(error.into()))),
+                    Err(error) => {
+                        return all(Err(unpack(turborepo_archive::Error::Io {
+                            operation: "inspect_archive",
+                            source: error,
+                        })));
+                    }
                 }
             }
         }

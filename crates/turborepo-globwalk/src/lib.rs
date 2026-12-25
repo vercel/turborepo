@@ -58,8 +58,12 @@ pub enum WalkError {
     WaxWalk(#[from] wax::walk::WalkError),
     #[error("Internal error on glob {glob}: {error}")]
     InternalError { glob: String, error: String },
-    #[error("IO Error: {0}")]
-    IO(#[from] std::io::Error),
+    #[error("IO Error: {source}")]
+    IO {
+        operation: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 fn join_unix_like_paths(a: &str, b: &str) -> String {
@@ -974,7 +978,7 @@ pub fn globwalk(
 fn is_too_many_open_files(err: &WalkError) -> bool {
     // visit_file converts all walkdir/wax errors into WalkError::IO,
     // so this is the only variant we need to check.
-    let WalkError::IO(e) = err else {
+    let WalkError::IO { source: e, .. } = err else {
         return false;
     };
 
@@ -1883,7 +1887,12 @@ fn walk_recursive_all(
     let root_meta = match std::fs::metadata(prefix) {
         Ok(meta) => meta,
         Err(e) if ignorable_io_error(&e) => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(e) => {
+            return Err(crate::WalkError::IO {
+                operation: "walk_recursive_all",
+                source: e,
+            });
+        }
     };
 
     let mut yield_entry = |path: &Path, is_file: bool, is_symlink: bool| -> Result<(), WalkError> {
@@ -1914,13 +1923,23 @@ fn walk_recursive_all(
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if ignorable_io_error(&e) => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(crate::WalkError::IO {
+                    operation: "walk_recursive_all",
+                    source: e,
+                });
+            }
         };
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) if ignorable_io_error(&e) => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    return Err(crate::WalkError::IO {
+                        operation: "walk_recursive_all",
+                        source: e,
+                    });
+                }
             };
             let path = entry.path();
             // `file_type` does not follow symlinks: a symlink is yielded as
@@ -1928,7 +1947,12 @@ fn walk_recursive_all(
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(e) if ignorable_io_error(&e) => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    return Err(crate::WalkError::IO {
+                        operation: "walk_recursive_all",
+                        source: e,
+                    });
+                }
             };
             if file_type.is_dir() {
                 if excluded(&path) || prune_nested_package(&path) {
@@ -2032,7 +2056,12 @@ impl TreeWalk<'_> {
         let root_meta = match std::fs::metadata(self.root) {
             Ok(meta) => meta,
             Err(e) if ignorable_walk_error(&e) => return Ok(found),
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(crate::WalkError::IO {
+                    operation: "walk",
+                    source: e,
+                });
+            }
         };
         match self.residue(self.root) {
             Some(EntryResidue::Tree) => return Ok(found),
@@ -2054,21 +2083,36 @@ impl TreeWalk<'_> {
         let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if ignorable_walk_error(&e) => return Ok(found),
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                return Err(crate::WalkError::IO {
+                    operation: "walk_dir",
+                    source: e,
+                });
+            }
         };
         let mut subdirs = Vec::new();
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) if ignorable_walk_error(&e) => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    return Err(crate::WalkError::IO {
+                        operation: "walk_dir",
+                        source: e,
+                    });
+                }
             };
             // `file_type` does not follow symlinks: a symlink is matched as
             // a file and never descended into, like wax's ReadFile behavior.
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(e) if ignorable_walk_error(&e) => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    return Err(crate::WalkError::IO {
+                        operation: "walk_dir",
+                        source: e,
+                    });
+                }
             };
             let path = entry.path();
             match self.residue(&path) {
@@ -2329,7 +2373,10 @@ fn visit_file(
             match io_err.kind() {
                 // Ignore missing file and permission errors
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => None,
-                _ => Some(Err(io_err.into())),
+                _ => Some(Err(crate::WalkError::IO {
+                    operation: "visit_file",
+                    source: io_err,
+                })),
             }
         }
     }

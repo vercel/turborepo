@@ -51,10 +51,23 @@ fn stage_sibling(tool: &Tool, root: &Path) -> Result<(), turborepo_tool_install:
         tool.id, "fixture",
         "healthy Node must be copied, not staged"
     );
-    fs::create_dir(root.join("bin"))?;
+    fs::create_dir(root.join("bin")).map_err(|source| turborepo_tool_install::Error::Io {
+        operation: "stage_sibling",
+        source,
+    })?;
     let path = root.join("bin/fixture");
-    fs::write(&path, "#!/bin/sh\nexit 0\n")?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    fs::write(&path, "#!/bin/sh\nexit 0\n").map_err(|source| {
+        turborepo_tool_install::Error::Io {
+            operation: "stage_sibling",
+            source,
+        }
+    })?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|source| {
+        turborepo_tool_install::Error::Io {
+            operation: "stage_sibling",
+            source,
+        }
+    })?;
     Ok(())
 }
 pub(super) fn assert_scoped_resource(store: &TestStore) {
@@ -200,9 +213,10 @@ async fn a_missing_tree_restages_and_failed_staging_never_publishes_partial_stat
             .store
             .reconcile(&desired, |tool, path| {
                 prepared.stage(tool, path)?;
-                Err(turborepo_tool_install::Error::Io(io::Error::other(
-                    "injected failure after copy",
-                )))
+                Err(turborepo_tool_install::Error::Io {
+                    operation: "stage",
+                    source: io::Error::other("injected failure after copy"),
+                })
             })
             .is_err()
     );

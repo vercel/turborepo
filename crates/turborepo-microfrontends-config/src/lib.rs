@@ -1,19 +1,45 @@
-pub mod port;
-
 use std::collections::{HashMap, HashSet};
 
 use itertools::Itertools;
 use tracing::warn;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, RelativeUnixPath, RelativeUnixPathBuf};
-use turborepo_microfrontends::{
-    Config, Error, MICROFRONTENDS_PACKAGE, TurborepoMfeConfig as MfeConfig,
-};
+use turborepo_microfrontends::{Config, TurborepoMfeConfig as MfeConfig};
 use turborepo_repository::{
     package_graph::{PackageGraph, PackageGraphNodeKind, PackageName},
     toolchain::ToolchainId,
 };
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{LoaderError, TurboJson, TurboJsonUpdater};
+
+pub mod port;
+
+pub use turborepo_microfrontends::{
+    Application as MicrofrontendsApplication, Config as MicrofrontendsConfig, Error,
+    MICROFRONTENDS_PACKAGE, PathGroup as MicrofrontendsPathGroup,
+};
+
+/// Config file names, in the order they are looked for.
+pub const CONFIG_NAMES: &[&str] = &[
+    turborepo_microfrontends::DEFAULT_MICROFRONTENDS_CONFIG_V1,
+    turborepo_microfrontends::DEFAULT_MICROFRONTENDS_CONFIG_V1_ALT,
+];
+
+/// Loads the microfrontends configuration a directory declares, without
+/// needing the rest of the workspace.
+///
+/// `has_mfe_dependency` selects the lenient schema when the workspace depends
+/// on `@vercel/microfrontends`, and the strict Turborepo-only schema otherwise,
+/// exactly as [`MicrofrontendsConfigs::from_disk`] does.
+pub fn load_config(
+    repo_root: &AbsoluteSystemPath,
+    package_dir: &AnchoredSystemPath,
+    has_mfe_dependency: bool,
+) -> Result<Option<Config>, Error> {
+    Ok(
+        MfeConfig::load_from_dir_with_mfe_dep(repo_root, package_dir, has_mfe_dependency)?
+            .map(MfeConfig::into_config),
+    )
+}
 
 #[derive(Debug, Clone)]
 pub struct MicrofrontendsConfigs {
@@ -1135,7 +1161,13 @@ mod test {
         let result = PackageGraphResult::new(
             HashSet::default(),
             vec![
-                ("a", Err(Error::Io(std::io::Error::other("something")))),
+                (
+                    "a",
+                    Err(Error::Io {
+                        operation: "test",
+                        source: std::io::Error::other("something"),
+                    }),
+                ),
                 (
                     "b",
                     Err(Error::ChildConfig {

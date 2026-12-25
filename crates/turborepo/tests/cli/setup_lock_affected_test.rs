@@ -98,12 +98,27 @@ fn write_lock(dir: &Path, store: Option<&Path>, revision: char) {
             |tool, tree| {
                 for relative in tool.tree_files() {
                     let target = tree.join(relative);
-                    fs::create_dir_all(target.parent().unwrap())?;
-                    fs::write(&target, "#!/bin/sh\nexit 0\n")?;
+                    fs::create_dir_all(target.parent().unwrap()).map_err(|source| {
+                        turborepo_tool_install::Error::Io {
+                            operation: "write_lock",
+                            source,
+                        }
+                    })?;
+                    fs::write(&target, "#!/bin/sh\nexit 0\n").map_err(|source| {
+                        turborepo_tool_install::Error::Io {
+                            operation: "write_lock",
+                            source,
+                        }
+                    })?;
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
-                        fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+                        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).map_err(
+                            |source| turborepo_tool_install::Error::Io {
+                                operation: "write_lock",
+                                source,
+                            },
+                        )?;
                     }
                 }
                 Ok(())

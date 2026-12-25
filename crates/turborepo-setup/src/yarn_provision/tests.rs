@@ -119,14 +119,28 @@ fn desired(node: &NodePlan, yarn: &YarnPlan) -> [Tool; 2] {
 // Builtins only: prints the launched entrypoint's first line and arguments.
 fn node_stage(_: &Tool, destination: &Path) -> Result<(), turborepo_tool_install::Error> {
     use std::os::unix::fs::PermissionsExt;
-    fs::create_dir(destination.join("bin"))?;
+    fs::create_dir(destination.join("bin")).map_err(|source| {
+        turborepo_tool_install::Error::Io {
+            operation: "node_stage",
+            source,
+        }
+    })?;
     let node = destination.join("bin/node");
     fs::write(
         &node,
         "#!/bin/sh\nIFS= read -r line < \"$1\"\nprintf '%s\\n' \"$line\"\nshift\nprintf '<%s>' \
          \"$@\"\n",
-    )?;
-    fs::set_permissions(node, fs::Permissions::from_mode(0o755))?;
+    )
+    .map_err(|source| turborepo_tool_install::Error::Io {
+        operation: "node_stage",
+        source,
+    })?;
+    fs::set_permissions(node, fs::Permissions::from_mode(0o755)).map_err(|source| {
+        turborepo_tool_install::Error::Io {
+            operation: "node_stage",
+            source,
+        }
+    })?;
     Ok(())
 }
 

@@ -38,6 +38,7 @@ mod exportsdiff;
 mod gonames;
 mod gosumdiff;
 mod graph;
+mod host;
 mod jsblank;
 mod langs;
 mod lint;
@@ -54,6 +55,7 @@ mod task_entries;
 pub mod transport;
 mod tsconfigdiff;
 mod tsgovern;
+mod turboconfig;
 mod witness;
 mod workflows;
 mod xfile;
@@ -66,6 +68,7 @@ pub use api::{
 };
 pub use error::Error;
 pub use graph::evict_graph;
+pub use host::DiskModel;
 
 /// The exit code of a command: `0` success; `affected --exit-code` and `lint`
 /// give `1` and `2` their meanings.

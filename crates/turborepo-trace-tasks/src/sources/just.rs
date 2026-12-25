@@ -25,7 +25,7 @@ use std::{
     sync::Arc,
 };
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::{Arg, Args},
@@ -50,8 +50,8 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
 pub const JUSTFILE_NAMES: &[&str] = &["justfile", "Justfile", ".justfile", "JUSTFILE"];
 
 /// The justfile in `dir`, if any.
-pub fn find_justfile(dir: &Path) -> Option<PathBuf> {
-    fsx::first_existing(dir, JUSTFILE_NAMES)
+pub fn find_justfile(fs: &Fsx, dir: &Path) -> Option<PathBuf> {
+    fs.first_existing(dir, JUSTFILE_NAMES)
 }
 
 /// One parsed recipe.
@@ -984,11 +984,12 @@ impl TaskSource for Justfile {
     }
 
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
-        let Some(file) = find_justfile(&cx.package.dir) else {
+        let Some(file) = find_justfile(cx.fs, &cx.package.dir) else {
             return Vec::new();
         };
         let dir = cx.package.dir.clone();
         let mut l = Loader {
+            fs: cx.fs,
             rel: repo_rel(&cx.workspace.root, &dir),
             out: Vec::new(),
             bound: ExpandBound::new(),
@@ -1001,7 +1002,8 @@ impl TaskSource for Justfile {
     }
 }
 
-struct Loader {
+struct Loader<'a> {
+    fs: &'a Fsx,
     rel: String,
     out: Vec<DiscoveredTask>,
     bound: ExpandBound,
@@ -1018,7 +1020,7 @@ struct Settings {
     dotenv: Vec<String>,
 }
 
-impl Loader {
+impl Loader<'_> {
     fn id(&self, name: &str) -> TaskId {
         TaskId::other("just", format!("{}:{name}", self.rel))
     }
@@ -1069,7 +1071,7 @@ impl Loader {
         let parsed = if let Some(cached) = self.parsed.get(file) {
             Arc::clone(cached)
         } else {
-            let src = fsx::read_to_string(file).unwrap_or_default();
+            let src = self.fs.read_to_string(file).unwrap_or_default();
             if !self.bound.charge_parsed(src.len()) {
                 return;
             }
@@ -1095,7 +1097,7 @@ impl Loader {
                 };
                 if let Some(p) = resolved {
                     let p = fsx::join(&dir, &p);
-                    if fsx::is_file(&p) && !self.stop_expanding() {
+                    if self.fs.is_file(&p) && !self.stop_expanding() {
                         self.collect(&p, chain, items, depth + 1);
                     }
                 }
@@ -1221,7 +1223,7 @@ impl Loader {
                             };
                             resolved
                                 .map(|p| fsx::join(&base, &p))
-                                .filter(|p| fsx::is_file(p))
+                                .filter(|p| self.fs.is_file(p))
                         }
                         None => [
                             format!("{name}.just"),
@@ -1232,7 +1234,7 @@ impl Loader {
                         ]
                         .iter()
                         .map(|c| base.join(c))
-                        .find(|p| fsx::is_file(p)),
+                        .find(|p| self.fs.is_file(p)),
                     };
                     if let Some(mf) = found {
                         if self.stop_expanding() {
@@ -1367,7 +1369,7 @@ impl Loader {
                 } else {
                     EntryLang::Js
                 };
-                inline_code(&code.join("\n"), &cwd, lang, &mut spec);
+                inline_code(self.fs, &code.join("\n"), &cwd, lang, &mut spec);
                 if lang == EntryLang::Python {
                     spec.tool("pypi", "python");
                 } else {
@@ -1429,7 +1431,7 @@ fn clone_env(env: &BTreeMap<String, String>, bound: &ExpandBound) -> BTreeMap<St
 /// An inline node/python recipe body: relative string-literal paths that exist
 /// are entries (code) or inputs (data), and the directory's files of that
 /// language are a membership (local modules it may import).
-fn inline_code(code: &str, cwd: &Path, lang: EntryLang, spec: &mut TaskSpec) {
+fn inline_code(fs: &Fsx, code: &str, cwd: &Path, lang: EntryLang, spec: &mut TaskSpec) {
     for s in string_literals(code) {
         if s.is_empty() || s.contains('\n') || s.contains("://") {
             continue;
@@ -1438,14 +1440,14 @@ fn inline_code(code: &str, cwd: &Path, lang: EntryLang, spec: &mut TaskSpec) {
             continue;
         }
         let p = fsx::join(cwd, &s);
-        if fsx::is_file(&p) {
+        if fs.is_file(&p) {
             match EntryLang::of(&p) {
                 EntryLang::Auto => spec.input(p),
                 l => spec.entry(p, l),
             }
         } else if lang == EntryLang::Js {
-            let r = crate::recognizers::util::resolve_js_file(cwd, &s);
-            if fsx::is_file(&r) {
+            let r = crate::recognizers::util::resolve_js_file(fs, cwd, &s);
+            if fs.is_file(&r) {
                 spec.entry(r, EntryLang::Js);
             }
         }
@@ -1547,7 +1549,7 @@ impl Recognizer for JustCli {
             None => {
                 let mut found = None;
                 for d in cmd.cwd.ancestors() {
-                    if let Some(f) = find_justfile(d) {
+                    if let Some(f) = find_justfile(cx.fs, d) {
                         found = Some(f);
                         break;
                     }
@@ -1584,7 +1586,7 @@ impl Recognizer for JustCli {
         }
         if pos.is_empty() {
             // The default recipe: `[default]`, else the first one.
-            let items = parse(&fsx::read_to_string(&file).unwrap_or_default());
+            let items = parse(&cx.fs.read_to_string(&file).unwrap_or_default());
             let recipes: Vec<&Recipe> = items
                 .iter()
                 .filter_map(|i| match i {
@@ -1724,6 +1726,7 @@ mod tests {
 
     fn load_mods(dir: &Path, task_cap: usize) -> Vec<DiscoveredTask> {
         let mut l = Loader {
+            fs: crate::test_fs(),
             rel: ".".into(),
             out: Vec::new(),
             bound: ExpandBound::with_caps(
