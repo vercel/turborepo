@@ -5,10 +5,8 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    str::FromStr,
 };
 
-use miette::Diagnostic;
 use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_repository::{
@@ -16,10 +14,11 @@ use turborepo_repository::{
     package_graph::{PackageGraph, PackageName},
 };
 use turborepo_types::FilterMode;
-use wax::Program;
 
 use crate::{
+    Selection,
     change_detector::GitChangeDetector,
+    package_matcher::PackageMatcher,
     simple_glob::{Match, SimpleGlob},
     target_selector::{GitRange, InvalidSelectorError, TargetSelector},
 };
@@ -49,15 +48,12 @@ impl PackageInference {
 
         // Keep every package at the most specific directory containing cwd.
         // Different toolchains may contribute distinct identities at the same path.
-        let mut best_match: Option<(Vec<String>, AnchoredSystemPathBuf)> = None;
+        let mut best_match: Option<(Vec<PackageName>, AnchoredSystemPathBuf)> = None;
 
         for (graph_name, package_path) in pkg_graph.package_scope_directories() {
             if !pkg_graph.is_real_package(&graph_name) {
                 continue;
             }
-            let PackageName::Other(package_name) = graph_name else {
-                continue;
-            };
             let pkg_path = turbo_root.resolve(package_path);
 
             // Check if the inference path is inside this package (pkg_path is a prefix of
@@ -75,16 +71,25 @@ impl PackageInference {
                 };
 
                 if is_better_match {
-                    best_match = Some((vec![package_name], package_path.to_owned()));
+                    best_match = Some((vec![graph_name], package_path.to_owned()));
                 } else if let Some((names, directory)) = &mut best_match
                     && &**directory == package_path
                 {
-                    names.push(package_name);
+                    names.push(graph_name);
                 }
             }
         }
 
-        if let Some((mut package_names, directory_root)) = best_match {
+        if let Some((packages, directory_root)) = best_match {
+            // Inference selects identities, not every package sharing a bare name.
+            let mut package_names = packages
+                .iter()
+                .filter_map(|package| {
+                    pkg_graph
+                        .package_selectors(package)
+                        .map(|(_, qualified)| qualified)
+                })
+                .collect::<Vec<_>>();
             // Selector expansion must not depend on contributor discovery order.
             package_names.sort();
             return Self {
@@ -181,7 +186,10 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         }
     }
 
-    /// Resolve the set of packages matching the given filter patterns.
+    /// Resolve the set of packages matching a selection.
+    ///
+    /// The affected range and filter selectors come from `selection`; package
+    /// inference was built from the selection's directory at construction.
     ///
     /// Returns the matched packages alongside a [`FilterMode`] that
     /// describes the kind of filter that was applied. The caller uses
@@ -193,10 +201,12 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
     /// `RunBuilder::calculate_filtered_packages`).
     pub fn resolve(
         &self,
-        affected: &Option<(Option<String>, Option<String>)>,
-        patterns: &[String],
+        selection: &Selection,
     ) -> Result<(HashMap<PackageName, PackageInclusionReason>, FilterMode), ResolutionError> {
-        let is_all_packages = patterns.is_empty() && self.inference.is_none() && affected.is_none();
+        let affected = selection.affected_range();
+        let selectors = selection.selectors();
+        let is_all_packages =
+            selectors.is_empty() && self.inference.is_none() && affected.is_none();
 
         if is_all_packages {
             let packages = self
@@ -205,7 +215,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                     (
                         name,
                         PackageInclusionReason::IncludedByFilter {
-                            filters: patterns.to_vec(),
+                            filters: Vec::new(),
                         },
                     )
                 })
@@ -213,38 +223,34 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
             return Ok((packages, FilterMode::AllPackages));
         }
 
-        // Parse selectors once — reused for both mode classification and resolution.
-        let selectors: Vec<TargetSelector> = patterns
-            .iter()
-            .map(|pattern| TargetSelector::from_str(pattern))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mode = self.classify_filter_mode(selectors, affected);
 
-        let mode = self.classify_filter_mode(&selectors, affected);
-
-        let affected_selector = affected.as_ref().map(|(from_ref, to_ref)| TargetSelector {
-            git_range: Some(GitRange {
-                from_ref: from_ref.clone(),
-                to_ref: to_ref.clone(),
-                include_uncommitted: true,
-                allow_unknown_objects: true,
-                merge_base: true,
-            }),
+        let affected_selector = affected.map(|(from_ref, to_ref)| TargetSelector {
+            git_range: Some(GitRange::affected(from_ref.as_deref(), to_ref.as_deref())),
             include_dependents: true,
             ..Default::default()
         });
 
         if let Some(affected_sel) = affected_selector {
+            let affected_pkgs = self.filter_graph(vec![affected_sel])?;
+
             if selectors.is_empty() {
-                let packages = self.get_filtered_packages(vec![affected_sel])?;
+                if self.inference.is_none() {
+                    return Ok((affected_pkgs, mode));
+                }
+
+                let inferred_pkgs = self.get_filtered_packages(vec![])?;
+                let packages = affected_pkgs
+                    .into_iter()
+                    .filter(|(name, _)| inferred_pkgs.contains_key(name))
+                    .collect();
                 return Ok((packages, mode));
             }
-
-            let affected_pkgs = self.get_filtered_packages(vec![affected_sel])?;
 
             // Explicit include/exclude ordering that mirrors task_filter.rs:
             //   (filter_includes ∩ affected) - filter_excludes
             let (include_sels, exclude_sels): (Vec<_>, Vec<_>) =
-                selectors.into_iter().partition(|s| !s.exclude);
+                selectors.iter().cloned().partition(|s| !s.exclude);
 
             let included = if include_sels.is_empty() {
                 // No include selectors → start from full affected set
@@ -285,7 +291,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
             return Ok((packages, mode));
         }
 
-        let packages = self.get_filtered_packages(selectors)?;
+        let packages = self.get_filtered_packages(selectors.to_vec())?;
         Ok((packages, mode))
     }
 
@@ -297,7 +303,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
     fn classify_filter_mode(
         &self,
         pattern_selectors: &[TargetSelector],
-        affected: &Option<(Option<String>, Option<String>)>,
+        affected: Option<&(Option<String>, Option<String>)>,
     ) -> FilterMode {
         if self.inference.is_some() || affected.is_some() || pattern_selectors.is_empty() {
             return FilterMode::ExplicitSelection;
@@ -567,36 +573,14 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         selector: &TargetSelector,
         changed_packages: &HashMap<PackageName, PackageInclusionReason>,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
+        let matcher = PackageMatcher::new(selector, self.pkg_graph, self.turbo_root)?;
         let mut entry_packages = HashMap::new();
 
-        // Compile glob pattern ONCE outside the loop to avoid O(n) compilation overhead
-        let parent_dir_matcher = selector
-            .parent_dir
-            .as_deref()
-            .map(|parent_dir| {
-                let path = parent_dir.to_unix();
-                wax::Glob::new(path.as_str()).map(wax::Glob::into_owned)
-            })
-            .transpose()?;
-
         for name in self.all_packages() {
-            if let Some((parent_dir, matcher)) = selector
-                .parent_dir
-                .as_ref()
-                .zip(parent_dir_matcher.as_ref())
-            {
-                let matches = if name == PackageName::Root {
-                    // Root-directory selectors address the root Turbo task
-                    // namespace even when no root JavaScript scope exists.
-                    matcher.matched(&Path::new(".").into()).is_some()
-                } else {
-                    self.pkg_graph
-                        .package_view(&name)
-                        .and_then(|view| view.directory())
-                        .is_some_and(|path| matcher.is_match(path.as_path()))
-                };
-
-                if matches {
+            if let Some(parent_dir) = matcher.directory() {
+                // Root-directory selectors address the root Turbo task
+                // namespace even when no root JavaScript scope exists.
+                if matcher.matches_directory(&name) {
                     entry_packages.insert(
                         name,
                         PackageInclusionReason::InFilteredDirectory {
@@ -614,12 +598,8 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
             }
         }
 
-        // if we have a filter, use it to filter the entry packages
-        let filtered_entry_packages = if !selector.name_pattern.is_empty() {
-            match_package_names(&selector.name_pattern, &self.all_packages(), entry_packages)?
-        } else {
-            entry_packages
-        };
+        entry_packages.retain(|package, _| matcher.matches_name(package));
+        let filtered_entry_packages = entry_packages;
 
         // A package is selected if it is itself changed (unless excluded) or
         // if it transitively depends on a changed package. Answering the
@@ -659,40 +639,9 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         selector: &TargetSelector,
         changed_packages: &HashMap<PackageName, PackageInclusionReason>,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
+        let matcher = PackageMatcher::new(selector, self.pkg_graph, self.turbo_root)?;
         let mut entry_packages = HashMap::new();
         let mut selector_valid = false;
-
-        let parent_dir_unix = selector.parent_dir.as_deref().map(|path| path.to_unix());
-        let parent_dir_globber = parent_dir_unix
-            .as_deref()
-            .map(|path| {
-                wax::Glob::new(path.as_str()).map_err(|err| ResolutionError::InvalidDirectoryGlob {
-                    glob: path.as_str().to_string(),
-                    err: Box::new(err),
-                })
-            })
-            .transpose()?;
-
-        if let Some(globber) = parent_dir_globber.clone() {
-            let (base, _) = globber.partition();
-            // wax takes a unix-like glob, but partition will return a system path.
-            // Keep leading `.` and `..` components while rejecting absolute paths.
-            let base = base.to_str().ok_or_else(|| {
-                ResolutionError::InvalidSelector(InvalidSelectorError::InvalidAnchoredPath(
-                    base.to_string_lossy().into_owned(),
-                ))
-            })?;
-            let base = AnchoredSystemPathBuf::try_from(base).map_err(|_| {
-                ResolutionError::InvalidSelector(InvalidSelectorError::InvalidAnchoredPath(
-                    base.to_string(),
-                ))
-            })?;
-            // need to join this with globbing's current dir :)
-            let path = self.turbo_root.resolve(&base);
-            if !path.exists() {
-                return Err(ResolutionError::DirectoryDoesNotExist(path));
-            }
-        }
 
         if selector.git_range.is_some() {
             selector_valid = true;
@@ -705,11 +654,11 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                 .iter()
                 .map(|(package, reason)| (package.clone(), reason.clone()))
             {
-                if let Some(parent_dir_globber) = parent_dir_globber.as_ref() {
+                if matcher.has_directory() {
                     if package == PackageName::Root {
                         // `{.}` addresses the root Turbo namespace even when
                         // there is no root JavaScript package.
-                        if parent_dir_globber.matched(&Path::new(".").into()).is_some() {
+                        if matcher.matches_root_directory() {
                             entry_packages.insert(package, reason);
                         }
                     } else {
@@ -717,7 +666,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                             .get(&package)
                             .ok_or(ResolutionError::MissingPackageInfo(package.to_string()))?;
 
-                        if parent_dir_globber.is_match(path.as_path()) {
+                        if matcher.matches_directory_path(path) {
                             entry_packages.insert(package, reason);
                         }
                     }
@@ -725,11 +674,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                     entry_packages.insert(package, reason);
                 }
             }
-        } else if let Some((parent_dir, parent_dir_globber)) = selector
-            .parent_dir
-            .as_deref()
-            .zip(parent_dir_globber.as_ref())
-        {
+        } else if let Some(parent_dir) = matcher.directory() {
             selector_valid = true;
             if parent_dir.as_str() == "." {
                 entry_packages.insert(
@@ -739,22 +684,20 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                     },
                 );
             } else {
-                for (name, _) in self
-                    .pkg_graph
-                    .package_scope_directories()
-                    .filter(|(_, path)| parent_dir_globber.is_match(path.as_path()))
-                {
-                    entry_packages.insert(
-                        name,
-                        PackageInclusionReason::InFilteredDirectory {
-                            directory: parent_dir.to_owned(),
-                        },
-                    );
+                for (name, path) in self.pkg_graph.package_scope_directories() {
+                    if matcher.matches_directory_path(path) {
+                        entry_packages.insert(
+                            name,
+                            PackageInclusionReason::InFilteredDirectory {
+                                directory: parent_dir.to_owned(),
+                            },
+                        );
+                    }
                 }
             }
         }
 
-        if !selector.name_pattern.is_empty() {
+        if matcher.has_name() {
             if !selector_valid {
                 entry_packages = self
                     .all_packages()
@@ -770,9 +713,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                     .collect();
                 selector_valid = true;
             }
-            let all_packages = self.all_packages();
-            entry_packages =
-                match_package_names(&selector.name_pattern, &all_packages, entry_packages)?;
+            entry_packages.retain(|package, _| matcher.matches_name(package));
         }
 
         // if neither a name pattern, parent dir, or from ref is provided, then
@@ -790,13 +731,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         &self,
         git_range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-        self.change_detector.changed_packages(
-            git_range.from_ref.as_deref(),
-            git_range.to_ref.as_deref(),
-            git_range.include_uncommitted,
-            git_range.allow_unknown_objects,
-            git_range.merge_base,
-        )
+        self.change_detector.changed_packages(git_range)
     }
 
     fn all_packages(&self) -> HashSet<PackageName> {
@@ -813,36 +748,8 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
     }
 }
 
-/// match the provided name pattern against the provided set of packages
-/// and return the set of packages that match the pattern
-///
-/// the pattern is normalized, replacing `\*` with `.*`
-fn match_package_names(
-    name_pattern: &str,
-    all_packages: &HashSet<PackageName>,
-    mut packages: HashMap<PackageName, PackageInclusionReason>,
-) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-    let matcher = SimpleGlob::new(name_pattern)?;
-    let matched_packages = all_packages
-        .iter()
-        .filter(|e| matcher.is_match(e.as_ref()))
-        .cloned()
-        .collect::<HashSet<_>>();
-
-    // If the pattern was an exact name and it matched no packages, then error
-    if matcher.is_exact() && matched_packages.is_empty() {
-        return Err(ResolutionError::NoPackagesMatchedWithName(
-            name_pattern.to_owned(),
-        ));
-    }
-
-    packages.retain(|pkg, _| matched_packages.contains(pkg));
-
-    Ok(packages)
-}
-
 /// Errors that can occur during scope resolution.
-#[derive(Debug, thiserror::Error, Diagnostic)]
+#[derive(Debug, thiserror::Error)]
 pub enum ResolutionError {
     #[error("missing path for package {0}")]
     MissingPackageInfo(String),
@@ -894,11 +801,11 @@ mod test {
     use turborepo_errors::Spanned;
     use turborepo_repository::{
         change_mapper::{AllPackageChangeReason, PackageInclusionReason},
-        discovery::PackageDiscovery,
         package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
         package_json::PackageJson,
         package_manager::PackageManager,
         relationships::{DependencyKind, Relationship, RelationshipTarget},
+        test_support::StaticPackageDiscovery,
         toolchain::{
             DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackages, RepositoryContributor,
             ToolchainId, WorkspaceRoot,
@@ -907,11 +814,27 @@ mod test {
 
     use super::{FilterResolver, PackageInference};
     use crate::{
-        FilterMode,
+        FilterMode, Selection,
         change_detector::{GitChangeDetector, all_package_changes},
         filter::ResolutionError,
+        parse_target_selectors,
         target_selector::{GitRange, TargetSelector},
     };
+
+    fn parsed<S: AsRef<str>>(patterns: &[S]) -> Vec<TargetSelector> {
+        parse_target_selectors(patterns).unwrap()
+    }
+
+    fn selection(
+        affected: &Option<(Option<String>, Option<String>)>,
+        selectors: Vec<TargetSelector>,
+    ) -> Selection {
+        Selection::new(selectors, affected.clone(), None)
+    }
+
+    fn plain_selection(selectors: Vec<TargetSelector>) -> Selection {
+        selection(&None, selectors)
+    }
 
     fn get_name(name: &str) -> (Option<&str>, &str) {
         if let Some(idx) = name.rfind('/') {
@@ -924,30 +847,6 @@ mod test {
         }
 
         (None, name)
-    }
-
-    struct MockDiscovery;
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            Ok(turborepo_repository::discovery::DiscoveryResponse {
-                package_manager: PackageManager::Pnpm6,
-                workspaces: vec![], // we don't care about this
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            self.discover_packages().await
-        }
     }
 
     struct AggregateContributor {
@@ -969,7 +868,6 @@ mod test {
                 Ok(DiscoveredPackages::new(
                     vec![DiscoveredPackage::aggregate(
                         "cargo-workspace".to_string(),
-                        PackageJson::default(),
                         self.definition_path.clone(),
                     )],
                     vec![WorkspaceRoot::new("cargo", root)],
@@ -1053,7 +951,7 @@ mod test {
                 .unwrap();
             rt.block_on(
                 PackageGraph::builder(turbo_root, Default::default())
-                    .with_package_discovery(MockDiscovery)
+                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
                     .with_package_jsons(Some(package_jsons))
                     .build(),
             )
@@ -1466,6 +1364,35 @@ mod test {
         assert!(packages.is_err(), "non existing dir should error",);
     }
 
+    #[test]
+    fn invalid_directory_glob_uses_one_policy_for_every_selector_path() {
+        let (_tempdir, resolver) = make_project(
+            &[("packages/foo", "packages/bar")],
+            &[],
+            None,
+            TestChangeDetector::new(&[]),
+        );
+        for selector in [
+            TargetSelector {
+                parent_dir: Some(AnchoredSystemPathBuf::try_from("packages/[").unwrap()),
+                ..Default::default()
+            },
+            TargetSelector {
+                parent_dir: Some(AnchoredSystemPathBuf::try_from("packages/[").unwrap()),
+                match_dependencies: true,
+                ..Default::default()
+            },
+        ] {
+            let error = resolver
+                .get_filtered_packages(vec![selector])
+                .expect_err("invalid directory glob should error");
+            assert!(
+                matches!(error, ResolutionError::InvalidDirectoryGlob { .. }),
+                "{error}"
+            );
+        }
+    }
+
     #[test_case(
         vec![
             TargetSelector {
@@ -1618,15 +1545,14 @@ mod test {
     impl<'a> GitChangeDetector for TestChangeDetector<'a> {
         fn changed_packages(
             &self,
-            from: Option<&str>,
-            to: Option<&str>,
-            _include_uncommitted: bool,
-            _allow_unknown_objects: bool,
-            _merge_base: bool,
+            range: &GitRange,
         ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
             Ok(self
                 .0
-                .get(&(from.expect("expected base branch"), to))
+                .get(&(
+                    range.from_ref.as_deref().expect("expected base branch"),
+                    range.to_ref.as_deref(),
+                ))
                 .map(|h| h.to_owned())
                 .expect("unsupported range"))
         }
@@ -1668,7 +1594,7 @@ mod test {
                 .unwrap();
             rt.block_on(
                 PackageGraph::builder(turbo_root, Default::default())
-                    .with_package_discovery(MockDiscovery)
+                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
                     .with_package_jsons(Some(package_jsons))
                     .build(),
             )
@@ -1707,7 +1633,7 @@ mod test {
             .unwrap()
             .block_on(
                 PackageGraph::builder_optional(turbo_root, root_package_json)
-                    .with_package_discovery(MockDiscovery)
+                    .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
                     .with_package_jsons(Some(HashMap::new()))
                     .with_contributor(aggregate)
                     .build(),
@@ -1730,7 +1656,7 @@ mod test {
     fn aggregate_scope_preserves_name_and_root_directory_filter_semantics() {
         let (_tempdir, resolver) = make_aggregate_resolver();
 
-        let (all_packages, mode) = resolver.resolve(&None, &[]).unwrap();
+        let (all_packages, mode) = resolver.resolve(&plain_selection(Vec::new())).unwrap();
         assert_eq!(mode, FilterMode::AllPackages);
         assert_eq!(
             all_packages.into_keys().collect::<HashSet<_>>(),
@@ -1774,7 +1700,7 @@ mod test {
 
         assert!(!resolver.pkg_graph.has_root_javascript_scope());
 
-        let (all_packages, mode) = resolver.resolve(&None, &[]).unwrap();
+        let (all_packages, mode) = resolver.resolve(&plain_selection(Vec::new())).unwrap();
         assert_eq!(mode, FilterMode::AllPackages);
         assert_eq!(
             all_packages.into_keys().collect::<HashSet<_>>(),
@@ -1824,15 +1750,18 @@ mod test {
         let (_tempdir, resolver) = make_aggregate_resolver_with_root(None);
         let aggregate = PackageName::from("cargo-workspace");
 
-        let (root_directory, mode) = resolver.resolve(&None, &["{.}".to_string()]).unwrap();
+        let (root_directory, mode) = resolver
+            .resolve(&plain_selection(parsed(&["{.}"])))
+            .unwrap();
         assert_eq!(
             root_directory.into_keys().collect::<HashSet<_>>(),
             HashSet::from([PackageName::Root])
         );
         assert_eq!(mode, FilterMode::ExplicitSelection);
 
-        let (without_root_directory, mode) =
-            resolver.resolve(&None, &["!{.}".to_string()]).unwrap();
+        let (without_root_directory, mode) = resolver
+            .resolve(&plain_selection(parsed(&["!{.}"])))
+            .unwrap();
         assert_eq!(
             without_root_directory.into_keys().collect::<HashSet<_>>(),
             HashSet::from([aggregate.clone()])
@@ -1845,14 +1774,16 @@ mod test {
             "!{{.}} explicitly excludes the root Turbo namespace"
         );
 
-        let (root_namespace, mode) = resolver.resolve(&None, &["//".to_string()]).unwrap();
+        let (root_namespace, mode) = resolver.resolve(&plain_selection(parsed(&["//"]))).unwrap();
         assert_eq!(
             root_namespace.into_keys().collect::<HashSet<_>>(),
             HashSet::from([PackageName::Root])
         );
         assert_eq!(mode, FilterMode::ExplicitSelection);
 
-        let (without_root_namespace, mode) = resolver.resolve(&None, &["!//".to_string()]).unwrap();
+        let (without_root_namespace, mode) = resolver
+            .resolve(&plain_selection(parsed(&["!//"])))
+            .unwrap();
         assert_eq!(
             without_root_namespace.into_keys().collect::<HashSet<_>>(),
             HashSet::from([aggregate])
@@ -1874,7 +1805,7 @@ mod test {
         );
 
         let (packages, mode) = resolver
-            .resolve(&None, &["{.}...[main]".to_string()])
+            .resolve(&plain_selection(parsed(&["{.}...[main]"])))
             .unwrap();
 
         assert_eq!(mode, FilterMode::ExplicitSelection);
@@ -1969,7 +1900,7 @@ mod test {
             .into_iter()
             .collect();
         let mut builder = PackageGraph::builder(&root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Pnpm6))
             .with_package_jsons(Some(package_jsons))
             .with_contributor(Arc::new(ColocatedContributor {
                 id: ToolchainId::new("test-consumer"),
@@ -1977,10 +1908,13 @@ mod test {
                     vec![
                         DiscoveredPackage::package(
                             Some("consumer".to_string()),
-                            PackageJson::default(),
                             root.join_components(&["packages", "consumer", "package.json"]),
                         )
-                        .with_native_relationships(consumer_relationships),
+                        .with_native_relationships(consumer_relationships)
+                        .with_task_contract(
+                            turborepo_repository::task_contracts::ScopeTaskContract::empty()
+                                .with_package_json_scope(),
+                        ),
                     ],
                     vec![WorkspaceRoot::new("test-consumer", root.clone())],
                 ),
@@ -1992,7 +1926,6 @@ mod test {
                     vec![
                         DiscoveredPackage::package(
                             Some(name.to_string()),
-                            PackageJson::default(),
                             root.join_components(&["apps", "shared", manifest]),
                         )
                         .with_native_relationships(vec![
@@ -2009,6 +1942,69 @@ mod test {
         }
         let graph = builder.build().await.unwrap();
         (tempdir, root, graph)
+    }
+
+    #[tokio::test]
+    async fn package_filters_match_bare_and_toolchain_qualified_names() {
+        let (_tempdir, root, graph) = make_colocated_graph(&[
+            (ToolchainId::RUST, "child", "Cargo.toml"),
+            (ToolchainId::GO, "child", "go.mod"),
+            (ToolchainId::PYTHON, "unique", "pyproject.toml"),
+        ])
+        .await;
+        let resolver = FilterResolver::new_with_change_detector(
+            &graph,
+            &root,
+            None,
+            TestChangeDetector::new(&[]),
+        );
+        for (pattern, expected) in [
+            ("child", &["javascript:child", "rust:child", "go:child"][..]),
+            ("chi*", &["javascript:child", "rust:child", "go:child"]),
+            ("rust:child", &["rust:child"]),
+            ("go:*", &["go:child"]),
+            ("python:unique", &["unique"]),
+            ("python:*", &["unique"]),
+            ("javascript:child", &["javascript:child"]),
+            ("javascript:@repo/js", &["@repo/js"]),
+            (
+                "javascript:*",
+                &[
+                    "apps",
+                    "javascript:child",
+                    "@repo/js",
+                    "unrelated",
+                    "native-dep",
+                ],
+            ),
+            ("rust*", &[]),
+        ] {
+            let (selected, _) = resolver
+                .resolve(&plain_selection(parsed(&[pattern])))
+                .unwrap();
+            assert_eq!(
+                selected.into_keys().collect::<HashSet<_>>(),
+                expected.iter().copied().map(PackageName::from).collect(),
+                "{pattern}"
+            );
+        }
+
+        let inference = PackageInference::calculate(
+            &root,
+            &AnchoredSystemPathBuf::from_raw("apps/shared/child").unwrap(),
+            &graph,
+        );
+        let inferred = FilterResolver::new_with_change_detector(
+            &graph,
+            &root,
+            Some(inference),
+            TestChangeDetector::new(&[]),
+        );
+        let (selected, _) = inferred.resolve(&plain_selection(Vec::new())).unwrap();
+        assert_eq!(
+            selected.into_keys().collect::<Vec<_>>(),
+            [PackageName::from("javascript:child")]
+        );
     }
 
     #[tokio::test]
@@ -2157,21 +2153,11 @@ mod test {
         impl GitChangeDetector for CountingChangeDetector {
             fn changed_packages(
                 &self,
-                from_ref: Option<&str>,
-                to_ref: Option<&str>,
-                include_uncommitted: bool,
-                allow_unknown_objects: bool,
-                merge_base: bool,
+                range: &GitRange,
             ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
                 self.calls.set(self.calls.get() + 1);
                 TestChangeDetector::new(&[("main", None, &["rust-pkg", "unrelated"])])
-                    .changed_packages(
-                        from_ref,
-                        to_ref,
-                        include_uncommitted,
-                        allow_unknown_objects,
-                        merge_base,
-                    )
+                    .changed_packages(range)
             }
         }
 
@@ -2195,10 +2181,7 @@ mod test {
         );
 
         let (selected, _) = resolver
-            .resolve(
-                &Some((Some("main".to_string()), None)),
-                &["!@repo/js".to_string()],
-            )
+            .resolve(&plain_selection(parsed(&["...[main]", "!@repo/js"])))
             .unwrap();
         assert_eq!(
             selected.into_keys().collect::<HashSet<_>>(),
@@ -2294,7 +2277,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["backend".to_string()],
+            vec!["javascript:backend".to_string()],
             "Expected to infer 'backend' package"
         );
         assert_eq!(
@@ -2308,7 +2291,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["backend".to_string()],
+            vec!["javascript:backend".to_string()],
             "Expected to infer 'backend' package from subdirectory"
         );
         assert_eq!(
@@ -2335,7 +2318,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["ui".to_string()],
+            vec!["javascript:ui".to_string()],
             "Expected to infer the deepest package 'ui'"
         );
         assert_eq!(
@@ -2349,7 +2332,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["web".to_string()],
+            vec!["javascript:web".to_string()],
             "Expected to infer 'web' package"
         );
         assert_eq!(
@@ -2568,7 +2551,9 @@ mod test {
             TestChangeDetector::new(changed),
         );
         let patterns: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
-        let (_, mode) = resolver.resolve(affected, &patterns).unwrap();
+        let (_, mode) = resolver
+            .resolve(&selection(affected, parsed(&patterns)))
+            .unwrap();
         mode
     }
 
@@ -2699,7 +2684,9 @@ mod test {
         );
         let affected = Some((Some("main".to_string()), None));
         let patterns: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
-        let (pkgs, _) = resolver.resolve(&affected, &patterns).unwrap();
+        let (pkgs, _) = resolver
+            .resolve(&selection(&affected, parsed(&patterns)))
+            .unwrap();
         pkgs.into_keys().collect()
     }
 
@@ -2814,7 +2801,7 @@ mod test {
             TestChangeDetector::new(&[("main", None, &["project-5"])]),
         );
         let affected = Some((Some("main".to_string()), None));
-        let (pkgs, _) = resolver.resolve(&affected, &[]).unwrap();
+        let (pkgs, _) = resolver.resolve(&selection(&affected, Vec::new())).unwrap();
         let names: HashSet<PackageName> = pkgs.into_keys().collect();
         assert_eq!(
             names,
@@ -2822,6 +2809,130 @@ mod test {
                 PackageName::from("project-5"),
                 PackageName::from("project-0"),
             ])
+        );
+    }
+
+    fn resolve_affected_with_inference(
+        inference_path: &str,
+        patterns: &[&str],
+        changed: &[(&str, Option<&str>, &[&str])],
+    ) -> HashMap<PackageName, PackageInclusionReason> {
+        let (_tempdir, base_resolver) = make_project(
+            &[
+                ("packages/project-0", "packages/project-1"),
+                ("packages/project-0", "project-5"),
+            ],
+            &["project-3"],
+            None,
+            TestChangeDetector::new(changed),
+        );
+        let inference = PackageInference::calculate(
+            base_resolver.turbo_root,
+            &AnchoredSystemPathBuf::from_raw(inference_path).unwrap(),
+            base_resolver.pkg_graph,
+        );
+        let resolver = FilterResolver::new_with_change_detector(
+            base_resolver.pkg_graph,
+            base_resolver.turbo_root,
+            Some(inference),
+            TestChangeDetector::new(changed),
+        );
+        let affected = Some((Some("main".to_string()), None));
+        let patterns: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
+        let (pkgs, _) = resolver
+            .resolve(&selection(&affected, parsed(&patterns)))
+            .unwrap();
+        pkgs
+    }
+
+    #[test]
+    fn affected_from_dependent_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &[],
+            &[("main", None, &["project-5"])],
+        );
+        assert_eq!(
+            pkgs.keys().cloned().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-0")])
+        );
+        assert_eq!(
+            pkgs.get(&PackageName::from("project-0")),
+            Some(&PackageInclusionReason::DependencyChanged {
+                dependency: PackageName::from("project-5"),
+            })
+        );
+    }
+
+    #[test]
+    fn affected_from_non_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages",
+            &[],
+            &[("main", None, &["project-5", "project-3"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-0")])
+        );
+    }
+
+    #[test]
+    fn affected_with_explicit_filter_from_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &["project-3"],
+            &[("main", None, &["project-3"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-3")])
+        );
+    }
+
+    #[test]
+    fn affected_with_explicit_filter_from_non_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages",
+            &["project-3"],
+            &[("main", None, &["project-3"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-3")])
+        );
+    }
+
+    #[test]
+    fn affected_with_exclude_filter_from_package_subdirectory() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &["!project-0"],
+            &[("main", None, &["project-5"])],
+        );
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-5")])
+        );
+    }
+
+    #[test]
+    fn affected_from_unaffected_package_subdirectory_is_empty() {
+        let pkgs = resolve_affected_with_inference(
+            "packages/project-0",
+            &[],
+            &[("main", None, &["project-3"])],
+        );
+        assert!(pkgs.is_empty(), "expected empty, got {pkgs:?}");
+    }
+
+    #[test]
+    fn affected_from_changed_dependency_package_subdirectory_stays_scoped() {
+        let pkgs =
+            resolve_affected_with_inference("project-5", &[], &[("main", None, &["project-5"])]);
+        assert_eq!(
+            pkgs.into_keys().collect::<HashSet<_>>(),
+            HashSet::from([PackageName::from("project-5")])
         );
     }
 }

@@ -1,6 +1,7 @@
 import path from "node:path";
 import * as turboWorkspaces from "@turbo/workspaces";
-import * as turboUtils from "@turbo/utils";
+import * as managers from "@turbo/utils/managers";
+import type { PackageManager } from "@turbo/utils/types";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect, jest, afterEach } from "@jest/globals";
 import { getTurboUpgradeCommand } from "../src/commands/migrate/steps/get-turbo-upgrade-command";
@@ -15,7 +16,7 @@ jest.mock<typeof import("@turbo/workspaces")>("@turbo/workspaces", () => ({
 
 interface TestCase {
   version: string;
-  packageManager: turboUtils.PackageManager;
+  packageManager: PackageManager;
   packageManagerVersion: string;
   fixture: string;
   expected: string;
@@ -272,6 +273,43 @@ const LOCAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package",
     expected: "yarn add turbo@latest"
   },
+  // vlt - workspaces
+  {
+    version: "latest",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "normal-workspaces-dev-install",
+    expected: "vlt install turbo@latest --save-dev"
+  },
+  {
+    version: "1.6.3",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "normal-workspaces-dev-install",
+    expected: "vlt install turbo@1.6.3 --save-dev"
+  },
+  {
+    version: "latest",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "normal-workspaces",
+    expected: "vlt install turbo@latest"
+  },
+  // vlt - single package
+  {
+    version: "latest",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "single-package-dev-install",
+    expected: "vlt install turbo@latest --save-dev"
+  },
+  {
+    version: "latest",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "single-package",
+    expected: "vlt install turbo@latest"
+  },
   // nub - workspaces
   {
     version: "latest",
@@ -514,6 +552,21 @@ const GLOBAL_INSTALL_COMMANDS: Array<TestCase> = [
     fixture: "single-package-dev-install",
     expected: "yarn add turbo@latest --dev"
   },
+  // vlt
+  {
+    version: "latest",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "normal-workspaces-dev-install",
+    expected: "vlt install turbo@latest --global"
+  },
+  {
+    version: "1.6.3",
+    packageManager: "vlt",
+    packageManagerVersion: "1.9.0",
+    fixture: "single-package",
+    expected: "vlt install turbo@1.6.3 --global"
+  },
   // nub
   {
     version: "latest",
@@ -563,24 +616,26 @@ describe("get-turbo-upgrade-command", () => {
           }
         });
       const mockGetPackageManagersBinPaths = jest
-        .spyOn(turboUtils, "getPackageManagersBinPaths")
+        .spyOn(managers, "getPackageManagersBinPaths")
         .mockResolvedValue({
           pnpm: undefined,
           npm: undefined,
           yarn: undefined,
           bun: undefined,
           nub: undefined,
-          aube: undefined
+          aube: undefined,
+          vlt: undefined
         });
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: packageManager === "pnpm" ? packageManagerVersion : undefined,
           npm: packageManager === "npm" ? packageManagerVersion : undefined,
           yarn: packageManager === "yarn" ? packageManagerVersion : undefined,
           bun: packageManager === "bun" ? packageManagerVersion : undefined,
           nub: packageManager === "nub" ? packageManagerVersion : undefined,
-          aube: packageManager === "aube" ? packageManagerVersion : undefined
+          aube: packageManager === "aube" ? packageManagerVersion : undefined,
+          vlt: packageManager === "vlt" ? packageManagerVersion : undefined
         });
 
       const project = getWorkspaceDetailsMockReturnValue({
@@ -629,25 +684,27 @@ describe("get-turbo-upgrade-command", () => {
           return undefined;
         });
       const mockGetPackageManagersBinPaths = jest
-        .spyOn(turboUtils, "getPackageManagersBinPaths")
+        .spyOn(managers, "getPackageManagersBinPaths")
         .mockResolvedValue({
           pnpm: `/global/pnpm/bin`,
           npm: `/global/npm/bin`,
           yarn: `/global/yarn/bin`,
           bun: `/global/bun/bin`,
           nub: `/global/nub/bin`,
-          aube: `/global/aube/bin`
+          aube: `/global/aube/bin`,
+          vlt: `/global/vlt/bin`
         });
 
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: packageManager === "pnpm" ? packageManagerVersion : undefined,
           npm: packageManager === "npm" ? packageManagerVersion : undefined,
           yarn: packageManager === "yarn" ? packageManagerVersion : undefined,
           bun: packageManager === "bun" ? packageManagerVersion : undefined,
           nub: packageManager === "nub" ? packageManagerVersion : undefined,
-          aube: packageManager === "aube" ? packageManagerVersion : undefined
+          aube: packageManager === "aube" ? packageManagerVersion : undefined,
+          vlt: packageManager === "vlt" ? packageManagerVersion : undefined
         });
 
       const project = getWorkspaceDetailsMockReturnValue({
@@ -740,6 +797,28 @@ describe("get-turbo-upgrade-command", () => {
       expect(upgradeCommand).toEqual("npm install");
     });
 
+    it("returns vlt install when catalog is used with vlt", async () => {
+      const { root } = useFixture({ fixture: "pnpm-catalog-default" });
+
+      const project = getWorkspaceDetailsMockReturnValue({
+        root,
+        packageManager: "vlt"
+      });
+
+      const catalogInfo: CatalogInfo = {
+        catalogName: null,
+        catalogFile: path.join(root, "pnpm-workspace.yaml"),
+        installType: "devDependencies"
+      };
+
+      const upgradeCommand = await getTurboUpgradeCommand({
+        project,
+        catalogInfo
+      });
+
+      expect(upgradeCommand).toEqual("vlt install");
+    });
+
     it("returns nub install when catalog is used with nub", async () => {
       const { root } = useFixture({ fixture: "pnpm-catalog-default" });
 
@@ -779,14 +858,15 @@ describe("get-turbo-upgrade-command", () => {
         });
 
       const mockGetAvailablePackageManagers = jest
-        .spyOn(turboUtils, "getAvailablePackageManagers")
+        .spyOn(managers, "getAvailablePackageManagers")
         .mockResolvedValue({
           pnpm: "8.0.0",
           npm: undefined,
           yarn: undefined,
           bun: undefined,
           nub: undefined,
-          aube: undefined
+          aube: undefined,
+          vlt: undefined
         });
 
       const project = getWorkspaceDetailsMockReturnValue({
@@ -839,14 +919,15 @@ describe("get-turbo-upgrade-command", () => {
           });
 
         const mockGetAvailablePackageManagers = jest
-          .spyOn(turboUtils, "getAvailablePackageManagers")
+          .spyOn(managers, "getAvailablePackageManagers")
           .mockResolvedValue({
             pnpm: "8.0.0",
             npm: undefined,
             yarn: undefined,
             bun: undefined,
             nub: undefined,
-            aube: undefined
+            aube: undefined,
+            vlt: undefined
           });
 
         const project = getWorkspaceDetailsMockReturnValue({

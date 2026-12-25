@@ -185,17 +185,34 @@ async function getAubeBinPath() {
   return path.dirname(aubeBinaryPath);
 }
 
+async function getVltBinPath() {
+  // vlt installs global packages into its global project instead of next to
+  // the vlt binary, and prints the location of that project as a JSON string
+  const vltGlobalDir = await exec("vlt", ["config", "get", "global-dir"]);
+  if (!vltGlobalDir) {
+    return undefined;
+  }
+
+  try {
+    const globalDir: unknown = JSON.parse(vltGlobalDir);
+    return typeof globalDir === "string" ? globalDir : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function getAvailablePackageManagers(
   options: PackageManagerDetectionOptions = {}
 ): Promise<Record<PackageManager, string | undefined>> {
   const projectRoot = options.projectRoot ?? process.cwd();
-  const [yarn, npm, pnpm, bun, nub, aube] = await Promise.all([
+  const [yarn, npm, pnpm, bun, nub, aube, vlt] = await Promise.all([
     getYarnVersion(projectRoot),
     exec("npm", ["--version"]),
     exec("pnpm", ["--version"]),
     exec("bun", ["--version"]),
     exec("nub", ["--version"]),
-    exec("aube", ["--version"])
+    exec("aube", ["--version"]),
+    exec("vlt", ["--version"])
   ]);
 
   return {
@@ -204,7 +221,8 @@ export async function getAvailablePackageManagers(
     npm: parsePackageManagerVersion(npm),
     bun: parsePackageManagerVersion(bun),
     nub: parsePackageManagerVersion(nub),
-    aube: parsePackageManagerVersion(aube)
+    aube: parsePackageManagerVersion(aube),
+    vlt: parsePackageManagerVersion(vlt)
   };
 }
 
@@ -212,13 +230,14 @@ export async function getPackageManagersBinPaths(
   options: PackageManagerDetectionOptions = {}
 ): Promise<Record<PackageManager, string | undefined>> {
   const projectRoot = options.projectRoot ?? process.cwd();
-  const [yarn, npm, pnpm, bun, nub, aube] = await Promise.all([
+  const [yarn, npm, pnpm, bun, nub, aube, vlt] = await Promise.all([
     getYarnBinPath(projectRoot),
     exec("npm", ["config", "get", "prefix"]),
     exec("pnpm", ["bin", "--global"]),
     exec("bun", ["pm", "--g", "bin"]),
     getNubBinPath(),
-    getAubeBinPath()
+    getAubeBinPath(),
+    getVltBinPath()
   ]);
 
   return {
@@ -227,6 +246,7 @@ export async function getPackageManagersBinPaths(
     npm,
     bun,
     nub,
-    aube
+    aube,
+    vlt
   };
 }

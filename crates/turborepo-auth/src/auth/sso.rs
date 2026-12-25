@@ -5,24 +5,22 @@ use std::{
 };
 
 use tracing::warn;
-use turborepo_api_client::{Client, TokenClient};
-use turborepo_types::Credential;
-use turborepo_ui::{ColorConfig, start_spinner};
+use turborepo_api_client::{Client, TokenClient, is_vercel_url};
+use turborepo_secret::Credential;
+use turborepo_style::{ColorConfig, start_spinner};
 use url::Url;
 
-use super::login::{
-    is_auth_rejection_error, is_inactive_token_error, login_vercel_device_flow,
-    valid_token_callback,
-};
+use super::login::{is_inactive_token_error, login_vercel_device_flow, valid_token_callback};
 use crate::{
     Error, LoginOptions, Token,
     auth::{
         ExistingTokenSource, classify_existing_vercel_token, ensure_non_vercel_redirect_allowed,
-        ensure_trusted_vercel_api, generate_csrf_state, is_vercel,
-        should_attempt_vercel_token_refresh, should_skip_existing_token_for_login,
+        ensure_trusted_vercel_api, generate_csrf_state, should_attempt_vercel_token_refresh,
+        should_skip_existing_token_for_login,
     },
     device_flow::TokenSet,
-    error, ui,
+    error,
+    ui::{self, RemoteCacheHint},
 };
 
 const DEFAULT_SSO_PROVIDER: &str = "SAML/OIDC Single Sign-On";
@@ -77,12 +75,17 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
     sso_team: &str,
     valid_message: &str,
     color_config: &ColorConfig,
+    remote_cache_hint: RemoteCacheHint,
 ) -> Result<ExistingSSOTokenAction, Error> {
     match classify_existing_sso_token(
         token.clone(),
         api_client,
         sso_team,
-        Some(valid_token_callback(valid_message, color_config)),
+        Some(valid_token_callback(
+            valid_message,
+            color_config,
+            remote_cache_hint,
+        )),
     )
     .await
     {
@@ -98,16 +101,20 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
                 Token::existing_secret(recovered_token),
                 api_client,
                 sso_team,
-                Some(valid_token_callback(valid_message, color_config)),
+                Some(valid_token_callback(
+                    valid_message,
+                    color_config,
+                    remote_cache_hint,
+                )),
             )
             .await
             {
                 Ok(result) => Ok(result),
-                Err(err) if is_auth_rejection_error(&err) => Ok(ExistingSSOTokenAction::Discard),
+                Err(err) if err.is_auth_rejection() => Ok(ExistingSSOTokenAction::Discard),
                 Err(err) => Err(err),
             }
         }
-        Err(err) if is_auth_rejection_error(&err) => {
+        Err(err) if err.is_auth_rejection() => {
             let Some(recovered_token) =
                 crate::auth::recover_token_after_forbidden(token.into_inner()).await?
             else {
@@ -118,12 +125,16 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
                 Token::existing_secret(recovered_token),
                 api_client,
                 sso_team,
-                Some(valid_token_callback(valid_message, color_config)),
+                Some(valid_token_callback(
+                    valid_message,
+                    color_config,
+                    remote_cache_hint,
+                )),
             )
             .await
             {
                 Ok(result) => Ok(result),
-                Err(err) if is_auth_rejection_error(&err) => Ok(ExistingSSOTokenAction::Discard),
+                Err(err) if err.is_auth_rejection() => Ok(ExistingSSOTokenAction::Discard),
                 Err(err) => Err(err),
             }
         }
@@ -162,13 +173,14 @@ pub async fn sso_login<T: Client + TokenClient>(
         existing_token,
         force,
         sso_login_callback_port,
-        // SSO login validates team access via `is_valid_sso` instead.
-        linked_team_id: _,
-        linked_team_slug: _,
+        linked_team_id,
+        linked_team_slug,
     } = *options;
 
     let sso_team = sso_team.ok_or(Error::EmptySSOTeam)?;
-    let is_vercel_login = is_vercel(login_url_configuration);
+    let is_vercel_login = is_vercel_url(login_url_configuration);
+    let remote_cache_hint =
+        RemoteCacheHint::for_login(is_vercel_login, linked_team_id, linked_team_slug);
     if is_vercel_login {
         ensure_trusted_vercel_api(api_client)?;
     }
@@ -178,11 +190,7 @@ pub async fn sso_login<T: Client + TokenClient>(
     // For Vercel logins, --force is silently ignored.
     if !force || is_vercel_login {
         if let Some(token) = existing_token {
-            let token_source = if token.is_saved_vercel() {
-                classify_existing_vercel_token(token.expose())?
-            } else {
-                ExistingTokenSource::Other
-            };
+            let token_source = classify_existing_vercel_token(token);
             let skip_existing_token = should_skip_existing_token_for_login(
                 token_source,
                 is_vercel_login,
@@ -192,7 +200,7 @@ pub async fn sso_login<T: Client + TokenClient>(
             if is_vercel_login && should_attempt_vercel_token_refresh(token_source) {
                 match crate::auth::get_token_with_refresh_for_login().await {
                     Ok(Some(token_secret)) => {
-                        if classify_existing_vercel_token(token_secret.expose())?
+                        if classify_existing_vercel_token(&token_secret)
                             != ExistingTokenSource::LegacyAuth
                         {
                             match classify_existing_sso_token_with_recovery(
@@ -201,6 +209,7 @@ pub async fn sso_login<T: Client + TokenClient>(
                                 sso_team,
                                 &format!("Using existing Vercel login for team: {sso_team}"),
                                 color_config,
+                                remote_cache_hint,
                             )
                             .await?
                             {
@@ -224,6 +233,7 @@ pub async fn sso_login<T: Client + TokenClient>(
                         sso_team,
                         "Using existing Vercel login.",
                         color_config,
+                        remote_cache_hint,
                     )
                     .await?
                 } else {
@@ -231,7 +241,11 @@ pub async fn sso_login<T: Client + TokenClient>(
                         Token::existing_secret(token.clone()),
                         api_client,
                         sso_team,
-                        Some(valid_token_callback("Using existing login.", color_config)),
+                        Some(valid_token_callback(
+                            "Using existing login.",
+                            color_config,
+                            remote_cache_hint,
+                        )),
                     )
                     .await?
                 };
@@ -244,7 +258,7 @@ pub async fn sso_login<T: Client + TokenClient>(
         } else if is_vercel_login {
             match crate::auth::get_token_with_refresh_for_login().await {
                 Ok(Some(token_secret)) => {
-                    if classify_existing_vercel_token(token_secret.expose())?
+                    if classify_existing_vercel_token(&token_secret)
                         != ExistingTokenSource::LegacyAuth
                     {
                         match classify_existing_sso_token_with_recovery(
@@ -253,6 +267,7 @@ pub async fn sso_login<T: Client + TokenClient>(
                             sso_team,
                             &format!("Using existing Vercel login for team: {sso_team}"),
                             color_config,
+                            remote_cache_hint,
                         )
                         .await?
                         {
@@ -270,8 +285,13 @@ pub async fn sso_login<T: Client + TokenClient>(
     }
 
     if is_vercel_login {
-        let (token, token_set) =
-            login_vercel_device_flow(api_client, color_config, login_url_configuration).await?;
+        let (token, token_set) = login_vercel_device_flow(
+            api_client,
+            color_config,
+            login_url_configuration,
+            remote_cache_hint,
+        )
+        .await?;
 
         return match token
             .is_valid_sso(api_client, sso_team, Option::<fn(&str)>::None)
@@ -290,6 +310,7 @@ pub async fn sso_login<T: Client + TokenClient>(
         login_url_source,
         api_url_source,
         sso_team,
+        color_config,
         port,
     )
     .await?;
@@ -310,7 +331,7 @@ pub async fn sso_login<T: Client + TokenClient>(
         .await
         .map_err(Error::FailedToFetchUser)?;
 
-    ui::print_cli_authorized(&user_response.user.email, color_config);
+    ui::print_cli_authorized(&user_response.user.email, color_config, remote_cache_hint);
 
     Ok((Token::New(verified_token), None))
 }
@@ -324,6 +345,7 @@ async fn sso_redirect<T: Client>(
     login_url_source: Option<turborepo_types::ConfigurationSource>,
     api_url_source: Option<turborepo_types::ConfigurationSource>,
     sso_team: &str,
+    color_config: &ColorConfig,
     port: u16,
 ) -> Result<String, Error> {
     let mut login_url =
@@ -356,8 +378,8 @@ async fn sso_redirect<T: Client>(
         .append_pair("next", &redirect_url)
         .append_pair("state", &state);
 
-    println!(">>> Opening browser to {login_url}");
-    let spinner = start_spinner("Waiting for your authorization...");
+    turborepo_stdio::stdoutln!(">>> Opening browser to {login_url}");
+    let spinner = start_spinner(color_config, "Waiting for your authorization...");
     let url = login_url.as_str();
 
     if !cfg!(test) && webbrowser::open(url).is_err() {
@@ -633,7 +655,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sso_login_missing_team() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {
@@ -656,7 +678,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_sso_login_with_existing_token() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {
@@ -680,7 +702,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_vercel_sso_rejects_untrusted_api_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::with_base_url("https://attacker.test/api");
 
         let options = LoginOptions {
@@ -708,7 +730,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_non_vercel_sso_rejects_repo_controlled_login_url() {
-        let color_config = turborepo_ui::ColorConfig::new(false);
+        let color_config = turborepo_style::ColorConfig::new(false);
         let api_client = MockApiClient::new();
 
         let options = LoginOptions {

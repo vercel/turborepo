@@ -86,7 +86,14 @@ pub fn prefetch(
     offline: bool,
     env: &BTreeMap<String, OsString>,
 ) -> Result<(), Error> {
-    prefetch_to(root, cargo, cargo_home, offline, env, &mut io::stderr())
+    prefetch_to(
+        root,
+        cargo,
+        cargo_home,
+        offline,
+        env,
+        &mut turborepo_stdio::stderr(),
+    )
 }
 
 /// [`prefetch`], with Cargo's diagnostics written to `diagnostics` once it

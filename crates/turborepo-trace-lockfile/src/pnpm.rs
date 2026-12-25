@@ -15,7 +15,7 @@ use crate::{
         CatalogEntry, DepEdge, DepKind, Importer, LockedPackage, Lockfile, LockfileFormat,
         LockfileMeta, PackageFlags, Platform, Target, join_importer_path,
     },
-    util::{FxHashMap, pnpm_patch_hash, split_name_at, strip_paren_suffix},
+    util::{self, FxHashMap, pnpm_patch_hash, split_name_at, strip_paren_suffix},
     yaml::{Node, Parser, YamlError},
 };
 
@@ -174,10 +174,20 @@ pub fn parse(src: &str) -> Result<Lockfile> {
         });
     }
     // v9: fill snapshots from their `packages` entry. Several snapshots (peer
-    // variants) share one entry.
+    // variants) share one entry. Each copy counts toward the expanded-metadata
+    // budget so a peer-suffix fan-out cannot allocate without bound.
+    let mut expanded = 0usize;
     for mut pkg in snapshots {
         if let Some(info) = infos.get_mut(strip_paren_suffix(&pkg.id)) {
             info.used = true;
+            expanded = expanded.saturating_add(info_bytes(info));
+            if expanded > util::MAX_EXPANDED_BYTES {
+                return Err(Error::Syntax {
+                    format: LockfileFormat::Pnpm,
+                    line: 1,
+                    message: "expanded metadata budget exceeded".into(),
+                });
+            }
             apply_info(&mut pkg, info.clone());
         }
         packages.push(pkg);
@@ -318,6 +328,17 @@ fn ref_to_id(name: &str, reference: &str, major: Major) -> String {
             }
         }
     }
+}
+
+fn info_bytes(info: &PkgInfo) -> usize {
+    let s = |v: &Option<String>| v.as_ref().map_or(0, String::len);
+    s(&info.name)
+        + s(&info.version)
+        + s(&info.integrity)
+        + s(&info.resolution)
+        + info.platform.os.iter().map(String::len).sum::<usize>()
+        + info.platform.cpu.iter().map(String::len).sum::<usize>()
+        + info.platform.libc.iter().map(String::len).sum::<usize>()
 }
 
 fn pkg_info(node: &Node<'_>) -> PkgInfo {

@@ -84,7 +84,11 @@ pub struct Moved {
 /// cannot define first-party path mappings); what else the base holds is not
 /// known.
 pub fn extends_uninstalled(path: &Path, text: &str) -> bool {
-    super::fs::redirect_missing_bases(&DirCache::new(), path, text).is_some()
+    // A rewrite that stops is not a config whose bases are known.
+    matches!(
+        super::fs::redirect_missing_bases(&DirCache::new(), path, text),
+        Ok(Some(_)) | Err(_)
+    )
 }
 
 /// What the loader makes of a project config ([`Projects::load`]).

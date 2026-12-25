@@ -7,6 +7,7 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 pub mod global_hash;
+pub mod plan;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -15,6 +16,7 @@ use std::{
 
 use dashmap::DashMap;
 pub use global_hash::*;
+pub use plan::*;
 use rayon::prelude::*;
 use serde::Serialize;
 use thiserror::Error;
@@ -29,12 +31,12 @@ use turborepo_env::{BySource, DetailedMap, EnvironmentVariableMap, WildcardMapCa
 use turborepo_frameworks::{Framework, Slug as FrameworkSlug, infer_framework};
 use turborepo_hash::{FileHashes, TaskHashable, TurboHash};
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageTaskContext};
-use turborepo_scm::{RepoGitIndex, SCM};
+use turborepo_scm::{OidHash, RepoGitIndex, SCM};
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::task::PackageTaskEventBuilder;
 use turborepo_types::{
     EffectiveTaskInputs, EnvMode, HashTrackerCacheHitMetadata, HashTrackerDetailedMap,
-    HashTrackerInfo, RunOptsHashInfo, TaskCommandOverride, TaskDefinitionHashInfo, TaskInputs,
+    HashTrackerInfo, TaskCommandOverride, TaskDefinitionHashInfo, TaskInputs,
 };
 
 fn env_var_names_for_debug_log(env_vars: &EnvironmentVariableMap) -> Vec<String> {
@@ -66,10 +68,10 @@ pub enum Error {
     MissingPackageFileHash(String),
     #[error("Missing hash for dependent task {0}.")]
     MissingDependencyTaskHash(String),
+    #[error("The task graph contains a cycle.")]
+    TaskGraphCycle,
     #[error("Cannot acquire lock for task hash tracker.")]
     Mutex,
-    #[error("Missing environment variables for {0}.")]
-    MissingEnvVars(TaskId<'static>),
     #[error(
         "Error processing environment patterns for task {task_id} (including global exclusions): \
          {err}"
@@ -92,7 +94,7 @@ pub enum Error {
 #[derive(Debug, Default, Clone)]
 pub struct PackageInputsHashes {
     hashes: HashMap<TaskId<'static>, String>,
-    expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes>>,
+    expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes<OidHash>>>,
 }
 
 pub const JIT_DEFERRED_TASK_HASH_MESSAGE: &str = "Deferred because JIT hashing mode was used.";
@@ -224,7 +226,9 @@ impl PackageInputsHashes {
         // in the globwalk and hash_objects layers, so we can safely parallelize
         // all keys on rayon without worrying about fd exhaustion.
         let hash_span = tracing::info_span!("hash_unique_inputs").entered();
-        let file_hash_results: Vec<Result<(Arc<FileHashes>, String), Error>> = unique_keys
+        // A task's file hashes paired with the key they hash to.
+        type FileHashesAndKey = (Arc<FileHashes<OidHash>>, String);
+        let file_hash_results: Vec<Result<FileHashesAndKey, Error>> = unique_keys
             .into_par_iter()
             .map(|(package_path, effective_inputs)| {
                 let inputs = effective_inputs.declared;
@@ -270,7 +274,7 @@ impl PackageInputsHashes {
             })
             .collect();
 
-        let file_hash_results: Vec<(Arc<FileHashes>, String)> = file_hash_results
+        let file_hash_results: Vec<FileHashesAndKey> = file_hash_results
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
         drop(hash_span);
@@ -335,14 +339,35 @@ pub struct TaskHashTrackerState {
     #[serde(skip)]
     package_task_cache: HashMap<TaskId<'static>, CacheHitMetadata>,
     #[serde(skip)]
-    package_task_inputs_expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes>>,
+    package_task_inputs_expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes<OidHash>>>,
+}
+
+/// Configuration options consumed by [`TaskHasher`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HashConfig {
+    /// Whether to infer the framework for each workspace.
+    pub framework_inference: bool,
+    /// Whether this is a single-package repo (not a monorepo).
+    pub single_package: bool,
+    /// Default environment mode when a task definition does not override it.
+    pub env_mode: EnvMode,
+    /// Arguments passed through to tasks after `--`.
+    pub pass_through_args: Vec<String>,
+}
+
+/// Computed hash facts for one task: its cache key, the environment its
+/// command runs with, and any detected framework.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskFacts {
+    pub hash: String,
+    pub env: EnvironmentVariableMap,
+    pub framework: Option<FrameworkSlug>,
 }
 
 /// Information shared by eager and deferred hashing of one task.
 pub struct TaskHashRequest<'a, 'context, 'dep, T> {
     pub task_id: &'a TaskId<'static>,
     pub task_definition: &'a T,
-    pub task_env_mode: EnvMode,
     pub package_context: &'a PackageTaskContext<'context>,
     pub dependency_set: &'a [&'dep TaskNode],
     pub telemetry: PackageTaskEventBuilder,
@@ -353,14 +378,14 @@ pub struct DeferredHashInputs<'a> {
     pub scm: &'a SCM,
     pub repo_root: &'a AbsoluteSystemPath,
     pub repo_index: Option<&'a RepoGitIndex>,
-    pub dependency_output_hashes: Option<Arc<FileHashes>>,
+    pub dependency_output_hashes: Option<Arc<FileHashes<OidHash>>>,
     pub dependency_output_producers: &'a HashSet<TaskId<'static>>,
 }
 
 /// Caches package-inputs hashes, and package-task hashes.
-pub struct TaskHasher<'a, R> {
+pub struct TaskHasher<'a> {
     hashes: HashMap<TaskId<'static>, String>,
-    run_opts: &'a R,
+    config: HashConfig,
     env_at_execution_start: &'a EnvironmentVariableMap,
     global_env: EnvironmentVariableMap,
     global_env_patterns: &'a [String],
@@ -382,7 +407,7 @@ pub struct TaskHasher<'a, R> {
     framework_cache: DashMap<String, Option<&'static Framework>>,
 }
 
-impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
+impl<'a> TaskHasher<'a> {
     pub fn validate_package_context(
         &self,
         task_id: &TaskId<'static>,
@@ -393,7 +418,7 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
 
     pub fn new(
         package_inputs_hashes: PackageInputsHashes,
-        run_opts: &'a R,
+        config: HashConfig,
         env_at_execution_start: &'a EnvironmentVariableMap,
         global_hashes: &'a GlobalHashes,
         repository_root: &'a AbsoluteSystemPath,
@@ -411,7 +436,7 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
 
         Self {
             hashes,
-            run_opts,
+            config,
             env_at_execution_start,
             global_hashes,
             repository_root,
@@ -425,13 +450,18 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
         }
     }
 
+    /// Resolves the effective environment mode for a task.
+    pub fn task_env_mode<T: TaskDefinitionHashInfo>(&self, task_definition: &T) -> EnvMode {
+        task_definition.env_mode().unwrap_or(self.config.env_mode)
+    }
+
     /// Cache stored external resolution fingerprints for all task namespaces.
     #[tracing::instrument(skip_all)]
     pub fn precompute_external_deps_hashes(
         &mut self,
         package_graph: &PackageGraph,
     ) -> Result<(), Error> {
-        if self.run_opts.single_package() {
+        if self.config.single_package {
             return Ok(());
         }
         self.external_deps_hash_cache = compute_external_deps_hashes(package_graph)?;
@@ -453,22 +483,15 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
         &self.external_deps_hash_cache
     }
 
-    #[tracing::instrument(skip(
-        self,
-        task_definition,
-        task_env_mode,
-        package_context,
-        dependency_set
-    ))]
+    #[tracing::instrument(skip(self, task_definition, package_context, dependency_set))]
     pub fn calculate_task_hash<T: TaskDefinitionHashInfo>(
         &self,
         task_id: &TaskId<'static>,
         task_definition: &T,
-        task_env_mode: EnvMode,
         package_context: &PackageTaskContext<'_>,
         dependency_set: &[&TaskNode],
         telemetry: PackageTaskEventBuilder,
-    ) -> Result<String, Error> {
+    ) -> Result<TaskFacts, Error> {
         self.validate_package_context(task_id, package_context)?;
         let hash_of_files = self
             .hashes
@@ -478,7 +501,6 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
             TaskHashRequest {
                 task_id,
                 task_definition,
-                task_env_mode,
                 package_context,
                 dependency_set,
                 telemetry,
@@ -502,11 +524,10 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
         &self,
         task: TaskHashRequest<'_, '_, '_, T>,
         inputs: DeferredHashInputs<'_>,
-    ) -> Result<String, Error> {
+    ) -> Result<TaskFacts, Error> {
         let TaskHashRequest {
             task_id,
             task_definition,
-            task_env_mode,
             package_context,
             dependency_set,
             telemetry,
@@ -561,7 +582,6 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
             TaskHashRequest {
                 task_id,
                 task_definition,
-                task_env_mode,
                 package_context,
                 dependency_set,
                 telemetry,
@@ -575,7 +595,6 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
         &self,
         task_id: &TaskId<'static>,
         task_definition: &T,
-        task_env_mode: EnvMode,
         package_context: &PackageTaskContext<'_>,
     ) -> Result<(), Error> {
         self.validate_package_context(task_id, package_context)?;
@@ -583,8 +602,7 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
         // include once it is computed at execution time, so a dry run doesn't
         // hide them.
         let framework = self.infer_framework(task_id, package_context);
-        let env_vars =
-            self.calculate_env_vars(task_id, task_definition, task_env_mode, framework)?;
+        let env_vars = self.calculate_env_vars(task_id, task_definition, framework)?;
         self.task_hash_tracker.insert_hash(
             task_id.clone(),
             env_vars,
@@ -604,13 +622,13 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
         task_id: &TaskId<'static>,
         package_context: &PackageTaskContext<'_>,
     ) -> Option<&'static Framework> {
-        if !self.run_opts.framework_inference() {
+        if !self.config.framework_inference {
             return None;
         }
         if let Some(cached) = self.framework_cache.get(task_id.package()) {
             return *cached;
         }
-        let is_monorepo = !self.run_opts.single_package();
+        let is_monorepo = !self.config.single_package;
         let inferred = infer_framework(package_context.external_declarations(), is_monorepo);
         self.framework_cache
             .insert(task_id.package().to_string(), inferred);
@@ -622,16 +640,16 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
         task: TaskHashRequest<'_, '_, '_, T>,
         hash_of_files: &str,
         excluded_dependency_hashes: Option<&HashSet<TaskId<'static>>>,
-    ) -> Result<String, Error> {
+    ) -> Result<TaskFacts, Error> {
         let TaskHashRequest {
             task_id,
             task_definition,
-            task_env_mode,
             package_context,
             dependency_set,
             telemetry,
         } = task;
-        let is_monorepo = !self.run_opts.single_package();
+        let task_env_mode = self.task_env_mode(task_definition);
+        let is_monorepo = !self.config.single_package;
 
         let framework = self
             .infer_framework(task_id, package_context)
@@ -645,8 +663,7 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
                 telemetry.track_framework(framework.slug().to_string());
             });
         let framework_slug = framework.as_ref().map(|f| f.slug());
-        let env_vars =
-            self.calculate_env_vars(task_id, task_definition, task_env_mode, framework)?;
+        let env_vars = self.calculate_env_vars(task_id, task_definition, framework)?;
 
         let outputs = task_definition.hashable_outputs(task_id, package_context.log_namespace());
         let task_dependency_hashes =
@@ -690,7 +707,7 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
             task: task_id.task(),
             outputs,
 
-            pass_through_args: self.run_opts.pass_through_args(),
+            pass_through_args: &self.config.pass_through_args,
             env: task_definition.env(),
             resolved_env_vars: hashable_env_pairs,
             pass_through_env: task_definition.pass_through_env().unwrap_or_default(),
@@ -701,26 +718,31 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
             },
             command_opt_out: matches!(task_definition.command(), Some(TaskCommandOverride::OptOut)),
             experimental_ci: task_definition.experimental_ci(),
+            added_args: task_definition.added_args(),
         };
 
         let task_hash = task_hashable.calculate_task_hash()?;
+        let env = self.execution_env(task_env_mode, task_definition, &env_vars.all)?;
 
         let task_hash_arc: Arc<str> = Arc::from(task_hash.as_str());
         self.task_hash_tracker.insert_hash(
             task_id.clone(),
             env_vars,
             task_hash_arc,
-            framework_slug,
+            framework_slug.clone(),
         );
 
-        Ok(task_hash)
+        Ok(TaskFacts {
+            hash: task_hash,
+            env,
+            framework: framework_slug,
+        })
     }
 
     fn calculate_env_vars<T: TaskDefinitionHashInfo>(
         &self,
         task_id: &TaskId<'static>,
         task_definition: &T,
-        _task_env_mode: EnvMode,
         framework: Option<&Framework>,
     ) -> Result<DetailedMap, Error> {
         if let Some(framework) = framework {
@@ -835,11 +857,16 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
         self.task_hash_tracker.clone()
     }
 
-    pub fn env<T: TaskDefinitionHashInfo>(
+    /// The repository root every package context is validated against.
+    pub fn repository_root(&self) -> &'a AbsoluteSystemPath {
+        self.repository_root
+    }
+
+    fn execution_env<T: TaskDefinitionHashInfo>(
         &self,
-        task_id: &TaskId,
         task_env_mode: EnvMode,
         task_definition: &T,
+        hashed_env_vars: &EnvironmentVariableMap,
     ) -> Result<EnvironmentVariableMap, Error> {
         match task_env_mode {
             EnvMode::Strict => {
@@ -854,14 +881,9 @@ impl<'a, R: RunOptsHashInfo> TaskHasher<'a, R> {
                     &task_pass_through.maps,
                 );
 
-                let tracker_env = self
-                    .task_hash_tracker
-                    .env_vars(task_id)
-                    .ok_or_else(|| Error::MissingEnvVars(task_id.clone().into_owned()))?;
-
                 let mut full_task_env = EnvironmentVariableMap::default();
                 full_task_env.union(&pass_through_env_vars);
-                full_task_env.union(&tracker_env.all);
+                full_task_env.union(hashed_env_vars);
 
                 Ok(full_task_env)
             }
@@ -897,22 +919,43 @@ pub fn get_internal_deps_hash(
         }
     };
 
-    let merged = package_dirs
+    let mut file_hashes = package_dirs
         .into_par_iter()
         .map(|package_dir| {
-            scm.get_package_file_hashes::<&str>(root, package_dir, &[], false, None, repo_index)
+            let hashes = scm.get_package_file_hashes::<&str>(
+                root,
+                package_dir,
+                &[],
+                false,
+                None,
+                repo_index,
+            )?;
+            let package_prefix = package_dir.to_unix();
+            // Package-relative paths repeat across root dependencies, so the key
+            // carries the package directory. Colliding keys would drop one
+            // dependency's files from the aggregate. The repository root has no
+            // directory, so its keys stay as they are.
+            hashes
+                .into_iter()
+                .map(|(path, hash)| {
+                    let key = if package_prefix.as_str().is_empty() {
+                        path
+                    } else {
+                        RelativeUnixPathBuf::new(format!("{package_prefix}/{path}"))?
+                    };
+                    Ok((key, hash))
+                })
+                .collect::<Result<Vec<_>, Error>>()
         })
         .reduce(
-            || Ok(HashMap::new()),
+            || Ok(Vec::new()),
             |acc, hashes| {
                 let mut acc = acc?;
-                let hashes = hashes?;
-                acc.extend(hashes);
+                acc.extend(hashes?);
                 Ok(acc)
             },
         )?;
 
-    let mut file_hashes: Vec<_> = merged.into_iter().collect();
     file_hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     Ok(FileHashes(file_hashes).try_hash()?)
 }
@@ -924,7 +967,7 @@ pub fn file_hashes_for_inputs<S: AsRef<str>>(
     globs: &[S],
     default: bool,
     repo_index: Option<&RepoGitIndex>,
-) -> Result<Arc<FileHashes>, Error> {
+) -> Result<Arc<FileHashes<OidHash>>, Error> {
     scm.get_package_file_hashes(repo_root, package_path, globs, default, None, repo_index)
         .map(|h| {
             let mut v: Vec<_> = h.into_iter().collect();
@@ -934,7 +977,10 @@ pub fn file_hashes_for_inputs<S: AsRef<str>>(
         .map_err(Error::from)
 }
 
-pub fn combine_file_hashes(eager: &FileHashes, jit: &FileHashes) -> Arc<FileHashes> {
+pub fn combine_file_hashes(
+    eager: &FileHashes<OidHash>,
+    jit: &FileHashes<OidHash>,
+) -> Arc<FileHashes<OidHash>> {
     let mut combined = BTreeMap::new();
     for (path, hash) in &eager.0 {
         combined.insert(path.clone(), *hash);
@@ -946,7 +992,7 @@ pub fn combine_file_hashes(eager: &FileHashes, jit: &FileHashes) -> Arc<FileHash
 }
 
 impl TaskHashTracker {
-    pub fn new(input_expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes>>) -> Self {
+    pub fn new(input_expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes<OidHash>>>) -> Self {
         Self {
             state: Arc::new(RwLock::new(TaskHashTrackerState {
                 package_task_inputs_expanded_hashes: input_expanded_hashes,
@@ -1042,7 +1088,11 @@ impl TaskHashTracker {
         });
     }
 
-    pub fn insert_expanded_inputs(&self, task_id: TaskId<'static>, inputs: Arc<FileHashes>) {
+    pub fn insert_expanded_inputs(
+        &self,
+        task_id: TaskId<'static>,
+        inputs: Arc<FileHashes<OidHash>>,
+    ) {
         self.with_state_mut(|state| {
             state
                 .package_task_inputs_expanded_hashes
@@ -1060,7 +1110,23 @@ impl TaskHashTracker {
         });
     }
 
-    pub fn get_expanded_inputs(&self, task_id: &TaskId) -> Option<Arc<FileHashes>> {
+    /// Records what a finished task's cache did: the cache entry its outputs
+    /// came from, and the outputs caching expanded for it.
+    pub fn record_cache(
+        &self,
+        task_id: TaskId<'static>,
+        hit: Option<CacheHitMetadata>,
+        expanded_outputs: Option<Vec<AnchoredSystemPathBuf>>,
+    ) {
+        if let Some(hit) = hit {
+            self.insert_cache_status(task_id.clone(), hit);
+        }
+        if let Some(outputs) = expanded_outputs {
+            self.insert_expanded_outputs(task_id, outputs);
+        }
+    }
+
+    pub fn get_expanded_inputs(&self, task_id: &TaskId) -> Option<Arc<FileHashes<OidHash>>> {
         self.with_state(|state| {
             state
                 .package_task_inputs_expanded_hashes
@@ -1120,22 +1186,6 @@ impl HashTrackerInfo for TaskHashTracker {
     }
 }
 
-// Implement HashTrackerProvider for TaskHashTracker to allow use with
-// turborepo-task-executor's TaskExecutor.
-impl turborepo_task_executor::HashTrackerProvider for TaskHashTracker {
-    fn insert_cache_status(&self, task_id: TaskId<'static>, status: CacheHitMetadata) {
-        TaskHashTracker::insert_cache_status(self, task_id, status)
-    }
-
-    fn insert_expanded_outputs(
-        &self,
-        task_id: TaskId<'static>,
-        outputs: Vec<AnchoredSystemPathBuf>,
-    ) {
-        TaskHashTracker::insert_expanded_outputs(self, task_id, outputs)
-    }
-}
-
 #[cfg(test)]
 mod test {
     use std::sync::Arc;
@@ -1144,9 +1194,10 @@ mod test {
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
     use turborepo_repository::{
+        cargo,
         external_resolution::{
-            CARGO_RESOLUTION_DOMAIN, ExternalPackageIdentity, ExternalResolutionData,
-            ExternalResolutionDomain, PackageResolution, ResolutionCompleteness,
+            ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
+            PackageResolution, ResolutionCompleteness,
         },
         package_graph::{PackageGraph, PackageTaskContextKind},
         package_json::PackageJson,
@@ -1156,12 +1207,14 @@ mod test {
             ToolchainId, WorkspaceRoot,
         },
     };
-    use turborepo_types::{RunOptsHashInfo, TaskDefinition};
+    use turborepo_types::TaskDefinition;
 
     use super::*;
 
     #[path = "dependency_outputs_test.rs"]
     mod dependency_outputs;
+    #[path = "internal_deps_hash_test.rs"]
+    mod internal_deps_hash;
     #[path = "jit_inputs_test.rs"]
     mod jit_inputs;
     #[path = "structured_inputs_test.rs"]
@@ -1169,21 +1222,10 @@ mod test {
     #[path = "tracked_outputs_test.rs"]
     mod tracked_outputs;
 
-    struct TestRunOpts {
-        single_package: bool,
-    }
-
-    impl RunOptsHashInfo for TestRunOpts {
-        fn framework_inference(&self) -> bool {
-            false
-        }
-
-        fn single_package(&self) -> bool {
-            self.single_package
-        }
-
-        fn pass_through_args(&self) -> &[String] {
-            &[]
+    fn test_hash_config(single_package: bool) -> HashConfig {
+        HashConfig {
+            single_package,
+            ..HashConfig::default()
         }
     }
 
@@ -1221,51 +1263,17 @@ mod test {
             .unwrap()
     }
 
-    struct InferenceOpts(bool);
-    impl RunOptsHashInfo for InferenceOpts {
-        fn framework_inference(&self) -> bool {
-            self.0
-        }
-
-        fn single_package(&self) -> bool {
-            false
-        }
-
-        fn pass_through_args(&self) -> &[String] {
-            &[]
-        }
-    }
-
     /// A monorepo with a Next.js package `web` and a plain package `other`.
     async fn nextjs_graph_at(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
         use turborepo_repository::{
-            discovery::{DiscoveryResponse, PackageDiscovery},
-            package_manager::PackageManager,
+            package_manager::PackageManager, test_support::StaticPackageDiscovery,
         };
-
-        struct InjectedDiscovery;
-        impl PackageDiscovery for InjectedDiscovery {
-            async fn discover_packages(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                Ok(DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
-                    workspaces: vec![],
-                })
-            }
-
-            async fn discover_packages_blocking(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                self.discover_packages().await
-            }
-        }
 
         PackageGraph::builder(
             repo_root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(InjectedDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(HashMap::from([
             (
                 repo_root.join_components(&["apps", "web", "package.json"]),
@@ -1295,10 +1303,13 @@ mod test {
         let task_id = TaskId::new("web", "build").into_owned();
         let other_task_id = TaskId::new("other", "build").into_owned();
         let definition = TaskDefinition::default();
-        let file_hash = FileHashes(Vec::new()).hash();
+        let file_hash = FileHashes::<OidHash>(Vec::new()).hash();
         let external_hashes = compute_external_deps_hashes(&graph).unwrap();
         let calculate = |enabled: bool, public_value: &str, unrelated_value: &str| {
-            let opts = InferenceOpts(enabled);
+            let config = HashConfig {
+                framework_inference: enabled,
+                ..HashConfig::default()
+            };
             let env = EnvironmentVariableMap::from(HashMap::from([
                 ("NEXT_PUBLIC_MESSAGE".to_string(), public_value.to_string()),
                 ("UNRELATED_VALUE".to_string(), unrelated_value.to_string()),
@@ -1311,22 +1322,21 @@ mod test {
                     ]),
                     expanded_hashes: HashMap::new(),
                 },
-                &opts,
+                config,
                 &env,
                 &crate::global_hash::TEST_GLOBAL_HASHES,
                 &repo_root,
                 EnvironmentVariableMap::default(),
                 &[],
             );
-            let mut hashes = HashMap::new();
+            let mut facts = HashMap::new();
             // The graph's own external fingerprints are used by final monorepo hashes.
             hasher.set_external_deps_hash_cache(external_hashes.clone());
             for (package, id) in [("web", &task_id), ("other", &other_task_id)] {
-                let hash = hasher
+                let task_facts = hasher
                     .calculate_task_hash(
                         id,
                         &definition,
-                        EnvMode::Strict,
                         &graph
                             .package_task_context(&PackageName::from(package))
                             .unwrap(),
@@ -1334,17 +1344,21 @@ mod test {
                         PackageTaskEventBuilder::new(package, "build"),
                     )
                     .unwrap();
-                hashes.insert(package, hash);
+                facts.insert(package, task_facts);
             }
             let tracker = hasher.task_hash_tracker();
             let projected = tracker.env_vars(&task_id).unwrap();
-            let strict_env = hasher.env(&task_id, EnvMode::Strict, &definition).unwrap();
+            let web_facts = facts.remove("web").unwrap();
+            let other_facts = facts.remove("other").unwrap();
+            assert_eq!(web_facts.framework, tracker.framework(&task_id));
+            assert_eq!(other_facts.framework, tracker.framework(&other_task_id));
+            let hashes = HashMap::from([("web", web_facts.hash), ("other", other_facts.hash)]);
             (
                 hashes,
-                tracker.framework(&task_id),
-                tracker.framework(&other_task_id),
+                web_facts.framework,
+                other_facts.framework,
                 projected,
-                strict_env,
+                web_facts.env,
             )
         };
 
@@ -1426,10 +1440,13 @@ mod test {
             ),
             ("VERCEL_DEPLOYMENT_ID".to_string(), "dpl_123".to_string()),
         ]));
-        let file_hash = FileHashes(Vec::new()).hash();
+        let file_hash = FileHashes::<OidHash>(Vec::new()).hash();
 
         let project = |deferred: bool| {
-            let opts = InferenceOpts(true);
+            let config = HashConfig {
+                framework_inference: true,
+                ..HashConfig::default()
+            };
             let mut hasher = TaskHasher::new(
                 PackageInputsHashes {
                     hashes: HashMap::from([
@@ -1438,7 +1455,7 @@ mod test {
                     ]),
                     expanded_hashes: HashMap::new(),
                 },
-                &opts,
+                config,
                 &env,
                 &crate::global_hash::TEST_GLOBAL_HASHES,
                 &repo_root,
@@ -1452,14 +1469,13 @@ mod test {
                     .unwrap();
                 if deferred {
                     hasher
-                        .insert_deferred_hash(id, &definition, EnvMode::Strict, &context)
+                        .insert_deferred_hash(id, &definition, &context)
                         .unwrap();
                 } else {
                     hasher
                         .calculate_task_hash(
                             id,
                             &definition,
-                            EnvMode::Strict,
                             &context,
                             &[],
                             PackageTaskEventBuilder::new(package, "codegen"),
@@ -1515,10 +1531,13 @@ mod test {
             env: vec!["NEXT_PUBLIC_API_URL".to_string()],
             ..Default::default()
         };
-        let file_hash = FileHashes(Vec::new()).hash();
+        let file_hash = FileHashes::<OidHash>(Vec::new()).hash();
 
         let calculate = |api_url: &str, deferred: bool| {
-            let opts = InferenceOpts(true);
+            let config = HashConfig {
+                framework_inference: true,
+                ..HashConfig::default()
+            };
             let env = EnvironmentVariableMap::from(HashMap::from([
                 ("NEXT_PUBLIC_API_URL".to_string(), api_url.to_string()),
                 ("NEXT_PUBLIC_INFERRED".to_string(), "inferred".to_string()),
@@ -1531,7 +1550,7 @@ mod test {
                     ]),
                     expanded_hashes: HashMap::new(),
                 },
-                &opts,
+                config,
                 &env,
                 &crate::global_hash::TEST_GLOBAL_HASHES,
                 &repo_root,
@@ -1546,20 +1565,19 @@ mod test {
                     .unwrap();
                 if deferred {
                     hasher
-                        .insert_deferred_hash(id, &definition, EnvMode::Strict, &context)
+                        .insert_deferred_hash(id, &definition, &context)
                         .unwrap();
                 } else {
-                    let hash = hasher
+                    let facts = hasher
                         .calculate_task_hash(
                             id,
                             &definition,
-                            EnvMode::Strict,
                             &context,
                             &[],
                             PackageTaskEventBuilder::new(package, "build"),
                         )
                         .unwrap();
-                    hashes.insert(package, hash);
+                    hashes.insert(package, facts.hash);
                 }
             }
             let tracker = hasher.task_hash_tracker();
@@ -1619,14 +1637,12 @@ mod test {
                 let packages = vec![
                     DiscoveredPackage::package(
                         Some(crate_name.clone()),
-                        PackageJson::default(),
                         self.repo_root
                             .join_components(&["crates", "app", "Cargo.toml"]),
                     )
                     .with_native_relationships(Vec::new()),
                     DiscoveredPackage::aggregate(
                         workspace_name.clone(),
-                        PackageJson::default(),
                         self.repo_root.join_component("Cargo.toml"),
                     )
                     .with_native_relationships(vec![Relationship::internal(
@@ -1635,7 +1651,7 @@ mod test {
                     )]),
                 ];
                 let resolution = ExternalResolutionDomain::new(
-                    CARGO_RESOLUTION_DOMAIN.clone(),
+                    cargo::RESOLUTION_DOMAIN.clone(),
                     ToolchainId::RUST,
                     AnchoredSystemPathBuf::default(),
                     [crate_name.clone(), workspace_name.clone()],
@@ -1697,7 +1713,6 @@ mod test {
                     vec![
                         DiscoveredPackage::package(
                             Some("py-app".to_string()),
-                            PackageJson::default(),
                             self.repo_root.join_components(&[
                                 "packages",
                                 "py-app",
@@ -1728,18 +1743,18 @@ mod test {
 
     fn task_hasher<'a>(
         task_id: &TaskId<'static>,
-        run_opts: &'a TestRunOpts,
+        config: HashConfig,
         env: &'a EnvironmentVariableMap,
         repository_root: &'a AbsoluteSystemPath,
-    ) -> TaskHasher<'a, TestRunOpts> {
+    ) -> TaskHasher<'a> {
         let mut hashes = HashMap::new();
-        hashes.insert(task_id.clone(), FileHashes(Vec::new()).hash());
+        hashes.insert(task_id.clone(), FileHashes::<OidHash>(Vec::new()).hash());
         TaskHasher::new(
             PackageInputsHashes {
                 hashes,
                 expanded_hashes: HashMap::new(),
             },
-            run_opts,
+            config,
             env,
             &crate::global_hash::TEST_GLOBAL_HASHES,
             repository_root,
@@ -1751,9 +1766,13 @@ mod test {
     fn context_hash(graph: &PackageGraph, package: PackageName, single_package: bool) -> String {
         let task_id = TaskId::new(package.as_str(), "build").into_owned();
         let definition = TaskDefinition::default();
-        let opts = TestRunOpts { single_package };
         let env = EnvironmentVariableMap::default();
-        let mut hasher = task_hasher(&task_id, &opts, &env, graph.repo_root());
+        let mut hasher = task_hasher(
+            &task_id,
+            test_hash_config(single_package),
+            &env,
+            graph.repo_root(),
+        );
         if !single_package {
             hasher.precompute_external_deps_hashes(graph).unwrap();
         }
@@ -1761,33 +1780,30 @@ mod test {
             .calculate_task_hash(
                 &task_id,
                 &definition,
-                EnvMode::Strict,
                 &graph.package_task_context(&package).unwrap(),
                 &[],
                 PackageTaskEventBuilder::new(package.as_str(), "build"),
             )
             .unwrap()
+            .hash
     }
 
     fn monorepo_context_hash(graph: &PackageGraph, package: PackageName) -> String {
         let task_id = TaskId::new(package.as_str(), "build").into_owned();
         let definition = TaskDefinition::default();
-        let opts = TestRunOpts {
-            single_package: false,
-        };
         let env = EnvironmentVariableMap::default();
-        let mut hasher = task_hasher(&task_id, &opts, &env, graph.repo_root());
+        let mut hasher = task_hasher(&task_id, test_hash_config(false), &env, graph.repo_root());
         hasher.precompute_external_deps_hashes(graph).unwrap();
         hasher
             .calculate_task_hash(
                 &task_id,
                 &definition,
-                EnvMode::Strict,
                 &graph.package_task_context(&package).unwrap(),
                 &[],
                 PackageTaskEventBuilder::new(package.as_str(), "build"),
             )
             .unwrap()
+            .hash
     }
 
     #[tokio::test]
@@ -1818,30 +1834,23 @@ mod test {
             ),
             ..Default::default()
         };
-        let opts = TestRunOpts {
-            single_package: true,
-        };
         let hash_with = |name: Option<(&str, &str)>| {
             let env = EnvironmentVariableMap::from(
                 name.into_iter()
                     .map(|(key, value)| (key.to_string(), value.to_string()))
                     .collect::<HashMap<_, _>>(),
             );
-            let hasher = task_hasher(&task_id, &opts, &env, &root);
-            let hash = hasher
+            let hasher = task_hasher(&task_id, test_hash_config(true), &env, &root);
+            let facts = hasher
                 .calculate_task_hash(
                     &task_id,
                     &definition,
-                    EnvMode::Strict,
                     &package,
                     &[],
                     PackageTaskEventBuilder::new("py-app", "build"),
                 )
                 .unwrap();
-            (
-                hash,
-                hasher.env(&task_id, EnvMode::Strict, &definition).unwrap(),
-            )
+            (facts.hash, facts.env)
         };
         let baseline = hash_with(None).0;
         for (name, first, second) in [
@@ -1885,31 +1894,23 @@ mod test {
             pass_through_env: Some(vec!["RUSTUP_HOME".to_string()]),
             ..Default::default()
         };
-        let opts = TestRunOpts {
-            single_package: true,
-        };
         let hash_with = |name: Option<(&str, &str)>| {
             let env = EnvironmentVariableMap::from(
                 name.into_iter()
                     .map(|(key, value)| (key.to_string(), value.to_string()))
                     .collect::<HashMap<_, _>>(),
             );
-            let hasher = task_hasher(&task_id, &opts, &env, &root);
-            let hash = hasher
+            let hasher = task_hasher(&task_id, test_hash_config(true), &env, &root);
+            let facts = hasher
                 .calculate_task_hash(
                     &task_id,
                     &definition,
-                    EnvMode::Strict,
                     &context,
                     &[],
                     PackageTaskEventBuilder::new("cargo-app", "build"),
                 )
                 .unwrap();
-            (
-                hash,
-                hasher.env(&task_id, EnvMode::Strict, &definition).unwrap(),
-                env,
-            )
+            (facts.hash, facts.env, env)
         };
         let (baseline, _, _) = hash_with(None);
         for (name, value) in [
@@ -1939,11 +1940,23 @@ mod test {
                 strict.get(name).map(String::as_str),
                 (name == "RUSTUP_HOME").then_some(value)
             );
-            let hasher = task_hasher(&task_id, &opts, &env, &root);
+            let loose_config = HashConfig {
+                single_package: true,
+                env_mode: EnvMode::Loose,
+                ..HashConfig::default()
+            };
+            let hasher = task_hasher(&task_id, loose_config, &env, &root);
             assert_eq!(
                 hasher
-                    .env(&task_id, EnvMode::Loose, &definition)
+                    .calculate_task_hash(
+                        &task_id,
+                        &definition,
+                        &context,
+                        &[],
+                        PackageTaskEventBuilder::new("cargo-app", "build"),
+                    )
                     .unwrap()
+                    .env
                     .get(name)
                     .map(String::as_str),
                 Some(value)
@@ -1983,23 +1996,19 @@ mod test {
         assert_eq!(package_context.kind(), PackageTaskContextKind::Package);
         let task_id = TaskId::new("app", "build");
         let definition = TaskDefinition::default();
-        let opts = TestRunOpts {
-            single_package: true,
-        };
         let env = EnvironmentVariableMap::default();
-        let hasher = task_hasher(&task_id, &opts, &env, &repo_root);
+        let hasher = task_hasher(&task_id, test_hash_config(true), &env, &repo_root);
 
-        let package_hash = hasher
+        let package_facts = hasher
             .calculate_task_hash(
                 &task_id,
                 &definition,
-                EnvMode::Strict,
                 &package_context,
                 &[],
                 PackageTaskEventBuilder::new("app", "build"),
             )
             .unwrap();
-        assert!(!package_hash.is_empty());
+        assert!(!package_facts.hash.is_empty());
         assert_eq!(
             package_context.directory().to_unix().as_str(),
             "packages/app"
@@ -2009,7 +2018,6 @@ mod test {
             .calculate_task_hash(
                 &task_id,
                 &definition,
-                EnvMode::Strict,
                 &graph.package_task_context(&PackageName::Root).unwrap(),
                 &[],
                 PackageTaskEventBuilder::new("app", "build"),
@@ -2017,14 +2025,10 @@ mod test {
             .unwrap_err();
         assert!(matches!(mismatch, Error::TaskPackageMismatch { .. }));
 
-        let monorepo_opts = TestRunOpts {
-            single_package: false,
-        };
-        let error = task_hasher(&task_id, &monorepo_opts, &env, &repo_root)
+        let error = task_hasher(&task_id, test_hash_config(false), &env, &repo_root)
             .calculate_task_hash(
                 &task_id,
                 &definition,
-                EnvMode::Strict,
                 &package_context,
                 &[],
                 PackageTaskEventBuilder::new("app", "build"),
@@ -2048,25 +2052,21 @@ mod test {
 
         let task_id = TaskId::new("app", "build");
         let definition = TaskDefinition::default();
-        let opts = TestRunOpts {
-            single_package: true,
-        };
         let env = EnvironmentVariableMap::default();
-        let hasher = task_hasher(&task_id, &opts, &env, &repo_root);
-        let hash = hasher
+        let hasher = task_hasher(&task_id, test_hash_config(true), &env, &repo_root);
+        let facts = hasher
             .calculate_task_hash(
                 &task_id,
                 &definition,
-                EnvMode::Strict,
                 &context,
                 &[],
                 PackageTaskEventBuilder::new("app", "build"),
             )
             .unwrap();
 
-        assert!(!hash.is_empty());
+        assert!(!facts.hash.is_empty());
         hasher
-            .insert_deferred_hash(&task_id, &definition, EnvMode::Strict, &context)
+            .insert_deferred_hash(&task_id, &definition, &context)
             .unwrap();
         assert_eq!(
             compute_external_deps_hashes(&graph)
@@ -2099,16 +2099,12 @@ mod test {
 
         let task_id = TaskId::new("app", "build");
         let definition = TaskDefinition::default();
-        let opts = TestRunOpts {
-            single_package: true,
-        };
         let env = EnvironmentVariableMap::default();
-        let hasher = task_hasher(&task_id, &opts, &env, &second_root);
+        let hasher = task_hasher(&task_id, test_hash_config(true), &env, &second_root);
         let regular_error = hasher
             .calculate_task_hash(
                 &task_id,
                 &definition,
-                EnvMode::Strict,
                 &foreign_context,
                 &[],
                 PackageTaskEventBuilder::new("app", "build"),
@@ -2124,7 +2120,6 @@ mod test {
                 TaskHashRequest {
                     task_id: &task_id,
                     task_definition: &definition,
-                    task_env_mode: EnvMode::Strict,
                     package_context: &foreign_context,
                     dependency_set: &[],
                     telemetry: PackageTaskEventBuilder::new("app", "build"),
@@ -2220,6 +2215,7 @@ mod test {
             !graph
                 .package_task_context(&PackageName::Root)
                 .unwrap()
+                .task_contract()
                 .is_package_json_scope()
         );
         let task_id = TaskId::new("//", "build");
@@ -2238,15 +2234,11 @@ mod test {
         .unwrap();
 
         assert!(hashes.hashes.contains_key(&task_id));
-        let opts = TestRunOpts {
-            single_package: false,
-        };
         let env = EnvironmentVariableMap::default();
-        task_hasher(&task_id, &opts, &env, &repo_root)
+        task_hasher(&task_id, test_hash_config(false), &env, &repo_root)
             .insert_deferred_hash(
                 &task_id,
                 definitions.get(&task_id).unwrap(),
-                EnvMode::Strict,
                 &graph.package_task_context(&PackageName::Root).unwrap(),
             )
             .unwrap();
@@ -2421,6 +2413,41 @@ mod test {
     }
 
     #[test]
+    fn a_finished_task_records_its_cache_hit_and_expanded_outputs() {
+        let tracker = TaskHashTracker::default();
+        let task_id: TaskId<'static> = TaskId::new("pkg", "build");
+        let outputs = vec![AnchoredSystemPathBuf::from_raw("dist").unwrap()];
+
+        tracker.record_cache(
+            task_id.clone(),
+            Some(CacheHitMetadata {
+                source: turborepo_cache::CacheSource::Local,
+                time_saved: 42,
+                sha: None,
+                dirty_hash: None,
+            }),
+            Some(outputs.clone()),
+        );
+
+        assert_eq!(
+            tracker.cache_status(&task_id).map(|hit| hit.time_saved),
+            Some(42)
+        );
+        assert_eq!(tracker.expanded_outputs(&task_id), Some(outputs));
+    }
+
+    #[test]
+    fn a_task_that_hit_no_cache_records_nothing() {
+        let tracker = TaskHashTracker::default();
+        let task_id: TaskId<'static> = TaskId::new("pkg", "build");
+
+        tracker.record_cache(task_id.clone(), None, None);
+
+        assert!(tracker.cache_status(&task_id).is_none());
+        assert!(tracker.expanded_outputs(&task_id).is_none());
+    }
+
+    #[test]
     fn versioned_package_filter_and_explicit_task_id_share_a_hash() {
         let package = PackageName::from("api/v10");
         let task_name = turborepo_task_id::TaskName::from("build");
@@ -2490,15 +2517,15 @@ mod test {
         let file_hashes = FileHashes(vec![
             (
                 RelativeUnixPathBuf::new("package.json").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("def456def456def456def456def456def456def4"),
+                OidHash::from_hex_str("def456def456def456def456def456def456def4"),
             ),
             (
                 RelativeUnixPathBuf::new("src/index.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("abc123abc123abc123abc123abc123abc123abc1"),
+                OidHash::from_hex_str("abc123abc123abc123abc123abc123abc123abc1"),
             ),
             (
                 RelativeUnixPathBuf::new("src/utils/helper.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("0123456789abcdef0123456789abcdef01234567"),
+                OidHash::from_hex_str("0123456789abcdef0123456789abcdef01234567"),
             ),
         ]);
 
@@ -2552,19 +2579,19 @@ mod test {
         let file_hashes = FileHashes(vec![
             (
                 RelativeUnixPathBuf::new("a/first.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                OidHash::from_hex_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             ),
             (
                 RelativeUnixPathBuf::new("a/second.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                OidHash::from_hex_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
             ),
             (
                 RelativeUnixPathBuf::new("m/middle.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("cccccccccccccccccccccccccccccccccccccccc"),
+                OidHash::from_hex_str("cccccccccccccccccccccccccccccccccccccccc"),
             ),
             (
                 RelativeUnixPathBuf::new("z/last.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("dddddddddddddddddddddddddddddddddddddddd"),
+                OidHash::from_hex_str("dddddddddddddddddddddddddddddddddddddddd"),
             ),
         ]);
 
@@ -2671,5 +2698,396 @@ mod test {
         // But expanded inputs must return None, not panic
         assert!(tracker.get_expanded_inputs(&task_id).is_none());
         assert!(HashTrackerInfo::expanded_inputs(&tracker, &task_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn hash_config_controls_pass_through_args_and_env_mode_with_task_override() {
+        let tmp = tempdir().unwrap();
+        let repo_root =
+            AbsoluteSystemPathBuf::new(tmp.path().to_string_lossy().to_string()).unwrap();
+        let graph = javascript_graph(&repo_root).await;
+        let task_id = TaskId::new("app", "build").into_owned();
+        let context = graph
+            .package_task_context(&PackageName::from("app"))
+            .unwrap();
+        let env = EnvironmentVariableMap::from(HashMap::from([(
+            "UNDECLARED_VAR".to_string(),
+            "secret-value".to_string(),
+        )]));
+
+        let hash_and_env = |config: HashConfig, definition: &TaskDefinition| {
+            let hasher = task_hasher(&task_id, config, &env, &repo_root);
+            let facts = hasher
+                .calculate_task_hash(
+                    &task_id,
+                    definition,
+                    &context,
+                    &[],
+                    PackageTaskEventBuilder::new("app", "build"),
+                )
+                .unwrap();
+            (facts.hash, facts.env)
+        };
+
+        let default_def = TaskDefinition::default();
+        let strict_config = HashConfig {
+            single_package: true,
+            env_mode: EnvMode::Strict,
+            ..HashConfig::default()
+        };
+        let loose_config = HashConfig {
+            single_package: true,
+            env_mode: EnvMode::Loose,
+            ..HashConfig::default()
+        };
+        let with_args_config = HashConfig {
+            single_package: true,
+            env_mode: EnvMode::Strict,
+            pass_through_args: vec!["--watch".to_string()],
+            ..HashConfig::default()
+        };
+
+        let (strict_hash, strict_env) = hash_and_env(strict_config.clone(), &default_def);
+        let (loose_hash, loose_env) = hash_and_env(loose_config.clone(), &default_def);
+        let (args_hash, _) = hash_and_env(with_args_config, &default_def);
+
+        assert_ne!(strict_hash, args_hash);
+        assert_ne!(strict_hash, loose_hash);
+        assert!(strict_env.get("UNDECLARED_VAR").is_none());
+        assert_eq!(
+            loose_env.get("UNDECLARED_VAR").map(String::as_str),
+            Some("secret-value")
+        );
+
+        let loose_override_def = TaskDefinition {
+            env_mode: Some(EnvMode::Loose),
+            ..TaskDefinition::default()
+        };
+        let (override_loose_hash, override_loose_env) =
+            hash_and_env(strict_config, &loose_override_def);
+        assert_eq!(override_loose_hash, loose_hash);
+        assert_eq!(
+            override_loose_env.get("UNDECLARED_VAR").map(String::as_str),
+            Some("secret-value")
+        );
+
+        let strict_override_def = TaskDefinition {
+            env_mode: Some(EnvMode::Strict),
+            ..TaskDefinition::default()
+        };
+        let (override_strict_hash, override_strict_env) =
+            hash_and_env(loose_config, &strict_override_def);
+        assert_eq!(override_strict_hash, strict_hash);
+        assert!(override_strict_env.get("UNDECLARED_VAR").is_none());
+    }
+
+    #[tokio::test]
+    async fn calculate_task_hash_and_deferred_hash_return_complete_task_facts() {
+        let tmp = tempdir().unwrap();
+        let repo_root =
+            AbsoluteSystemPathBuf::new(tmp.path().to_string_lossy().to_string()).unwrap();
+        let graph = nextjs_graph_at(&repo_root).await;
+        let external_hashes = compute_external_deps_hashes(&graph).unwrap();
+
+        let eager_id = TaskId::new("web", "build").into_owned();
+        let deferred_id = TaskId::new("web", "codegen").into_owned();
+        let plain_id = TaskId::new("other", "build").into_owned();
+
+        let env = EnvironmentVariableMap::from(HashMap::from([
+            ("EXPLICIT_VAR".to_string(), "explicit".to_string()),
+            ("PASSTHROUGH_VAR".to_string(), "passthrough".to_string()),
+            ("NEXT_PUBLIC_APP".to_string(), "public".to_string()),
+            ("UNRELATED_VAR".to_string(), "hidden".to_string()),
+        ]));
+
+        let eager_def = TaskDefinition {
+            env: vec!["EXPLICIT_VAR".to_string()],
+            pass_through_env: Some(vec!["PASSTHROUGH_VAR".to_string()]),
+            ..Default::default()
+        };
+        let deferred_def = TaskDefinition {
+            env: vec!["EXPLICIT_VAR".to_string()],
+            pass_through_env: Some(vec!["PASSTHROUGH_VAR".to_string()]),
+            inputs: TaskInputs {
+                jit_globs: vec!["src/**".to_string()],
+                eager: false,
+                ..TaskInputs::default()
+            },
+            ..Default::default()
+        };
+
+        let empty_files = Arc::new(FileHashes::<OidHash>(Vec::new()));
+        let file_hash = empty_files.as_ref().hash();
+
+        let make_hasher = |env_mode: EnvMode| {
+            let mut hasher = TaskHasher::new(
+                PackageInputsHashes {
+                    hashes: HashMap::from([
+                        (eager_id.clone(), file_hash.clone()),
+                        (deferred_id.clone(), file_hash.clone()),
+                        (plain_id.clone(), file_hash.clone()),
+                    ]),
+                    expanded_hashes: HashMap::from([(
+                        deferred_id.clone(),
+                        Arc::clone(&empty_files),
+                    )]),
+                },
+                HashConfig {
+                    framework_inference: true,
+                    env_mode,
+                    ..HashConfig::default()
+                },
+                &env,
+                &crate::global_hash::TEST_GLOBAL_HASHES,
+                &repo_root,
+                EnvironmentVariableMap::default(),
+                &[],
+            );
+            hasher.set_external_deps_hash_cache(external_hashes.clone());
+            hasher
+        };
+
+        let web_context = graph
+            .package_task_context(&PackageName::from("web"))
+            .unwrap();
+        let other_context = graph
+            .package_task_context(&PackageName::from("other"))
+            .unwrap();
+
+        let strict_hasher = make_hasher(EnvMode::Strict);
+        let strict_facts = strict_hasher
+            .calculate_task_hash(
+                &eager_id,
+                &eager_def,
+                &web_context,
+                &[],
+                PackageTaskEventBuilder::new("web", "build"),
+            )
+            .unwrap();
+        let strict_tracker = strict_hasher.task_hash_tracker();
+        assert_eq!(
+            strict_tracker.hash(&eager_id).as_deref(),
+            Some(strict_facts.hash.as_str())
+        );
+        assert_eq!(
+            strict_facts.framework.as_ref().map(|f| f.as_str()),
+            Some("nextjs")
+        );
+        assert_eq!(strict_facts.framework, strict_tracker.framework(&eager_id));
+        assert_eq!(
+            strict_facts.env.get("EXPLICIT_VAR").map(String::as_str),
+            Some("explicit")
+        );
+        assert_eq!(
+            strict_facts.env.get("PASSTHROUGH_VAR").map(String::as_str),
+            Some("passthrough")
+        );
+        assert_eq!(
+            strict_facts.env.get("NEXT_PUBLIC_APP").map(String::as_str),
+            Some("public")
+        );
+        assert!(strict_facts.env.get("UNRELATED_VAR").is_none());
+
+        let plain_facts = strict_hasher
+            .calculate_task_hash(
+                &plain_id,
+                &eager_def,
+                &other_context,
+                &[],
+                PackageTaskEventBuilder::new("other", "build"),
+            )
+            .unwrap();
+        assert!(plain_facts.framework.is_none());
+        assert!(strict_tracker.framework(&plain_id).is_none());
+
+        let deferred_facts = strict_hasher
+            .calculate_task_hash_with_deferred_inputs(
+                TaskHashRequest {
+                    task_id: &deferred_id,
+                    task_definition: &deferred_def,
+                    package_context: &web_context,
+                    dependency_set: &[],
+                    telemetry: PackageTaskEventBuilder::new("web", "codegen"),
+                },
+                DeferredHashInputs {
+                    scm: &SCM::new(&repo_root),
+                    repo_root: &repo_root,
+                    repo_index: None,
+                    dependency_output_hashes: None,
+                    dependency_output_producers: &HashSet::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            strict_tracker.hash(&deferred_id).as_deref(),
+            Some(deferred_facts.hash.as_str())
+        );
+        assert_eq!(
+            deferred_facts.framework.as_ref().map(|f| f.as_str()),
+            Some("nextjs")
+        );
+        assert_eq!(deferred_facts.env, strict_facts.env);
+
+        let loose_hasher = make_hasher(EnvMode::Loose);
+        let loose_facts = loose_hasher
+            .calculate_task_hash(
+                &eager_id,
+                &eager_def,
+                &web_context,
+                &[],
+                PackageTaskEventBuilder::new("web", "build"),
+            )
+            .unwrap();
+        assert_eq!(loose_facts.framework, strict_facts.framework);
+        assert_eq!(
+            loose_facts.env.get("UNRELATED_VAR").map(String::as_str),
+            Some("hidden")
+        );
+        assert_ne!(loose_facts.hash, strict_facts.hash);
+    }
+
+    #[tokio::test]
+    async fn hash_plan_compute_and_resolve_surface_task_facts() {
+        use turborepo_engine::{Building, Engine};
+        use turborepo_telemetry::events::generic::GenericEventBuilder;
+
+        let tmp = tempdir().unwrap();
+        let repo_root =
+            AbsoluteSystemPathBuf::new(tmp.path().to_string_lossy().to_string()).unwrap();
+        let graph = nextjs_graph_at(&repo_root).await;
+        let external_hashes = compute_external_deps_hashes(&graph).unwrap();
+
+        let eager_id = TaskId::new("web", "lint").into_owned();
+        let deferred_id = TaskId::new("web", "codegen").into_owned();
+        let dependent_id = TaskId::new("other", "build").into_owned();
+
+        let eager_def = TaskDefinition {
+            env: vec!["EXPLICIT_VAR".to_string()],
+            pass_through_env: Some(vec!["PASSTHROUGH_VAR".to_string()]),
+            ..Default::default()
+        };
+        let deferred_def = TaskDefinition {
+            env: vec!["EXPLICIT_VAR".to_string()],
+            inputs: TaskInputs {
+                jit_globs: vec!["src/**".to_string()],
+                eager: false,
+                ..TaskInputs::default()
+            },
+            ..Default::default()
+        };
+        let dependent_def = TaskDefinition::default();
+
+        let mut engine: Engine<Building, TaskDefinition> = Engine::new();
+        engine.get_index(&eager_id);
+        let deferred_idx = engine.get_index(&deferred_id);
+        let dependent_idx = engine.get_index(&dependent_id);
+        engine.add_definition(eager_id.clone(), eager_def);
+        engine.add_definition(deferred_id.clone(), deferred_def);
+        engine.add_definition(dependent_id.clone(), dependent_def);
+        engine
+            .task_graph_mut()
+            .add_edge(dependent_idx, deferred_idx, ());
+        let engine = engine.seal();
+
+        let env = EnvironmentVariableMap::from(HashMap::from([
+            ("EXPLICIT_VAR".to_string(), "explicit".to_string()),
+            ("PASSTHROUGH_VAR".to_string(), "passthrough".to_string()),
+            ("NEXT_PUBLIC_APP".to_string(), "public".to_string()),
+            ("UNRELATED_VAR".to_string(), "hidden".to_string()),
+        ]));
+        let empty_files = Arc::new(FileHashes::<OidHash>(Vec::new()));
+        let file_hash = empty_files.as_ref().hash();
+        let mut hasher = TaskHasher::new(
+            PackageInputsHashes {
+                hashes: HashMap::from([
+                    (eager_id.clone(), file_hash.clone()),
+                    (deferred_id.clone(), file_hash.clone()),
+                    (dependent_id.clone(), file_hash),
+                ]),
+                expanded_hashes: HashMap::from([(deferred_id.clone(), empty_files)]),
+            },
+            HashConfig {
+                framework_inference: true,
+                env_mode: EnvMode::Strict,
+                ..HashConfig::default()
+            },
+            &env,
+            &crate::global_hash::TEST_GLOBAL_HASHES,
+            &repo_root,
+            EnvironmentVariableMap::default(),
+            &[],
+        );
+        hasher.set_external_deps_hash_cache(external_hashes);
+
+        let scm = SCM::new(&repo_root);
+        let plan = HashPlan::new(hasher, &graph, &scm, EnvMode::Strict);
+        let telemetry = GenericEventBuilder::new();
+
+        let mut computed = plan.compute(&engine, &telemetry, false).unwrap();
+
+        let PrecomputedTask::Ready(eager_facts) = computed.take(&eager_id).unwrap() else {
+            panic!("eager task must be ready after HashPlan::compute");
+        };
+        assert_eq!(
+            eager_facts.framework.as_ref().map(|f| f.as_str()),
+            Some("nextjs")
+        );
+        assert_eq!(
+            eager_facts.env.get("EXPLICIT_VAR").map(String::as_str),
+            Some("explicit")
+        );
+        assert_eq!(
+            eager_facts.env.get("PASSTHROUGH_VAR").map(String::as_str),
+            Some("passthrough")
+        );
+        assert_eq!(
+            eager_facts.env.get("NEXT_PUBLIC_APP").map(String::as_str),
+            Some("public")
+        );
+        assert!(eager_facts.env.get("UNRELATED_VAR").is_none());
+
+        assert!(matches!(
+            computed.take(&deferred_id),
+            Some(PrecomputedTask::Deferred)
+        ));
+        assert!(matches!(
+            computed.get(&dependent_id),
+            Some(PrecomputedTask::Deferred)
+        ));
+
+        let resolved_facts = plan
+            .resolve(
+                &mut computed,
+                &engine,
+                &deferred_id,
+                &telemetry,
+                DependencyOutputHashes {
+                    hashes: None,
+                    producers: HashSet::new(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            resolved_facts.framework.as_ref().map(|f| f.as_str()),
+            Some("nextjs")
+        );
+        assert_eq!(
+            resolved_facts.env.get("EXPLICIT_VAR").map(String::as_str),
+            Some("explicit")
+        );
+        assert_eq!(
+            resolved_facts
+                .env
+                .get("NEXT_PUBLIC_APP")
+                .map(String::as_str),
+            Some("public")
+        );
+        assert!(resolved_facts.env.get("UNRELATED_VAR").is_none());
+
+        let PrecomputedTask::Ready(dependent_facts) = computed.take(&dependent_id).unwrap() else {
+            panic!("dependent task must be unblocked after deferred dependency resolves");
+        };
+        assert!(dependent_facts.framework.is_none());
+        assert!(!dependent_facts.hash.is_empty());
     }
 }

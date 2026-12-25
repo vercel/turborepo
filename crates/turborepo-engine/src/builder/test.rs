@@ -11,13 +11,14 @@ use turbopath::AbsoluteSystemPathBuf;
 use turborepo_errors::Spanned;
 use turborepo_lockfiles::Lockfile;
 use turborepo_repository::{
-    discovery::PackageDiscovery,
     native_tasks::{
         NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
     },
     package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
-    package_json::PackageJson,
+    package_json::{DependencyKind, PackageJson},
     package_manager::PackageManager,
+    relationships::Relationship,
+    test_support::StaticPackageDiscovery,
     toolchain::{
         DerivedInputSafety, DerivedOutputs, DerivedTaskIO, DiscoverPackageScopesFuture,
         DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
@@ -99,30 +100,6 @@ impl Lockfile for MockLockfile {
     }
 }
 
-struct MockDiscovery;
-impl PackageDiscovery for MockDiscovery {
-    async fn discover_packages(
-        &self,
-    ) -> Result<
-        turborepo_repository::discovery::DiscoveryResponse,
-        turborepo_repository::discovery::Error,
-    > {
-        Ok(turborepo_repository::discovery::DiscoveryResponse {
-            package_manager: PackageManager::Npm,
-            workspaces: vec![], // we don't care about this
-        })
-    }
-
-    async fn discover_packages_blocking(
-        &self,
-    ) -> Result<
-        turborepo_repository::discovery::DiscoveryResponse,
-        turborepo_repository::discovery::Error,
-    > {
-        self.discover_packages().await
-    }
-}
-
 struct AggregateContributor {
     repo_root: AbsoluteSystemPathBuf,
 }
@@ -148,7 +125,6 @@ impl RepositoryContributor for AggregateContributor {
                 vec![
                     DiscoveredPackage::aggregate(
                         "cargo-workspace".to_owned(),
-                        PackageJson::default(),
                         self.repo_root.join_component("Cargo.toml"),
                     )
                     .with_native_tasks(vec![
@@ -158,7 +134,6 @@ impl RepositoryContributor for AggregateContributor {
                     ]),
                     DiscoveredPackage::aggregate(
                         "other-workspace".to_owned(),
-                        PackageJson::default(),
                         self.repo_root.join_component("Other.toml"),
                     )
                     .with_native_tasks(vec![
@@ -190,7 +165,7 @@ fn mock_aggregate_package_graph(repo_root: &AbsoluteSystemPathBuf) -> PackageGra
     runtime
         .block_on(
             PackageGraph::builder_optional(repo_root, None)
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(AggregateContributor {
                     repo_root: repo_root.clone(),
@@ -217,21 +192,19 @@ impl RepositoryContributor for StubIOContributor {
     fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
         Box::pin(async move {
             let package =
-                |name: &str, dependencies: &[(&str, &str)]| {
+                |name: &str, dependencies: &[&str]| {
                     DiscoveredPackage::package(
                     Some(name.to_string()),
-                    PackageJson {
-                        name: Some(Spanned::new(name.to_string())),
-                        dependencies: Some(
-                            dependencies
-                                .iter()
-                                .map(|(name, version)| (name.to_string(), version.to_string()))
-                                .collect(),
-                        ),
-                        ..Default::default()
-                    },
                     self.repo_root
                         .join_components(&["packages", name, "stub.json"]),
+                )
+                .with_native_relationships(
+                    dependencies
+                        .iter()
+                        .map(|dependency| {
+                            Relationship::internal(*dependency, DependencyKind::Production)
+                        })
+                        .collect(),
                 )
                 .with_task_contract(
                     turborepo_repository::task_contracts::ScopeTaskContract::derived(
@@ -260,10 +233,7 @@ impl RepositoryContributor for StubIOContributor {
                 )
                 };
             Ok(DiscoveredPackages::new(
-                vec![
-                    package("app", &[("lib", "workspace:*")]),
-                    package("lib", &[]),
-                ],
+                vec![package("app", &["lib"]), package("lib", &[])],
                 vec![WorkspaceRoot::new("stub-io", self.repo_root.clone())],
             ))
         })
@@ -290,7 +260,7 @@ fn stub_io_package_graph(
         .unwrap();
     rt.block_on(
         PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_lockfile(Some(Box::new(MockLockfile)))
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(toolchain)
@@ -310,7 +280,7 @@ fn task_definition_repo_enumeration_uses_authoritative_scopes() {
     let package_graph = runtime
         .block_on(
             PackageGraph::builder_optional(&repo_root, None)
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(AggregateContributor {
                     repo_root: repo_root.clone(),
@@ -359,7 +329,7 @@ fn task_definition_repo_enumeration_uses_authoritative_scopes() {
     let graph_with_root = runtime
         .block_on(
             PackageGraph::builder(&repo_root, PackageJson::default())
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
                 .with_lockfile(Some(Box::new(MockLockfile)))
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(AggregateContributor {
@@ -387,7 +357,7 @@ fn memberless_pure_cargo_preserves_root_task_namespace() {
     let package_graph = runtime
         .block_on(
             PackageGraph::builder_optional(&repo_root, None)
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
                 .with_package_jsons(Some(HashMap::new()))
                 .build(),
         )
@@ -462,7 +432,7 @@ fn mock_package_graph(
 
     rt.block_on(
         PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_lockfile(Some(Box::new(MockLockfile)))
             .with_package_jsons(Some(jsons))
             .build(),
@@ -607,4 +577,5 @@ mod jit_dependency;
 mod lazy_loading;
 mod structured_inputs;
 mod syntax;
+mod walkers;
 mod workspace;

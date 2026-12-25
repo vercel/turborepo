@@ -5,7 +5,7 @@ use turborepo_json_rewrite::set_path;
 use turborepo_types::APIClientOpts;
 
 use super::{Error, write_token};
-use crate::commands::CommandBase;
+use crate::commands::ConfigCtx;
 
 #[derive(Default, Debug, PartialEq)]
 struct ManualLoginOptions<'a> {
@@ -28,10 +28,10 @@ enum TeamIdentifier<T> {
 }
 
 /// Manually write a turborepo token, API url, teamid
-pub async fn login_manual(base: &mut CommandBase, force: bool) -> Result<(), Error> {
+pub async fn login_manual(base: &ConfigCtx, force: bool) -> Result<(), Error> {
     let manual_login_opts = force
         .then(ManualLoginOptions::default)
-        .unwrap_or_else(|| ManualLoginOptions::from(&base.opts().api_client_opts));
+        .unwrap_or_else(|| ManualLoginOptions::from(base.api_client_opts()));
     let mut api_client = base.api_client()?;
     // fill in the missing information via prompts
     let ResolvedManualLoginOptions {
@@ -44,7 +44,7 @@ pub async fn login_manual(base: &mut CommandBase, force: bool) -> Result<(), Err
     let token = Token::new(token);
     check_credentials(&api_client, &token, &team_identifier).await?;
     // update global config with token (manual login has no OAuth token set)
-    write_token(base, token, None)?;
+    write_token(token, None)?;
     // ensure api url & team id/slug are present in turbo.json
     let turbo_json_path = base.root_turbo_json_path()?;
     write_remote(&turbo_json_path, api_client.base_url(), team_identifier)?;
@@ -194,6 +194,7 @@ mod test {
             login_url_source: None,
             preflight: false,
             sso_login_callback_port: None,
+            vercel_dpop_login_detected: false,
         };
         let login_opts = ManualLoginOptions::from(&api_opts);
         assert_eq!(
@@ -220,6 +221,7 @@ mod test {
             login_url_source: None,
             preflight: false,
             sso_login_callback_port: None,
+            vercel_dpop_login_detected: false,
         };
         let login_opts = ManualLoginOptions::from(&api_opts);
         assert_eq!(

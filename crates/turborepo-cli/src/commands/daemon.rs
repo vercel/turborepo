@@ -7,11 +7,11 @@ use turborepo_daemon::{
     CloseReason, DaemonError, DaemonLifecycleCommand, DaemonLifecycleOutput, Paths, clean_daemon,
     follow_daemon_logs, serve,
 };
-use turborepo_package_watcher::package_changes_watcher::PackageChangesWatcher;
+use turborepo_repository_watcher::package_changes_watcher::PackageChangesWatcher;
+use turborepo_style::{BOLD_GREEN, BOLD_RED, GREY, color};
 use turborepo_tracing::TurboSubscriber;
-use turborepo_ui::{BOLD_GREEN, BOLD_RED, GREY, color};
 
-use super::CommandBase;
+use super::RunCtx;
 use crate::cli::DaemonCommand;
 
 const DAEMON_NOT_RUNNING_MESSAGE: &str =
@@ -39,7 +39,7 @@ fn convert_turbo_json_path(
 /// Runs the daemon command.
 pub async fn daemon_client(
     command: &DaemonCommand,
-    base: &CommandBase,
+    base: &RunCtx,
     custom_turbo_json_path: Option<camino::Utf8PathBuf>,
 ) -> Result<(), DaemonError> {
     let custom_turbo_json_path = convert_turbo_json_path(custom_turbo_json_path.as_deref())?;
@@ -53,7 +53,7 @@ pub async fn daemon_client(
             )
             .await?;
 
-            println!(
+            turborepo_stdio::stdoutln!(
                 "{} restarted daemon",
                 color!(base.color_config, BOLD_GREEN, "✓")
             );
@@ -65,7 +65,7 @@ pub async fn daemon_client(
                 custom_turbo_json_path.clone(),
             )
             .await?;
-            println!(
+            turborepo_stdio::stdoutln!(
                 "{} daemon is running",
                 color!(base.color_config, BOLD_GREEN, "✓")
             );
@@ -77,7 +77,7 @@ pub async fn daemon_client(
                 custom_turbo_json_path.clone(),
             )
             .await?;
-            println!(
+            turborepo_stdio::stdoutln!(
                 "{} stopped daemon",
                 color!(base.color_config, BOLD_GREEN, "✓")
             );
@@ -95,11 +95,14 @@ pub async fn daemon_client(
             let status = match status {
                 Some(status) => status,
                 None if *json => {
-                    println!("{}", json!({ "error": DAEMON_NOT_RUNNING_MESSAGE }));
+                    turborepo_stdio::stdoutln!(
+                        "{}",
+                        json!({ "error": DAEMON_NOT_RUNNING_MESSAGE })
+                    );
                     return Ok(());
                 }
                 None => {
-                    println!(
+                    turborepo_stdio::stdoutln!(
                         "{} {}",
                         color!(base.color_config, BOLD_RED, "x"),
                         DAEMON_NOT_RUNNING_MESSAGE
@@ -109,17 +112,17 @@ pub async fn daemon_client(
             };
 
             if *json {
-                println!("{}", serde_json::to_string_pretty(&status)?);
+                turborepo_stdio::stdoutln!("{}", serde_json::to_string_pretty(&status)?);
             } else {
-                println!(
+                turborepo_stdio::stdoutln!(
                     "{} daemon is running",
                     color!(base.color_config, BOLD_GREEN, "✓")
                 );
-                println!(
+                turborepo_stdio::stdoutln!(
                     "log file: {}",
                     color!(base.color_config, GREY, "{}", status.log_file)
                 );
-                println!(
+                turborepo_stdio::stdoutln!(
                     "uptime: {}",
                     color!(
                         base.color_config,
@@ -128,11 +131,11 @@ pub async fn daemon_client(
                         humantime::format_duration(Duration::from_millis(status.uptime_ms))
                     )
                 );
-                println!(
+                turborepo_stdio::stdoutln!(
                     "pid file: {}",
                     color!(base.color_config, GREY, "{}", status.pid_file)
                 );
-                println!(
+                turborepo_stdio::stdoutln!(
                     "socket file: {}",
                     color!(base.color_config, GREY, "{}", status.sock_file)
                 );
@@ -150,7 +153,7 @@ pub async fn daemon_client(
                 *should_clean_logs,
             )
             .await?;
-            println!("Done");
+            turborepo_stdio::stdoutln!("Done");
         }
     };
 
@@ -159,7 +162,7 @@ pub async fn daemon_client(
 
 #[tracing::instrument(skip(base, logging), fields(repo_root = %base.repo_root))]
 pub async fn daemon_server(
-    base: &CommandBase,
+    base: &RunCtx,
     idle_time: &String,
     turbo_json_path: Option<camino::Utf8PathBuf>,
     logging: &TurboSubscriber,
@@ -194,11 +197,9 @@ pub async fn daemon_server(
         custom_turbo_json_path,
         allow_no_package_manager,
         {
-            let graph_features =
-                turborepo_package_watcher::repository_graph::RepositoryGraphFeatures::new(
-                    &base.opts().future_flags,
-                );
-            let future_flags = base.opts().future_flags;
+            let graph_features = turborepo_repository::repository_loader::RepositoryLoader::new(
+                &base.opts().future_flags,
+            );
             move |args| {
                 PackageChangesWatcher::new(
                     args.repo_root,
@@ -209,7 +210,6 @@ pub async fn daemon_server(
                     false,
                     args.allow_no_package_manager,
                     graph_features.clone(),
-                    future_flags,
                 )
             }
         },

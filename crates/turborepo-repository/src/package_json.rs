@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::Result;
 use miette::Diagnostic;
 use serde::Serialize;
-use turbopath::{AbsoluteSystemPath, RelativeUnixPathBuf};
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES, RelativeUnixPathBuf};
 use turborepo_errors::{ParseDiagnostic, Spanned};
 use turborepo_lockfiles::BerryResolutionMap;
 
@@ -67,6 +67,20 @@ pub enum Error {
 /// can inject another loader without replacing workspace discovery.
 pub trait PackageJsonLoader: Send + Sync {
     fn load(&self, path: &AbsoluteSystemPath) -> Result<PackageJson, Error>;
+
+    /// Load the manifest and return the contents it was parsed from.
+    ///
+    /// Loaders backed by memory can serialize the parsed manifest. The
+    /// production filesystem loader overrides this to read the file once and
+    /// preserve its original text.
+    fn load_with_contents(
+        &self,
+        path: &AbsoluteSystemPath,
+    ) -> Result<(PackageJson, String), Error> {
+        let package_json = self.load(path)?;
+        let contents = serde_json::to_string(&package_json)?;
+        Ok((package_json, contents))
+    }
 }
 
 impl<F> PackageJsonLoader for F
@@ -86,12 +100,22 @@ impl PackageJsonLoader for FileSystemPackageJsonLoader {
     fn load(&self, path: &AbsoluteSystemPath) -> Result<PackageJson, Error> {
         PackageJson::load(path)
     }
+
+    fn load_with_contents(
+        &self,
+        path: &AbsoluteSystemPath,
+    ) -> Result<(PackageJson, String), Error> {
+        tracing::trace!("loading package.json from {}", path);
+        let contents = path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
+        let package_json = PackageJson::load_from_str(&contents, path.as_str())?;
+        Ok((package_json, contents))
+    }
 }
 
 impl PackageJson {
     pub fn load(path: &AbsoluteSystemPath) -> Result<PackageJson, Error> {
         tracing::trace!("loading package.json from {}", path);
-        let contents = path.read_to_string()?;
+        let contents = path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
         Self::load_from_str(&contents, path.as_str())
     }
 
@@ -118,10 +142,21 @@ impl PackageJson {
     pub fn dependencies_with_kind(
         &self,
     ) -> impl Iterator<Item = (&String, &String, DependencyKind)> + '_ {
+        // npm lets an `optionalDependencies` entry override a same-named
+        // `dependencies` entry (Yarn applies optional dependencies last for the
+        // same reason), so the optional declaration is the effective one.
+        // Consumers keep the first declaration of a name, so drop the shadowed
+        // entry here instead of letting it win classification and resolution.
+        let shadowed_by_optional = |name: &String| {
+            self.optional_dependencies
+                .as_ref()
+                .is_some_and(|optional| optional.contains_key(name))
+        };
         let normal = self
             .dependencies
             .iter()
             .flatten()
+            .filter(move |entry| !shadowed_by_optional(entry.0))
             .map(|(name, version)| (name, version, DependencyKind::Production));
         let optional = self
             .optional_dependencies

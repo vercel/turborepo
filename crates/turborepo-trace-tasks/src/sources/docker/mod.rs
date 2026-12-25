@@ -42,20 +42,20 @@ pub mod dockerfile;
 pub mod ignore;
 
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use self::{
     dockerfile::{Args as DArgs, BuildVars, Instruction, substitute},
-    ignore::{Ignore, clean},
+    ignore::{Ignore, MAX_MEMBERSHIP_BYTES, clean},
 };
 use crate::{
     recognizers::util::{Arg, Args, opt, opts, positionals},
-    registry::{CommandReport, Recognition, RecognizeCx, Recognizer, registry},
+    registry::{Budget, CommandReport, Recognition, RecognizeCx, Recognizer, registry},
     sources::{DiscoveredTask, SourceCx, TaskSource, Workspace},
     spec::{Command, OutputKind, TaskId, TaskRef, TaskSpec},
 };
@@ -72,6 +72,79 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
 
 /// How deep below a package root Dockerfiles and compose files are looked for.
 const MAX_DEPTH: usize = 8;
+
+/// How many Docker or compose analyses may enclose one another.
+///
+/// A `RUN docker build` of the file being analyzed, or a compose file whose
+/// Dockerfile runs `docker compose`, would otherwise recurse until the stack
+/// overflows. Indirect chains of distinct files are bounded the same way.
+const MAX_ANALYSIS_DEPTH: u32 = 8;
+
+/// How many Docker or compose analyses one outermost analysis may start.
+const MAX_ANALYSIS_WORK: u32 = 64;
+
+/// Dockerfile/context and compose files currently being analyzed on this
+/// thread.
+struct AnalysisFrame {
+    active: BTreeSet<(u8, PathBuf, PathBuf)>,
+    depth: u32,
+    work: u32,
+}
+
+thread_local! {
+    static ANALYSIS: RefCell<AnalysisFrame> = const { RefCell::new(AnalysisFrame {
+        active: BTreeSet::new(),
+        depth: 0,
+        work: 0,
+    }) };
+}
+
+/// Pops one analysis from [`ANALYSIS`]. The outermost guard clears the frame so
+/// the next Dockerfile starts with a fresh budget.
+struct AnalysisGuard {
+    key: (u8, PathBuf, PathBuf),
+    outermost: bool,
+}
+
+impl Drop for AnalysisGuard {
+    fn drop(&mut self) {
+        ANALYSIS.with(|f| {
+            let mut f = f.borrow_mut();
+            f.active.remove(&self.key);
+            f.depth = f.depth.saturating_sub(1);
+            if self.outermost {
+                f.active.clear();
+                f.depth = 0;
+                f.work = 0;
+            }
+        });
+    }
+}
+
+/// Enters an analysis of `file` at `context`. `kind` separates a Dockerfile
+/// from a compose file that share a directory.
+fn enter_analysis(kind: u8, file: &Path, context: &Path) -> Result<AnalysisGuard, &'static str> {
+    let key = (kind, fsx::normalize(file), fsx::normalize(context));
+    ANALYSIS.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.active.contains(&key) {
+            return Err("reentered while already in progress");
+        }
+        if f.depth >= MAX_ANALYSIS_DEPTH || f.work >= MAX_ANALYSIS_WORK {
+            return Err("exceeded its nesting budget");
+        }
+        let outermost = f.depth == 0 && f.work == 0;
+        f.active.insert(key.clone());
+        f.depth += 1;
+        f.work += 1;
+        Ok(AnalysisGuard { key, outermost })
+    })
+}
+
+/// A compose-file analysis. A reentry or an exhausted budget is `Err`.
+fn guard_compose(file: &Path) -> Result<AnalysisGuard, &'static str> {
+    enter_analysis(1, file, file)
+}
 
 /// The listing recorded for discovery: the file names [`is_dockerfile_name`]
 /// and [`is_compose_name`] accept (a superset), at any depth.
@@ -192,51 +265,435 @@ pub struct Analysis {
     pub runs: Vec<RunReport>,
     /// The Dockerfile could not be read.
     pub missing: bool,
+    /// This call reentered an analysis already on the stack, or the shared
+    /// nesting budget was spent. Callers record an uncertainty and the whole
+    /// context instead of trusting the stages.
+    pub stopped: bool,
+}
+
+/// Build variables of a stage or the global scope, with an index of the short
+/// known values eviction may reclaim.
+#[derive(Clone, Debug, Default)]
+struct Vars {
+    map: BuildVars,
+    /// `(len, name)` of known non-empty short values in `map`.
+    short: BTreeSet<(usize, String)>,
+}
+
+impl Vars {
+    fn new() -> Vars {
+        Vars::default()
+    }
+
+    fn insert(&mut self, name: String, value: dockerfile::VarValue) {
+        if let Some(old) = self.map.remove(&name) {
+            self.unindex(&name, &old);
+        }
+        if let dockerfile::VarValue::Known(v) = &value
+            && !v.is_empty()
+            && v.len() <= dockerfile::MAX_SMALL_VAR_BYTES
+        {
+            self.short.insert((v.len(), name.clone()));
+        }
+        self.map.insert(name, value);
+    }
+
+    fn remove(&mut self, name: &str) -> Option<dockerfile::VarValue> {
+        let old = self.map.remove(name)?;
+        self.unindex(name, &old);
+        Some(old)
+    }
+
+    fn unindex(&mut self, name: &str, value: &dockerfile::VarValue) {
+        if let dockerfile::VarValue::Known(v) = value
+            && !v.is_empty()
+            && v.len() <= dockerfile::MAX_SMALL_VAR_BYTES
+        {
+            self.short.remove(&(v.len(), name.to_string()));
+        }
+    }
+}
+
+impl std::ops::Deref for Vars {
+    type Target = BuildVars;
+
+    fn deref(&self) -> &BuildVars {
+        &self.map
+    }
 }
 
 /// Per-stage evaluation state.
 #[derive(Clone, Debug, Default)]
 struct State {
-    vars: BuildVars,
+    vars: Vars,
     workdir: String,
+    /// Whether `workdir` is the directory itself rather than the last known
+    /// one before a substitution could not be resolved completely.
+    workdir_known: bool,
     /// Image directory ← repo directory, from `COPY`/`ADD`.
     mounts: Vec<(String, PathBuf)>,
     posix_shell: bool,
 }
 
+/// Aggregate limits for the context-inference pre-scan, which runs before the
+/// budgeted analyzer and therefore keeps its own bounds.
+const MAX_SCAN_VARS: usize = 65_536;
+const MAX_SCAN_STAGES: usize = 65_536;
+const MAX_SCAN_KEY_BYTES: usize = dockerfile::MAX_FILE;
+/// Largest aggregate of known values one batched `ENV` instruction may hold
+/// while it is evaluated.
+const MAX_PENDING_BYTES: usize = dockerfile::MAX_VAR_BYTES + dockerfile::MAX_SMALL_VAR_TOTAL;
+
+/// Most short-value evictions one analysis may perform.
+const MAX_EVICTIONS: usize = 1_000_000;
+
+/// The retained bytes and entries of one context-inference scan.
+struct ScanBudget {
+    values: dockerfile::VarBudget,
+    keys: usize,
+    entries: usize,
+    /// Whether a known value was downgraded here although the analyzer's
+    /// eviction could have kept it.
+    diverged: bool,
+}
+
+impl ScanBudget {
+    fn new() -> ScanBudget {
+        ScanBudget {
+            values: dockerfile::VarBudget::new(),
+            keys: 0,
+            entries: 0,
+            diverged: false,
+        }
+    }
+
+    /// Stores `value` for `key`, refunding the value it replaces. Over-budget
+    /// known values are kept as unknown; `false` when the key itself cannot be
+    /// retained.
+    fn set(&mut self, vars: &mut BuildVars, key: String, value: dockerfile::VarValue) -> bool {
+        if let Some(old) = vars.remove(&key) {
+            if let dockerfile::VarValue::Known(v) = old {
+                self.values.refund(v.len());
+            }
+        } else {
+            if !self.add_entry(&key) {
+                return false;
+            }
+        }
+        let value = match value {
+            dockerfile::VarValue::Known(v) if self.values.take(v.len()) => {
+                dockerfile::VarValue::Known(v)
+            }
+            dockerfile::VarValue::Known(_) => {
+                self.diverged = true;
+                dockerfile::VarValue::UnknownNonEmpty
+            }
+            other => other,
+        };
+        vars.insert(key, value);
+        true
+    }
+
+    /// A copy of `vars` within the aggregate budget, or `None` when its
+    /// entries cannot be retained.
+    fn copy(&mut self, vars: &BuildVars) -> Option<BuildVars> {
+        let mut out = BuildVars::new();
+        for (key, value) in vars {
+            if !self.add_entry(key) {
+                return None;
+            }
+            let value = match value {
+                dockerfile::VarValue::Known(v) if self.values.take(v.len()) => {
+                    dockerfile::VarValue::Known(v.clone())
+                }
+                dockerfile::VarValue::Known(_) => {
+                    self.diverged = true;
+                    dockerfile::VarValue::UnknownNonEmpty
+                }
+                other => other.clone(),
+            };
+            out.insert(key.clone(), value);
+        }
+        Some(out)
+    }
+
+    fn add_entry(&mut self, key: &str) -> bool {
+        if self.entries >= MAX_SCAN_VARS || self.keys.saturating_add(key.len()) > MAX_SCAN_KEY_BYTES
+        {
+            return false;
+        }
+        self.entries += 1;
+        self.keys += key.len();
+        true
+    }
+
+    /// Refunds the budget of a map the scan no longer retains.
+    fn release(&mut self, vars: &BuildVars) {
+        for (key, value) in vars {
+            self.entries = self.entries.saturating_sub(1);
+            self.keys = self.keys.saturating_sub(key.len());
+            if let dockerfile::VarValue::Known(v) = value {
+                self.values.refund(v.len());
+            }
+        }
+    }
+}
+
+/// Evaluates one batched `ENV` instruction against its pre-instruction
+/// environment. The pending batch is bounded; after its large-value allowance
+/// fills, remaining bindings use a per-binding small expansion and a bounded
+/// short-value pool that evicts its longest prior entries, preserving trailing
+/// short bindings within the file-size bound.
+struct EnvBatch {
+    values: Vec<(String, dockerfile::VarValue)>,
+    pending_bytes: usize,
+    exhausted: bool,
+    /// Known non-empty short values retained after exhaustion: `(len, index)`.
+    short: BTreeSet<(usize, usize)>,
+    short_bytes: usize,
+}
+
+impl EnvBatch {
+    fn new(capacity: usize) -> EnvBatch {
+        EnvBatch {
+            values: Vec::with_capacity(capacity),
+            pending_bytes: 0,
+            exhausted: false,
+            short: BTreeSet::new(),
+            short_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, name: String, raw: &str, vars: &BuildVars, escape: char) {
+        let value = if self.exhausted {
+            overflowed_env_value(raw, vars, escape)
+        } else {
+            match var_value(substitute(raw, vars, escape)) {
+                dockerfile::VarValue::Known(text)
+                    if self.pending_bytes.saturating_add(text.len()) > MAX_PENDING_BYTES =>
+                {
+                    self.exhausted = true;
+                    // The binding that crosses the pending cap still gets
+                    // short-value recovery, so a trailing TASK binding at the
+                    // exact boundary is not discarded.
+                    overflowed_env_value(raw, vars, escape)
+                }
+                value => {
+                    if let dockerfile::VarValue::Known(text) = &value {
+                        self.pending_bytes = self.pending_bytes.saturating_add(text.len());
+                    }
+                    value
+                }
+            }
+        };
+        let short_len = match &value {
+            dockerfile::VarValue::Known(text)
+                if self.exhausted
+                    && !text.is_empty()
+                    && text.len() <= dockerfile::MAX_SMALL_VAR_BYTES =>
+            {
+                Some(text.len())
+            }
+            _ => None,
+        };
+        if let Some(len) = short_len {
+            while self.short_bytes.saturating_add(len) > dockerfile::MAX_SMALL_VAR_TOTAL {
+                let Some((old_len, old)) = self.short.iter().next_back().copied() else {
+                    break;
+                };
+                self.short.remove(&(old_len, old));
+                self.short_bytes = self.short_bytes.saturating_sub(old_len);
+                if let Some((_, old_value)) = self.values.get_mut(old) {
+                    *old_value = dockerfile::VarValue::UnknownNonEmpty;
+                }
+            }
+            if self.short_bytes.saturating_add(len) <= dockerfile::MAX_SMALL_VAR_TOTAL {
+                self.short_bytes = self.short_bytes.saturating_add(len);
+                self.short.insert((len, self.values.len()));
+            }
+        }
+        self.values.push((name, value));
+    }
+
+    fn finish(self) -> Vec<(String, dockerfile::VarValue)> {
+        self.values
+    }
+}
+
 /// The local sources and `--from` of each `COPY`/`ADD`, with global `ARG`
 /// defaults applied (for context inference).
-fn local_sources(df: &dockerfile::Dockerfile) -> Vec<String> {
+fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
+    let mut budget = ScanBudget::new();
+    let mut global = BuildVars::new();
     let mut vars = BuildVars::new();
+    let mut in_stage = false;
+    let mut current_alias: Option<String> = None;
+    let mut stages: Vec<(Option<String>, BuildVars)> = Vec::new();
     let mut out = Vec::new();
-    for ins in &df.instructions {
+    let mut uncertain = false;
+    'instructions: for ins in &df.instructions {
         match ins.keyword.as_str() {
-            "ARG" => {
-                for w in ins.args.words() {
-                    if let Some((k, v)) = w.split_once('=') {
-                        vars.insert(k.to_string(), Some(v.to_string()));
+            "FROM" => {
+                if in_stage {
+                    // Only named stages can be inherited; drop unnamed state
+                    // instead of retaining it for the rest of the scan.
+                    if let Some(alias) = current_alias.take() {
+                        if stages.len() >= MAX_SCAN_STAGES {
+                            uncertain = true;
+                            break 'instructions;
+                        }
+                        stages.push((Some(alias), std::mem::take(&mut vars)));
                     } else {
-                        vars.entry(w.clone()).or_insert(None);
+                        budget.release(&vars);
+                        vars.clear();
                     }
                 }
+                let words = ins.args.words();
+                let image_raw = words.first().cloned().unwrap_or_default();
+                let image = substitute(&image_raw, &global, df.escape);
+                let alias = words
+                    .iter()
+                    .position(|w| w.eq_ignore_ascii_case("as"))
+                    .and_then(|i| words.get(i + 1))
+                    .map(|s| s.to_ascii_lowercase());
+                vars = if image.known() {
+                    let lower = image.text.to_ascii_lowercase();
+                    match stages
+                        .iter()
+                        .find(|(name, _)| name.as_deref() == Some(lower.as_str()))
+                    {
+                        Some((_, inherited)) => match budget.copy(inherited) {
+                            Some(vars) => vars,
+                            None => {
+                                uncertain = true;
+                                break 'instructions;
+                            }
+                        },
+                        None => BuildVars::new(),
+                    }
+                } else {
+                    // A computed image may name an earlier stage and inherit
+                    // its environment, so this stage's sources cannot be
+                    // narrowed to one package when a stage is available.
+                    if !stages.is_empty() {
+                        uncertain = true;
+                    }
+                    BuildVars::new()
+                };
+                current_alias = alias;
+                in_stage = true;
+            }
+            "ARG" => {
+                for (k, default) in dockerfile::arg_pairs(&ins.args, df.escape) {
+                    let value = if in_stage {
+                        match default {
+                            Some(d) => {
+                                var_value(dockerfile::substitute_arg_default(&d, &vars, df.escape))
+                            }
+                            None => vars
+                                .get(&k)
+                                .cloned()
+                                .or_else(|| global.get(&k).cloned())
+                                .unwrap_or(dockerfile::VarValue::Unset),
+                        }
+                    } else {
+                        match default {
+                            Some(d) => var_value(dockerfile::substitute_arg_default(
+                                &d, &global, df.escape,
+                            )),
+                            None => dockerfile::VarValue::Unset,
+                        }
+                    };
+                    let map = if in_stage { &mut vars } else { &mut global };
+                    if !budget.set(map, k, value) {
+                        uncertain = true;
+                        break 'instructions;
+                    }
+                }
+            }
+            "ENV" if in_stage => {
+                if let DArgs::Shell(s) = &ins.args {
+                    // Every binding in one ENV instruction expands against the
+                    // environment before the instruction.
+                    let pairs = dockerfile::env_pairs(s);
+                    let mut batch = EnvBatch::new(pairs.len());
+                    for (k, v) in pairs {
+                        batch.push(k, &v, &vars, df.escape);
+                    }
+                    for (k, value) in batch.finish() {
+                        if !budget.set(&mut vars, k, value) {
+                            uncertain = true;
+                            break 'instructions;
+                        }
+                    }
+                }
+            }
+            "ONBUILD" => {
+                // ONBUILD runs its trigger in an inheriting stage; its local
+                // inputs cannot be known without that inheritance.
+                uncertain = true;
             }
             "COPY" | "ADD" if ins.flag("from").is_none() => {
                 let mut w = source_words(ins);
                 w.pop();
                 for s in w {
-                    let (s, unk) = substitute(&s, &vars, df.escape);
-                    if unk.is_empty() && !is_url(&s) {
-                        let c = clean(&s);
-                        if !c.is_empty() {
-                            out.push(c);
+                    let e = substitute(&s, &vars, df.escape);
+                    if e.known() {
+                        if !is_url(&e.text) {
+                            let c = clean(&e.text);
+                            if !c.is_empty() {
+                                out.push(c);
+                            }
                         }
+                    } else {
+                        uncertain = true;
                     }
                 }
             }
             _ => {}
         }
     }
-    out
+    (out, uncertain || budget.diverged)
+}
+
+/// A binding after a batched `ENV` instruction's pending budget is exhausted:
+/// literal short bindings stay known, and expanded bindings use a bounded
+/// small expansion so trailing short known values are still recovered.
+fn overflowed_env_value(raw: &str, vars: &BuildVars, escape: char) -> dockerfile::VarValue {
+    if !raw.contains('$') {
+        return if raw.len() <= dockerfile::MAX_SMALL_VAR_BYTES {
+            dockerfile::VarValue::Known(raw.to_string())
+        } else {
+            // A literal that is too large for the short pool is still known
+            // non-empty, preserving `:+` and `+` modifier decisions.
+            dockerfile::VarValue::UnknownNonEmpty
+        };
+    }
+    let e = dockerfile::substitute_limited(raw, vars, escape, dockerfile::MAX_SMALL_VAR_BYTES);
+    if e.known() {
+        dockerfile::VarValue::Known(e.text)
+    } else if e.nonempty {
+        dockerfile::VarValue::UnknownNonEmpty
+    } else {
+        dockerfile::VarValue::Unknown
+    }
+}
+
+/// The analyzed value of a substitution: known text, or an unknown value that
+/// is guaranteed non-empty.
+fn var_value(e: dockerfile::Substitution) -> dockerfile::VarValue {
+    if e.known() {
+        dockerfile::VarValue::Known(e.text)
+    } else if e.nonempty {
+        dockerfile::VarValue::UnknownNonEmpty
+    } else {
+        dockerfile::VarValue::Unknown
+    }
+}
+
+#[cfg(test)]
+fn local_sources(df: &dockerfile::Dockerfile) -> Vec<String> {
+    local_sources_scanned(df).0
 }
 
 /// The words of a `COPY`/`ADD` (sources and destination), without heredoc
@@ -258,13 +715,27 @@ fn is_url(s: &str) -> bool {
 /// Dockerfile's own up to the repo root) where most `COPY` sources exist; ties
 /// go to the nearest.
 pub fn infer_context(ws: &Workspace, dockerfile: &Path, df: &dockerfile::Dockerfile) -> PathBuf {
+    infer_context_with_uncertainty(ws, dockerfile, df).0
+}
+
+/// [`infer_context`] plus whether the scanner could not resolve all sources.
+fn infer_context_with_uncertainty(
+    ws: &Workspace,
+    dockerfile: &Path,
+    df: &dockerfile::Dockerfile,
+) -> (PathBuf, bool) {
     let own = dockerfile
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let srcs = local_sources(df);
+    let (srcs, uncertain) = local_sources_scanned(df);
+    if uncertain {
+        // A source whose expansion overflowed or read an unknown variable can
+        // name any path in the repository; do not infer below the root.
+        return (ws.root.clone(), true);
+    }
     if srcs.is_empty() {
-        return own;
+        return (own, false);
     }
     // Scored by the first path segment of each source in the candidate's listing:
     // listing a directory is not a probe of the paths below it (which may be
@@ -273,17 +744,34 @@ pub fn infer_context(ws: &Workspace, dockerfile: &Path, df: &dockerfile::Dockerf
         .iter()
         .map(|s| s.split('/').next().unwrap_or(s))
         .collect();
+    // A comma in a source's first segment is a literal, not a brace alternative.
+    let literal = |s: &str| {
+        let mut o = String::new();
+        for c in s.chars() {
+            if matches!(c, ',' | '{' | '}' | '\\') {
+                o.push('\\');
+            }
+            o.push(c);
+        }
+        o
+    };
     let narrow = if firsts.len() == 1 {
         firsts
             .iter()
             .next()
-            .map(|s| s.to_string())
+            .copied()
+            .map(literal)
             .unwrap_or_default()
     } else {
-        format!(
-            "{{{}}}",
-            firsts.iter().copied().collect::<Vec<_>>().join(",")
-        )
+        let mut n = String::from("{");
+        for (i, s) in firsts.iter().enumerate() {
+            if i > 0 {
+                n.push(',');
+            }
+            n.push_str(&literal(s));
+        }
+        n.push('}');
+        n
     };
     let score = |d: &Path| {
         // Only the names checked are observed (a full listing would be shared by every
@@ -323,7 +811,7 @@ pub fn infer_context(ws: &Workspace, dockerfile: &Path, df: &dockerfile::Dockerf
         }
         d = x.parent();
     }
-    best.1
+    (best.1, false)
 }
 
 /// Analyzes the Dockerfile at `path` (or the inline text `inline`), with build
@@ -344,9 +832,15 @@ pub fn analyze(
     };
     let missing = text.is_none();
     let df = dockerfile::parse(text.as_deref().unwrap_or(""));
-    let ctx = match context {
-        Some(c) => c.to_path_buf(),
-        None => infer_context(ws, path, &df),
+    let (ctx, inferred_uncertain) = match context {
+        Some(c) => (c.to_path_buf(), false),
+        None => infer_context_with_uncertainty(ws, path, &df),
+    };
+    let _guard = match enter_analysis(0, path, &ctx) {
+        Ok(g) => g,
+        Err(why) => {
+            return stopped_analysis(path, ctx, &format!("Dockerfile analysis {why}"));
+        }
     };
     let mut a = Analysis {
         dockerfile: path.to_path_buf(),
@@ -367,20 +861,27 @@ pub fn analyze(
         .map(|s| Ignore::parse(&s))
         .unwrap_or_default();
     a.ignore_files = ignore_files;
-    let cx = Cx {
+    let mut cx = Cx {
         ws,
         ctx: &ctx,
         ig: &ig,
+        vars: dockerfile::VarBudget::new(),
         escape: df.escape,
+        membership_bytes: Cell::new(MAX_MEMBERSHIP_BYTES),
+        states: Vec::new(),
+        state_short: BTreeSet::new(),
+        evictions: 0,
+        global: Vars::new(),
     };
-    let mut global = BuildVars::new();
-    let mut states: Vec<State> = Vec::new();
     let mut cur: Option<(Stage, State)> = None;
     for ins in &df.instructions {
         if ins.keyword == "FROM" {
-            if let Some((st, s)) = cur.take() {
+            if let Some((st, mut s)) = cur.take() {
+                if st.alias.is_none() {
+                    cx.release_state(&mut s);
+                }
                 a.stages.push(st);
-                states.push(s);
+                cx.push_state(s);
             }
             let index = a.stages.len();
             let mut stage = Stage {
@@ -394,30 +895,40 @@ pub fn analyze(
             {
                 stage.alias = Some(n.to_ascii_lowercase());
             }
-            let mut gvars = global.clone();
-            for (k, v) in args {
-                if gvars.contains_key(k) {
-                    gvars.insert(k.clone(), v.clone());
-                }
-            }
-            let (image, unk) = substitute(&image_raw, &gvars, df.escape);
+            let e = cx.base_image(&image_raw, args);
+            let computed = !e.known();
+            let from_why = unknown_reason(&e);
+            let image = e.text;
             let mut state = State {
                 workdir: "/".into(),
+                workdir_known: true,
                 posix_shell: true,
                 ..Default::default()
             };
             let lower = image.to_ascii_lowercase();
-            if let Some(j) = a
-                .stages
-                .iter()
-                .position(|s| s.alias.as_deref() == Some(lower.as_str()))
-            {
+            // A computed image that happens to read as an alias (an expansion
+            // past the cap leaves its prefix) names no stage for certain.
+            let alias = if computed {
+                None
+            } else {
+                a.stages
+                    .iter()
+                    .position(|s| s.alias.as_deref() == Some(lower.as_str()))
+            };
+            if let Some(j) = alias {
                 stage.deps.insert(j);
-                state = states[j].clone();
-            } else if !unk.is_empty() {
-                // A computed base: maybe an earlier stage.
+                let inherited = cx.states[j].clone();
+                state = cx.copy_state(&inherited);
+            } else if computed {
+                // A computed base: maybe an earlier stage, and inherited inputs
+                // cannot be narrowed to one stage's state.
+                stage.spec.uncertain(
+                    UncertaintyKind::ComputedSpecifier,
+                    format!("FROM `{image_raw}` uses {} (line {})", from_why, ins.line),
+                );
                 stage.deps.extend(0..index);
                 stage.spec.tool("docker", image.clone());
+                cx.whole_context(&mut stage.spec, "computed FROM");
             } else if lower != "scratch" && !image.is_empty() {
                 stage.spec.tool("docker", image.clone());
             }
@@ -433,27 +944,79 @@ pub fn analyze(
         let Some((stage, state)) = cur.as_mut() else {
             // Before the first FROM: only global ARGs matter.
             if ins.keyword == "ARG" {
-                for w in ins.args.words() {
-                    let (k, v) = match w.split_once('=') {
-                        Some((k, v)) => (k.to_string(), Some(v.to_string())),
-                        None => (w.clone(), None),
-                    };
+                let mut global = std::mem::take(&mut cx.global);
+                for (k, default) in dockerfile::arg_pairs(&ins.args, df.escape) {
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
-                        None => v.map(|v| substitute(&v, &global, df.escape).0),
+                        None => match default {
+                            Some(d) => var_value(dockerfile::substitute_arg_default(
+                                &d, &global, df.escape,
+                            )),
+                            None => dockerfile::VarValue::Unset,
+                        },
                     };
-                    global.insert(k, v);
+                    cx.store(&mut global, k, v);
                 }
+                cx.global = global;
             }
             continue;
         };
-        cx.instruction(ins, stage, state, &global, args, &a.stages, &mut a.runs);
+        cx.instruction(ins, stage, state, args, &a.stages, &mut a.runs);
     }
     if let Some((st, s)) = cur.take() {
         a.stages.push(st);
-        states.push(s);
+        cx.push_state(s);
+    }
+    if inferred_uncertain {
+        for stage in &mut a.stages {
+            stage.spec.uncertain(
+                UncertaintyKind::ComputedSpecifier,
+                "Dockerfile sources could not be resolved completely during context inference",
+            );
+            if !stage
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.dir == ctx && m.pattern == "**")
+            {
+                cx.whole_context(
+                    &mut stage.spec,
+                    "Dockerfile context inference could not resolve every source",
+                );
+            }
+        }
     }
     a
+}
+
+/// What a substitution whose text is not its argument's value is missing.
+fn unknown_reason(e: &dockerfile::Substitution) -> String {
+    if !e.unknown.is_empty() {
+        format!("unknown {}", e.unknown.join(", "))
+    } else if e.depth_limited {
+        "an expansion nested too deeply".to_string()
+    } else {
+        format!("an expansion past {} bytes", dockerfile::MAX_EXPANSION)
+    }
+}
+
+/// An analysis that stopped on a cycle or a nesting budget. One stage carries
+/// the uncertainty and a membership of the whole context, so a caller that
+/// merges the closure still keeps every file the build might copy.
+fn stopped_analysis(path: &Path, ctx: PathBuf, why: &str) -> Analysis {
+    let mut spec = TaskSpec::default();
+    spec.uncertain(UncertaintyKind::UnknownCommand, why);
+    spec.membership(ctx.clone(), "**", why);
+    Analysis {
+        dockerfile: path.to_path_buf(),
+        context: ctx,
+        stopped: true,
+        stages: vec![Stage {
+            spec,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
 }
 
 /// What instruction evaluation needs.
@@ -461,45 +1024,227 @@ struct Cx<'a> {
     ws: &'a Workspace,
     ctx: &'a Path,
     ig: &'a Ignore,
+    /// What build variables may still hold.
+    vars: dockerfile::VarBudget,
     escape: char,
+    /// What the `.dockerignore` memberships of this analysis may still retain.
+    membership_bytes: Cell<usize>,
+    /// Completed stages, for `FROM` inheritance and pool reclamation.
+    states: Vec<State>,
+    /// Eligible short known values across completed stages:
+    /// `(len, stage index, name)`.
+    state_short: BTreeSet<(usize, usize, String)>,
+    /// How many short-value evictions this analysis has performed.
+    evictions: usize,
+    /// Global ARG values before the first FROM.
+    global: Vars,
 }
 
 impl Cx<'_> {
+    /// Drops the variables of a completed stage that no later stage can
+    /// inherit, returning their bytes to the budget like the context scanner.
+    fn release_state(&mut self, state: &mut State) {
+        for value in state.vars.values() {
+            if let dockerfile::VarValue::Known(v) = value {
+                self.vars.refund(v.len());
+            }
+        }
+        state.vars = Vars::new();
+    }
+
+    /// Completes `state`, indexing its eligible short values for eviction.
+    fn push_state(&mut self, state: State) {
+        let index = self.states.len();
+        for (len, name) in &state.vars.short {
+            self.state_short.insert((*len, index, name.clone()));
+        }
+        self.states.push(state);
+    }
+
+    /// Evicts one short known value from the active map, the globals or a
+    /// completed stage to make room for another short value within the small
+    /// pool.
+    fn evict_small(&mut self, vars: &mut Vars, need: usize) -> bool {
+        loop {
+            if self.evictions >= MAX_EVICTIONS {
+                return false;
+            }
+            let mut best = vars
+                .short
+                .iter()
+                .next_back()
+                .map(|(len, name)| (*len, 0u8, 0usize, name.clone()));
+            if let Some((len, name)) = self.global.short.iter().next_back()
+                && best.as_ref().is_none_or(|(best_len, ..)| *len > *best_len)
+            {
+                best = Some((*len, 1, 0, name.clone()));
+            }
+            if let Some((len, idx, name)) = self.state_short.iter().next_back()
+                && best.as_ref().is_none_or(|(best_len, ..)| *len > *best_len)
+            {
+                best = Some((*len, 2, *idx, name.clone()));
+            }
+            let Some((len, kind, idx, name)) = best else {
+                return false;
+            };
+            self.evictions += 1;
+            match kind {
+                0 => {
+                    vars.remove(&name);
+                    vars.insert(name, dockerfile::VarValue::UnknownNonEmpty);
+                }
+                1 => {
+                    self.global.remove(&name);
+                    self.global
+                        .insert(name, dockerfile::VarValue::UnknownNonEmpty);
+                }
+                _ => {
+                    self.states[idx].vars.remove(&name);
+                    self.states[idx]
+                        .vars
+                        .insert(name.clone(), dockerfile::VarValue::UnknownNonEmpty);
+                    self.state_short.remove(&(len, idx, name));
+                }
+            }
+            self.vars.refund(len);
+            if self.vars.take(need) {
+                return true;
+            }
+        }
+    }
+
+    /// Records `value` for `name`, or holds it unknown when the value is not
+    /// known or its bytes pass what build variables may hold. The value it
+    /// replaces is released first, so a smaller value still fits.
+    fn store(&mut self, vars: &mut Vars, name: String, value: dockerfile::VarValue) {
+        if let Some(dockerfile::VarValue::Known(old)) = vars.remove(&name) {
+            self.vars.refund(old.len());
+        }
+        let value = match value {
+            dockerfile::VarValue::Known(v) if self.vars.take(v.len()) => {
+                dockerfile::VarValue::Known(v)
+            }
+            dockerfile::VarValue::Known(v) if v.is_empty() => dockerfile::VarValue::Unknown,
+            dockerfile::VarValue::Known(v)
+                if v.len() <= dockerfile::MAX_SMALL_VAR_BYTES && !v.is_empty() =>
+            {
+                // Keep short values (task names, flags) when the small pool
+                // fills: evict another short known value from the active map
+                // or a completed stage within the same cap.
+                if self.evict_small(vars, v.len()) {
+                    dockerfile::VarValue::Known(v)
+                } else {
+                    dockerfile::VarValue::UnknownNonEmpty
+                }
+            }
+            dockerfile::VarValue::Known(_) => dockerfile::VarValue::UnknownNonEmpty,
+            dockerfile::VarValue::Unset => dockerfile::VarValue::Unset,
+            dockerfile::VarValue::Unknown => dockerfile::VarValue::Unknown,
+            dockerfile::VarValue::UnknownNonEmpty => dockerfile::VarValue::UnknownNonEmpty,
+        };
+        vars.insert(name, value);
+    }
+
+    /// The image of a `FROM`: supplied arguments overlay the declared global
+    /// ARGs the image can read, without copying the whole global map per stage.
+    fn base_image(&self, raw: &str, args: &BuildVars) -> dockerfile::Substitution {
+        if args.is_empty() {
+            return substitute(raw, &self.global, self.escape);
+        }
+        let mut gvars = BuildVars::new();
+        for name in dockerfile::referenced_vars(raw) {
+            if let Some(global) = self.global.get(&name) {
+                let value = args.get(&name).unwrap_or(global);
+                gvars.insert(name, value.clone());
+            }
+        }
+        substitute(raw, &gvars, self.escape)
+    }
+
+    /// A copy of `vars` whose known values fit the remaining budget: a stage
+    /// state is copied for every `FROM` that names it, so a copy pays for the
+    /// bytes it holds like a fresh assignment does.
+    fn copy_vars(&mut self, vars: &Vars) -> Vars {
+        let mut out = Vars::new();
+        for (name, value) in vars.iter() {
+            let value = match value {
+                dockerfile::VarValue::Known(v) if self.vars.take(v.len()) => {
+                    dockerfile::VarValue::Known(v.clone())
+                }
+                dockerfile::VarValue::Known(v) if v.is_empty() => dockerfile::VarValue::Unknown,
+                dockerfile::VarValue::Known(v)
+                    if v.len() <= dockerfile::MAX_SMALL_VAR_BYTES && !v.is_empty() =>
+                {
+                    if self.evict_small(&mut out, v.len()) {
+                        dockerfile::VarValue::Known(v.clone())
+                    } else {
+                        dockerfile::VarValue::UnknownNonEmpty
+                    }
+                }
+                dockerfile::VarValue::Known(_) => dockerfile::VarValue::UnknownNonEmpty,
+                dockerfile::VarValue::Unset => dockerfile::VarValue::Unset,
+                dockerfile::VarValue::Unknown => dockerfile::VarValue::Unknown,
+                dockerfile::VarValue::UnknownNonEmpty => dockerfile::VarValue::UnknownNonEmpty,
+            };
+            out.insert(name.clone(), value);
+        }
+        out
+    }
+
+    fn copy_state(&mut self, state: &State) -> State {
+        State {
+            vars: self.copy_vars(&state.vars),
+            workdir: state.workdir.clone(),
+            workdir_known: state.workdir_known,
+            mounts: state.mounts.clone(),
+            posix_shell: state.posix_shell,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn instruction(
-        &self,
+        &mut self,
         ins: &Instruction,
         stage: &mut Stage,
         state: &mut State,
-        global: &BuildVars,
         args: &BuildVars,
         earlier: &[Stage],
         runs: &mut Vec<RunReport>,
     ) {
         match ins.keyword.as_str() {
             "ARG" => {
-                for w in ins.args.words() {
-                    let (k, default) = match w.split_once('=') {
-                        Some((k, v)) => (k.to_string(), Some(v.to_string())),
-                        None => (w.clone(), None),
-                    };
+                for (k, default) in dockerfile::arg_pairs(&ins.args, self.escape) {
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
                         None => match default {
-                            Some(d) => Some(substitute(&d, &state.vars, self.escape).0),
-                            None => global.get(&k).cloned().flatten(),
+                            Some(d) => var_value(dockerfile::substitute_arg_default(
+                                &d,
+                                &state.vars,
+                                self.escape,
+                            )),
+                            None => state
+                                .vars
+                                .get(&k)
+                                .cloned()
+                                .or_else(|| self.global.get(&k).cloned())
+                                .unwrap_or(dockerfile::VarValue::Unset),
                         },
                     };
-                    state.vars.insert(k, v);
+                    self.store(&mut state.vars, k, v);
                 }
             }
             "ENV" => {
                 if let DArgs::Shell(s) = &ins.args {
-                    for (k, v) in dockerfile::env_pairs(s) {
-                        let (v, unk) = substitute(&v, &state.vars, self.escape);
-                        state
-                            .vars
-                            .insert(k, if unk.is_empty() { Some(v) } else { None });
+                    // Every binding in one ENV instruction expands against the
+                    // environment before the instruction. Bound the pending
+                    // expanded values before applying them through the budget.
+                    let pairs = dockerfile::env_pairs(s);
+                    let mut batch = EnvBatch::new(pairs.len());
+                    for (k, v) in pairs {
+                        batch.push(k, &v, &state.vars, self.escape);
+                    }
+                    for (k, value) in batch.finish() {
+                        self.store(&mut state.vars, k, value);
                     }
                 }
             }
@@ -508,8 +1253,26 @@ impl Cx<'_> {
                     DArgs::Shell(s) => s.trim().to_string(),
                     DArgs::Json(v) => v.first().cloned().unwrap_or_default(),
                 };
-                let (w, _) = substitute(&w, &state.vars, self.escape);
-                state.workdir = image_join(&state.workdir, &w);
+                let e = substitute(&w, &state.vars, self.escape);
+                if !e.known() {
+                    stage.spec.uncertain(
+                        UncertaintyKind::ComputedSpecifier,
+                        format!(
+                            "WORKDIR `{w}` uses {} (line {})",
+                            unknown_reason(&e),
+                            ins.line
+                        ),
+                    );
+                    state.workdir_known = false;
+                } else if e.text.starts_with('/') {
+                    state.workdir = image_join("/", &e.text);
+                    state.workdir_known = true;
+                } else if state.workdir_known {
+                    state.workdir = image_join(&state.workdir, &e.text);
+                } else {
+                    // Relative to a working directory that is not known.
+                    state.workdir_known = false;
+                }
             }
             "SHELL" => {
                 if let DArgs::Json(v) = &ins.args {
@@ -525,34 +1288,71 @@ impl Cx<'_> {
             }
             "COPY" | "ADD" => self.copy(ins, stage, state, earlier),
             "RUN" => self.run(ins, stage, state, earlier, runs),
+            "ONBUILD" => {
+                stage.spec.uncertain(
+                    UncertaintyKind::UnsupportedSyntax,
+                    format!("ONBUILD instruction is not modeled (line {})", ins.line),
+                );
+                self.whole_context(&mut stage.spec, "ONBUILD instruction");
+            }
             _ => {}
         }
     }
 
     /// `--from=x`: a stage dep or an image.
     fn stage_ref(&self, from: &str, stage: &mut Stage, state: &State, earlier: &[Stage]) {
-        let (f, unk) = substitute(from, &state.vars, self.escape);
-        let lower = f.to_ascii_lowercase();
-        if let Some(j) = earlier
-            .iter()
-            .position(|s| s.alias.as_deref() == Some(lower.as_str()))
-        {
-            stage.deps.insert(j);
-        } else if let Ok(n) = f.parse::<usize>()
-            && n < earlier.len()
-        {
-            stage.deps.insert(n);
-        } else if !unk.is_empty() {
-            stage.deps.extend(0..earlier.len());
-            stage.spec.tool("docker", f);
+        let e = substitute(from, &state.vars, self.escape);
+        let computed = !e.known();
+        let f = e.text;
+        // A computed reference that happens to read as an alias (an expansion
+        // past the cap leaves its prefix) names no stage for certain.
+        if !computed {
+            let lower = f.to_ascii_lowercase();
+            if let Some(j) = earlier
+                .iter()
+                .position(|s| s.alias.as_deref() == Some(lower.as_str()))
+            {
+                stage.deps.insert(j);
+                return;
+            }
+            if let Ok(n) = f.parse::<usize>()
+                && n < earlier.len()
+            {
+                stage.deps.insert(n);
+                return;
+            }
         } else {
-            stage.spec.tool("docker", f);
+            stage.deps.extend(0..earlier.len());
+        }
+        stage.spec.tool("docker", f);
+    }
+
+    /// Adds the memberships of the files the source `src` copies, minus
+    /// `extra` excludes, drawn from the analysis's membership budget.
+    ///
+    /// Past [`MAX_MEMBERSHIP_BYTES`] the memberships cover the whole source and
+    /// the task records that its `COPY` inputs are broader than the build's.
+    fn memberships(&self, spec: &mut TaskSpec, src: Option<&str>, extra: &[String], reason: &str) {
+        let mut budget = self.membership_bytes.get();
+        let e = self
+            .ig
+            .memberships(self.ctx, src, extra, reason, &mut budget);
+        self.membership_bytes.set(budget);
+        spec.memberships.extend(e.memberships);
+        if e.truncated {
+            spec.uncertain(
+                UncertaintyKind::PatternTooBroad,
+                format!(
+                    "`.dockerignore` expands past {MAX_MEMBERSHIP_BYTES} bytes of exclusions for \
+                     this Dockerfile; `{reason}` covers the whole source, so files the build does \
+                     not copy are inputs too"
+                ),
+            );
         }
     }
 
     fn whole_context(&self, spec: &mut TaskSpec, reason: &str) {
-        spec.memberships
-            .extend(self.ig.memberships(self.ctx, None, &[], reason));
+        self.memberships(spec, None, &[], reason);
     }
 
     fn copy(&self, ins: &Instruction, stage: &mut Stage, state: &mut State, earlier: &[Stage]) {
@@ -564,29 +1364,63 @@ impl Cx<'_> {
         let Some(dest_raw) = words.pop() else {
             return;
         };
-        let (dest, _) = substitute(&dest_raw, &state.vars, self.escape);
-        let dest_abs = image_join(&state.workdir, &dest);
-        let excludes: Vec<String> = ins
-            .flags_named("exclude")
-            .into_iter()
-            .map(|e| substitute(e, &state.vars, self.escape).0)
-            .collect();
-        let many = words.len() > 1;
-        for raw in &words {
-            let (s, unk) = substitute(raw, &state.vars, self.escape);
-            if !unk.is_empty() {
+        let dest_e = substitute(&dest_raw, &state.vars, self.escape);
+        let dest_known = dest_e.known();
+        let dest_known_workdir = state.workdir_known || dest_e.text.starts_with('/');
+        let dest_abs = if dest_known && dest_known_workdir {
+            image_join(&state.workdir, &dest_e.text)
+        } else {
+            let why = if dest_known {
+                "an unknown WORKDIR".to_string()
+            } else {
+                unknown_reason(&dest_e)
+            };
+            stage.spec.uncertain(
+                UncertaintyKind::ComputedSpecifier,
+                format!(
+                    "{} destination `{dest_raw}` uses {why} (line {})",
+                    ins.keyword, ins.line
+                ),
+            );
+            UNKNOWN_IMAGE.to_string()
+        };
+        let dest = dest_e.text;
+        let mut excludes = Vec::new();
+        for pattern in ins.flags_named("exclude") {
+            let e = substitute(pattern, &state.vars, self.escape);
+            if e.known() {
+                excludes.push(e.text);
+            } else {
+                // An exclusion taken from partial text could match anything:
+                // drop it and keep the whole source.
                 stage.spec.uncertain(
                     UncertaintyKind::ComputedSpecifier,
                     format!(
-                        "{} source `{raw}` uses unknown {} (line {})",
+                        "{} exclusion `{pattern}` uses {} (line {})",
                         ins.keyword,
-                        unk.join(", "),
+                        unknown_reason(&e),
+                        ins.line
+                    ),
+                );
+            }
+        }
+        let many = words.len() > 1;
+        for raw in &words {
+            let e = substitute(raw, &state.vars, self.escape);
+            if !e.known() {
+                stage.spec.uncertain(
+                    UncertaintyKind::ComputedSpecifier,
+                    format!(
+                        "{} source `{raw}` uses {} (line {})",
+                        ins.keyword,
+                        unknown_reason(&e),
                         ins.line
                     ),
                 );
                 self.whole_context(&mut stage.spec, "computed COPY source");
                 continue;
             }
+            let s = e.text;
             if is_url(&s) || (ins.keyword == "ADD" && s.ends_with(".git") && s.contains(':')) {
                 stage.spec.tool("url", s);
                 continue;
@@ -594,10 +1428,7 @@ impl Cx<'_> {
             let c = clean(&s);
             let reason = format!("{} {}", ins.keyword, if c.is_empty() { "." } else { &c });
             if c.is_empty() {
-                stage
-                    .spec
-                    .memberships
-                    .extend(self.ig.memberships(self.ctx, None, &excludes, &reason));
+                self.memberships(&mut stage.spec, None, &excludes, &reason);
                 state
                     .mounts
                     .push((dest_abs.clone(), self.ctx.to_path_buf()));
@@ -605,12 +1436,7 @@ impl Cx<'_> {
             }
             // `{c,c/**}` covers a file or a directory source without a filesystem check (a
             // probe during discovery would be shared by every task of the package).
-            stage.spec.memberships.extend(self.ig.memberships(
-                self.ctx,
-                Some(&c),
-                &excludes,
-                &reason,
-            ));
+            self.memberships(&mut stage.spec, Some(&c), &excludes, &reason);
             let path = fsx::join(self.ctx, &c);
             let last = c.rsplit('/').next().unwrap_or(&c);
             if crate::glob::is_glob(&c) {
@@ -668,24 +1494,24 @@ impl Cx<'_> {
                 .or_else(|| kv.get("src"))
                 .copied()
                 .unwrap_or(".");
-            let (src, unk) = substitute(src, &state.vars, self.escape);
-            if !unk.is_empty() {
+            let e = substitute(src, &state.vars, self.escape);
+            if !e.known() {
                 stage.spec.uncertain(
                     UncertaintyKind::ComputedSpecifier,
-                    format!("RUN --mount source `{src}` (line {})", ins.line),
+                    format!("RUN --mount source `{}` (line {})", e.text, ins.line),
                 );
                 self.whole_context(&mut stage.spec, "computed RUN --mount source");
                 continue;
             }
-            let c = clean(&src);
+            let c = clean(&e.text);
             let path = fsx::join(self.ctx, &c);
             let reason = format!("RUN --mount {}", if c.is_empty() { "." } else { &c });
-            stage.spec.memberships.extend(self.ig.memberships(
-                self.ctx,
+            self.memberships(
+                &mut stage.spec,
                 (!c.is_empty()).then_some(c.as_str()),
                 &[],
                 &reason,
-            ));
+            );
             if !target.is_empty() {
                 mounts.push((image_join(&state.workdir, target), path));
             }
@@ -713,12 +1539,22 @@ impl Cx<'_> {
             }
             DArgs::Shell(s) => s.clone(),
         };
-        let repo_cwd = map_image_path(&mounts, &state.workdir);
+        if !state.workdir_known {
+            stage.spec.uncertain(
+                UncertaintyKind::ComputedSpecifier,
+                format!("RUN in an unknown WORKDIR (line {})", ins.line),
+            );
+            self.whole_context(&mut stage.spec, "RUN in an unknown WORKDIR");
+        }
+        let repo_cwd = state
+            .workdir_known
+            .then(|| map_image_path(&mounts, &state.workdir))
+            .flatten();
         let cwd = repo_cwd.clone().unwrap_or_else(|| self.ctx.to_path_buf());
         let env: BTreeMap<String, String> = state
             .vars
             .iter()
-            .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
+            .filter_map(|(k, v)| v.known().map(|v| (k.clone(), v.to_owned())))
             .collect();
         let parsed = crate::shell::parse(&script, &cwd, &env);
         let Some(pkg) = self
@@ -726,8 +1562,15 @@ impl Cx<'_> {
             .package_of(&cwd)
             .or_else(|| self.ws.packages.first())
         else {
+            stage.spec.uncertainties.extend(parsed.uncertainties);
             return;
         };
+        if !parsed.uncertainties.is_empty() {
+            stage
+                .spec
+                .membership(pkg.dir.clone(), "**", "unsupported shell syntax");
+        }
+        stage.spec.uncertainties.extend(parsed.uncertainties);
         let scripts: Vec<String> = crate::sources::read_json(&pkg.dir.join("package.json"))
             .and_then(|m| {
                 m.get("scripts")
@@ -743,6 +1586,8 @@ impl Cx<'_> {
                 env: &env,
                 task_name: None,
                 scripts: &scripts,
+                depth: 0,
+                budget: &Budget::default(),
             };
             // Only task deps and toolchain names are kept, which no listing decides.
             let rep = turborepo_trace_core::record::pause_listings(|| {
@@ -764,6 +1609,32 @@ impl Cx<'_> {
                 };
                 stage.spec.dep(target, format!("RUN: {}", d.reason));
             }
+            // An unknown container program (`pip`, `apt-get`) does not run a
+            // repository task; its effects stay inside the image. Shell issues and
+            // computed task references can lose a task edge, so they keep the
+            // package-level fallback. A nested `docker build` / `docker compose`
+            // reads the repository: its `UnknownCommand` (a cycle or a nesting
+            // budget) and the context membership stay.
+            let dockerish = cmd.program_name().is_some_and(|n| {
+                matches!(
+                    n,
+                    "docker"
+                        | "podman"
+                        | "nerdctl"
+                        | "docker-compose"
+                        | "podman-compose"
+                        | "buildah"
+                )
+            });
+            let task_uncertainties: Vec<_> = scratch
+                .uncertainties
+                .into_iter()
+                .filter(|u| dockerish || u.kind != UncertaintyKind::UnknownCommand)
+                .collect();
+            if !task_uncertainties.is_empty() {
+                stage.spec.uncertainties.extend(task_uncertainties);
+                stage.spec.memberships.extend(scratch.memberships);
+            }
             stage.spec.toolchain.extend(scratch.toolchain);
         }
     }
@@ -781,6 +1652,9 @@ fn shell_quote(w: &str) -> String {
     }
 }
 
+/// A destination that is not known maps to no image path.
+const UNKNOWN_IMAGE: &str = "\0unknown-image-destination";
+
 /// Joins an image path (POSIX) and normalizes it.
 fn image_join(base: &str, p: &str) -> String {
     let full = if p.starts_with('/') {
@@ -797,6 +1671,9 @@ fn map_image_path(mounts: &[(String, PathBuf)], dir: &str) -> Option<PathBuf> {
     let dir = image_join("/", dir);
     let mut best: Option<(usize, PathBuf)> = None;
     for (img, repo) in mounts {
+        if img == UNKNOWN_IMAGE {
+            continue;
+        }
         let img = image_join("/", img);
         let rest = if img == "/" {
             Some(dir.trim_start_matches('/'))
@@ -1108,11 +1985,32 @@ fn build_args(vals: &[&str], env: &BTreeMap<String, String>) -> BuildVars {
     let mut out = BuildVars::new();
     for v in vals {
         match v.split_once('=') {
-            Some((k, v)) => out.insert(k.to_string(), Some(v.to_string())),
-            None => out.insert(v.to_string(), env.get(*v).cloned()),
+            Some((k, v)) => out.insert(k.to_string(), dockerfile::VarValue::Known(v.to_string())),
+            None => out.insert(
+                v.to_string(),
+                env.get(*v).map_or(dockerfile::VarValue::Unset, |s| {
+                    dockerfile::VarValue::Known(s.clone())
+                }),
+            ),
         };
     }
     out
+}
+
+/// A nested build that reentered an analysis already on the stack, or spent the
+/// nesting budget. The context is a membership, so files the build might copy
+/// stay inputs.
+fn docker_cycle(out: &mut TaskSpec, file: &Path, ctx: &Path, a: &Analysis) -> Recognition {
+    let why = a
+        .stages
+        .first()
+        .and_then(|s| s.spec.uncertainties.first())
+        .map(|u| u.detail.clone())
+        .unwrap_or_else(|| "docker build reentered an analysis already in progress".into());
+    out.config(file.to_path_buf());
+    out.uncertain(UncertaintyKind::UnknownCommand, why.clone());
+    out.membership(ctx, "**", why);
+    Recognition::Partial
 }
 
 fn build_command(
@@ -1192,6 +2090,9 @@ fn build_command(
     }
     let ws = workspace_for(cx);
     let inferred = analyze(&ws, &file, None, None, &BuildVars::new());
+    if inferred.stopped {
+        return docker_cycle(out, &file, &ctx, &inferred);
+    }
     // The standalone `docker:` task describes this build only for the same context
     // and no build args.
     let same = inferred.context == fsx::normalize(&ctx) && bargs.is_empty();
@@ -1200,18 +2101,16 @@ fn build_command(
     } else {
         analyze(&ws, &file, None, Some(&ctx), &bargs)
     };
+    if a.stopped {
+        return docker_cycle(out, &file, &ctx, &a);
+    };
     let Some(idx) = a.stage_index(target) else {
         out.config(file.clone());
         out.uncertain(
             UncertaintyKind::UnresolvedSpecifier,
             format!("docker build --target {} not found", target.unwrap_or("")),
         );
-        out.memberships.extend(Ignore::default().memberships(
-            &a.context,
-            None,
-            &[],
-            "docker build context",
-        ));
+        out.membership(&a.context, "**", "docker build context");
         return Recognition::Partial;
     };
     if same && discoverable(cx.repo_root, &file, is_dockerfile_name) {
@@ -1222,6 +2121,19 @@ fn build_command(
         };
         out.dep(TaskRef::Id { id }, "docker build");
         out.config(file);
+        // A linked file can still be mid-cycle (`A` builds `B` builds `A`). The
+        // dep does not carry that stop, so the caller keeps the uncertainty and
+        // the whole context.
+        if let Some(why) = a.stages.iter().find_map(|s| {
+            s.spec.uncertainties.iter().find_map(|u| {
+                (u.detail.contains("reentered") || u.detail.contains("nesting budget"))
+                    .then(|| u.detail.clone())
+            })
+        }) {
+            out.uncertain(UncertaintyKind::UnknownCommand, why.clone());
+            out.membership(&ctx, "**", why);
+            return Recognition::Partial;
+        }
         Recognition::Full
     } else {
         // A different context or build args: the standalone task does not describe this
@@ -1516,7 +2428,7 @@ fn run_command(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{dockerfile::MAX_EXPANSION, *};
 
     #[test]
     fn names() {
@@ -1573,6 +2485,1119 @@ mod tests {
     }
 
     #[test]
+    fn a_small_task_variable_survives_a_full_value_budget() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-small-task-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV BIG=x\n");
+        for _ in 0..16 {
+            src.push_str("ENV BIG=$BIG$BIG\n");
+        }
+        for i in 0..15 {
+            src.push_str(&format!("ENV V{i}=$BIG\n"));
+        }
+        src.push_str("ENV TASK=build\nRUN pnpm run $TASK\n");
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_small_task_variable_survives_a_full_small_pool() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-small-pool-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let pad = "y".repeat(1024);
+        let mut src = format!("FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV PAD={pad}\n");
+        for i in 0..63 {
+            src.push_str(&format!("ENV V{i}=$PAD\n"));
+        }
+        src.push_str("ENV TASK=build\nRUN pnpm run $TASK\n");
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_env_expanded_copy_source_infers_the_package_root() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-env-context-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src =
+            "FROM alpine\nENV SRC=src\nCOPY package.json /app/package.json\nCOPY $SRC /app/src\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_env_from_an_earlier_stage_does_not_change_context() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-stage-env-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "FROM alpine AS unused\nENV SRC=apps/web/src\nFROM alpine\nENV \
+                   SRC=${SRC:-src}\nCOPY package.json /app/package.json\nCOPY $SRC /app/src\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_global_arg_pool_does_not_discard_the_stage_task_name() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-global-small-pool-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let pad = "y".repeat(1024);
+        let mut src = format!("ARG PAD={pad}\n");
+        for i in 0..63 {
+            src.push_str(&format!("ARG V{i}=$PAD\n"));
+        }
+        src.push_str(
+            "FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV TASK=build\nRUN pnpm run $TASK\n",
+        );
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_inherited_stage_keeps_its_task_name_when_the_small_pool_is_full() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-inherited-small-pool-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let pad = "y".repeat(1024);
+        let last = "z".repeat(1019);
+        let mut src = format!(
+            "FROM alpine AS base\nCOPY . /repo\nWORKDIR /repo\nENV TASK=build\nENV PAD={pad}\n"
+        );
+        for i in 0..63 {
+            src.push_str(&format!("ENV V{i}=$PAD\n"));
+        }
+        src.push_str(&format!("ENV LAST={last}\nFROM base\nRUN pnpm run $TASK\n"));
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[1].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_derived_stage_inherits_its_base_environment_for_context() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-derived-env-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "FROM alpine AS base\nENV SRC=src\nFROM base\nENV \
+                   SRC=${SRC:-apps/web/src}\nCOPY package.json /app/package.json\nCOPY $SRC \
+                   /app/src\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A bare `ARG` in a derived stage keeps the value inherited from its base
+    /// stage instead of resetting it to unset, so context inference selects
+    /// `apps/web` and keeps its `config.json` as a build input.
+    #[test]
+    fn a_derived_stage_bare_arg_preserves_the_inherited_value_for_context() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-derived-bare-arg-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/client")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/config.json"), "{}").unwrap();
+        std::fs::write(root.join("config.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "FROM alpine AS base\nARG SRC=client\nFROM base\nARG SRC\nCOPY config.json \
+                   /app/config.json\nCOPY ${SRC:-src} /app/src\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(
+            local_sources(&df),
+            vec!["config.json".to_string(), "client".to_string()]
+        );
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        let a = analyze(&ws, &dockerfile, Some(src), None, &BuildVars::new());
+        assert_eq!(a.context, root.join("apps/web"));
+        let memberships = &a.stages[1].spec.memberships;
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{config.json,config.json/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{client,client/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships.iter().all(|m| !m.pattern.contains("src")),
+            "{memberships:?}"
+        );
+        assert!(
+            a.stages[1].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[1].spec.uncertainties
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A bare `ARG` in a derived stage keeps the inherited stage value during
+    /// full analysis; an explicit default still overrides it.
+    #[test]
+    fn a_derived_stage_bare_arg_preserves_the_inherited_stage_value() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let src = "FROM alpine AS base\nARG SRC=client\nFROM base\nARG SRC\nCOPY ${SRC:-src} \
+                   /out\nFROM base\nARG SRC=other\nCOPY ${SRC:-src} /other\n";
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        assert!(
+            a.stages[1].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[1].spec.uncertainties
+        );
+        assert!(
+            a.stages[1]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "{client,client/**}"),
+            "{:?}",
+            a.stages[1].spec.memberships
+        );
+        assert!(
+            a.stages[1]
+                .spec
+                .memberships
+                .iter()
+                .all(|m| m.pattern != "{src,src/**}"),
+            "{:?}",
+            a.stages[1].spec.memberships
+        );
+        assert!(
+            a.stages[2]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "{other,other/**}"),
+            "{:?}",
+            a.stages[2].spec.memberships
+        );
+    }
+
+    /// Every binding in one `ENV` instruction expands against the environment
+    /// before the instruction, so `KEEP=$SRC` keeps the previous `SRC` value
+    /// and context inference selects `apps/web`.
+    #[test]
+    fn multiple_env_bindings_expand_against_the_previous_environment_for_context() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-previous-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/client")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/config.json"), "{}").unwrap();
+        std::fs::write(root.join("config.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "FROM alpine\nENV SRC=client\nENV SRC=src KEEP=$SRC\nCOPY config.json \
+                   /out/config.json\nCOPY $KEEP /out/src\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(
+            local_sources(&df),
+            vec!["config.json".to_string(), "client".to_string()]
+        );
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        let a = analyze(&ws, &dockerfile, Some(src), None, &BuildVars::new());
+        assert_eq!(a.context, root.join("apps/web"));
+        let memberships = &a.stages[0].spec.memberships;
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{config.json,config.json/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{client,client/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships.iter().all(|m| !m.pattern.contains("src")),
+            "{memberships:?}"
+        );
+        assert!(
+            a.stages[0].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[0].spec.uncertainties
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// One `ENV` instruction expands all of its bindings against the previous
+    /// environment before applying any: an existing value is read, and a later
+    /// binding does not see one created earlier in the same instruction.
+    #[test]
+    fn multiple_env_bindings_expand_against_the_previous_environment_for_stage_values() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let src = "FROM alpine\nENV A=old\nENV A=new B=$A C=${B:-fallback}\nCOPY $A /a\nCOPY $B \
+                   /b\nCOPY $C /c\n";
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let memberships = &a.stages[0].spec.memberships;
+        assert!(
+            memberships.iter().any(|m| m.pattern == "{new,new/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships.iter().any(|m| m.pattern == "{old,old/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{fallback,fallback/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            a.stages[0].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[0].spec.uncertainties
+        );
+    }
+
+    #[test]
+    fn a_small_task_variable_survives_a_completed_stage_holding_the_pool() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-small-pool-stage-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let pad = "y".repeat(1024);
+        let mut src = format!("FROM alpine AS unused\nENV PAD={pad}\n");
+        for i in 0..63 {
+            src.push_str(&format!("ENV V{i}=$PAD\n"));
+        }
+        src.push_str(
+            "FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV TASK=build\nRUN pnpm run $TASK\n",
+        );
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[1].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_overflowing_copy_source_infers_the_repository_root() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-overflow-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/docker")).unwrap();
+        std::fs::create_dir_all(root.join("packages/shared")).unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let mut src = String::from("ARG P=");
+        for _ in 0..256 {
+            src.push_str("./");
+        }
+        src.push_str("\nFROM alpine\nCOPY ");
+        for _ in 0..129 {
+            src.push_str("${P}");
+        }
+        src.push_str("packages/shared /app/shared\n");
+        let df = dockerfile::parse(&src);
+        let dockerfile = root.join("apps/web/docker/Dockerfile");
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `ENV A=$A$A` copies the previous value, so a short Dockerfile doubles it
+    /// again on every line: an assignment past what build variables may hold is
+    /// kept unknown instead of materialized.
+    #[test]
+    fn sequential_env_doubling_stops_at_the_value_budget() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let analyze_src = |src: &str| {
+            analyze(
+                &ws,
+                Path::new("/nonexistent-docker/Dockerfile"),
+                Some(src),
+                Some(Path::new("/nonexistent-docker")),
+                &BuildVars::new(),
+            )
+        };
+        let doubling = |var: &str, times: usize| {
+            let mut s = format!("ENV {var}=x\n");
+            for _ in 0..times {
+                s.push_str(&format!("ENV {var}=${var}${var}\n"));
+            }
+            s
+        };
+        let details = |src: &str| -> Vec<String> {
+            analyze_src(src).stages[0]
+                .spec
+                .uncertainties
+                .iter()
+                .map(|u| u.detail.chars().take(48).collect())
+                .collect()
+        };
+        let src = format!("FROM alpine\n{}COPY $A ./dst\n", doubling("A", 3));
+        let found = details(&src);
+        assert!(found.is_empty(), "{found:?}");
+        let src = format!("FROM alpine\n{}COPY $A ./dst\n", doubling("A", 24));
+        let found = details(&src);
+        assert!(
+            found
+                .iter()
+                .any(|d| d.starts_with("COPY source `$A` uses unknown A")),
+            "{found:?}"
+        );
+    }
+
+    /// The budget is the analysis's: values that each stay under the cap still
+    /// add up, and the ones past it are held unknown.
+    #[test]
+    fn the_value_budget_is_shared_by_the_variables() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = String::from("FROM alpine\n");
+        // 15 doublings reach 32 KiB: 40 of them pass the megabyte budget.
+        for i in 0..40 {
+            src.push_str(&format!("ENV V{i}=x\n"));
+            for _ in 0..15 {
+                src.push_str(&format!("ENV V{i}=$V{i}$V{i}\n"));
+            }
+        }
+        src.push_str("COPY $V0 ./dst\nCOPY $V39 ./dst\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(48).collect())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `$V39` uses unknown V39")),
+            "{details:?}"
+        );
+        assert!(
+            !details.iter().any(|d| d.starts_with("COPY source `$V0`")),
+            "{details:?}"
+        );
+    }
+
+    /// A genuinely unknown value stays unknown through `${A:+x}`: the
+    /// instruction may read either branch, so the whole context is kept.
+    #[test]
+    fn a_dropped_value_is_unknown_in_a_modifier() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nENV A=$MISSING\n");
+        src.push_str("COPY ${A:+src}/file /out\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(64).collect())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `${A:+src}/file` uses unknown A")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// A `WORKDIR` whose substitution overflows keeps no prefix as the
+    /// directory: following `RUN`s resolve to no wrong package.
+    #[test]
+    fn an_overflowing_workdir_is_not_its_prefix() {
+        let ws = Workspace::from_roots(
+            Path::new("/repo"),
+            vec!["apps/web".to_string(), "apps/api".to_string()],
+        );
+        let mut src =
+            String::from("FROM alpine\nCOPY apps/web /app\nCOPY apps/api /other\nENV P=./\n");
+        // 15 doublings reach 64 KiB: substituting the WORKDIR overflows.
+        for _ in 0..15 {
+            src.push_str("ENV P=$P$P\n");
+        }
+        src.push_str("WORKDIR /app/${P}../other\nRUN pnpm run build\n");
+        let a = analyze(
+            &ws,
+            Path::new("/repo/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/repo")),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages[0].spec;
+        let details: Vec<&str> = spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("WORKDIR `/app/${P}../other` uses an expansion past")),
+            "{details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("RUN in an unknown WORKDIR")),
+            "{details:?}"
+        );
+        assert!(spec.task_deps.is_empty(), "{:?}", spec.task_deps);
+        assert!(
+            spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            spec.memberships
+        );
+    }
+
+    /// A `COPY` destination whose substitution overflows adds no image-to-repo
+    /// mapping.
+    #[test]
+    fn an_overflowing_copy_destination_is_not_its_prefix() {
+        let ws = Workspace::from_roots(
+            Path::new("/repo"),
+            vec!["apps/web".to_string(), "apps/api".to_string()],
+        );
+        let mut src = String::from("FROM alpine\nCOPY apps/web /app\nENV P=./\n");
+        for _ in 0..15 {
+            src.push_str("ENV P=$P$P\n");
+        }
+        src.push_str("COPY apps/api ${P}../other\nRUN pnpm run build\n");
+        let a = analyze(
+            &ws,
+            Path::new("/repo/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/repo")),
+            &BuildVars::new(),
+        );
+        let details: Vec<&str> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details.iter().any(|d| {
+                d.starts_with("COPY destination `${P}../other` uses an expansion past")
+            }),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0].spec.task_deps.is_empty(),
+            "{:?}",
+            a.stages[0].spec.task_deps
+        );
+    }
+
+    /// `RUN` keeps the shell issue and conservative package membership when a
+    /// variable budget dropped the task name.
+    #[test]
+    fn a_run_with_a_dropped_task_variable_keeps_the_fallback() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-run-env-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nCOPY app /app\nWORKDIR /app\nENV A=$MISSING\n");
+        src.push_str("ENV TASK=${A:+build}\nRUN pnpm run $TASK\n");
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages[0].spec;
+        let details: Vec<&str> = spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("unknown variable `$TASK`")),
+            "{details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("is computed") || d.contains("$TASK")),
+            "{details:?}"
+        );
+        assert!(
+            spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            spec.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// An overflowing assignment is still known non-empty, so a `:+` modifier
+    /// resolves the script name and keeps the task dependency.
+    #[test]
+    fn an_overflowing_value_keeps_its_nonempty_modifier_result() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-nonempty-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV A=x\n");
+        for _ in 0..16 {
+            src.push_str("ENV A=$A$A\n");
+        }
+        src.push_str("ENV A=${A}x\nENV B=$A\nENV TASK=${B:+build}\nRUN pnpm run $TASK\n");
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Overflow caused by unknown-variable placeholders does not prove the
+    /// value non-empty: `${B:+src/}file` must stay unknown.
+    #[test]
+    fn placeholder_overflow_does_not_resolve_a_nonempty_modifier() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nARG A\nENV B=");
+        src.push_str(&"$A".repeat(16_385));
+        src.push_str("\nCOPY ${B:+src/}file /out\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(64).collect())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `${B:+src/}file` uses unknown B")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// An overflowing ARG default keeps its non-empty fact too.
+    #[test]
+    fn an_overflowing_arg_default_keeps_nonempty_modifier_result() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-arg-nonempty-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV A=x\n");
+        for _ in 0..16 {
+            src.push_str("ENV A=$A$A\n");
+        }
+        src.push_str("ENV A=${A}x\nARG B=$A\nENV TASK=${B:+build}\nRUN pnpm run $TASK\n");
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A pattern-removal modifier can empty a non-empty value, so the result
+    /// is not marked non-empty.
+    #[test]
+    fn a_removal_modifier_does_not_keep_nonempty() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let src = "FROM alpine\nENV A=x$MISSING\nENV B=${A##*}\nCOPY ${B:+src/}file /out\n";
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<&str> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `${B:+src/}file` uses unknown B")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// A RUN with an unknown WORKDIR still keeps cwd-independent task deps.
+    #[test]
+    fn a_run_in_unknown_workdir_keeps_cwd_independent_deps() {
+        let ws = Workspace::from_roots(
+            Path::new("/repo"),
+            vec!["apps/web".to_string(), "apps/api".to_string()],
+        );
+        let mut src = String::from("FROM alpine\nENV P=./\n");
+        for _ in 0..15 {
+            src.push_str("ENV P=$P$P\n");
+        }
+        src.push_str("WORKDIR /app/${P}../other\nRUN pnpm --filter @acme/api run build\n");
+        let a = analyze(
+            &ws,
+            Path::new("/repo/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/repo")),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages[0].spec;
+        assert!(
+            spec.task_deps.iter().any(|d| matches!(
+                &d.target,
+                crate::spec::TaskRef::Package { package, name }
+                    if package == "@acme/api" && name == "build"
+            )),
+            "{:?}",
+            spec.task_deps
+        );
+        assert!(
+            spec.uncertainties
+                .iter()
+                .any(|u| u.detail.starts_with("RUN in an unknown WORKDIR")),
+            "{:?}",
+            spec.uncertainties
+        );
+    }
+
+    /// A budget-dropped variable feeding an `ARG` default leaves the `ARG`
+    /// unknown, not the literal `${A:+src}` text.
+    #[test]
+    fn an_arg_default_from_a_dropped_value_stays_unknown() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nENV A=$MISSING\n");
+        src.push_str("ARG B=${A:+src}\nCOPY $B /out\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(64).collect())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `$B` uses unknown B")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// A bare `ARG APP` is unset, not unknown: its conditional default names
+    /// the build context, so standalone discovery finds the inputs above the
+    /// Dockerfile.
+    #[test]
+    fn an_unset_arg_resolves_its_conditional_default() {
+        let df = dockerfile::parse("FROM alpine\nARG APP\nCOPY ${APP:-apps/web} /app\n");
+        assert_eq!(local_sources(&df), vec!["apps/web".to_string()]);
+
+        let root = std::env::temp_dir().join(format!("turbo-docker-ctx-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::create_dir_all(root.join("docker")).unwrap();
+        let dockerfile = root.join("docker/Dockerfile");
+        std::fs::write(
+            &dockerfile,
+            "FROM alpine\nARG APP\nCOPY ${APP:-apps/web} /app\n",
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// An exclusion whose expansion overflows is dropped instead of applied as
+    /// its prefix (`**$H` leaves `**`, which excludes everything).
+    #[test]
+    fn an_overflowing_exclude_excludes_nothing() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nENV H=x\n");
+        // 16 doublings reach exactly MAX_EXPANSION.
+        for _ in 0..16 {
+            src.push_str("ENV H=$H$H\n");
+        }
+        src.push_str("COPY --exclude=**$H . /out\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(64).collect())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY exclusion `**$H` uses an expansion past")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .all(|m| m.exclude.is_empty()),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// A `FROM` overlay of supplied arguments is charged only while the image
+    /// is read, so repeated stages do not exhaust the budget.
+    #[test]
+    fn from_overlays_give_their_bytes_back() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = format!("ARG BIG={}\n", "x".repeat(MAX_EXPANSION));
+        for i in 0..16 {
+            src.push_str(&format!("FROM alpine AS s{i}\n"));
+        }
+        src.push_str("FROM s15\nENV SOURCE=src\nCOPY $SOURCE /out\n");
+        let mut args = BuildVars::new();
+        args.insert("UNRELATED".into(), dockerfile::VarValue::Known("1".into()));
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &args,
+        );
+        let last = a.stages.last().expect("stages");
+        assert!(
+            last.spec.uncertainties.is_empty(),
+            "{:?}",
+            last.spec.uncertainties
+        );
+        assert!(
+            last.spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern.starts_with("{src,src/**}")),
+            "{:?}",
+            last.spec.memberships
+        );
+    }
+
+    /// A value replaced by a smaller one frees the bytes it held first.
+    #[test]
+    fn replacing_a_value_releases_its_bytes() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let big = "x".repeat(MAX_EXPANSION);
+        let mut src = String::from("FROM alpine\n");
+        for i in 0..16 {
+            src.push_str(&format!("ENV V{i}={big}\n"));
+        }
+        src.push_str("ENV V0=src\nCOPY $V0 /out\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(64).collect())
+            .collect();
+        assert!(details.is_empty(), "{details:?}");
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern.starts_with("{src,src/**}")),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// An overflow leaves a prefix that reads like a stage name: it names no
+    /// stage for certain, in `--from` or in `FROM`.
+    #[test]
+    fn an_overflowing_stage_reference_names_no_stage() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut copy = String::from("FROM alpine AS b\nFROM alpine AS c\nFROM alpine\nENV H=x\n");
+        for _ in 0..16 {
+            copy.push_str("ENV H=$H$H\n");
+        }
+        copy.push_str("COPY --from=b${H} /x /y\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&copy),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        assert_eq!(a.stages[2].deps, BTreeSet::from([0, 1]));
+
+        let mut from = String::from("ARG H=x\n");
+        for _ in 0..16 {
+            from.push_str("ARG H=$H$H\n");
+        }
+        from.push_str("FROM alpine AS b\nFROM alpine AS c\nFROM b${H}\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&from),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        assert_eq!(a.stages[2].deps, BTreeSet::from([0, 1]));
+    }
+
+    #[test]
     fn stages_and_sources() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
         let src = "ARG NODE=20\nFROM node:${NODE}-alpine AS base\nWORKDIR /app\nFROM base AS deps\n\
@@ -1608,5 +3633,1100 @@ mod tests {
                 .iter()
                 .any(|r| r.report.program.as_deref() == Some("pnpm"))
         );
+    }
+
+    /// A `.dockerignore` of N exceptions followed by N exclusions expands to
+    /// N² globs of `COPY` inputs, which a sub-megabyte file turns into
+    /// hundreds of millions of them. Past the budget the `COPY` keeps the whole
+    /// context and the task records that its inputs are broader than the build.
+    #[test]
+    fn dockerignore_expansion_is_bounded() {
+        let ctx = Path::new("/nonexistent-docker");
+        let ws = Workspace::from_roots(ctx, Vec::<String>::new());
+        let n = 500;
+        let mut ignore = String::new();
+        for i in 0..n {
+            ignore.push_str(&format!("!keep{i}/**\n"));
+        }
+        for i in 0..n {
+            ignore.push_str(&format!("drop{i}/**\n"));
+        }
+        let a = fsx::with_contents(
+            vec![(ctx.join(".dockerignore"), ignore.into_bytes())],
+            || {
+                analyze(
+                    &ws,
+                    Path::new("/nonexistent-docker/Dockerfile"),
+                    Some("FROM node:20\nCOPY . .\n"),
+                    Some(ctx),
+                    &BuildVars::new(),
+                )
+            },
+        );
+        let spec = &a.stages[0].spec;
+        assert!(
+            spec.uncertainties
+                .iter()
+                .any(|u| u.kind == UncertaintyKind::PatternTooBroad),
+            "{:?}",
+            spec.uncertainties
+        );
+        assert_eq!(spec.memberships.len(), 1, "{:?}", spec.memberships);
+        assert_eq!(spec.memberships[0].pattern, "**");
+        assert!(spec.memberships[0].exclude.is_empty());
+    }
+
+    /// A Dockerfile nobody's CI job builds can still be discovered. One whose
+    /// `RUN` builds that same file must stop, and keep the context as an input,
+    /// instead of recursing until the stack overflows.
+    #[test]
+    fn unused_self_referential_dockerfile_stops() {
+        let dir = std::env::temp_dir().join(format!("tt-docker-self-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"p"}"#).unwrap();
+        std::fs::write(
+            dir.join("Dockerfile"),
+            "FROM scratch\nCOPY app,notes.txt /out/\nRUN docker build -f Dockerfile .\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("app,notes.txt"), "x\n").unwrap();
+        let ws = Workspace::from_roots(&dir, Vec::<String>::new());
+        let a = analyze(
+            &ws,
+            &dir.join("Dockerfile"),
+            None,
+            Some(&dir),
+            &BuildVars::new(),
+        );
+        assert!(a.stopped || !a.stages.is_empty());
+        let spec = &a.stages[0].spec;
+        assert!(
+            spec.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("reentered") || u.detail.contains("budget")),
+            "{:?}",
+            spec.uncertainties
+        );
+        assert!(
+            spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            spec.memberships
+        );
+        // The comma-bearing COPY is still a member, either by its own pattern or
+        // by the whole-context fallback.
+        let notes = "app,notes.txt";
+        assert!(
+            spec.memberships.iter().any(|m| {
+                crate::glob::matches(&m.pattern, notes)
+                    && !m.exclude.iter().any(|e| crate::glob::matches(e, notes))
+            }),
+            "{:?}",
+            spec.memberships
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Distinct files that build each other are the same cycle, one step later.
+    #[test]
+    fn indirect_docker_cycle_stops() {
+        let dir = std::env::temp_dir().join(format!("tt-docker-cycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"p"}"#).unwrap();
+        std::fs::write(
+            dir.join("a.Dockerfile"),
+            "FROM scratch\nRUN docker build -f b.Dockerfile .\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.Dockerfile"),
+            "FROM scratch\nRUN docker build -f a.Dockerfile .\n",
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&dir, Vec::<String>::new());
+        let a = analyze(
+            &ws,
+            &dir.join("a.Dockerfile"),
+            None,
+            Some(&dir),
+            &BuildVars::new(),
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .uncertainties
+                .iter()
+                .any(|u| u.detail.contains("reentered") || u.detail.contains("budget")),
+            "{:?}",
+            a.stages[0].spec.uncertainties
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A single Compose-inline `ENV` instruction with many bindings cannot
+    /// buffer uncharged expansions: over the pending budget the value is held
+    /// unknown, so the conditional input falls back to the whole context.
+    #[test]
+    fn compose_inline_env_batch_stays_within_the_value_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-compose-env-budget-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut env = String::from("ENV ");
+        for _ in 0..18 {
+            env.push_str("A=$SEED ");
+        }
+        let src = format!("FROM alpine\nARG SEED={seed}\n{env}\nCOPY $A /out\n");
+        let inline = src
+            .lines()
+            .map(|l| format!("        {l}\n"))
+            .collect::<String>();
+        let yaml = format!(
+            "services:\n  app:\n    build:\n      context: ./app\n      dockerfile_inline: \
+             |\n{inline}"
+        );
+        std::fs::write(root.join("compose.yaml"), yaml).unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let tasks = compose::tasks(&ws, &root.join("compose.yaml"));
+        let service = tasks
+            .iter()
+            .find(|t| t.name == "app")
+            .expect("compose service task");
+        let details: Vec<&str> = service
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("COPY source `$A` uses unknown A")),
+            "{details:?}"
+        );
+        assert!(
+            service.spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            service.spec.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Many global ARGs and many derived stages must not multiply into a full
+    /// global-map clone per `FROM`.
+    #[test]
+    fn many_global_args_do_not_multiply_across_stages() {
+        let mut src = String::new();
+        for i in 0..20_000 {
+            src.push_str(&format!("ARG G{i}\n"));
+        }
+        src.push_str("FROM alpine AS base\n");
+        for _ in 0..10_000 {
+            src.push_str("FROM base\n");
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let root = Path::new("/nonexistent-docker");
+            let ws = Workspace::from_roots(root, Vec::<String>::new());
+            let a = analyze(
+                &ws,
+                &root.join("Dockerfile"),
+                Some(&src),
+                Some(root),
+                &BuildVars::new(),
+            );
+            let _ = tx.send(a.stages.len());
+        });
+        let stages = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("global ARGs multiplied across stages");
+        assert_eq!(stages, 10_001);
+    }
+
+    /// A numeric `FROM` image is an external image, not a stage index: it must
+    /// not inherit an earlier stage's variables during context inference.
+    #[test]
+    fn a_numeric_from_image_does_not_inherit_a_stage_by_index() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-numeric-from-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "FROM alpine\nARG SRC=src\nFROM 0\nCOPY --from=0 /x /y\nCOPY \
+                   ${SRC:-apps/web/src} /out\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::write(&dockerfile, src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root);
+        // Numeric `COPY --from` still names the earlier stage.
+        assert!(a.stages[1].deps.contains(&0), "{:?}", a.stages[1].deps);
+        assert!(
+            a.stages[1]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "{apps/web/src,apps/web/src/**}"),
+            "{:?}",
+            a.stages[1].spec.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Many derived stages inheriting one near-cap variable stay within the
+    /// context-inference budget instead of retaining a deep copy per stage.
+    #[test]
+    fn many_derived_stages_stay_within_the_context_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-derived-stage-budget-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut src = format!("FROM alpine AS base\nARG V={seed}\n");
+        for i in 0..64 {
+            src.push_str(&format!("FROM base AS s{i}\n"));
+        }
+        src.push_str("COPY ${V:-apps/web} /out\n");
+        let df = dockerfile::parse(&src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert!(local_sources_scanned(&df).1);
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Context inference bounds retained ENV values with the aggregate budget;
+    /// a COPY that would read an over-budget value falls back to the root.
+    #[test]
+    fn context_inference_bounds_retained_env_values() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-scan-budget-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut src = format!("FROM alpine\nARG SEED={seed}\n");
+        for i in 0..200 {
+            src.push_str(&format!("ENV V{i}=$SEED\n"));
+        }
+        src.push_str("COPY ${V199:-apps/web} /out\n");
+        let df = dockerfile::parse(&src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert!(local_sources_scanned(&df).1);
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::write(&dockerfile, &src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Replacing a retained value in the context scan refunds its bytes, so a
+    /// later value can use the freed budget.
+    #[test]
+    fn context_inference_refunds_replaced_values() {
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut src = format!("FROM alpine\nARG SEED={seed}\nENV A=$SEED\n");
+        for i in 0..14 {
+            src.push_str(&format!("ENV B{i}=$SEED\n"));
+        }
+        src.push_str("ENV A=small\nENV C=$SEED\nCOPY $C /out\n");
+        let df = dockerfile::parse(&src);
+        assert!(!local_sources_scanned(&df).1);
+    }
+
+    /// A double-quoted ARG default containing only an unset ARG evaluates
+    /// empty in Docker; its quotes must not make the value non-empty.
+    #[test]
+    fn a_quoted_arg_default_does_not_make_an_unknown_value_nonempty() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        for src in [
+            "FROM alpine\nARG U\nARG A=\"$U\"\nCOPY ${A:+src/}file /out\n",
+            "ARG U\nARG A=\"$U\"\nFROM alpine\nARG A\nCOPY ${A:+src/}file /out\n",
+        ] {
+            let df = dockerfile::parse(src);
+            assert!(local_sources_scanned(&df).1, "{src}");
+            let a = analyze(
+                &ws,
+                Path::new("/nonexistent-docker/Dockerfile"),
+                Some(src),
+                Some(Path::new("/nonexistent-docker")),
+                &BuildVars::new(),
+            );
+            let details: Vec<&str> = a
+                .stages
+                .last()
+                .unwrap()
+                .spec
+                .uncertainties
+                .iter()
+                .map(|u| u.detail.as_str())
+                .collect();
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.starts_with("COPY source `${A:+src/}file` uses unknown A")),
+                "{src}: {details:?}"
+            );
+            assert!(
+                a.stages
+                    .last()
+                    .unwrap()
+                    .spec
+                    .memberships
+                    .iter()
+                    .any(|m| m.pattern == "**"),
+                "{src}: {:?}",
+                a.stages.last().unwrap().spec.memberships
+            );
+        }
+    }
+
+    /// Unevaluated nested defaults at the substitution depth limit are unknown
+    /// and do not certify non-emptiness, so a conditional COPY stays broad.
+    #[test]
+    fn a_depth_limited_env_value_keeps_the_whole_context() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut nested = "$E".to_string();
+        for _ in 0..10 {
+            nested = format!("${{E:-{nested}}}");
+        }
+        let src = format!("FROM alpine\nARG A\nENV B=$A{nested}\nCOPY ${{B:+src}}/file /out\n");
+        let df = dockerfile::parse(&src);
+        assert!(local_sources_scanned(&df).1);
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<&str> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `${B:+src}/file` uses unknown B")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// Filling the small-value pool and then making many distinct short
+    /// assignments must not scan the growing variable maps on every failure.
+    #[test]
+    fn short_value_eviction_does_not_become_quadratic() {
+        let mut src = String::new();
+        for i in 0..65_536 {
+            src.push_str(&format!("ARG G{i}=x\n"));
+        }
+        src.push_str("FROM alpine\n");
+        for i in 0..50_000 {
+            src.push_str(&format!("ENV V{i}=y\n"));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let root = Path::new("/nonexistent-docker");
+            let ws = Workspace::from_roots(root, Vec::<String>::new());
+            let a = analyze(
+                &ws,
+                &root.join("Dockerfile"),
+                Some(&src),
+                Some(root),
+                &BuildVars::new(),
+            );
+            let _ = tx.send(a.stages.len());
+        });
+        let stages = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("short-value eviction scanned the full maps per assignment");
+        assert_eq!(stages, 1);
+    }
+
+    /// Escaped and single-quoted dollars in an ARG default stay literal even
+    /// when the referenced ARG is known empty, so a conditional COPY still
+    /// selects the real source instead of an empty prefix.
+    #[test]
+    fn escaped_and_single_quoted_arg_defaults_keep_real_sources() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        for src in [
+            "ARG EMPTY=\nFROM alpine\nARG A=\\$EMPTY\nCOPY ${A:+src/}file /out\n",
+            "FROM alpine\nARG EMPTY=\nARG A=\\$EMPTY\nCOPY ${A:+src/}file /out\n",
+            "FROM alpine\nARG EMPTY=\nARG A='$EMPTY'\nCOPY ${A:+src/}file /out\n",
+            "ARG EMPTY=\nFROM alpine\nARG A=\"\\$EMPTY\"\nCOPY ${A:+src/}file /out\n",
+            "# escape=`\nARG EMPTY=\nFROM alpine\nARG A=`$EMPTY\nCOPY ${A:+src/}file /out\n",
+        ] {
+            let df = dockerfile::parse(src);
+            assert_eq!(local_sources(&df), vec!["src/file".to_string()], "{src}");
+            let a = analyze(
+                &ws,
+                Path::new("/nonexistent-docker/Dockerfile"),
+                Some(src),
+                Some(Path::new("/nonexistent-docker")),
+                &BuildVars::new(),
+            );
+            let spec = &a.stages.last().unwrap().spec;
+            assert!(
+                spec.memberships
+                    .iter()
+                    .any(|m| m.pattern == "{src/file,src/file/**}"),
+                "{src}: {:?}",
+                spec.memberships
+            );
+            assert!(
+                spec.uncertainties.is_empty(),
+                "{src}: {:?}",
+                spec.uncertainties
+            );
+        }
+
+        // Double-quoted dollars without an escape are active substitutions.
+        let src =
+            "ARG EMPTY=\nFROM alpine\nARG EMPTY\nARG A=\"$EMPTY\"\nCOPY ${A:+src/}file /out\n";
+        let df = dockerfile::parse(src);
+        assert_eq!(local_sources(&df), vec!["file".to_string()]);
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages.last().unwrap().spec;
+        assert!(
+            spec.memberships
+                .iter()
+                .any(|m| m.pattern == "{file,file/**}"),
+            "{:?}",
+            spec.memberships
+        );
+    }
+
+    /// Explicit-context Compose analysis keeps escaped-dollar ARG defaults
+    /// literal and records the real conditional COPY source.
+    #[test]
+    fn compose_inline_escaped_arg_default_keeps_real_inputs() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-compose-arg-escape-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        let src = "FROM alpine\nARG EMPTY=\nARG A=\\$EMPTY\nCOPY ${A:+src/}file /out\n";
+        let inline = src
+            .lines()
+            .map(|l| format!("        {l}\n"))
+            .collect::<String>();
+        let yaml = format!(
+            "services:\n  app:\n    build:\n      context: ./app\n      dockerfile_inline: \
+             |\n{inline}"
+        );
+        std::fs::write(root.join("compose.yaml"), yaml).unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let tasks = compose::tasks(&ws, &root.join("compose.yaml"));
+        let service = tasks
+            .iter()
+            .find(|t| t.name == "app")
+            .expect("compose service task");
+        assert!(
+            service
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "{src/file,src/file/**}"),
+            "{:?}",
+            service.spec.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// After the batched ENV pending budget fills, later short literal
+    /// bindings still reach the short-value pool (e.g. a task name).
+    #[test]
+    fn batched_env_overflow_keeps_short_literal_task_bindings() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-batch-task-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut env = String::from("ENV ");
+        for _ in 0..18 {
+            env.push_str("A=$SEED ");
+        }
+        env.push_str("TASK=build\n");
+        let src = format!(
+            "FROM alpine\nARG SEED={seed}\n{env}COPY . /repo\nWORKDIR /repo\nRUN pnpm run $TASK\n"
+        );
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .all(|d| !format!("{:?}", d.target).contains("$TASK")),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// After the pending budget fills, a trailing expanded binding that
+    /// resolves to a short known value still reaches the small-value pool.
+    #[test]
+    fn batched_env_overflow_keeps_short_expanded_task_bindings() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-batch-expanded-task-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut env = String::from("ENV ");
+        for _ in 0..18 {
+            env.push_str("A=$SEED ");
+        }
+        env.push_str("TASK=$NAME\n");
+        let src = format!(
+            "FROM alpine\nARG SEED={seed}\nARG NAME=build\n{env}COPY . /repo\nWORKDIR /repo\nRUN \
+             pnpm run $TASK\n"
+        );
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .all(|d| !format!("{:?}", d.target).contains("$TASK")),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A trailing expanded short binding survives after many large bindings
+    /// exhaust the pending batch and fill the secondary expansion budget.
+    #[test]
+    fn batched_env_overflow_keeps_trailing_expanded_task_binding() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-batch-trailing-task-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut env = String::from("ENV ");
+        for _ in 0..36 {
+            env.push_str("A=$SEED ");
+        }
+        env.push_str("TASK=$NAME\n");
+        let src = format!(
+            "FROM alpine\nARG SEED={seed}\nARG NAME=build\n{env}COPY . /repo\nWORKDIR /repo\nRUN \
+             pnpm run $TASK\n"
+        );
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .all(|d| !format!("{:?}", d.target).contains("$TASK")),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The first binding that crosses the pending cap still gets short-value
+    /// recovery, so a `TASK` at the exact 17-binding boundary is preserved.
+    #[test]
+    fn batched_env_overflow_recovers_the_crossing_task_binding() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-batch-crossing-task-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let seed = "x".repeat(MAX_EXPANSION);
+        for (extra, task) in [("", "TASK=build"), ("ARG NAME=build\n", "TASK=$NAME")] {
+            let mut env = String::from("ENV ");
+            for _ in 0..17 {
+                env.push_str("A=$SEED ");
+            }
+            env.push_str(task);
+            env.push('\n');
+            let src = format!(
+                "FROM alpine\nARG SEED={seed}\n{extra}{env}COPY . /repo\nWORKDIR /repo\nRUN pnpm \
+                 run $TASK\n"
+            );
+            let a = analyze(
+                &ws,
+                &root.join("Dockerfile"),
+                Some(&src),
+                Some(&root),
+                &BuildVars::new(),
+            );
+            let deps = &a.stages[0].spec.task_deps;
+            assert!(
+                deps.iter().any(|d| match &d.target {
+                    crate::spec::TaskRef::Package { name, .. }
+                    | crate::spec::TaskRef::Local { name }
+                    | crate::spec::TaskRef::Upstream { name }
+                    | crate::spec::TaskRef::All { name } => name == "build",
+                    _ => false,
+                }),
+                "{task}: {deps:?}"
+            );
+            assert!(
+                deps.iter()
+                    .all(|d| !format!("{:?}", d.target).contains("$TASK")),
+                "{task}: {deps:?}"
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A long literal binding that crosses the pending cap stays known
+    /// non-empty, so a later `:+` modifier still selects its real task.
+    #[test]
+    fn batched_env_overflow_crossing_long_literal_stays_nonempty() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-batch-literal-nonempty-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut env = String::from("ENV ");
+        for _ in 0..17 {
+            env.push_str("A=$SEED ");
+        }
+        env.push_str(&format!("B={}\nENV TASK=${{B:+build}}\n", "y".repeat(1025)));
+        let src = format!(
+            "FROM alpine\nARG SEED={seed}\n{env}COPY . /repo\nWORKDIR /repo\nRUN pnpm run $TASK\n"
+        );
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .all(|d| !format!("{:?}", d.target).contains("$TASK")),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// An ordinary backslash in a double-quoted ARG default is preserved, so
+    /// the following COPY records the real literal source.
+    #[test]
+    fn double_quoted_arg_default_preserves_ordinary_backslashes() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let src = "FROM alpine\nARG P=\"a\\b\"\nCOPY $P /out\n";
+        let df = dockerfile::parse(src);
+        assert_eq!(local_sources(&df), vec!["a\\b".to_string()]);
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages[0].spec;
+        assert!(spec.uncertainties.is_empty(), "{:?}", spec.uncertainties);
+        assert!(
+            spec.memberships
+                .iter()
+                .any(|m| crate::glob::matches(&m.pattern, r"a\b")
+                    && !crate::glob::matches(&m.pattern, "ab")),
+            "{:?}",
+            spec.memberships
+        );
+    }
+
+    /// A computed FROM might select an earlier stage, so its environment and
+    /// COPY inputs cannot be narrowed below the repository root.
+    #[test]
+    fn computed_from_inheritance_keeps_context_inference_uncertain() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-computed-from-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::create_dir_all(root.join("apps/web/local")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "ARG SRC=shared\nARG BASE\nFROM alpine AS base\nARG SRC\nCOPY shared \
+                   /base\nFROM $BASE\nCOPY ${SRC:-local} /app/\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert!(local_sources_scanned(&df).1);
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::write(&dockerfile, src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root);
+        // The earlier named stage carries a local COPY source and must keep
+        // conservative dependency coverage too.
+        assert!(
+            !a.stages[0].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[0].spec.uncertainties
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+        assert!(
+            a.stages[1]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[1].spec.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// When the scanner cannot retain a short value that the analyzer keeps by
+    /// evicting a longer one, context inference stays conservative.
+    #[test]
+    fn context_inference_marks_uncertainty_when_budgets_diverge() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-budget-divergence-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/local")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src_path = format!("local/{}", "a".repeat(1018));
+        assert_eq!(src_path.len(), dockerfile::MAX_SMALL_VAR_BYTES);
+        let filler = "y".repeat(1023);
+        let newer = "z".repeat(100);
+        let mut src = format!("FROM alpine\nENV SRC={src_path}\n");
+        for i in 0..63 {
+            src.push_str(&format!("ENV V{i}={filler}\n"));
+        }
+        src.push_str(&format!("ENV NEW={newer}\nCOPY $SRC /out\n"));
+        let df = dockerfile::parse(&src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert!(local_sources_scanned(&df).1);
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::write(&dockerfile, &src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root);
+        let spec = &a.stages[0].spec;
+        assert!(!spec.uncertainties.is_empty(), "{:?}", spec.memberships);
+        assert!(
+            spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            spec.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Scanner-only context uncertainty adds a final-stage whole-context
+    /// fallback even when the analyzer resolves a literal final COPY itself.
+    #[test]
+    fn inferred_context_uncertainty_adds_final_dependency_coverage() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-context-fallback-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/config.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src_path = format!("local/{}", "a".repeat(1018));
+        let filler = "y".repeat(1023);
+        let newer = "z".repeat(100);
+        let mut src = format!("FROM alpine\nENV SRC={src_path}\n");
+        for i in 0..63 {
+            src.push_str(&format!("ENV V{i}={filler}\n"));
+        }
+        src.push_str(&format!("ENV NEW={newer}\nCOPY config.json /out\n"));
+        let df = dockerfile::parse(&src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert!(local_sources_scanned(&df).1);
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::write(&dockerfile, &src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root);
+        let spec = &a.stages[0].spec;
+        assert!(!spec.uncertainties.is_empty(), "{:?}", spec.memberships);
+        assert!(
+            spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            spec.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// ONBUILD copies run in inheriting stages; uncertainty from an unresolved
+    /// unused-stage COPY must still cover the ONBUILD base and final stage.
+    #[test]
+    fn inferred_context_uncertainty_covers_onbuild_stages() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-onbuild-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/script.sh"), "#!/bin/sh\n").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "FROM alpine AS unused\nCOPY ${MISSING}/x /x\nFROM alpine AS base\nONBUILD COPY \
+                   script.sh /app/script.sh\nFROM base\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert!(local_sources_scanned(&df).1);
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::write(&dockerfile, src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root);
+        assert!(
+            !a.stages[1].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[1].spec.uncertainties
+        );
+        for stage in &a.stages[1..] {
+            assert!(
+                stage.spec.memberships.iter().any(|m| m.pattern == "**"),
+                "{:?}",
+                stage.spec.memberships
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Dropping unnamed stages refunds their retained variable budget, so a
+    /// final stage's short value is not treated as unknown.
+    #[test]
+    fn unnamed_stages_refund_their_context_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-unnamed-refund-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/config.json"), "{}").unwrap();
+        let pad = "y".repeat(1024);
+        let mut src = String::new();
+        for _ in 0..64 {
+            src.push_str(&format!("FROM alpine\nENV PAD={pad}\n"));
+        }
+        src.push_str(
+            "FROM alpine\nENV SRC=src\nCOPY config.json /app/config.json\nCOPY $SRC /app/src\n",
+        );
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let df = dockerfile::parse(&src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        std::fs::write(&dockerfile, &src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root.join("apps/web"));
+        let last = &a.stages.last().unwrap().spec;
+        assert!(last.uncertainties.is_empty(), "{:?}", last.uncertainties);
+        assert!(
+            last.memberships.iter().any(|m| m.pattern == "{src,src/**}"),
+            "{:?}",
+            last.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// An escaped dollar in a global ARG default stays a literal filename when
+    /// redeclared in a stage, rather than expanding another global ARG.
+    #[test]
+    fn escaped_global_arg_default_keeps_literal_source() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let src = "ARG B=wrong\nARG A=\\$B\nFROM alpine\nARG A\nCOPY $A /out\n";
+        let df = dockerfile::parse(src);
+        assert_eq!(local_sources(&df), vec!["$B".to_string()]);
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages[0].spec;
+        assert!(spec.uncertainties.is_empty(), "{:?}", spec.uncertainties);
+        assert!(
+            spec.memberships.iter().any(|m| m.pattern == "{$B,$B/**}"),
+            "{:?}",
+            spec.memberships
+        );
+        assert!(
+            spec.memberships
+                .iter()
+                .all(|m| !m.pattern.contains("wrong")),
+            "{:?}",
+            spec.memberships
+        );
+    }
+
+    /// Quoted fallback and alternate words in ARG parameter expressions use
+    /// Docker lexical rules, including in explicit-context Compose analysis.
+    #[test]
+    fn quoted_arg_fallback_words_keep_real_sources() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-compose-arg-fallback-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        let src = "FROM alpine\nARG A=${EMPTY:-\"\"}\nCOPY ${A:+src/}file /out\nARG \
+                   B=${EMPTY:-\"src\"}\nCOPY $B/file /out\n";
+        let inline = src
+            .lines()
+            .map(|l| format!("        {l}\n"))
+            .collect::<String>();
+        let yaml = format!(
+            "services:\n  app:\n    build:\n      context: ./app\n      dockerfile_inline: \
+             |\n{inline}"
+        );
+        std::fs::write(root.join("compose.yaml"), yaml).unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let tasks = compose::tasks(&ws, &root.join("compose.yaml"));
+        let service = tasks
+            .iter()
+            .find(|t| t.name == "app")
+            .expect("compose service task");
+        let memberships = &service.spec.memberships;
+        assert!(
+            memberships.iter().any(|m| m.pattern == "{file,file/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{src/file,src/file/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            service.spec.uncertainties.is_empty(),
+            "{:?}",
+            service.spec.uncertainties
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 }

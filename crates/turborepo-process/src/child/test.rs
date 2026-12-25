@@ -8,7 +8,7 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use test_case::test_case;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::oneshot,
+    sync::{oneshot, watch},
 };
 use tracing_test::traced_test;
 use turbopath::AbsoluteSystemPathBuf;
@@ -63,6 +63,81 @@ impl io::Write for ObservedOutput {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+struct OutputBuffer {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    updates: watch::Sender<usize>,
+}
+
+impl OutputBuffer {
+    fn new() -> (Self, OutputReader) {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let (updates_tx, updates_rx) = watch::channel(0);
+        (
+            Self {
+                bytes: bytes.clone(),
+                updates: updates_tx,
+            },
+            OutputReader {
+                bytes,
+                updates: updates_rx,
+            },
+        )
+    }
+}
+
+impl io::Write for OutputBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.lock().unwrap().extend_from_slice(buf);
+        self.updates.send_modify(|count| *count += 1);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct OutputReader {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    updates: watch::Receiver<usize>,
+}
+
+impl OutputReader {
+    fn snapshot(&self) -> String {
+        String::from_utf8_lossy(&self.bytes.lock().unwrap()).into_owned()
+    }
+
+    async fn wait_for(&self, needle: &str, timeout: Duration) -> String {
+        let mut rx = self.updates.clone();
+        let output = tokio::time::timeout(timeout, async {
+            loop {
+                // Mark the current write count seen before reading so a write
+                // after `snapshot()` still wakes `changed()`.
+                rx.borrow_and_update();
+                let output = self.snapshot();
+                if output.contains(needle) {
+                    return output;
+                }
+                if rx.changed().await.is_err() {
+                    return self.snapshot();
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for {needle:?}; output so far:\n{}",
+                self.snapshot()
+            )
+        });
+        assert!(
+            output.contains(needle),
+            "output ended before {needle:?}; output:\n{output}"
+        );
+        output
     }
 }
 const EOT: char = '\u{4}';
@@ -405,6 +480,320 @@ async fn test_graceful_shutdown_drains_final_output(use_pty: bool) {
     }
 }
 
+/// A command that a graceful wait ignores must not cancel the deadline of the
+/// drain phase either, and the deadline must still terminate the surviving
+/// descendants after the direct child exits.
+#[cfg(unix)]
+#[test_case(false)]
+#[test_case(TEST_PTY)]
+#[tokio::test]
+#[traced_test]
+async fn test_drain_phase_keeps_timeout_and_terminates_descendants(use_pty: bool) {
+    let state = tempfile::TempDir::new().expect("failed to create fixture directory");
+    let script = r#"
+state="$1"
+trap 'echo "wrapper exiting"; exit 0' INT
+( trap '' HUP INT TERM; : > "$state/descendant-1"; while true; do sleep 0.2; done ) &
+( trap '' HUP INT TERM; : > "$state/descendant-2"; while true; do sleep 0.2; done ) &
+while [ ! -e "$state/descendant-1" ] || [ ! -e "$state/descendant-2" ]; do sleep 0.01; done
+echo "startup complete"
+while true; do sleep 0.2; done
+"#;
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", script, "sh", state.path().to_str().unwrap()]);
+    cmd.open_stdin();
+    let child = Child::spawn(
+        cmd,
+        ShutdownStyle::Graceful(Some(Duration::from_millis(1500))),
+        use_pty.then(PtySize::default),
+    )
+    .unwrap();
+    let pgid = child.pid().expect("child pid") as libc::pid_t;
+
+    let (mut writer, reader) = OutputBuffer::new();
+    let mut output_child = child.clone();
+    let output_task = tokio::spawn(async move {
+        output_child
+            .wait_with_piped_outputs(&mut writer)
+            .await
+            .unwrap()
+    });
+
+    reader
+        .wait_for("startup complete", Duration::from_secs(10))
+        .await;
+    assert!(
+        crate::child::process_scope::has_live_member_in_process_group(pgid),
+        "descendants should be alive before shutdown"
+    );
+
+    let mut shutdown_child = child.clone();
+    let shutdown = tokio::spawn(async move { shutdown_child.stop().await });
+
+    reader
+        .wait_for("wrapper exiting", Duration::from_secs(5))
+        .await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown should be draining the surviving descendants"
+    );
+    assert!(
+        crate::child::process_scope::has_live_member_in_process_group(pgid),
+        "a surviving descendant should remain while draining"
+    );
+
+    child.resize(30, 100);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "a resize should not end a deadline-bound drain"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("drain should still reach its deadline")
+        .unwrap();
+    assert_eq!(exit, Some(ChildExit::Killed));
+
+    let output_exit = tokio::time::timeout(Duration::from_secs(5), output_task)
+        .await
+        .expect("output drain should finish")
+        .unwrap();
+    assert_eq!(output_exit, Some(ChildExit::Killed));
+
+    let output = reader.snapshot();
+    let startup_pos = output
+        .find("startup complete")
+        .unwrap_or_else(|| panic!("missing startup line in output:\n{output}"));
+    let exiting_pos = output
+        .find("wrapper exiting")
+        .unwrap_or_else(|| panic!("missing wrapper exit line in output:\n{output}"));
+    assert!(
+        startup_pos < exiting_pos,
+        "output arrived out of order:\n{output}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline
+        && crate::child::process_scope::has_live_member_in_process_group(pgid)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !crate::child::process_scope::has_live_member_in_process_group(pgid),
+        "surviving descendants were not terminated"
+    );
+}
+
+/// A Kill or deadline during the descendant drain must terminate the whole
+/// scope, not only the descendants captured in the snapshot. An orphaned
+/// process in the same process group is not a descendant anymore, but the
+/// scope still owns it.
+#[cfg(unix)]
+#[tokio::test]
+#[traced_test]
+async fn test_scope_drain_deadline_kills_whole_process_group() {
+    struct GroupGuard(libc::pid_t);
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    let state = tempfile::TempDir::new().expect("failed to create fixture directory");
+    let script = r#"
+state="$1"
+sh -c '( trap "" HUP INT TERM; while :; do sleep 60; done ) & echo $! > "$1/orphan.pid"' sh "$state"
+while [ ! -e "$state/orphan.pid" ]; do sleep 0.01; done
+( trap '' HUP INT TERM; while :; do sleep 0.2; done ) &
+( trap '' HUP INT TERM; while :; do sleep 0.2; done ) &
+trap 'echo "wrapper exiting"; exit 0' INT
+echo "startup complete"
+while :; do sleep 0.2; done
+"#;
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", script, "sh", state.path().to_str().unwrap()]);
+    cmd.open_stdin();
+    let child = Child::spawn(
+        cmd,
+        ShutdownStyle::Graceful(Some(Duration::from_millis(1500))),
+        Some(PtySize::default()),
+    )
+    .unwrap();
+    let pgid = child.pid().expect("child pid") as libc::pid_t;
+    let _guard = GroupGuard(pgid);
+
+    let (mut writer, reader) = OutputBuffer::new();
+    let mut output_child = child.clone();
+    let output_task = tokio::spawn(async move {
+        output_child
+            .wait_with_piped_outputs(&mut writer)
+            .await
+            .unwrap()
+    });
+
+    reader
+        .wait_for("startup complete", Duration::from_secs(10))
+        .await;
+    let orphan_pid: libc::pid_t = std::fs::read_to_string(state.path().join("orphan.pid"))
+        .expect("orphan pid file")
+        .trim()
+        .parse()
+        .expect("orphan pid");
+    assert!(
+        crate::child::process_scope::is_pid_alive(orphan_pid),
+        "orphan should be alive before shutdown"
+    );
+
+    let mut shutdown_child = child.clone();
+    let shutdown = tokio::spawn(async move { shutdown_child.stop().await });
+
+    reader
+        .wait_for("wrapper exiting", Duration::from_secs(5))
+        .await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown should be draining the surviving descendants"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("drain should still reach its deadline")
+        .unwrap();
+    assert_eq!(exit, Some(ChildExit::Killed));
+
+    let output_exit = tokio::time::timeout(Duration::from_secs(5), output_task)
+        .await
+        .expect("output drain should finish")
+        .unwrap();
+    assert_eq!(output_exit, Some(ChildExit::Killed));
+
+    let output = reader.snapshot();
+    let startup_pos = output
+        .find("startup complete")
+        .unwrap_or_else(|| panic!("missing startup line in output:\n{output}"));
+    let exiting_pos = output
+        .find("wrapper exiting")
+        .unwrap_or_else(|| panic!("missing wrapper exit line in output:\n{output}"));
+    assert!(
+        startup_pos < exiting_pos,
+        "output arrived out of order:\n{output}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline
+        && crate::child::process_scope::is_pid_alive(orphan_pid)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !crate::child::process_scope::is_pid_alive(orphan_pid),
+        "orphaned process group member was not terminated"
+    );
+    assert!(
+        !crate::child::process_scope::has_live_member_in_process_group(pgid),
+        "surviving process group members were not terminated"
+    );
+}
+
+/// An explicit Kill during the scope drain must terminate every member of the
+/// scope and keep output ordered, matching the deadline path.
+#[cfg(unix)]
+#[test_case(false)]
+#[test_case(TEST_PTY)]
+#[tokio::test]
+#[traced_test]
+async fn test_kill_during_scope_drain_terminates_whole_process_group(use_pty: bool) {
+    let state = tempfile::TempDir::new().expect("failed to create fixture directory");
+    let script = r#"
+state="$1"
+trap 'echo "wrapper exiting"; exit 0' INT
+( trap '' HUP INT TERM; : > "$state/descendant-1"; while true; do sleep 0.2; done ) &
+( trap '' HUP INT TERM; : > "$state/descendant-2"; while true; do sleep 0.2; done ) &
+while [ ! -e "$state/descendant-1" ] || [ ! -e "$state/descendant-2" ]; do sleep 0.01; done
+echo "startup complete"
+while true; do sleep 0.2; done
+"#;
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", script, "sh", state.path().to_str().unwrap()]);
+    cmd.open_stdin();
+    let child = Child::spawn(
+        cmd,
+        ShutdownStyle::Graceful(None),
+        use_pty.then(PtySize::default),
+    )
+    .unwrap();
+    let pgid = child.pid().expect("child pid") as libc::pid_t;
+
+    let (mut writer, reader) = OutputBuffer::new();
+    let mut output_child = child.clone();
+    let output_task = tokio::spawn(async move {
+        output_child
+            .wait_with_piped_outputs(&mut writer)
+            .await
+            .unwrap()
+    });
+
+    reader
+        .wait_for("startup complete", Duration::from_secs(10))
+        .await;
+
+    let mut shutdown_child = child.clone();
+    let shutdown = tokio::spawn(async move { shutdown_child.stop().await });
+
+    reader
+        .wait_for("wrapper exiting", Duration::from_secs(5))
+        .await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown should be draining the surviving descendants"
+    );
+
+    let mut kill_child = child.clone();
+    let exit = tokio::time::timeout(Duration::from_secs(5), kill_child.kill())
+        .await
+        .expect("explicit kill should end the drain");
+    assert_eq!(exit, Some(ChildExit::Killed));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), shutdown)
+            .await
+            .expect("shutdown should observe the kill")
+            .unwrap(),
+        Some(ChildExit::Killed)
+    );
+
+    let output_exit = tokio::time::timeout(Duration::from_secs(5), output_task)
+        .await
+        .expect("output drain should finish")
+        .unwrap();
+    assert_eq!(output_exit, Some(ChildExit::Killed));
+
+    let output = reader.snapshot();
+    let startup_pos = output
+        .find("startup complete")
+        .unwrap_or_else(|| panic!("missing startup line in output:\n{output}"));
+    let exiting_pos = output
+        .find("wrapper exiting")
+        .unwrap_or_else(|| panic!("missing wrapper exit line in output:\n{output}"));
+    assert!(
+        startup_pos < exiting_pos,
+        "output arrived out of order:\n{output}"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline
+        && crate::child::process_scope::has_live_member_in_process_group(pgid)
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !crate::child::process_scope::has_live_member_in_process_group(pgid),
+        "surviving process group members were not terminated"
+    );
+}
+
 // Regression test: a wrapper process (simulating npm/pnpm) forwards SIGINT
 // to its child. PTY children are signaled through the direct PID only so the
 // wrapped child does not receive both a process-group signal and a forwarded
@@ -508,11 +897,10 @@ async fn test_pty_child_receives_single_sigint_during_slow_cleanup() {
 #[traced_test]
 async fn test_pty_remaining_descendant_receives_sigint_when_wrapper_exits() {
     let script = find_script_dir().join_component("wrapper_exit_without_forwarding_sigint.js");
-    let marker = std::env::temp_dir().join(format!(
-        "turbo-remaining-descendant-sigint-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&marker);
+    // A private directory keeps the marker out of the shared temp directory,
+    // where another local user could have pre-created the name as a symlink.
+    let marker_dir = tempfile::TempDir::new().expect("failed to create marker directory");
+    let marker = marker_dir.path().join("remaining-descendant-sigint");
 
     let mut cmd = Command::new("node");
     cmd.args([script.as_std_path(), marker.as_path()]);
@@ -550,8 +938,6 @@ async fn test_pty_remaining_descendant_receives_sigint_when_wrapper_exits() {
     let marker_contents = std::fs::read_to_string(&marker)
         .unwrap_or_else(|err| panic!("expected remaining descendant SIGINT marker: {err}"));
     assert_eq!(marker_contents, "SIGINT\n");
-
-    let _ = std::fs::remove_file(&marker);
 }
 
 #[test_case(false)]
@@ -804,6 +1190,244 @@ async fn test_graceful_shutdown_waits_for_force_kill(use_pty: bool) {
 
     assert_eq!(child.kill().await, Some(ChildExit::Killed));
     assert_eq!(shutdown.await.unwrap(), Some(ChildExit::Killed));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_pty_resize_delivers_ordered_updates_and_clean_exit() {
+    let script = find_script_dir().join_component("pty_resize.js");
+    let mut cmd = Command::new("node");
+    cmd.args([script.as_std_path()]);
+    cmd.open_stdin();
+    let mut child = Child::spawn(
+        cmd,
+        ShutdownStyle::Graceful(Some(Duration::from_secs(2))),
+        Some(PtySize::new(24, 80)),
+    )
+    .unwrap();
+
+    let mut stdin = child
+        .stdin()
+        .expect("PTY child should expose writable stdin");
+    let (mut writer, reader) = OutputBuffer::new();
+    let mut output_child = child.clone();
+    let output_task = tokio::spawn(async move {
+        output_child
+            .wait_with_piped_outputs(&mut writer)
+            .await
+            .unwrap()
+    });
+
+    reader.wait_for("ready", Duration::from_secs(10)).await;
+
+    child.resize(40, 120);
+    reader
+        .wait_for("resize:40x120", Duration::from_secs(5))
+        .await;
+
+    child.resize(30, 90);
+    reader
+        .wait_for("resize:30x90", Duration::from_secs(5))
+        .await;
+
+    stdin.write_all(b"exit\n").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), output_task)
+        .await
+        .expect("timed out waiting for PTY child exit")
+        .unwrap();
+    assert_eq!(exit, Some(ChildExit::Finished(Some(0))));
+
+    let output = reader.snapshot();
+    let init_pos = output
+        .find("init:24x80")
+        .unwrap_or_else(|| panic!("missing initial size in output:\n{output}"));
+    let first_resize_pos = output
+        .find("resize:40x120")
+        .unwrap_or_else(|| panic!("missing first resize in output:\n{output}"));
+    let second_resize_pos = output
+        .find("resize:30x90")
+        .unwrap_or_else(|| panic!("missing second resize in output:\n{output}"));
+    let done_pos = output
+        .find("done")
+        .unwrap_or_else(|| panic!("missing done marker in output:\n{output}"));
+    assert!(
+        init_pos < first_resize_pos
+            && first_resize_pos < second_resize_pos
+            && second_resize_pos < done_pos,
+        "resize events arrived out of order:\n{output}"
+    );
+}
+
+#[tokio::test]
+async fn test_non_pty_resize_is_noop_and_preserves_output_and_exit() {
+    let script = find_script_dir().join_component("pty_resize.js");
+    let mut cmd = Command::new("node");
+    cmd.args([script.as_std_path()]);
+    cmd.open_stdin();
+    let mut child = Child::spawn(
+        cmd,
+        ShutdownStyle::Graceful(Some(Duration::from_secs(2))),
+        None,
+    )
+    .unwrap();
+
+    let ChildInput::Std(mut stdin) = child
+        .stdin_inner()
+        .expect("non-PTY child with open_stdin should expose stdin")
+    else {
+        panic!("expected non-PTY stdin");
+    };
+    let (mut writer, reader) = OutputBuffer::new();
+    let mut output_child = child.clone();
+    let output_task = tokio::spawn(async move {
+        output_child
+            .wait_with_piped_outputs(&mut writer)
+            .await
+            .unwrap()
+    });
+
+    reader.wait_for("ready", Duration::from_secs(10)).await;
+
+    child.resize(40, 120);
+    child.resize(0, 0);
+
+    stdin.write_all(b"exit\n").await.unwrap();
+    stdin.flush().await.unwrap();
+    drop(stdin);
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), output_task)
+        .await
+        .expect("timed out waiting for non-PTY child exit")
+        .unwrap();
+    assert_eq!(exit, Some(ChildExit::Finished(Some(0))));
+
+    let output = reader.snapshot();
+    let init_pos = output
+        .find("init:0x0")
+        .unwrap_or_else(|| panic!("missing initial size in output:\n{output}"));
+    let ready_pos = output
+        .find("ready")
+        .unwrap_or_else(|| panic!("missing ready marker in output:\n{output}"));
+    let done_pos = output
+        .find("done")
+        .unwrap_or_else(|| panic!("missing done marker in output:\n{output}"));
+    assert!(
+        init_pos < ready_pos && ready_pos < done_pos,
+        "output arrived out of order:\n{output}"
+    );
+    assert!(
+        !output.contains("resize:"),
+        "non-PTY child should not observe resize events:\n{output}"
+    );
+}
+
+#[test_case(false)]
+#[test_case(TEST_PTY)]
+#[tokio::test]
+#[traced_test]
+async fn test_resize_during_graceful_shutdown_and_kill(use_pty: bool) {
+    let script = find_script_dir().join_component("sleep_5_ignore.js");
+    let mut cmd = Command::new("node");
+    cmd.args([script.as_std_path()]);
+    let mut child = Child::spawn(
+        cmd,
+        ShutdownStyle::Graceful(None),
+        use_pty.then(PtySize::default),
+    )
+    .unwrap();
+
+    let mut buf = vec![0; 4];
+    match child.outputs().unwrap() {
+        ChildOutput::Std { mut stdout, .. } => {
+            stdout.read_exact(&mut buf).await.unwrap();
+        }
+        ChildOutput::Pty(mut stdout) => {
+            stdout.read_exact(&mut buf).unwrap();
+        }
+    };
+
+    let mut shutdown_child = child.clone();
+    let shutdown =
+        tokio::spawn(async move { shutdown_child.shutdown(ShutdownStyle::Graceful(None)).await });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    child.resize(30, 100);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "graceful shutdown should keep waiting after resize"
+    );
+
+    assert_eq!(child.kill().await, Some(ChildExit::Killed));
+    assert_eq!(shutdown.await.unwrap(), Some(ChildExit::Killed));
+}
+
+/// A command that a graceful wait ignores must not cancel the deadline it was
+/// started with.
+#[test_case(false)]
+#[test_case(TEST_PTY)]
+#[tokio::test]
+#[traced_test]
+async fn test_resize_during_graceful_shutdown_keeps_timeout(use_pty: bool) {
+    let script = find_script_dir().join_component("sleep_5_ignore.js");
+    let mut cmd = Command::new("node");
+    cmd.args([script.as_std_path()]);
+    let child = Child::spawn(
+        cmd,
+        ShutdownStyle::Graceful(Some(Duration::from_millis(1000))),
+        use_pty.then(PtySize::default),
+    )
+    .unwrap();
+
+    let mut readiness = Vec::new();
+    let mut byte = [0u8; 1];
+    match child.outputs().unwrap() {
+        ChildOutput::Std { mut stdout, .. } => {
+            while !readiness.ends_with(b"here") {
+                stdout.read_exact(&mut byte).await.unwrap();
+                if byte[0].is_ascii_graphic() {
+                    readiness.push(byte[0]);
+                }
+            }
+        }
+        ChildOutput::Pty(mut stdout) => {
+            while !readiness.ends_with(b"here") {
+                stdout.read_exact(&mut byte).unwrap();
+                if byte[0].is_ascii_graphic() {
+                    readiness.push(byte[0]);
+                }
+            }
+        }
+    };
+    assert_eq!(
+        String::from_utf8_lossy(&readiness),
+        "here",
+        "the child prints its readiness line before the shutdown"
+    );
+
+    let mut shutdown_child = child.clone();
+    let shutdown = tokio::spawn(async move {
+        shutdown_child
+            .shutdown(ShutdownStyle::Graceful(Some(Duration::from_millis(1000))))
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    child.resize(30, 100);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "a resize should not end a graceful shutdown that has a deadline"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("graceful shutdown should still reach its deadline")
+        .unwrap();
+    assert_eq!(exit, Some(ChildExit::Killed));
 }
 
 #[test_case(false)]
@@ -1465,8 +2089,7 @@ async fn test_child_is_not_session_leader() {
 fn is_process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // kill(pid, 0) checks if process exists without sending a signal
-        unsafe { libc::kill(pid as i32, 0) == 0 }
+        crate::child::process_scope::is_pid_alive(pid as libc::pid_t)
     }
     #[cfg(windows)]
     {

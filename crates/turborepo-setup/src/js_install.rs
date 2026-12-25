@@ -16,6 +16,7 @@ use std::{
 };
 
 use semver::Version;
+use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded_bytes};
 
 use crate::package_manager::Manager;
 
@@ -236,7 +237,7 @@ fn yarn_host_network(root: &Path) -> Result<bool, YarnSettingsError> {
 }
 
 fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
+    match read_regular_file_bounded_bytes(path, MAX_METADATA_FILE_BYTES) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),

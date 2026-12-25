@@ -73,7 +73,7 @@
 //! Symbolic evaluation (cross-file facts, [`super::sym`]) is not narrowed:
 //! there the parameter stays a hole that callers fill.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{NodeId, SymbolId};
@@ -89,6 +89,14 @@ use crate::extract::{evaluator::JsVal, origin::Tag};
 /// Maximum literal starts taken from one regular expression.
 const MAX_REGEX_STARTS: usize = 16;
 
+/// An `if` in a statement list that leaves the list: its test has `truth` for
+/// the statements after it. `index` is its place in the list.
+struct ExitGuard<'a> {
+    index: usize,
+    test: &'a Expression<'a>,
+    truth: bool,
+}
+
 /// The guard state of one file.
 #[derive(Default)]
 pub(super) struct Guards<'a> {
@@ -102,6 +110,10 @@ pub(super) struct Guards<'a> {
     covers: HashMap<NodeId, Option<V<'a>>>,
     /// Whether a symbol is a fixed binding.
     fixed: HashMap<SymbolId, bool>,
+    /// The `if`s that leave each statement list, by the node of the list itself
+    /// (`BlockStatement`, `FunctionBody` or `Program`). Built once per list and
+    /// shared by every use in it.
+    exit_guards: HashMap<NodeId, Rc<[ExitGuard<'a>]>>,
 }
 
 /// What is known about a binding from tests: `None` is nothing, `Some(v)` says
@@ -271,6 +283,9 @@ impl<'a> Engine<'a, '_> {
         let mut acc: Cover<'a> = None;
         let mut cur = node;
         loop {
+            if !self.tick() {
+                return None;
+            }
             let p = nodes.parent_id(cur);
             if p == cur {
                 break;
@@ -301,13 +316,13 @@ impl<'a> Engine<'a, '_> {
                     LogicalOperator::Coalesce => {}
                 },
                 AstKind::BlockStatement(b) => {
-                    acc = both(acc, self.before(&b.body, at, sym, name));
+                    acc = both(acc, self.before(p, &b.body, at, sym, name));
                 }
                 AstKind::FunctionBody(b) => {
-                    acc = both(acc, self.before(&b.statements, at, sym, name));
+                    acc = both(acc, self.before(p, &b.statements, at, sym, name));
                 }
-                AstKind::Program(p) => {
-                    acc = both(acc, self.before(&p.body, at, sym, name));
+                AstKind::Program(prog) => {
+                    acc = both(acc, self.before(p, &prog.body, at, sym, name));
                 }
                 _ => {}
             }
@@ -318,18 +333,26 @@ impl<'a> Engine<'a, '_> {
 
     /// What the statements of `list` in front of the one that holds the use (at
     /// `at`) say: an `if` that leaves the list makes its test false from
-    /// there on.
+    /// there on. `list_node` identifies the list so its leaving `if`s are
+    /// collected once.
     fn before(
         &mut self,
+        list_node: NodeId,
         list: &'a [Statement<'a>],
         at: Span,
         sym: SymbolId,
         name: Span,
     ) -> Cover<'a> {
-        let i = list.iter().position(|s| within(s.span(), at))?;
+        // Statements are in source order: bisect to the one holding `at`
+        // instead of scanning the list for every use.
+        let i = list.partition_point(|s| s.span().end <= at.start);
+        let containing = list.get(i)?;
+        if !within(containing.span(), at) {
+            return None;
+        }
         // A function declaration can run before the statements in front of it. An
         // `export`ed one is a declaration all the same.
-        let hoisted = match &list[i] {
+        let hoisted = match containing {
             Statement::FunctionDeclaration(_) => true,
             Statement::ExportDeclaration(e) => {
                 matches!(e.declaration, Declaration::FunctionDeclaration(_))
@@ -343,16 +366,38 @@ impl<'a> Engine<'a, '_> {
         if hoisted {
             return None;
         }
+        let guards = Rc::clone(self.guards.exit_guards.entry(list_node).or_insert_with(|| {
+            list.iter()
+                .enumerate()
+                .filter_map(|(index, s)| {
+                    let Statement::IfStatement(s) = s else {
+                        return None;
+                    };
+                    if exits(&s.consequent) {
+                        Some(ExitGuard {
+                            index,
+                            test: &s.test,
+                            truth: false,
+                        })
+                    } else if s.alternate.as_ref().is_some_and(exits) {
+                        Some(ExitGuard {
+                            index,
+                            test: &s.test,
+                            truth: true,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into()
+        }));
         let mut acc: Cover<'a> = None;
-        for s in &list[..i] {
-            let Statement::IfStatement(s) = s else {
-                continue;
-            };
-            if exits(&s.consequent) {
-                acc = both(acc, self.holds(&s.test, sym, name, false));
-            } else if s.alternate.as_ref().is_some_and(exits) {
-                acc = both(acc, self.holds(&s.test, sym, name, true));
+        for g in guards.iter().take_while(|g| g.index < i) {
+            if !self.tick() {
+                return None;
             }
+            acc = both(acc, self.holds(g.test, sym, name, g.truth));
         }
         acc
     }

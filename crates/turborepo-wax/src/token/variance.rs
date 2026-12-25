@@ -187,7 +187,7 @@ impl Add for InvariantSize {
     type Output = Self;
 
     fn add(self, other: Self) -> Self::Output {
-        InvariantSize(self.0 + other.0)
+        InvariantSize(self.0.saturating_add(other.0))
     }
 }
 

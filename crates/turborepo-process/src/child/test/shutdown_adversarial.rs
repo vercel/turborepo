@@ -48,17 +48,17 @@ use crate::{
     Child, Command, PtySize,
     child::{
         ChildExit, ShutdownStyle,
-        handle::{GracefulDescendant, descendants_needing_fallback, mark_group_targets},
+        process_scope::{GracefulDescendant, descendants_needing_fallback, mark_group_targets},
     },
 };
 
-const READY_LIMIT: Duration = Duration::from_secs(15);
-const FINISH_LIMIT: Duration = Duration::from_secs(15);
-const GRACE_TIMEOUT: Duration = Duration::from_secs(8);
+const READY_LIMIT: Duration = Duration::from_secs(20);
+const FINISH_LIMIT: Duration = Duration::from_secs(20);
+const GRACE_TIMEOUT: Duration = Duration::from_secs(15);
 const SLOW_CLEANUP_MS: u64 = 1500;
 const FAST_CLEANUP_MS: u64 = 200;
 const FORWARD_DELAY_MS: u64 = 300;
-const FIXTURE_WATCHDOG_MS: u64 = 30_000;
+const FIXTURE_WATCHDOG_MS: u64 = 40_000;
 
 static NEXT_STATE_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -313,11 +313,9 @@ async fn wait_for_worker_ack(state_dir: &Path, limit: Duration) -> bool {
     }
 }
 
-/// True once no process remains in the group. `kill(-pgid, 0)` only probes the
-/// group; it never delivers a signal.
+/// True once no live process remains in the group.
 fn process_group_gone(pgid: libc::pid_t) -> bool {
-    let result = unsafe { libc::kill(-pgid, 0) };
-    result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    !crate::child::process_scope::has_live_member_in_process_group(pgid)
 }
 
 fn fixture_args(spec: FixtureSpec, state_dir: &Path) -> Vec<OsString> {

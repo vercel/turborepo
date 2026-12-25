@@ -20,9 +20,29 @@ use turborepo_repository::{
 };
 use turborepo_types::{FilterMode, ScopeOpts};
 
-use crate::{GitChangeDetector, ResolutionError, resolve_packages_with_change_detector};
+use crate::{
+    GitChangeDetector, GitRange, ResolutionError, Selection, parse_target_selectors,
+    resolve_packages_with_change_detector,
+};
 
-type Call = (Option<String>, Option<String>, bool, bool, bool);
+fn resolve_scope<T: GitChangeDetector>(
+    opts: &ScopeOpts,
+    root: &AbsoluteSystemPath,
+    graph: &PackageGraph,
+    change_detector: T,
+) -> Result<
+    (
+        HashMap<PackageName, PackageInclusionReason>,
+        turborepo_types::FilterMode,
+    ),
+    ResolutionError,
+> {
+    let selectors = parse_target_selectors(opts.get_filters()).expect("valid test selector");
+    let selection = Selection::from_scope_opts(opts, selectors);
+    resolve_packages_with_change_detector(&selection, root, graph, change_detector)
+}
+
+type Call = GitRange;
 
 struct RecordingDetector {
     calls: Arc<Mutex<Vec<Call>>>,
@@ -31,19 +51,9 @@ struct RecordingDetector {
 impl GitChangeDetector for RecordingDetector {
     fn changed_packages(
         &self,
-        from: Option<&str>,
-        to: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-        self.calls.lock().unwrap().push((
-            from.map(str::to_string),
-            to.map(str::to_string),
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
-        ));
+        self.calls.lock().unwrap().push(range.clone());
         Ok(HashMap::from([(
             PackageName::from("lib"),
             PackageInclusionReason::FileChanged {
@@ -122,7 +132,7 @@ async fn injected_scope_entrypoint_resolves_affected_dependents_and_exclusions()
         affected_range: Some((Some("base".to_string()), Some("HEAD".to_string()))),
         ..Default::default()
     };
-    let (packages, mode) = resolve_packages_with_change_detector(
+    let (packages, mode) = resolve_scope(
         &opts,
         &root,
         &graph,
@@ -138,20 +148,14 @@ async fn injected_scope_entrypoint_resolves_affected_dependents_and_exclusions()
     );
     assert_eq!(
         *calls.lock().unwrap(),
-        [(
-            Some("base".to_string()),
-            Some("HEAD".to_string()),
-            true,
-            true,
-            true,
-        )]
+        [GitRange::affected(Some("base"), Some("HEAD"))]
     );
 
     let opts = ScopeOpts {
         filter_patterns: vec!["!lib".to_string()],
         ..Default::default()
     };
-    let (packages, mode) = resolve_packages_with_change_detector(
+    let (packages, mode) = resolve_scope(
         &opts,
         &root,
         &graph,
@@ -192,7 +196,7 @@ async fn injected_scope_selects_versioned_go_names_and_rejects_aliases() {
         filter_patterns: vec!["api/v2...".to_string()],
         ..Default::default()
     };
-    let (selected, mode) = resolve_packages_with_change_detector(
+    let (selected, mode) = resolve_scope(
         &opts,
         &root,
         &graph,
@@ -212,7 +216,7 @@ async fn injected_scope_selects_versioned_go_names_and_rejects_aliases() {
             filter_patterns: vec![alias.to_string()],
             ..Default::default()
         };
-        let result = resolve_packages_with_change_detector(
+        let result = resolve_scope(
             &opts,
             &root,
             &graph,
@@ -270,32 +274,22 @@ impl RepositoryContributor for MatrixContributor {
             };
             Ok(DiscoveredPackages::new(
                 vec![
-                    DiscoveredPackage::package(
-                        Some(app.into()),
-                        PackageJson::default(),
-                        path(app_manifest),
-                    )
-                    .with_native_relationships(vec![Relationship::internal(
-                        lib,
-                        DependencyKind::Production,
-                    )]),
-                    DiscoveredPackage::package(
-                        Some(lib.into()),
-                        PackageJson::default(),
-                        path(lib_manifest),
-                    )
-                    .with_native_relationships(Vec::new()),
-                    DiscoveredPackage::aggregate(
-                        aggregate.into(),
-                        PackageJson::default(),
-                        path(root_manifest),
-                    )
-                    .with_native_relationships(
-                        [app, lib]
-                            .into_iter()
-                            .map(|name| Relationship::internal(name, DependencyKind::Production))
-                            .collect(),
-                    ),
+                    DiscoveredPackage::package(Some(app.into()), path(app_manifest))
+                        .with_native_relationships(vec![Relationship::internal(
+                            lib,
+                            DependencyKind::Production,
+                        )]),
+                    DiscoveredPackage::package(Some(lib.into()), path(lib_manifest))
+                        .with_native_relationships(Vec::new()),
+                    DiscoveredPackage::aggregate(aggregate.into(), path(root_manifest))
+                        .with_native_relationships(
+                            [app, lib]
+                                .into_iter()
+                                .map(|name| {
+                                    Relationship::internal(name, DependencyKind::Production)
+                                })
+                                .collect(),
+                        ),
                 ],
                 vec![WorkspaceRoot::new(
                     self.toolchain.as_str(),
@@ -372,19 +366,9 @@ struct MatrixDetector {
 impl GitChangeDetector for MatrixDetector {
     fn changed_packages(
         &self,
-        from: Option<&str>,
-        to: Option<&str>,
-        include_uncommitted: bool,
-        allow_unknown_objects: bool,
-        merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-        self.calls.lock().unwrap().push((
-            from.map(str::to_string),
-            to.map(str::to_string),
-            include_uncommitted,
-            allow_unknown_objects,
-            merge_base,
-        ));
+        self.calls.lock().unwrap().push(range.clone());
         if self.fail {
             return Err(ResolutionError::Scm(turborepo_scm::Error::GitVersion(
                 "detector-failure".into(),
@@ -411,7 +395,7 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
     let (_tmp, root, graph) = injected_mixed_graph().await;
     let calls = Arc::new(Mutex::new(Vec::new()));
     let resolve = |opts: ScopeOpts, changed: &[&str], fail: bool| {
-        let (selected, mode) = resolve_packages_with_change_detector(
+        let (selected, mode) = resolve_scope(
             &opts,
             &root,
             &graph,
@@ -552,13 +536,7 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
     );
     assert_eq!(
         calls.lock().unwrap().as_slice(),
-        [(
-            Some("missing-base".into()),
-            Some("HEAD".into()),
-            true,
-            true,
-            true,
-        )]
+        [GitRange::affected(Some("missing-base"), Some("HEAD"))]
     );
     calls.lock().unwrap().clear();
     let affected = ScopeOpts {
@@ -583,7 +561,13 @@ async fn mixed_toolchains_follow_shared_filter_and_affected_contracts() {
         );
     }
     assert_eq!(calls.lock().unwrap().len(), 4);
-    assert!(calls.lock().unwrap().iter().all(|call| call.3));
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|call| call.allow_unknown_objects)
+    );
     calls.lock().unwrap().clear();
     // Production maps a missing Git ref to all packages changed before this
     // boundary. Supply that detector result and check the filter still applies.

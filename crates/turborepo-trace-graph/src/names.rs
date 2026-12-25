@@ -37,8 +37,9 @@
 //!
 //! The index ([`NameIndex`]) holds facts about files, collected by the language
 //! plugin (JS/TS: `turborepo_trace_lang_js::names`; Go:
-//! `turborepo_trace_lang_go::names` through the same predicate): *shapes* (runs
-//! of literal path segments such as `fixtures/a.json`, `snapshots`,
+//! `turborepo_trace_lang_go::names` and Rust:
+//! `turborepo_trace_lang_rust::names` through the same predicate): *shapes*
+//! (runs of literal path segments such as `fixtures/a.json`, `snapshots`,
 //! `schema.sql`) and *locations* (a file that uses `__dirname` or
 //! `import.meta.url` names everything below its own directory). A path is named
 //! by a shape when the path or one of its ancestor directories ends with the
@@ -128,27 +129,36 @@
 //! own and the others the plugin sees) and the rest `R` goes to `R` at one of
 //! the directories `1..=k` above the directory the process runs in, or below
 //! that directory when it is joined onto a deeper base. So it names `R` at
-//! those directories, whatever package they are in, and `R` completed with an
-//! extension there (`R.json`, as a shape names a file by its stem); its shape
-//! anywhere below the directory the process runs in, whatever package that is;
-//! and its shape inside the package like any other string, instead of its
-//! shape anywhere ([`NameIndex::add_cwd_climb`], with the directories of "Who
-//! runs a process"). This is a second assumption about where a path goes, made
-//! only together with the package assumption
+//! those directories, whatever package they are in, and `R` continued within
+//! its last segment there (`R.json`, `R_golden.json`, `R.d/a.json`: the string
+//! can be the start of a path that code completes, `base + ".json"`); its
+//! shape, continued in the same way, anywhere below the directory the process
+//! runs in, whatever package that is; and its shape inside the package like any
+//! other string, instead of its shape anywhere ([`NameIndex::add_cwd_climb`],
+//! with the directories of "Who runs a process"). Where the plugin's assumption
+//! below does not hold, the string names its shape, continued, anywhere
+//! ([`NameIndex::add_prefix`]). This is a second assumption about where a path
+//! goes, made only together with the package assumption
 //! (`TURBO_TRACE_DEBUG_NAMES_CLIMB_CWD=0` turns it off for A/B measurements;
 //! `--strict` opens the reads altogether):
 //!
 //! > A string that climbs from the working directory is taken from the
 //! > working directory the process starts in, or from a directory below it: it
-//! > is not joined onto another path that climbs above the working directory or
-//! > leads elsewhere (a directory that another package finds from its own
-//! > location, the value of an environment variable), and the process does not
-//! > change its working directory (also not in the initialization of a package
-//! > it imports).
+//! > is not joined onto a path that another package builds above the working
+//! > directory or elsewhere (a directory that another package finds from its
+//! > own location, the value of an environment variable), and no other package
+//! > changes the working directory (in the initialization of a package the
+//! > process imports).
 //!
 //! The file's own location names its own places; a string joined onto a path
 //! that the same call spells with literals is one string. What the plugin sees
-//! of a further climb it does not mark this way (see its documentation).
+//! of a further climb in the files of the string's own package it does not
+//! mark this way (see its documentation): their parent steps raise how far the
+//! string climbs, a base of theirs that climbs further makes it name its shape
+//! anywhere, and a change of the working directory there makes every name of
+//! the package name anywhere. The caller makes the strings of a package name
+//! their shape anywhere too where a symbolic link is below its directory or on
+//! the way down to a place: the path a string spells is not where it leads.
 //!
 //! # Who runs a process
 //!
@@ -187,9 +197,11 @@
 //! # What the bound does not cover
 //!
 //! Under the package assumption, a path into another package that nothing in
-//! the code locates (see above), and a string that climbs from the working
-//! directory joined onto a base that leads above it or elsewhere, or used
-//! after the process changed its working directory.
+//! the code locates (see above); a string that climbs from the working
+//! directory joined onto a base that another package builds above it or
+//! elsewhere, or used after another package changed the working directory; and
+//! after a change of the working directory in a package, a path that a string
+//! of another package names (it is still held to its package).
 //!
 //! A path whose pieces are in none of the indexed files: strings of third-party
 //! packages and of generated files that were not on disk, text from the
@@ -254,6 +266,8 @@ pub enum NamedBy<'a> {
     Everything,
 }
 
+const MAX_REST_WORK: usize = 65_536;
+
 /// Whether the segments below a shape fit its rest: some path spelled by the
 /// rest is `below` itself or one of its ancestors (a name stands for everything
 /// below it too).
@@ -263,43 +277,64 @@ pub enum NamedBy<'a> {
 /// `*text`, any number of segments and one that ends with the text; `*`, any
 /// number of segments (a hole is any text, with separators or empty). A literal
 /// element at the very end also fits the last segment without its extensions
-/// (`handlers/*/get` names `handlers/v1/get.ts`).
+/// (`handlers/*/get` names `handlers/v1/get.ts`). Inputs whose pattern and path
+/// product exceeds the work budget conservatively return `true`.
 pub fn rest_matches(rest: &str, below: &[&str]) -> bool {
-    let elems: Vec<&str> = rest.split('/').filter(|e| !e.is_empty()).collect();
-    fits(&elems, below, false)
-}
-
-/// `any`: any number of segments may be skipped first.
-fn fits(elems: &[&str], segs: &[&str], any: bool) -> bool {
-    let Some((&e, more)) = elems.split_first() else {
-        return true;
-    };
-    if e == "*" {
-        return fits(more, segs, true);
+    if below.is_empty() {
+        return rest.split('/').all(|e| e.is_empty() || e == "*");
     }
-    let last = more.is_empty();
-    let skips = if any { segs.len() } else { 0 };
-    for (i, seg) in segs.iter().enumerate().take(skips + 1) {
-        let after = &segs[i + 1..];
-        let ok = if let Some(text) = e.strip_suffix('*') {
-            seg.starts_with(text) && fits(more, after, true)
+    let elems: Vec<&str> = rest.split('/').filter(|e| !e.is_empty()).collect();
+    if elems.is_empty() {
+        return true;
+    }
+    let n = below.len();
+    if elems.len().saturating_mul(n) > MAX_REST_WORK {
+        return true;
+    }
+    let mut exact = vec![true; n + 1];
+    let mut with_skip = vec![true; n + 1];
+    let mut next_exact = vec![false; n + 1];
+    let mut next_with_skip = vec![false; n + 1];
+
+    for (idx, &e) in elems.iter().enumerate().rev() {
+        if e == "*" {
+            exact.copy_from_slice(&with_skip);
+            continue;
+        }
+        let last = idx + 1 == elems.len();
+        next_exact[n] = false;
+        next_with_skip[n] = false;
+        if let Some(text) = e.strip_suffix('*') {
+            for i in (0..n).rev() {
+                let matched = below[i].starts_with(text) && with_skip[i + 1];
+                next_exact[i] = matched;
+                next_with_skip[i] = matched || next_with_skip[i + 1];
+            }
         } else if let Some(text) = e.strip_prefix('*') {
-            // The hole in front may hold separators: checked at every segment.
-            return segs[i..]
-                .iter()
-                .enumerate()
-                .any(|(j, s)| s.ends_with(text) && fits(more, &segs[i + j + 1..], false));
+            for i in (0..n).rev() {
+                let matched = below[i].ends_with(text) && exact[i + 1];
+                let reach = matched || next_exact[i + 1];
+                next_exact[i] = reach;
+                next_with_skip[i] = reach;
+            }
         } else {
-            (*seg == e && fits(more, after, false))
-                || (last
-                    && after.is_empty()
-                    && seg.match_indices('.').any(|(k, _)| k > 0 && &seg[..k] == e))
-        };
-        if ok {
-            return true;
+            for i in (0..n).rev() {
+                let matched = (below[i] == e && exact[i + 1])
+                    || (last
+                        && i + 1 == n
+                        && below[i].strip_prefix(e).is_some_and(|r| r.starts_with('.')));
+                next_exact[i] = matched;
+                next_with_skip[i] = matched || next_with_skip[i + 1];
+            }
+        }
+        std::mem::swap(&mut exact, &mut next_exact);
+        std::mem::swap(&mut with_skip, &mut next_with_skip);
+        if !with_skip[0] {
+            return false;
         }
     }
-    false
+
+    exact[0]
 }
 
 /// A shape with a rest.
@@ -315,6 +350,8 @@ struct Pattern {
 #[derive(Clone, Debug, Default)]
 pub struct NameIndex {
     shapes: HashMap<Box<str>, Vec<NameRef>>,
+    /// Shapes whose last segment code can continue ([`NameIndex::add_prefix`]).
+    prefixes: HashMap<Box<str>, Vec<NameRef>>,
     /// Shapes with a rest, by shape.
     patterns: HashMap<Box<str>, Vec<Pattern>>,
     /// Directory (repository relative, `""` for the root) to the files that use
@@ -342,6 +379,90 @@ pub struct NameIndex {
 }
 
 impl NameIndex {
+    /// A name in a side-effect-free module can reach a test only through its
+    /// exports. Ask the barrel walk about all the first witnesses together:
+    /// only a test that observes **none** of those modules can use the reduced
+    /// index. Match again rather than dropping the test: a second naming file
+    /// may still select it. Keep all imports, including load-time effects in
+    /// dependencies of the pure modules.
+    pub fn without_unused<G: GraphView>(
+        &self,
+        engine: &Engine<'_, G>,
+        source: &dyn crate::barrel::ModuleSource,
+        results: &[NamedResult],
+        runtime: &NodeSet,
+        changes: &[Change],
+    ) -> Option<(NameIndex, NodeSet)> {
+        use crate::barrel::{self, Barrels, Candidate};
+        let g = engine.graph();
+        let mut seen = HashSet::new();
+        let mut candidates = Vec::new();
+        let mut deferred = Vec::new();
+        let mut excluded = NodeSet::new(g.node_count());
+        for r in results.iter().filter(|r| runtime.contains(r.entry)) {
+            let Some(&node) = r.witness.first() else {
+                continue;
+            };
+            if node == r.entry || !seen.insert(node) {
+                continue;
+            }
+            let path = g.path(node);
+            if let Some(exports) = source.pure_exports(path) {
+                excluded.insert(node);
+                deferred.push((node, candidates.len()));
+                candidates.push(Candidate {
+                    path: path.to_owned(),
+                    exports,
+                    ..Default::default()
+                });
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        let b = Barrels::new(candidates, source);
+        let changes = crate::change::ChangeSet {
+            files: changes.to_vec(),
+            ..Default::default()
+        };
+        let report = barrel::resolve(
+            engine,
+            &b,
+            &changes,
+            &deferred,
+            runtime,
+            engine.options().traversal,
+            &mut NodeSet::new(g.node_count()),
+            &mut Vec::new(),
+        );
+        if report.unaffected.is_empty() {
+            return None;
+        }
+        let mut index = self.clone();
+        let keep = |r: &NameRef| !excluded.contains(r.node);
+        for map in [
+            &mut index.shapes,
+            &mut index.prefixes,
+            &mut index.locations,
+            &mut index.paths,
+        ] {
+            for refs in map.values_mut() {
+                refs.retain(keep);
+            }
+        }
+        for refs in index.patterns.values_mut() {
+            refs.retain(|p| keep(&p.at));
+        }
+        index.cwd_dirs.retain(|(r, ..)| keep(r));
+        index.everything.retain(keep);
+        index.cwd_users.retain(keep);
+        index.test_path_users.retain(keep);
+        Some((
+            index,
+            NodeSet::from_iter_in(g.node_count(), report.unaffected),
+        ))
+    }
+
     /// An empty index.
     pub fn new() -> Self {
         Self::default()
@@ -391,6 +512,24 @@ impl NameIndex {
         self.count += 1;
     }
 
+    /// `node` has a string at `line` that is the start of a path that code can
+    /// complete (`"../shared/app." + env + ".yaml"`, `base + "_golden.json"`):
+    /// it names every path that a suffix of it at a segment boundary starts
+    /// with ([`shape_continues`]), which is all that the shape names and the
+    /// continuations of its last segment. `climbs`: as for
+    /// [`NameIndex::add_name`].
+    pub fn add_prefix(&mut self, node: NodeId, shape: &str, line: u32, climbs: bool) {
+        let shape = shape.trim_matches('/');
+        if shape.is_empty() {
+            return;
+        }
+        self.prefixes
+            .entry(shape.into())
+            .or_default()
+            .push(NameRef { node, line, climbs });
+        self.count += 1;
+    }
+
     /// `node`, a file in the directory `dir` (repository relative, `""` for the
     /// root), uses its own location at `line`.
     pub fn add_location(&mut self, node: NodeId, dir: &str, line: u32) {
@@ -424,12 +563,12 @@ impl NameIndex {
     /// `node` has a string at `line` that climbs from the working directory to
     /// the path `rel` (leading `..`, then the string's shape): it names
     /// everything at or below `rel` taken from the directories an entry runs
-    /// in, and `rel` completed with an extension ([`at_place`]), whatever
-    /// package that is in. `rel` = `**/<shape>` names the shape anywhere below
-    /// those directories ([`shape_names`]). Unlike [`NameIndex::add_cwd_dir`],
-    /// the parent steps elsewhere in the file do not raise it: they are in
-    /// `rel` already ("Strings that climb from the working directory" in the
-    /// module documentation).
+    /// in, and `rel` continued within its last segment ([`at_place`]), whatever
+    /// package that is in. `rel` = `**/<shape>` names the shape, continued too,
+    /// anywhere below those directories ([`shape_continues`]). Unlike
+    /// [`NameIndex::add_cwd_dir`], the parent steps elsewhere in the file
+    /// do not raise it: they are in `rel` already ("Strings that climb from
+    /// the working directory" in the module documentation).
     pub fn add_cwd_climb(&mut self, node: NodeId, rel: &str, line: u32) {
         self.cwd_dirs
             .push((NameRef::at(node, line), rel.into(), "**".into(), false));
@@ -533,6 +672,24 @@ impl NameIndex {
                                 f(p.at, NamedBy::Shape(&p.text));
                             }
                         }
+                    }
+                }
+            }
+        }
+        // Shapes that can be continued: every start of every suffix at a segment
+        // boundary.
+        if !self.prefixes.is_empty() {
+            for &s in &starts {
+                for (e, _) in path[s..].char_indices().skip(1) {
+                    if let Some((shape, refs)) = self.prefixes.get_key_value(&path[s..s + e]) {
+                        for &r in refs {
+                            f(r, NamedBy::Shape(shape));
+                        }
+                    }
+                }
+                if let Some((shape, refs)) = self.prefixes.get_key_value(&path[s..]) {
+                    for &r in refs {
+                        f(r, NamedBy::Shape(shape));
                     }
                 }
             }
@@ -664,14 +821,26 @@ fn part_base(d: &str, rel: &str) -> String {
 }
 
 /// Whether `path` is at the place `base` of a string that climbs: `base` or
-/// below it, or `base` completed with an extension (`base.json`,
-/// `base.test.json`), as a shape names a file by its stem.
+/// below it, or `base` continued within its last segment and below that
+/// (`base.json`, `base_golden.json`, `base-v2/a.json`, `base.d/a.json`): the
+/// string can be the start of a path that code completes (`dir + ".json"`,
+/// `prefix + name + ".yaml"`).
 pub fn at_place(path: &str, base: &str) -> bool {
-    below(path, base)
-        || (!base.is_empty()
-            && path
-                .strip_prefix(base)
-                .is_some_and(|r| r.len() > 1 && r.starts_with('.') && !r.contains('/')))
+    base.is_empty() || path.starts_with(base)
+}
+
+/// Whether `shape` starts the path `rel` (relative to some directory) at a
+/// segment boundary: some segment of `rel` and what follows it start with the
+/// shape, so `shared/app.` names `x/shared/app.staging.yaml`, and `schema`
+/// names `schema.json` and `schemas/a.json`. What a string that climbs names
+/// below the directory it is taken from, where its last segment can be
+/// continued (see [`at_place`]); it names whatever [`shape_names`] names.
+pub fn shape_continues(rel: &str, shape: &str) -> bool {
+    let shape = shape.trim_matches('/');
+    !shape.is_empty()
+        && std::iter::once(0)
+            .chain(rel.match_indices('/').map(|(i, _)| i + 1))
+            .any(|s| rel[s..].starts_with(shape))
 }
 
 /// Whether `shape` names the path `rel` (relative to some directory) as the
@@ -1162,7 +1331,7 @@ impl<G: GraphView> Engine<'_, G> {
             turborepo_trace_core::debug::var_os("NAMES_TIMING").map(|_| std::time::Instant::now());
         let lap = |what: &str| {
             if let Some(t) = timing {
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "names pass: {what} at {:.1} ms",
                     t.elapsed().as_secs_f64() * 1e3
                 );
@@ -1507,17 +1676,14 @@ impl<G: GraphView> Engine<'_, G> {
         // it is in; the parent steps elsewhere in the file raise it only inside
         // the package.
         if !index.cwd_dirs.is_empty() {
-            // The changed paths without an extension of their last segment: the places of
-            // strings that climb name those too ([`at_place`]).
-            let mut stems: HashSet<&str> = HashSet::new();
-            for c in changes {
-                let last = c.path.rfind('/').map_or(0, |i| i + 1);
-                for (i, _) in c.path[last..].match_indices('.') {
-                    if i > 0 {
-                        stems.insert(&c.path[..last + i]);
-                    }
-                }
-            }
+            // The changed paths in order: the place of a string that climbs names a path
+            // that continues it ([`at_place`]).
+            let mut sorted: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+            sorted.sort_unstable();
+            let continued = |base: &str| {
+                let i = sorted.partition_point(|p| *p < base);
+                sorted.get(i).is_some_and(|p| p.starts_with(base))
+            };
             // The relative part, the pattern, and whether the file's parent steps raise it.
             type Parts<'x> = Vec<(&'x str, &'x str, bool)>;
             let mut per_file: std::collections::BTreeMap<u32, (u32, Parts<'_>)> =
@@ -1597,7 +1763,7 @@ impl<G: GraphView> Engine<'_, G> {
                                 parts.iter().any(|(rel, _, _)| {
                                     let base = part_base(d, rel);
                                     changed_below.any(&base)
-                                        || stems.contains(base.as_str())
+                                        || continued(&base)
                                         || (1..=max_ups)
                                             .any(|k| near_in(home, round, ancestor(&base, k)))
                                 })
@@ -1630,7 +1796,7 @@ impl<G: GraphView> Engine<'_, G> {
                             bases.sort_by_key(|b| if b.4 { 0 } else { b.3.len() });
                             let near = bases.iter().any(|(base, ..)| {
                                 changed_below.any(base)
-                                    || stems.contains(base.as_str())
+                                    || continued(base)
                                     || changed_below.any(ancestor(base, ups))
                             });
                             if !near {
@@ -1657,7 +1823,7 @@ impl<G: GraphView> Engine<'_, G> {
                                                         .and_then(|r| r.strip_prefix('/'))
                                                 };
                                                 return sub
-                                                    .is_some_and(|r| shape_names(r, shape))
+                                                    .is_some_and(|r| shape_continues(r, shape))
                                                     .then(|| {
                                                         format!(
                                                             "the string '{shape}' with parent \
@@ -1731,7 +1897,7 @@ impl<G: GraphView> Engine<'_, G> {
         lap("done");
         if timing.is_some() {
             let s = p.spent.borrow();
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "names pass: {} runner task(s); {} search(es) by runner: walks {:.1} ms, entries \
                  {:.1} ms ({} asked), tasks {:.1} ms ({} seen, {} asked); above tasks: {} \
                  walk(s), {:.1} ms",
@@ -2662,6 +2828,22 @@ mod tests {
     }
 
     #[test]
+    fn prefixes_name_the_continuations_of_their_last_segment() {
+        let mut ix = NameIndex::new();
+        ix.add_prefix(NodeId(1), "shared/app.", 3, true);
+        ix.add_prefix(NodeId(2), "schema", 4, true);
+        assert_eq!(
+            named(&ix, "x/shared/app.staging.yaml"),
+            [(1, "shared/app.".to_owned())]
+        );
+        assert_eq!(named(&ix, "schema.json"), [(2, "schema".to_owned())]);
+        assert_eq!(named(&ix, "a/schema/b.json"), [(2, "schema".to_owned())]);
+        assert_eq!(named(&ix, "a/schemas_v1.json"), [(2, "schema".to_owned())]);
+        assert!(named(&ix, "a/xschema.json").is_empty());
+        assert!(named(&ix, "shared/ap.yaml").is_empty());
+    }
+
+    #[test]
     fn shapes_match_by_suffix_at_segment_boundaries() {
         let mut ix = NameIndex::new();
         ix.add_shape(NodeId(1), "fixtures/a.json", 3);
@@ -2738,6 +2920,112 @@ mod tests {
                 (2, "docs".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn rest_matching_does_not_backtrack_exponentially() {
+        let deep = vec!["a"; 50];
+        let mut with_tail = deep.clone();
+        with_tail.push("z");
+
+        let prefix_chain = format!("{}z", "a*/".repeat(30));
+        assert!(prefix_chain.len() <= 300);
+        assert!(!rest_matches(&prefix_chain, &deep));
+        assert!(rest_matches(&prefix_chain, &with_tail));
+
+        let mid_fail = format!("{}z/{}", "a*/".repeat(20), "a*/".repeat(10));
+        assert!(!rest_matches(&mid_fail, &deep));
+
+        let suffix_chain = format!("{}z", "*a/".repeat(30));
+        assert!(!rest_matches(&suffix_chain, &deep));
+        assert!(rest_matches(&suffix_chain, &with_tail));
+
+        let star_chain = format!("{}z", "*/a/".repeat(25));
+        assert!(!rest_matches(&star_chain, &deep));
+        assert!(rest_matches(&star_chain, &with_tail));
+
+        let huge_below = vec!["a"; 1024];
+        let huge_rest = format!("{}z", "a*/".repeat(80));
+        assert!(rest_matches(&huge_rest, &huge_below));
+    }
+
+    #[test]
+    fn rest_matches_agrees_with_recursive_definition() {
+        fn naive_fits(elems: &[&str], segs: &[&str], any: bool) -> bool {
+            let Some((&e, more)) = elems.split_first() else {
+                return true;
+            };
+            if e == "*" {
+                return naive_fits(more, segs, true);
+            }
+            let last = more.is_empty();
+            let skips = if any { segs.len() } else { 0 };
+            for (i, seg) in segs.iter().enumerate().take(skips + 1) {
+                let after = &segs[i + 1..];
+                let ok = if let Some(text) = e.strip_suffix('*') {
+                    seg.starts_with(text) && naive_fits(more, after, true)
+                } else if let Some(text) = e.strip_prefix('*') {
+                    return segs[i..].iter().enumerate().any(|(j, s)| {
+                        s.ends_with(text) && naive_fits(more, &segs[i + j + 1..], false)
+                    });
+                } else {
+                    (*seg == e && naive_fits(more, after, false))
+                        || (last
+                            && after.is_empty()
+                            && seg.match_indices('.').any(|(k, _)| k > 0 && &seg[..k] == e))
+                };
+                if ok {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let tokens = ["*", "a", "a*", "*a", "b", "**"];
+        let seg_alphabet = ["a", "ab", "ba", "a.ts", "b"];
+
+        let mut patterns = vec![Vec::new()];
+        for _ in 0..3 {
+            let prev = patterns.clone();
+            for p in prev {
+                if p.len() < 3 {
+                    for &t in &tokens {
+                        let mut next = p.clone();
+                        next.push(t);
+                        patterns.push(next);
+                    }
+                }
+            }
+        }
+        patterns.sort();
+        patterns.dedup();
+
+        let mut paths = vec![Vec::new()];
+        for _ in 0..4 {
+            let prev = paths.clone();
+            for p in prev {
+                if p.len() < 4 {
+                    for &s in &seg_alphabet {
+                        let mut next = p.clone();
+                        next.push(s);
+                        paths.push(next);
+                    }
+                }
+            }
+        }
+        paths.sort();
+        paths.dedup();
+
+        for elems in &patterns {
+            let rest = elems.join("/");
+            for segs in &paths {
+                assert_eq!(
+                    rest_matches(&rest, segs),
+                    naive_fits(elems, segs, false),
+                    "rest={rest:?} segs={segs:?}"
+                );
+            }
+        }
     }
 
     #[test]

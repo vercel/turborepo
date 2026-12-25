@@ -1,20 +1,16 @@
 import { readFileSync, writeFileSync, rmSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { logger } from "@turbo/utils";
-import picocolors from "picocolors";
 import { z } from "zod";
 import utils from "./utils";
 
 const DEBUG_ENV_VAR = "TURBO_TELEMETRY_DEBUG";
 const DISABLED_ENV_VAR = "TURBO_TELEMETRY_DISABLED";
-const DISABLED_MESSAGE_ENV_VAR = "TURBO_TELEMETRY_MESSAGE_DISABLED";
 const DO_NOT_TRACK_ENV_VAR = "DO_NOT_TRACK";
 
 const ConfigSchema = z.object({
   telemetry_enabled: z.boolean(),
   telemetry_id: z.string(),
-  telemetry_salt: z.string(),
-  telemetry_alerted: z.string().optional()
+  telemetry_salt: z.string()
 });
 
 type Config = z.infer<typeof ConfigSchema>;
@@ -115,10 +111,6 @@ export class TelemetryConfig {
     }
   }
 
-  hasSeenAlert(): boolean {
-    return this.config.telemetry_alerted !== undefined;
-  }
-
   isEnabled(): boolean {
     const doNotTrack = process.env[DO_NOT_TRACK_ENV_VAR] || "0";
     const turboTelemetryDisabled = process.env[DISABLED_ENV_VAR] || "0";
@@ -135,43 +127,8 @@ export class TelemetryConfig {
     return this.config.telemetry_enabled;
   }
 
-  isTelemetryWarningEnabled(): boolean {
-    const turboTelemetryMsgDisabled =
-      process.env[DISABLED_MESSAGE_ENV_VAR] || "0";
-
-    const isDisabled =
-      turboTelemetryMsgDisabled === "1" ||
-      turboTelemetryMsgDisabled.toLowerCase() === "true";
-
-    return !isDisabled;
-  }
-
   get id() {
     return this.config.telemetry_id;
-  }
-
-  showAlert(): void {
-    if (
-      !this.hasSeenAlert() &&
-      this.isEnabled() &&
-      this.isTelemetryWarningEnabled() &&
-      !process.env.VERCEL
-    ) {
-      logger.log();
-      logger.bold("Attention:");
-      logger.grey(
-        "Turborepo now collects completely anonymous telemetry regarding usage."
-      );
-      logger.grey(
-        "This information is used to shape the Turborepo roadmap and prioritize features."
-      );
-      logger.grey(
-        "You can learn more, including how to opt-out if you'd not like to participate in this anonymous program, by visiting the following URL:"
-      );
-      logger.underline(picocolors.gray("https://turborepo.dev/docs/telemetry"));
-    }
-
-    this.alertShown();
   }
 
   enable(): void {
@@ -182,16 +139,6 @@ export class TelemetryConfig {
   disable(): void {
     this.config.telemetry_enabled = false;
     this.tryWrite();
-  }
-
-  alertShown(): boolean {
-    if (this.hasSeenAlert()) {
-      return true;
-    }
-
-    this.config.telemetry_alerted = new Date().toISOString();
-    this.tryWrite();
-    return true;
   }
 
   oneWayHash(input: string): string {

@@ -220,7 +220,8 @@ async function convertLock(args: ConvertArgs): Promise<void> {
   switch (project.packageManager) {
     case "pnpm":
     case "bun":
-    case "yarn": {
+    case "yarn":
+    case "vlt": {
       removeLockFile({ project, options });
       break;
     }

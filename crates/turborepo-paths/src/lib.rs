@@ -43,6 +43,11 @@ mod anchored_system_path;
 mod anchored_system_path_buf;
 mod file_realpath;
 pub use file_realpath::file_realpath;
+mod regular_file;
+pub use regular_file::{
+    MAX_CONFIG_FILE_BYTES, MAX_METADATA_FILE_BYTES, MAX_TRACE_ARTIFACT_BYTES, open_regular_file,
+    read_regular_file_bounded, read_regular_file_bounded_bytes, write_regular_file_replacing,
+};
 mod relative_unix_path;
 mod relative_unix_path_buf;
 
@@ -53,7 +58,6 @@ pub use absolute_system_path_buf::AbsoluteSystemPathBuf;
 pub use anchored_system_path::AnchoredSystemPath;
 pub use anchored_system_path_buf::AnchoredSystemPathBuf;
 use camino::{Utf8Path, Utf8PathBuf};
-use miette::Diagnostic;
 pub use relative_unix_path::RelativeUnixPath;
 pub use relative_unix_path_buf::{RelativeUnixPathBuf, RelativeUnixPathBufTestExt};
 use thiserror::Error;
@@ -84,7 +88,7 @@ pub fn is_git_metadata_component(name: &str) -> bool {
 #[cfg(windows)]
 pub const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x08000000;
 
-#[derive(Debug, Error, Diagnostic)]
+#[derive(Debug, Error)]
 pub enum PathError {
     #[error("Path is non-UTF-8: {0}")]
     InvalidUnicode(String),

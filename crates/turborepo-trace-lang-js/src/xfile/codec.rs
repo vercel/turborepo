@@ -12,14 +12,14 @@ use turborepo_trace_core::{
 };
 
 use super::facts::{
-    Call, Callable, Export, FileFacts, FnFact, Handoff, Import, ReExport, Read, Sink, Source,
+    Call, Callable, Export, FileFacts, FnFact, Handoff, Import, Prop, ReExport, Read, Sink, Source,
     Table, Writes, X,
 };
 use crate::extract::evaluator::{Anchor, Func, JsVal};
 
 /// The format version: bump on any change to the facts or to what the
 /// extraction produces.
-pub const VERSION: u8 = 6;
+pub const VERSION: u8 = 7;
 
 const FUNCS: [Func; 16] = [
     Func::PathJoin,
@@ -180,10 +180,10 @@ impl W {
                 self.u32(*func);
                 self.u32(*index);
             }
-            X::Field(b, n) => {
+            X::Field(b, p) => {
                 self.u8(3);
                 self.x(b);
-                self.str(n);
+                self.prop(p);
             }
             X::Elem(b) => {
                 self.u8(4);
@@ -251,9 +251,9 @@ impl W {
                 self.len(steps.len());
                 for s in steps {
                     match s {
-                        Read::Field(n) => {
+                        Read::Field(p) => {
                             self.u8(0);
-                            self.str(n);
+                            self.prop(p);
                         }
                         Read::Elem => self.u8(1),
                         Read::Any => self.u8(2),
@@ -266,11 +266,23 @@ impl W {
                 match prop {
                     Some(p) => {
                         self.u8(1);
-                        self.str(p);
+                        self.prop(p);
                     }
                     None => self.u8(0),
                 }
             }
+        }
+    }
+
+    fn prop(&mut self, p: &Prop) {
+        match p {
+            Prop::Name(n) => {
+                self.u8(0);
+                self.str(n);
+            }
+            Prop::AsArray => self.u8(1),
+            Prop::ArrayElem => self.u8(2),
+            Prop::Elem => self.u8(3),
         }
     }
 
@@ -566,7 +578,7 @@ impl R<'_> {
             },
             3 => {
                 let b = self.x()?;
-                X::Field(Box::new(b), self.str()?)
+                X::Field(Box::new(b), self.prop()?)
             }
             4 => X::Elem(Box::new(self.x()?)),
             5 => X::AnyField(Box::new(self.x()?)),
@@ -629,7 +641,7 @@ impl R<'_> {
                 let mut steps = Vec::with_capacity(n.min(64));
                 for _ in 0..n {
                     steps.push(match self.u8()? {
-                        0 => Read::Field(self.str()?),
+                        0 => Read::Field(self.prop()?),
                         1 => Read::Elem,
                         2 => Read::Any,
                         _ => return None,
@@ -644,7 +656,7 @@ impl R<'_> {
                 let by = self.pairs()?;
                 let prop = match self.u8()? {
                     0 => None,
-                    1 => Some(self.str()?),
+                    1 => Some(self.prop()?),
                     _ => return None,
                 };
                 X::Changed { by, prop }
@@ -653,6 +665,16 @@ impl R<'_> {
         };
         self.depth -= 1;
         Some(x)
+    }
+
+    fn prop(&mut self) -> Option<Prop> {
+        Some(match self.u8()? {
+            0 => Prop::Name(self.str()?),
+            1 => Prop::AsArray,
+            2 => Prop::ArrayElem,
+            3 => Prop::Elem,
+            _ => return None,
+        })
     }
 
     fn pairs(&mut self) -> Option<Vec<(X, u32)>> {

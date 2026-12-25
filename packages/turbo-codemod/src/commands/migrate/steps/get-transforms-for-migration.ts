@@ -1,5 +1,8 @@
-import { gt, lte, eq } from "semver";
-import { loadTransformers } from "../../../utils/load-transformers";
+import { gt, lte, eq, major } from "semver";
+import {
+  TRANSFORMS,
+  loadAllTransforms
+} from "../../../utils/load-transformers";
 import type { Transformer } from "../../../types";
 
 /**
@@ -16,7 +19,8 @@ export function getTransformsForMigration({
   // if migrating "from" to "to" spans a major, floor "from" to ensure all required codemods are run
   const isMajorBump = fromMajor !== toVersion.split(".")[0];
   const resolvedFromVersion = isMajorBump ? `${fromMajor}.0.0` : fromVersion;
-  const transforms = loadTransformers().filter((transformer) => {
+  const candidates = major(fromVersion) < 2 ? loadAllTransforms() : TRANSFORMS;
+  const transforms = candidates.filter((transformer) => {
     const inOriginalRange =
       gt(transformer.introducedIn, fromVersion) &&
       lte(transformer.introducedIn, toVersion);

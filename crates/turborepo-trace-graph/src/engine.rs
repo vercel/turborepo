@@ -2,7 +2,7 @@
 //! of parsed expressions.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, OnceLock},
 };
 
@@ -72,6 +72,7 @@ pub struct Engine<'g, G: GraphView> {
     fwd: OnceLock<Adjacency>,
     rev: OnceLock<Adjacency>,
     probes: OnceLock<ProbeIndex<'g>>,
+    package_roots: OnceLock<HashSet<&'g str>>,
     members: OnceLock<MembershipIndex<'g>>,
     inputs: OnceLock<InputIndex<'g>>,
     uncertain: OnceLock<Vec<NodeId>>,
@@ -98,6 +99,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
             fwd: OnceLock::new(),
             rev: OnceLock::new(),
             probes: OnceLock::new(),
+            package_roots: OnceLock::new(),
             members: OnceLock::new(),
             inputs: OnceLock::new(),
             uncertain: OnceLock::new(),
@@ -412,10 +414,20 @@ impl<'g, G: GraphView> Engine<'g, G> {
         q: &mut Vec<u32>,
         stop: impl FnMut(NodeId) -> bool,
     ) -> Option<NodeId> {
-        self.bfs_parents_with(adj, self.opts.traversal, seeds, parent, q, stop)
+        self.bfs_parents_with(adj, self.opts.traversal, seeds, parent, q, stop, false, &[])
     }
 
     /// [`Engine::bfs_parents`] over the edges `filter` accepts.
+    ///
+    /// `own_tests`: `adj` is the reverse adjacency and the walk looks for the
+    /// entries a change reaches. An edge that only the tests of its source's
+    /// own package have ([`EdgeAttr::is_test`]) then carries the change to the
+    /// source for those tests alone: after everything else is reached, the
+    /// walk goes on from such a source up its module tree (`mod` and `embed`
+    /// edges) to the roots of the crates it is compiled into, and stops
+    /// there. What depends on one of those files another way is not reached
+    /// through them.
+    #[allow(clippy::too_many_arguments)]
     fn bfs_parents_with(
         &self,
         adj: &Adjacency,
@@ -424,8 +436,12 @@ impl<'g, G: GraphView> Engine<'g, G> {
         parent: &mut [u32],
         q: &mut Vec<u32>,
         mut stop: impl FnMut(NodeId) -> bool,
+        own_tests: bool,
+        test_seeds: &[NodeId],
     ) -> Option<NodeId> {
         let all = filter.is_all();
+        // The sources of test-only edges, with the node each was reached from.
+        let mut own: Vec<(u32, u32)> = test_seeds.iter().map(|s| (s.0, s.0)).collect();
         for s in seeds {
             if parent[s.index()] == NONE {
                 parent[s.index()] = s.0;
@@ -442,6 +458,39 @@ impl<'g, G: GraphView> Engine<'g, G> {
             let (targets, attrs) = adj.neighbors(NodeId(n));
             for (&t, &a) in targets.iter().zip(attrs) {
                 if parent[t as usize] == NONE && (all || filter.accepts(a)) {
+                    if own_tests && a.is_test() {
+                        own.push((t, n));
+                        continue;
+                    }
+                    parent[t as usize] = n;
+                    q.push(t);
+                    if stop(NodeId(t)) {
+                        return Some(NodeId(t));
+                    }
+                }
+            }
+        }
+        // Everything a change reaches whatever runs it is reached. What is left
+        // is reached as test code of its own crate.
+        let mut head = q.len();
+        for (t, n) in own {
+            if parent[t as usize] == NONE {
+                parent[t as usize] = n;
+                q.push(t);
+                if stop(NodeId(t)) {
+                    return Some(NodeId(t));
+                }
+            }
+        }
+        while head < q.len() {
+            let n = q[head];
+            head += 1;
+            let (targets, attrs) = adj.neighbors(NodeId(n));
+            for (&t, &a) in targets.iter().zip(attrs) {
+                if parent[t as usize] == NONE
+                    && matches!(a.kind(), RefKind::Mod | RefKind::Embed)
+                    && (all || filter.accepts(a))
+                {
                     parent[t as usize] = n;
                     q.push(t);
                     if stop(NodeId(t)) {
@@ -451,6 +500,55 @@ impl<'g, G: GraphView> Engine<'g, G> {
             }
         }
         None
+    }
+
+    /// Paths from uncertain inputs to the entries they can reach. Use the same
+    /// test-only propagation as `affected`, including when the initial read
+    /// itself was inside `#[cfg(test)]`.
+    pub fn uncertainty_paths(
+        &self,
+        sites: &[NodeId],
+        test_sites: &[NodeId],
+        entries: &NodeSet,
+        task_mode: bool,
+        runtime_only: bool,
+    ) -> Vec<Vec<NodeId>> {
+        let mut parent = self.take_parents();
+        let mut q = self.take_queue();
+        let (ordinary, own) = if task_mode {
+            (test_sites, &[][..])
+        } else {
+            (&[][..], test_sites)
+        };
+        let mut filter = self.opts.traversal.for_uncertainty();
+        if task_mode {
+            filter = crate::taskmode::filter(filter);
+        }
+        if runtime_only {
+            filter = filter.without_flags(RefFlags::TYPE_ONLY);
+        }
+        self.bfs_parents_with(
+            self.reverse(),
+            filter,
+            sites.iter().chain(ordinary).copied(),
+            &mut parent,
+            &mut q,
+            |_| false,
+            !task_mode,
+            own,
+        );
+        let paths = entries
+            .iter()
+            .filter(|n| parent[n.index()] != NONE)
+            .map(|n| {
+                let mut path = Self::chain(&parent, n);
+                path.reverse();
+                path
+            })
+            .collect();
+        self.put_parents(parent, &q);
+        self.put_queue(q);
+        paths
     }
 
     fn chain(parent: &[u32], mut n: NodeId) -> Vec<NodeId> {
@@ -570,7 +668,16 @@ impl<'g, G: GraphView> Engine<'g, G> {
     /// Calls `f(node, dir, pattern)` for every membership matched by adding or
     /// deleting `path`. Invalid patterns match everything below their
     /// directory (conservative).
+    ///
+    /// An own-files hub (`#members:… (own files)`) records one recursive
+    /// matcher. A path inside a package nested below that membership's
+    /// directory is not a member, whether or not the directory still exists.
     pub fn match_memberships(&self, path: &str, f: &mut dyn FnMut(NodeId, &str, &str)) {
+        let mut emit = |n: NodeId, d: &str, pat: &str| {
+            if !Self::own_files_hub(self.g.path(n)) || !self.inside_nested_package(d, path) {
+                f(n, d, pat);
+            }
+        };
         if self.g.has_lookups() {
             let mut globs: HashMap<String, Option<Glob>> = HashMap::new();
             for (dir, rest) in crate::index::dir_splits(path) {
@@ -590,13 +697,37 @@ impl<'g, G: GraphView> Engine<'g, G> {
                         }
                     };
                     if hit {
-                        f(n, d, pat);
+                        emit(n, d, pat);
                     }
                 });
             }
         } else {
-            self.membership_index().matches(path, f);
+            self.membership_index().matches(path, emit);
         }
+    }
+
+    /// Whether `path` is an own-files membership hub.
+    ///
+    /// The shard stores `#members:… (own files)`. The composed node path is
+    /// that id with the leading `#` removed (`members:… (own files)`), or
+    /// the same name under a package directory.
+    fn own_files_hub(path: &str) -> bool {
+        path.ends_with(" (own files)")
+            && path.split('/').any(|part| {
+                part.strip_prefix('#')
+                    .unwrap_or(part)
+                    .starts_with("members:")
+            })
+    }
+
+    fn inside_nested_package(&self, dir: &str, path: &str) -> bool {
+        let roots = self.package_roots.get_or_init(|| {
+            (0..self.g.package_count())
+                .map(|i| self.g.package_info(PackageId(i)).root)
+                .collect()
+        });
+        crate::index::dir_splits(path)
+            .any(|(ancestor, _)| ancestor.len() > dir.len() && roots.contains(ancestor))
     }
 
     /// Calls `f(node)` for every node with `path` as an input.
@@ -612,12 +743,15 @@ impl<'g, G: GraphView> Engine<'g, G> {
     /// changes. With `after_change`, deleted paths also match probes
     /// ([`AffectedOptions::after_change`]). `filter`: the traversal filter
     /// of the evaluation pass (importers of changed packages are seeded
-    /// over the edges it accepts).
+    /// over the edges it accepts). When the caller has a separate test walk,
+    /// hand it edits confined to the test build. Do not mark them seen: a
+    /// second, ordinary cause on the same node still has to reach consumers.
     pub(crate) fn seeds(
         &self,
         changes: &ChangeSet,
         after_change: bool,
         filter: EdgeFilter,
+        mut test_seeds: Option<&mut Vec<NodeId>>,
     ) -> (Vec<(NodeId, Cause)>, Vec<Change>) {
         let g = self.g;
         let mut seen = NodeSet::new(g.node_count());
@@ -637,13 +771,20 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     // it as modified (conservative).
                     if let Some(n) = node {
                         matched = true;
-                        add(
-                            n,
-                            &|| Cause::Modified {
-                                path: c.path.clone(),
-                            },
-                            &mut seeds,
-                        );
+                        if c.kind == ChangeKind::Modified
+                            && changes.test_only.contains(&n)
+                            && let Some(own) = test_seeds.as_deref_mut()
+                        {
+                            own.push(n);
+                        } else {
+                            add(
+                                n,
+                                &|| Cause::Modified {
+                                    path: c.path.clone(),
+                                },
+                                &mut seeds,
+                            );
+                        }
                     }
                 }
                 ChangeKind::Deleted => {
@@ -836,6 +977,9 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 }
             }
         }
+        if let Some(own) = test_seeds {
+            own.retain(|&n| !seen.contains(n));
+        }
         (seeds, unmatched)
     }
 
@@ -853,6 +997,10 @@ impl<'g, G: GraphView> Engine<'g, G> {
     ///    entries reached but not already affected get the policy's verdict,
     ///    with the nearest uncertain node as the reason. Covered uncertainties
     ///    never trigger it.
+    ///
+    /// Both walks take an edge that only the tests of its source's own package
+    /// have ([`EdgeAttr::is_test`]) for those tests alone: from the source up
+    /// its module tree, and no further. Build tasks are walked without that.
     pub fn affected(
         &self,
         changes: &ChangeSet,
@@ -880,7 +1028,13 @@ impl<'g, G: GraphView> Engine<'g, G> {
     ) -> (AffectedReport, crate::barrel::PruneReport) {
         let g = self.g;
         let rev = self.reverse();
-        let (mut seeds, unmatched) = self.seeds(changes, opts.after_change, filter);
+        let mut test_seeds = Vec::new();
+        let (mut seeds, unmatched) = self.seeds(
+            changes,
+            opts.after_change,
+            filter,
+            (!task_mode).then_some(&mut test_seeds),
+        );
         // Task mode (`crate::taskmode`): a byte read carries the read file's own change
         // one hop, and the walk skips byte reads and listing-only links.
         let base = filter;
@@ -896,16 +1050,18 @@ impl<'g, G: GraphView> Engine<'g, G> {
         if let Some(b) = barrels {
             let (rest, cands) = crate::barrel::split_changes(g, changes, b);
             if !cands.is_empty() {
-                let (rest_seeds, _) = self.seeds(&rest, opts.after_change, filter);
+                let (rest_seeds, _) = self.seeds(&rest, opts.after_change, filter, None);
                 deferred = crate::barrel::defer(&mut seeds, &rest_seeds, cands);
             }
         }
-        self.attr_record(opts, filter, entries, &seeds, deferred.iter().map(|d| d.0));
         let mut results = Vec::new();
         let mut is_affected = NodeSet::new(g.node_count());
 
         let mut parent = self.take_parents();
         let mut q = self.take_queue();
+        // A task is not the test of a crate: it has the test code of every
+        // crate it builds.
+        let own_tests = !task_mode;
         self.bfs_parents_with(
             rev,
             filter,
@@ -913,6 +1069,8 @@ impl<'g, G: GraphView> Engine<'g, G> {
             &mut parent,
             &mut q,
             |_| false,
+            own_tests,
+            &test_seeds,
         );
         let reached_count = q.len();
         let cause_of: HashMap<u32, &Cause> = seeds.iter().map(|(n, c)| (n.0, c)).collect();
@@ -922,7 +1080,12 @@ impl<'g, G: GraphView> Engine<'g, G> {
                 is_affected.insert(n);
                 let mut witness = Self::chain(&parent, n);
                 witness.reverse();
-                let cause = cause_of.get(&witness[0].0).map(|c| (*c).clone());
+                let first = witness[0];
+                let cause = cause_of.get(&first.0).map(|c| (*c).clone()).or_else(|| {
+                    changes.test_only.contains(&first).then(|| Cause::Modified {
+                        path: g.path(first).to_owned(),
+                    })
+                });
                 results.push(EntryResult {
                     entry: n,
                     verdict: Verdict::Affected,
@@ -1014,6 +1177,8 @@ impl<'g, G: GraphView> Engine<'g, G> {
                     &mut parent,
                     &mut q,
                     |_| false,
+                    own_tests,
+                    &[],
                 );
                 for &n in &q {
                     let n = NodeId(n);
@@ -1071,7 +1236,7 @@ impl<'g, G: GraphView> Engine<'g, G> {
             policy: opts.policy,
             entry_count: entries.len(),
             entries: results,
-            seed_count: seeds.len() + deferred.len(),
+            seed_count: seeds.len() + deferred.len() + test_seeds.len(),
             reached_count,
             unmatched,
         };
@@ -1655,3 +1820,59 @@ fn levenshtein(a: &str, b: &str) -> usize {
 }
 
 const _: () = assert!(std::mem::size_of::<EdgeAttr>() == 2);
+
+#[cfg(test)]
+mod tests {
+    use super::Engine;
+    use crate::view::GraphView;
+
+    #[test]
+    fn own_files_membership_keeps_a_removed_directory_and_skips_nested_packages() {
+        let mut b = crate::MemGraph::builder();
+        b.package("root", None, "");
+        b.package("web", None, "apps/web");
+        b.package("nested", None, "apps/web/nested");
+        let web = b.file("apps/web/#members:apps/web/** (own files)");
+        b.membership(web, "apps/web", "**");
+        let own = b.file("#members:** (own files)");
+        b.membership(own, "", "**");
+        // The composed graph renders the hub without the leading `#`.
+        let rendered = b.file("members:** (own files)");
+        b.membership(rendered, "", "**");
+        let plain = b.file("#members:**");
+        b.membership(plain, "", "**");
+        let g = b.build().expect("graph");
+        let engine = Engine::new(&g);
+        let hits = |path: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            engine.match_memberships(path, &mut |n, _, _| {
+                out.push(GraphView::path(&g, n).to_owned());
+            });
+            out.sort();
+            out
+        };
+        // The directory is gone from the walk; the recursive matcher still covers it.
+        assert_eq!(
+            hits("scripts/only.js"),
+            [
+                "#members:**",
+                "#members:** (own files)",
+                "members:** (own files)"
+            ]
+        );
+        // A nested workspace package is not an own file. A plain `**` still matches.
+        assert_eq!(
+            hits("apps/web/src/index.ts"),
+            ["#members:**", "apps/web/#members:apps/web/** (own files)"]
+        );
+        assert_eq!(hits("apps/web/nested/index.ts"), ["#members:**"]);
+        assert_eq!(
+            hits("apps-web/x.js"),
+            [
+                "#members:**",
+                "#members:** (own files)",
+                "members:** (own files)"
+            ]
+        );
+    }
+}

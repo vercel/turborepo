@@ -59,7 +59,7 @@ use serde::Serialize;
 
 pub use crate::spec::{Command, TaskRef};
 use crate::{
-    registry::{CommandReport, Recognition, RecognizeCx, registry},
+    registry::{Budget, CommandReport, Recognition, RecognizeCx, registry},
     sources::{Contribution, Package, SourceCx, Workspace},
     spec::{TaskId, TaskSpec},
 };
@@ -113,7 +113,7 @@ pub struct Task {
     /// Filesystem observations made while recognizing this task's commands
     /// (config discovery probes, config reads), recorded through the shared
     /// `DirCache` when the caller runs inside
-    /// [`turborepo_trace_frameworks::fsx::with_fs`] with a recording cache.
+    /// [`turborepo_trace_core::fsx::with_fs`] with a recording cache.
     /// Observations of task *discovery* (reading `package.json`, `turbo.json`)
     /// go to the caller's recording frame instead, since they are shared by
     /// every task of the package.
@@ -190,7 +190,7 @@ impl TaskSet {
                     .iter()
                     .any(|o| o.links_producer() && o.covers(file))
                     || {
-                        let pkg = turborepo_trace_frameworks::fsx::join(&self.root, &t.package);
+                        let pkg = turborepo_trace_core::fsx::join(&self.root, &t.package);
                         t.spec
                             .output_packages
                             .iter()
@@ -199,6 +199,20 @@ impl TaskSet {
             })
             .collect()
     }
+}
+
+/// The task sources and recognizers this build compiles in, by id and in
+/// registration order (`sources::sources()`, then the registry).
+///
+/// It is part of a graph's identity (`turborepo_trace_store::build::build_id`):
+/// a build without a feature-gated group, such as `python`, records fewer tasks
+/// in the same tree, so the two builds must not reuse each other's graph.
+pub fn support_key() -> String {
+    let sources = sources::sources().iter().map(|s| s.id());
+    let recognizers = registry::registry().recognizers();
+    let mut ids: Vec<&'static str> = sources.collect();
+    ids.extend(recognizers.iter().map(|r| r.id()));
+    ids.join(",")
 }
 
 /// Discovers and analyzes every task of `ws`, with dependencies resolved.
@@ -307,6 +321,12 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 for line in &d.lines {
                     lines.push(line.clone());
                     let parsed = shell::parse(line, &d.cwd, &env);
+                    if parsed.expansion_budget_exhausted {
+                        // Expansions past the budget stay dynamic, so a later path
+                        // can disappear even outside this package. Cover the
+                        // repository rather than only the package.
+                        spec.membership(ws.root.clone(), "**", "shell expansion budget exhausted");
+                    }
                     if !parsed.uncertainties.is_empty() {
                         // Skipped constructs (`case`, `eval`, functions) may run anything.
                         spec.membership(pkg.dir.clone(), "**", "unsupported shell syntax");
@@ -323,17 +343,21 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                             env: &env,
                             task_name: Some(&name),
                             scripts: &scripts,
+                            depth: 0,
+                            budget: &Budget::default(),
                         };
                         let before = (spec.parts.len(), footprint(&spec));
                         let rep = reg.recognize(cmd, &rcx, &mut spec);
                         // A command is transparent when it has no file effect, when it only
                         // runs other tasks (`pnpm typegen`: their writes are theirs), or when
-                        // it is made of parts. Anything else (`node patch-dist.js`) may write
-                        // files the spec doesn't name.
-                        opaque |= spec.parts.len() == before.0
-                            && rep.recognition != Recognition::Ignored
+                        // it is fully recognized and made of parts (`tsc -b`). Adding parts
+                        // is not proof that a partial command has no other effects: an
+                        // inferred compiler wrapper (`acme-build` runs `tsc` and then patches
+                        // the emit) may rewrite what the parts wrote.
+                        let added_parts = spec.parts.len() > before.0;
+                        opaque |= rep.recognition != Recognition::Ignored
                             && (rep.recognition != Recognition::Full
-                                || footprint(&spec) != before.1);
+                                || (!added_parts && footprint(&spec) != before.1));
                         recs.push(rep.recognition);
                         commands.push(rep);
                     }
@@ -490,8 +514,8 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
     }
     let shared = {
         let (a, b) = (
-            turborepo_trace_frameworks::fsx::cache(),
-            turborepo_trace_frameworks::fsx::cache(),
+            turborepo_trace_core::fsx::cache(),
+            turborepo_trace_core::fsx::cache(),
         );
         std::sync::Arc::ptr_eq(&a, &b).then_some(a)
     };
@@ -523,7 +547,7 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                     *results[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
                 };
                 match &shared {
-                    Some(fs) => turborepo_trace_frameworks::fsx::with_fs(fs, run),
+                    Some(fs) => turborepo_trace_core::fsx::with_fs(fs, run),
                     None => run(),
                 }
             });

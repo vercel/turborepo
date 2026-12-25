@@ -3,7 +3,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use super::{ChildCommand, ChildHandle};
+use super::{ChildCommand, ChildHandle, handle::StopTarget};
 
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub enum ChildExit {
@@ -55,188 +55,37 @@ impl ShutdownStyle {
     pub(super) async fn process(
         &self,
         child: &mut ChildHandle,
-        command_rx: &mut mpsc::Receiver<ChildCommand>,
+        command_rx: &mut mpsc::UnboundedReceiver<ChildCommand>,
     ) -> ChildExit {
         match self {
-            #[allow(unused)]
             ShutdownStyle::Graceful(timeout) => {
-                // try ro run the command for the given timeout
-                #[cfg(unix)]
-                {
-                    let Some(pid) = child.pid() else {
-                        return ChildExit::Interrupted;
-                    };
+                child.interrupt_process_scope();
+                debug!("waiting for child {:?}", child.pid());
 
-                    let pid = pid as libc::pid_t;
-                    child.send_graceful_interrupt(pid);
-                    debug!("waiting for child {}", pid);
+                let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+                let mut command_rx_open = true;
 
-                    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
-                    let mut command_rx_open = true;
-
-                    let exit = loop {
-                        match deadline {
-                            Some(deadline) => {
-                                tokio::select! {
-                                    result = child.wait() => {
-                                        break match result {
-                                            Ok(_exit_code) => ChildExit::Interrupted,
-                                            Err(_) => ChildExit::Failed,
-                                        };
-                                    }
-                                    command = command_rx.recv(), if command_rx_open => {
-                                        match command {
-                                            Some(ChildCommand::Kill) => {
-                                                debug!("graceful shutdown interrupted, killing child");
-                                                break match child.kill().await {
-                                                    Ok(_) => ChildExit::Killed,
-                                                    Err(_) => ChildExit::Failed,
-                                                };
-                                            }
-                                            Some(ChildCommand::Shutdown(_)) => {}
-                                            None => command_rx_open = false,
-                                        }
-                                    }
-                                    _ = tokio::time::sleep_until(deadline) => {
-                                        debug!("graceful shutdown timed out, killing child");
-                                        break match child.kill().await {
-                                            Ok(_) => ChildExit::Killed,
-                                            Err(_) => ChildExit::Failed,
-                                        };
-                                    }
-                                }
-                            }
-                            None => {
-                                tokio::select! {
-                                    result = child.wait() => {
-                                        break match result {
-                                            Ok(_exit_code) => ChildExit::Interrupted,
-                                            Err(_) => ChildExit::Failed,
-                                        };
-                                    }
-                                    command = command_rx.recv(), if command_rx_open => {
-                                        match command {
-                                            Some(ChildCommand::Kill) => {
-                                                debug!("graceful shutdown interrupted, killing child");
-                                                break match child.kill().await {
-                                                    Ok(_) => ChildExit::Killed,
-                                                    Err(_) => ChildExit::Failed,
-                                                };
-                                            }
-                                            Some(ChildCommand::Shutdown(_)) => {}
-                                            None => command_rx_open = false,
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    };
-
-                    if exit == ChildExit::Interrupted {
-                        if child.send_interrupt_to_remaining_descendants() {
-                            let descendant_exit = child
-                                .wait_for_remaining_descendants_exit(
-                                    deadline,
-                                    command_rx,
-                                    &mut command_rx_open,
-                                )
-                                .await;
-
-                            if descendant_exit != ChildExit::Interrupted {
-                                return descendant_exit;
-                            }
-                        }
-
-                        child
-                            .wait_for_process_group_exit(
-                                pid,
-                                deadline,
-                                command_rx,
-                                &mut command_rx_open,
-                            )
-                            .await
-                    } else {
-                        exit
+                let exit = loop {
+                    if let Some(exit) = child
+                        .next_stop(
+                            StopTarget::Child,
+                            command_rx,
+                            &mut command_rx_open,
+                            deadline,
+                        )
+                        .await
+                    {
+                        break exit;
                     }
-                }
+                };
 
-                #[cfg(windows)]
-                {
-                    // For ConPTY children, write a Ctrl-C keystroke to the
-                    // pseudoconsole input so the attached process tree gets a
-                    // CTRL_C_EVENT. Children sharing turbo's real console
-                    // receive console Ctrl-C events directly instead, so
-                    // graceful shutdown waits for that external event when no
-                    // timeout is provided.
-                    child.send_graceful_interrupt();
-                    let deadline = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
-                    let mut command_rx_open = true;
-
-                    let exit = loop {
-                        match deadline {
-                            Some(deadline) => {
-                                tokio::select! {
-                                    result = child.wait() => {
-                                        break match result {
-                                            Ok(_exit_code) => ChildExit::Interrupted,
-                                            Err(_) => ChildExit::Failed,
-                                        };
-                                    }
-                                    command = command_rx.recv(), if command_rx_open => {
-                                        match command {
-                                            Some(ChildCommand::Kill) => {
-                                                debug!("graceful shutdown interrupted, killing child");
-                                                break match child.kill().await {
-                                                    Ok(_) => ChildExit::Killed,
-                                                    Err(_) => ChildExit::Failed,
-                                                };
-                                            }
-                                            Some(ChildCommand::Shutdown(_)) => {}
-                                            None => command_rx_open = false,
-                                        }
-                                    }
-                                    _ = tokio::time::sleep_until(deadline) => {
-                                        debug!("graceful shutdown timed out, killing child");
-                                        break match child.kill().await {
-                                            Ok(_) => ChildExit::Killed,
-                                            Err(_) => ChildExit::Failed,
-                                        };
-                                    }
-                                }
-                            }
-                            None => {
-                                tokio::select! {
-                                    result = child.wait() => {
-                                        break match result {
-                                            Ok(_exit_code) => ChildExit::Interrupted,
-                                            Err(_) => ChildExit::Failed,
-                                        };
-                                    }
-                                    command = command_rx.recv(), if command_rx_open => {
-                                        match command {
-                                            Some(ChildCommand::Kill) => {
-                                                debug!("graceful shutdown interrupted, killing child");
-                                                break match child.kill().await {
-                                                    Ok(_) => ChildExit::Killed,
-                                                    Err(_) => ChildExit::Failed,
-                                                };
-                                            }
-                                            Some(ChildCommand::Shutdown(_)) => {}
-                                            None => command_rx_open = false,
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    };
-
-                    if exit == ChildExit::Interrupted {
-                        child
-                            .wait_for_job_exit(deadline, command_rx, &mut command_rx_open)
-                            .await
-                    } else {
-                        exit
-                    }
+                if exit == ChildExit::Interrupted {
+                    child.interrupt_scope_survivors();
+                    child
+                        .wait_for_process_scope_exit(deadline, command_rx, &mut command_rx_open)
+                        .await
+                } else {
+                    exit
                 }
             }
             ShutdownStyle::Kill => match child.kill().await {

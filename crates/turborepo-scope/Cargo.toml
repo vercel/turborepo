@@ -4,6 +4,9 @@ version = "0.1.0"
 edition.workspace = true
 license = "MIT"
 
+[package.metadata]
+concept = "Package selection: resolve `--filter` and `--affected` to a set of packages."
+
 [lints]
 workspace = true
 
@@ -27,3 +30,4 @@ tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 turborepo-errors = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }

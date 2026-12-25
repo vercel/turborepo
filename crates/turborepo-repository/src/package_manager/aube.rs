@@ -5,7 +5,7 @@
 //! Turborepo keeps aube's CLI identity while delegating lockfile operations to
 //! the concrete lockfile format present in the repository.
 
-use turbopath::AbsoluteSystemPath;
+use turbopath::{AbsoluteSystemPath, MAX_METADATA_FILE_BYTES};
 
 use crate::package_manager::{PackageManager, bun, pnpm, yarn, yarn::YarnDetector};
 
@@ -20,7 +20,7 @@ pub fn underlying_lockfile_manager(repo_root: &AbsoluteSystemPath) -> PackageMan
     if repo_root.join_component(LOCKFILE).exists() {
         repo_root
             .join_component(LOCKFILE)
-            .read()
+            .read_bounded(MAX_METADATA_FILE_BYTES)
             .map(|contents| pnpm::detect_from_lockfile_contents(&contents))
             .unwrap_or(PackageManager::Pnpm9)
     } else if repo_root.join_component(pnpm::LOCKFILE).exists() {

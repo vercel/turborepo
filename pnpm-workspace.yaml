@@ -17,6 +17,38 @@ minimumReleaseAgeExclude:
   # Eve security and correctness releases must be adoptable immediately.
   - eve
 
+catalog:
+  "@arethetypeswrong/cli": "0.18.2"
+  "@eslint/core": "1.1.0"
+  "@inquirer/prompts": "7.10.1"
+  "@jest/globals": "30.3.0"
+  "@types/fs-extra": "9.0.13"
+  "@types/gradient-string": "1.1.2"
+  "@types/js-yaml": "4.0.5"
+  "@types/node": "20.11.30"
+  "@types/semver": "7.5.8"
+  brace-expansion: "5.0.12"
+  commander: "11.1.0"
+  esbuild: "0.28.1"
+  eslint: "10.2.0"
+  execa: "5.1.1"
+  fast-glob: "3.2.12"
+  fs-extra: "11.1.1"
+  gradient-string: "2.0.1"
+  jest: "30.3.0"
+  js-yaml: "4.3.2"
+  json5: "2.2.3"
+  jsonc-parser: "3.3.1"
+  ora: "4.1.1"
+  picocolors: "1.0.1"
+  semver: "7.7.3"
+  tar: "7.5.18"
+  typescript: "npm:@typescript/typescript6@^6.0.2"
+  typescript-7: "npm:typescript@7.1.2"
+  tsdown: "0.12.0"
+  tsx: "4.22.4"
+  update-check: "1.5.4"
+
 allowBuilds:
   "@google/genai": true
   "@swc/core": true
@@ -31,5 +63,7 @@ allowBuilds:
   unrs-resolver: false
 
 overrides:
+  cross-spawn: 7.1.2
   esbuild: 0.28.1
   handlebars: 4.7.10
+  ws: 8.23.0

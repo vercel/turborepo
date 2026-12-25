@@ -224,7 +224,7 @@ export interface LockfilePackages {
   errors: Array<LockfileError>;
   /** Absolute path to the lockfile used for resolution. */
   lockfilePath: string;
-  /** Lockfile family, such as `npm`, `pnpm`, `yarn`, or `bun`. */
+  /** Lockfile family, such as `npm`, `pnpm`, `yarn`, `bun`, or `vlt`. */
   lockfileFormat: string;
   /**
    * Package-manager-specific lockfile format version, when parsing

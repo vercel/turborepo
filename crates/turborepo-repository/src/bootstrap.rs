@@ -1,22 +1,29 @@
 //! Shared, construction-scoped repository observation and contributor planning.
 //!
-//! Root recognition reads each enabled native adapter once; membership uses its
-//! lazy scope inventory, never full discovery. Optional JavaScript metadata is
-//! owned once by the root observation, not cloned into native contributor
-//! plans. Plans are immutable snapshots, not filesystem caches. Rebuild
-//! explicitly at process/config boundaries (notably shim -> CLI), and after
-//! graph-defining changes in watch mode; do not re-probe between root loading
-//! and graph building.
+//! The built-in ecosystems are declared once, in [`ecosystem_descriptors`], and
+//! a [`Registry`] is that list filtered down to the ones this invocation
+//! enables. Root recognition reads each enabled native adapter once; membership
+//! uses its lazy scope inventory, never full discovery. Optional JavaScript
+//! metadata is owned once by the root observation, not cloned into native
+//! contributor plans. Plans are immutable snapshots, not filesystem caches.
+//! Rebuild explicitly at process/config boundaries (notably shim -> CLI), and
+//! after graph-defining changes in watch mode; do not re-probe between root
+//! loading and graph building.
 
 pub mod javascript;
 
 use std::sync::{Arc, OnceLock};
 
 use serde_json::{Map, Value};
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 
-use crate::toolchain::{
-    self, DiscoveredPackageScopes, DiscoveredScopeKind, RepositoryContributor, ToolchainId,
+use crate::{
+    bootstrap::javascript::ResolvedJavaScript,
+    repo_files::RepoFiles,
+    toolchain::{
+        self, DiscoveredPackageScopes, DiscoveredScopeKind, ProbeEnv, RepositoryContributor,
+        ToolchainId,
+    },
 };
 
 /// A bootstrap failure, retaining the native diagnostic and its source.
@@ -44,15 +51,17 @@ impl BootstrapError {
 }
 
 /// Graph-construction options understood by contributor factories.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ContributorOptions {
     pub resolve_external_dependencies: bool,
+    pub probe_env: ProbeEnv,
 }
 
 impl Default for ContributorOptions {
     fn default() -> Self {
         Self {
             resolve_external_dependencies: true,
+            probe_env: ProbeEnv::default(),
         }
     }
 }
@@ -75,6 +84,10 @@ pub trait ToolchainBootstrap: Send + Sync {
         _dir: &AbsoluteSystemPath,
         _options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
+        None
+    }
+
+    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
         None
     }
 }
@@ -181,6 +194,7 @@ pub enum RootObservationError {
 pub struct RepositoryBootstrap {
     registry: Registry,
     config_path: Option<AbsoluteSystemPathBuf>,
+    repo_files: RepoFiles,
 }
 
 impl RepositoryBootstrap {
@@ -188,11 +202,18 @@ impl RepositoryBootstrap {
         Self {
             registry,
             config_path: None,
+            repo_files: RepoFiles::new(),
         }
     }
 
     pub fn with_config_path(mut self, path: AbsoluteSystemPathBuf) -> Self {
         self.config_path = Some(path);
+        self
+    }
+
+    /// Share the calling invocation's parsed repository files.
+    pub fn with_repo_files(mut self, repo_files: RepoFiles) -> Self {
+        self.repo_files = repo_files;
         self
     }
 
@@ -202,8 +223,8 @@ impl RepositoryBootstrap {
         &self,
         root: &AbsoluteSystemPath,
     ) -> Result<RootObservation, RootObservationError> {
-        let (javascript, missing_javascript) = match javascript::JavaScriptBootstrap::observe(root)
-        {
+        let observed = javascript::JavaScriptBootstrap::observe(root, &self.repo_files);
+        let (javascript, missing_javascript) = match observed {
             Ok(workspace) => (Some(workspace), None),
             Err(crate::package_json::Error::Io(io))
                 if io.kind() == std::io::ErrorKind::NotFound =>
@@ -262,6 +283,16 @@ impl RootObservation {
         }
         Ok(false)
     }
+    /// The root manifest `into_graph_parts` passes to graph construction:
+    /// present unless a native workspace makes incidental JavaScript metadata
+    /// non-participating.
+    pub fn root_package_json(&self) -> Option<&crate::package_json::PackageJson> {
+        let has_native_workspace = !self.plan.native_workspaces.is_empty();
+        self.javascript
+            .as_ref()
+            .filter(|workspace| !has_native_workspace || workspace.participates_in_graph())
+            .map(javascript::JavaScriptWorkspace::package_json)
+    }
     pub fn into_javascript(self) -> Option<javascript::JavaScriptRoot> {
         self.javascript
             .map(javascript::JavaScriptWorkspace::into_root)
@@ -274,6 +305,23 @@ impl RootObservation {
         (Option<crate::package_json::PackageJson>, ContributorPlan),
         crate::package_json::Error,
     > {
+        self.into_graph_parts_with_javascript()
+            .map(|(javascript, _, plan)| (javascript, plan))
+    }
+
+    /// Like [`Self::into_graph_parts`], retaining the JavaScript resolution
+    /// already performed for this root so graph construction passes it on
+    /// instead of resolving again.
+    pub fn into_graph_parts_with_javascript(
+        self,
+    ) -> Result<
+        (
+            Option<crate::package_json::PackageJson>,
+            Option<ResolvedJavaScript>,
+            ContributorPlan,
+        ),
+        crate::package_json::Error,
+    > {
         if self.plan.native_workspaces.is_empty()
             && let Some(error) = self.missing_javascript
         {
@@ -284,12 +332,17 @@ impl RootObservation {
         // JavaScript graph participant (and require a JS package manager) for an
         // otherwise native-only root.
         let has_native_workspace = !self.plan.native_workspaces.is_empty();
-        Ok((
-            self.javascript
-                .filter(|workspace| !has_native_workspace || workspace.participates_in_graph())
-                .map(|workspace| workspace.into_root().package_json),
-            self.plan,
-        ))
+        let workspace = self
+            .javascript
+            .filter(|workspace| !has_native_workspace || workspace.participates_in_graph());
+        let (package_json, resolved) = match workspace {
+            Some(workspace) => {
+                let (root, resolved) = workspace.into_root_and_resolution();
+                (Some(root.package_json), resolved)
+            }
+            None => (None, None),
+        };
+        Ok((package_json, resolved, self.plan))
     }
 }
 
@@ -336,66 +389,103 @@ impl ContributorPlan {
             .iter()
             .filter_map(|workspace| {
                 self.registry
-                    .contributor(&workspace.id(), &self.root, options)
+                    .contributor(&workspace.id(), &self.root, options.clone())
             })
+            .collect()
+    }
+    pub fn resolution_diffs(&self) -> Vec<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        self.native_workspaces
+            .iter()
+            .filter_map(|workspace| self.registry.resolution_diff(&workspace.id()))
             .collect()
     }
 }
 
-/// Enabled adapters, in deterministic registration order.
+/// Enabled ecosystems, in deterministic registration order.
 ///
-/// Disabled adapters are absent, so neither probing nor factory lookup reads
+/// Disabled ecosystems are absent, so neither probing nor factory lookup reads
 /// their manifests. Register another ecosystem with `with_adapter`; inference
 /// and graph construction need no additional toolchain switches.
 #[derive(Default, Clone)]
 pub struct Registry {
-    adapters: Vec<Arc<dyn ToolchainBootstrap>>,
+    descriptors: Vec<EcosystemDescriptor>,
 }
 
 impl Registry {
-    /// Enable the built-in native adapters identified by `enabled`.
+    /// Enable the built-in ecosystems identified by `enabled`.
     /// Unknown IDs are ignored; register their implementation with
     /// `with_adapter`. JavaScript is intentionally not a built-in bootstrap
     /// adapter.
     pub fn new(enabled: impl IntoIterator<Item = ToolchainId>) -> Self {
         let enabled = enabled.into_iter().collect::<Vec<_>>();
         Self {
-            adapters: native_adapters()
-                .into_iter()
-                .filter(|(_, adapter)| enabled.contains(&adapter.id()))
-                .map(|(_, adapter)| adapter)
+            descriptors: ecosystem_descriptors()
+                .iter()
+                .filter(|descriptor| enabled.contains(&descriptor.id))
+                .cloned()
                 .collect(),
         }
     }
 
-    /// Interpret the `futureFlags` object. Only boolean `true` enables an
-    /// adapter; flag names and factories are registered together in one place.
-    pub fn from_flags(flags: &Map<String, Value>) -> Self {
+    /// Interpret a `futureFlags` object, typed or already serialized. Only a
+    /// boolean `true` enables an ecosystem, and a value that does not serialize
+    /// to an object enables none; flag names live with the rest of each
+    /// ecosystem's declaration.
+    pub fn from_flags(flags: &impl serde::Serialize) -> Self {
+        let flags = serde_json::to_value(flags).ok();
+        let flags = flags.as_ref().and_then(Value::as_object);
         Self {
-            adapters: native_adapters()
-                .into_iter()
-                .filter(|(flag, _)| flags.get(*flag).and_then(Value::as_bool) == Some(true))
-                .map(|(_, adapter)| adapter)
+            descriptors: ecosystem_descriptors()
+                .iter()
+                .filter(|descriptor| flags.is_some_and(|flags| descriptor.enabled_by(flags)))
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Enable every built-in ecosystem whose root manifest `dir` holds.
+    pub fn from_root_manifests(dir: &AbsoluteSystemPath) -> Self {
+        Self {
+            descriptors: ecosystem_descriptors()
+                .iter()
+                .filter(|descriptor| descriptor.defines_root(dir))
+                .cloned()
                 .collect(),
         }
     }
 
     /// Enable an adapter, replacing an existing registration of the same ID.
+    /// A replaced built-in adapter keeps its declarations; a new ID is
+    /// registered without any.
     pub fn with_adapter(mut self, adapter: Arc<dyn ToolchainBootstrap>) -> Self {
-        if let Some(existing) = self
-            .adapters
+        let id = adapter.id();
+        match self
+            .descriptors
             .iter_mut()
-            .find(|existing| existing.id() == adapter.id())
+            .find(|existing| existing.id == id)
         {
-            *existing = adapter;
-        } else {
-            self.adapters.push(adapter);
+            Some(existing) => existing.adapter = adapter,
+            None => self.descriptors.push(EcosystemDescriptor {
+                id,
+                built_in: None,
+                adapter,
+            }),
         }
         self
     }
 
     pub fn enabled_ids(&self) -> impl Iterator<Item = ToolchainId> + '_ {
-        self.adapters.iter().map(|adapter| adapter.id())
+        self.descriptors.iter().map(EcosystemDescriptor::id)
+    }
+
+    pub fn is_enabled(&self, id: &ToolchainId) -> bool {
+        self.descriptors
+            .iter()
+            .any(|descriptor| descriptor.id == *id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.descriptors.is_empty()
     }
 
     /// Recognize all enabled native roots at `dir`, without member discovery.
@@ -403,9 +493,9 @@ impl Registry {
         &self,
         dir: &AbsoluteSystemPath,
     ) -> Result<Vec<BootstrapWorkspace>, BootstrapError> {
-        self.adapters
+        self.descriptors
             .iter()
-            .filter_map(|adapter| adapter.probe(dir).transpose())
+            .filter_map(|descriptor| descriptor.adapter.probe(dir).transpose())
             .collect()
     }
 
@@ -430,10 +520,21 @@ impl Registry {
         dir: &AbsoluteSystemPath,
         options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
-        self.adapters
+        self.descriptors
             .iter()
-            .find(|adapter| adapter.id() == *id)
-            .and_then(|adapter| adapter.contributor(dir, options))
+            .find(|descriptor| descriptor.id == *id)
+            .and_then(|descriptor| descriptor.adapter.contributor(dir, options))
+    }
+
+    /// Return the resolution-file comparator for an enabled adapter, if any.
+    pub fn resolution_diff(
+        &self,
+        id: &ToolchainId,
+    ) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        self.descriptors
+            .iter()
+            .find(|descriptor| descriptor.id == *id)
+            .and_then(|descriptor| descriptor.adapter.resolution_diff())
     }
 
     /// Synchronous inference convenience: recognize roots, then query
@@ -452,14 +553,115 @@ impl Registry {
     }
 }
 
-// The only built-in registration list. Factories and root parsing travel with
-// each adapter rather than being duplicated by inference and graph callers.
-fn native_adapters() -> [(&'static str, Arc<dyn ToolchainBootstrap>); 3] {
-    [
-        ("experimentalCargoWorkspaces", Arc::new(RustBootstrap)),
-        ("experimentalPythonWorkspaces", Arc::new(PythonBootstrap)),
-        ("experimentalGoWorkspaces", Arc::new(GoBootstrap)),
-    ]
+/// One ecosystem's declaration, written once for every caller that needs to
+/// name it.
+///
+/// A descriptor carries the `futureFlags` key that switches the ecosystem on,
+/// the root manifest that defines its workspace, the wording of its opt-in
+/// diagnostic, and the adapter that recognizes that root. Callers iterate
+/// declarations instead of matching toolchain ids, so a new ecosystem needs no
+/// edit here or in them.
+#[derive(Clone)]
+pub struct EcosystemDescriptor {
+    id: ToolchainId,
+    built_in: Option<BuiltIn>,
+    adapter: Arc<dyn ToolchainBootstrap>,
+}
+
+/// The declarative half of a built-in ecosystem.
+#[derive(Clone, Copy)]
+struct BuiltIn {
+    future_flag: &'static str,
+    root_manifest: &'static str,
+    /// How the root definition reads to a user, as in "a Cargo workspace".
+    root_description: &'static str,
+    /// The support the flag switches on, as in "Cargo package".
+    support_noun: &'static str,
+    /// What become packages once enabled, as in "Rust crates".
+    member_noun: &'static str,
+}
+
+impl EcosystemDescriptor {
+    pub fn id(&self) -> ToolchainId {
+        self.id.clone()
+    }
+
+    /// The `futureFlags` key that switches this ecosystem on, for a built-in
+    /// descriptor.
+    pub fn future_flag(&self) -> Option<&'static str> {
+        self.built_in.map(|built_in| built_in.future_flag)
+    }
+
+    /// Whether `dir` holds this ecosystem's root manifest. Recognition itself
+    /// stays the adapter's job; this answers only what the declarations say.
+    pub fn defines_root(&self, dir: &AbsoluteSystemPath) -> bool {
+        self.built_in
+            .is_some_and(|built_in| dir.join_component(built_in.root_manifest).exists())
+    }
+
+    /// The diagnostic for a filter that names a package this ecosystem would
+    /// provide, when the repository defines its root but has not enabled it.
+    /// `None` for an adapter registered without declarations.
+    pub fn disabled_package_help(&self) -> Option<String> {
+        let built_in = self.built_in?;
+        Some(format!(
+            "This repository contains {}, but {} support is not enabled. {} become packages when \
+             `futureFlags.{}` is set in the root turbo.json.",
+            built_in.root_description,
+            built_in.support_noun,
+            built_in.member_noun,
+            built_in.future_flag,
+        ))
+    }
+
+    fn enabled_by(&self, flags: &Map<String, Value>) -> bool {
+        self.built_in.is_some_and(|built_in| {
+            flags.get(built_in.future_flag).and_then(Value::as_bool) == Some(true)
+        })
+    }
+}
+
+/// Every built-in native ecosystem, in registration order. JavaScript is not
+/// listed: it has no bootstrap adapter and is always enabled.
+pub fn ecosystem_descriptors() -> &'static [EcosystemDescriptor] {
+    static DESCRIPTORS: OnceLock<Vec<EcosystemDescriptor>> = OnceLock::new();
+    DESCRIPTORS.get_or_init(|| {
+        vec![
+            EcosystemDescriptor {
+                id: ToolchainId::RUST,
+                built_in: Some(BuiltIn {
+                    future_flag: "experimentalCargoWorkspaces",
+                    root_manifest: crate::cargo::CARGO_TOML,
+                    root_description: "a Cargo workspace",
+                    support_noun: "Cargo package",
+                    member_noun: "Rust crates",
+                }),
+                adapter: Arc::new(RustBootstrap),
+            },
+            EcosystemDescriptor {
+                id: ToolchainId::PYTHON,
+                built_in: Some(BuiltIn {
+                    future_flag: "experimentalPythonWorkspaces",
+                    root_manifest: crate::uv::PYPROJECT_TOML,
+                    root_description: "a pyproject.toml",
+                    support_noun: "Python package",
+                    member_noun: "uv workspace members",
+                }),
+                adapter: Arc::new(PythonBootstrap),
+            },
+            EcosystemDescriptor {
+                id: ToolchainId::GO,
+                built_in: Some(BuiltIn {
+                    future_flag: "experimentalGoWorkspaces",
+                    root_manifest: crate::go::GO_WORK,
+                    root_description: "a go.work file",
+                    support_noun: "Go workspace",
+                    member_noun: "Go modules",
+                }),
+                adapter: Arc::new(GoBootstrap),
+            },
+        ]
+    })
 }
 
 struct RustBootstrap;
@@ -476,7 +678,7 @@ impl ToolchainBootstrap for RustBootstrap {
         let path = dir.join_component(crate::cargo::CARGO_TOML);
         let error = |source| BootstrapError::new(self.id(), path.clone(), source);
         let Some(contents) = path
-            .read_existing_to_string()
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
             .map_err(|source| error(crate::cargo::Error::WorkspaceFileRead(source)))?
         else {
             return Ok(None);
@@ -503,11 +705,15 @@ impl ToolchainBootstrap for RustBootstrap {
         dir: &AbsoluteSystemPath,
         options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(if options.resolve_external_dependencies {
-            crate::cargo::CargoContributor::new(dir.to_owned())
-        } else {
-            crate::cargo::CargoContributor::new_without_external_dependencies(dir.to_owned())
-        })
+        Some(crate::cargo::CargoContributor::new_with_options(
+            dir.to_owned(),
+            options.resolve_external_dependencies,
+            options.probe_env,
+        ))
+    }
+
+    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        Some(Arc::new(crate::cargo::CargoResolutionDiff))
     }
 }
 
@@ -538,9 +744,16 @@ impl ToolchainBootstrap for PythonBootstrap {
     fn contributor(
         &self,
         dir: &AbsoluteSystemPath,
-        _options: ContributorOptions,
+        options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(crate::uv::UvContributor::new(dir.to_owned()))
+        Some(crate::uv::UvContributor::new_with_probe_env(
+            dir.to_owned(),
+            options.probe_env,
+        ))
+    }
+
+    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        Some(Arc::new(crate::uv::UvResolutionDiff))
     }
 }
 
@@ -556,16 +769,18 @@ impl ToolchainBootstrap for GoBootstrap {
         dir: &AbsoluteSystemPath,
     ) -> Result<Option<BootstrapWorkspace>, BootstrapError> {
         let path = dir.join_component(crate::go::GO_WORK);
-        let Some(contents) = path.read_existing_to_string().map_err(|source| {
-            BootstrapError::new(
-                self.id(),
-                path.clone(),
-                crate::go::Error::ManifestRead {
-                    path: path.to_string(),
-                    source,
-                },
-            )
-        })?
+        let Some(contents) = path
+            .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| {
+                BootstrapError::new(
+                    self.id(),
+                    path.clone(),
+                    crate::go::Error::ManifestRead {
+                        path: path.to_string(),
+                        source,
+                    },
+                )
+            })?
         else {
             return Ok(None);
         };
@@ -583,9 +798,12 @@ impl ToolchainBootstrap for GoBootstrap {
     fn contributor(
         &self,
         dir: &AbsoluteSystemPath,
-        _options: ContributorOptions,
+        options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(crate::go::GoContributor::new(dir.to_owned()))
+        Some(crate::go::GoContributor::new_with_probe_env(
+            dir.to_owned(),
+            options.probe_env,
+        ))
     }
 }
 
@@ -863,7 +1081,7 @@ mod tests {
             ]
             .into_iter()
             .map(|flag| (flag.to_string(), value.clone()))
-            .collect();
+            .collect::<Map<String, Value>>();
             let registry = Registry::from_flags(&flags);
             assert_eq!(registry.enabled_ids().count(), 0);
             assert!(registry.probe(&root).unwrap().is_empty());
@@ -876,7 +1094,7 @@ mod tests {
         ] {
             let flags = [(flag.to_string(), Value::Bool(true))]
                 .into_iter()
-                .collect();
+                .collect::<Map<String, Value>>();
             let registry = Registry::from_flags(&flags);
             assert_eq!(
                 registry.enabled_ids().collect::<Vec<_>>(),
@@ -916,6 +1134,74 @@ mod tests {
                 .unwrap()
                 .iter()
                 .map(BootstrapWorkspace::id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+    }
+
+    /// The opt-in diagnostics are user-facing copy, so moving them into the
+    /// declarations must not reword them.
+    #[test]
+    fn descriptor_help_keeps_its_wording() {
+        for (id, help) in [
+            (
+                ToolchainId::RUST,
+                "This repository contains a Cargo workspace, but Cargo package support is not \
+                 enabled. Rust crates become packages when \
+                 `futureFlags.experimentalCargoWorkspaces` is set in the root turbo.json.",
+            ),
+            (
+                ToolchainId::PYTHON,
+                "This repository contains a pyproject.toml, but Python package support is not \
+                 enabled. uv workspace members become packages when \
+                 `futureFlags.experimentalPythonWorkspaces` is set in the root turbo.json.",
+            ),
+            (
+                ToolchainId::GO,
+                "This repository contains a go.work file, but Go workspace support is not \
+                 enabled. Go modules become packages when `futureFlags.experimentalGoWorkspaces` \
+                 is set in the root turbo.json.",
+            ),
+        ] {
+            let descriptor = ecosystem_descriptors()
+                .iter()
+                .find(|descriptor| descriptor.id() == id)
+                .unwrap();
+            assert_eq!(descriptor.disabled_package_help().as_deref(), Some(help));
+        }
+    }
+
+    /// A caller without configuration reads the same declarations: each root
+    /// manifest enables its own ecosystem, and nothing else.
+    #[test]
+    fn root_manifests_enable_exactly_their_ecosystem() {
+        for descriptor in ecosystem_descriptors() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+            fixture(&root, &descriptor.id());
+            assert_eq!(
+                Registry::from_root_manifests(&root)
+                    .enabled_ids()
+                    .collect::<Vec<_>>(),
+                [descriptor.id()],
+                "{} root",
+                descriptor.id()
+            );
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        assert!(Registry::from_root_manifests(&root).is_empty());
+        let ids = ecosystem_descriptors()
+            .iter()
+            .map(EcosystemDescriptor::id)
+            .collect::<Vec<_>>();
+        for id in &ids {
+            fixture(&root, id);
+        }
+        assert_eq!(
+            Registry::from_root_manifests(&root)
+                .enabled_ids()
                 .collect::<Vec<_>>(),
             ids
         );
@@ -1044,23 +1330,18 @@ mod tests {
         fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
             self.full_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async {
-                use crate::{
-                    package_json::PackageJson,
-                    toolchain::{DiscoveredPackage, DiscoveredPackages},
-                };
+                use crate::toolchain::{DiscoveredPackage, DiscoveredPackages};
                 let root = &self.inventory.root;
                 Ok(DiscoveredPackages::new(
                     vec![
                         DiscoveredPackage::package(
                             Some("member".into()),
-                            PackageJson::default(),
                             AbsoluteSystemPathBuf::from_unknown(root, "member/fourth.manifest"),
                         )
                         .with_native_relationships(Vec::new())
                         .with_native_tasks(Vec::new()),
                         DiscoveredPackage::aggregate(
                             "aggregate".into(),
-                            PackageJson::default(),
                             root.join_component("fourth.workspace"),
                         )
                         .with_native_relationships(Vec::new())

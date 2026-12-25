@@ -16,7 +16,8 @@ pub struct EscapeRules {
     pub unicode4: bool,
     /// `\UHHHHHHHH` (Python, C).
     pub unicode8: bool,
-    /// `\u{H...}` (JS, Rust).
+    /// `\u{H...}` (JS, Rust). Rust also allows `_` separators and counts hex
+    /// digits, not the raw bytes between the braces ([`EscapeRules::RUST`]).
     pub unicode_braced: bool,
     /// `\b \f \v` (JS, Python, C).
     pub control: bool,
@@ -153,12 +154,15 @@ pub fn decode<'a>(raw: &'a [u8], rules: EscapeRules) -> Result<Cow<'a, str>, Dec
                 let close = memchr::memchr(b'}', &raw[i..])
                     .map(|n| i + n)
                     .ok_or(DecodeError::BadEscape(esc_at))?;
-                let digits = &raw[i + 1..close];
-                if digits.is_empty() || digits.len() > 6 {
-                    return Err(DecodeError::BadEscape(esc_at));
+                let body = &raw[i + 1..close];
+                let v = if rules == EscapeRules::RUST {
+                    rust_unicode_body(body)
+                } else if body.is_empty() || body.len() > 6 {
+                    None
+                } else {
+                    hex_digits(raw, i + 1, body.len())
                 }
-                let v =
-                    hex_digits(raw, i + 1, digits.len()).ok_or(DecodeError::BadEscape(esc_at))?;
+                .ok_or(DecodeError::BadEscape(esc_at))?;
                 i = close + 1;
                 out.push(char::from_u32(v).ok_or(DecodeError::BadEscape(esc_at))?);
             }
@@ -202,6 +206,89 @@ pub fn decode<'a>(raw: &'a [u8], rules: EscapeRules) -> Result<Cow<'a, str>, Dec
     Ok(Cow::Owned(out))
 }
 
+/// Decodes a Go interpreted string (delimiters excluded) with Go's byte
+/// semantics.
+///
+/// `\xHH` and `\ooo` append bytes. `\uHHHH` and `\UHHHHHHHH` append the UTF-8
+/// encoding of that code point. The assembled bytes are validated once: a
+/// sequence that is not UTF-8 is [`DecodeError::InvalidUtf8`], not a different
+/// Unicode string. Unknown escapes keep the backslash, matching lenient
+/// tracing of illegal source.
+pub fn decode_go(raw: &[u8]) -> Result<Cow<'_, str>, DecodeError> {
+    let Some(first) = memchr::memchr(b'\\', raw) else {
+        return decode_raw(raw);
+    };
+    let mut bytes = Vec::with_capacity(raw.len());
+    bytes.extend_from_slice(&raw[..first]);
+    let mut i = first;
+    while i < raw.len() {
+        if raw[i] != b'\\' {
+            let next = memchr::memchr(b'\\', &raw[i..]).map_or(raw.len(), |n| i + n);
+            bytes.extend_from_slice(&raw[i..next]);
+            i = next;
+            continue;
+        }
+        let esc_at = i;
+        let Some(&e) = raw.get(i + 1) else {
+            bytes.push(b'\\');
+            break;
+        };
+        i += 2;
+        match e {
+            b'a' => bytes.push(0x07),
+            b'b' => bytes.push(0x08),
+            b'f' => bytes.push(0x0c),
+            b'n' => bytes.push(b'\n'),
+            b'r' => bytes.push(b'\r'),
+            b't' => bytes.push(b'\t'),
+            b'v' => bytes.push(0x0b),
+            b'\\' => bytes.push(b'\\'),
+            b'\'' => bytes.push(b'\''),
+            b'"' => bytes.push(b'"'),
+            b'0'..=b'7' => {
+                let Some(rest) = raw.get(i..i + 2) else {
+                    return Err(DecodeError::BadEscape(esc_at));
+                };
+                if !rest.iter().all(|d| (b'0'..=b'7').contains(d)) {
+                    return Err(DecodeError::BadEscape(esc_at));
+                }
+                let v = (e - b'0') * 64 + (rest[0] - b'0') * 8 + (rest[1] - b'0');
+                bytes.push(v);
+                i += 2;
+            }
+            b'x' => {
+                let v = hex_digits(raw, i, 2).ok_or(DecodeError::BadEscape(esc_at))?;
+                i += 2;
+                bytes.push(u8::try_from(v).map_err(|_| DecodeError::BadEscape(esc_at))?);
+            }
+            b'u' => {
+                let v = hex_digits(raw, i, 4).ok_or(DecodeError::BadEscape(esc_at))?;
+                i += 4;
+                push_scalar(&mut bytes, v).map_err(|_| DecodeError::BadEscape(esc_at))?;
+            }
+            b'U' => {
+                let v = hex_digits(raw, i, 8).ok_or(DecodeError::BadEscape(esc_at))?;
+                i += 8;
+                push_scalar(&mut bytes, v).map_err(|_| DecodeError::BadEscape(esc_at))?;
+            }
+            _ => {
+                bytes.push(b'\\');
+                bytes.push(e);
+            }
+        }
+    }
+    String::from_utf8(bytes)
+        .map(Cow::Owned)
+        .map_err(|e| DecodeError::InvalidUtf8(e.utf8_error().valid_up_to()))
+}
+
+fn push_scalar(out: &mut Vec<u8>, v: u32) -> Result<(), ()> {
+    let c = char::from_u32(v).ok_or(())?;
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+    Ok(())
+}
+
 /// Validates raw string contents as UTF-8 without interpreting escapes. Always
 /// borrows.
 pub fn decode_raw(raw: &[u8]) -> Result<Cow<'_, str>, DecodeError> {
@@ -215,6 +302,28 @@ fn push_utf8(out: &mut String, bytes: &[u8], offset: usize) -> Result<(), Decode
         .map_err(|e| DecodeError::InvalidUtf8(offset + e.valid_up_to()))?;
     out.push_str(s);
     Ok(())
+}
+
+/// Rust `\u{...}`: 1 to 6 hex digits, underscores allowed after the first
+/// digit. Underscores do not count toward the six-digit limit.
+fn rust_unicode_body(body: &[u8]) -> Option<u32> {
+    if body.first().is_none_or(|b| !b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut digits = 0u32;
+    let mut v: u32 = 0;
+    for &b in body {
+        if b == b'_' {
+            continue;
+        }
+        let d = char::from(b).to_digit(16)?;
+        digits += 1;
+        if digits > 6 {
+            return None;
+        }
+        v = v.checked_mul(16)? + d;
+    }
+    (digits > 0).then_some(v)
 }
 
 /// Parses exactly `n` hex digits at `raw[at..]`.
@@ -311,6 +420,25 @@ mod tests {
     }
 
     #[test]
+    fn rust_unicode_escapes_skip_underscores_and_count_hex_digits() {
+        let rust = EscapeRules::RUST;
+        assert_eq!(decode(br"\u{7_3}", rust).unwrap(), "s");
+        assert_eq!(decode(br"\u{00_00_41}", rust).unwrap(), "A");
+        assert_eq!(decode(br"\u{1_F600}", rust).unwrap(), "😀");
+        assert_eq!(decode(br"\u{41_}", rust).unwrap(), "A");
+        assert_eq!(decode(br"\u{4__1}", rust).unwrap(), "A");
+        assert_eq!(decode(br"\u{_41}", rust), Err(DecodeError::BadEscape(0)));
+        assert_eq!(
+            decode(br"\u{00000041}", rust),
+            Err(DecodeError::BadEscape(0))
+        );
+        assert_eq!(decode(br"\u{110000}", rust), Err(DecodeError::BadEscape(0)));
+        // JS still rejects a separator. The digit count is the raw length.
+        assert_eq!(js(br"\u{4_1}"), Err(DecodeError::BadEscape(0)));
+        assert_eq!(js(br"\u{000041}").unwrap(), "A");
+    }
+
+    #[test]
     fn octal() {
         let py = EscapeRules::PYTHON;
         assert_eq!(decode(br"\101\0\12", py).unwrap(), "A\0\n");
@@ -349,5 +477,20 @@ mod tests {
                 let _ = decode(s, rules);
             }
         }
+    }
+
+    #[test]
+    fn go_hex_and_octal_are_bytes() {
+        // U+00E9 is the two bytes C3 A9, not two Unicode scalars.
+        assert_eq!(decode_go(br"\xc3\xa9.txt").unwrap(), "é.txt");
+        assert_eq!(decode_go(br"\303\251.txt").unwrap(), "é.txt");
+        assert_eq!(decode_go(br"\u00e9").unwrap(), "é");
+        // A single high byte is a legal Go string and not a Unicode path.
+        assert!(matches!(
+            decode_go(br"\xff"),
+            Err(DecodeError::InvalidUtf8(_))
+        ));
+        assert!(decode_go(br"\x4").is_err());
+        assert!(decode_go(br"\12").is_err());
     }
 }

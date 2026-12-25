@@ -80,6 +80,18 @@ export const PACKAGE_MANAGERS: Record<
       default: true
     }
   ],
+  vlt: [
+    {
+      name: "vlt",
+      template: "vlt",
+      command: "vlt",
+      installArgs: ["install"],
+      version: "latest",
+      executable: "vlx",
+      semver: ">=1.9.0",
+      default: true
+    }
+  ],
   nub: [
     {
       name: "nub",

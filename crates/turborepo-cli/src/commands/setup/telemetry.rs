@@ -6,13 +6,13 @@
 
 use std::time::Duration;
 
+use turborepo_style::ColorConfig;
 use turborepo_telemetry::events::{
     EventBuilder,
     command::CommandEventBuilder,
     generic::GenericEventBuilder,
     setup::{SetupDependencies, SetupFailure, SetupLock, SetupMode, SetupReady},
 };
-use turborepo_ui::ColorConfig;
 
 use super::{Error, LockMode, Mode, SetupRequest};
 
@@ -132,6 +132,11 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
         },
         Error::SourcePolicy(_) => SetupFailure::SourcePolicy,
         Error::Activation(error) => activation_failure(error),
+        Error::HostTools(error) => match error {
+            turborepo_setup::host_tools::Error::InvalidEnv
+            | turborepo_setup::host_tools::Error::UnknownTool { .. } => SetupFailure::Request,
+            _ => SetupFailure::Readiness,
+        },
         Error::Dependencies(error) => dependencies_failure(error),
         Error::Storage(_) | Error::Lock(_) => SetupFailure::LockInvalid,
         Error::Reconcile(_) => SetupFailure::Resolution,
@@ -147,7 +152,14 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
         | Error::Go(_)
         | Error::Bun(_)
         | Error::Artifact(_) => SetupFailure::Download,
-        Error::AdditionalToolDrift(_) => SetupFailure::LockStale,
+        Error::AdditionalToolDrift(_) | Error::CatalogOffline(_) => SetupFailure::LockStale,
+        Error::Catalog(error) => {
+            use turborepo_setup_catalog::Error as Catalog;
+            match error {
+                Catalog::Download { .. } | Catalog::Transport(_) => SetupFailure::Download,
+                _ => SetupFailure::Resolution,
+            }
+        }
         Error::Mirror(_) => SetupFailure::Request,
         Error::Native(error) => native_failure(error),
         Error::Ephemeral(error) => {
@@ -204,8 +216,8 @@ pub(super) fn record(
         // The standard root event, without argument tracking.
         let root = GenericEventBuilder::new();
         root.track_start();
-        root.track_platform(turborepo_shim::TurboState::platform_name());
-        root.track_version(turborepo_shim::TurboState::version());
+        root.track_platform(turborepo_build_info::TurboState::platform_name());
+        root.track_version(turborepo_build_info::TurboState::version());
         root.track_ai_agent(turborepo_ai_agents::get_agent());
         let event = CommandEventBuilder::new("setup").with_parent(&root);
         event.track_call();

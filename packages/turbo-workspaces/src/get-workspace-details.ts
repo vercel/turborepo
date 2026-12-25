@@ -1,6 +1,6 @@
 import { ConvertError } from "./errors";
 import { MANAGERS } from "./managers";
-import { directoryInfo } from "./utils";
+import { directoryInfo, getWorkspacePackageManager } from "./utils";
 import type { Project } from "./types";
 
 export async function getWorkspaceDetails({
@@ -18,6 +18,14 @@ export async function getWorkspaceDetails({
         type: "invalid_directory"
       }
     );
+  }
+
+  // A declaration in package.json settles the manager on its own. Without
+  // this, a lockfile left behind by another package manager would win simply
+  // because its handler runs first.
+  const declared = getWorkspacePackageManager({ workspaceRoot });
+  if (declared) {
+    return MANAGERS[declared].read({ workspaceRoot });
   }
 
   for (const { detect, read } of Object.values(MANAGERS)) {

@@ -1,0 +1,12 @@
+{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {},
+  "edges": {
+    "workspace~apps+docs tsconfig": "dev workspace:* workspace~packages+tsconfig",
+    "workspace~apps+docs ui": "prod workspace:* workspace~packages+ui",
+    "workspace~apps+web tsconfig": "dev workspace:* workspace~packages+tsconfig",
+    "workspace~apps+web ui": "prod workspace:* workspace~packages+ui",
+    "workspace~packages+ui tsconfig": "dev workspace:* workspace~packages+tsconfig"
+  }
+}

@@ -1,11 +1,10 @@
-use std::{io, time::Duration};
+use std::io;
 
-use globwalk::ValidatedGlob;
 use miette::Diagnostic;
 use thiserror::Error;
-use tonic::{Code, IntoRequest, Status};
+use tonic::{Code, Status};
 use tracing::info;
-use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, PathError};
+use turbopath::{AbsoluteSystemPathBuf, PathError};
 use turborepo_repository::{
     package_graph::{
         PackageName, RepositoryDiscoveryScope, RepositoryDiscoverySnapshot,
@@ -13,15 +12,14 @@ use turborepo_repository::{
     },
     toolchain::ToolchainId,
 };
-use turborepo_types::TaskInputs;
 
 use super::{
     Paths,
     connector::{DaemonConnector, DaemonConnectorError},
     endpoint::SocketOpenError,
-    proto::{DiscoverPackagesResponse, GetFileHashesResponse},
+    proto::DiscoverPackagesResponse,
 };
-use crate::proto::{self, PackageChangeEvent};
+use crate::proto;
 
 #[allow(clippy::result_large_err)]
 fn repository_discovery_from_proto(
@@ -116,50 +114,6 @@ impl<T> DaemonClient<T> {
         Ok(self.connect_settings)
     }
 
-    pub async fn get_changed_outputs(
-        &mut self,
-        hash: String,
-        output_globs: &[ValidatedGlob],
-    ) -> Result<Vec<String>, DaemonError> {
-        let output_globs = output_globs
-            .iter()
-            .map(|validated_glob| validated_glob.as_str().to_string())
-            .collect();
-        Ok(self
-            .client
-            .get_changed_outputs(proto::GetChangedOutputsRequest { hash, output_globs })
-            .await?
-            .into_inner()
-            .changed_output_globs)
-    }
-
-    pub async fn notify_outputs_written(
-        &mut self,
-        hash: String,
-        output_globs: &[ValidatedGlob],
-        output_exclusion_globs: &[ValidatedGlob],
-        time_saved: u64,
-    ) -> Result<(), DaemonError> {
-        let output_globs = output_globs
-            .iter()
-            .map(|validated_glob| validated_glob.as_str().to_string())
-            .collect();
-        let output_exclusion_globs = output_exclusion_globs
-            .iter()
-            .map(|validated_glob| validated_glob.as_str().to_string())
-            .collect();
-        self.client
-            .notify_outputs_written(proto::NotifyOutputsWrittenRequest {
-                hash,
-                output_globs,
-                output_exclusion_globs,
-                time_saved,
-            })
-            .await?;
-
-        Ok(())
-    }
-
     /// Get the status of the daemon.
     pub async fn status(&mut self) -> Result<proto::DaemonStatus, DaemonError> {
         self.client
@@ -168,15 +122,6 @@ impl<T> DaemonClient<T> {
             .into_inner()
             .daemon_status
             .ok_or(DaemonError::MalformedResponse)
-    }
-
-    pub async fn discover_packages(&mut self) -> Result<DiscoverPackagesResponse, DaemonError> {
-        let req = proto::DiscoverPackagesRequest {};
-        let mut req = req.into_request();
-        req.set_timeout(Duration::from_millis(30));
-        let response = self.client.discover_packages(req).await?.into_inner();
-
-        Ok(response)
     }
 
     pub async fn discover_packages_blocking(
@@ -196,34 +141,6 @@ impl<T> DaemonClient<T> {
     ) -> Result<RepositoryDiscoverySnapshot, DaemonError> {
         repository_discovery_from_proto(self.discover_packages_blocking().await?)
     }
-
-    pub async fn package_changes(
-        &mut self,
-    ) -> Result<tonic::codec::Streaming<PackageChangeEvent>, DaemonError> {
-        let response = self
-            .client
-            .package_changes(proto::PackageChangesRequest {})
-            .await?
-            .into_inner();
-        Ok(response)
-    }
-
-    pub async fn get_file_hashes(
-        &mut self,
-        package_path: &AnchoredSystemPath,
-        inputs: &TaskInputs,
-    ) -> Result<GetFileHashesResponse, DaemonError> {
-        let response = self
-            .client
-            .get_file_hashes(proto::GetFileHashesRequest {
-                package_path: package_path.to_string(),
-                input_globs: inputs.globs.to_vec(),
-                include_default: Some(inputs.default),
-            })
-            .await?
-            .into_inner();
-        Ok(response)
-    }
 }
 
 impl DaemonClient<DaemonConnector> {
@@ -236,20 +153,6 @@ impl DaemonClient<DaemonConnector> {
     pub fn paths(&self) -> &Paths {
         &self.connect_settings.paths
     }
-}
-
-#[cfg(test)]
-fn format_repo_relative_glob(glob: &str) -> String {
-    #[cfg(windows)]
-    let glob = {
-        let glob = if let Some(idx) = glob.find(':') {
-            &glob[..idx]
-        } else {
-            glob
-        };
-        glob.replace("\\", "/")
-    };
-    glob.replace(':', "\\:")
 }
 
 #[derive(Error, Debug, Diagnostic)]
@@ -323,24 +226,10 @@ impl From<Status> for DaemonError {
 
 #[cfg(test)]
 mod test {
-    use std::path::MAIN_SEPARATOR_STR;
-
     use crate::{
-        client::{format_repo_relative_glob, repository_discovery_from_proto},
+        client::repository_discovery_from_proto,
         proto::{DiscoverPackagesResponse, RepositoryScope, RepositoryWorkspaceRoot},
     };
-
-    #[test]
-    fn test_format_repo_relative_glob() {
-        let raw_glob = ["some", ".turbo", "turbo-foo:bar.log"].join(MAIN_SEPARATOR_STR);
-        #[cfg(windows)]
-        let expected = "some/.turbo/turbo-foo";
-        #[cfg(not(windows))]
-        let expected = "some/.turbo/turbo-foo\\:bar.log";
-
-        let result = format_repo_relative_glob(&raw_glob);
-        assert_eq!(result, expected);
-    }
 
     #[test]
     fn decodes_generic_repository_discovery() {

@@ -27,7 +27,7 @@ use crate::Engine;
 /// with `watchUsingTaskInputs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchTaskFilterResult {
-    /// Changed files that still exist on disk.
+    /// Changed files that still exist on disk, plus tracked deletions.
     pub existing_files: HashSet<AnchoredSystemPathBuf>,
     /// Tasks whose `inputs` directly match the changed files.
     pub directly_affected: HashSet<TaskId<'static>>,
@@ -60,20 +60,34 @@ pub fn resolve_watch_task_filter(
     }
 }
 
-/// Filters changed files to those that still exist on disk.
+/// Filters changed files to those that can still affect a task: paths that
+/// exist on disk, plus tracked deletions.
 ///
 /// Editor temp files (vim 4913, *~ backups, etc.) are created and deleted
-/// within the same watcher batch. The hash algorithm only sees files that
-/// exist, so input matching should too.
+/// within the same watcher batch. They are untracked and gone, so the hash
+/// algorithm never sees them and input matching should not either. A tracked
+/// input deleted from the working tree is different: its removal changes the
+/// task's inputs even though the path no longer exists, so a deletion-only
+/// batch still selects the tasks that included it.
 pub fn filter_existing_changed_files(
     repo_root: &AbsoluteSystemPath,
     changed_files: &HashSet<AnchoredSystemPathBuf>,
 ) -> HashSet<AnchoredSystemPathBuf> {
-    changed_files
+    let mut kept: HashSet<AnchoredSystemPathBuf> = changed_files
         .iter()
         .filter(|f| repo_root.resolve(f).exists())
         .cloned()
-        .collect()
+        .collect();
+    let missing: HashSet<AnchoredSystemPathBuf> =
+        changed_files.difference(&kept).cloned().collect();
+    if !missing.is_empty() {
+        kept.extend(
+            turborepo_scm::SCM::new(repo_root)
+                .tracked_or_deleted_changed_files(repo_root, &missing)
+                .unwrap_or_default(),
+        );
+    }
+    kept
 }
 
 /// Determines which tasks are directly affected by the given set of changed
@@ -95,10 +109,14 @@ pub fn filter_existing_changed_files(
 ///
 /// # Lockfile changes
 ///
-/// A package manager lockfile change selects the tasks of the packages whose
-/// resolved dependencies changed, as package-level affected detection does.
+/// A resolution file change selects the tasks of the packages whose resolved
+/// dependencies changed, as package-level affected detection does.
 /// When the change cannot be resolved (watch mode, missing history, parse
 /// failures) every task is selected.
+///
+/// A resolution fallback input (the root `package.json` of a workspace without
+/// a readable lockfile) is a global change: the global hash covers it, so every
+/// task hash moves with it and no lockfile path has to change.
 ///
 /// # Error handling
 ///
@@ -144,7 +162,7 @@ pub fn affected_task_ids(
 ///
 /// `lockfile_contents` describes the lockfile change for the compared range,
 /// typically from `ChangedFilesDetector::lockfile_contents`. It is only
-/// invoked when the package manager lockfile is among the changed files.
+/// invoked when a resolution file is among the changed files.
 pub fn affected_task_ids_with_managed_setup(
     engine: &Engine,
     pkg_dep_graph: &PackageGraph,
@@ -153,7 +171,9 @@ pub fn affected_task_ids_with_managed_setup(
     managed_setup: bool,
     lockfile_contents: impl FnOnce() -> LockfileContents,
 ) -> HashSet<TaskId<'static>> {
-    if is_global_change(&changed_files.files, global_deps, managed_setup) {
+    if is_global_change(&changed_files.files, global_deps, managed_setup)
+        || touches_resolution_fallback(&changed_files.files, pkg_dep_graph)
+    {
         return engine.task_ids().cloned().collect();
     }
     let root_dependency_changed =
@@ -175,7 +195,7 @@ pub fn affected_task_ids_with_managed_setup(
             }
         };
 
-    if package_manager_lockfile_changed(&changed_files.files, pkg_dep_graph) {
+    if resolution_file_changed(&changed_files.files, pkg_dep_graph) {
         match lockfile_changed_packages(pkg_dep_graph, lockfile_contents()) {
             Some(packages) => affected.extend(engine.task_ids_for_packages(&packages)),
             None => return engine.task_ids().cloned().collect(),
@@ -204,14 +224,26 @@ fn touches_root_internal_dependency(
     })
 }
 
-fn package_manager_lockfile_changed(
+/// Whether a changed file is a global hash input through the graph's
+/// conservative external-resolution fallback, which a workspace without a
+/// readable lockfile fires with its root manifest.
+fn touches_resolution_fallback(
     changed_files: &HashSet<AnchoredSystemPathBuf>,
     pkg_dep_graph: &PackageGraph,
 ) -> bool {
     pkg_dep_graph
-        .package_manager()
-        .map(|pm| pm.lockfile_name())
-        .is_some_and(|lockfile| changed_files.iter().any(|file| file.as_str() == lockfile))
+        .changed_external_resolution_fallback(changed_files)
+        .is_some()
+}
+
+fn resolution_file_changed(
+    changed_files: &HashSet<AnchoredSystemPathBuf>,
+    pkg_dep_graph: &PackageGraph,
+) -> bool {
+    pkg_dep_graph
+        .resolution_files()
+        .iter()
+        .any(|file| changed_files.contains(file.path()))
 }
 
 /// Returns `None` when every package must be treated as changed.
@@ -280,7 +312,7 @@ fn is_global_change(
         // A matcher compilation failure is conservative: select all tasks.
         if global_deps_matcher
             .as_ref()
-            .map_or(true, |matcher| matcher.is_match(file_str))
+            .map_or(true, |matcher| matcher.is_match(file.to_unix().as_str()))
         {
             return true;
         }
@@ -296,6 +328,7 @@ mod tests {
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
     use turborepo_errors::Spanned;
     use turborepo_repository::{
+        change_mapper::ChangedResolutionFile,
         discovery::{DiscoveryResponse, WorkspaceData},
         package_graph::PackageGraph,
         package_json::PackageJson,
@@ -307,15 +340,43 @@ mod tests {
     use super::*;
     use crate::Building;
 
+    /// Lockfile state of the fixture repository, which decides what JavaScript
+    /// external resolution contributes to the global hash.
+    #[derive(Clone, Copy)]
+    enum LockfileState {
+        /// External dependencies are never loaded, leaving the graph without a
+        /// resolution generation.
+        Unloaded,
+        /// No lockfile on disk: resolution is unavailable and the root manifest
+        /// is the global-hash fallback.
+        Missing,
+        /// A lockfile that parses, so resolution is exact and has no fallback.
+        Parsed,
+    }
+
     async fn make_pkg_graph(repo_root: &AbsoluteSystemPath, packages: &[&str]) -> PackageGraph {
-        make_pkg_graph_with_root(repo_root, packages, PackageJson::default()).await
+        make_pkg_graph_with_root(
+            repo_root,
+            packages,
+            PackageJson::default(),
+            LockfileState::Unloaded,
+        )
+        .await
     }
 
     async fn make_pkg_graph_with_root(
         repo_root: &AbsoluteSystemPath,
         packages: &[&str],
         root_package_json: PackageJson,
+        lockfile: LockfileState,
     ) -> PackageGraph {
+        if matches!(lockfile, LockfileState::Parsed) {
+            std::fs::write(
+                repo_root.join_component("package-lock.json"),
+                r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+            )
+            .unwrap();
+        }
         let manifests: HashMap<_, _> = packages
             .iter()
             .map(|name| {
@@ -338,7 +399,7 @@ mod tests {
             package_manager: PackageManager::Npm,
         };
 
-        PackageGraph::builder(repo_root, root_package_json)
+        let builder = PackageGraph::builder(repo_root, root_package_json)
             .with_package_discovery(move || {
                 let response = response.clone();
                 async move { Ok(response) }
@@ -351,11 +412,12 @@ mod tests {
                     )
                     .into()
                 })
-            })
-            .without_external_dependencies()
-            .build()
-            .await
-            .unwrap()
+            });
+        let builder = match lockfile {
+            LockfileState::Unloaded => builder.without_external_dependencies(),
+            LockfileState::Missing | LockfileState::Parsed => builder,
+        };
+        builder.build().await.unwrap()
     }
 
     fn make_engine(
@@ -433,7 +495,13 @@ mod tests {
     async fn root_package_json_change_is_not_global() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
-        let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
+        let pkg_graph = make_pkg_graph_with_root(
+            root,
+            &["lib-a"],
+            PackageJson::default(),
+            LockfileState::Parsed,
+        )
+        .await;
 
         let a_build = TaskId::new("lib-a", "build");
         let a_test = TaskId::new("lib-a", "test");
@@ -452,6 +520,44 @@ mod tests {
             result.is_empty(),
             "root package.json should not globally affect tasks: {result:?}"
         );
+    }
+
+    /// Without a lockfile the root manifest is the conservative
+    /// external-resolution fallback, so it is a global hash input: a dependency
+    /// change in it moves every task hash even though no lockfile path changed
+    /// and default workspace inputs exclude the root manifest.
+    #[tokio::test]
+    async fn root_package_json_change_without_lockfile_returns_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph_with_root(
+            root,
+            &["lib-a", "lib-b"],
+            PackageJson::default(),
+            LockfileState::Missing,
+        )
+        .await;
+        let fallback_inputs = pkg_graph.external_resolution_fallback_inputs();
+        assert!(
+            fallback_inputs.as_deref().is_some_and(|paths| paths
+                .iter()
+                .any(|path| path.file_name() == Some("package.json"))),
+            "a missing lockfile must leave the root manifest as a global fallback: \
+             {fallback_inputs:?}"
+        );
+
+        let a_build = TaskId::new("lib-a", "build");
+        let b_test = TaskId::new("lib-b", "test");
+        let engine = make_engine(
+            &[
+                (a_build.clone(), default_def()),
+                (b_test.clone(), default_def()),
+            ],
+            &[],
+        );
+
+        let result = affected_task_ids(&engine, &pkg_graph, &changed(&["package.json"]), &[]);
+        assert_eq!(result, HashSet::from([a_build, b_test]));
     }
 
     #[tokio::test]
@@ -562,9 +668,11 @@ mod tests {
         // history, and a reader that missed the change all fall back to
         // selecting every task.
         let cases: [fn() -> LockfileContents; 3] = [
-            || LockfileContents::Changed {
-                path: AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
-                previous_contents: b"not a lockfile".to_vec(),
+            || {
+                LockfileContents::Changed(vec![ChangedResolutionFile {
+                    path: AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+                    previous_contents: b"not a lockfile".to_vec(),
+                }])
             },
             || LockfileContents::UnknownChange,
             || LockfileContents::Unchanged,
@@ -739,8 +847,13 @@ mod tests {
             ..Default::default()
         };
         // `lib-ab` shares a name prefix with the root dependency `lib-a`.
-        let pkg_graph =
-            make_pkg_graph_with_root(root, &["lib-a", "lib-ab"], root_package_json).await;
+        let pkg_graph = make_pkg_graph_with_root(
+            root,
+            &["lib-a", "lib-ab"],
+            root_package_json,
+            LockfileState::Unloaded,
+        )
+        .await;
 
         let a_build = TaskId::new("lib-a", "build");
         let ab_build = TaskId::new("lib-ab", "build");
@@ -811,5 +924,180 @@ mod tests {
 
         let result = affected_task_ids(&engine, &pkg_graph, &changed(&["file.txt"]), &[]);
         assert_eq!(result, HashSet::from([task, unaffected]));
+    }
+
+    #[test]
+    fn tracked_deletion_is_kept_but_untracked_missing_temp_is_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::write(tmp.path().join("config.txt"), "v1").unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(tmp.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "--", "config.txt"]);
+        git(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ]);
+        std::fs::remove_file(tmp.path().join("config.txt")).unwrap();
+        git(&["add", "-A"]);
+        git(&[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "delete config",
+        ]);
+
+        let filtered = filter_existing_changed_files(root, &changed(&["config.txt", "editor.tmp"]));
+        assert_eq!(
+            filtered,
+            changed(&["config.txt"]),
+            "a tracked deletion still affects its task, an untracked temp file does not"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolution_files_gate_native_and_nested_lockfiles_only() {
+        use std::sync::Arc;
+
+        use turbopath::AbsoluteSystemPathBuf;
+        use turborepo_repository::{
+            change_knowledge::ChangeObservation,
+            external_resolution::ExternalResolutionDomainId,
+            toolchain::{
+                DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
+                DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
+                WorkspaceRoot,
+            },
+        };
+
+        struct NativeContributor {
+            root: AbsoluteSystemPathBuf,
+        }
+        impl RepositoryContributor for NativeContributor {
+            fn id(&self) -> ToolchainId {
+                ToolchainId::GO
+            }
+            fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+                Box::pin(async move {
+                    let lib = DiscoveredPackage::package(
+                        Some("go-lib".to_string()),
+                        self.root.join_components(&["packages", "go-lib", "go.mod"]),
+                    );
+                    Ok(DiscoveredPackages::new(
+                        vec![lib],
+                        vec![WorkspaceRoot::new("go", self.root.clone())],
+                    )
+                    .with_change_observation(
+                        ChangeObservation::new()
+                            .with_resolution_file(
+                                "go.work.sum",
+                                ExternalResolutionDomainId::from_static("go"),
+                            )
+                            .with_resolution_file(
+                                "packages/go-lib/go.sum",
+                                ExternalResolutionDomainId::from_static("go"),
+                            ),
+                    ))
+                })
+            }
+            fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+                Box::pin(async move {
+                    let discovered = self.discover_packages().await?;
+                    Ok(DiscoveredPackageScopes::from_full_observation(
+                        discovered.packages(),
+                        discovered.workspace_roots(),
+                    ))
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let manifest = root.join_components(&["packages", "web", "package.json"]);
+        manifest.ensure_dir().unwrap();
+        manifest.create_with_contents(r#"{"name":"web"}"#).unwrap();
+
+        let response = DiscoveryResponse {
+            workspaces: vec![WorkspaceData::new(manifest.clone(), None).unwrap()],
+            package_manager: PackageManager::Npm,
+        };
+        let pkg_graph = PackageGraph::builder(root, PackageJson::default())
+            .with_package_discovery(move || {
+                let response = response.clone();
+                async move { Ok(response) }
+            })
+            .with_package_jsons(Some(HashMap::from([(
+                manifest,
+                PackageJson {
+                    name: Some(Spanned::new("web".to_string())),
+                    ..Default::default()
+                },
+            )])))
+            .with_contributor(Arc::new(NativeContributor {
+                root: root.to_owned(),
+            }))
+            .without_external_dependencies()
+            .build()
+            .await
+            .unwrap();
+
+        let web_build = TaskId::new("web", "build");
+        let go_build = TaskId::new("go-lib", "build");
+        let engine = make_engine(
+            &[
+                (web_build.clone(), default_def()),
+                (go_build.clone(), default_def()),
+            ],
+            &[],
+        );
+
+        // Both root and nested native resolution files trigger lockfile analysis.
+        for file in [
+            "go.work.sum",
+            &["packages", "go-lib", "go.sum"].join(std::path::MAIN_SEPARATOR_STR),
+        ] {
+            let result = affected_task_ids_with_managed_setup(
+                &engine,
+                &pkg_graph,
+                &turborepo_types::TaskInputChanges::from_tracked(changed(&[file])),
+                &[],
+                false,
+                || lockfile_changed_for("go-lib"),
+            );
+            assert_eq!(
+                result,
+                HashSet::from([go_build.clone()]),
+                "native resolution file {file} must seed only affected tasks"
+            );
+        }
+
+        // An inactive JavaScript lockfile must not trigger lockfile analysis.
+        let inactive = affected_task_ids_with_managed_setup(
+            &engine,
+            &pkg_graph,
+            &turborepo_types::TaskInputChanges::from_tracked(changed(&["yarn.lock"])),
+            &[],
+            false,
+            || unreachable!("yarn.lock is not a resolution file of this npm graph"),
+        );
+        assert!(inactive.is_empty(), "{inactive:?}");
     }
 }

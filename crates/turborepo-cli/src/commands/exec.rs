@@ -1,5 +1,6 @@
 //! `turbo exec`: run one program with the managed environment that `turbo run`
 //! gives tasks. Never provisions, downloads, or writes setup state.
+#![allow(clippy::disallowed_methods)]
 
 use std::{collections::BTreeMap, env, ffi::OsString, io, path::Path, process::ExitStatus};
 
@@ -8,11 +9,12 @@ use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_run::{EnvironmentVariableMap, ManagedEnvironment};
 use turborepo_shim::{INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR};
-use turborepo_ui::ColorConfig;
+use turborepo_style::ColorConfig;
 
 use crate::{
     cli::{self, Args, PrintEnv},
-    commands::{CommandBase, managed},
+    commands::{ConfigCtx, managed},
+    env::Env,
     get_version,
 };
 
@@ -64,17 +66,13 @@ pub fn run(
     args: &Args,
     command: &[OsString],
     color_config: ColorConfig,
+    env: &Env,
 ) -> Result<i32, cli::Error> {
-    let base = CommandBase::new(
-        args.clone(),
-        repo_root.to_owned(),
-        get_version(),
-        color_config,
-    )?;
-    if !base.opts.future_flags.experimental_setup {
+    let ctx = ConfigCtx::new(args, repo_root.to_owned(), get_version(), color_config, env)?;
+    if !ctx.future_flags().experimental_setup {
         return Err(Error::Disabled.into());
     }
-    let Some(tools) = managed::select(&base)? else {
+    let Some(tools) = managed::select(&ctx)? else {
         return Err(Error::ManagedSetupRequired.into());
     };
     let cwd = invocation_cwd(args, |name| env::var_os(name))?;
@@ -96,21 +94,17 @@ pub fn print_env(
     args: &Args,
     format: PrintEnv,
     color_config: ColorConfig,
+    env: &Env,
 ) -> Result<i32, cli::Error> {
-    let base = CommandBase::new(
-        args.clone(),
-        repo_root.to_owned(),
-        get_version(),
-        color_config,
-    )?;
-    if !base.opts.future_flags.experimental_setup {
+    let ctx = ConfigCtx::new(args, repo_root.to_owned(), get_version(), color_config, env)?;
+    if !ctx.future_flags().experimental_setup {
         return Err(Error::Disabled.into());
     }
-    let Some(tools) = managed::select_tools(&base)? else {
+    let Some(tools) = managed::select_tools(&ctx)? else {
         return Err(Error::ManagedSetupRequired.into());
     };
     let (overrides, bin) = tools.activation().map_err(Error::Stale)?;
-    print!("{}", render(format, &overrides, &bin)?);
+    turborepo_stdio::stdout!("{}", render(format, &overrides, &bin)?);
     Ok(0)
 }
 
@@ -210,6 +204,9 @@ pub(crate) fn spawn(
         .args(arguments)
         .current_dir(cwd.as_std_path())
         .envs(overrides.iter());
+    if let Some(config_dirs) = turborepo_dirs::ConfigDirs::installed() {
+        config_dirs.apply_to_command(&mut child);
+    }
     let status = launch(child).map_err(|source| Error::Spawn {
         program: display(),
         source,
@@ -266,8 +263,14 @@ mod tests {
 
     fn tool(dir: &std::path::Path, name: &str, body: &str) {
         let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let stub = tempfile::Builder::new()
+            .prefix(name)
+            .tempfile_in(dir)
+            .unwrap()
+            .into_temp_path();
+        fs::write(&stub, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        stub.persist(&path).unwrap();
     }
 
     fn fixture(stale: bool) -> (tempfile::TempDir, Tools) {

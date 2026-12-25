@@ -15,6 +15,21 @@ impl<K, V> Default for MapVec<K, V> {
     }
 }
 
+impl<K: std::borrow::Borrow<str>, V> MapVec<K, V> {
+    /// The first key that appears twice. npm package keys are not a multiset;
+    /// callers reject them instead of merging.
+    pub(crate) fn duplicate_key(&self) -> Option<&str> {
+        let mut seen = std::collections::HashSet::new();
+        for (k, _) in &self.0 {
+            let s: &str = k.borrow();
+            if !seen.insert(s) {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
 impl<'de, K: Deserialize<'de>, V: Deserialize<'de>> Deserialize<'de> for MapVec<K, V> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V2<K, V>(PhantomData<(K, V)>);

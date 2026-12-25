@@ -10,11 +10,11 @@ use std::{
     collections::HashMap,
     fmt,
     io::Read,
-    process::{Child, Command},
+    path::PathBuf,
+    process::Child,
     sync::OnceLock,
 };
 
-use bstr::io::BufReadExt;
 use thiserror::Error;
 use tracing::debug;
 use turbopath::{
@@ -28,9 +28,13 @@ mod file_hash_mode;
 #[cfg(test)]
 mod file_hash_mode_tests;
 pub mod git;
+mod git_cli;
+mod git_state;
 mod hash_object;
+mod ignore_snapshot;
 mod ls_tree;
 pub mod manual;
+mod oid_hash;
 pub mod package_deps;
 mod repo_index;
 pub mod slowest_files;
@@ -41,14 +45,20 @@ pub mod worktree;
 mod git_index_regression_tests;
 mod git_path;
 #[cfg(test)]
+mod input_selection_differential_tests;
+#[cfg(test)]
 mod symlink_inputs_tests;
 #[cfg(test)]
 mod test_utils;
 
 pub use file_hash_mode::FileHashMode;
-pub use repo_index::{RepoGitIndex, walk_candidate_files};
+pub use git_cli::GitCli;
+pub use git_state::{GitState, LazyGitState};
+pub use ignore_snapshot::{IgnoreSnapshot, IgnoreWalk};
+pub use oid_hash::OidHash;
+pub use package_deps::FileHashMethod;
+pub use repo_index::RepoGitIndex;
 pub use slowest_files::{SlowestFile, SlowestFiles};
-pub use turborepo_hash::OidHash;
 pub use worktree::WorktreeInfo;
 
 #[derive(Debug, Error)]
@@ -256,7 +266,7 @@ pub(crate) fn wait_for_success<R: Read, T>(
 
 pub struct GitRepo {
     root: AbsoluteSystemPathBuf,
-    bin: AbsoluteSystemPathBuf,
+    cli: GitCli,
     attrs: OnceLock<Option<crlf::GitAttrs>>,
     github_actions_remote_base_ref_fallback: bool,
     file_hash_mode: FileHashMode,
@@ -270,9 +280,41 @@ pub struct GitRepo {
 }
 
 impl GitRepo {
+    pub(crate) fn with_bin_and_root(bin: impl Into<PathBuf>, root: AbsoluteSystemPathBuf) -> Self {
+        let cli = GitCli::with_bin(bin, root.clone());
+        Self {
+            root,
+            cli,
+            attrs: OnceLock::new(),
+            github_actions_remote_base_ref_fallback: false,
+            file_hash_mode: FileHashMode::ContentOnly,
+            slowest_files: None,
+            change_prefetch: Default::default(),
+        }
+    }
+
+    pub fn cli(&self) -> &GitCli {
+        &self.cli
+    }
+
+    pub fn root(&self) -> &AbsoluteSystemPath {
+        &self.root
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_bin(&mut self, bin: impl Into<PathBuf>) {
+        self.cli = GitCli::with_bin(bin, self.root.clone());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_root(&mut self, root: AbsoluteSystemPathBuf) {
+        self.cli = self.cli.with_root(root.clone());
+        self.root = root;
+    }
+
     pub(crate) fn git_attrs(&self) -> Option<&crlf::GitAttrs> {
         self.attrs
-            .get_or_init(|| crlf::GitAttrs::load(&self.root))
+            .get_or_init(|| crlf::GitAttrs::load(self.root()))
             .as_ref()
     }
 }
@@ -281,7 +323,7 @@ impl Clone for GitRepo {
     fn clone(&self) -> Self {
         Self {
             root: self.root.clone(),
-            bin: self.bin.clone(),
+            cli: self.cli.clone(),
             attrs: OnceLock::new(),
             github_actions_remote_base_ref_fallback: self.github_actions_remote_base_ref_fallback,
             file_hash_mode: self.file_hash_mode,
@@ -295,7 +337,7 @@ impl fmt::Debug for GitRepo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GitRepo")
             .field("root", &self.root)
-            .field("bin", &self.bin)
+            .field("bin", &self.cli.bin())
             .finish()
     }
 }
@@ -314,25 +356,17 @@ impl GitRepo {
         reason = "preserve the structured git-root error without boxing on this error path"
     )]
     fn find(path_in_repo: &AbsoluteSystemPath) -> Result<Self, GitError> {
-        // If which produces an invalid absolute path, it's not an execution error, it's
-        // a programming error. We expect it to always give us an absolute path
-        // if it gives us any path. If that's not the case, we should crash.
-        let bin = Self::find_bin()?;
-        let root =
-            find_git_root(path_in_repo).map_err(|e| GitError::Root(path_in_repo.to_owned(), e))?;
-        Ok(Self {
-            root,
-            bin,
-            attrs: OnceLock::new(),
-            github_actions_remote_base_ref_fallback: false,
-            file_hash_mode: FileHashMode::ContentOnly,
-            slowest_files: None,
-            change_prefetch: Default::default(),
-        })
+        let bin = GitCli::find_bin()?;
+        let probe = GitCli::with_bin(bin, path_in_repo.as_std_path());
+        let root = probe
+            .find_git_root()
+            .and_then(|root| Ok(AbsoluteSystemPathBuf::try_from(root)?))
+            .map_err(|e| GitError::Root(path_in_repo.to_owned(), e))?;
+        Ok(Self::with_bin_and_root(probe.bin(), root))
     }
 
     pub fn find_bin() -> Result<AbsoluteSystemPathBuf, which::Error> {
-        which::which("git").map(|path| {
+        GitCli::find_bin().map(|path| {
             AbsoluteSystemPathBuf::try_from(path.as_path()).unwrap_or_else(|_| {
                 panic!(
                     "which git produced an invalid absolute path {}",
@@ -343,29 +377,12 @@ impl GitRepo {
     }
 }
 
-fn find_git_root(turbo_root: &AbsoluteSystemPath) -> Result<AbsoluteSystemPathBuf, Error> {
-    let rev_parse = Command::new("git")
-        .args(["rev-parse", "--show-cdup"])
-        .current_dir(turbo_root)
-        .output()?;
-    if !rev_parse.status.success() {
-        let stderr = String::from_utf8_lossy(&rev_parse.stderr);
-        return Err(Error::git_error(format!(
-            "git rev-parse --show-cdup error: {stderr}"
-        )));
-    }
-    let cursor = std::io::Cursor::new(rev_parse.stdout);
-    let mut lines = cursor.byte_lines();
-    if let Some(line) = lines.next() {
-        let line = String::from_utf8(line?)?;
-        let tail = RelativeUnixPathBuf::new(line)?;
-        Ok(turbo_root.join_unix_path(tail))
-    } else {
-        let stderr = String::from_utf8_lossy(&rev_parse.stderr);
-        Err(Error::git_error(format!(
-            "git rev-parse --show-cdup error: no values on stdout. stderr: {stderr}"
-        )))
-    }
+#[cfg(test)]
+pub(crate) fn find_git_root(
+    turbo_root: &AbsoluteSystemPath,
+) -> Result<AbsoluteSystemPathBuf, Error> {
+    let root = GitCli::new(turbo_root.as_std_path())?.find_git_root()?;
+    Ok(AbsoluteSystemPathBuf::try_from(root)?)
 }
 
 #[derive(Debug, Clone)]
@@ -393,16 +410,8 @@ impl SCM {
         path_in_repo: &AbsoluteSystemPath,
         git_root: AbsoluteSystemPathBuf,
     ) -> SCM {
-        match GitRepo::find_bin() {
-            Ok(bin) => SCM::Git(GitRepo {
-                root: git_root,
-                bin,
-                attrs: OnceLock::new(),
-                github_actions_remote_base_ref_fallback: false,
-                file_hash_mode: FileHashMode::ContentOnly,
-                slowest_files: None,
-                change_prefetch: Default::default(),
-            }),
+        match GitCli::find_bin() {
+            Ok(bin) => SCM::Git(GitRepo::with_bin_and_root(bin, git_root)),
             Err(e) => {
                 debug!(
                     "git binary not found: {}, continuing with manual hashing",
@@ -451,7 +460,7 @@ impl SCM {
 
     pub fn git_root(&self) -> Option<&AbsoluteSystemPath> {
         match self {
-            SCM::Git(git) => Some(&git.root),
+            SCM::Git(git) => Some(git.root()),
             SCM::Manual(_) => None,
         }
     }
@@ -479,8 +488,8 @@ impl SCM {
                 let prefixes: Vec<RelativeUnixPathBuf> = package_paths
                     .iter()
                     .filter_map(|package_path| {
-                        git.root
-                            .anchor(repo_root.resolve(package_path))
+                        git.root()
+                            .anchor(&repo_root.resolve(package_path))
                             .ok()
                             .map(|anchored| anchored.to_unix())
                     })
@@ -532,31 +541,6 @@ impl SCM {
         }
     }
 
-    /// Build the repo index without a package-count threshold.
-    ///
-    /// This is intended for early, speculative construction: we spawn it on a
-    /// background thread before the package graph is built so the git I/O
-    /// overlaps with package discovery. If the repo turns out to be small the
-    /// caller can simply ignore the result.
-    pub fn build_repo_index_eager(&self) -> Option<RepoGitIndex> {
-        match self {
-            SCM::Git(git) => match RepoGitIndex::new(git) {
-                Ok(index) => {
-                    debug!("repo git index built eagerly");
-                    Some(index)
-                }
-                Err(e) => {
-                    debug!(
-                        "failed to build repo git index eagerly: {}. Will hash per-package.",
-                        e,
-                    );
-                    None
-                }
-            },
-            SCM::Manual(_) => None,
-        }
-    }
-
     /// Build only the tracked portion of the repo index.
     ///
     /// This is intended for speculative startup work on the `turbo run` path.
@@ -572,34 +556,6 @@ impl SCM {
                 Err(e) => {
                     debug!(
                         "failed to build tracked repo git index eagerly: {}. Will hash \
-                         per-package.",
-                        e,
-                    );
-                    None
-                }
-            },
-            SCM::Manual(_) => None,
-        }
-    }
-
-    /// Build the full repo index (tracked + untracked) using parallel git
-    /// subprocesses for the tracked index, and a race between
-    /// `walk_candidate_files` and `git ls-files --others` for untracked
-    /// discovery. The race ensures optimal performance on both macOS
-    /// (where the walk wins) and Linux (where ls-files wins).
-    pub fn build_repo_index_from_subprocesses(
-        &self,
-        prefixes: &[RelativeUnixPathBuf],
-    ) -> Option<RepoGitIndex> {
-        match self {
-            SCM::Git(git) => match RepoGitIndex::new_from_subprocess_and_walk(git, prefixes) {
-                Ok(index) => {
-                    debug!("repo git index built from subprocess + walk race");
-                    Some(index)
-                }
-                Err(e) => {
-                    debug!(
-                        "failed to build repo git index from subprocesses: {}. Will hash \
                          per-package.",
                         e,
                     );

@@ -8,7 +8,12 @@ use thiserror::Error;
 use tracing::debug;
 use turbopath::AbsoluteSystemPath;
 use turborepo_process::spawn_child;
-use turborepo_repository::{package_json::PackageJson, package_manager::PackageManager};
+use turborepo_repository::{
+    bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
+    package_json::PackageJson,
+    package_manager::PackageManager,
+    repo_files::RepoFiles,
+};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use which::which;
 
@@ -36,14 +41,15 @@ struct PackageManagerCommand {
 
 fn package_manager_for_generate(repo_root: &AbsoluteSystemPath) -> PackageManager {
     let package_json_path = repo_root.join_component("package.json");
-    let detected = PackageJson::load(&package_json_path)
-        .ok()
-        .and_then(|package_json| {
-            PackageManager::read_or_detect_package_manager(&package_json, repo_root).ok()
-        })
-        .or_else(|| PackageManager::detect_package_manager(repo_root).ok());
-
-    detected.unwrap_or(PackageManager::Npm)
+    let package_json = PackageJson::load(&package_json_path).unwrap_or_default();
+    JavaScriptWorkspace::resolve(
+        repo_root,
+        &package_json,
+        &RepoFiles::new(),
+        PackageManagerFallback::DetectOrNpm,
+    )
+    .map(|resolved| resolved.into_package_manager())
+    .unwrap_or(PackageManager::Npm)
 }
 
 fn turbo_gen_command(package_manager: &PackageManager, tag: &str) -> PackageManagerCommand {
@@ -66,6 +72,11 @@ fn turbo_gen_command(package_manager: &PackageManager, tag: &str) -> PackageMana
         PackageManager::Bun => PackageManagerCommand {
             executable: "bun",
             args: vec!["x".to_string(), package],
+        },
+        // vlx reads flags as its own until a `--`
+        PackageManager::Vlt => PackageManagerCommand {
+            executable: "vlx",
+            args: vec!["--yes".to_string(), "--".to_string(), package],
         },
         PackageManager::Nub { .. } => PackageManagerCommand {
             executable: "nubx",
@@ -133,6 +144,9 @@ fn call_turbo_gen(
         .args(["--json", raw_args])
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    if let Some(config_dirs) = turborepo_dirs::ConfigDirs::installed() {
+        config_dirs.apply_to_command(&mut package_manager_process);
+    }
 
     let child = spawn_child(package_manager_process).map_err(Error::PackageManagerCommandFailed)?;
     let status = child.wait().map_err(Error::PackageManagerCommandFailed)?;
@@ -179,6 +193,22 @@ mod tests {
             PackageManagerCommand {
                 executable: "pnpm",
                 args: vec!["dlx".to_string(), "@turbo/gen@1.2.3".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn uses_vlx_for_vlt() {
+        // the `--` keeps vlx from reading the generator's flags as its own
+        assert_eq!(
+            turbo_gen_command(&PackageManager::Vlt, "1.2.3"),
+            PackageManagerCommand {
+                executable: "vlx",
+                args: vec![
+                    "--yes".to_string(),
+                    "--".to_string(),
+                    "@turbo/gen@1.2.3".to_string()
+                ],
             }
         );
     }

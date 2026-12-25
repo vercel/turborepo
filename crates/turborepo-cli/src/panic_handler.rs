@@ -46,7 +46,7 @@ pub fn panic_handler(panic_info: &std::panic::PanicHookInfo) {
     // If the TUI was active, restore terminal to a sane state before printing
     // anything. This function checks a global flag and only runs restoration
     // if the TUI actually modified terminal state.
-    turborepo_ui::restore_terminal_best_effort();
+    turborepo_tui::restore_terminal_best_effort();
 
     let cause = panic_info.to_string();
 
@@ -101,14 +101,14 @@ pub fn panic_handler(panic_info: &std::panic::PanicHookInfo) {
 
     // `eprintln!` panics if stderr is unwritable, and a panic in a panic hook
     // aborts.
-    let _ = std::io::stderr()
+    let _ = turborepo_stdio::stderr()
         .write_all(format!("Oops! Turbo has crashed.\n\n{report_message}\n").as_bytes());
 }
 
 #[cfg(test)]
 mod test {
     use serial_test::serial;
-    use turborepo_ui::tui::panic_handler::{is_tui_active, set_tui_active, set_tui_inactive};
+    use turborepo_tui::panic_handler::{is_tui_active, set_tui_active, set_tui_inactive};
 
     /// Tests the integration between the panic handler and terminal
     /// restoration.
@@ -128,7 +128,7 @@ mod test {
         assert!(!is_tui_active(), "TUI should start inactive");
 
         // When TUI is inactive, restoration should be skipped
-        let restored = turborepo_ui::restore_terminal_best_effort();
+        let restored = turborepo_tui::restore_terminal_best_effort();
         assert!(
             !restored,
             "restore_terminal_best_effort should return false when TUI inactive"
@@ -139,7 +139,7 @@ mod test {
         assert!(is_tui_active(), "TUI should be active after set_tui_active");
 
         // When TUI is active, restoration should run
-        let restored = turborepo_ui::restore_terminal_best_effort();
+        let restored = turborepo_tui::restore_terminal_best_effort();
         assert!(
             restored,
             "restore_terminal_best_effort should return true when TUI active"
@@ -153,7 +153,7 @@ mod test {
         );
 
         // After cleanup, restoration should be skipped again
-        let restored = turborepo_ui::restore_terminal_best_effort();
+        let restored = turborepo_tui::restore_terminal_best_effort();
         assert!(
             !restored,
             "restore_terminal_best_effort should return false after cleanup"

@@ -1,7 +1,12 @@
 //! Immutable, generation-owned knowledge used to plan and finalize native
 //! prune output.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt::Debug, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    fmt::Debug,
+    sync::Arc,
+};
 
 use turbopath::AbsoluteSystemPath;
 
@@ -9,8 +14,16 @@ use turbopath::AbsoluteSystemPath;
 pub struct PruneDomainId(Cow<'static, str>);
 
 impl PruneDomainId {
+    pub const fn from_static(value: &'static str) -> Self {
+        Self(Cow::Borrowed(value))
+    }
+
     pub fn new(value: impl Into<Cow<'static, str>>) -> Self {
         Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -20,21 +33,93 @@ impl std::fmt::Display for PruneDomainId {
     }
 }
 
-pub const CARGO_PRUNE_DOMAIN: PruneDomainId = PruneDomainId(Cow::Borrowed("cargo"));
+/// Inputs every ecosystem sees when planning a prune.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneOptions {
+    /// Whether development-only dependencies were excluded from the closure.
+    pub production: bool,
+    /// Every package identity retained by the prune selection, including
+    /// packages owned by other prune domains.
+    pub retained_packages: Vec<String>,
+}
 
-pub const GO_PRUNE_DOMAIN: PruneDomainId = PruneDomainId(Cow::Borrowed("go"));
+/// Which output layers receive a planned file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneFileTarget {
+    /// The full project tree and, for Docker output, the manifest layer.
+    Project,
+    /// The output root and, for Docker output, the manifest layer.
+    OutputRootAndDockerJson,
+    /// The output root, full project tree, and Docker manifest layer.
+    AllLayers,
+    /// Only the Docker manifest layer.
+    DockerJson,
+}
 
-pub const PYTHON_PRUNE_DOMAIN: PruneDomainId = PruneDomainId(Cow::Borrowed("python"));
+/// A file whose contents a prune domain computes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneFile {
+    /// Repository-relative unix path to write.
+    pub path: String,
+    pub contents: Vec<u8>,
+    pub target: PruneFileTarget,
+}
+
+impl PruneFile {
+    pub fn text(
+        path: impl Into<String>,
+        contents: impl Into<String>,
+        target: PruneFileTarget,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            contents: contents.into().into_bytes(),
+            target,
+        }
+    }
+
+    pub fn bytes(
+        path: impl Into<String>,
+        contents: impl Into<Vec<u8>>,
+        target: PruneFileTarget,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            contents: contents.into(),
+            target,
+        }
+    }
+}
+
+/// A file copied verbatim from the repository into planned layers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneCopy {
+    /// Repository-relative unix path to copy from and to.
+    pub path: String,
+    pub target: PruneFileTarget,
+}
+
+impl PruneCopy {
+    pub fn new(path: impl Into<String>, target: PruneFileTarget) -> Self {
+        Self {
+            path: path.into(),
+            target,
+        }
+    }
+}
 
 /// A toolchain's contribution to a pruned repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrunePlan {
     /// Packages that must additionally be retained and copied.
     pub extra_packages: Vec<String>,
-    /// Files to write as `(repo-relative unix path, contents)`.
-    pub root_files: Vec<(String, String)>,
+    /// Files whose contents the ecosystem computes.
+    pub files: Vec<PruneFile>,
     /// Repo-relative unix paths to copy verbatim when present.
-    pub copy_paths: Vec<String>,
+    pub copies: Vec<PruneCopy>,
+    /// Repository-patch paths that need canonical source validation when
+    /// copied.
+    pub patches: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -54,7 +139,11 @@ pub enum Error {
 /// they are not live toolchains and cannot mutate discovery authority.
 pub trait PruneDomain: Debug + Send + Sync {
     fn id(&self) -> &PruneDomainId;
-    fn plan(&self, kept_packages: &[String]) -> Result<Option<PrunePlan>, Error>;
+    fn plan(
+        &self,
+        kept_packages: &[String],
+        options: &PruneOptions,
+    ) -> Result<Option<PrunePlan>, Error>;
 
     /// Polish a fully materialized prune and return the repo-relative files
     /// changed so alternate output layers can synchronize them.
@@ -64,7 +153,60 @@ pub trait PruneDomain: Debug + Send + Sync {
     }
 }
 
-/// All native prune domains retained by a package-graph generation. Runtime
+/// Prune implementations consume native lockfile names, but callers select and
+/// copy packages using graph identities.
+#[derive(Debug)]
+struct QualifiedDomain {
+    inner: Arc<dyn PruneDomain>,
+    identities: HashMap<String, String>,
+    native_names: HashMap<String, String>,
+}
+
+pub(crate) fn qualified_domain(
+    inner: Arc<dyn PruneDomain>,
+    identities: &HashMap<String, String>,
+) -> Arc<dyn PruneDomain> {
+    Arc::new(QualifiedDomain {
+        inner,
+        identities: identities.clone(),
+        native_names: identities
+            .iter()
+            .map(|(name, id)| (id.clone(), name.clone()))
+            .collect(),
+    })
+}
+
+impl PruneDomain for QualifiedDomain {
+    fn id(&self) -> &PruneDomainId {
+        self.inner.id()
+    }
+
+    fn plan(
+        &self,
+        kept_packages: &[String],
+        options: &PruneOptions,
+    ) -> Result<Option<PrunePlan>, Error> {
+        let native = kept_packages
+            .iter()
+            .map(|id| self.native_names.get(id).unwrap_or(id).clone())
+            .collect::<Vec<_>>();
+        let mut plan = self.inner.plan(&native, options)?;
+        if let Some(plan) = &mut plan {
+            for name in &mut plan.extra_packages {
+                if let Some(id) = self.identities.get(name) {
+                    name.clone_from(id);
+                }
+            }
+        }
+        Ok(plan)
+    }
+
+    fn finalize(&self, pruned_root: &AbsoluteSystemPath) -> Vec<String> {
+        self.inner.finalize(pruned_root)
+    }
+}
+
+/// All prune domains retained by a package-graph generation. Runtime
 /// orchestration never consults the live discovery producer.
 #[derive(Debug, Default)]
 pub struct PruneKnowledge {
@@ -99,10 +241,11 @@ impl PruneKnowledge {
         &self,
         domain: &PruneDomainId,
         kept_packages: &[String],
+        options: &PruneOptions,
     ) -> Result<Option<PrunePlan>, Error> {
         self.domains
             .get(domain)
-            .map(|domain| domain.plan(kept_packages))
+            .map(|domain| domain.plan(kept_packages, options))
             .transpose()
             .map(Option::flatten)
     }
@@ -130,7 +273,11 @@ mod tests {
             &self.0
         }
 
-        fn plan(&self, _kept_packages: &[String]) -> Result<Option<PrunePlan>, Error> {
+        fn plan(
+            &self,
+            _kept_packages: &[String],
+            _options: &PruneOptions,
+        ) -> Result<Option<PrunePlan>, Error> {
             Ok(None)
         }
     }
@@ -154,5 +301,19 @@ mod tests {
         assert!(
             matches!(missing, Err(Error::MissingDomain(id)) if id == PruneDomainId::new("missing"))
         );
+    }
+
+    #[test]
+    fn ecosystem_prune_domain_constants_are_stable_and_distinct() {
+        assert_eq!(crate::cargo::PRUNE_DOMAIN.as_str(), "cargo");
+        assert_eq!(crate::go::PRUNE_DOMAIN.as_str(), "go");
+        assert_eq!(crate::uv::PRUNE_DOMAIN.as_str(), "python");
+        assert_eq!(
+            crate::package_graph::javascript_prune::PRUNE_DOMAIN.as_str(),
+            "javascript"
+        );
+        assert_ne!(crate::cargo::PRUNE_DOMAIN, crate::go::PRUNE_DOMAIN);
+        assert_ne!(crate::cargo::PRUNE_DOMAIN, crate::uv::PRUNE_DOMAIN);
+        assert_ne!(crate::go::PRUNE_DOMAIN, crate::uv::PRUNE_DOMAIN);
     }
 }

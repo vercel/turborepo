@@ -19,7 +19,7 @@ use std::{
 };
 
 use turbopath::AbsoluteSystemPath;
-use turborepo_repository::package_graph::{PackageGraph, PackageName};
+use turborepo_repository::package_graph::{PackageGraph, PackageGraphNodeKind, PackageName};
 use turborepo_scm::{GitRepo, SCM, git::ChangedFilesRequest};
 use turborepo_trace_graph::{Change, ChangeKind, ChangeList, ChangeSource};
 use turborepo_trace_store::workspace::{ListedMembers, Members};
@@ -34,9 +34,14 @@ pub(crate) fn js_member_dirs(graph: &PackageGraph) -> Vec<String> {
         .package_scope_directories()
         .filter(|(name, _)| *name != PackageName::Root)
         .filter(|(name, _)| {
-            graph
-                .package_view(name)
-                .is_some_and(|v| v.is_package_json_scope())
+            graph.package_view(name).is_some_and(|view| {
+                matches!(
+                    view.kind(),
+                    PackageGraphNodeKind::Package | PackageGraphNodeKind::RootJavaScript
+                ) && view
+                    .task_contract()
+                    .is_some_and(|contract| contract.is_package_json_scope())
+            })
         })
         .map(|(_, dir)| dir.to_unix().to_string())
         .filter(|d| !d.is_empty())
@@ -48,11 +53,12 @@ pub(crate) fn js_member_dirs(graph: &PackageGraph) -> Vec<String> {
 
 /// What the library needs of turbo's package graph, taken once so that the
 /// graph (and the rest of the run) can be dropped before the trace's heavy
-/// phase: the JavaScript workspace members and the package name of each
+/// phase: JavaScript and Cargo membership and the package name of each
 /// package directory.
 #[derive(Clone, Debug, Default)]
 pub struct Packages {
     members: Vec<String>,
+    cargo: BTreeSet<String>,
     names: BTreeMap<String, String>,
 }
 
@@ -60,21 +66,32 @@ impl Packages {
     /// The members and names of `graph`.
     pub fn new(graph: &PackageGraph) -> Packages {
         let mut names = BTreeMap::new();
+        let mut cargo = BTreeSet::new();
         for (name, dir) in graph.package_scope_directories() {
+            if graph.package_toolchain(&name)
+                == Some(&turborepo_repository::toolchain::ToolchainId::RUST)
+            {
+                let rel = dir.to_unix().to_string();
+                cargo.insert(if rel.is_empty() { ".".to_owned() } else { rel });
+            }
             names
                 .entry(dir.to_unix().to_string())
                 .or_insert_with(|| name.to_string());
         }
         Packages {
             members: js_member_dirs(graph),
+            cargo,
             names,
         }
     }
 }
 
-/// The JavaScript members of `packages` as the store's [`Members`].
+/// Workspace membership supplied by the host, including Cargo when loaded.
 pub(crate) fn members(packages: &Packages) -> Members {
-    Members(std::sync::Arc::new(ListedMembers(packages.members.clone())))
+    Members(std::sync::Arc::new(ListedMembers {
+        js: packages.members.clone(),
+        cargo: (!packages.cargo.is_empty()).then(|| packages.cargo.clone()),
+    }))
 }
 
 /// turbo's package name for a package directory (`.` or `""`: the root, `//`).
@@ -752,8 +769,9 @@ mod tests {
     }
 
     /// An untracked file that a `.ignore` file hides is a change: git does not
-    /// read `.ignore` files (the graph's own walk does), and the changes are
-    /// git's, as for `turbo run --affected`.
+    /// read `.ignore` files, and the changes are git's, as for `turbo run
+    /// --affected`. The graph's own walk does not read them either, so its
+    /// untracked files are the same.
     #[test]
     fn untracked_file_hidden_by_dot_ignore_is_changed() {
         let d = change_repo(&[(".ignore", "hidden/\n*.gen.js\n"), ("src/x.js", "1;\n")]);
@@ -767,6 +785,11 @@ mod tests {
                 "{p}: {b:?}"
             );
         }
+        assert_eq!(
+            walked(&r, "HEAD"),
+            theirs_without_graph(&r, "HEAD"),
+            "the engine with the walk (left) vs turbo's SCM (right)"
+        );
     }
 
     /// A file replaced by a directory of the same name. git (and

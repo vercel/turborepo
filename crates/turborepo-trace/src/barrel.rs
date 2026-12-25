@@ -35,22 +35,24 @@
 //! measurements.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 // Where the time of export-level tracking goes (`TURBO_TRACE_DEBUG_TIMING=1`).
 use turborepo_trace_core::timing::Span;
 use turborepo_trace_graph::{
-    Change, ChangeKind, GraphView, NodeId,
+    Change, ChangeKind, GraphView, NodeId, NodeSet,
     barrel::{
         Candidate, Forwarded, ModuleSource, ReExport, ReExportKind, Reading, Shape, Taint,
         TaintedImport, Use,
     },
 };
 use turborepo_trace_lang_js::{
-    Dialect,
     extract::exports::{self as ex, Names, scan_shape},
     symbols::{
         self, Alone, Callee, Oracle, Prop, Step,
@@ -242,10 +244,38 @@ pub struct DiskSource<'a> {
     /// [`ExportFacts::any_this`], once asked.
     any_this: std::sync::OnceLock<bool>,
     stats: Mutex<SymbolStats>,
+    /// Answers of [`DiskSource::provides`] by resolved module (or unresolved
+    /// specifier), requested name and remaining star depth.
+    provisions: Mutex<HashMap<ProvidesKey, bool>>,
+    /// Validations left for [`DiskSource::provides`] in this query.
+    provides_budget: AtomicUsize,
+}
+
+/// One question [`DiskSource::provides`] memoizes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ProvidesKey {
+    /// A file of the graph the import resolved to, the name asked of it and the
+    /// remaining star depth.
+    Module {
+        path: String,
+        name: String,
+        fuel: u8,
+    },
+    /// A specifier that resolves to no file: a package (assumed) or an absent
+    /// path.
+    Unresolved { spec: String },
 }
 
 /// The fewest files [`ModuleSource::prepare`] hands to other threads.
 const PREPARE_MIN: usize = 2;
+
+/// Files one query may read and validate while checking whether a module
+/// provides an export through star re-exports. Repeated declarations are
+/// checked once and answers are memoized; this bound caps a checkout with many
+/// modules or names. Past it a name is taken not to be provided, which
+/// conservatively rejects export-level pruning (the modified file stays
+/// selected).
+const MAX_PROVIDES: usize = 4_096;
 
 /// How many of the likely files [`Relations::any_this`] looks at, one after the
 /// other, before it looks at every file.
@@ -653,6 +683,8 @@ impl<'a> DiskSource<'a> {
             check: turborepo_trace_core::debug::var_os("EXPORTS_CHECK").is_some_and(|v| v == "1"),
             any_this: std::sync::OnceLock::new(),
             stats: Mutex::default(),
+            provisions: Mutex::default(),
+            provides_budget: AtomicUsize::new(MAX_PROVIDES),
         }
     }
 
@@ -732,34 +764,82 @@ impl<'a> DiskSource<'a> {
     /// name, or stars a module that provides it. A package is taken to
     /// provide what is asked of it, except under `--strict`; a module
     /// that is not found, or one whose exports cannot be read (CommonJS), is
-    /// not.
+    /// not. Answers are memoized and capped by [`MAX_PROVIDES`]; once the
+    /// budget is spent the answer is no.
     fn provides(&self, from: &str, spec: &str, name: &str, fuel: u8) -> bool {
-        let Some(target) = self.resolve.as_ref().and_then(|r| r(from, spec)) else {
-            let relative = spec.starts_with('.') || spec.starts_with('/');
-            let assumed = self.packages && !relative;
-            if assumed && let Ok(mut s) = self.stats.lock() {
-                s.assumed_names.insert(spec.to_owned());
-            }
-            return assumed;
+        if self.provides_budget.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let target = self.resolve.as_ref().and_then(|r| r(from, spec));
+        let key = match &target {
+            Some(path) => ProvidesKey::Module {
+                path: path.clone(),
+                name: name.to_owned(),
+                fuel,
+            },
+            None => ProvidesKey::Unresolved {
+                spec: spec.to_owned(),
+            },
         };
-        let Ok(src) = std::fs::read_to_string(self.root.join(&target)) else {
+        if let Some(answer) = self
+            .provisions
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).copied())
+        {
+            return answer;
+        }
+        if self
+            .provides_budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let answer = match target {
+            None => {
+                let relative = spec.starts_with('.') || spec.starts_with('/');
+                let assumed = self.packages && !relative;
+                if assumed && let Ok(mut s) = self.stats.lock() {
+                    s.assumed_names.insert(spec.to_owned());
+                }
+                assumed
+            }
+            Some(target) => self.provides_file(&target, name, fuel),
+        };
+        if let Ok(mut cache) = self.provisions.lock() {
+            cache.insert(key, answer);
+        }
+        answer
+    }
+
+    /// [`Self::provides`] for a file of the graph, without memoization.
+    fn provides_file(&self, target: &str, name: &str, fuel: u8) -> bool {
+        let Ok(src) = std::fs::read_to_string(self.root.join(target)) else {
             return false;
         };
-        let shape = scan_shape(src.as_bytes(), Dialect::from_path(Path::new(&target)));
+        let Some((shape, names)) = scan_shape(target, &src) else {
+            return false;
+        };
         if !shape.understood || !shape.module_syntax {
             return false;
         }
-        if clean_exports(&target, &src).is_some_and(|names| names.iter().any(|n| n == name)) {
+        if names.iter().any(|n| n == name) {
             return true;
         }
         // `export *` hands on every name but `default`.
-        fuel > 0
-            && name != "default"
-            && shape.reexports.iter().any(|r| {
-                !r.type_only
-                    && r.kind == ex::ReExportKind::Star
-                    && self.provides(&target, r.spec, name, fuel - 1)
-            })
+        if fuel == 0 || name == "default" {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        shape.reexports.iter().any(|r| {
+            !r.type_only
+                && r.kind == ex::ReExportKind::Star
+                && seen.insert(r.spec)
+                && self.provides(target, r.spec, name, fuel - 1)
+        })
     }
 
     /// Whether some file of the graph hands out a function that reads `this`.
@@ -778,8 +858,9 @@ impl<'a> DiskSource<'a> {
     /// A mock call names its module by a request; whether a request names a
     /// consulted file is decided by name, on the side of naming too much:
     /// the request's last segment is the file's name without its extension,
-    /// or the directory of an index file. A request that is not a literal
-    /// names every module.
+    /// or, for an index file, the directory it fills (the empty name, for the
+    /// `index` of the repository root) or the file's own name. A request that
+    /// is not a literal names every module.
     fn mocking(&self) -> Vec<(Vec<String>, Vec<String>)> {
         let relied = match self.stats.lock() {
             Ok(s) => s.relied.clone(),
@@ -792,46 +873,55 @@ impl<'a> DiskSource<'a> {
             return Vec::new();
         };
         // What a request has to end with (a file) or be (a package) to name each
-        // builder source: the file's name without its extension, or the
-        // directory of an index file.
-        let needle = |what: &str| -> String {
+        // builder source: the file's name without its extension, and for an index
+        // file the directory it fills too, since a request may name either. The
+        // directory of the `index` of the repository root is the empty name, which
+        // a request for the root (`..`) gives.
+        let names_of = |what: &str| -> Vec<String> {
             match what.strip_prefix("pkg:") {
-                Some(p) => p.to_owned(),
+                Some(p) => vec![p.to_owned()],
                 None => {
                     let (dir, file) = what.rsplit_once('/').unwrap_or(("", what));
                     let stem = file.split('.').next().unwrap_or(file);
-                    if stem == "index" {
-                        dir.rsplit('/').next().unwrap_or(dir).to_owned()
-                    } else {
-                        stem.to_owned()
+                    if stem != "index" {
+                        return vec![stem.to_owned()];
                     }
+                    let dir = dir.rsplit('/').next().unwrap_or(dir);
+                    vec![dir.to_owned(), stem.to_owned()]
                 }
             }
         };
-        let needles: Vec<String> = relied.keys().map(|w| needle(w)).collect();
-        let names = |request: &str, what: &str, needle: &str| {
+        let needles: Vec<Vec<String>> = relied.keys().map(|w| names_of(w)).collect();
+        let names = |request: &str, what: &str, needles: &[String]| {
             if what.starts_with("pkg:") {
-                needle == request
-                    || needle
-                        .strip_prefix(request)
-                        .is_some_and(|r| r.starts_with('/'))
-                    || request
-                        .strip_prefix(needle)
-                        .is_some_and(|r| r.starts_with('/'))
+                needles.iter().any(|needle| {
+                    let needle = needle.as_str();
+                    needle == request
+                        || needle
+                            .strip_prefix(request)
+                            .is_some_and(|r| r.starts_with('/'))
+                        || request
+                            .strip_prefix(needle)
+                            .is_some_and(|r| r.starts_with('/'))
+                })
             } else {
                 let last = request.rsplit('/').next().unwrap_or(request);
-                needle == last || needle == last.split('.').next().unwrap_or(last)
+                let stem = last.split('.').next().unwrap_or(last);
+                needles
+                    .iter()
+                    .any(|needle| needle.as_str() == last || needle.as_str() == stem)
             }
         };
-        let calls = (facts.mocks)(&needles);
+        let asked: Vec<String> = needles.iter().flatten().cloned().collect();
+        let calls = (facts.mocks)(&asked);
         let mut found: Vec<(Vec<String>, Vec<String>)> = Vec::new();
         let mut why: BTreeMap<String, String> = BTreeMap::new();
-        for ((what, by), needle) in relied.iter().zip(&needles) {
+        for ((what, by), needles) in relied.iter().zip(&needles) {
             let mut mockers: Vec<String> = Vec::new();
             for (path, requests) in &calls {
                 let hit = requests
                     .iter()
-                    .find(|r| r.as_deref().is_none_or(|r| names(r, what, needle)));
+                    .find(|r| r.as_deref().is_none_or(|r| names(r, what, needles)));
                 if let Some(request) = hit {
                     mockers.push(path.clone());
                     why.entry(path.clone()).or_insert_with(|| {
@@ -950,12 +1040,12 @@ impl<'a> DiskSource<'a> {
             _ => false,
         };
         if !covers {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "exports check: UNSOUND {path}: text {want:?}, relation {got:?} for {asked:?} \
                  {members:?}"
             );
         } else if !same {
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "exports check: differs {path}: text {want:?}, relation {got:?} for {asked:?} \
                  {members:?}"
             );
@@ -1021,11 +1111,11 @@ impl<'a> ModuleSource for DiskSource<'a> {
 
     fn reading<'s>(&'s self, path: &str, e: &turborepo_trace_graph::Edge<'_>) -> Reading<'s> {
         use turborepo_trace_graph::RefKind;
-        let Some(spec) = e.specifier else {
+        if e.specifier.is_none() {
             return Reading::All(None);
-        };
+        }
         let _t = T_READING.enter();
-        let alias = turborepo_trace_graph::barrel::aliased(spec);
+        let alias = turborepo_trace_graph::barrel::aliased_edge(e);
         // The relation keys an import by where it starts; the edge is that import when
         // it is written as one.
         if alias.is_none()
@@ -1245,65 +1335,14 @@ fn shape_of(fact: &Fact<'_>, specs: &[(u32, String)]) -> Shape {
 /// Whether `src` parses as `path` without syntax or early errors.
 #[cfg(test)]
 fn parses_cleanly(path: &str, src: &str) -> bool {
-    clean_exports(path, src).is_some()
-}
-
-/// The names `src` exports at run time (types left out; `default` for the
-/// default export; sorted) when it parses as `path` without syntax or early
-/// errors, else `None`.
-fn clean_exports(path: &str, src: &str) -> Option<Vec<String>> {
-    let Ok(st) = oxc_span::SourceType::from_path(path) else {
-        return None;
-    };
-    let alloc = oxc_allocator::Allocator::default();
-    let ret = oxc_parser::Parser::new(&alloc, src, st).parse();
-    if ret.fatal_error || !ret.diagnostics.is_empty() || ret.is_flow_language {
-        return None;
-    }
-    // oxc skips the duplicate-export check for TypeScript (`export type A` next to
-    // `export const A` is fine there); transpilers reject duplicate value
-    // exports. Any duplicate non-type export name (TS overloads included,
-    // conservatively) disqualifies.
-    let r = &ret.module_record;
-    let mut seen = std::collections::HashSet::new();
-    for e in r
-        .local_export_entries
-        .iter()
-        .chain(r.indirect_export_entries.iter())
-        .chain(r.star_export_entries.iter())
-    {
-        if e.is_type {
-            continue;
-        }
-        let name = if e.export_name.is_default() {
-            "default"
-        } else if let Some(sp) = e.export_name.span() {
-            src.get(sp.start as usize..sp.end as usize)
-                .unwrap_or("")
-                .trim_matches(|c| c == '"' || c == '\'')
-        } else {
-            continue;
-        };
-        if !seen.insert(name) {
-            return None;
-        }
-    }
-    let sem = oxc_semantic::SemanticBuilder::new()
-        .with_check_syntax_error(true)
-        .build(&ret.program);
-    if !sem.diagnostics.is_empty() || symbols::import_redeclared(sem.semantic.scoping()) {
-        return None;
-    }
-    let mut names: Vec<String> = seen.into_iter().map(str::to_owned).collect();
-    names.sort_unstable();
-    Some(names)
+    scan_shape(path, src).is_some()
 }
 
 /// Why a version of a modified file is not skippable, or its shape facts
 /// (`side_effect_free` says whether its top level runs code) and what linking
 /// asks of it and of the modules it imports ([`links`]).
 fn check_version<'s>(path: &str, src: &'s str) -> Result<(ex::Shape<'s>, Links), &'static str> {
-    let s = scan_shape(src.as_bytes(), Dialect::from_path(Path::new(path)));
+    let (s, exports) = scan_shape(path, src).ok_or("parse errors")?;
     if !s.understood {
         return Err("not understood");
     }
@@ -1313,9 +1352,6 @@ fn check_version<'s>(path: &str, src: &'s str) -> Result<(ex::Shape<'s>, Links),
     if s.exports_open {
         return Err("exports not fully known");
     }
-    let Some(exports) = clean_exports(path, src) else {
-        return Err("parse errors");
-    };
     let links = links(&s, exports);
     Ok((s, links))
 }
@@ -1662,7 +1698,7 @@ pub fn candidates<G: GraphView>(
     // For measurements: how many modified files are on an import cycle
     // (`TURBO_TRACE_DEBUG_CYCLE_STATS=1`, stderr).
     if turborepo_trace_core::debug::var_os("CYCLE_STATS").is_some() {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "cycles: {} of {} modified JS file(s) are on an import cycle",
             cyclic.iter().filter(|c| **c).count(),
             cyclic.len()
@@ -1718,6 +1754,55 @@ pub fn candidates<G: GraphView>(
 /// See [`GraphFacts::mocks`].
 pub type MockCalls<'a> = dyn Fn(&[String]) -> Vec<(NodeId, Vec<Option<String>>)> + Sync + 'a;
 
+/// Share the module relations between changed exports and named file reads.
+pub(crate) fn query_source<'a, G: GraphView + Sync>(
+    g: &'a G,
+    root: &Path,
+    changes: &turborepo_trace_graph::ChangeSet,
+    strict: bool,
+    facts: Option<(&'a Relations<'a, G>, GraphFacts<'a>)>,
+) -> DiskSource<'a> {
+    let disk = DiskSource::new(root).strict(strict).with_resolver(
+        Box::new(move |from, spec| {
+            let n = g.node_by_path(from)?;
+            let to = g
+                .out_edges(n)
+                .find(|e| e.specifier == Some(spec) && e.to.is_some())?
+                .to?;
+            (!g.is_external(to)).then(|| g.path(to).to_owned())
+        }),
+        changes.files.iter().map(|c| c.path.clone()),
+    );
+    let Some((relations, facts)) = facts else {
+        return disk;
+    };
+    disk.with_facts(ExportFacts {
+        node: Box::new(move |path| g.node_by_path(path)),
+        fact: Box::new(|n| relations.get(n)),
+        ready: Box::new(|n| relations.ready(n)),
+        any_this: Box::new(|| relations.any_this(&(facts.mock_files)())),
+        mocks: Box::new(move |needles| {
+            (facts.mocks)(needles)
+                .into_iter()
+                .map(|(n, requests)| (g.path(n).to_owned(), requests))
+                .collect()
+        }),
+        edges: Box::new(move |n, f| {
+            use turborepo_trace_graph::RefKind;
+            for e in g.out_edges(n) {
+                if let (Some(span), Some(spec)) = (e.span, e.specifier)
+                    && matches!(
+                        e.kind(),
+                        RefKind::Import | RefKind::Require | RefKind::ReExport
+                    )
+                {
+                    f(span.start, spec);
+                }
+            }
+        }),
+    })
+}
+
 /// What [`evaluate`] reads from the store's graph: the per-file facts that were
 /// traced with each file. With it, changed exports is on: the relations of the
 /// files come from the working tree ([`Relations`]).
@@ -1758,11 +1843,128 @@ pub struct Outcome {
 
 /// Whether the rule switched by the debug variable `TURBO_TRACE_DEBUG_<name>`
 /// is on (`0` turns it off: A/B measurements, escape hatch).
-fn enabled(name: &str) -> bool {
+pub(crate) fn enabled(name: &str) -> bool {
     let on = |name: &str| turborepo_trace_core::debug::var_os(name).is_none_or(|v| v != "0");
     // `TURBO_TRACE_DEBUG_EXPORTS=0` switches every part of changed exports off.
     let part = matches!(name, "EXPORT_DIFF" | "SYMBOLS" | "PURE_CALLS");
     on(name) && (!part || on("EXPORTS"))
+}
+
+fn with_relations<'a, G: GraphView + Sync>(
+    disk: DiskSource<'a>,
+    g: &'a G,
+    relations: &'a Relations<'_, G>,
+    facts: Option<GraphFacts<'a>>,
+) -> DiskSource<'a> {
+    match facts {
+        Some(facts) => disk.with_facts(ExportFacts {
+            node: Box::new(move |path| g.node_by_path(path)),
+            fact: Box::new(move |n| relations.get(n)),
+            ready: Box::new(move |n| relations.ready(n)),
+            any_this: Box::new(|| relations.any_this(&(facts.mock_files)())),
+            mocks: Box::new(move |needles| {
+                (facts.mocks)(needles)
+                    .into_iter()
+                    .map(|(n, requests)| (g.path(n).to_owned(), requests))
+                    .collect()
+            }),
+            edges: Box::new(move |n, f| {
+                use turborepo_trace_graph::RefKind;
+                for e in g.out_edges(n) {
+                    if let (Some(span), Some(spec)) = (e.span, e.specifier)
+                        && matches!(
+                            e.kind(),
+                            RefKind::Import | RefKind::Require | RefKind::ReExport
+                        )
+                    {
+                        f(span.start, spec);
+                    }
+                }
+            }),
+        }),
+        None => disk,
+    }
+}
+
+/// Follow each computed read from its enclosing statement to the exports
+/// that can run it. Ask the export walk about all such readers together.
+/// Any other reachable reader keeps the original selection.
+pub(crate) fn unused_readers<G: GraphView + Sync>(
+    engine: &turborepo_trace_graph::Engine<'_, G>,
+    root: &Path,
+    changed: &[Change],
+    mut entries: NodeSet,
+    opts: &turborepo_trace_graph::AffectedOptions,
+    graph_facts: GraphFacts<'_>,
+) -> NodeSet {
+    use turborepo_trace_graph::{ChangeSet, Policy, barrel::Barrels};
+    if opts.strict || entries.is_empty() || !enabled("BARRELS") || !enabled("SYMBOLS") {
+        return engine.empty();
+    }
+    let g = engine.graph();
+    let relations = Relations::new(g, root);
+    let reachable = engine.deps(&entries, None);
+    let mut changes = ChangeSet::new();
+    let mut candidates = Vec::new();
+    let mut other = engine.empty();
+    let changed: HashSet<_> = changed.iter().map(|c| c.path.as_str()).collect();
+    for n in engine.named_sites(opts) {
+        if !reachable.contains(n) {
+            continue;
+        }
+        let path = g.path(n);
+        let candidate = || {
+            if entries.contains(n) || changed.contains(path) {
+                return None;
+            }
+            let offsets = g
+                .uncertainties(n)
+                .filter(|u| {
+                    engine.disposition_of(n, u, opts) == turborepo_trace_graph::Disposition::Named
+                })
+                .map(|u| u.span.map(|s| s.start))
+                .collect::<Option<Vec<_>>>()?;
+            let text = std::fs::read_to_string(relations.file(n)?).ok()?;
+            let exports = symbols::Module::reader_exports(path, &text, &offsets)?;
+            if exports.is_empty() {
+                return None;
+            }
+            Some(Candidate {
+                path: path.to_owned(),
+                exports,
+                narrowed: true,
+                ..Default::default()
+            })
+        };
+        if let Some(candidate) = candidate() {
+            changes.push(ChangeKind::Modified, path);
+            candidates.push(candidate);
+        } else {
+            other.insert(n);
+        }
+    }
+    entries.difference_with(&engine.rdeps(&other, None));
+    if candidates.is_empty() || entries.is_empty() {
+        return engine.empty();
+    }
+    let mut disk = DiskSource::new(root).strict(true);
+    disk.pure_calls = false;
+    let disk = with_relations(disk, g, &relations, Some(graph_facts));
+    let mut input = Barrels::new(candidates, &disk);
+    input.isolated = Some(&entries);
+    // These are synthetic changes to the readers, not actual edits. Only
+    // remove a name match if every reader was evaluated by the export walk.
+    // The real change's uncertainty verdict stays in the original report.
+    let (_, pruned) = engine.affected_with(
+        &changes,
+        &entries,
+        &opts.clone().policy(Policy::Ignore),
+        Some(&input),
+    );
+    if pruned.deferred != input.candidates.len() {
+        return engine.empty();
+    }
+    NodeSet::from_iter_in(g.node_count(), pruned.unaffected)
 }
 
 /// Evaluates `affected` with the pruning rules of
@@ -1787,53 +1989,20 @@ pub fn evaluate<'a, G: GraphView + Sync>(
     opts: &turborepo_trace_graph::AffectedOptions,
     git: Option<&Git>,
     isolated: Option<&turborepo_trace_graph::NodeSet>,
-    facts: Option<GraphFacts<'a>>,
+    source: Option<&DiskSource<'a>>,
 ) -> Outcome {
     let t0 = std::time::Instant::now();
     let barrels_on = enabled("BARRELS");
     let erase_on = enabled("ERASE");
     let runtime_entries = enabled("TYPE_EDGES");
     let mocks = enabled("MOCKS");
-    let g = engine.graph();
-    let relations = Relations::new(g, root);
-    let disk = DiskSource::new(root).strict(opts.strict).with_resolver(
-        Box::new(move |from, spec| {
-            let n = g.node_by_path(from)?;
-            let to = g
-                .out_edges(n)
-                .find(|e| e.specifier == Some(spec) && e.to.is_some())?
-                .to?;
-            (!g.is_external(to)).then(|| g.path(to).to_owned())
-        }),
-        changes.files.iter().map(|c| c.path.clone()),
-    );
-    let disk = match facts {
-        Some(facts) => disk.with_facts(ExportFacts {
-            node: Box::new(move |path| g.node_by_path(path)),
-            fact: Box::new(|n| relations.get(n)),
-            ready: Box::new(|n| relations.ready(n)),
-            any_this: Box::new(|| relations.any_this(&(facts.mock_files)())),
-            mocks: Box::new(move |needles| {
-                (facts.mocks)(needles)
-                    .into_iter()
-                    .map(|(n, requests)| (g.path(n).to_owned(), requests))
-                    .collect()
-            }),
-            edges: Box::new(move |n, f| {
-                use turborepo_trace_graph::RefKind;
-                for e in g.out_edges(n) {
-                    if let (Some(span), Some(spec)) = (e.span, e.specifier)
-                        && matches!(
-                            e.kind(),
-                            RefKind::Import | RefKind::Require | RefKind::ReExport
-                        )
-                    {
-                        f(span.start, spec);
-                    }
-                }
-            }),
-        }),
-        None => disk,
+    let fallback;
+    let disk = match source {
+        Some(disk) => disk,
+        None => {
+            fallback = query_source(engine.graph(), root, changes, opts.strict, None);
+            &fallback
+        }
     };
     let check = git
         .filter(|_| barrels_on || erase_on)
@@ -1845,7 +2014,7 @@ pub fn evaluate<'a, G: GraphView + Sync>(
                 git,
                 erase_on,
                 barrels_on,
-                Some(&disk),
+                Some(disk),
             )
         })
         .unwrap_or_default();
@@ -1857,17 +2026,19 @@ pub fn evaluate<'a, G: GraphView + Sync>(
         erased: check.erased.clone(),
         runtime_entries,
         mocks,
-        source: &disk,
+        source: disk,
         isolated,
     };
     let used = runtime_entries || mocks || !check.candidates.is_empty() || !check.erased.is_empty();
     let (report, pruned) = engine.affected_with(changes, entries, opts, used.then_some(&input));
     if disk.check {
         let s = disk.symbol_stats();
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "exports checked: {} answer(s) of the relation against the files' text, {} not \
              covered by it, {} that say more",
-            s.checked, s.check_failed, s.check_differs
+            s.checked,
+            s.check_failed,
+            s.check_differs
         );
     }
     Outcome {

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { PackageJson } from "@turbo/utils";
-import { parse as JSON5Parse } from "json5";
+import { readTurboJson } from "@turbo/utils/turbo-json";
+import type { PackageJson } from "@turbo/utils/types";
 import { error, info, warn } from "./logger";
 import type { TurboIgnoreOptions } from "./types";
 
@@ -40,9 +40,9 @@ export function getTurboVersion(
 
   const turboJSONPath = path.join(root, "turbo.json");
   try {
-    const rawTurboJson = fs.readFileSync(turboJSONPath, "utf8");
-    const turboJson: { tasks?: unknown; pipeline?: unknown } =
-      JSON5Parse(rawTurboJson);
+    const turboJson = readTurboJson<{ tasks?: unknown; pipeline?: unknown }>(
+      turboJSONPath
+    ).value;
     if ("tasks" in turboJson) {
       info(`Inferred turbo version ^2 based on "tasks" in "turbo.json"`);
       return "^2";

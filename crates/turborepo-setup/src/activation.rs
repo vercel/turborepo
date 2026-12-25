@@ -15,11 +15,12 @@ use crate::{
     execution_identity::{ExecutionContext, ExecutionSnapshot},
     go_discovery::GoVersion,
     go_provision::GoPlan,
+    host_tools::{self, HostTools},
     lock::{Installation, Lock, Platform, Snapshot, StorageError, additional},
     node_provision::NodePlan,
     npm_provision::NpmPlan,
     package_manager::{Declaration, Manager},
-    pnpm_provision::PnpmPlan,
+    pnpm_provision::{NodeBinding, PnpmPlan},
     python_provision::PythonPlan,
     rust_provision::{self, RustPlan},
     rustup_provision::RustupPlan,
@@ -67,6 +68,8 @@ pub enum Error {
     Selection(#[from] crate::execution_identity::Error),
     #[error("invalid clone-local setup selection; run turbo setup --no-lock")]
     InvalidSelection,
+    #[error(transparent)]
+    HostTools(#[from] host_tools::Error),
 }
 
 /// The tool selection, and execution snapshot, that a lock or clone-local
@@ -89,6 +92,17 @@ impl ActivationPlan {
         context: ExecutionContext,
         recorded: &[u8],
     ) -> Result<Self, Error> {
+        Self::clone_local_with_host(sources, context, recorded, &HostTools::empty())
+    }
+
+    /// [`ActivationPlan::clone_local`], substituting validated host-provided
+    /// tools recorded for this clone.
+    pub fn clone_local_with_host(
+        sources: &Snapshot,
+        context: ExecutionContext,
+        recorded: &[u8],
+        host_tools: &HostTools,
+    ) -> Result<Self, Error> {
         Self::qualify(&context)?;
         if context.musl() {
             return Err(Error::MuslHost);
@@ -99,7 +113,7 @@ impl ActivationPlan {
         }
         let native = crate::native_baseline::NativeRecord::decode(recorded)
             .map_err(|_| Error::InvalidSelection)?;
-        Self::from_selection(sources, native.selection(), true, context)
+        Self::from_selection(sources, native.selection(), true, context, host_tools)
     }
 
     /// Caller selects the exact sources and execution context; no root/host
@@ -108,10 +122,20 @@ impl ActivationPlan {
     /// policy for future callers. Sources captured without Rust ecosystems
     /// ignore Rust declarations, so a lock with Rust selections is drift.
     pub fn captured(sources: &Snapshot, context: ExecutionContext) -> Result<Self, Error> {
+        Self::captured_with_host(sources, context, &HostTools::empty())
+    }
+
+    /// [`ActivationPlan::captured`], substituting validated host-provided tools
+    /// (`TURBO_SETUP_HOST_TOOLS`) for the active tools present in `host_tools`.
+    pub fn captured_with_host(
+        sources: &Snapshot,
+        context: ExecutionContext,
+        host_tools: &HostTools,
+    ) -> Result<Self, Error> {
         Self::qualify(&context)?;
         sources.ensure_current()?;
         let lock = sources.previous_lock().ok_or(Error::MissingLock)?;
-        Self::from_selection(sources, lock, false, context)
+        Self::from_selection(sources, lock, false, context, host_tools)
     }
 
     fn qualify(context: &ExecutionContext) -> Result<(), Error> {
@@ -137,6 +161,7 @@ impl ActivationPlan {
         lock: &Lock,
         clone_local: bool,
         context: ExecutionContext,
+        host_tools: &HostTools,
     ) -> Result<Self, Error> {
         // Before adapter checks, so musl users get the actionable reason.
         if context.musl() {
@@ -175,53 +200,85 @@ impl ActivationPlan {
         {
             return Err(Error::DeclarationDrift);
         }
+        if !host_tools.is_empty() {
+            host_tools.validate_for_lock(sources, lock)?;
+        }
         let platform = context.artifact_platform();
         let version =
             |tool: &Tool| semver::Version::parse(&tool.version).map_err(|_| Error::InvalidLock);
         let mut tools = Vec::new();
         // Python- and Go-only repositories lock no Node; pnpm still requires it.
-        let node = if lock.tools().contains_key("node") {
-            let node = NodePlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
-            if !sources
-                .node_requirements()?
-                .matches_locked_version(&version(node.inventory_tool())?)
-            {
-                return Err(Error::DeclarationDrift);
+        let mut managed_node: Option<NodePlan> = None;
+        let host_node = host_tools.get("node");
+        if let Some(locked_node) = lock.tools().get("node") {
+            if let Some(host) = host_node {
+                let locked_ver =
+                    semver::Version::parse(&locked_node.version).map_err(|_| Error::InvalidLock)?;
+                if !sources
+                    .node_requirements()?
+                    .matches_locked_version(&locked_ver)
+                {
+                    return Err(Error::DeclarationDrift);
+                }
+                tools.push(host.inventory_tool("node", platform)?);
+            } else {
+                let node = NodePlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
+                if !sources
+                    .node_requirements()?
+                    .matches_locked_version(&version(node.inventory_tool())?)
+                {
+                    return Err(Error::DeclarationDrift);
+                }
+                tools.push(node.inventory_tool().clone());
+                managed_node = Some(node);
             }
-            tools.push(node.inventory_tool().clone());
-            Some(node)
-        } else {
-            None
+        }
+        let node_binding = match (&managed_node, host_node) {
+            (Some(node), _) => Some(NodeBinding::Managed(node)),
+            (None, Some(host)) => Some(NodeBinding::Host(host)),
+            (None, None) => None,
         };
         if ["npm", "pnpm", "yarn", "bun"]
             .iter()
             .any(|id| lock.tools().contains_key(*id))
         {
             let manager = sources.package_manager()?.ok_or(Error::DeclarationDrift)?;
-            if let Some(tool) = manager_tool(lock, platform, node.as_ref(), &manager)? {
+            if let Some(tool) = manager_tool(lock, platform, node_binding, &manager)? {
                 tools.push(tool);
             }
         }
         // A selection holds its tools in ID order.
+        let host_python = host_tools.get("python");
         if lock.tools().contains_key("uv") {
-            let plan = UvPlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
+            let plan = UvPlan::from_lock_with_host(lock, platform, host_python)
+                .map_err(|_| Error::InvalidLock)?;
             let requirement = sources.uv_requirement()?.ok_or(Error::DeclarationDrift)?;
             if !requirement.matches(&version(plan.inventory_tool())?) {
                 return Err(Error::DeclarationDrift);
             }
             tools.push(plan.inventory_tool().clone());
         }
-        if lock.tools().contains_key("python") {
-            let plan = PythonPlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
+        if let Some(locked_python) = lock.tools().get("python") {
             let requirement = sources
                 .python_requirement()?
                 .ok_or(Error::DeclarationDrift)?;
-            if !requirement.matches(&version(plan.inventory_tool())?) {
-                return Err(Error::DeclarationDrift);
+            if let Some(host) = host_python {
+                let locked_ver = semver::Version::parse(&locked_python.version)
+                    .map_err(|_| Error::InvalidLock)?;
+                if !requirement.matches(&locked_ver) {
+                    return Err(Error::DeclarationDrift);
+                }
+                tools.push(host.inventory_tool("python", platform)?);
+            } else {
+                let plan = PythonPlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
+                if !requirement.matches(&version(plan.inventory_tool())?) {
+                    return Err(Error::DeclarationDrift);
+                }
+                tools.push(plan.inventory_tool().clone());
             }
-            tools.push(plan.inventory_tool().clone());
         }
         // A selection holds its tools in id order.
+        let host_rust = host_tools.get("rust");
         if let Some(tool) = lock.tools().get("rust") {
             if !lock.tools().contains_key("rustup") {
                 return Err(Error::InvalidLock);
@@ -232,29 +289,33 @@ impl ActivationPlan {
             if !rust_provision::satisfies(&toolchain, tool) {
                 return Err(Error::DeclarationDrift);
             }
-            let rust = RustPlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
-            tools.push(rust.inventory_tool().clone());
+            if let Some(host) = host_rust {
+                tools.push(host.inventory_tool("rust", platform)?);
+            } else {
+                let rust = RustPlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
+                tools.push(rust.inventory_tool().clone());
+            }
         }
-        if lock.tools().contains_key("rustup") {
+        if lock.tools().contains_key("rustup") && host_rust.is_none() {
             let rustup = RustupPlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
             tools.push(rustup.inventory_tool().clone());
         }
-        let go = (lock.tools().contains_key("go"))
-            .then(|| GoPlan::from_lock(lock, platform))
-            .transpose()
-            .map_err(|_| Error::InvalidLock)?;
-        if let Some(go) = &go {
-            let version =
-                GoVersion::parse(&go.inventory_tool().version).ok_or(Error::InvalidLock)?;
+        if let Some(locked_go) = lock.tools().get("go") {
+            let go_version = GoVersion::parse(&locked_go.version).ok_or(Error::InvalidLock)?;
             // Matching provenance cannot authorize a release outside the native
             // minimum or an exact `toolchain` preference.
             if !sources
                 .go_requirements()?
-                .is_some_and(|requirements| requirements.matches_locked(version))
+                .is_some_and(|requirements| requirements.matches_locked(go_version))
             {
                 return Err(Error::DeclarationDrift);
             }
-            tools.push(go.inventory_tool().clone());
+            if let Some(host) = host_tools.get("go") {
+                tools.push(host.inventory_tool("go", platform)?);
+            } else {
+                let go = GoPlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
+                tools.push(go.inventory_tool().clone());
+            }
         }
         // Declared executables share the managed bin directory with the
         // built-in exports; their paths stay relative to the full installed
@@ -267,11 +328,16 @@ impl ActivationPlan {
         artifact_provision::check_exports(&tools, declared.clone())
             .map_err(Error::AdditionalTool)?;
         tools.extend(declared.cloned());
-        let selected: BTreeSet<_> = lock.tools().keys().cloned().collect();
+        let selected: BTreeSet<_> = lock
+            .tools()
+            .keys()
+            .filter(|id| !(host_rust.is_some() && id.as_str() == "rustup"))
+            .cloned()
+            .collect();
         let snapshot = if clone_local {
-            ExecutionSnapshot::select_clone_local(lock, context, &selected)?
+            ExecutionSnapshot::select_clone_local_with_host(lock, context, &selected, host_tools)?
         } else {
-            ExecutionSnapshot::select(lock, context, &selected)?
+            ExecutionSnapshot::select_with_host(lock, context, &selected, host_tools)?
         };
         let selection = Selection::new(tools).map_err(|_| Error::InvalidLock)?;
         sources.ensure_current()?;
@@ -302,7 +368,7 @@ impl ActivationPlan {
 fn manager_tool(
     lock: &Lock,
     platform: Platform,
-    node: Option<&NodePlan>,
+    node: Option<NodeBinding<'_>>,
     manager: &Declaration,
 ) -> Result<Option<Tool>, Error> {
     let node = || node.ok_or(Error::InvalidLock);
@@ -317,16 +383,16 @@ fn manager_tool(
         return Err(Error::DeclarationDrift);
     }
     if manager.manager == Manager::Npm {
-        return NpmPlan::from_declaration(lock, platform, node()?, manager)
+        return NpmPlan::from_declaration_with_node(lock, platform, node()?, manager)
             .map(|plan| plan.map(|plan| plan.inventory_tool().clone()))
             .map_err(|_| Error::InvalidLock);
     }
     Ok(Some(match manager.manager {
-        Manager::Pnpm => PnpmPlan::from_declaration(lock, platform, node()?, manager)
+        Manager::Pnpm => PnpmPlan::from_declaration_with_node(lock, platform, node()?, manager)
             .map_err(|_| Error::InvalidLock)?
             .inventory_tool()
             .clone(),
-        Manager::Yarn => YarnPlan::from_declaration(lock, platform, node()?, manager)
+        Manager::Yarn => YarnPlan::from_declaration_with_node(lock, platform, node()?, manager)
             .map_err(|_| Error::InvalidLock)?
             .inventory_tool()
             .clone(),

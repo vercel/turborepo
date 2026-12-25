@@ -90,6 +90,54 @@ fn dependency_outputs_from_topological_selector_selects_transitive_tasks() {
 }
 
 #[test]
+fn dependency_outputs_repeated_selectors_resolve_to_distinct_producers() {
+    let engine = dependency_outputs_engine(
+        |repo_root| {
+            package_jsons! {
+                repo_root,
+                "app" => ["util"],
+                "util" => ["dep"],
+                "dep" => []
+            }
+        },
+        json!({
+            "build": { "dependsOn": ["^build"], "outputs": ["dist/**"] },
+            "app#build": {
+                "dependsOn": ["^build"],
+                "inputs": [{
+                    "mode": "dependencyOutputs",
+                    "from": ["^build", "util#build", "^build", "^build", "util#build"]
+                }]
+            }
+        }),
+        &["app", "util", "dep"],
+    )
+    .unwrap();
+
+    let task_id = TaskId::new("app", "build");
+    let definition = engine.task_definition(&task_id).expect("task definition");
+    assert_eq!(
+        definition
+            .inputs
+            .dependency_outputs
+            .as_ref()
+            .and_then(|outputs| outputs.from.as_ref()),
+        Some(&vec!["^build".to_string(), "util#build".to_string()]),
+        "each authored selector should be stored once"
+    );
+
+    let selected = engine.dependency_output_producers(
+        &task_id,
+        Some(&[
+            "^build".to_string(),
+            "^build".to_string(),
+            "util#build".to_string(),
+        ]),
+    );
+    assert_eq!(sorted_task_names(selected), ["dep#build", "util#build"]);
+}
+
+#[test]
 fn dependency_outputs_allows_empty_topological_selector_when_no_tasks_match() {
     let engine = dependency_outputs_engine(
         |repo_root| package_jsons! { repo_root, "app" => [] },

@@ -6,6 +6,9 @@ license = "MIT"
 description = "Graph model, query engine and language over the whole-repo graph of `turbo trace` (deps, rdeps, paths, filters, affected)"
 publish = false
 
+[package.metadata]
+concept = "The read interface of the composed file graph and the search that evaluates changes."
+
 [lib]
 name = "turborepo_trace_graph"
 bench = false
@@ -14,6 +17,7 @@ bench = false
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+turborepo-stdio = { workspace = true }
 turborepo-trace-core = { workspace = true }
 
 [dev-dependencies]

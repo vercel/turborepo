@@ -7,6 +7,7 @@
 //! | `mod x;` (with `#[path]`, `#[cfg_attr(…, path = …)]`, inside inline `mod a { … }`) | [`RefKind::Mod`], base [`MOD`] / [`MOD_PATH`] |
 //! | `include!`, `include_str!`, `include_bytes!` | [`RefKind::Embed`], Build, file dir (or crate root via `env!("CARGO_MANIFEST_DIR")`) |
 //! | `include_dir!`, `sqlx::migrate!`, `#[folder]` (rust-embed), `#[template(path)]` (askama) | [`RefKind::Embed`], Build, crate root / `templates/` |
+//! | `#[grammar = "..."]` (Pest) | [`RefKind::Embed`], Build, crate root then `src/` |
 //! | `insta::assert_*_snapshot!` | [`RefKind::FsRead`] of `snapshots/*.snap` next to the file |
 //! | `println!("cargo:rerun-if-changed=…")` | [`RefKind::FsRead`], Build, crate root |
 //! | `std::fs::read*`, `File::open`, `fs::read_dir`, `fs::metadata` (also tokio, async-std, fs-err) | Runtime; cwd-relative unless anchored |
@@ -21,7 +22,11 @@
 //! `Path::new`, `PathBuf::from`, `.join(…)`, `+` and top-level string
 //! `const`s/`static`s. Unknown parts become wildcards.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use turborepo_trace_core::{
     Base, ExtractCx, Part, RawRef, RefFlags, RefKind, RefSink, Span, Specifier, Uncertainty,
@@ -50,6 +55,8 @@ pub const MOD: &str = "rust_mod";
 pub const MOD_PATH: &str = "rust_mod_path";
 /// Base anchor for paths relative to the package root (`CARGO_MANIFEST_DIR`).
 pub const CRATE_ROOT: &str = "crate_root";
+/// Pest looks for grammar files at the package root, then under `src/`.
+pub const PEST_GRAMMAR: &str = "pest_grammar";
 /// Base anchor for askama/rinja templates (`<crate>/templates`, or
 /// `askama.toml` dirs).
 pub const TEMPLATES: &str = "askama_templates";
@@ -64,6 +71,14 @@ pub const LOADERS: &[ApiEntry] =
 /// Maximum tokens an argument list or expression is scanned for; longer ones
 /// are unknown.
 const MAX_ARG_TOKENS: usize = 512;
+/// Bytes of expanded text one file may build while evaluating paths.
+const MAX_EVAL_BYTES: usize = 256 * 1024;
+/// Bytes of string bindings one file may retain for later expansion.
+const MAX_RETAINED_BYTES: usize = 64 * 1024;
+/// Nested attribute depth. Deeper attributes are unknown, not a stack overflow.
+const MAX_ATTR_DEPTH: usize = 32;
+/// Tokens of attribute text one file may rescan.
+const MAX_ATTR_WORK: usize = 250_000;
 
 /// Words without which a file cannot produce a reference; files without any
 /// skip lexing.
@@ -76,6 +91,8 @@ const TRIGGERS: &[&[u8]] = &[
     b"migrate",
     b"template",
     b"folder",
+    b"grammar",
+    b"doctest",
     b"snapshot",
     b"read",
     b".file(",
@@ -87,14 +104,44 @@ const TRIGGERS: &[&[u8]] = &[
 
 thread_local! {
     static SCRATCH: RefCell<(Vec<Tok>, Vec<LexIssue>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    static EVAL_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Extracts references from `src`. Linear; never panics.
+fn note_eval(bytes: usize) -> bool {
+    EVAL_BYTES.with(|used| {
+        let next = used.get().saturating_add(bytes);
+        if next > MAX_EVAL_BYTES {
+            return false;
+        }
+        used.set(next);
+        true
+    })
+}
+
+fn budgeted_clone(ev: &Ev) -> Ev {
+    if note_eval(ev.val.known_bytes()) {
+        ev.clone()
+    } else {
+        Ev::unknown("string expansion exceeds budget")
+    }
+}
+
+/// Extracts references from `src`, and its path names
+/// ([`crate::names`]). Linear; never panics.
 pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
-    if !TRIGGERS
+    let references = TRIGGERS
         .iter()
-        .any(|w| memchr::memmem::find(src, w).is_some())
-    {
+        .any(|w| memchr::memmem::find(src, w).is_some());
+    // By the path below the repository root: a checkout below a directory called
+    // `tests` holds more than tests.
+    let in_test_dir = cx.options.local(cx.path).components().any(|c| {
+        let c = c.as_os_str();
+        c == "tests" || c == "benches"
+    });
+    let test_file = in_test_dir || crate::names::has_tests(src);
+    // Without a string a file names nothing, unless it has tests: those run in
+    // the package directory, whatever they spell.
+    if !references && !test_file && memchr::memchr(b'"', src).is_none() {
         return;
     }
     SCRATCH.with(|s| {
@@ -102,43 +149,57 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
         let (toks, issues) = &mut *s;
         issues.clear();
         tokenize(src, toks, issues);
-        for i in issues.iter() {
-            out.diagnostic(Uncertainty::new(
-                UncertaintyKind::ParseIncomplete,
-                i.span,
-                i.what,
-            ));
+        if references {
+            for i in issues.iter() {
+                out.diagnostic(Uncertainty::new(
+                    UncertaintyKind::ParseIncomplete,
+                    i.span,
+                    i.what,
+                ));
+            }
+            let file_name = cx
+                .path
+                .file_name()
+                .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
+                .unwrap_or_default();
+            EVAL_BYTES.with(|used| used.set(0));
+            let mut rec = Rec {
+                src,
+                toks,
+                env: CfgEnv::new(cx.options.platform()).with_all_targets(cx.options.all_targets),
+                build_script: file_name == "build.rs",
+                test_file: in_test_dir,
+                file_name,
+                scopes: Vec::new(),
+                pending: None,
+                file_cfg: Tri::True,
+                file_test: false,
+                file_only_test: false,
+                consts: HashMap::new(),
+                const_gen: 0,
+                root_min_const_gen: 0,
+                temporary: HashSet::new(),
+                fs_alias: HashMap::new(),
+                qual_alias: HashMap::new(),
+                insta: None,
+                attr_refs: Vec::new(),
+                last_closed: None,
+                transparent_open: None,
+                attr_work: 0,
+                retained_bytes: 0,
+            };
+            rec.run(out);
         }
-        let file_name = cx
-            .path
-            .file_name()
-            .map(|n| String::from_utf8_lossy(n.as_bytes()).into_owned())
-            .unwrap_or_default();
-        // By the path below the repository root: a checkout below a directory called
-        // `tests` holds more than tests.
-        let in_test_dir = cx.options.local(cx.path).components().any(|c| {
-            let c = c.as_os_str();
-            c == "tests" || c == "benches"
-        });
-        let mut rec = Rec {
-            src,
-            toks,
-            env: CfgEnv::new(cx.options.platform()).with_all_targets(cx.options.all_targets),
-            build_script: file_name == "build.rs",
-            test_file: in_test_dir,
-            file_name,
-            scopes: Vec::new(),
-            pending: None,
-            file_cfg: Tri::True,
-            file_test: false,
-            consts: HashMap::new(),
-            fs_alias: HashMap::new(),
-            qual_alias: HashMap::new(),
-            insta: None,
-            attr_refs: Vec::new(),
-            last_closed: None,
-        };
-        rec.run(out);
+        // The file's path names, for reads of other files whose path cannot be
+        // evaluated (`turborepo_trace_core::names`): those of the code every build
+        // of the crate has, and those of the code only its own tests have.
+        let (always, tests) = crate::names::names_by_build_of(src, toks, in_test_dir);
+        if !always.is_empty() {
+            out.fact(always.encode());
+        }
+        if !tests.is_empty() {
+            out.fact(tests.encode_as(turborepo_trace_core::names::TEST_TAG));
+        }
     });
 }
 
@@ -146,10 +207,37 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
 #[derive(Clone, Debug)]
 struct Scope {
     close: u8,
+    /// Restore bindings shadowed by this block when its delimiter closes.
+    shadowed: HashMap<String, Option<(u64, Option<usize>, Ev)>>,
+    /// Index in `Rec::scopes` of the nearest enclosing lexical
+    /// (non-transparent) scope, or `None` when inside only transparent
+    /// `cfg_if!` token groups at file top level. Maintained in O(1) on push
+    /// so binding declarations never scan the scope stack.
+    owner_scope: Option<usize>,
+    /// Minimum `const_gen` required for a constant in `Rec::consts` to be
+    /// visible in this scope. Bumped in O(1) by `use ...::*;` glob imports so
+    /// sibling glob blocks never drain or restore all outer constants.
+    min_const_gen: u64,
+    /// True for an unknown `cfg_if!` branch (`cfg == Tri::Unknown`): closing it
+    /// must invalidate any binding it declared in the enclosing scope instead
+    /// of restoring a shadowed outer literal.
+    invalidates_outer: bool,
     cfg: Tri,
     test: bool,
+    /// Only a test build has what is inside ([`AttrInfo::only_test`]).
+    only_test: bool,
     /// For an inline module body: its directory segment.
     mod_seg: Option<String>,
+    /// An ancestor inline module had an undecodable `#[path]`. Child modules
+    /// are not looked up as if that attribute were absent.
+    path_unknown: bool,
+    /// Index in `Rec::scopes` of the nearest enclosing inline module
+    /// (`mod_seg.is_some()`), maintained in O(1) on push.
+    current_mod: Option<usize>,
+    /// Index in `Rec::scopes` of the parent inline module of `current_mod`
+    /// (`None` when `current_mod` is a top-level inline module), maintained in
+    /// O(1) on push.
+    parent_mod: Option<usize>,
     /// For a branch of a `cfg_if!`-style chain (`if #[cfg(a)] { … } else …`):
     /// the condition an `else` after it gets, `¬a ∧ ¬(earlier branches)`.
     chain: Option<Tri>,
@@ -161,9 +249,13 @@ struct Pending {
     depth: usize,
     cfg: Option<Tri>,
     test: bool,
+    only_test: bool,
     /// `#[path]` values, with the condition of a `cfg_attr` (true for plain
     /// `#[path]`).
     paths: Vec<(String, Tri)>,
+    /// A `#[path]` string that could not be decoded. The module name is not a
+    /// substitute: rustc still compiles the file the attribute names.
+    path_undecodable: bool,
     /// Set when the attributes follow `if` (a `cfg_if!` branch): the negation
     /// of the earlier branches of the chain.
     if_chain: Option<Tri>,
@@ -174,7 +266,13 @@ struct Pending {
 struct AttrInfo {
     cfg: Option<Tri>,
     test: bool,
+    /// The item is compiled for a test build only: `#[cfg(…)]` with a
+    /// predicate that cannot hold without `test`, or a `#[test]` function.
+    /// `#[cfg(not(test))]` mentions `test` and is the opposite.
+    only_test: bool,
     paths: Vec<(String, Tri)>,
+    /// A `#[path]` string that could not be decoded.
+    path_undecodable: bool,
     /// `#[doc = include_str!("…")]` embeds, with the condition of a `cfg_attr`.
     embeds: Vec<(Ev, Span, Tri)>,
 }
@@ -192,10 +290,16 @@ struct Ev {
 enum Anchor {
     /// No anchor: interpreted by the API (file dir, crate root or cwd).
     Rel,
+    /// A fresh `tempfile` directory. Never infer this for the shared OS temp
+    /// directory.
+    Temporary,
     /// The directory of the current file (`file!()`).
     FileDir,
     /// `env!("CARGO_MANIFEST_DIR")`.
     CrateRoot,
+    /// The end of the canonical prefix, as a literal part and byte offset.
+    /// A later join can extend that literal or add new pattern parts.
+    CanonicalCrateRoot { part: usize, end: usize },
     /// `env!("OUT_DIR")`.
     OutDir,
 }
@@ -245,9 +349,73 @@ impl Ev {
         }
     }
 
+    fn canonicalize(mut self) -> Self {
+        let (part, end) = match &self.val {
+            Value::Str(path) => (0, path.len()),
+            Value::Pattern(parts) => match parts.last() {
+                Some(PatPart::Lit(tail)) => (parts.len() - 1, tail.len()),
+                // A join after a wildcard starts a new literal.
+                _ => (parts.len(), 0),
+            },
+            _ => return Self::unknown("unknown canonical path"),
+        };
+        self.anchor = Anchor::CanonicalCrateRoot { part, end };
+        self
+    }
+
+    fn canonical_parent(mut self, part: usize, end: usize) -> Self {
+        let (index, tail) = match &mut self.val {
+            Value::Str(path) => (0, path),
+            Value::Pattern(parts) => {
+                let index = parts.len().saturating_sub(1);
+                let Some(PatPart::Lit(tail)) = parts.last_mut() else {
+                    return Self::unknown("parent of a computed path");
+                };
+                (index, tail)
+            }
+            _ => return Self::unknown("parent of a computed path"),
+        };
+        // Only a slash starts a new component. Text like `.bak` extends
+        // the last component of the canonical path instead.
+        let offset = if part == index { end } else { 0 };
+        let Some(suffix) = tail.get(offset..) else {
+            return Self::unknown("unknown canonical prefix");
+        };
+        let start = if index == 0 && end == 0 {
+            Some(0)
+        } else {
+            suffix.find('/')
+        };
+        if let Some(start) = start
+            && let Some(parent) = Path::new(&suffix[start..]).parent()
+        {
+            // Rust skips trailing separators and dots before taking a parent.
+            tail.truncate(offset + start + parent.as_os_str().len());
+            tail.truncate(tail.trim_end_matches('/').len().max(offset));
+            if let Value::Pattern(parts) = self.val {
+                self.val = Value::pattern(parts);
+            }
+            return self;
+        }
+        // The climb reaches the canonical prefix. Resolve its links before
+        // climbing, or leave the path uncertain if the prefix is dynamic.
+        if index != 0 {
+            return Self::unknown("parent of a computed canonical path");
+        }
+        tail.truncate(end);
+        self.join(Self::str("..")).canonicalize()
+    }
+
     /// String concatenation (`concat!`, `format!`, `+`): the shared
     /// [`Anchored::concat`] (an anchor is only meaningful at the start).
     fn concat(self, b: Ev) -> Ev {
+        if self.anchor == Anchor::Temporary || b.anchor == Anchor::Temporary {
+            return Self::unknown("formatted temporary path");
+        }
+        let bytes = self.val.known_bytes().saturating_add(b.val.known_bytes());
+        if !note_eval(bytes) {
+            return Self::unknown("string expansion exceeds budget");
+        }
         let (a, ea) = self.into_shared();
         let (b, eb) = b.into_shared();
         Ev::from_shared(a.concat(b), ea.or(eb))
@@ -256,6 +424,18 @@ impl Ev {
     /// `Path::join`: the shared [`Anchored::join`] with [`JoinStyle::Reset`]
     /// (an absolute or anchored argument replaces the base).
     fn join(self, b: Ev) -> Ev {
+        if self.anchor == Anchor::Temporary && b.anchor == Anchor::Rel {
+            // Path::join can replace its base. Keep only literal children on
+            // both Unix and Windows, regardless of the host doing the trace.
+            if b.val.as_str().is_some_and(|s| {
+                !s.contains([':', '\\'])
+                    && !s.starts_with('/')
+                    && !s.split('/').any(|part| part == "..")
+            }) {
+                return self;
+            }
+            return Self::unknown("possible escape from temporary directory");
+        }
         let (a, ea) = self.into_shared();
         let (b, eb) = b.into_shared();
         Ev::from_shared(a.join(b, JoinStyle::Reset), ea.or(eb))
@@ -268,6 +448,7 @@ enum RelBase {
     FileDir,
     CrateRoot,
     Templates,
+    PestGrammar,
     /// The runtime working directory (crate root in tests and build scripts).
     Cwd,
 }
@@ -283,7 +464,16 @@ struct Rec<'a> {
     pending: Option<Pending>,
     file_cfg: Tri,
     file_test: bool,
-    consts: HashMap<String, Ev>,
+    /// `#![cfg(test)]`: only a test build has the file.
+    file_only_test: bool,
+    consts: HashMap<String, (u64, Option<usize>, Ev)>,
+    /// Monotonic generation stamped on constant insertions and glob imports so
+    /// `use ...::*;` hides outer constants in O(1) without draining `consts`.
+    const_gen: u64,
+    /// Minimum `const_gen` visible at file top level.
+    root_min_const_gen: u64,
+    /// Temporary paths are only trusted within straight-line code.
+    temporary: HashSet<String>,
     /// `use std::fs::read_to_string as rts;` → `rts` = (`fs`,
     /// `read_to_string`).
     fs_alias: HashMap<String, (String, String)>,
@@ -299,9 +489,42 @@ struct Rec<'a> {
     /// The last closed `}`: its token index and the chain condition of its
     /// scope.
     last_closed: Option<(usize, Option<Tri>)>,
+    /// Opening delimiter token index of a `cfg_if!` macro invocation whose
+    /// token group does not introduce a lexical scope.
+    transparent_open: Option<usize>,
+    /// Attribute text rescanned while interpreting nested attributes.
+    attr_work: usize,
+    /// Bytes stored in [`Rec::consts`] for this file.
+    retained_bytes: usize,
 }
 
 impl<'a> Rec<'a> {
+    fn current_const_floor(&self) -> u64 {
+        self.scopes
+            .last()
+            .and_then(|s| s.owner_scope)
+            .map_or(self.root_min_const_gen, |owner| {
+                self.scopes[owner].min_const_gen
+            })
+    }
+
+    fn lookup_const(&self, name: &str) -> Option<&Ev> {
+        let floor = self.current_const_floor();
+        self.consts
+            .get(name)
+            .filter(|(const_gen, _, _)| *const_gen >= floor)
+            .map(|(_, _, ev)| ev)
+    }
+
+    /// Scope index of the parent module for a `super::` import from the current
+    /// position (`None` when the parent module is the file root, or `Err(())`
+    /// when not inside any inline module), in O(1).
+    fn super_module_owner(&self) -> Result<Option<usize>, ()> {
+        let scope = self.scopes.last().ok_or(())?;
+        scope.current_mod.ok_or(())?;
+        Ok(scope.parent_mod)
+    }
+
     fn tok(&self, i: usize) -> Option<&'a Tok> {
         self.toks.get(i)
     }
@@ -426,12 +649,26 @@ impl<'a> Rec<'a> {
         (c, t)
     }
 
+    /// Whether only a test build has the code at the current position: it is
+    /// inside an item behind `#[cfg(test)]` or a `#[test]` function. A file
+    /// below `tests/` is not marked: every build of it is a test.
+    fn only_test(&self) -> bool {
+        self.file_only_test
+            || self.scopes.last().is_some_and(|s| s.only_test)
+            || self.pending_active().is_some_and(|p| p.only_test)
+    }
+
     /// Flags for a reference at the current position, or `None` if cfg'd out.
     fn flags(&self) -> Option<RefFlags> {
+        let test = if self.only_test() {
+            RefFlags::TEST
+        } else {
+            RefFlags::empty()
+        };
         match self.state().0 {
             Tri::False => None,
-            Tri::Unknown => Some(RefFlags::CONDITIONAL),
-            Tri::True => Some(RefFlags::empty()),
+            Tri::Unknown => Some(RefFlags::CONDITIONAL | test),
+            Tri::True => Some(test),
         }
     }
 
@@ -451,6 +688,23 @@ impl<'a> Rec<'a> {
         let mut i = 0usize;
         while i < n {
             let t = self.toks[i];
+            // Blocks, closure parameters, patterns, and operations that can
+            // populate a temporary directory from repository files invalidate
+            // temporary provenance.
+            if !self.temporary.is_empty()
+                && (matches!(t.kind, TokKind::Punct(b'{' | b'}' | b'|' | b'#'))
+                    || (self.keyword(i, "let")
+                        && (self.ident(i + 1).is_none() || !self.punct(i + 2, b'=')))
+                    || self.ident(i).is_some_and(|id| {
+                        id.starts_with("copy")
+                            || matches!(
+                                id,
+                                "symlink" | "symlink_file" | "symlink_dir" | "hard_link" | "rename"
+                            )
+                    }))
+            {
+                self.temporary.clear();
+            }
             match t.kind {
                 TokKind::Punct(b'#') => {
                     if self.punct(i + 1, b'[') {
@@ -472,7 +726,8 @@ impl<'a> Rec<'a> {
                     }
                 }
                 TokKind::Punct(c @ (b'{' | b'(' | b'[')) => {
-                    self.open(c, None);
+                    let transparent = self.transparent_open.take_if(|o| *o == i).is_some();
+                    self.open(c, None, transparent, false);
                 }
                 TokKind::Punct(c @ (b'}' | b')' | b']')) => {
                     // Pop to the matching opener within a few levels; a stray closer is
@@ -480,7 +735,33 @@ impl<'a> Rec<'a> {
                     if let Some(k) = self.scopes.iter().rev().take(4).position(|s| s.close == c) {
                         let keep = self.scopes.len() - 1 - k;
                         let chain = self.scopes.get(keep).and_then(|s| s.chain);
-                        self.scopes.truncate(keep);
+                        let drained: Vec<_> = self.scopes.drain(keep..).collect();
+                        let enclosing_owner = self.scopes.last().and_then(|s| s.owner_scope);
+                        for scope in drained.into_iter().rev() {
+                            if scope.invalidates_outer {
+                                if scope.min_const_gen > self.current_const_floor() {
+                                    if let Some(owner) = enclosing_owner {
+                                        self.scopes[owner].min_const_gen = scope.min_const_gen;
+                                    } else {
+                                        self.root_min_const_gen = scope.min_const_gen;
+                                    }
+                                }
+                                for (name, previous) in scope.shadowed {
+                                    self.consts.remove(&name);
+                                    if let Some(owner) = enclosing_owner {
+                                        self.scopes[owner].shadowed.entry(name).or_insert(previous);
+                                    }
+                                }
+                            } else {
+                                for (name, previous) in scope.shadowed {
+                                    if let Some(value) = previous {
+                                        self.consts.insert(name, value);
+                                    } else {
+                                        self.consts.remove(&name);
+                                    }
+                                }
+                            }
+                        }
                         if c == b'}' {
                             self.last_closed = Some((i, chain));
                         }
@@ -530,15 +811,21 @@ impl<'a> Rec<'a> {
         }
     }
 
-    fn open(&mut self, c: u8, mod_seg: Option<String>) {
+    fn open(
+        &mut self,
+        c: u8,
+        mod_seg: Option<String>,
+        transparent_macro: bool,
+        path_unknown: bool,
+    ) {
         let close = match c {
             b'{' => b'}',
             b'(' => b')',
             _ => b']',
         };
-        let (mut cfg, mut test) = match self.scopes.last() {
-            Some(s) => (s.cfg, s.test),
-            None => (Tri::True, false),
+        let (mut cfg, mut test, mut only_test) = match self.scopes.last() {
+            Some(s) => (s.cfg, s.test, s.only_test),
+            None => (Tri::True, false, false),
         };
         let mut chain = None;
         if c == b'{'
@@ -551,12 +838,44 @@ impl<'a> Rec<'a> {
             }
             cfg = cfg.and(pc);
             test |= p.test;
+            only_test |= p.only_test;
         }
+        // Only a definitely-selected `cfg_if!` branch (`cfg == Tri::True`) or
+        // the `cfg_if!` outer token group is transparent to the enclosing scope;
+        // an unknown branch (`Tri::Unknown`, e.g. feature predicates or
+        // `--all-targets`) scopes its bindings so a later read stays conservative
+        // rather than collapsing to the last branch's literal.
+        let transparent = transparent_macro || (chain.is_some() && cfg == Tri::True);
+        let invalidates_outer = chain.is_some() && cfg == Tri::Unknown;
+        let owner_scope = if transparent {
+            self.scopes.last().and_then(|s| s.owner_scope)
+        } else {
+            Some(self.scopes.len())
+        };
+        let min_const_gen = self.current_const_floor();
+        let path_unknown = path_unknown || self.scopes.last().is_some_and(|s| s.path_unknown);
+        let (prev_mod, prev_parent_mod) = self
+            .scopes
+            .last()
+            .map_or((None, None), |s| (s.current_mod, s.parent_mod));
+        let (current_mod, parent_mod) = if mod_seg.is_some() {
+            (Some(self.scopes.len()), prev_mod)
+        } else {
+            (prev_mod, prev_parent_mod)
+        };
         self.scopes.push(Scope {
             close,
+            shadowed: HashMap::new(),
+            owner_scope,
+            min_const_gen,
+            invalidates_outer,
             cfg,
             test,
+            only_test,
             mod_seg,
+            path_unknown,
+            current_mod,
+            parent_mod,
             chain,
         });
     }
@@ -572,9 +891,12 @@ impl<'a> Rec<'a> {
                 if let Some((k, Some(c))) = self.last_closed
                     && k + 1 == i
                 {
-                    self.open(b'{', None);
+                    let parent_cfg = self.scopes.last().map_or(Tri::True, |s| s.cfg);
+                    let else_cfg = parent_cfg.and(c);
+                    self.open(b'{', None, else_cfg == Tri::True, false);
                     if let Some(s) = self.scopes.last_mut() {
-                        s.cfg = s.cfg.and(c);
+                        s.cfg = else_cfg;
+                        s.invalidates_outer = else_cfg == Tri::Unknown;
                     }
                     return Some(i + 2);
                 }
@@ -597,6 +919,9 @@ impl<'a> Rec<'a> {
                 self.tok(o)
                     .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'(' | b'[' | b'{')))
             }) {
+                if name == "cfg_if" {
+                    self.transparent_open = Some(open);
+                }
                 self.macro_call(i, name, open, out);
             }
             return None;
@@ -639,7 +964,9 @@ impl<'a> Rec<'a> {
             p.cfg = Some(p.cfg.map_or(c, |pc| pc.and(c)));
         }
         p.test |= info.test;
+        p.only_test |= info.only_test;
         p.paths.extend(info.paths);
+        p.path_undecodable |= info.path_undecodable;
         close + 1
     }
 
@@ -653,12 +980,14 @@ impl<'a> Rec<'a> {
                     s.cfg = s.cfg.and(c);
                 }
                 s.test |= info.test;
+                s.only_test |= info.only_test;
             }
             None => {
                 if let Some(c) = info.cfg {
                     self.file_cfg = self.file_cfg.and(c);
                 }
                 self.file_test |= info.test;
+                self.file_only_test |= info.only_test;
             }
         }
         close + 1
@@ -686,6 +1015,19 @@ impl<'a> Rec<'a> {
     /// Interprets the attribute contents `toks[start..end]`, and records embeds
     /// from attribute APIs (`#[folder]`, `#[template]`).
     fn attr_info(&mut self, start: usize, end: usize) -> AttrInfo {
+        self.attr_info_depth(start, end, 0)
+    }
+
+    fn attr_info_depth(&mut self, start: usize, end: usize, depth: usize) -> AttrInfo {
+        self.attr_work = self
+            .attr_work
+            .saturating_add(end.saturating_sub(start).max(1));
+        if depth > MAX_ATTR_DEPTH || self.attr_work > MAX_ATTR_WORK {
+            return AttrInfo {
+                cfg: Some(Tri::Unknown),
+                ..AttrInfo::default()
+            };
+        }
         let mut info = AttrInfo::default();
         // Path: a::b::c
         let mut j = start;
@@ -717,6 +1059,7 @@ impl<'a> Rec<'a> {
                 let pred = cfg::parse(self.toks, self.src, &mut k, end);
                 info.cfg = Some(pred.eval(&self.env));
                 info.test = pred.mentions("test");
+                info.only_test = pred.needs("test", &self.env);
             }
             "cfg_attr" if self.punct(j, b'(') => {
                 let close = self.attr_close(j).min(end);
@@ -728,7 +1071,7 @@ impl<'a> Rec<'a> {
                 }
                 // The remaining comma-separated attributes.
                 for (a, b) in self.args(j, close).into_iter().skip(1) {
-                    let inner = self.attr_info(a, b);
+                    let inner = self.attr_info_depth(a, b, depth + 1);
                     info.test |= inner.test;
                     info.embeds.extend(
                         inner
@@ -738,6 +1081,7 @@ impl<'a> Rec<'a> {
                     );
                     info.paths
                         .extend(inner.paths.into_iter().map(|(p, c)| (p, c.and(cond))));
+                    info.path_undecodable |= inner.path_undecodable;
                     if let Some(c) = inner.cfg {
                         // `cfg_attr(p, cfg(x))` is `cfg(any(not(p), x))`.
                         info.cfg = Some((!cond).or(c));
@@ -745,11 +1089,20 @@ impl<'a> Rec<'a> {
                 }
             }
             "path" if self.punct(j, b'=') => {
-                if let Some(s) = self.tok(j + 1).and_then(|t| t.text(self.src)) {
-                    info.paths.push((s.into_owned(), Tri::True));
+                if let Some(t) = self
+                    .tok(j + 1)
+                    .filter(|t| matches!(t.kind, TokKind::Str(_)))
+                {
+                    match t.text(self.src) {
+                        Some(s) => info.paths.push((s.into_owned(), Tri::True)),
+                        None => info.path_undecodable = true,
+                    }
                 }
             }
-            "test" | "bench" => info.test = true,
+            "test" | "bench" => {
+                info.test = true;
+                info.only_test = true;
+            }
             "doc" if self.punct(j, b'=') => {
                 // `include_str!`/`include_bytes!` anywhere in the value, also nested in
                 // `concat!("```\n", include_str!("../examples/x.rs"), "```")`.
@@ -769,6 +1122,13 @@ impl<'a> Rec<'a> {
                         k = close;
                     }
                     k += 1;
+                }
+            }
+            "grammar" if self.punct(j, b'=') => {
+                if let Some(s) = self.tok(j + 1).and_then(|t| t.text(self.src)) {
+                    let span = self.span(start, end.saturating_sub(1));
+                    self.attr_refs
+                        .push((Ev::str(s), RelBase::PestGrammar, span, Tri::True));
                 }
             }
             "folder" if self.punct(j, b'=') => {
@@ -812,6 +1172,26 @@ impl<'a> Rec<'a> {
     // ---- items ----
 
     fn module<'s>(&mut self, i: usize, out: &mut RefSink<'s>) -> Option<usize> {
+        // A macro can substitute a module name (`mod $module;`). There is
+        // no literal file to resolve, but dropping the edge would claim that
+        // the module tree is complete.
+        if self.punct(i + 1, b'$') && self.ident(i + 2).is_some() && self.punct(i + 3, b';') {
+            if let Some(flags) = self.flags() {
+                let span = self.span(i, i + 3);
+                out.push(
+                    RawRef::new(RefKind::Mod, Specifier::Unknown, span)
+                        .with_base(Base::Language(MOD))
+                        .with_flags(flags)
+                        .with_uncertainty(Uncertainty::new(
+                            UncertaintyKind::ComputedSpecifier,
+                            span,
+                            "macro-generated module name",
+                        )),
+                );
+            }
+            self.pending = None;
+            return Some(i + 4);
+        }
         let name = self.ident(i + 1)?.to_owned();
         let j = i + 2;
         if self.punct(j, b';') {
@@ -820,12 +1200,23 @@ impl<'a> Rec<'a> {
             return Some(j + 1);
         }
         if self.punct(j, b'{') {
-            let seg = self
-                .pending_active()
-                .and_then(|p| p.paths.iter().find(|(_, c)| *c == Tri::True))
-                .map(|(p, _)| p.clone())
-                .unwrap_or(name);
-            self.open(b'{', Some(seg));
+            let undecodable = self.pending_active().is_some_and(|p| p.path_undecodable);
+            let seg = if undecodable {
+                None
+            } else {
+                self.pending_active()
+                    .and_then(|p| p.paths.iter().find(|(_, c)| *c == Tri::True))
+                    .map(|(p, _)| p.clone())
+                    .or(Some(name))
+            };
+            if undecodable && self.flags().is_some() {
+                out.diagnostic(Uncertainty::new(
+                    UncertaintyKind::ParseIncomplete,
+                    self.span(i, j),
+                    "undecodable #[path] attribute; module directory is not known",
+                ));
+            }
+            self.open(b'{', seg, false, undecodable);
             return Some(j + 1);
         }
         None
@@ -843,10 +1234,23 @@ impl<'a> Rec<'a> {
                 format!("{inline}::{s}")
             }
         };
-        let paths = self
+        let (paths, undecodable) = self
             .pending_active()
-            .map(|p| p.paths.clone())
+            .map(|p| (p.paths.clone(), p.path_undecodable))
             .unwrap_or_default();
+        if undecodable || self.scopes.iter().any(|s| s.path_unknown) {
+            out.push(
+                RawRef::new(RefKind::Mod, Specifier::Unknown, span)
+                    .with_base(Base::Language(MOD))
+                    .with_flags(flags)
+                    .with_uncertainty(Uncertainty::new(
+                        UncertaintyKind::ParseIncomplete,
+                        span,
+                        "undecodable #[path] attribute; module file is not known",
+                    )),
+            );
+            return;
+        }
         if let Some((p, _)) = paths.iter().find(|(_, c)| *c == Tri::True) {
             out.push(mod_ref(MOD_PATH, spec(p), span, flags));
             return;
@@ -893,6 +1297,27 @@ impl<'a> Rec<'a> {
                         leaf = true;
                     }
                 }
+                TokKind::Punct(b'*') => {
+                    // Only `use super::*;` directly at the top of an inline
+                    // module before any local constant shadowing is guaranteed
+                    // to re-import the exact parent-module bindings already in
+                    // `self.consts`. Any other glob import advances the scope
+                    // generation floor in O(1).
+                    let preserves_parent = path.as_slice() == ["super"]
+                        && self
+                            .scopes
+                            .last()
+                            .is_some_and(|s| s.mod_seg.is_some() && s.shadowed.is_empty());
+                    if self.flags().is_some() && !preserves_parent {
+                        self.const_gen += 1;
+                        if let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope) {
+                            self.scopes[owner].min_const_gen = self.const_gen;
+                        } else {
+                            self.root_min_const_gen = self.const_gen;
+                        }
+                    }
+                    leaf = false;
+                }
                 TokKind::Punct(b'{') => marks.push(path.len()),
                 TokKind::Punct(b',') => {
                     if leaf {
@@ -910,7 +1335,6 @@ impl<'a> Rec<'a> {
                     alias = None;
                     path.truncate(marks.pop().unwrap_or(0));
                 }
-                TokKind::Punct(b'*') => leaf = false,
                 _ => {}
             }
             j += 1;
@@ -930,7 +1354,28 @@ impl<'a> Rec<'a> {
         let Some(name) = path.last().cloned() else {
             return;
         };
+        let unaliased = alias.is_none();
         let local = alias.unwrap_or_else(|| name.clone());
+        let preserves_super = path.len() == 2
+            && path[0] == "super"
+            && unaliased
+            && self.super_module_owner().ok().is_some_and(|parent_mod| {
+                let floor = self.current_const_floor();
+                self.consts
+                    .get(&local)
+                    .is_some_and(|(g, owner, _)| *g >= floor && *owner == parent_mod)
+            });
+        if self.flags().is_some() && !preserves_super {
+            self.temporary.remove(&local);
+            if let Some(previous) = self.consts.remove(&local)
+                && let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope)
+            {
+                self.scopes[owner]
+                    .shadowed
+                    .entry(local.clone())
+                    .or_insert(Some(previous));
+            }
+        }
         let parent = path.len().checked_sub(2).map(|k| path[k].as_str());
         if matches!(parent, Some("fs" | "fs_err"))
             && api::lookup(APIS, Some("fs"), &name, CallStyle::Call).is_some()
@@ -955,52 +1400,55 @@ impl<'a> Rec<'a> {
         let Some(name) = self.ident(at).map(str::to_owned) else {
             return;
         };
-        let lim = (i + MAX_ARG_TOKENS).min(self.toks.len());
-        let mut depth = 0usize;
-        let mut eq = None;
-        let mut end = None;
-        for j in at + 1..lim {
-            match self.toks[j].kind {
-                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
-                TokKind::Punct(b')' | b']' | b'}') => {
-                    if depth == 0 {
-                        return;
-                    }
-                    depth -= 1;
-                }
-                TokKind::Punct(b'=') if depth == 0 && eq.is_none() => eq = Some(j),
-                TokKind::Punct(b';') if depth == 0 => {
-                    end = Some(j);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let (Some(eq), Some(end)) = (eq, end) else {
-            return;
-        };
-        // `==`, `=>`, `<=`, ... are not the binding `=`.
-        if self
-            .toks
-            .get(eq + 1)
-            .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'=' | b'>')))
-        {
-            return;
-        }
         // A binding behind a false `#[cfg]` must not shadow the live one.
         let Some(flags) = self.flags() else {
             return;
         };
-        let mut k = eq + 1;
-        let ev = self.expr(&mut k, end, 0);
-        if k != end {
+        // The old binding is in scope in the initializer, but never after
+        // the declaration, even if we cannot evaluate its replacement.
+        let (value, escapes_temp) = self.initializer(i, at);
+        self.temporary.remove(&name);
+        let previous = self.consts.remove(&name);
+        if (previous.is_some() || value.is_some())
+            && let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope)
+        {
+            self.scopes[owner]
+                .shadowed
+                .entry(name.clone())
+                .or_insert(previous);
+        }
+        let Some((ev, span)) = value else {
+            if escapes_temp {
+                self.temporary.clear();
+            }
+            return;
+        };
+        if ev.anchor == Anchor::Temporary {
+            if self.keyword(i, "let")
+                && at == i + 1
+                && self.punct(at + 1, b'=')
+                && self.pending_active().is_none_or(|p| p.cfg.is_none())
+                && ev.val.as_str().is_some()
+            {
+                self.temporary.insert(name);
+            } else if escapes_temp {
+                self.temporary.clear();
+            }
             return;
         }
-        if matches!(ev.anchor, Anchor::CrateRoot | Anchor::FileDir) {
+        if escapes_temp {
+            // A binding derived from a temporary path (such as `.display().to_string()`)
+            // could not be tracked as `Anchor::Temporary`; drop temporary provenance
+            // so later reads cannot miss fixture writes through the escaped alias.
+            self.temporary.clear();
+        }
+        if matches!(
+            ev.anchor,
+            Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. } | Anchor::FileDir
+        ) {
             let n = path::normalize(ev.val.clone(), true);
             let file = (ev.anchor == Anchor::FileDir).then_some(self.file_name.as_str());
             if !anchor::is_trivial(&n, file) && anchor::has_static_prefix(&n) {
-                let span = self.span(eq + 1, end - 1);
                 let phase = if self.build_script {
                     turborepo_trace_core::Phase::Build
                 } else {
@@ -1013,8 +1461,71 @@ impl<'a> Rec<'a> {
             }
         }
         if ev.val.as_str().is_some() || ev.anchor != Anchor::Rel {
-            self.consts.insert(name, ev);
+            let bytes = ev.val.known_bytes();
+            if self.retained_bytes.saturating_add(bytes) <= MAX_RETAINED_BYTES {
+                self.retained_bytes = self.retained_bytes.saturating_add(bytes);
+                let owner = self.scopes.last().and_then(|s| s.owner_scope);
+                self.const_gen += 1;
+                self.consts.insert(name, (self.const_gen, owner, ev));
+            }
         }
+    }
+
+    fn initializer(&self, i: usize, at: usize) -> (Option<(Ev, Span)>, bool) {
+        let lim = (i + MAX_ARG_TOKENS).min(self.toks.len());
+        let mut depth = 0usize;
+        let mut eq = None;
+        let mut end = None;
+        for j in at + 1..lim {
+            match self.toks[j].kind {
+                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
+                TokKind::Punct(b')' | b']' | b'}') => {
+                    if depth == 0 {
+                        return (None, false);
+                    }
+                    depth -= 1;
+                }
+                TokKind::Punct(b'=') if depth == 0 && eq.is_none() => eq = Some(j),
+                TokKind::Punct(b';') if depth == 0 => {
+                    end = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (Some(eq), Some(end)) = (eq, end) else {
+            return (None, false);
+        };
+        // `==`, `=>`, `<=`, ... are not the binding `=`.
+        if self
+            .toks
+            .get(eq + 1)
+            .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'=' | b'>')))
+        {
+            return (None, false);
+        }
+        let escapes_temp = !self.temporary.is_empty()
+            && (eq + 1..end).any(|j| self.ident(j).is_some_and(|id| self.temporary.contains(id)))
+            && !(eq + 1..end).any(|j| {
+                matches!(
+                    self.ident(j),
+                    Some(
+                        "read"
+                            | "read_to_string"
+                            | "read_dir"
+                            | "metadata"
+                            | "open"
+                            | "open_buffered"
+                            | "exists"
+                            | "is_file"
+                            | "is_dir"
+                    )
+                )
+            });
+        let mut k = eq + 1;
+        let ev = self.expr(&mut k, end, 0);
+        let value = (k == end && eq + 1 < end).then(|| (ev, self.span(eq + 1, end - 1)));
+        (value, escapes_temp)
     }
 
     // ---- macros and calls ----
@@ -1029,9 +1540,19 @@ impl<'a> Rec<'a> {
 
     fn macro_call<'s>(&mut self, i: usize, name: &str, open: usize, out: &mut RefSink<'s>) {
         let close = self.matching(open);
+        // Unmodeled macros given a temporary-path binding (e.g. `duct::cmd!`
+        // running `cp`) can populate the temporary directory from repository
+        // files, so drop temporary provenance unless the macro is known pure.
+        if !self.temporary.is_empty()
+            && !is_benign_temp_macro(name)
+            && (open + 1..close)
+                .any(|k| self.ident(k).is_some_and(|id| self.temporary.contains(id)))
+        {
+            self.temporary.clear();
+        }
         let span = self.span(i, close.min(self.toks.len().saturating_sub(1)));
         match name {
-            "include" | "include_str" | "include_bytes" => {
+            "include" | "include_str" | "include_bytes" | "doctest" => {
                 let Some(flags) = self.flags() else { return };
                 let args = self.args(open, close);
                 let ev = match args.first() {
@@ -1272,16 +1793,16 @@ impl<'a> Rec<'a> {
             return;
         }
         let method = i > 0 && self.punct(i - 1, b'.');
+        let qual = (!method).then(|| {
+            self.qualifier(i)
+                .map(|q| self.qual_alias.get(q).map_or(q, String::as_str))
+        });
         let entry = if method {
-            if !self.build_script {
-                return;
-            }
-            api::lookup(APIS, Some("cc::Build"), name, CallStyle::Call)
+            self.build_script
+                .then(|| api::lookup(APIS, Some("cc::Build"), name, CallStyle::Call))
+                .flatten()
         } else {
-            let qual = self
-                .qualifier(i)
-                .map(|q| self.qual_alias.get(q).map_or(q, String::as_str));
-            match qual {
+            match qual.flatten() {
                 Some(q) => api::lookup(APIS, Some(q), name, CallStyle::Call)
                     .or_else(|| api::lookup(LOADERS, Some(q), name, CallStyle::Call)),
                 None => self
@@ -1290,7 +1811,22 @@ impl<'a> Rec<'a> {
                     .and_then(|(q, n)| api::lookup(APIS, Some(q), n, CallStyle::Call)),
             }
         };
-        let Some(e) = entry else { return };
+        let Some(e) = entry else {
+            // An unmodeled call handed a temporary-path binding (e.g. a helper
+            // that copies repository fixtures into `dir.path()`, or
+            // `Fixture::new("fixtures", dir.path())`, or
+            // `Command::new("cp").arg(&dst)`) can populate the temporary
+            // directory from repository files, so drop temporary provenance.
+            if !self.temporary.is_empty() && !is_benign_temp_call(qual.flatten(), name, method) {
+                let close = self.matching(i + 1);
+                if (i + 2..close)
+                    .any(|k| self.ident(k).is_some_and(|id| self.temporary.contains(id)))
+                {
+                    self.temporary.clear();
+                }
+            }
+            return;
+        };
         let Some(flags) = self.flags() else { return };
         let open = i + 1;
         let close = self.matching(open);
@@ -1299,6 +1835,13 @@ impl<'a> Rec<'a> {
             return;
         };
         let ev = self.eval_range(a, b);
+        if ev.anchor == Anchor::Temporary
+            && ev.val.as_str().is_some()
+            && matches!(e.kind, RefKind::FsRead | RefKind::FsReadDir)
+            && !self.build_script
+        {
+            return;
+        }
         let base = match e.base {
             api::BaseRule::PackageRoot => RelBase::CrateRoot,
             api::BaseRule::FileDir => RelBase::FileDir,
@@ -1339,6 +1882,7 @@ impl<'a> Rec<'a> {
         let test_cwd = self.build_script || self.state().1;
         let mut uncertainty = None;
         let (base, val) = match ev.anchor {
+            Anchor::Temporary => (Base::Cwd, Value::unknown("temporary path")),
             Anchor::OutDir => {
                 let rest = match &ev.val {
                     Value::Str(s) => s.clone(),
@@ -1354,7 +1898,9 @@ impl<'a> Rec<'a> {
                         format!("{spec} is generated by the build script"),
                     ));
             }
-            Anchor::CrateRoot => (Base::Language(CRATE_ROOT), strip_root(ev.val)),
+            Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. } => {
+                (Base::Language(CRATE_ROOT), strip_root(ev.val))
+            }
             Anchor::FileDir => (Base::FileDir, ev.val),
             Anchor::Rel => {
                 if path::starts_absolute(&ev.val) {
@@ -1363,6 +1909,7 @@ impl<'a> Rec<'a> {
                     match rel {
                         RelBase::FileDir => (Base::FileDir, ev.val),
                         RelBase::CrateRoot => (Base::Language(CRATE_ROOT), ev.val),
+                        RelBase::PestGrammar => (Base::Language(PEST_GRAMMAR), ev.val),
                         RelBase::Templates => (Base::Language(TEMPLATES), ev.val),
                         RelBase::Cwd if test_cwd => (Base::Language(CRATE_ROOT), ev.val),
                         RelBase::Cwd => {
@@ -1456,7 +2003,35 @@ impl<'a> Rec<'a> {
                 *i = close + 1;
             }
             ev = match (m, arg) {
+                ("join", Some(a))
+                    if ev.anchor == Anchor::Temporary
+                        && a.anchor == Anchor::Rel
+                        && !(*i == start + 5
+                            && self
+                                .tok(start + 3)
+                                .is_some_and(|t| matches!(t.kind, TokKind::Str(_)))) =>
+                {
+                    Ev::unknown("dynamic temporary path")
+                }
                 ("join", Some(a)) => ev.join(a),
+                ("path" | "unwrap" | "expect" | "as_path" | "to_path_buf", _)
+                    if ev.anchor == Anchor::Temporary && self.punct(start + 2, b'(') =>
+                {
+                    ev
+                }
+                _ if ev.anchor == Anchor::Temporary => Ev::unknown("transformed temporary path"),
+                ("canonicalize", None)
+                    if self.punct(start + 2, b'(')
+                        && matches!(
+                            ev.anchor,
+                            Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. }
+                        ) =>
+                {
+                    ev.canonicalize()
+                }
+                ("parent", None) if let Anchor::CanonicalCrateRoot { part, end } = ev.anchor => {
+                    ev.canonical_parent(part, end)
+                }
                 ("parent", None) => match path::dirname(ev.val.clone(), ev.anchor != Anchor::Rel) {
                     Some(v) => Ev { val: v, ..ev },
                     None => Ev::unknown(self.text(start, *i)),
@@ -1554,6 +2129,14 @@ impl<'a> Rec<'a> {
                         .len()
                         .checked_sub(2)
                         .map_or(("", last), |k| (segs[k], last));
+                    if close == open + 1
+                        && matches!(
+                            segs.as_slice(),
+                            ["tempfile", "tempdir"] | ["tempfile", "TempDir", "new"]
+                        )
+                    {
+                        return Ev::anchored(Anchor::Temporary);
+                    }
                     return match callee {
                         ("Path" | "PathBuf" | "String" | "OsStr" | "OsString", _)
                         | (_, "Path" | "PathBuf") => match self.args(open, close).first() {
@@ -1563,10 +2146,13 @@ impl<'a> Rec<'a> {
                         _ => Ev::unknown(self.text(start, (*i).min(end))),
                     };
                 }
+                if segs.len() == 1 && self.temporary.contains(last) {
+                    return Ev::anchored(Anchor::Temporary);
+                }
                 if segs.len() == 1
-                    && let Some(c) = self.consts.get(last)
+                    && let Some(c) = self.lookup_const(last)
                 {
-                    return c.clone();
+                    return budgeted_clone(c);
                 }
                 Ev::unknown(self.text(start, *i))
             }
@@ -1662,16 +2248,16 @@ impl<'a> Rec<'a> {
                     let inner = &fmt[k + 1..ce];
                     let key = inner.split(':').next().unwrap_or("").trim();
                     let v = if key.is_empty() {
-                        let v = positional.get(next_pos).cloned();
+                        let v = positional.get(next_pos).map(budgeted_clone);
                         next_pos += 1;
                         v
                     } else if let Ok(n) = key.parse::<usize>() {
-                        positional.get(n).cloned()
+                        positional.get(n).map(budgeted_clone)
                     } else {
                         named
                             .get(key)
-                            .cloned()
-                            .or_else(|| self.consts.get(key).cloned())
+                            .map(budgeted_clone)
+                            .or_else(|| self.lookup_const(key).map(budgeted_clone))
                     };
                     acc = acc.concat(Ev::str(std::mem::take(&mut lit)));
                     acc = acc.concat(v.unwrap_or_else(|| Ev::unknown(format!("{{{inner}}}"))));
@@ -1725,4 +2311,73 @@ fn expand_manifest_var(s: &str) -> Ev {
         };
     }
     Ev::str(s)
+}
+
+/// Whether an unmodeled call given a temporary-path binding cannot populate
+/// that directory from repository files on its own (nested tracked reads like
+/// `fs::write(&dst, fs::read("fixture")?)` are extracted separately).
+fn is_benign_temp_call(qual: Option<&str>, name: &str, method: bool) -> bool {
+    if method {
+        matches!(
+            name,
+            "path"
+                | "join"
+                | "as_path"
+                | "to_path_buf"
+                | "unwrap"
+                | "expect"
+                | "display"
+                | "exists"
+                | "is_file"
+                | "is_dir"
+                | "to_str"
+                | "to_string_lossy"
+                | "file_name"
+                | "extension"
+                | "strip_prefix"
+                | "starts_with"
+                | "ends_with"
+                | "clone"
+                | "as_ref"
+                | "into"
+                | "to_owned"
+                | "as_os_str"
+        )
+    } else {
+        matches!(
+            (qual, name),
+            (
+                Some("fs" | "fs_err"),
+                "write"
+                    | "create_dir"
+                    | "create_dir_all"
+                    | "remove_file"
+                    | "remove_dir"
+                    | "remove_dir_all"
+            ) | (Some("File"), "create")
+                | (Some("Path"), "new")
+                | (Some("PathBuf"), "from")
+        )
+    }
+}
+
+/// Macros that only inspect, format, or assert on arguments without populating
+/// temporary directories from repository files.
+fn is_benign_temp_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "println"
+            | "eprintln"
+            | "print"
+            | "eprint"
+            | "dbg"
+            | "matches"
+            | "cfg_if"
+    )
 }

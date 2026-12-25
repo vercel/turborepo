@@ -1,17 +1,18 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use node_semver::{Range, Version};
 use serde::Deserialize;
 use tracing::debug;
-use turbopath::{AbsoluteSystemPath, RelativeUnixPath, RelativeUnixPathBuf};
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES, RelativeUnixPath, RelativeUnixPathBuf};
 
 use super::npmrc;
 use crate::{
     package_json::PackageJson,
     package_manager::{Error, PackageManager},
+    repo_files::RepoFiles,
 };
 
 pub const LOCKFILE: &str = "pnpm-lock.yaml";
@@ -23,6 +24,7 @@ pub const WORKSPACE_CONFIGURATION_PATH: &str = "pnpm-workspace.yaml";
 /// decided by `lockfileVersion` in `pnpm-lock.yaml`. In the future, this would
 /// be better represented by the semver to allow better gating of behavior
 /// based on when it changed in pnpm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PnpmVersion {
     Pnpm6,
     Pnpm7And8,
@@ -134,7 +136,7 @@ pub fn prune_workspace_patches<R: AsRef<RelativeUnixPath>>(
     if !workspace_yaml_path.exists() {
         return Ok(());
     }
-    let contents = workspace_yaml_path.read_to_string()?;
+    let contents = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
     let output = prune_workspace_patches_contents(&contents, patches)?;
     workspace_yaml_path.create_with_contents(output)?;
     Ok(())
@@ -171,9 +173,19 @@ pub fn patch_paths_for_keys(
         return Ok(Vec::new());
     }
 
+    let contents = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
+    patch_paths_for_keys_in_contents(Some(&contents), patch_keys)
+}
+
+pub fn patch_paths_for_keys_in_contents(
+    contents: Option<&str>,
+    patch_keys: &[String],
+) -> Result<Vec<RelativeUnixPathBuf>, std::io::Error> {
+    let Some(contents) = contents else {
+        return Ok(Vec::new());
+    };
     let patch_keys: HashSet<&str> = patch_keys.iter().map(String::as_str).collect();
-    let contents = workspace_yaml_path.read_to_string()?;
-    let workspace: PnpmWorkspace = serde_yaml_ng::from_str(&contents)
+    let workspace: PnpmWorkspace = serde_yaml_ng::from_str(contents)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     Ok(workspace
@@ -184,26 +196,44 @@ pub fn patch_paths_for_keys(
         .collect())
 }
 
-pub fn link_workspace_packages(pnpm_version: PnpmVersion, repo_root: &AbsoluteSystemPath) -> bool {
-    link_workspace_packages_from_path(pnpm_version, repo_root, WORKSPACE_CONFIGURATION_PATH)
+pub fn link_workspace_packages(
+    pnpm_version: PnpmVersion,
+    repo_root: &AbsoluteSystemPath,
+    repo_files: &RepoFiles,
+) -> bool {
+    link_workspace_packages_from_path(
+        pnpm_version,
+        repo_root,
+        WORKSPACE_CONFIGURATION_PATH,
+        repo_files,
+    )
 }
 
 pub fn link_workspace_packages_from_path(
     pnpm_version: PnpmVersion,
     repo_root: &AbsoluteSystemPath,
-    workspace_configuration_path: &str,
+    workspace_configuration_path: &'static str,
+    _repo_files: &RepoFiles,
+) -> bool {
+    let workspace = matches!(pnpm_version, PnpmVersion::Pnpm9)
+        .then(|| read_workspace_file(repo_root, workspace_configuration_path))
+        .flatten();
+    link_workspace_packages_resolved(pnpm_version, repo_root, workspace.as_ref())
+}
+
+/// Whether pnpm links workspace packages, using a `pnpm-workspace.yaml`
+/// already read by resolution instead of reading it again.
+pub(crate) fn link_workspace_packages_resolved(
+    pnpm_version: PnpmVersion,
+    repo_root: &AbsoluteSystemPath,
+    workspace: Option<&PnpmWorkspaceFile>,
 ) -> bool {
     let npmrc_config = npmrc::NpmRc::from_file(repo_root)
         .inspect_err(|e| debug!("unable to read npmrc: {e}"))
         .unwrap_or_default();
     let workspace_config = matches!(pnpm_version, PnpmVersion::Pnpm9)
-        .then(|| {
-            PnpmWorkspace::from_file(repo_root, workspace_configuration_path)
-                .inspect_err(|e| debug!("unable to read {workspace_configuration_path}: {e}"))
-                .ok()
-        })
-        .flatten()
-        .and_then(|config| config.link_workspace_packages());
+        .then(|| workspace.and_then(PnpmWorkspaceFile::link_workspace_packages))
+        .flatten();
     workspace_config
         .or(npmrc_config.link_workspace_packages)
         // The default for pnpm 9 is false if not explicitly set
@@ -214,20 +244,19 @@ pub fn link_workspace_packages_from_path(
         })
 }
 
-pub fn get_configured_workspace_globs(repo_root: &AbsoluteSystemPath) -> Option<Vec<String>> {
-    get_configured_workspace_globs_from_path(repo_root, WORKSPACE_CONFIGURATION_PATH)
+pub fn get_configured_workspace_globs(
+    repo_root: &AbsoluteSystemPath,
+    repo_files: &RepoFiles,
+) -> Option<Vec<String>> {
+    get_configured_workspace_globs_from_path(repo_root, WORKSPACE_CONFIGURATION_PATH, repo_files)
 }
 
 pub fn get_configured_workspace_globs_from_path(
     repo_root: &AbsoluteSystemPath,
-    workspace_configuration_path: &str,
+    workspace_configuration_path: &'static str,
+    _repo_files: &RepoFiles,
 ) -> Option<Vec<String>> {
-    let pnpm_workspace = PnpmWorkspace::from_file(repo_root, workspace_configuration_path).ok()?;
-    if pnpm_workspace.packages.is_empty() {
-        None
-    } else {
-        Some(pnpm_workspace.packages.clone())
-    }
+    read_workspace_file(repo_root, workspace_configuration_path)?.packages()
 }
 
 pub fn get_default_exclusions() -> &'static [&'static str] {
@@ -236,18 +265,76 @@ pub fn get_default_exclusions() -> &'static [&'static str] {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PnpmWorkspace {
+pub(crate) struct PnpmWorkspace {
     pub packages: Vec<String>,
     link_workspace_packages: Option<LinkWorkspacePackages>,
     #[serde(rename = "patchedDependencies")]
     patched_dependencies:
         Option<std::collections::BTreeMap<String, turbopath::RelativeUnixPathBuf>>,
     /// Default catalog (`catalog:` protocol resolves to these)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_catalog")]
     pub catalog: HashMap<String, String>,
     /// Named catalogs (`catalog:<name>` protocol resolves to these)
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_catalogs")]
     pub catalogs: HashMap<String, HashMap<String, String>>,
+}
+
+/// Read the `catalog` field of `pnpm-workspace.yaml`.
+///
+/// pnpm 12 lets the default catalog carry its settings beside its entries, as
+/// in `catalog: { unused: prune, entries: { zod: ^4.0.0 } }`. Without `entries`
+/// every key is a package, `unused` included, which is how pnpm reads it.
+/// pnpm treats a null `catalog` as if the field is absent.
+fn deserialize_catalog<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_yaml_ng::Value::deserialize(deserializer)?;
+    let mapping = match value {
+        serde_yaml_ng::Value::Mapping(mapping) => mapping,
+        serde_yaml_ng::Value::Null => return Ok(HashMap::new()),
+        _ => {
+            return Err(serde::de::Error::custom(
+                "catalog must be a map of package versions",
+            ));
+        }
+    };
+
+    let entries = match mapping.get("entries") {
+        Some(serde_yaml_ng::Value::Mapping(entries)) => entries,
+        _ => &mapping,
+    };
+
+    let mut catalog = HashMap::with_capacity(entries.len());
+    for (name, version) in entries {
+        catalog.insert(
+            catalog_scalar(name).map_err(serde::de::Error::custom)?,
+            catalog_scalar(version).map_err(serde::de::Error::custom)?,
+        );
+    }
+    Ok(catalog)
+}
+
+/// Read the `catalogs` field of `pnpm-workspace.yaml`. pnpm treats a null value
+/// as if the field is absent.
+fn deserialize_catalogs<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, HashMap<String, String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// A YAML scalar as its text, so an unquoted `123:` package name or `zod: 19`
+/// version range reads the way pnpm reads it.
+fn catalog_scalar(value: &serde_yaml_ng::Value) -> Result<String, &'static str> {
+    match value {
+        serde_yaml_ng::Value::String(text) => Ok(text.clone()),
+        serde_yaml_ng::Value::Number(number) => Ok(number.to_string()),
+        serde_yaml_ng::Value::Bool(flag) => Ok(flag.to_string()),
+        _ => Err("catalog entries must be strings"),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,35 +344,66 @@ enum LinkWorkspacePackages {
     Str(String),
 }
 
-/// The most recently parsed `pnpm-workspace.yaml`, keyed by its contents.
+/// A parsed `pnpm-workspace.yaml` and the file it came from.
 ///
-/// A single command reads the workspace file several times: repository
-/// inference, workspace discovery, and the catalog and `linkWorkspacePackages`
-/// lookups. The file is still read every time, so a change on disk is always
-/// picked up, but identical contents are parsed only once. Parse errors are
-/// not cached.
-static LAST_PARSED_WORKSPACE: Mutex<Option<(String, Arc<PnpmWorkspace>)>> = Mutex::new(None);
+/// A resolution reads this file once and passes the parsed settings on, so
+/// workspace globs, `linkWorkspacePackages`, and catalogs all come from the
+/// same read.
+#[derive(Debug, Clone)]
+pub(crate) struct PnpmWorkspaceFile {
+    path: &'static str,
+    workspace: Arc<PnpmWorkspace>,
+}
 
-impl PnpmWorkspace {
-    pub fn from_file(
-        repo_root: &AbsoluteSystemPath,
-        workspace_configuration_path: &str,
-    ) -> Result<Arc<Self>, Error> {
-        let workspace_yaml_path = repo_root.join_component(workspace_configuration_path);
-        let workspace_yaml = workspace_yaml_path.read_to_string()?;
-        if let Ok(last) = LAST_PARSED_WORKSPACE.lock()
-            && let Some((contents, workspace)) = last.as_ref()
-            && *contents == workspace_yaml
-        {
-            return Ok(Arc::clone(workspace));
-        }
-        let workspace: Arc<Self> = Arc::new(serde_yaml_ng::from_str(&workspace_yaml)?);
-        if let Ok(mut last) = LAST_PARSED_WORKSPACE.lock() {
-            *last = Some((workspace_yaml, Arc::clone(&workspace)));
-        }
-        Ok(workspace)
+impl PnpmWorkspaceFile {
+    pub(crate) fn read(repo_root: &AbsoluteSystemPath, path: &'static str) -> Result<Self, Error> {
+        let workspace_yaml_path = repo_root.join_component(path);
+        let workspace_yaml = workspace_yaml_path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES)?;
+        let workspace = serde_yaml_ng::from_str(&workspace_yaml)?;
+        Ok(Self {
+            path,
+            workspace: Arc::new(workspace),
+        })
     }
 
+    pub(crate) fn path(&self) -> &'static str {
+        self.path
+    }
+
+    pub(crate) fn packages(&self) -> Option<Vec<String>> {
+        if self.workspace.packages.is_empty() {
+            None
+        } else {
+            Some(self.workspace.packages.clone())
+        }
+    }
+
+    pub(crate) fn link_workspace_packages(&self) -> Option<bool> {
+        self.workspace.link_workspace_packages()
+    }
+
+    pub(crate) fn catalogs(&self) -> Option<PnpmCatalogs> {
+        if self.workspace.catalog.is_empty() && self.workspace.catalogs.is_empty() {
+            return None;
+        }
+        Some(PnpmCatalogs {
+            default: self.workspace.catalog.clone(),
+            named: self.workspace.catalogs.clone(),
+            alias_default_name: true,
+        })
+    }
+}
+
+pub(crate) fn read_workspace_file(
+    repo_root: &AbsoluteSystemPath,
+    path: &'static str,
+) -> Option<PnpmWorkspaceFile> {
+    PnpmWorkspaceFile::read(repo_root, path)
+        .inspect_err(|e| debug!("unable to read {path}: {e}"))
+        .ok()
+}
+
+impl PnpmWorkspace {
     fn link_workspace_packages(&self) -> Option<bool> {
         let config = self.link_workspace_packages.as_ref()?;
         match config {
@@ -297,31 +415,30 @@ impl PnpmWorkspace {
 
 /// Read catalog definitions from pnpm-workspace.yaml. Returns `None` if the
 /// file doesn't exist or can't be parsed (non-fatal).
-pub fn read_catalogs(repo_root: &AbsoluteSystemPath) -> Option<PnpmCatalogs> {
-    read_catalogs_from_path(repo_root, WORKSPACE_CONFIGURATION_PATH)
+pub fn read_catalogs(
+    repo_root: &AbsoluteSystemPath,
+    repo_files: &RepoFiles,
+) -> Option<PnpmCatalogs> {
+    read_catalogs_from_path(repo_root, WORKSPACE_CONFIGURATION_PATH, repo_files)
 }
 
 pub fn read_catalogs_from_path(
     repo_root: &AbsoluteSystemPath,
-    workspace_configuration_path: &str,
+    workspace_configuration_path: &'static str,
+    _repo_files: &RepoFiles,
 ) -> Option<PnpmCatalogs> {
-    let workspace = PnpmWorkspace::from_file(repo_root, workspace_configuration_path)
-        .inspect_err(|e| debug!("unable to read {workspace_configuration_path}: {e}"))
-        .ok()?;
-    if workspace.catalog.is_empty() && workspace.catalogs.is_empty() {
-        return None;
-    }
-    Some(PnpmCatalogs {
-        default: workspace.catalog.clone(),
-        named: workspace.catalogs.clone(),
-    })
+    read_workspace_file(repo_root, workspace_configuration_path)?.catalogs()
 }
 
-/// Resolved catalog definitions from pnpm-workspace.yaml.
+/// Resolved catalog definitions from `pnpm-workspace.yaml` or `vlt.json`.
 #[derive(Debug, Default)]
 pub struct PnpmCatalogs {
     pub default: HashMap<String, String>,
     pub named: HashMap<String, HashMap<String, String>>,
+    /// Whether `catalog:default` aliases the unnamed `default` catalog.
+    /// pnpm treats `catalog:` and `catalog:default` as aliases; vlt treats
+    /// `catalog` and `catalogs.default` as separate namespaces.
+    pub alias_default_name: bool,
 }
 
 impl PnpmCatalogs {
@@ -330,11 +447,12 @@ impl PnpmCatalogs {
     /// reference or the package isn't found in the catalog.
     pub fn resolve<'a>(&'a self, name: &str, specifier: &str) -> Option<&'a str> {
         let catalog_name = specifier.strip_prefix("catalog:")?;
-        let catalog_map = if catalog_name.is_empty() || catalog_name == "default" {
-            Some(&self.default)
-        } else {
-            self.named.get(catalog_name)
-        };
+        let catalog_map =
+            if catalog_name.is_empty() || (self.alias_default_name && catalog_name == "default") {
+                Some(&self.default)
+            } else {
+                self.named.get(catalog_name)
+            };
         catalog_map.and_then(|m| m.get(name).map(|s| s.as_str()))
     }
 }
@@ -365,6 +483,7 @@ impl TryFrom<&'_ PackageManager> for PnpmVersion {
             | PackageManager::Yarn
             | PackageManager::Npm
             | PackageManager::Bun
+            | PackageManager::Vlt
             | PackageManager::Nub { .. }
             | PackageManager::Aube { .. } => Err(NotPnpmError {
                 package_manager: value.clone(),
@@ -522,7 +641,7 @@ mod test {
                 .create_with_contents(format!("link-workspace-packages={enabled}"))
                 .unwrap();
         }
-        let actual = link_workspace_packages(version, repo_root);
+        let actual = link_workspace_packages(version, repo_root, &RepoFiles::new());
         assert_eq!(actual, expected);
     }
 
@@ -549,7 +668,7 @@ mod test {
                 ))
                 .unwrap();
         }
-        let actual = link_workspace_packages(version, repo_root);
+        let actual = link_workspace_packages(version, repo_root, &RepoFiles::new());
         assert_eq!(actual, expected);
     }
 
@@ -565,7 +684,7 @@ mod test {
             .join_component(npmrc::NPMRC_FILENAME)
             .create_with_contents("link-workspace-packages=false")
             .unwrap();
-        let actual = link_workspace_packages(PnpmVersion::Pnpm9, repo_root);
+        let actual = link_workspace_packages(PnpmVersion::Pnpm9, repo_root, &RepoFiles::new());
         assert!(actual);
     }
 
@@ -577,7 +696,7 @@ mod test {
             .join_component(WORKSPACE_CONFIGURATION_PATH)
             .create_with_contents("linkWorkspacePackages: deep\npackages:\n  - \"apps/*\"\n")
             .unwrap();
-        let actual = link_workspace_packages(PnpmVersion::Pnpm9, repo_root);
+        let actual = link_workspace_packages(PnpmVersion::Pnpm9, repo_root, &RepoFiles::new());
         assert!(actual, "deep should be treated as true");
     }
 
@@ -610,6 +729,36 @@ catalogs:
         assert!(config.catalogs.is_empty());
     }
 
+    #[test_case("catalog:" ; "bare catalog")]
+    #[test_case("catalog: null" ; "null catalog")]
+    #[test_case("catalog: ~" ; "tilde catalog")]
+    #[test_case("catalogs:" ; "bare catalogs")]
+    #[test_case("catalogs: null" ; "null catalogs")]
+    #[test_case("catalogs: ~" ; "tilde catalogs")]
+    fn test_workspace_globs_with_empty_catalogs(field: &str) {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
+        repo_root
+            .join_component(WORKSPACE_CONFIGURATION_PATH)
+            .create_with_contents(format!("packages:\n  - \"packages/*\"\n{field}\n"))
+            .unwrap();
+        let repo_files = RepoFiles::new();
+        assert_eq!(
+            get_configured_workspace_globs(repo_root, &repo_files),
+            Some(vec!["packages/*".to_string()])
+        );
+        assert!(read_catalogs(repo_root, &repo_files).is_none());
+    }
+
+    #[test_case("catalog: react" ; "scalar catalog")]
+    #[test_case("catalog:\n  - react" ; "list catalog")]
+    #[test_case("catalog:\n  react:" ; "catalog entry without a version")]
+    #[test_case("catalogs:\n  - react" ; "list catalogs")]
+    fn test_workspace_rejects_malformed_catalogs(field: &str) {
+        let yaml = format!("packages:\n  - \"packages/*\"\n{field}\n");
+        assert!(serde_yaml_ng::from_str::<PnpmWorkspace>(&yaml).is_err());
+    }
+
     #[test]
     fn test_pnpm_catalogs_resolve_default() {
         let catalogs = PnpmCatalogs {
@@ -617,6 +766,7 @@ catalogs:
                 .into_iter()
                 .collect(),
             named: HashMap::new(),
+            alias_default_name: true,
         };
         assert_eq!(catalogs.resolve("react", "catalog:"), Some("^18.2.0"));
         assert_eq!(
@@ -638,6 +788,7 @@ catalogs:
             )]
             .into_iter()
             .collect(),
+            alias_default_name: true,
         };
         assert_eq!(
             catalogs.resolve("pkg-b", "catalog:internal"),
@@ -654,6 +805,7 @@ catalogs:
                 .into_iter()
                 .collect(),
             named: HashMap::new(),
+            alias_default_name: true,
         };
         assert_eq!(catalogs.resolve("react", "^18.2.0"), None);
         assert_eq!(catalogs.resolve("react", "workspace:*"), None);
@@ -670,7 +822,7 @@ catalogs:
                  internal:\n    pkg-b: \"workspace:*\"\n",
             )
             .unwrap();
-        let catalogs = read_catalogs(repo_root).expect("should read catalogs");
+        let catalogs = read_catalogs(repo_root, &RepoFiles::new()).expect("should read catalogs");
         assert_eq!(catalogs.resolve("react", "catalog:"), Some("^18.2.0"));
         assert_eq!(
             catalogs.resolve("pkg-b", "catalog:internal"),
@@ -686,6 +838,47 @@ catalogs:
             .join_component(WORKSPACE_CONFIGURATION_PATH)
             .create_with_contents("packages:\n  - \"packages/*\"\n")
             .unwrap();
-        assert!(read_catalogs(repo_root).is_none());
+        assert!(read_catalogs(repo_root, &RepoFiles::new()).is_none());
+    }
+
+    /// pnpm 12 moved the default catalog's entries under `catalog.entries` so
+    /// that `catalog.unused` can sit beside them.
+    const PNPM_12_WORKSPACE: &str =
+        "packages:\n  - \"apps/*\"\ncatalog:\n  unused: prune\n  entries:\n    zod: \"^4.0.0\"\n";
+
+    #[test]
+    fn test_workspace_globs_with_catalog_entries() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
+        repo_root
+            .join_component(WORKSPACE_CONFIGURATION_PATH)
+            .create_with_contents(PNPM_12_WORKSPACE)
+            .unwrap();
+        assert_eq!(
+            get_configured_workspace_globs(repo_root, &RepoFiles::new()),
+            Some(vec!["apps/*".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_read_catalogs_with_catalog_entries() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();
+        repo_root
+            .join_component(WORKSPACE_CONFIGURATION_PATH)
+            .create_with_contents(PNPM_12_WORKSPACE)
+            .unwrap();
+        let catalogs = read_catalogs(repo_root, &RepoFiles::new()).expect("should read catalogs");
+        assert_eq!(catalogs.resolve("zod", "catalog:"), Some("^4.0.0"));
+        // `unused` configures the catalog, it is not an entry in it.
+        assert_eq!(catalogs.resolve("unused", "catalog:"), None);
+    }
+
+    #[test]
+    fn test_workspace_parses_unquoted_catalog_scalars() {
+        let yaml = "packages:\n  - \"apps/*\"\ncatalog:\n  123: \"workspace:*\"\n  zod: 19\n";
+        let config: PnpmWorkspace = serde_yaml_ng::from_str(yaml).unwrap();
+        assert_eq!(config.catalog.get("123").unwrap(), "workspace:*");
+        assert_eq!(config.catalog.get("zod").unwrap(), "19");
     }
 }

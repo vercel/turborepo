@@ -20,6 +20,7 @@ mod error;
 mod npm;
 mod pnpm;
 mod uv;
+mod vlt;
 mod yarn1;
 
 use std::{
@@ -47,6 +48,7 @@ pub use uv::{
     Error as UvLockError, PrunedUvLock, UvPackageKey, changed_package_names as uv_changed_packages,
     uv_package_keys, uv_prune_lock,
 };
+pub use vlt::VltLockfile;
 pub use yarn1::{Yarn1Lockfile, yarn_subgraph};
 
 // The closure walk visits every edge of every workspace's dependency closure,
@@ -92,6 +94,30 @@ impl PackageInterner {
 pub struct Package {
     pub key: String,
     pub version: String,
+}
+
+/// A dependency override rule that differs between two lockfiles, e.g. an
+/// entry added to, removed from, or changed in pnpm's `overrides`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChangedOverride {
+    /// The package whose dependency the rule rewires, for a scoped rule such
+    /// as `parent>target`. `None` means it applies to every dependent.
+    pub parent: Option<String>,
+    /// The package the rule rewires.
+    pub target: String,
+}
+
+/// A workspace linked by the lockfile as a dependency of a single consumer
+/// workspace (for example, when a registry package's dependency resolves to
+/// a local workspace).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LinkedWorkspace {
+    /// Relative unix path of the linked workspace (e.g.
+    /// `"packages/is-number"`).
+    pub path: String,
+    /// `true` when every lockfile path from the consumer to this workspace
+    /// crosses a `dev` dependency edge.
+    pub dev_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +206,30 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
     /// Encode the lockfile to a string of bytes that can be written to disk
     fn encode(&self) -> Result<Vec<u8>, Error>;
 
+    /// Workspaces, as unix paths relative to the root, that an install of
+    /// `workspace_packages` links to without any of their manifests
+    /// necessarily naming them, e.g. a registry package whose dependency the
+    /// package manager satisfied with a workspace.
+    ///
+    /// `subgraph` needs them among its `workspace_packages`. Most formats
+    /// only link the workspaces that manifests declare, hence the default.
+    fn linked_workspaces(&self, _workspace_packages: &[String]) -> Result<Vec<String>, Error> {
+        Ok(Vec::new())
+    }
+
+    /// Workspaces the lockfile links as dependencies of a single consumer
+    /// workspace `workspace_path` (or `""` for the repository root), including
+    /// links reached through external packages.
+    ///
+    /// Unlike [`Lockfile::linked_workspaces`], this is scoped strictly to
+    /// `workspace_path` and does not implicitly include the root importer.
+    fn workspace_linked_workspaces(
+        &self,
+        _workspace_path: &str,
+    ) -> Result<Vec<LinkedWorkspace>, Error> {
+        Ok(Vec::new())
+    }
+
     /// All patch files referenced in the lockfile
     ///
     /// Useful for identifying any patch files that are referenced by the
@@ -210,6 +260,21 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
     /// than try to understand the change.
     fn global_change(&self, other: &dyn Lockfile) -> bool;
 
+    /// Override rules that differ between `previous` and this lockfile.
+    ///
+    /// An override can rewire a dependency to a version the lockfile already
+    /// installs elsewhere, so no workspace's set of resolved packages changes
+    /// even though which copy a package gets did. Callers use these rules to
+    /// find the workspaces that may be affected anyway.
+    fn changed_overrides(&self, _previous: &dyn Lockfile) -> Vec<ChangedOverride> {
+        Vec::new()
+    }
+
+    /// The package name a lockfile key refers to, when the format encodes one.
+    fn package_name<'a>(&self, _key: &'a str) -> Option<&'a str> {
+        None
+    }
+
     /// Return any turbo version found in the lockfile
     ///
     /// Used for identifying which version of `turbo` the lockfile references if
@@ -228,6 +293,16 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
     /// The source used to resolve a package.
     fn package_source(&self, package: &Package) -> PackageSource {
         package_source_from_identifier(&package.key)
+    }
+
+    /// The artifact a lockfile entry installs, when the format records one.
+    ///
+    /// A key and version do not pin the bytes: an npm entry can point its
+    /// `resolved` tarball and `integrity` at different content while keeping
+    /// both. Resolution identities carry this so a substituted artifact
+    /// invalidates the workspaces that consume it.
+    fn artifact_identity(&self, _package: &Package) -> Option<String> {
+        None
     }
 
     /// The package-manager-specific lockfile format version, when exposed by

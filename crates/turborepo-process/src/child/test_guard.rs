@@ -5,7 +5,7 @@ use std::{
 };
 
 // The atomic covers `cargo test`'s in-process parallelism; flock covers
-// nextest's process-per-test parallelism.
+// test processes that run at the same time.
 #[cfg(test)]
 static PTY_TEST_LOCK: AtomicBool = AtomicBool::new(false);
 

@@ -1,29 +1,41 @@
-import path from "node:path";
-import fs from "fs-extra";
 import type { Transformer } from "../types";
+import addPackageManager from "../transforms/add-package-manager";
+import addPackageNames from "../transforms/add-package-names";
+import migrateDotEnv from "../transforms/migrate-dot-env";
+import renameOutputMode from "../transforms/rename-output-mode";
+import renamePipeline from "../transforms/rename-pipeline";
+import stabilizeUi from "../transforms/stabilize-ui";
+import updateSchemaJsonUrl from "../transforms/update-schema-json-url";
+import updateVersionedSchemaJson from "../transforms/update-versioned-schema-json";
 
-// transforms/ is a sibling when built in dist/
-export const transformerDirectory =
-  process.env.NODE_ENV === "test"
-    ? path.join(__dirname, "../transforms")
-    : path.join(__dirname, "./transforms");
+export const TRANSFORMS: Array<Transformer> = [
+  addPackageManager,
+  addPackageNames,
+  migrateDotEnv,
+  renameOutputMode,
+  renamePipeline,
+  stabilizeUi,
+  updateSchemaJsonUrl,
+  updateVersionedSchemaJson
+];
 
-export function loadTransformers(): Array<Transformer> {
-  const transformerFiles = fs.readdirSync(transformerDirectory);
-  return transformerFiles
-    .map((transformerFilename) => {
-      const transformerPath = path.join(
-        transformerDirectory,
-        transformerFilename
-      );
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-var-requires -- dynamic import
-        const transform = require(transformerPath) as { default: Transformer };
-        return transform.default;
-      } catch (e) {
-        // we ignore this error because it's likely that the file is not a transformer (README, etc)
-        return undefined;
-      }
-    })
-    .filter(Boolean) as Array<Transformer>;
+export function loadV1Transforms(): Array<Transformer> {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires -- 1.x transforms load only for starting versions below 2.0.0
+  const { V1_TRANSFORMS } = require("../transforms/v1") as {
+    V1_TRANSFORMS: Array<Transformer>;
+  };
+  return V1_TRANSFORMS;
+}
+
+export function loadAllTransforms(): Array<Transformer> {
+  const transforms = [...TRANSFORMS, ...loadV1Transforms()];
+  return transforms.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export function findTransform(name: string): Transformer | undefined {
+  const current = TRANSFORMS.find((transformer) => transformer.name === name);
+  if (current) {
+    return current;
+  }
+  return loadV1Transforms().find((transformer) => transformer.name === name);
 }

@@ -8,6 +8,7 @@ export type ConvertErrorType =
   // package manager specific
   | "pnpm-workspace_parse_error"
   | "bun-workspace_glob_error"
+  | "vlt-workspace_parse_error"
   // package.json
   | "package_json-parse_error"
   | "package_json-missing"

@@ -6,7 +6,12 @@
 //! `requirements*.txt`):
 //!
 //! - the importers it governs are the first-party packages below its directory
-//!   that no deeper lockfile of the same ecosystem governs;
+//!   that no deeper lockfile of the same ecosystem governs. Boundaries come
+//!   from the resolution model graph construction uses (a JS lockfile only at
+//!   the repository root; every `Cargo.lock` and `go.mod`/`go.sum`), not from
+//!   every lockfile-shaped path in the change set. A nested JS lockfile is
+//!   ignored and does not narrow the root lockfile. A change whose governance
+//!   is not that model is workspace-wide and stays a file change;
 //! - with the old contents (`--since <rev>`, through `git show`), the old and
 //!   new lockfiles are parsed and diffed; every package in
 //!   `affected_packages().closure_changed` (its own identity or anything in its
@@ -36,6 +41,7 @@ use std::{
     process::Command,
 };
 
+use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded};
 use turborepo_trace_graph::{Change, ChangeKind, GraphView, PackageId, PackageVersion};
 use turborepo_trace_lockfile::{LockDiff, Lockfile};
 use turborepo_trace_store::Graph;
@@ -462,24 +468,20 @@ impl Git {
         }
     }
 
-    /// Which of the root-relative `dirs` are directories in the base's tree,
-    /// with one `git cat-file --batch-check` process. With several merge
-    /// bases: in the tree of every one of them (the changes are the union
-    /// of the diffs against each, and a directory that one base lacks was
-    /// made since that base). `None` when that cannot be told (a failed
-    /// run).
-    pub fn dirs_at_base(&self, dirs: &[&str]) -> Option<Vec<bool>> {
+    /// Get object metadata without reading historical file contents.
+    fn batch_check(&self, paths: &[&str]) -> Option<String> {
         use std::io::Write as _;
         // (A name with a line break cannot be asked for this way: not known.)
-        if dirs.iter().any(|d| d.contains('\n')) {
+        if paths.iter().any(|d| d.contains('\n')) {
             return None;
         }
-        // Base by base, the directories in order.
+        // Base by base, the paths in order.
         let input: String = self
             .bases
             .iter()
             .flat_map(|base| {
-                dirs.iter()
+                paths
+                    .iter()
                     .map(move |d| format!("{base}:{}{d}\n", self.prefix))
             })
             .collect();
@@ -501,8 +503,40 @@ impl Git {
         let out = child.wait_with_output();
         let _ = writer.join();
         let out = out.ok().filter(|o| o.status.success())?;
-        // Per request, in order: `<object> <type> <size>`, or `<request> missing`.
-        let text = String::from_utf8_lossy(&out.stdout);
+        String::from_utf8(out.stdout).ok()
+    }
+
+    /// Check the whole batch before `preload` buffers any blobs. A missing
+    /// object, ambiguous base or directory cannot establish a source diff.
+    #[cfg(feature = "rust")]
+    pub(crate) fn blobs_fit(&self, paths: &[&str], mut bytes: u64) -> bool {
+        if self.bases.len() != 1 || paths.is_empty() {
+            return false;
+        }
+        let Some(text) = self.batch_check(paths) else {
+            return false;
+        };
+        let mut lines = text.lines();
+        for _ in paths {
+            let Some((_, size)) = lines.next().and_then(|l| l.split_once(" blob ")) else {
+                return false;
+            };
+            let Some(left) = size.parse().ok().and_then(|size| bytes.checked_sub(size)) else {
+                return false;
+            };
+            bytes = left;
+        }
+        lines.next().is_none()
+    }
+
+    /// Which of the root-relative `dirs` are directories in the base's tree,
+    /// with one `git cat-file --batch-check` process. With several merge
+    /// bases: in the tree of every one of them (the changes are the union
+    /// of the diffs against each, and a directory that one base lacks was
+    /// made since that base). `None` when that cannot be told (a failed
+    /// run).
+    pub fn dirs_at_base(&self, dirs: &[&str]) -> Option<Vec<bool>> {
+        let text = self.batch_check(dirs)?;
         let answers: Vec<bool> = text
             .lines()
             .map(|l| l.split(' ').nth(1) == Some("tree") && !l.ends_with(" missing"))
@@ -740,6 +774,20 @@ fn under(dir: &str, root: &str) -> bool {
     dir.is_empty() || root == dir || root.starts_with(&format!("{dir}/"))
 }
 
+/// Whether `path` is a lockfile graph construction actually resolves.
+///
+/// JS lockfiles are read only at the repository root (`load_lockfile`). A
+/// nested `yarn.lock` (empty, comment-only, or otherwise) is ignored and must
+/// not become a boundary. Cargo and Go load every lockfile the walk finds.
+fn governing_boundary(path: &str) -> bool {
+    let (dir, name) = split(path);
+    match ecosystem(name) {
+        Some("npm") => dir.is_empty(),
+        Some("crates" | "go") => true,
+        _ => false,
+    }
+}
+
 fn canon(eco: &str, name: &str) -> String {
     if eco == "pypi" {
         name.to_ascii_lowercase().replace(['_', '.'], "-")
@@ -788,7 +836,8 @@ pub fn preparse(root: &Path, changes: &[Change], git: Option<&Git>) -> PreParsed
                 let old = s
                     .spawn(move || git.and_then(|g| parse(name, g.show(&c.path).as_deref(), None)));
                 let new = s.spawn(move || {
-                    let text = std::fs::read_to_string(root.join(&c.path)).ok();
+                    let text =
+                        read_regular_file_bounded(root.join(&c.path), MAX_METADATA_FILE_BYTES).ok();
                     parse(name, text.as_deref(), None)
                 });
                 (c.path.clone(), old, new)
@@ -836,11 +885,15 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
     let mut lock_dirs: BTreeMap<&'static str, BTreeSet<String>> = BTreeMap::new();
     let lockfiles = g.manifest().lockfiles.iter().map(|l| l.path.as_str());
     for p in lockfiles.chain(changes.iter().map(|c| c.path.as_str())) {
+        if !governing_boundary(p) {
+            continue;
+        }
         let (dir, name) = split(p);
         if let Some(eco) = ecosystem(name) {
             lock_dirs.entry(eco).or_default().insert(dir.to_owned());
         }
     }
+    let all_first: Vec<PackageId> = first.iter().map(|(_, p)| *p).collect();
     let governed = |eco: &str, dir: &str| -> Vec<PackageId> {
         let deeper: Vec<&String> = lock_dirs
             .get(eco)
@@ -854,13 +907,40 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
             .map(|(_, p)| *p)
             .collect()
     };
-    let read_new = |path: &str| std::fs::read_to_string(root.join(path)).ok();
+    let read_new =
+        |path: &str| read_regular_file_bounded(root.join(path), MAX_METADATA_FILE_BYTES).ok();
     let mut js_lock_changed = false;
     let mut go_done: BTreeSet<String> = BTreeSet::new();
 
     for c in changes {
         let (dir, name) = split(&c.path);
         let Some(eco) = ecosystem(name) else { continue };
+        if !governing_boundary(&c.path) {
+            // Not a lockfile the package manager resolves. Do not narrow the
+            // root scope (already excluded from `lock_dirs`). Governance is
+            // uncertain, so every package of this ecosystem changes for every
+            // importer and the file stays a change.
+            let mut n = 0usize;
+            for ((e, _), list) in &ext {
+                if e != eco {
+                    continue;
+                }
+                for (_, p) in list {
+                    n += 1;
+                    fx.packages.push(PackageChange {
+                        package: *p,
+                        importers: all_first.clone(),
+                        source: c.path.clone(),
+                        reason: "lockfile changed, governance uncertain",
+                    });
+                }
+            }
+            fx.notes.push(format!(
+                "{}: not a governing lockfile: all {n} {eco} package(s) changed for every importer",
+                c.path
+            ));
+            continue;
+        }
         if eco == "npm" {
             js_lock_changed = true;
         }
@@ -1079,6 +1159,41 @@ pub fn effects(g: &Graph, changes: &[Change], git: Option<&Git>, mut pre: PrePar
 mod tests {
     use super::*;
 
+    #[cfg(feature = "rust")]
+    #[test]
+    fn base_blob_budget_counts_all_files_and_rejects_non_blobs() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git(root, &["init", "-q"])?;
+        std::fs::create_dir(root.join("src"))?;
+        std::fs::write(root.join("src/a.rs"), "abc")?;
+        std::fs::write(root.join("src/b.rs"), "defg")?;
+        git(root, &["add", "src"])?;
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "base",
+            ],
+        )?;
+        let base = Git::new(root, "HEAD", true)?;
+        let paths = ["src/a.rs", "src/b.rs"];
+        assert!(base.blobs_fit(&paths, 7));
+        assert!(!base.blobs_fit(&paths, 6));
+        assert!(!base.blobs_fit(&["src"], 1024));
+        assert!(!base.blobs_fit(&["missing.rs"], 1024));
+        assert_eq!(
+            base.dirs_at_base(&["src", "src/a.rs"]),
+            Some(vec![true, false])
+        );
+        Ok(())
+    }
+
     #[test]
     fn helpers() {
         assert_eq!(ecosystem("pnpm-lock.yaml"), Some("npm"));
@@ -1091,5 +1206,53 @@ mod tests {
         assert_eq!(eco_of("pypi:requests"), ("pypi", "requests"));
         assert_eq!(eco_of("@scope/x"), ("npm", "@scope/x"));
         assert_eq!(canon("pypi", "Foo_Bar.baz"), "foo-bar-baz");
+    }
+
+    #[test]
+    fn nested_yarn_lock_does_not_narrow_root() {
+        // An empty or comment-only nested yarn.lock is not a boundary. A root
+        // Yarn dependency update still governs importers under that directory.
+        let paths = [
+            "yarn.lock",
+            "apps/web/yarn.lock",
+            "apps/docs/yarn.lock",
+            "services/api/Cargo.lock",
+            "go.sum",
+        ];
+        assert!(governing_boundary("yarn.lock"));
+        assert!(!governing_boundary("apps/web/yarn.lock"));
+        assert!(governing_boundary("services/api/Cargo.lock"));
+        assert!(governing_boundary("go.sum"));
+        let mut lock_dirs: std::collections::BTreeMap<
+            &'static str,
+            std::collections::BTreeSet<String>,
+        > = std::collections::BTreeMap::new();
+        for p in paths {
+            if !governing_boundary(p) {
+                continue;
+            }
+            let (dir, name) = split(p);
+            lock_dirs
+                .entry(ecosystem(name).unwrap())
+                .or_default()
+                .insert(dir.to_owned());
+        }
+        let npm = lock_dirs.get("npm").unwrap();
+        assert!(npm.contains(""));
+        assert!(!npm.contains("apps/web"));
+        assert!(lock_dirs.get("crates").unwrap().contains("services/api"));
+        let roots = ["", "apps/web", "apps/docs", "services/api"];
+        let deeper: Vec<&String> = lock_dirs
+            .get("npm")
+            .into_iter()
+            .flatten()
+            .filter(|d| d.as_str() != "" && under("", d))
+            .collect();
+        let governed: Vec<&str> = roots
+            .iter()
+            .copied()
+            .filter(|r| under("", r) && !deeper.iter().any(|d| under(d, r)))
+            .collect();
+        assert_eq!(governed, ["", "apps/web", "apps/docs", "services/api"]);
     }
 }

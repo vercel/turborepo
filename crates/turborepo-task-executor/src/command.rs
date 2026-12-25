@@ -2,24 +2,37 @@
 //!
 //! This module provides the trait and factory for creating commands to execute
 //! tasks.
+#![allow(clippy::disallowed_methods)]
 
 use std::collections::{HashMap, HashSet};
 
 use tracing::debug;
-use turbopath::{PathError, RelativeUnixPath};
+use turbopath::RelativeUnixPath;
 use turborepo_env::EnvironmentVariableMap;
+use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_process::Command;
 use turborepo_repository::{
     native_tasks::NativeCommandProgram,
-    package_graph::{PackageGraph, PackageName, PackageTaskContext},
+    package_graph::{PackageGraph, PackageName, PackageTaskContext, PackageTaskContextKind},
 };
 use turborepo_task_id::TaskId;
 use turborepo_types::{TaskArgs, TaskCommandOverride};
 
-use crate::MfeConfigProvider;
-
 /// Dependency that brings a package its own `microfrontends` proxy binary.
 const MICROFRONTENDS_PACKAGE: &str = "@vercel/microfrontends";
+
+/// Whether a microfrontends config path could leave the repository once joined
+/// onto a package directory. The path is already a relative unix path, so only
+/// its segments can still point outside.
+fn config_path_escapes_repository(path: &RelativeUnixPath) -> bool {
+    path.as_str().contains('\\')
+        || path.as_str().split('/').any(|component| component == "..")
+        || path
+            .as_str()
+            .split('/')
+            .next()
+            .is_some_and(|component| component.contains(':'))
+}
 
 fn apply_environment(cmd: &mut Command, environment: &EnvironmentVariableMap) {
     cmd.env_clear();
@@ -141,13 +154,6 @@ pub enum CommandProviderError {
     },
     #[error("Missing microfrontends config path for package {package_name}.")]
     MissingMfeConfigPath { package_name: PackageName },
-    #[error("Invalid microfrontends config path {path} for package {package_name}.")]
-    InvalidMfeConfigPath {
-        package_name: PackageName,
-        path: String,
-        #[source]
-        source: PathError,
-    },
     #[error("Unsafe microfrontends config path {path} for package {package_name}.")]
     UnsafeMfeConfigPath {
         package_name: PackageName,
@@ -175,14 +181,17 @@ pub enum CommandProviderError {
 /// that are not native-task-specific: the task environment, stdin policy,
 /// and microfrontends proxy decorations.
 #[derive(Debug)]
-pub struct ToolchainCommandProvider<'a, M = crate::NoMfeConfig> {
+pub struct ToolchainCommandProvider<'a> {
     package_graph: &'a PackageGraph,
     task_args: TaskArgs<'a>,
-    mfe_configs: Option<&'a M>,
+    mfe_configs: Option<&'a MicrofrontendsConfigs>,
     /// Resolved `command` overrides by task, from the engine's task
     /// definitions. An argv replaces the native catalog resolution; an
     /// opt-out makes the task an explicit no-op.
     command_overrides: HashMap<TaskId<'static>, TaskCommandOverride>,
+    /// The arguments the run adds to the native command of a task, from the
+    /// engine's task definitions (`TaskDefinition::added_args`).
+    added_args: HashMap<TaskId<'static>, Vec<String>>,
     /// Lazily resolved package-manager binary path for JS framing.
     package_manager_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
     managed_path: bool,
@@ -194,11 +203,11 @@ pub struct ToolchainCommandProvider<'a, M = crate::NoMfeConfig> {
     go_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
 }
 
-impl<'a, M: MfeConfigProvider> ToolchainCommandProvider<'a, M> {
+impl<'a> ToolchainCommandProvider<'a> {
     pub fn new(
         package_graph: &'a PackageGraph,
         task_args: TaskArgs<'a>,
-        mfe_configs: Option<&'a M>,
+        mfe_configs: Option<&'a MicrofrontendsConfigs>,
         command_overrides: HashMap<TaskId<'static>, TaskCommandOverride>,
     ) -> Self {
         Self {
@@ -206,12 +215,20 @@ impl<'a, M: MfeConfigProvider> ToolchainCommandProvider<'a, M> {
             task_args,
             mfe_configs,
             command_overrides,
+            added_args: HashMap::new(),
             package_manager_binary: std::sync::OnceLock::new(),
             managed_path: false,
             cargo_binary: std::sync::OnceLock::new(),
             uv_binary: std::sync::OnceLock::new(),
             go_binary: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The arguments to add to the native commands of these tasks. A task
+    /// with a `command` override runs the override as it is.
+    pub fn with_added_args(mut self, added_args: HashMap<TaskId<'static>, Vec<String>>) -> Self {
+        self.added_args = added_args;
+        self
     }
 
     /// Use the caller's freshly authorized task PATH for managed dispatch only.
@@ -245,7 +262,7 @@ impl<'a, M: MfeConfigProvider> ToolchainCommandProvider<'a, M> {
         &self,
         environment: &EnvironmentVariableMap,
     ) -> Result<Option<&std::path::Path>, CommandProviderError> {
-        let Some(package_manager) = self.package_graph.package_manager() else {
+        let Some(package_manager) = self.package_graph.javascript().package_manager() else {
             return Ok(None);
         };
         match self
@@ -283,9 +300,7 @@ impl<'a, M: MfeConfigProvider> ToolchainCommandProvider<'a, M> {
     }
 }
 
-impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
-    for ToolchainCommandProvider<'a, M>
-{
+impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandProvider<'a> {
     fn has_command(&self, task_id: &TaskId) -> bool {
         match self.command_overrides.get(task_id) {
             Some(TaskCommandOverride::OptOut) => false,
@@ -337,10 +352,20 @@ impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
                     Some(NativeCommandProgram::Tool(_)) | None => (None, None),
                 }
             };
+            // What the run adds narrows the native command only.
+            let added_args = match (override_command, self.added_args.get(task_id)) {
+                (None, Some(added_args)) => added_args.as_slice(),
+                _ => &[],
+            };
+            let native_task = if added_args.is_empty() {
+                std::borrow::Cow::Borrowed(native_task)
+            } else {
+                std::borrow::Cow::Owned(native_task.clone().with_added_arguments(added_args))
+            };
             turborepo_repository::native_tasks::resolve_task_command(
                 &package_context,
-                native_task,
-                self.package_graph.package_manager(),
+                &native_task,
+                self.package_graph.javascript().package_manager(),
                 package_manager_binary,
                 tool_binary,
                 self.task_args.args_for_task(task_id),
@@ -415,14 +440,14 @@ impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
 /// This provider handles the `proxy` task for microfrontends configurations,
 /// creating commands to start the proxy server.
 #[derive(Debug)]
-pub struct MicroFrontendProxyProvider<'a, M> {
+pub struct MicroFrontendProxyProvider<'a> {
     package_graph: &'a PackageGraph,
     tasks_in_graph: HashSet<TaskId<'a>>,
-    mfe_configs: &'a M,
+    mfe_configs: &'a MicrofrontendsConfigs,
     managed_path: bool,
 }
 
-impl<'a, M: MfeConfigProvider> MicroFrontendProxyProvider<'a, M> {
+impl<'a> MicroFrontendProxyProvider<'a> {
     /// Creates a new `MicroFrontendProxyProvider`.
     ///
     /// # Arguments
@@ -433,7 +458,7 @@ impl<'a, M: MfeConfigProvider> MicroFrontendProxyProvider<'a, M> {
     pub fn new<'b>(
         package_graph: &'a PackageGraph,
         tasks_in_graph: impl Iterator<Item = &'b TaskId<'static>>,
-        micro_frontends_configs: &'a M,
+        micro_frontends_configs: &'a MicrofrontendsConfigs,
     ) -> Self {
         Self {
             package_graph,
@@ -450,8 +475,11 @@ impl<'a, M: MfeConfigProvider> MicroFrontendProxyProvider<'a, M> {
         self
     }
 
-    fn dev_tasks(&self, task_id: &TaskId) -> Option<Vec<(TaskId<'static>, String)>> {
-        (task_id.task() == "proxy").then(|| self.mfe_configs.dev_tasks(task_id.package()))?
+    fn dev_tasks(&self, task_id: &TaskId) -> Option<&HashMap<TaskId<'static>, String>> {
+        if task_id.task() != "proxy" {
+            return None;
+        }
+        self.mfe_configs.get(task_id.package())
     }
 
     fn package_context(
@@ -484,7 +512,11 @@ impl<'a, M: MfeConfigProvider> MicroFrontendProxyProvider<'a, M> {
                 directory: package_directory.to_string(),
             });
         }
-        if !context.is_package_json_scope() {
+        if !matches!(
+            context.kind(),
+            PackageTaskContextKind::Root | PackageTaskContextKind::Package
+        ) || !context.task_contract().is_package_json_scope()
+        {
             return Err(CommandProviderError::InvalidMfePackageContext {
                 package_name: context.package().clone(),
             });
@@ -493,9 +525,7 @@ impl<'a, M: MfeConfigProvider> MicroFrontendProxyProvider<'a, M> {
     }
 }
 
-impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
-    for MicroFrontendProxyProvider<'a, M>
-{
+impl<'a, E: From<CommandProviderError>> CommandProvider<E> for MicroFrontendProxyProvider<'a> {
     fn has_command(&self, task_id: &TaskId) -> bool {
         if self.dev_tasks(task_id).is_none() {
             return false;
@@ -557,35 +587,19 @@ impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
         let package_dir = package_context
             .repository_root()
             .resolve(package_context.directory());
-        let mfe_config_filename = self
+        let mfe_config_path = self
             .mfe_configs
             .config_filename(package_context.package().as_ref())
             .ok_or_else(|| CommandProviderError::MissingMfeConfigPath {
                 package_name: package_context.package().clone(),
             })?;
-        let unsafe_path = mfe_config_filename.starts_with('/')
-            || mfe_config_filename.contains('\\')
-            || mfe_config_filename
-                .split('/')
-                .any(|component| component == "..")
-            || mfe_config_filename
-                .split('/')
-                .next()
-                .is_some_and(|component| component.contains(':'));
-        if unsafe_path {
+        if config_path_escapes_repository(mfe_config_path) {
             return Err(CommandProviderError::UnsafeMfeConfigPath {
                 package_name: package_context.package().clone(),
-                path: mfe_config_filename,
+                path: mfe_config_path.to_string(),
             }
             .into());
         }
-        let mfe_config_path = RelativeUnixPath::new(&mfe_config_filename).map_err(|source| {
-            CommandProviderError::InvalidMfeConfigPath {
-                package_name: package_context.package().clone(),
-                path: mfe_config_filename.clone(),
-                source,
-            }
-        })?;
         let mfe_path = package_context
             .repository_root()
             .join_unix_path(mfe_config_path);
@@ -601,6 +615,7 @@ impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
             debug!("MicroFrontendProxyProvider::command - using custom proxy script");
             let package_manager = self
                 .package_graph
+                .javascript()
                 .package_manager()
                 .ok_or(CommandProviderError::MissingPackageManager)?;
             let mut proxy_args: Vec<&str> = vec![mfe_path.as_str(), "--names"];
@@ -674,44 +689,39 @@ mod tests {
     };
 
     use tempfile::TempDir;
-    use turbopath::AbsoluteSystemPathBuf;
+    use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
     use turborepo_errors::Spanned;
-    use turborepo_repository::{package_json::PackageJson, package_manager::PackageManager};
+    use turborepo_microfrontends::TurborepoMfeConfig as MfeConfig;
+    use turborepo_repository::{
+        bootstrap::Registry, package_json::PackageJson, package_manager::PackageManager,
+        toolchain::ToolchainId,
+    };
     use turborepo_task_id::TaskName;
 
     use super::*;
 
-    struct MockMfeConfig(&'static str);
-
-    impl MfeConfigProvider for MockMfeConfig {
-        fn task_has_mfe_proxy(&self, _task_id: &TaskId) -> bool {
-            false
-        }
-
-        fn dev_task_port(&self, _task_id: &TaskId) -> Option<u16> {
-            None
-        }
-
-        fn task_uses_turborepo_proxy(&self, _task_id: &TaskId) -> bool {
-            false
-        }
-
-        fn has_dev_task<'a>(&self, _task_ids: impl Iterator<Item = &'a TaskId<'static>>) -> bool {
-            false
-        }
-
-        fn should_use_turborepo_proxy(&self) -> bool {
-            false
-        }
-
-        fn dev_tasks(&self, package_name: &str) -> Option<Vec<(TaskId<'static>, String)>> {
-            matches!(package_name, "web" | "//")
-                .then(|| vec![(TaskId::new("docs", "dev"), "docs-app".to_owned())])
-        }
-
-        fn config_filename(&self, package_name: &str) -> Option<String> {
-            matches!(package_name, "web" | "//").then(|| self.0.to_owned())
-        }
+    /// The microfrontends configurations a repository with a `web` package and
+    /// a repository root proxy would load: both name `docs-app` as their
+    /// local application, and the config file sits in `configs/`.
+    fn mfe_configs(config_dir: &str) -> MicrofrontendsConfigs {
+        let config_for = || {
+            let mut config = MfeConfig::from_str(
+                r#"{"version":"1","applications":{"docs-app":{"packageName":"docs"}}}"#,
+                "microfrontends.json",
+            )
+            .unwrap();
+            config.set_path(AnchoredSystemPath::new(config_dir).unwrap());
+            config
+        };
+        MicrofrontendsConfigs::from_configs(
+            ["web", "docs"].iter().copied().collect(),
+            [("web", config_for()), ("//", config_for())]
+                .into_iter()
+                .map(|(package, config)| (package, Ok(Some(config)))),
+            HashMap::new(),
+        )
+        .unwrap()
+        .unwrap()
     }
 
     #[tokio::test]
@@ -730,7 +740,7 @@ mod tests {
         )
         .await;
         let task_id = TaskId::new("web", "build").into_owned();
-        let provider = ToolchainCommandProvider::<crate::NoMfeConfig>::new(
+        let provider = ToolchainCommandProvider::new(
             &package_graph,
             TaskArgs::new(&[], &[]),
             None,
@@ -761,7 +771,7 @@ mod tests {
             .await
             .unwrap();
         let task_id = TaskId::from_graph(&PackageName::Root, &TaskName::from("build"));
-        let provider = ToolchainCommandProvider::<crate::NoMfeConfig>::new(
+        let provider = ToolchainCommandProvider::new(
             &graph,
             TaskArgs::new(&[], &[]),
             None,
@@ -800,12 +810,18 @@ mod tests {
     }
 
     fn inherited_env_name() -> &'static str {
-        let name = if cfg!(windows) { "USERNAME" } else { "USER" };
-        assert!(
-            std::env::var_os(name).is_some(),
-            "{name} must be set for this environment filtering regression test"
-        );
-        name
+        let candidates: &[&str] = if cfg!(windows) {
+            &["USERNAME", "CARGO_MANIFEST_DIR"]
+        } else {
+            &["USER", "CARGO_MANIFEST_DIR"]
+        };
+        candidates
+            .iter()
+            .copied()
+            .find(|name| std::env::var_os(name).is_some())
+            .expect(
+                "an inherited env var must be set for this environment filtering regression test",
+            )
     }
 
     fn filtered_environment() -> EnvironmentVariableMap {
@@ -876,7 +892,7 @@ mod tests {
             .unwrap();
 
         PackageGraph::builder_optional(repo_root, None)
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
             .unwrap()
@@ -886,7 +902,7 @@ mod tests {
         package_graph: &PackageGraph,
         environment: &EnvironmentVariableMap,
     ) -> Command {
-        let mfe_config = MockMfeConfig("configs/microfrontends.json");
+        let mfe_config = mfe_configs("configs");
         proxy_command_result(package_graph, environment, &mfe_config, "web")
             .unwrap()
             .unwrap()
@@ -895,7 +911,7 @@ mod tests {
     fn proxy_command_result(
         package_graph: &PackageGraph,
         environment: &EnvironmentVariableMap,
-        mfe_config: &MockMfeConfig,
+        mfe_config: &MicrofrontendsConfigs,
         package: &str,
     ) -> Result<Option<Command>, CommandProviderError> {
         let tasks = [TaskId::new("docs", "dev"), TaskId::new("web", "proxy")];
@@ -913,7 +929,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn custom_proxy_uses_authorized_lookup_path_and_never_host_fallback() {
-        use std::os::unix::fs::PermissionsExt;
         let (_directory, root, package_dir) = create_test_repo();
         let graph = package_graph(
             &root,
@@ -927,13 +942,11 @@ mod tests {
         let bin = root.join_components(&["managed", "bin"]);
         bin.create_dir_all().unwrap();
         let launcher = bin.join_component("npm");
-        fs::write(
-            &launcher,
+        write_unix_executable_script(
+            launcher.as_std_path(),
             "#!/bin/sh\nprintf 'authorized-manager\\nALLOWED_VAR=%s\\n' \"$ALLOWED_VAR\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
-        let config = MockMfeConfig("configs/microfrontends.json");
+        );
+        let config = mfe_configs("configs");
         let tasks = [TaskId::new("docs", "dev"), TaskId::new("web", "proxy")];
         let provider =
             MicroFrontendProxyProvider::new(&graph, tasks.iter(), &config).with_managed_path();
@@ -986,7 +999,7 @@ mod tests {
     }
 
     fn native_command(
-        provider: &ToolchainCommandProvider<'_, crate::NoMfeConfig>,
+        provider: &ToolchainCommandProvider<'_>,
         package: &str,
         environment: &EnvironmentVariableMap,
     ) -> Result<Option<Command>, CommandProviderError> {
@@ -997,14 +1010,15 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn managed_native_tools_resolve_only_through_the_authorized_task_path() {
-        use std::os::unix::fs::PermissionsExt;
         let (_directory, root, _package_dir) = create_test_repo();
         let graph = cargo_package_graph(&root).await;
         let bin = root.join_components(&["managed", "bin"]);
         bin.create_dir_all().unwrap();
         let cargo = bin.join_component("cargo");
-        fs::write(&cargo, "#!/bin/sh\necho managed-cargo \"$@\"\n").unwrap();
-        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+        write_unix_executable_script(
+            cargo.as_std_path(),
+            "#!/bin/sh\necho managed-cargo \"$@\"\n",
+        );
         let provider =
             || ToolchainCommandProvider::new(&graph, TaskArgs::new(&[], &[]), None, HashMap::new());
         let managed = path_only(bin.as_str());
@@ -1030,7 +1044,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_command_probe_resolves_no_binary() {
-        use std::os::unix::fs::PermissionsExt;
         let (_directory, root, package_dir) = create_test_repo();
         let graph = package_graph(
             &root,
@@ -1044,19 +1057,13 @@ mod tests {
         let bin = root.join_components(&["managed", "bin"]);
         bin.create_dir_all().unwrap();
         let npm = bin.join_component("npm");
-        fs::write(&npm, "#!/bin/sh\necho managed-npm \"$@\"\n").unwrap();
-        fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+        write_unix_executable_script(npm.as_std_path(), "#!/bin/sh\necho managed-npm \"$@\"\n");
         let no_bin = root.join_component("no-bin");
         no_bin.create_dir_all().unwrap();
         let build = TaskId::new("web", "build").into_owned();
         let provider = |overrides| {
-            ToolchainCommandProvider::<crate::NoMfeConfig>::new(
-                &graph,
-                TaskArgs::new(&[], &[]),
-                None,
-                overrides,
-            )
-            .with_managed_path()
+            ToolchainCommandProvider::new(&graph, TaskArgs::new(&[], &[]), None, overrides)
+                .with_managed_path()
         };
 
         let mut factory: CommandFactory<'_, CommandProviderError> = CommandFactory::new();
@@ -1166,6 +1173,35 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
+    fn write_unix_executable_script(path: &Path, contents: &str) {
+        use std::{
+            io::Write,
+            process::{Command as StdCommand, Stdio},
+        };
+
+        // Write in a child process so the test binary never holds an `O_WRONLY`
+        // fd to the script inode across a sibling thread's `fork()` (ETXTBSY).
+        let mut child = StdCommand::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(contents.as_bytes())
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "failed to write executable script {}",
+            path.display()
+        );
+    }
+
     fn write_microfrontends_binary(package_dir: &Path, inherited_env: &str) {
         let bin_dir = package_dir.join("node_modules").join(".bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -1186,16 +1222,10 @@ mod tests {
                  '{inherited_env}=%s\\n' \"${{{inherited_env}-}}\"\n"
             )
         };
-        fs::write(&binary_path, script).unwrap();
-
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut permissions = fs::metadata(&binary_path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(&binary_path, permissions).unwrap();
-        }
+        write_unix_executable_script(&binary_path, &script);
+        #[cfg(not(unix))]
+        fs::write(&binary_path, script).unwrap();
     }
 
     struct EchoProvider;
@@ -1375,7 +1405,7 @@ mod tests {
             },
         )
         .await;
-        let mfe_config = MockMfeConfig("configs/microfrontends.json");
+        let mfe_config = mfe_configs("configs");
         let tasks = [TaskId::new("docs", "dev"), TaskId::new("web", "proxy")];
         let command_provider = MicroFrontendProxyProvider::new(&graph, tasks.iter(), &mfe_config);
 
@@ -1394,34 +1424,34 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_microfrontend_proxy_rejects_invalid_contexts_and_config_paths() {
-        let (_tempdir, repo_root, package_dir) = create_test_repo();
-        let environment = EnvironmentVariableMap::default();
-        let graph = package_graph(&repo_root, &package_dir, PackageJson::default()).await;
-        for path in [
-            "../config.json",
-            "C:/config.json",
-            r"configs\microfrontends.json",
+    #[test]
+    fn microfrontend_config_paths_that_leave_the_repository_are_unsafe() {
+        for escapes in [
+            "../microfrontends.json",
+            "web/../../microfrontends.json",
+            r"web\microfrontends.json",
+            "C:/microfrontends.json",
         ] {
-            let config = MockMfeConfig(path);
-            assert!(matches!(
-                proxy_command_result(&graph, &environment, &config, "web"),
-                Err(CommandProviderError::UnsafeMfeConfigPath { .. })
-            ));
+            assert!(
+                config_path_escapes_repository(RelativeUnixPath::new(escapes).unwrap()),
+                "{escapes} should be rejected"
+            );
         }
+        assert!(!config_path_escapes_repository(
+            RelativeUnixPath::new("web/microfrontends.json").unwrap()
+        ));
     }
 
     #[tokio::test]
     async fn test_root_javascript_proxy_uses_repository_root() {
         let (_tempdir, repo_root, _package_dir) = create_test_repo();
         let environment = EnvironmentVariableMap::default();
-        let config = MockMfeConfig("configs/microfrontends.json");
+        let config = mfe_configs("configs");
         let pure_root = PackageGraph::builder_optional(&repo_root, None)
             .build()
             .await
             .unwrap();
-        let error = MicroFrontendProxyProvider::<MockMfeConfig>::validate_package_context(
+        let error = MicroFrontendProxyProvider::validate_package_context(
             pure_root.package_task_context(&PackageName::Root).unwrap(),
         )
         .unwrap_err();
@@ -1494,7 +1524,7 @@ mod tests {
     async fn test_microfrontend_proxy_rejects_cargo_package_context() {
         let (_tempdir, repo_root, _package_dir) = create_test_repo();
         let graph = cargo_package_graph(&repo_root).await;
-        let error = MicroFrontendProxyProvider::<MockMfeConfig>::validate_package_context(
+        let error = MicroFrontendProxyProvider::validate_package_context(
             graph
                 .package_task_context(&PackageName::from("member"))
                 .expect("Cargo member context"),

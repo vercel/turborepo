@@ -122,15 +122,15 @@ pub fn clean_daemon_files(
     if pid_file.exists()
         && let Err(error) = pid_file.remove_file()
     {
-        println!("Failed to remove pid file: {error}");
-        println!("Please remove manually: {pid_file}");
+        turborepo_stdio::stdoutln!("Failed to remove pid file: {error}");
+        turborepo_stdio::stdoutln!("Please remove manually: {pid_file}");
         success = false;
     }
     if sock_file.exists()
         && let Err(error) = sock_file.remove_file()
     {
-        println!("Failed to remove socket file: {error}");
-        println!("Please remove manually: {sock_file}");
+        turborepo_stdio::stdoutln!("Failed to remove socket file: {error}");
+        turborepo_stdio::stdoutln!("Please remove manually: {sock_file}");
         success = false;
     }
 
@@ -271,8 +271,8 @@ fn latest_log_file_from_dir(log_folder: &AbsoluteSystemPath) -> Result<PathBuf, 
 fn clean_daemon_logs(log_folder: &AbsoluteSystemPath) -> Result<(), DaemonError> {
     trace!("cleaning up daemon logs");
     log_folder.remove_dir_all().map_err(|error| {
-        println!("Failed to remove log files: {error}");
-        println!("Please remove manually: {log_folder}");
+        turborepo_stdio::stdoutln!("Failed to remove log files: {error}");
+        turborepo_stdio::stdoutln!("Please remove manually: {log_folder}");
         DaemonError::CleanFailed
     })
 }

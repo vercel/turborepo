@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use super::*;
 
 /// Sets up `tools` for `repo`, staging each tree with `stage`. Also returns

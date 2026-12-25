@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 
-use miette::{NamedSource, SourceSpan};
 use turborepo_errors::Spanned;
 use turborepo_repository::{
     native_tasks::{NativeTaskContract, NativeTaskExecution},
@@ -9,21 +8,24 @@ use turborepo_repository::{
 };
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{
-    HasConfigBeyondExtends, ProcessedCommand, ProcessedTaskDefinition, RawTaskDefinition, TurboJson,
+    ConfigResolver, HasConfigBeyondExtends, ProcessedCommand, RawTaskDefinition, TaskConfig,
+    TurboJson,
 };
 use turborepo_types::{TaskArgs, TaskCommandOverride, TaskDefinition};
 use wax::Program;
 
-use super::EngineBuilder;
+use super::{EngineBuilder, inheritance::resolve_extends};
 use crate::{
-    BuilderError, CyclicExtends, MissingPackageTaskError, MissingRootTaskInTurboJsonError,
-    MissingTurboJsonExtends, TaskDefinitionFromProcessed, TaskDefinitionResult, TurboJsonLoader,
+    BuilderError, MissingPackageTaskError, MissingRootTaskInTurboJsonError, TaskDefinitionResult,
+    TurboJsonLoader, loader::ChainLoaderAdapter,
 };
 
 /// Memo key for resolved task definitions: the turbo.json chain (by
 /// address; loader-owned for the duration of a build), the task name, and
 /// the package-dependent inputs that survive resolution: path to the repo
-/// root, native execution, and task-local contract facts. See
+/// root, native execution, and task-local contract facts. An unscoped
+/// per-toolchain `command` map resolves against the package's own
+/// toolchain, so that toolchain's `command` key is one of those facts. See
 /// `task_definition_cached`.
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct TaskDefMemoKey {
@@ -32,6 +34,7 @@ pub(super) struct TaskDefMemoKey {
     path_to_root: turbopath::RelativeUnixPathBuf,
     native_execution: NativeTaskExecution,
     native_contract: Option<NativeTaskContract>,
+    command_map_key: Option<String>,
     authored_task: bool,
     registered_task: bool,
 }
@@ -144,8 +147,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let result = Self::has_task_definition_in_run_inner(
             loader,
             workspace,
-            task_name,
-            task_id,
+            None,
+            !task_name.is_package_task() || workspace.as_str() == task_id.package(),
+            &TaskKeys::new(task_id, None),
             &mut HashSet::new(),
         )?;
         Ok(result.has_definition())
@@ -158,11 +162,14 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         task_name: &TaskName<'static>,
         task_id: &TaskId,
     ) -> Result<bool, BuilderError> {
+        let package = PackageName::from(task_id.package());
+        let selectors = package_graph.package_selectors(&package);
         let result = Self::has_task_definition_in_run_inner(
             loader,
             workspace,
-            task_name,
-            task_id,
+            Some(package_graph),
+            !task_name.is_package_task() || workspace == &package,
+            &TaskKeys::new(task_id, selectors.as_ref()),
             &mut HashSet::new(),
         )?;
         if result.has_definition() || result.is_excluded() {
@@ -170,15 +177,16 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         }
 
         Ok(package_graph
-            .package_task_context(&PackageName::from(task_id.package()))
+            .package_task_context(&package)
             .is_some_and(|context| context.native_tasks().registers(task_id.task())))
     }
 
     fn has_task_definition_in_run_inner(
         loader: &L,
         workspace: &PackageName,
-        task_name: &TaskName<'static>,
-        task_id: &TaskId,
+        graph: Option<&PackageGraph>,
+        check_base_task: bool,
+        keys: &TaskKeys,
         visited: &mut HashSet<PackageName>,
     ) -> Result<TaskDefinitionResult, BuilderError> {
         // Avoid infinite loops from cyclic extends
@@ -203,63 +211,34 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             return Self::has_task_definition_in_run_inner(
                 loader,
                 &PackageName::Root,
-                task_name,
-                task_id,
+                graph,
+                check_base_task,
+                keys,
                 visited,
             );
         };
 
-        let task_id_as_name = task_id.as_task_name();
-
-        // Helper to check task definition status based on extends configuration
-        let check_task_def = |task_def: &RawTaskDefinition| -> TaskDefinitionResult {
-            let has_extends_false = task_def
-                .extends
-                .as_ref()
-                .map(|e| !*e.as_inner())
-                .unwrap_or(false);
-
-            if has_extends_false && !task_def.has_config_beyond_extends() {
-                // Task is explicitly excluded via `extends: false` with no config
+        // A package-qualified request can inherit an unscoped task from
+        // every config in its own chain, but not from unrelated repo probes.
+        let check_base_task = check_base_task || matches!(workspace, PackageName::Root);
+        if let Some((definition, _)) = keys.matches(turbo_json, check_base_task).next_back() {
+            return Ok(if is_exclusion(definition) {
                 TaskDefinitionResult::excluded()
             } else {
-                // Task exists (either with `extends: false` + config, or normal definition)
                 TaskDefinitionResult::found()
-            }
-        };
-
-        // Check if this package's turbo.json has the task defined under various key
-        // formats
-        let base_task_name = TaskName::from(task_name.task());
-        let check_base_task = matches!(workspace, PackageName::Root)
-            || workspace == &PackageName::from(task_id.package());
-
-        // Try task keys in order of specificity: task_id, task_name, base_task_name
-        let task_def = turbo_json
-            .tasks
-            .get(&task_id_as_name)
-            .or_else(|| turbo_json.tasks.get(task_name))
-            .or_else(|| {
-                if check_base_task {
-                    turbo_json.tasks.get(&base_task_name)
-                } else {
-                    None
-                }
             });
-
-        if let Some(task_def) = task_def {
-            return Ok(check_task_def(task_def));
         }
 
         // Check the extends chain for the task definition
         // Track if any package in the chain excluded this task
         for extend in turbo_json.extends.as_inner().iter() {
-            let extend_package = PackageName::from(extend.as_str());
+            let extend_package = resolve_extends(graph, workspace, extend)?;
             let result = Self::has_task_definition_in_run_inner(
                 loader,
                 &extend_package,
-                task_name,
-                task_id,
+                graph,
+                check_base_task,
+                keys,
                 visited,
             )?;
             // If any package in the chain excluded this task, propagate that exclusion
@@ -279,8 +258,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             return Self::has_task_definition_in_run_inner(
                 loader,
                 &PackageName::Root,
-                task_name,
-                task_id,
+                graph,
+                check_base_task,
+                keys,
                 visited,
             );
         }
@@ -291,28 +271,18 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     /// Resolves the merged `TaskDefinition` for a task, caching the turbo.json
     /// chain per package. The chain only depends on the package name (not the
     /// task), so multiple tasks in the same package share the cached chain.
-    pub(super) fn task_definition_cached<'b>(
+    pub(super) fn task_definition_cached<'b, 'g>(
         &self,
-        turbo_json_loader: &'b L,
+        chains: &ConfigResolver<'b, 'g, ChainLoaderAdapter<'b, L>>,
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
-        chain_cache: &mut HashMap<PackageName, Vec<&'b TurboJson>>,
         def_memo: &mut HashMap<TaskDefMemoKey, TaskDefinition>,
     ) -> Result<TaskDefinition, BuilderError> {
         let package_name = PackageName::from(task_id.package());
-        let turbo_json_chain = match chain_cache.get(&package_name) {
-            Some(cached) => cached.clone(),
-            None => {
-                let chain = self.turbo_json_chain(turbo_json_loader, &package_name)?;
-                chain_cache.insert(package_name, chain.clone());
-                chain
-            }
-        };
+        let turbo_json_chain = chains.chain(&package_name)?;
 
         let path_to_root = self.path_to_root(task_id.as_inner())?;
-        let package_context = self
-            .package_graph
-            .package_task_context(&PackageName::from(task_id.as_inner().package()));
+        let package_context = self.package_graph.package_task_context(&package_name);
         // Whether the package's toolchain defines a command for this task.
         // Tasks without one are phantom/transit tasks (they exist solely for
         // dependency ordering via `dependsOn: ["^task"]`) and must not hash
@@ -326,7 +296,13 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let mut native_execution = native_task
             .map(|task| task.execution().clone())
             .unwrap_or(NativeTaskExecution::None);
-        let excluded = task_is_excluded(&turbo_json_chain, task_id.as_inner(), task_name);
+        let selectors = self.package_graph.package_selectors(&package_name);
+        let keys = TaskKeys::new(task_id, selectors.as_ref());
+        let excluded = turbo_json_chain
+            .iter()
+            .rev()
+            .find_map(|config| keys.matches(config, true).next_back())
+            .is_some_and(|(definition, _)| is_exclusion(definition));
         if excluded {
             native_execution = NativeTaskExecution::None;
         }
@@ -342,18 +318,12 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // chain and task name, differing only by the package's depth (for
         // `$TURBO_ROOT$`/global-input anchoring) and whether the package's
         // toolchain's execution for the task, and task-local contract facts.
-        // Memoize on exactly those inputs. Two exceptions must skip the memo: a
-        // package-scoped
-        // task key (`web#build`) in the chain, which `TurboJson::task`
-        // consults first, and packages whose toolchain derives per-package
-        // hash wiring (e.g. Cargo crate closures differ per crate).
+        // Skip the memo for either package selector and for toolchains
+        // deriving per-package hash wiring (e.g. Cargo crate closures).
         let memo_key = {
-            let package_scoped = turbo_json_chain.iter().any(|turbo_json| {
-                turbo_json
-                    .tasks
-                    .get(&task_id.as_inner().as_task_name())
-                    .is_some()
-            });
+            let package_scoped = turbo_json_chain
+                .iter()
+                .any(|config| keys.matches(config, false).next().is_some());
             let memoizable_contract = package_context.as_ref().is_none_or(|context| {
                 !native_contract.as_ref().map_or_else(
                     || {
@@ -373,6 +343,10 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 path_to_root: path_to_root.clone(),
                 native_execution: native_execution.clone(),
                 native_contract: native_contract.clone(),
+                command_map_key: package_context
+                    .as_ref()
+                    .and_then(|context| context.task_contract().command_map_key())
+                    .map(str::to_owned),
                 authored_task,
                 registered_task,
             })
@@ -387,6 +361,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             turbo_json_chain,
             task_id,
             task_name,
+            &keys,
             self.is_single,
             self.should_validate_engine,
             registered_task,
@@ -417,7 +392,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 .map(|context| (context.task_contract(), authored_task)),
         );
 
-        let mut processed_task_definition = ProcessedTaskDefinition::from_iter(
+        let mut processed_task_definition = TaskConfig::from_iter(
             chain_definitions
                 .into_iter()
                 .map(|(definition, _)| definition),
@@ -438,8 +413,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         }
         let had_explicit_inputs = processed_task_definition.inputs.is_some();
         let had_explicit_outputs = processed_task_definition.outputs.is_some();
-        let mut task_def =
-            TaskDefinition::from_processed(processed_task_definition, &path_to_root)?;
+        let mut task_def = processed_task_definition.resolve(&path_to_root)?;
         task_def.command = if excluded {
             Some(TaskCommandOverride::OptOut)
         } else {
@@ -604,17 +578,20 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         turbo_json_loader: &L,
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
-    ) -> Result<Vec<ProcessedTaskDefinition>, BuilderError> {
+    ) -> Result<Vec<TaskConfig>, BuilderError> {
         let package_name = PackageName::from(task_id.package());
         let turbo_json_chain = self.turbo_json_chain(turbo_json_loader, &package_name)?;
         let registered_task = self
             .package_graph
             .package_task_context(&package_name)
             .is_some_and(|context| context.native_tasks().registers(task_id.as_inner().task()));
+        let selectors = self.package_graph.package_selectors(&package_name);
+        let keys = TaskKeys::new(task_id, selectors.as_ref());
         Ok(Self::resolve_task_definitions_from_chain(
             turbo_json_chain,
             task_id,
             task_name,
+            &keys,
             self.is_single,
             self.should_validate_engine,
             registered_task,
@@ -636,62 +613,32 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         turbo_json_chain: Vec<&TurboJson>,
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
+        keys: &TaskKeys,
         is_single: bool,
         should_validate_engine: bool,
         registered_task: bool,
-    ) -> Result<Vec<(ProcessedTaskDefinition, bool)>, BuilderError> {
+    ) -> Result<Vec<(TaskConfig, bool)>, BuilderError> {
         let mut task_definitions = Vec::new();
 
-        // Find the first package in the chain (iterating in reverse from leaf to root)
-        // that has `extends: false` for this task. This stops inheritance from earlier
-        // packages.
-        let mut extends_false_index: Option<usize> = None;
-        for (index, turbo_json) in turbo_json_chain.iter().enumerate().rev() {
-            if let Some(key) = configured_task_key(turbo_json, task_id, task_name)
-                && let Some(task_def) = turbo_json.tasks.get(&key)
-                && task_def
+        // Walk from most to least specific so an inheritance reset also
+        // skips overridden definitions within the same file.
+        for (index, config) in turbo_json_chain.into_iter().enumerate().rev() {
+            for (raw, scoped) in keys.matches(config, true).rev() {
+                let definition = TaskConfig::from_raw(raw.clone(), &config.future_flags)?;
+                let reset = raw
                     .extends
                     .as_ref()
-                    .map(|e| !*e.as_inner())
-                    .unwrap_or(false)
-            {
-                // Found `extends: false` for this task in this package
-                extends_false_index = Some(index);
-                break;
-            }
-        }
-
-        // If we found extends: false, only process from that point onwards
-        if let Some(index) = extends_false_index {
-            if let Some(turbo_json) = turbo_json_chain.get(index)
-                && let Some(key) = configured_task_key(turbo_json, task_id, task_name)
-                && let Some(local_def) = turbo_json.task(task_id, &key)?
-                && local_def.has_config_beyond_extends()
-            {
-                let scoped = index > 0 || key.is_package_task();
-                task_definitions.push((local_def, scoped));
-            }
-            // Process any packages after this one (towards the leaf)
-            for turbo_json in turbo_json_chain.iter().skip(index + 1) {
-                if let Some(key) = configured_task_key(turbo_json, task_id, task_name)
-                    && let Some(workspace_def) = turbo_json.task(task_id, &key)?
-                {
-                    task_definitions.push((workspace_def, true));
+                    .is_some_and(|extends| !*extends.as_inner());
+                if !reset || definition.has_config_beyond_extends() {
+                    task_definitions.push((definition, index > 0 || scoped));
+                }
+                if reset {
+                    task_definitions.reverse();
+                    return Ok(task_definitions);
                 }
             }
-            return Ok(task_definitions);
         }
-
-        // Normal inheritance path
-        let mut turbo_json_chain = turbo_json_chain.into_iter();
-
-        if let Some(root_turbo_json) = turbo_json_chain.next()
-            && let Some(key) = configured_task_key(root_turbo_json, task_id, task_name)
-            && let Some(root_definition) = root_turbo_json.task(task_id, &key)?
-        {
-            let scoped = key.is_package_task();
-            task_definitions.push((root_definition, scoped))
-        }
+        task_definitions.reverse();
 
         if is_single {
             return match task_definitions.is_empty() && !registered_task {
@@ -709,14 +656,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             };
         }
 
-        for turbo_json in turbo_json_chain {
-            if let Some(key) = configured_task_key(turbo_json, task_id, task_name)
-                && let Some(workspace_def) = turbo_json.task(task_id, &key)?
-            {
-                task_definitions.push((workspace_def, true));
-            }
-        }
-
         if task_definitions.is_empty() && should_validate_engine && !registered_task {
             let (span, text) = task_id.span_and_text("turbo.json");
             return Err(BuilderError::MissingPackageTask(Box::new(
@@ -732,6 +671,17 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         Ok(task_definitions)
     }
 
+    fn config_resolver<'b>(
+        &self,
+        turbo_json_loader: &'b L,
+    ) -> ConfigResolver<'b, 'a, ChainLoaderAdapter<'b, L>> {
+        ConfigResolver::new(
+            ChainLoaderAdapter(turbo_json_loader),
+            self.validator.clone(),
+        )
+        .with_package_graph(self.package_graph)
+    }
+
     // Provide the chain of turbo.json's to load to fully resolve all extends for a
     // package turbo.json.
     fn turbo_json_chain<'b>(
@@ -739,148 +689,63 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         turbo_json_loader: &'b L,
         package_name: &PackageName,
     ) -> Result<Vec<&'b TurboJson>, BuilderError> {
-        let validator = &self.validator;
-        let mut turbo_jsons = Vec::with_capacity(2);
-
-        enum ReadReq {
-            // An inferred check we perform for each package to see if there is a package specific
-            // turbo.json
-            Infer(PackageName),
-            // A specifically requested read from a package name being present in `extends`
-            Request(Spanned<PackageName>),
-        }
-
-        impl ReadReq {
-            fn package_name(&self) -> &PackageName {
-                match self {
-                    ReadReq::Infer(package_name) => package_name,
-                    ReadReq::Request(package_name) => package_name.as_inner(),
-                }
-            }
-
-            fn required(&self) -> Option<(Option<SourceSpan>, NamedSource<String>)> {
-                match self {
-                    ReadReq::Infer(_) => None,
-                    ReadReq::Request(spanned) => Some(spanned.span_and_text("turbo.json")),
-                }
-            }
-        }
-
-        let mut read_stack = vec![(ReadReq::Infer(package_name.clone()), vec![])];
-        let mut visited = std::collections::HashSet::new();
-
-        while let Some((read_req, mut path)) = read_stack.pop() {
-            let package_name = read_req.package_name();
-
-            // Check for cycle by seeing if this package is already in the current path
-            if let Some(cycle_index) = path.iter().position(|p: &PackageName| p == package_name) {
-                // Found a cycle - build the cycle portion for error
-                let mut cycle = path[cycle_index..]
-                    .iter()
-                    .map(|p| p.to_string())
-                    .collect::<Vec<_>>();
-                cycle.push(package_name.to_string());
-
-                let (span, text) = read_req
-                    .required()
-                    .unwrap_or_else(|| (None, NamedSource::new("turbo.json", String::new())));
-
-                return Err(BuilderError::CyclicExtends(Box::new(CyclicExtends {
-                    cycle,
-                    span,
-                    text,
-                })));
-            }
-
-            // Skip if we've already fully processed this package
-            if visited.contains(package_name) {
-                continue;
-            }
-
-            let turbo_json = turbo_json_loader
-                .load(package_name)
-                .map(Some)
-                .or_else(|err| {
-                    if let Some((span, text)) = read_req.required() {
-                        if err.is_no_turbo_json() {
-                            Err(BuilderError::MissingTurboJsonExtends(Box::new(
-                                MissingTurboJsonExtends {
-                                    package_name: read_req.package_name().to_string(),
-                                    span,
-                                    text,
-                                },
-                            )))
-                        } else {
-                            Err(err)
-                        }
-                    } else if err.is_no_turbo_json() {
-                        Ok(None)
-                    } else {
-                        Err(err)
-                    }
-                })?;
-            if let Some(turbo_json) = turbo_json {
-                BuilderError::from_validation(
-                    validator
-                        .validate_turbo_json(package_name, turbo_json)
-                        .into_iter()
-                        .map(turborepo_config::Error::from)
-                        .collect(),
-                )?;
-                turbo_jsons.push(turbo_json);
-                visited.insert(package_name.clone());
-
-                // Add current package to path for cycle detection
-                path.push(package_name.clone());
-
-                // Add the new turbo.json we are extending from
-                let (extends, span) = turbo_json.extends.clone().split();
-                for extend_package in extends {
-                    let extend_package_name = PackageName::from(extend_package);
-                    read_stack.push((
-                        ReadReq::Request(span.clone().to(extend_package_name)),
-                        path.clone(),
-                    ));
-                }
-            } else if turbo_jsons.is_empty() {
-                // If there is no package turbo.json extend from root by default
-                read_stack.push((ReadReq::Infer(PackageName::Root), path));
-            }
-        }
-
-        Ok(turbo_jsons.into_iter().rev().collect())
+        let chains = self.config_resolver(turbo_json_loader);
+        Ok(chains.chain(package_name)?)
     }
 }
 
-fn task_is_excluded(
-    turbo_json_chain: &[&TurboJson],
-    task_id: &TaskId,
-    task_name: &TaskName,
-) -> bool {
-    turbo_json_chain.iter().rev().find_map(|turbo_json| {
-        configured_task_key(turbo_json, task_id, task_name).and_then(|key| {
-            turbo_json.tasks.get(&key).map(|definition| {
-                definition
-                    .extends
-                    .as_ref()
-                    .is_some_and(|extends| !*extends.as_inner())
-                    && !definition.has_config_beyond_extends()
-            })
-        })
-    }) == Some(true)
+/// Configuration keys are independent of which spelling the graph uses
+/// for a package's internal ID.
+struct TaskKeys<'a> {
+    bare: TaskName<'a>,
+    qualified: Option<TaskName<'a>>,
+    base: TaskName<'a>,
 }
 
-fn configured_task_key(
-    turbo_json: &TurboJson,
-    task_id: &TaskId,
-    task_name: &TaskName,
-) -> Option<TaskName<'static>> {
-    let scoped = task_id.as_task_name();
-    let base = TaskName::from(task_name.task());
-    [&scoped, task_name, &base]
-        .into_iter()
-        .find(|key| turbo_json.tasks.contains_key(*key))
-        .map(|key| key.clone().into_owned())
+impl<'a> TaskKeys<'a> {
+    fn new(id: &'a TaskId, selectors: Option<&'a (&str, String)>) -> Self {
+        let key = |package| TaskName::from(TaskId::new(package, id.task()));
+        Self {
+            bare: key(selectors.map_or(id.package(), |(bare, _)| *bare)),
+            qualified: selectors.map(|(_, qualified)| key(qualified)),
+            base: id.as_non_workspace_task_name(),
+        }
+    }
+
+    /// Scoped entries layer in increasing specificity. As before, an
+    /// unscoped entry is a fallback, not a parent of a scoped entry.
+    fn matches<'b>(
+        &self,
+        config: &'b TurboJson,
+        check_base: bool,
+    ) -> impl DoubleEndedIterator<Item = (&'b RawTaskDefinition, bool)>
+    where
+        'a: 'b,
+    {
+        let bare = config.tasks.get(&self.bare);
+        let qualified = self
+            .qualified
+            .as_ref()
+            .and_then(|key| config.tasks.get(key));
+        let scoped = bare.is_some() || qualified.is_some();
+        let first = if !scoped && check_base {
+            config.tasks.get(&self.base)
+        } else {
+            bare
+        };
+        [first, qualified]
+            .into_iter()
+            .flatten()
+            .map(move |entry| (entry.as_inner(), scoped))
+    }
+}
+
+fn is_exclusion(definition: &RawTaskDefinition) -> bool {
+    definition
+        .extends
+        .as_ref()
+        .is_some_and(|extends| !*extends.as_inner())
+        && !definition.has_config_beyond_extends()
 }
 
 /// Resolve a task's `command` override across the five precedence levels
@@ -1044,7 +909,7 @@ fn resolve_command_override(
 #[cfg(test)]
 mod command_override_tests {
     use turborepo_errors::Spanned;
-    use turborepo_repository::task_contracts::{CommandMapTarget, ScopeTaskContract};
+    use turborepo_repository::{task_contracts::ScopeTaskContract, toolchain::ToolchainId};
     use turborepo_types::TaskCommandOverride;
 
     use super::{ProcessedCommand, resolve_command_override};
@@ -1069,8 +934,8 @@ mod command_override_tests {
 
     #[test]
     fn test_precedence_levels() {
-        let rust_contract =
-            ScopeTaskContract::empty().with_command_map_target(CommandMapTarget::Rust);
+        let rust_contract = ScopeTaskContract::empty()
+            .with_command_map_key(ToolchainId::RUST.into_command_map_key());
         let javascript_contract = ScopeTaskContract::javascript();
         let rust = (&rust_contract, false);
         let js_with_script = (&javascript_contract, true);

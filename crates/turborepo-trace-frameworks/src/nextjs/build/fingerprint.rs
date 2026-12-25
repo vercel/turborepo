@@ -670,7 +670,7 @@ impl Ctx<'_> {
                 // No hash in the trace (webpack): first-party files are read, library files
                 // count by path (their versions change through the lockfile).
                 None if !f.path.contains("node_modules/") => {
-                    match crate::fsx::read(self.build.project.join(&f.path)) {
+                    match turborepo_trace_core::fsx::read(self.build.project.join(&f.path)) {
                         Ok(b) => hash_hex(&b),
                         Err(_) => "missing".to_string(),
                     }
@@ -806,7 +806,7 @@ fn strip_keys(v: &Value, skip: &[&str]) -> Value {
 fn app_dir(build: &NextBuild) -> Option<String> {
     let mut dir = build.project.as_path();
     loop {
-        if crate::fsx::exists(&dir.join(".git")) {
+        if turborepo_trace_core::fsx::exists(&dir.join(".git")) {
             let rel = build.project.strip_prefix(dir).ok()?;
             let rel = rel.to_string_lossy().replace('\\', "/");
             return Some(if rel.is_empty() { ".".to_string() } else { rel });
@@ -815,26 +815,47 @@ fn app_dir(build: &NextBuild) -> Option<String> {
     }
 }
 
-/// The files under `<project>/public` with their content hashes.
-fn public_files(build: &NextBuild) -> BTreeMap<String, String> {
+pub(crate) const PUBLIC_INCOMPLETE_NOTE: &str =
+    "public/ file enumeration was incomplete: a symbolic-link fanout exhausted the walk budget";
+
+impl Fingerprint {
+    /// Whether the `public/` map may be missing URL spellings.
+    pub fn public_incomplete(&self) -> bool {
+        self.notes.iter().any(|n| n == PUBLIC_INCOMPLETE_NOTE)
+    }
+}
+
+/// The files under `<project>/public` with their content hashes, and whether
+/// the walk was complete.
+fn public_files(build: &NextBuild) -> (BTreeMap<String, String>, bool) {
     let dir = build.project.join("public");
     let mut out = BTreeMap::new();
-    crate::fsx::walk_files(&dir, &mut |p| {
+    let mut visit = |p: &std::path::Path| {
         let Ok(rel) = p.strip_prefix(&dir) else {
             return;
         };
         let rel = rel.to_string_lossy().replace('\\', "/");
-        if let Ok(bytes) = crate::fsx::read(p) {
+        if let Ok(bytes) = turborepo_trace_core::fsx::read(p) {
             out.insert(rel, hash_hex(&bytes));
         }
-    });
-    out
+    };
+    let complete = turborepo_trace_core::fsx::walk_files(&dir, &mut visit);
+    if !complete {
+        turborepo_trace_core::fsx::walk_files_dedup(
+            &dir,
+            &mut |_| false,
+            &mut |_| Some(turborepo_trace_core::fsx::RouteFilter::rank_only(0)),
+            &mut visit,
+        );
+    }
+    (out, complete)
 }
 
 /// Fingerprints `build`.
 pub fn fingerprint(build: &NextBuild, opts: &FingerprintOptions) -> Fingerprint {
     let per_module =
         !opts.whole_chunks && build.bundler == Bundler::Turbopack && super::modules::AVAILABLE;
+    let (public, public_complete) = public_files(build);
     let mut cx = Ctx {
         build,
         opts,
@@ -844,6 +865,9 @@ pub fn fingerprint(build: &NextBuild, opts: &FingerprintOptions) -> Fingerprint 
         refs: HashMap::new(),
         notes: build.warnings.iter().cloned().collect(),
     };
+    if !public_complete {
+        cx.notes.insert(PUBLIC_INCOMPLETE_NOTE.to_string());
+    }
     if per_module {
         cx.split_chunks();
     }
@@ -940,7 +964,7 @@ pub fn fingerprint(build: &NextBuild, opts: &FingerprintOptions) -> Fingerprint 
             .iter()
             .find(|g| g.name == "middleware")
             .map(|g| g.matchers.clone()),
-        public: public_files(build),
+        public,
         notes: cx.notes.into_iter().collect(),
     }
 }

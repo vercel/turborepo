@@ -296,4 +296,20 @@ mod tests {
             ["a_linux.go", "a_windows.go", "asm_amd64.s", "b.go", "c.go"]
         );
     }
+
+    #[test]
+    fn a_long_flat_constraint_still_selects() {
+        let line = format!(
+            "//go:build {}\n\npackage p\n",
+            "linux && ".repeat(1_500) + "amd64"
+        );
+        let t = tree(&[("long.go", line.as_str()), ("other.go", "package p\n")]);
+        let fs = DirCache::new();
+        let cx = BuildContext::new(Platform::parse("linux/amd64").unwrap());
+        let p = package_files(&fs, t.path(), &cx);
+        assert_eq!(names(&p.go), ["long.go", "other.go"]);
+        let cx = BuildContext::new(Platform::parse("linux/arm64").unwrap());
+        let p = package_files(&fs, t.path(), &cx);
+        assert_eq!(names(&p.go), ["other.go"]);
+    }
 }

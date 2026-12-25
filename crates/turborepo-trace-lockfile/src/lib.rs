@@ -142,8 +142,8 @@ pub fn pep503_name(name: &str) -> String {
 }
 
 /// Detects the lockfile kind from its file name and, for `yarn.lock` (and
-/// unknown names), its contents. Returns an error for `bun.lockb` and
-/// unrecognized files.
+/// unknown names), its contents. Returns an error for `bun.lockb`,
+/// `vlt-lock.json` and unrecognized files.
 pub fn detect(file_name: &str, contents: &str) -> Result<LockfileKind> {
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     match base {
@@ -158,21 +158,34 @@ pub fn detect(file_name: &str, contents: &str) -> Result<LockfileKind> {
                 "bun.lockb is binary; run `bun install --save-text-lockfile`".into(),
             ));
         }
+        // JSON with a `lockfileVersion`, which would otherwise pass for npm's
+        "vlt-lock.json" => {
+            return Err(Error::Unsupported(
+                "vlt-lock.json is not a supported lockfile format".into(),
+            ));
+        }
         _ => {}
     }
-    let head = &contents[..contents.len().min(4096)];
-    if head.contains("__metadata:") {
+    // The 4096-byte prefix may split a UTF-8 character. Search the bytes so a
+    // multibyte comment at the cut cannot panic, and so an ASCII marker that
+    // sits in the valid prefix is still seen.
+    let head = &contents.as_bytes()[..contents.len().min(4096)];
+    let has = |needle: &[u8]| head.windows(needle.len()).any(|w| w == needle);
+    if has(b"__metadata:") {
         Ok(LockfileKind::YarnBerry)
-    } else if head.contains("# yarn lockfile v1") || base == "yarn.lock" {
+    } else if has(b"# yarn lockfile v1") || base == "yarn.lock" {
         Ok(LockfileKind::YarnClassic)
-    } else if head.contains("lockfileVersion:") {
+    } else if has(b"lockfileVersion:") {
         Ok(LockfileKind::Pnpm)
-    } else if head.trim_start().starts_with('{')
-        && head.contains("\"workspaces\"")
-        && !head.contains("\"requires\"")
+    } else if head
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| *b == b'{')
+        && has(b"\"workspaces\"")
+        && !has(b"\"requires\"")
     {
         Ok(LockfileKind::Bun)
-    } else if head.contains("\"lockfileVersion\"") {
+    } else if has(b"\"lockfileVersion\"") {
         Ok(LockfileKind::Npm)
     } else {
         Err(Error::Unsupported(format!(
@@ -225,5 +238,36 @@ mod tests {
         assert_eq!(pep503_name("Friendly-Bard"), "friendly-bard");
         assert_eq!(pep503_name("FRIENDLY._.bard"), "friendly-bard");
         assert_eq!(pep503_name("typing_extensions"), "typing-extensions");
+    }
+
+    /// A 2-byte character that straddles the 4096-byte detection cut.
+    fn head_split_by_multibyte(marker: &str) -> String {
+        let mut s = marker.to_string();
+        s.push('\n');
+        s.push_str("# ");
+        while s.len() < 4095 {
+            s.push('x');
+        }
+        s.push('é');
+        s.push_str(" trailing\n");
+        assert!(
+            !s.is_char_boundary(4096),
+            "fixture must split a character at 4096"
+        );
+        s
+    }
+
+    #[test]
+    fn yarn_detect_survives_multibyte_at_byte_limit() {
+        let classic = head_split_by_multibyte("# yarn lockfile v1");
+        assert_eq!(
+            detect("yarn.lock", &classic).unwrap(),
+            LockfileKind::YarnClassic
+        );
+        let berry = head_split_by_multibyte("__metadata:");
+        assert_eq!(
+            detect("yarn.lock", &berry).unwrap(),
+            LockfileKind::YarnBerry
+        );
     }
 }

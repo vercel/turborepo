@@ -1,6 +1,11 @@
-//! The repository walk: every regular file below the root, with `.gitignore`,
-//! `.ignore` and `.git/info/exclude` respected (also without a `.git`
-//! directory), in parallel.
+//! The repository walk: every regular file below the root, with `.gitignore`
+//! and `.git/info/exclude` respected (also without a `.git` directory), in
+//! parallel.
+//!
+//! A `.ignore` file is not: search tools read it, git and the test runners do
+//! not. A file it hides is still a change that git reports, a test that a
+//! runner runs and a module that a test loads. (turbo's own file walks do not
+//! read it either.)
 //!
 //! Always skipped: `.git`, `node_modules` (third-party code is reached through
 //! resolution), the store directory itself and every directory with the default
@@ -36,8 +41,9 @@ pub fn walk(root: &Path, out_dir: &Path, threads: usize) -> Vec<String> {
     split(walk_stamped(root, out_dir, threads).0).0
 }
 
-/// (2: the list holds the symbolic links too.)
-const MAGIC: &[u8; 8] = b"DTWALK2\n";
+/// (2: the list holds the symbolic links too; 3: `.ignore` files are not
+/// obeyed.)
+const MAGIC: &[u8; 8] = b"DTWALK3\n";
 
 /// What a symbolic link's path starts with in the list a walk makes and its
 /// cache holds: a link is no file of the walk (it is not followed, and what it
@@ -53,7 +59,7 @@ fn split(entries: Vec<String>) -> (Vec<String>, Vec<String>) {
     (files, links)
 }
 /// Ignore files whose stat is part of the walk stamp.
-const IGNORE_FILES: &[&str] = &[".gitignore", ".ignore"];
+const IGNORE_FILES: &[&str] = &[".gitignore"];
 
 fn mtime_ns(m: &std::fs::Metadata) -> i128 {
     m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128
@@ -132,7 +138,7 @@ pub fn walk_cached(root: &Path, out_dir: &Path, threads: usize) -> Walk {
             if turborepo_trace_core::debug::var_os("CHECK_WALK").is_some() {
                 let full = walk_stamped(root, out_dir, threads);
                 let dirs = |s: &Stamp| s.dirs.iter().map(|(d, _)| d.clone()).collect::<Vec<_>>();
-                eprintln!(
+                turborepo_stdio::stderrln!(
                     "walk check: incremental {} files, full {} files: {}",
                     w.0.len(),
                     full.0.len(),
@@ -158,7 +164,8 @@ pub fn walk_cached(root: &Path, out_dir: &Path, threads: usize) -> Walk {
             .map(|(d, _)| d)
             .take(5)
             .collect();
-        eprintln!("walk cache: not trusted (recent directories {recent:?})");
+        let recent: Vec<String> = recent.iter().map(|d| one_line(d)).collect();
+        turborepo_stdio::stderrln!("walk cache: not trusted (recent directories {recent:?})");
     }
     if trusted {
         crate::create_cache_dir(out_dir);
@@ -344,6 +351,20 @@ fn load_cache(bytes: &[u8], root: &Path) -> Option<(Stamp, Vec<String>)> {
     Some((st, files))
 }
 
+/// A repository path for a debug line. Control characters are escaped so the
+/// path stays on that line. The walk's file list keeps the original spelling.
+fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// The cached walk's directories whose mtime changed (or that are gone),
 /// sorted; `None` if an ignore file changed. A missing ignore file in a walked
 /// directory needs no `stat` while that directory keeps its mtime (adding a
@@ -364,7 +385,7 @@ fn check(st: &Stamp, root: &Path) -> Option<Vec<String>> {
             let ok = std::fs::symlink_metadata(abs(d))
                 .is_ok_and(|md| md.is_dir() && mtime_ns(&md) == *m);
             if !ok && debug {
-                eprintln!("walk cache: directory {d:?} changed");
+                turborepo_stdio::stderrln!("walk cache: directory {} changed", one_line(d));
             }
             !ok
         })
@@ -382,7 +403,7 @@ fn check(st: &Stamp, root: &Path) -> Option<Vec<String>> {
             Err(_) => *z == -1,
         };
         if !ok && debug {
-            eprintln!("walk cache: ignore file {f:?} changed");
+            turborepo_stdio::stderrln!("walk cache: ignore file {} changed", one_line(f));
         }
         ok
     });
@@ -398,7 +419,7 @@ fn builder(root: &Path, threads: usize) -> WalkBuilder {
         .git_ignore(true)
         .git_exclude(true)
         .require_git(false)
-        .ignore(true)
+        .ignore(false)
         .follow_links(false)
         .threads(threads);
     b
@@ -490,7 +511,7 @@ fn walk_incremental(
             let Ok(rel) = e.path().strip_prefix(&root) else {
                 return true;
             };
-            let rel = rel.to_string_lossy();
+            let rel = turborepo_trace_core::fs::graph_path(rel);
             if descend.contains(rel.as_ref()) || !old_dirs.contains(rel.as_ref()) {
                 return true;
             }
@@ -507,7 +528,7 @@ fn walk_incremental(
             if let Ok(e) = res
                 && let Ok(rel) = e.path().strip_prefix(root)
             {
-                let rel = rel.to_string_lossy().into_owned();
+                let rel = turborepo_trace_core::fs::graph_path(rel).into_owned();
                 if e.file_type().is_some_and(|t| t.is_dir()) {
                     if let Ok(md) = std::fs::symlink_metadata(e.path()) {
                         dirs.lock()
@@ -592,7 +613,7 @@ fn walk_stamped(root: &Path, out_dir: &Path, threads: usize) -> (Vec<String>, St
             if let Ok(e) = res
                 && let Ok(rel) = e.path().strip_prefix(root)
             {
-                let rel = rel.to_string_lossy().into_owned();
+                let rel = turborepo_trace_core::fs::graph_path(rel).into_owned();
                 if e.file_type().is_some_and(|t| t.is_dir()) {
                     if let Ok(md) = std::fs::symlink_metadata(e.path()) {
                         dirs.lock()
@@ -627,6 +648,13 @@ fn walk_stamped(root: &Path, out_dir: &Path, threads: usize) -> (Vec<String>, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_line_escapes_controls_and_keeps_the_path() {
+        assert_eq!(one_line("a/b"), "a/b");
+        assert_eq!(one_line("a/\nb"), "a/\\nb");
+        assert_eq!(one_line("a/\u{1b}[31mb"), "a/\\u{1b}[31mb");
+    }
 
     #[test]
     fn respects_gitignore_without_git() {
@@ -676,6 +704,33 @@ mod tests {
             );
             assert_eq!(w.files.len(), if round == 2 { 5 } else { 4 }, "{round}");
         }
+    }
+
+    /// A `.ignore` file hides nothing from the walk (git and the test runners
+    /// do not read it), a `.gitignore` next to it does.
+    #[test]
+    fn does_not_obey_dot_ignore_files() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        for f in ["src/a.ts", "src/a.test.ts", "gen/b.ts", "out/c.js"] {
+            std::fs::create_dir_all(r.join(f).parent().unwrap()).unwrap();
+            std::fs::write(r.join(f), "").unwrap();
+        }
+        std::fs::write(r.join(".ignore"), "gen/\n*.test.ts\n").unwrap();
+        std::fs::write(r.join("src/.ignore"), "a.ts\n").unwrap();
+        std::fs::write(r.join(".gitignore"), "out/\n").unwrap();
+        let files = walk(r, &r.join(".turbotrace"), 2);
+        assert_eq!(
+            files,
+            [
+                ".gitignore",
+                ".ignore",
+                "gen/b.ts",
+                "src/.ignore",
+                "src/a.test.ts",
+                "src/a.ts"
+            ]
+        );
     }
 
     #[test]

@@ -2,7 +2,6 @@
 resolver = "3"
 
 members = [
-  "crates/libghostty-vt-sys",
   "crates/turbo-trace",
   "crates/turborepo*",
   "packages/turbo-repository/rust",
@@ -28,10 +27,18 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assert)'] }
 [workspace.lints.clippy]
 expect_used = "deny"
 unwrap_used = "deny"
+# `println!` and `eprintln!` panic when the reader has gone away (`turbo ls | head -1`).
+# Use `turborepo_stdio::{stdoutln, stderrln}`.
+print_stdout = "deny"
+print_stderr = "deny"
 
 [profile.dev]
 debug = 0
 opt-level = 0
+
+# Pure-Rust LZMA2 decompression is ~30x slower unoptimized, so keep it fast in dev builds.
+[profile.dev.package.lzma-rust2]
+opt-level = 3
 
 [profile.release]
 # Thin lto delivers some small runtime optimizations but massive binary size wins.
@@ -72,6 +79,9 @@ opt-level = "s"
 # Declare dependencies used across workspace packages requires single version bump.
 # ref: https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#inheriting-a-dependency-from-a-workspace
 [workspace.dependencies]
+# usage-derive 6.5.0 reads this table line by line to resolve the usage-rs facade
+# and stops at the first multiline entry, so keep this dependency above them.
+usage = { package = "usage-rs", version = "=6.5.0" }
 miette = { version = "7.5.0", features = ["fancy"] }
 
 turbo-trace = { path = "crates/turbo-trace" }
@@ -82,6 +92,7 @@ turborepo-archive = { path = "crates/turborepo-archive" }
 turborepo-tool-install = { path = "crates/turborepo-tool-install" }
 turborepo-api-client = { path = "crates/turborepo-api-client" }
 turborepo-boundaries = { path = "crates/turborepo-boundaries" }
+turborepo-build-info = { path = "crates/turborepo-build-info" }
 turborepo-auth = { path = "crates/turborepo-auth" }
 turborepo-cache = { path = "crates/turborepo-cache" }
 turborepo-ai-agents = { path = "crates/turborepo-ai-agents" }
@@ -94,7 +105,6 @@ turborepo-env = { path = "crates/turborepo-env" }
 turborepo-errors = { path = "crates/turborepo-errors" }
 turborepo-fixed-map = { path = "crates/turborepo-fixed-map" }
 turborepo-frameworks = { path = "crates/turborepo-frameworks" }
-turborepo-fs = { path = "crates/turborepo-fs" }
 turborepo-gitignore = { path = "crates/turborepo-gitignore" }
 turborepo-hash = { path = "crates/turborepo-hash" }
 turborepo-lockfile-hash = { path = "crates/turborepo-lockfile-hash" }
@@ -107,7 +117,6 @@ turborepo-microfrontends = { path = "crates/turborepo-microfrontends" }
 turborepo-microfrontends-config = { path = "crates/turborepo-microfrontends-config" }
 turborepo-microfrontends-proxy = { path = "crates/turborepo-microfrontends-proxy" }
 turborepo-package-manager = { path = "crates/turborepo-package-manager" }
-turborepo-package-watcher = { path = "crates/turborepo-package-watcher" }
 turborepo-platform = { path = "crates/turborepo-platform" }
 turborepo-process = { path = "crates/turborepo-process" }
 turborepo-prune = { path = "crates/turborepo-prune" }
@@ -115,29 +124,34 @@ turborepo-query = { path = "crates/turborepo-query" }
 turborepo-query-api = { path = "crates/turborepo-query-api" }
 turborepo-profile-md = { path = "crates/turborepo-profile-md" }
 turborepo-repository = { path = "crates/turborepo-repository" }
+turborepo-repository-watcher = { path = "crates/turborepo-repository-watcher" }
 turborepo-task-id = { path = "crates/turborepo-task-id" }
 turborepo-telemetry = { path = "crates/turborepo-telemetry" }
+turborepo-testkit = { path = "crates/turborepo-testkit" }
 turborepo-tracing = { path = "crates/turborepo-tracing" }
 turborepo-types = { path = "crates/turborepo-types" }
-turborepo-tls = { path = "crates/turborepo-tls" }
+turborepo-http = { path = "crates/turborepo-http" }
+turborepo-tui = { path = "crates/turborepo-tui" }
 turborepo-ui = { path = "crates/turborepo-ui" }
 turborepo-unescape = { path = "crates/turborepo-unescape" }
 turborepo-run-cache = { path = "crates/turborepo-run-cache" }
 turborepo-run-summary = { path = "crates/turborepo-run-summary" }
 turborepo-scm = { path = "crates/turborepo-scm" }
 turborepo-scope = { path = "crates/turborepo-scope" }
+turborepo-secret = { path = "crates/turborepo-secret" }
+turborepo-setup-catalog = { path = "crates/turborepo-setup-catalog" }
 turborepo-signals = { path = "crates/turborepo-signals" }
+turborepo-stdio = { path = "crates/turborepo-stdio" }
+turborepo-style = { path = "crates/turborepo-style" }
 turborepo-task-access = { path = "crates/turborepo-task-access" }
 turborepo-task-executor = { path = "crates/turborepo-task-executor" }
 turborepo-task-filter = { path = "crates/turborepo-task-filter" }
-turborepo-task-graph = { path = "crates/turborepo-task-graph" }
 turborepo-task-hash = { path = "crates/turborepo-task-hash" }
 turborepo-turbo-json = { path = "crates/turborepo-turbo-json" }
 turborepo-otel = { path = "crates/turborepo-otel" }
 turborepo-rayon-compat = { path = "crates/turborepo-rayon-compat" }
 turborepo-run = { path = "crates/turborepo-run", default-features = false }
 turborepo-run-context = { path = "crates/turborepo-run-context" }
-turborepo-run-opts = { path = "crates/turborepo-run-opts" }
 wax = { path = "crates/turborepo-wax" }
 turborepo-shim = { path = "crates/turborepo-shim" }
 turborepo-vercel-api = { path = "crates/turborepo-vercel-api" }
@@ -155,7 +169,7 @@ turborepo-trace-lockfile = { path = "crates/turborepo-trace-lockfile" }
 turborepo-trace-store = { path = "crates/turborepo-trace-store" }
 turborepo-trace-tasks = { path = "crates/turborepo-trace-tasks" }
 turborepo-trace-testkit = { path = "crates/turborepo-trace-testkit" }
-libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "3c7766d4e5d6ce93870ad666a14c0b5a0e957360" }
+libghostty-vt = { git = "https://github.com/uzaaft/libghostty-rs", rev = "675952476a348431c333f1c9013e18cfe5e0c640" }
 
 reqwest = { version = "0.12.28", default-features = false }
 hyper-rustls = { version = "0.27.7", default-features = false }
@@ -165,6 +179,7 @@ assert_cmd = "2.0.8"
 async-graphql = { version = "7.0.17", default-features = false }
 async-graphql-axum = "7.0.16"
 axum = "0.8.4"
+base64 = "0.22.1"
 biome_deserialize = { version = "0.6.0", features = ["serde"] }
 biome_deserialize_macros = { version = "0.6.0" }
 biome_diagnostics = { version = "0.5.7" }
@@ -174,16 +189,35 @@ biome_json_formatter = { version = "0.5.7" }
 biome_json_syntax = { version = "0.5.7" }
 bitflags = "2.11"
 bytes = "1.11.1"
-camino = { version = "1.1.4", features = ["serde1"] }
+camino = "1.1.4"
+capnp = "0.24"
 chrono = { version = "0.4.23", default-features = false, features = [
   "clock",
   "std",
 ] }
 console = "0.16.0"
+const_format = "0.2.32"
+convert_case = "0.6.0"
 dashmap = "6.1.0"
 dialoguer = "0.12.0"
+dirs-next = "2.0.0"
 dunce = "1.0.3"
 dhat = "0.3.3"
+flate2 = "1.1.9"
+fs-err = "2.9.0"
+futures-util = "0.3.31"
+go-parse-duration = "0.1.1"
+http = "1.1.0"
+http-body-util = "0.1"
+humantime = "2.1.0"
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+ignore = "0.4.32"
+jsonc-parser = "0.23.0"
+libc = "0.2.146"
+lzma-rust2 = { version = "0.25.0", default-features = false, features = [
+  "std",
+  "xz",
+] }
 memchr = "2.8"
 mimalloc = "0.1.48"
 either = "1.9.0"
@@ -198,6 +232,8 @@ indicatif = "0.18.3"
 insta = { version = "1.34.0", features = ["json"] }
 itertools = "0.14.0"
 nix = { version = "0.26.2", default-features = false, features = ["term"] }
+node-semver = "2.2.0"
+nom = "7.1.3"
 notify = "6.1.1"
 oxc_allocator = "0.156.0"
 oxc_ast = { version = "0.156.0", features = ["serialize"] }
@@ -212,6 +248,23 @@ oxc_syntax = "0.156.0"
 oxc_transformer = "0.156.0"
 layout-rs = "0.1.3"
 owo-colors = "3.5.0"
+path-slash = "0.2.1"
+portable-pty = "0.9.0"
+rustc-hash = "2"
+rustix = "1.1"
+rustls = { version = "0.23.36", default-features = false }
+same-file = "=1.0.6"
+serial_test = "3.0"
+shared_child = "1.0.0"
+sysinfo = "0.27.7"
+tar = { version = "0.4.45", default-features = false }
+tokio-rustls = { version = "0.26.0", default-features = false, features = [
+  "ring",
+  "tls12",
+] }
+tokio-stream = "0.1.15"
+tonic = { version = "0.14", default-features = false }
+tracing-test = "0.2.4"
 unrs_resolver = "1.11.1"
 path-clean = "1.0.1"
 petgraph = { version = "0.8.3", default-features = false, features = ["std"] }
@@ -230,6 +283,7 @@ serde_yaml_ng = "0.10.0"
 sha1 = "0.10.5"
 sha2 = "0.10.6"
 shell-words = "1.1.0"
+signal-hook-registry = "1.4.1"
 smallvec = { version = "1.15", features = ["const_generics", "union"] }
 
 temp-env = "0.3.6"
@@ -237,24 +291,21 @@ tempfile = "3.3.0"
 test-case = "3.3.1"
 thiserror = "2.0.18"
 tokio = "1.47.1"
-tokio-util = { version = "0.7.7", features = ["io"] }
+tokio-util = "0.7.10"
 toml = "0.9.5"
 toml_edit = "0.22.15"
 tracing = "0.1.37"
 tracing-appender = "0.2.2"
 tracing-subscriber = "0.3.20"
 url = "2.2.2"
+uuid = { version = "1.5.0", features = ["v4"] }
+walkdir = "2.4.0"
 webbrowser = "0.8.7"
 which = "4.4.0"
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
+windows-sys = "0.59"
+xxhash-rust = "0.8"
+zstd = { version = "0.13.3", default-features = false }
 
 # Schema generation
 schemars = "0.8.16"
 ts-rs = { version = "11.1.0", features = ["serde-compat"] }
-
-[patch.crates-io]
-# Keep the native Ghostty pin, bindings, and platform build patches together.
-libghostty-vt-sys = { path = "crates/libghostty-vt-sys" }
-
-[patch."https://github.com/uzaaft/libghostty-rs"]
-libghostty-vt-sys = { path = "crates/libghostty-vt-sys" }

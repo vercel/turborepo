@@ -6,7 +6,7 @@
 
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, Write},
     num::TryFromIntError,
     path::PathBuf,
     process,
@@ -14,6 +14,7 @@ use std::{
 
 use log::warn;
 use thiserror::Error;
+use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
 
 /// Errors that may occur during the `Pidlock` lifetime.
 #[derive(Debug, Error)]
@@ -183,8 +184,11 @@ impl Pidlock {
     /// doesn't exist, or the specified pid is not a valid process id on the
     /// system, it clears it.
     pub fn get_owner(&self) -> Result<Option<u32>, PidFileError> {
-        let mut file = match fs::OpenOptions::new().read(true).open(self.path.clone()) {
-            Ok(file) => file,
+        // The pid file lives in a checkout, so it is read as a regular file under
+        // a byte bound: a committed link to a host stream is refused instead of
+        // read until memory runs out.
+        let contents = match read_regular_file_bounded(&self.path, MAX_CONFIG_FILE_BYTES) {
+            Ok(contents) => contents,
             Err(io_err) => {
                 // If the file doesn't exist, there's no owner. If, on the
                 // other hand, some other IO error occurred, we don't know
@@ -192,20 +196,15 @@ impl Pidlock {
                 if io_err.kind() == io::ErrorKind::NotFound {
                     return Ok(None);
                 } else {
+                    warn!("corrupted/invalid pid file at {:?}: {}", self.path, io_err);
+                    // Return an error, because None implies that we would succeed at
+                    // creating a pid file, but we won't. We require the file to not
+                    // exist if we're going to create it.
+                    // TODO: should we instead try deleting the file like with stale pids?
                     return Err(PidFileError::IO(io_err, self.path.display().to_string()));
                 }
             }
         };
-
-        let mut contents = String::new();
-        if let Err(io_err) = file.read_to_string(&mut contents) {
-            warn!("corrupted/invalid pid file at {:?}: {}", self.path, io_err);
-            // Return an error, because None implies that we would succeed at
-            // creating a pid file, but we won't. We require the file to not
-            // exist if we're going to create it.
-            // TODO: should we instead try deleting the file like with stale pids?
-            return Err(PidFileError::IO(io_err, self.path.display().to_string()));
-        }
 
         match contents.trim().parse::<i32>() {
             Ok(pid) if process_exists(pid) => {

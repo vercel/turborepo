@@ -42,6 +42,7 @@ const PACKAGE_VALIDATIONS: &[TurboJSONValidation] = &[
 /// - Root turbo.json: Cannot have task-level `extends`, can have `globalEnv`,
 ///   etc.
 /// - Package turbo.json: Must have `extends`, cannot use package task syntax
+#[derive(Clone)]
 pub struct Validator {}
 
 impl Validator {
@@ -295,6 +296,8 @@ pub fn validate_package_command_positions(
 
 #[cfg(test)]
 mod tests {
+    use insta::assert_snapshot;
+
     use super::*;
     use crate::{RawPackageTurboJson, RawTurboJson};
 
@@ -427,5 +430,39 @@ mod tests {
             errors.as_slice(),
             [Error::UnnecessaryPackageTaskSyntax(_)]
         ));
+    }
+
+    #[test]
+    fn test_task_extends_in_root_reports_source_line() {
+        let json = r#"{
+  "tasks": {
+    "build": {
+      "extends": true
+    }
+  }
+}"#;
+        let raw = crate::RawRootTurboJson::parse(json, "turbo.json").unwrap();
+        let turbo_json = TurboJson::try_from(RawTurboJson::try_from(raw).unwrap()).unwrap();
+        let errors = Validator::new().validate_turbo_json(&PackageName::Root, &turbo_json);
+        assert_eq!(errors.len(), 1, "got: {errors:?}");
+        let report = miette::Report::new(errors.into_iter().next().unwrap());
+        let mut rendered = String::new();
+        miette::NarratableReportHandler::new()
+            .render_report(&mut rendered, report.as_ref())
+            .unwrap();
+        assert_snapshot!(rendered);
+        assert!(rendered.contains("\"extends\": true"));
+    }
+
+    #[test]
+    fn test_task_extends_is_valid_in_package() {
+        let raw = crate::RawPackageTurboJson::parse(
+            r#"{"extends":["//"],"tasks":{"build":{"extends":true}}}"#,
+            "apps/web/turbo.json",
+        )
+        .unwrap();
+        let turbo_json = TurboJson::try_from(RawTurboJson::from(raw)).unwrap();
+        let errors = Validator::new().validate_turbo_json(&PackageName::from("web"), &turbo_json);
+        assert!(errors.is_empty(), "got: {errors:?}");
     }
 }

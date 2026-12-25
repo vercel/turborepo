@@ -72,6 +72,13 @@ pub(crate) fn unicode_ws_len(s: &[u8]) -> usize {
     }
 }
 
+/// Whether `s` starts with U+2028 LINE SEPARATOR or U+2029 PARAGRAPH SEPARATOR
+/// (the non-ASCII JavaScript line terminators).
+#[inline]
+pub(crate) fn is_unicode_line_terminator(s: &[u8]) -> bool {
+    matches!(s, [0xE2, 0x80, 0xA8 | 0xA9, ..])
+}
+
 /// Keywords and contextual words the lexer or the recognizer care about.
 /// Everything else is [`Kw::None`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -147,13 +154,6 @@ impl Kw {
                 | Kw::Extends
                 | Kw::Default
         )
-    }
-
-    /// Whether a `{` after this keyword opens an object literal (an expression)
-    /// rather than a block.
-    #[inline]
-    pub(crate) fn object_follows(self) -> bool {
-        self.expr_follows() && !matches!(self, Kw::Do | Kw::Else)
     }
 }
 
@@ -347,6 +347,103 @@ fn keyword_slow(s: &[u8]) -> Kw {
     }
 }
 
+/// Keyword of an identifier, after decoding `\u` escapes. `Err` when an escape
+/// is not a complete Unicode escape: the caller must not treat the word as a
+/// non-loader and drop the call.
+pub(crate) fn keyword_escaped(s: &[u8]) -> Result<Kw, ()> {
+    if !s.contains(&b'\\') {
+        return Ok(keyword(s));
+    }
+    let mut buf = [0u8; 16];
+    match write_decoded_ident(s, &mut buf)? {
+        Some(n) => Ok(keyword(&buf[..n])),
+        None => Ok(Kw::None),
+    }
+}
+
+/// Whether the identifier `span` decodes to `name`. A failed escape is not a
+/// match; the lexer has already recorded that the call must not be dropped.
+pub(crate) fn ident_eq(span: &[u8], name: &[u8]) -> bool {
+    if !span.contains(&b'\\') {
+        return span == name;
+    }
+    let mut buf = [0u8; 24];
+    match write_decoded_ident(span, &mut buf) {
+        Ok(Some(n)) => &buf[..n] == name,
+        _ => false,
+    }
+}
+
+/// Decodes identifier escapes into `buf`. `Ok(None)` is a valid identifier
+/// longer than `buf` (not a keyword the lexer classifies). `Err` is an
+/// incomplete or illegal escape.
+pub(crate) fn write_decoded_ident(s: &[u8], buf: &mut [u8]) -> Result<Option<usize>, ()> {
+    let mut n = 0usize;
+    let mut i = 0usize;
+    let mut overflow = false;
+    while i < s.len() {
+        let (ch, next) = if s[i] == b'\\' {
+            let (cp, next) = unicode_escape(s, i)?;
+            let ch = char::from_u32(cp).ok_or(())?;
+            (ch, next)
+        } else {
+            (s[i] as char, i + 1)
+        };
+        i = next;
+        let mut tmp = [0u8; 4];
+        let enc = ch.encode_utf8(&mut tmp);
+        if overflow || n + enc.len() > buf.len() {
+            overflow = true;
+            continue;
+        }
+        buf[n..n + enc.len()].copy_from_slice(enc.as_bytes());
+        n += enc.len();
+    }
+    if overflow { Ok(None) } else { Ok(Some(n)) }
+}
+
+/// `\uXXXX` or `\u{...}` at `i` (`s[i] == '\\'`). Returns the code point and
+/// the index after the escape.
+fn unicode_escape(s: &[u8], i: usize) -> Result<(u32, usize), ()> {
+    if s.get(i + 1) != Some(&b'u') {
+        return Err(());
+    }
+    if s.get(i + 2) == Some(&b'{') {
+        let mut j = i + 3;
+        let mut cp = 0u32;
+        let mut digits = 0u32;
+        while j < s.len() && s[j] != b'}' {
+            cp = (cp << 4) | hex_digit(s[j])?;
+            digits += 1;
+            if digits > 6 {
+                return Err(());
+            }
+            j += 1;
+        }
+        if digits == 0 || s.get(j) != Some(&b'}') || cp > 0x10_FFFF {
+            return Err(());
+        }
+        return Ok((cp, j + 1));
+    }
+    if i + 6 > s.len() {
+        return Err(());
+    }
+    let mut cp = 0u32;
+    for k in 0..4 {
+        cp = (cp << 4) | hex_digit(s[i + 2 + k])?;
+    }
+    Ok((cp, i + 6))
+}
+
+fn hex_digit(b: u8) -> Result<u32, ()> {
+    match b {
+        b'0'..=b'9' => Ok(u32::from(b - b'0')),
+        b'a'..=b'f' => Ok(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Ok(u32::from(b - b'A' + 10)),
+        _ => Err(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +503,17 @@ mod tests {
         ] {
             assert_eq!(keyword(s.as_bytes()), Kw::None, "{s}");
         }
+    }
+
+    #[test]
+    fn escaped_identifiers_decode_before_keyword_classification() {
+        assert_eq!(keyword_escaped(br"req\u0075ire").unwrap(), Kw::Require);
+        assert_eq!(keyword_escaped(br"\u{72}equire").unwrap(), Kw::Require);
+        assert_eq!(keyword_escaped(b"require").unwrap(), Kw::Require);
+        assert_eq!(keyword_escaped(br"\u0061").unwrap(), Kw::None);
+        assert!(keyword_escaped(br"req\u12").is_err());
+        assert!(keyword_escaped(br"req\x75ire").is_err());
+        assert!(ident_eq(br"create\u0052equire", b"createRequire"));
+        assert!(!ident_eq(br"req\u12ire", b"require"));
     }
 }

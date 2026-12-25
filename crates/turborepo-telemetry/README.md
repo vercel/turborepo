@@ -29,7 +29,7 @@ Handles anonymous telemetry for Turborepo, sending usage events to the Vercel AP
 
 ## Notes
 
-- **Telemetry is optional.** Users are shown a one-time notice. Disable via:
+- **Telemetry is optional.** Disable via:
   - `turbo telemetry disable`
   - `TURBO_TELEMETRY_DISABLED=1`
   - `DO_NOT_TRACK=1`

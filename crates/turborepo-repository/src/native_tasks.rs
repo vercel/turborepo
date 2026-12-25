@@ -195,6 +195,27 @@ impl NativeTask {
         self
     }
 
+    /// This task with `arguments` added to its command: after the command's
+    /// own arguments, and before pass-through arguments that follow them.
+    /// The displayed command gets them too, so that it stays the command
+    /// that runs. A task without a command is returned as it is.
+    pub fn with_added_arguments(mut self, arguments: &[String]) -> Self {
+        if arguments.is_empty() {
+            return self;
+        }
+        let NativeTaskExecution::Command(template) = &mut self.execution else {
+            return self;
+        };
+        template.arguments.suffix.extend_from_slice(arguments);
+        if let Some(display) = &mut self.display {
+            for argument in arguments {
+                display.push(' ');
+                display.push_str(argument);
+            }
+        }
+        self
+    }
+
     /// Construct a synthesized native command task (not package-authored).
     pub fn command_task(
         name: impl Into<String>,
@@ -321,7 +342,12 @@ impl ScopeNativeTasks {
     /// command family. This also applies to override-only task names that have
     /// no catalog entry.
     pub fn override_serial_group(&self, override_command: &[String]) -> Option<String> {
-        let program = override_command.first()?;
+        let mut words = override_command.iter();
+        let program = words.next()?;
+        let hands_off_to_a_command = words.next().map(String::as_str) == Some("run");
+        if hands_off_to_a_command {
+            return None;
+        }
         self.tasks().iter().find_map(|task| {
             let command = task.command()?;
             match &command.program {
@@ -659,6 +685,7 @@ mod tests {
                 definition_path: root.join_components(&["apps", "web", "package.json"]),
                 toolchain: ToolchainId::JAVASCRIPT,
                 scope_kind: ScopeKind::Package,
+                task_contract: crate::task_contracts::ScopeTaskContract::javascript(),
             }],
             &[WorkspaceRootObservation::new(
                 WorkspaceRoot::new("npm", root.clone()),
@@ -847,6 +874,32 @@ mod tests {
     }
 
     #[test]
+    fn override_joins_the_serial_group_except_when_it_runs_a_command() {
+        let task = NativeTask::command_task(
+            "check",
+            "uv check --frozen".into(),
+            NativeCommandProgram::Tool("uv".into()),
+            NativeCommandArguments::new(vec!["check".into(), "--frozen".into()]),
+            Some("uv".into()),
+            WorkingDirectoryPolicy::RepositoryRoot,
+        );
+        let scope = ScopeNativeTasks::Available(vec![task].into_boxed_slice());
+        assert_eq!(
+            scope.override_serial_group(&["uv".to_string(), "check".to_string()]),
+            Some("uv".to_string())
+        );
+        assert_eq!(
+            scope.override_serial_group(&[
+                "uv".to_string(),
+                "run".to_string(),
+                "sleep".to_string(),
+                "2".to_string(),
+            ]),
+            None
+        );
+    }
+
+    #[test]
     fn generalized_command_resolution_supports_prefix_suffix_and_fixed_separator() {
         let root =
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
@@ -895,6 +948,70 @@ mod tests {
         );
         assert_eq!(command.cwd, root);
         assert_eq!(command.serial_group.as_deref(), Some("tool"));
+    }
+
+    #[test]
+    fn added_arguments_follow_the_commands_own_and_are_displayed() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let binary = std::path::Path::new(if cfg!(windows) {
+            r"C:\bin\cargo.exe"
+        } else {
+            "/bin/cargo"
+        });
+        let pass_through = ["--nocapture".to_string()];
+        let added = ["--exclude".to_string(), "other".to_string()];
+        let task = NativeTask::command_task(
+            "test",
+            "cargo test --workspace --locked".into(),
+            NativeCommandProgram::Tool("cargo".into()),
+            NativeCommandArguments {
+                prefix: vec!["test".into(), "--workspace".into()],
+                pass_through_placement: PassThroughPlacement::AfterSuffix,
+                pass_through_separator: Some(PassThroughSeparator::Fixed("--".into())),
+                suffix: vec!["--locked".into()],
+            },
+            Some("cargo".into()),
+            WorkingDirectoryPolicy::RepositoryRoot,
+        );
+        assert_eq!(task.clone().with_added_arguments(&[]), task);
+        let task = task.with_added_arguments(&added);
+        assert_eq!(
+            task.display(),
+            Some("cargo test --workspace --locked --exclude other")
+        );
+        let directory = turbopath::AnchoredSystemPath::new("").unwrap();
+        let context = PackageTaskContext::new_for_test(
+            PackageName::from("acme"),
+            &root,
+            directory,
+            PackageTaskContextKind::Package,
+            None,
+        );
+        let command = resolve_task_command(
+            &context,
+            &task,
+            None,
+            None,
+            Some(binary),
+            Some(&pass_through),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            command.args,
+            [
+                "test",
+                "--workspace",
+                "--locked",
+                "--exclude",
+                "other",
+                "--",
+                "--nocapture"
+            ]
+            .map(OsString::from)
+        )
     }
 
     #[test]

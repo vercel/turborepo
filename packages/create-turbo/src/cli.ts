@@ -2,7 +2,8 @@
 
 import picocolors from "picocolors";
 import { Command, Option } from "commander";
-import { logger, createNotifyUpdate } from "@turbo/utils";
+import * as logger from "@turbo/utils/logger";
+import { createNotifyUpdate } from "@turbo/utils/notify-update";
 import {
   type CreateTurboTelemetry,
   initTelemetry,
@@ -45,7 +46,7 @@ createTurboCli
     new Option(
       "-m, --package-manager <package-manager>",
       "Specify the package manager to use"
-    ).choices(["npm", "yarn", "pnpm", "bun", "nub", "aube"])
+    ).choices(["npm", "yarn", "pnpm", "bun", "vlt", "nub", "aube"])
   )
   .option(
     "--skip-install",

@@ -1,3 +1,5 @@
+#![allow(clippy::print_stdout)]
+
 use itertools::Itertools as _;
 use petgraph::Graph;
 use turborepo_graph_utils::cycles_and_cut_candidates;

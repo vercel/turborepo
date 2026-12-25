@@ -6,6 +6,9 @@ license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[package.metadata]
+concept = "Carries source locations (`Spanned<T>`) so diagnostics can show a snippet."
+
 [dependencies]
 biome_deserialize = { workspace = true }
 biome_diagnostics = { workspace = true }
@@ -19,6 +22,7 @@ ts-rs = { workspace = true }
 [dev-dependencies]
 biome_deserialize_macros = { workspace = true }
 serde_json = { workspace = true }
+syn = { version = "2", features = ["full"] }
 test-case = { workspace = true }
 
 [lints]

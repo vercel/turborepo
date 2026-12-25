@@ -130,10 +130,12 @@ pub fn cache_dir(out: &Path) -> PathBuf {
 /// belongs to, for whoever wonders what it is.
 pub(crate) fn create_cache_dir(out: &Path) -> PathBuf {
     let dir = cache_dir(out);
-    let _ = std::fs::create_dir_all(&dir);
+    if private_cache_dir(&dir).is_err() {
+        return dir;
+    }
     let named = dir.join("graph-dir");
     if !dir.starts_with(out) && !named.exists() {
-        let _ = std::fs::write(named, format!("{}\n", real_path(out).display()));
+        let _ = write_atomic(&named, format!("{}\n", real_path(out).display()).as_bytes());
     }
     dir
 }
@@ -384,13 +386,67 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
 
 /// Writes `bytes` to `path` through a temporary file and a rename.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    persist_bytes(temporary_file(path)?, path, bytes)
+}
+
+fn persist_bytes(
+    mut tmp: tempfile::NamedTempFile,
+    path: &Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    tmp.write_all(bytes)?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn temporary_file(path: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    // Only store-owned names are safe for gc to remove after an interrupted write.
+    let prefix = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| is_store_file(s))
+        .map(|s| format!("{s}.tmp."));
+    if let Some(prefix) = &prefix {
+        builder.prefix(prefix);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Shared graph outputs follow the caller's umask, just like File::create.
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    builder.tempfile_in(dir)
+}
+
+fn private_cache_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)?;
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
 /// What [`gc`] removed.
@@ -823,5 +879,38 @@ mod tests {
         assert!(write_if_changed(&p, b"two").unwrap());
         assert!(write_if_changed(&p, b"owt").unwrap());
         assert_eq!(std::fs::read(&p).unwrap(), b"owt");
+    }
+
+    /// An interrupted store write must leave a name [`is_store_file`] already
+    /// understands (`<name>.tmp.<token>`), created exclusively, and a shared
+    /// file must follow the process umask rather than staying owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn an_interrupted_store_write_is_named_for_gc_and_shared() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("pack");
+        let tmp = temporary_file(&dest).unwrap();
+        let name = tmp.path().file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(
+            is_store_file(&name),
+            "gc does not remove {name}; leftovers must be `<name>.tmp.<token>`"
+        );
+        assert!(name.starts_with("pack.tmp."), "{name}");
+        assert!(
+            !is_store_file(".tmpAbC123"),
+            "tempfile's default name is not a store file"
+        );
+        let again = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp.path());
+        assert!(again.is_err(), "the temp path is created exclusively");
+        write_atomic(&dest, b"shared").unwrap();
+        let probe = t.path().join("umask-probe");
+        std::fs::write(&probe, b"x").unwrap();
+        let expect = std::fs::metadata(&probe).unwrap().permissions().mode() & 0o777;
+        let got = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(got, expect, "shared outputs follow the process umask");
     }
 }

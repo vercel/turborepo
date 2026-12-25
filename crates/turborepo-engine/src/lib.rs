@@ -23,7 +23,7 @@ mod validate;
 mod validate_engine;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
 };
 
@@ -45,7 +45,6 @@ use petgraph::{
     graph::NodeIndex,
     visit::{DfsEvent, NodeIndexable, Reversed, depth_first_search},
 };
-pub use task_definition::TaskDefinitionFromProcessed;
 use thiserror::Error;
 use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::PackageName;
@@ -321,13 +320,12 @@ impl<T: TaskDefinitionInfo + Clone> Engine<Built, T> {
             return self.direct_task_dependencies(task_id);
         };
 
-        let mut selected = from
-            .iter()
-            .flat_map(|selector| self.dependency_output_producers_for_selector(task_id, selector))
-            .collect::<Vec<_>>();
-        selected.sort();
-        selected.dedup();
-        selected
+        let dependencies = self.transitive_task_dependencies(task_id);
+        self.matching_dependency_output_producers(
+            task_id,
+            from.iter().map(String::as_str),
+            &dependencies,
+        )
     }
 
     /// Returns transitive dependency task nodes matching one
@@ -337,10 +335,38 @@ impl<T: TaskDefinitionInfo + Clone> Engine<Built, T> {
         task_id: &TaskId<'static>,
         selector: &str,
     ) -> Vec<TaskId<'static>> {
-        self.transitive_task_dependencies(task_id)
-            .into_iter()
-            .filter(|candidate| dependency_output_selector_matches(task_id, selector, candidate))
-            .collect()
+        let dependencies = self.transitive_task_dependencies(task_id);
+        self.matching_dependency_output_producers(task_id, [selector], &dependencies)
+    }
+
+    /// Returns the tasks in `dependencies` that any of `selectors` matches,
+    /// each one once and sorted.
+    ///
+    /// Selectors are deduplicated and matches accumulate into a set, so a
+    /// selector repeated in the configuration cannot multiply the work or the
+    /// memory resolution takes.
+    pub(crate) fn matching_dependency_output_producers<'a>(
+        &self,
+        task_id: &TaskId<'static>,
+        selectors: impl IntoIterator<Item = &'a str>,
+        dependencies: &[TaskId<'static>],
+    ) -> Vec<TaskId<'static>> {
+        let mut seen = HashSet::new();
+        let mut selected = BTreeSet::new();
+        for selector in selectors {
+            if !seen.insert(selector) {
+                continue;
+            }
+            selected.extend(
+                dependencies
+                    .iter()
+                    .filter(|candidate| {
+                        dependency_output_selector_matches(task_id, selector, candidate)
+                    })
+                    .cloned(),
+            );
+        }
+        selected.into_iter().collect()
     }
 
     fn direct_task_dependencies(&self, task_id: &TaskId<'static>) -> Vec<TaskId<'static>> {
@@ -354,7 +380,10 @@ impl<T: TaskDefinitionInfo + Clone> Engine<Built, T> {
             .collect()
     }
 
-    fn transitive_task_dependencies(&self, task_id: &TaskId<'static>) -> Vec<TaskId<'static>> {
+    pub(crate) fn transitive_task_dependencies(
+        &self,
+        task_id: &TaskId<'static>,
+    ) -> Vec<TaskId<'static>> {
         self.transitive_dependencies(task_id)
             .into_iter()
             .filter_map(|node| match node {
@@ -823,6 +852,13 @@ impl<T: TaskDefinitionInfo + Clone> Engine<Built, T> {
 
     pub fn task_definition(&self, task_id: &TaskId<'static>) -> Option<&T> {
         self.task_definitions.get(task_id)
+    }
+
+    /// The definition of a task, to change before the engine is shared. The
+    /// graph is not derived from it again: only what a task runs may change,
+    /// not what it depends on.
+    pub fn task_definition_mut(&mut self, task_id: &TaskId<'static>) -> Option<&mut T> {
+        self.task_definitions.get_mut(task_id)
     }
 
     pub fn tasks(&self) -> impl Iterator<Item = &TaskNode> {
@@ -1574,76 +1610,5 @@ mod affected_tasks_tests {
         );
         assert!(task_ids(HashSet::new()).is_empty());
         assert!(task_ids(HashSet::from([PackageName::from("missing")])).is_empty());
-    }
-}
-
-use std::sync::{Arc, Mutex};
-
-/// A wrapper around `Arc<Mutex<Vec<TaskError>>>` that implements
-/// `TaskErrorCollector`.
-#[derive(Clone)]
-pub struct TaskErrorCollectorWrapper(pub Arc<Mutex<Vec<TaskError>>>);
-
-impl TaskErrorCollectorWrapper {
-    pub fn new() -> Self {
-        Self(Arc::new(Mutex::new(Vec::new())))
-    }
-
-    pub fn from_arc(arc: Arc<Mutex<Vec<TaskError>>>) -> Self {
-        Self(arc)
-    }
-}
-
-impl Default for TaskErrorCollectorWrapper {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl turborepo_task_executor::TaskErrorCollector for TaskErrorCollectorWrapper {
-    fn push_spawn_error(&self, task_id: String, error: std::io::Error) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(TaskError::from_spawn(task_id, error));
-    }
-
-    fn push_execution_error(&self, task_id: String, command: String, exit_code: i32) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(TaskError::from_execution(task_id, command, exit_code));
-    }
-}
-
-/// A wrapper around `Arc<Mutex<Vec<TaskWarning>>>` that implements
-/// `TaskWarningCollector`.
-#[derive(Clone)]
-pub struct TaskWarningCollectorWrapper(pub Arc<Mutex<Vec<TaskWarning>>>);
-
-impl TaskWarningCollectorWrapper {
-    pub fn new() -> Self {
-        Self(Arc::new(Mutex::new(Vec::new())))
-    }
-
-    pub fn from_arc(arc: Arc<Mutex<Vec<TaskWarning>>>) -> Self {
-        Self(arc)
-    }
-}
-
-impl Default for TaskWarningCollectorWrapper {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl turborepo_task_executor::TaskWarningCollector for TaskWarningCollectorWrapper {
-    fn push_platform_env_warning(&self, task_id: &str, missing_vars: Vec<String>) {
-        if let Some(warning) = TaskWarning::new(task_id, missing_vars) {
-            self.0
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(warning);
-        }
     }
 }

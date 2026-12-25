@@ -1,6 +1,12 @@
-import type { PackageManager } from "@turbo/utils";
+import type { PackageManager } from "@turbo/utils/types";
 
-const PACKAGE_MANAGERS: Array<PackageManager> = ["pnpm", "npm", "yarn", "bun"];
+const PACKAGE_MANAGERS: Array<PackageManager> = [
+  "pnpm",
+  "npm",
+  "yarn",
+  "bun",
+  "vlt"
+];
 const REPO_TYPES: Array<"monorepo" | "non-monorepo"> = [
   "monorepo",
   "non-monorepo"

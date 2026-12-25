@@ -31,9 +31,16 @@
 //!   without a `jest.mock` call) and `__mocks__/<basename>` next to mocked
 //!   local modules.
 
-use std::path::{Path, PathBuf};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{
+    UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 use turborepo_trace_lang_js::{
     Dialect,
     extract::config::{ConfigObj, ConfigVal, FunctionShape},
@@ -45,8 +52,6 @@ use crate::{
         Item, ModuleResolver, Reader, common_test_inputs, config_values, drop_runner_files,
         module_target, replace_root_dir,
     },
-    fsx,
-    fsx::PathFsx,
     inputs::{
         Alias, AliasMatcher, DiscoveryChoice, FrameworkInputs, FrameworkUncertainty, GlobalInputs,
         InputRef, InputRole, MembershipSpec, MockPolicy, Project, ResolutionOverrides,
@@ -175,11 +180,16 @@ impl Framework for Jest {
 
     fn discover(&self, root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        fsx::walk_dirs(root, &mut |d| {
+        let mut visit = |d: &Path| {
             if let Some(c) = config_in_dir(d) {
                 out.push(c);
             }
-        });
+        };
+        if !fsx::walk_dirs(root, &mut visit) {
+            fsx::walk_real_dirs(root, &mut visit);
+            out.sort();
+            out.dedup();
+        }
         out
     }
 
@@ -281,8 +291,191 @@ fn load_opts(path: &Path) -> LoadOptions<'static> {
     }
 }
 
+/// How deep `projects` may nest, how many configs one load may read, and how
+/// many projects it may emit. Past a budget the list is not expanded and the
+/// load reports an uncertainty.
+const MAX_PROJECT_DEPTH: u32 = 32;
+const MAX_PROJECT_VISITS: u32 = 1_024;
+const MAX_EMITTED_PROJECTS: u32 = 1_024;
+/// Files inspected while indexing manual mocks, shared by every project of one
+/// [`load_config`].
+const MAX_DISCOVERY_FILES: u32 = 100_000;
+
+struct ProjectLoad {
+    depth: u32,
+    visits: u32,
+    emitted: u32,
+    discovery: u32,
+    discovery_hit: bool,
+    memo: HashMap<PathBuf, FrameworkInputs>,
+}
+
+thread_local! {
+    static PROJECT_LOAD: RefCell<Option<ProjectLoad>> = const { RefCell::new(None) };
+    /// Nested [`with_project_load`] calls share one budget. Only the outermost
+    /// drop clears it.
+    static PROJECT_LOAD_FRAMES: Cell<u32> = const { Cell::new(0) };
+}
+
+fn with_project_load<R>(f: impl FnOnce() -> R) -> R {
+    let frame = PROJECT_LOAD_FRAMES.with(|n| {
+        let frame = n.get();
+        n.set(frame.saturating_add(1));
+        frame
+    });
+    if frame == 0 {
+        PROJECT_LOAD.with(|s| {
+            let mut slot = s.borrow_mut();
+            *slot = Some(ProjectLoad {
+                depth: 0,
+                visits: 0,
+                emitted: 0,
+                discovery: 0,
+                discovery_hit: false,
+                memo: HashMap::new(),
+            });
+        });
+    }
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            let left = PROJECT_LOAD_FRAMES.with(|n| {
+                let left = n.get().saturating_sub(1);
+                n.set(left);
+                left
+            });
+            if left == 0 {
+                PROJECT_LOAD.with(|s| {
+                    let mut slot = s.borrow_mut();
+                    *slot = None;
+                });
+            }
+        }
+    }
+    let _clear = Clear;
+    f()
+}
+
+fn project_memo(path: &Path) -> Option<FrameworkInputs> {
+    let key = fsx::normalize(path);
+    PROJECT_LOAD.with(|s| {
+        s.borrow()
+            .as_ref()
+            .and_then(|st| st.memo.get(&key).cloned())
+    })
+}
+
+fn project_remember(path: &Path, inputs: &FrameworkInputs) {
+    let key = fsx::normalize(path);
+    PROJECT_LOAD.with(|s| {
+        let mut slot = s.borrow_mut();
+        if let Some(st) = slot.as_mut() {
+            st.memo.entry(key).or_insert_with(|| inputs.clone());
+        }
+    });
+}
+
+/// `false` when this config must not expand `projects` (depth or visit budget).
+fn begin_project(path: &Path) -> bool {
+    PROJECT_LOAD.with(|s| {
+        let mut slot = s.borrow_mut();
+        let Some(st) = slot.as_mut() else {
+            return true;
+        };
+        st.visits = st.visits.saturating_add(1);
+        st.depth = st.depth.saturating_add(1);
+        st.visits <= MAX_PROJECT_VISITS
+            && st.depth <= MAX_PROJECT_DEPTH
+            && path.as_os_str().len() < 4096
+    })
+}
+
+fn end_project() {
+    PROJECT_LOAD.with(|s| {
+        let mut slot = s.borrow_mut();
+        if let Some(st) = slot.as_mut() {
+            st.depth = st.depth.saturating_sub(1);
+        }
+    });
+}
+
+fn charge_projects(n: u32) -> bool {
+    PROJECT_LOAD.with(|s| {
+        let mut slot = s.borrow_mut();
+        let Some(st) = slot.as_mut() else {
+            return true;
+        };
+        if st.emitted.saturating_add(n) > MAX_EMITTED_PROJECTS {
+            return false;
+        }
+        st.emitted += n;
+        true
+    })
+}
+
+fn charge_discovery() -> bool {
+    PROJECT_LOAD.with(|s| {
+        let mut slot = s.borrow_mut();
+        let Some(st) = slot.as_mut() else {
+            return true;
+        };
+        if st.discovery >= MAX_DISCOVERY_FILES {
+            st.discovery_hit = true;
+            return false;
+        }
+        st.discovery += 1;
+        true
+    })
+}
+
+fn discovery_hit() -> bool {
+    PROJECT_LOAD.with(|s| s.borrow().as_ref().is_some_and(|st| st.discovery_hit))
+}
+
+fn project_budget_uncertainty(path: &Path) -> FrameworkUncertainty {
+    FrameworkUncertainty {
+        kind: UncertaintyKind::ParseIncomplete,
+        file: path.to_path_buf(),
+        line: 0,
+        field: Some("projects".into()),
+        detail: "project load budget exceeded; not expanding projects".into(),
+    }
+}
+
 /// Loads a jest config (file or `package.json`).
 pub fn load_config(path: &Path) -> FrameworkInputs {
+    with_project_load(|| load_config_bounded(path))
+}
+
+fn load_config_bounded(path: &Path) -> FrameworkInputs {
+    if let Some(hit) = project_memo(path) {
+        return hit;
+    }
+    if PROJECT_LOAD.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|st| st.visits >= MAX_PROJECT_VISITS)
+    }) {
+        let inputs = FrameworkInputs {
+            framework: "jest",
+            config_file: Some(path.to_path_buf()),
+            uncertainties: vec![project_budget_uncertainty(path)],
+            ..FrameworkInputs::default()
+        };
+        project_remember(path, &inputs);
+        return inputs;
+    }
+    let expand = begin_project(path);
+    let mut inputs = load_config_once(path, expand);
+    if !expand {
+        inputs.uncertainties.push(project_budget_uncertainty(path));
+    }
+    end_project();
+    project_remember(path, &inputs);
+    inputs
+}
+
+fn load_config_once(path: &Path, expand_projects: bool) -> FrameworkInputs {
     let loaded = jsconfig::load(path, load_opts(path));
     let config_dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
     let mut out = FrameworkInputs {
@@ -314,11 +507,14 @@ pub fn load_config(path: &Path) -> FrameworkInputs {
     let mut reader = Reader::new(cfg.clone(), path.to_path_buf(), &loaded.src);
     let root_dir = root_dir_of(&mut reader, &config_dir);
     // Multi-project. (A config that its own list names is, as that project, its
-    // options without the list.)
-    let listed = jsconfig::listing_projects(path, || {
-        list_projects(path, &mut reader, &root_dir, &config_dir, &loaded)
+    // options without the list.) A load past the project budget is that one
+    // project too: the list is not expanded.
+    let listed = expand_projects.then(|| {
+        jsconfig::listing_projects(path, || {
+            list_projects(path, &mut reader, &root_dir, &config_dir, &loaded)
+        })
     });
-    if let Some(Some(projects)) = listed {
+    if let Some(Some(Some(projects))) = listed {
         out.projects = projects;
         out.uncertainties.append(&mut reader.unc);
         out.uncertainties
@@ -328,6 +524,23 @@ pub fn load_config(path: &Path) -> FrameworkInputs {
     let proj = build_project(&mut reader, Some(path), &config_dir, &loaded, true);
     out.projects.push(proj);
     out
+}
+
+/// Appends `added` until the emit budget. `false` when the budget is exhausted
+/// (an uncertainty is reported; the caller keeps what was already emitted).
+fn emit_projects(out: &mut Vec<Project>, added: Vec<Project>, reader: &mut Reader<'_>) -> bool {
+    for proj in added {
+        if !charge_projects(1) {
+            reader.report(
+                "projects",
+                UncertaintyKind::ParseIncomplete,
+                "project load budget exceeded; not expanding projects".into(),
+            );
+            return false;
+        }
+        out.push(proj);
+    }
+    true
 }
 
 /// The projects that the config `path` lists (`projects`), `None` when it lists
@@ -349,6 +562,7 @@ fn list_projects(
                 }
                 continue;
             };
+            let mut seen_paths = HashSet::new();
             for it in items {
                 found = true;
                 match it {
@@ -369,13 +583,21 @@ fn list_projects(
                             vec![abs]
                         };
                         for p in paths {
-                            out.extend(project_from_path(&p, loaded));
+                            let p = fsx::normalize(&p);
+                            if !seen_paths.insert(p.clone()) {
+                                continue;
+                            }
+                            if !emit_projects(&mut out, project_from_path(&p, loaded), reader) {
+                                return Some(out);
+                            }
                         }
                     }
                     ConfigVal::Obj(_) => {
                         let mut pr = Reader::new(it.clone(), path.to_path_buf(), &loaded.src);
                         let proj = build_project(&mut pr, Some(path), config_dir, loaded, false);
-                        out.push(proj);
+                        if !emit_projects(&mut out, vec![proj], reader) {
+                            return Some(out);
+                        }
                     }
                     other => reader.report_unknown("projects", other),
                 }
@@ -481,6 +703,40 @@ fn merge_preset(cfg: &ConfigVal, preset: &ConfigVal) -> ConfigVal {
     ConfigVal::Obj(out)
 }
 
+/// Only a closed transform table with one unambiguous ts-jest tuple proves
+/// isolation. A second transform or legacy globals can change which options
+/// win.
+fn isolated_ts_jest(value: &ConfigVal) -> bool {
+    let ConfigVal::Obj(config) = value else {
+        return false;
+    };
+    if config.open.is_some() || config.get("globals").is_some() || config.get("preset").is_some() {
+        return false;
+    }
+    let Some(ConfigVal::Obj(table)) = config.get("transform") else {
+        return false;
+    };
+    let [(_, ConfigVal::Arr(tuple))] = table.entries.as_slice() else {
+        return false;
+    };
+    let [module, ConfigVal::Obj(opts)] = tuple.as_slice() else {
+        return false;
+    };
+    let is_module = |value: &ConfigVal, expected: &str| match value {
+        ConfigVal::Str(name) => name.as_str() == Some(expected),
+        ConfigVal::Resolve { spec, .. } => spec == expected,
+        _ => false,
+    };
+    is_module(module, "ts-jest")
+        && opts
+            .get("compiler")
+            .is_none_or(|v| is_module(v, "typescript"))
+        && table.open.is_none()
+        && opts.open.is_none()
+        && opts.get("astTransformers").is_none()
+        && matches!(opts.get("isolatedModules"), Some(ConfigVal::Bool(true)))
+}
+
 /// The preset file for `preset` from `root`: a local path, or
 /// `node_modules/<preset>/jest-preset.*` found walking up.
 fn find_preset(preset: &str, root: &Path) -> Option<PathBuf> {
@@ -541,15 +797,7 @@ fn fallback_discovery(d: &TestDiscovery, root: &Path) -> TestDiscovery {
 
 /// Whether `d` matches a file below its roots.
 fn finds_a_test(d: &TestDiscovery) -> bool {
-    let m = d.matcher();
-    let mut found = false;
-    for r in &d.roots {
-        if found {
-            break;
-        }
-        fsx::walk_files(r, &mut |p| found = found || m.is_test(p));
-    }
-    found
+    d.any_test()
 }
 
 /// The directories, extensions and patterns of the discovery that the config
@@ -660,6 +908,17 @@ fn build_project(
         ..GlobalInputs::default()
     };
     let mut extra_unc = Vec::new();
+    // An environment-dependent option such as `verbose` need not hide a
+    // literal transform. The check below rejects unknown transform options.
+    let known_config = |loaded: &Loaded| {
+        loaded.files.len() == 1
+            && turborepo_trace_lang_js::extract::config::declarative_config(&loaded.src)
+            && loaded
+                .uncertainties
+                .iter()
+                .all(|u| u.kind == UncertaintyKind::EnvDependent)
+    };
+    global.isolated_ts_jest = isolated_ts_jest(&r.cfg) && known_config(loaded);
     // Preset.
     if let Some(preset) = r.string("preset") {
         let preset = replace_root_dir(&preset, &root);
@@ -667,6 +926,13 @@ fn build_project(
             Some(f) => {
                 let pl = jsconfig::load(&f, LoadOptions::default());
                 if let Some(pv) = &pl.value {
+                    global.isolated_ts_jest = matches!(&r.cfg, ConfigVal::Obj(o) if o.open.is_none())
+                        && r.get("transform").is_none()
+                        && r.get("globals").is_none()
+                        && matches!(r.get("preset"), Some(ConfigVal::Str(v)) if v.is_known())
+                        && isolated_ts_jest(pv)
+                        && known_config(loaded)
+                        && known_config(&pl);
                     r.cfg = merge_preset(&r.cfg, pv);
                 }
                 preset_file = Some(f.clone());
@@ -1196,12 +1462,16 @@ fn build_project(
     // The haste map's manual mocks: of the files below the roots, the ones below a
     // `__mocks__` directory, and the walk asks for no other (a file that appears
     // anywhere else is no change for it).
+    let mut seen_names = HashSet::new();
     for root_d in &resolution.roots {
         // (The haste map goes by the whole path: below a root that is itself inside a
         // `__mocks__` directory every file is one.)
         let inside = root_d.components().any(|c| c.as_os_str() == "__mocks__");
         let wanted = if inside { "**" } else { "**/__mocks__/**" };
         fsx::walk_files_matching(root_d, wanted, &mut |p| {
+            if !charge_discovery() {
+                return;
+            }
             let s = p.to_string_lossy();
             let Some(idx) = s.find("/__mocks__/") else {
                 return;
@@ -1222,7 +1492,8 @@ fn build_project(
                 .strip_suffix(&format!(".{ext}"))
                 .unwrap_or(rel)
                 .to_string();
-            if !mocks.haste_mocks.iter().any(|(k, _)| *k == name) {
+            // First path in walk order wins; later files of the same name are ignored.
+            if seen_names.insert(name.clone()) {
                 mocks.haste_mocks.push((name, p.to_path_buf()));
             }
         });
@@ -1231,6 +1502,15 @@ fn build_project(
             pattern: "**/__mocks__/**".into(),
             reason: "manual mocks (jest haste map)".into(),
         });
+    }
+    if discovery_hit() {
+        r.report(
+            "roots",
+            UncertaintyKind::ParseIncomplete,
+            "manual mock index budget exceeded".into(),
+        );
+        mocks.unreliable =
+            Some("manual mock index budget exceeded; the haste map may be incomplete".to_owned());
     }
     mocks.haste_mocks.sort();
     // Never silently zero tests: a config whose discovery can't be read, or matches
@@ -1391,5 +1671,63 @@ fn build_project(
         mocks,
         snapshots,
         uncertainties: unc,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_project_path_is_one_project() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let child = root.join("pkg");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(
+            child.join("jest.config.js"),
+            "module.exports = { displayName: 'child' };",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("jest.config.js"),
+            "module.exports = { projects: ['./pkg', './pkg'] };",
+        )
+        .unwrap();
+        let inputs = load_config(&root.join("jest.config.js"));
+        let names: Vec<_> = inputs.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["child"]);
+        assert!(
+            inputs
+                .uncertainties
+                .iter()
+                .all(|u| !u.detail.contains("budget")),
+            "{:?}",
+            inputs.uncertainties
+        );
+    }
+
+    #[test]
+    fn first_manual_mock_name_wins() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join("a/__mocks__")).unwrap();
+        std::fs::create_dir_all(root.join("b/__mocks__")).unwrap();
+        std::fs::write(root.join("a/__mocks__/fs.js"), "module.exports = {};").unwrap();
+        std::fs::write(root.join("b/__mocks__/fs.js"), "module.exports = {};").unwrap();
+        std::fs::write(
+            root.join("jest.config.js"),
+            "module.exports = { rootDir: '.' };",
+        )
+        .unwrap();
+        let inputs = load_config(&root.join("jest.config.js"));
+        let mocks = &inputs.projects[0].mocks.haste_mocks;
+        let fs_mocks: Vec<_> = mocks.iter().filter(|(n, _)| n == "fs").collect();
+        assert_eq!(fs_mocks.len(), 1);
+        assert!(
+            fs_mocks[0].1.ends_with("a/__mocks__/fs.js"),
+            "{}",
+            fs_mocks[0].1.display()
+        );
     }
 }

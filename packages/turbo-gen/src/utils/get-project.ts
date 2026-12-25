@@ -1,4 +1,5 @@
-import { getTurboRoot, logger } from "@turbo/utils";
+import { getTurboRoot } from "@turbo/utils/get-turbo-root";
+import * as logger from "@turbo/utils/logger";
 import { type Project, getWorkspaceDetails } from "@turbo/workspaces";
 
 interface GetProjectArguments {

@@ -1,6 +1,6 @@
 # Solid-Turborepo Starter
 
-A modern Turborepo starter for building SolidJS applications with a complete development setup. This starter comes equipped with the pnpm package manager, SolidStart v2 on Vite and Nitro for optimized builds, Tailwind CSS v4 for styling and ESLint for code quality.
+A modern Turborepo starter for building SolidJS applications with a complete development setup. This starter comes equipped with the pnpm package manager, Solid 2 on Vite, Tailwind CSS v4 for styling and ESLint for code quality.
 
 ---
 
@@ -16,11 +16,13 @@ A modern Turborepo starter for building SolidJS applications with a complete dev
 
 ## Overview
 
-This starter project leverages Turborepo to manage a monorepo structure that combines SolidStart applications with shared component libraries and configuration packages. It provides a robust setup for modern web development.
+This starter project leverages Turborepo to manage a monorepo structure that combines Solid 2 single-page applications with shared component libraries and configuration packages.
+
+The apps use Vite directly rather than SolidStart and Nitro: the current SolidStart release does not support Solid 2. Routing stays client-side with `@solidjs/router`, preserving the existing route URLs. Production builds produce static files in each app's `dist/` directory, with no Node server or server-side rendering.
 
 ## Getting Started
 
-This example requires Node.js 26.12.1 or newer and pnpm 12.15.0, as pinned in `package.json`.
+This example requires Node.js 26.13.1 or newer and pnpm 12.23.0, as pinned in `package.json`.
 
 To bootstrap your new turborepo using this starter, run:
 
@@ -41,13 +43,13 @@ This Turborepo includes the following packages/apps:
 
 ### Apps and Packages
 
-- `docs`: a [SolidStart](https://docs.solidjs.com/solid-start) app with [Vitest](https://vitest.dev/) component tests
-- `web`: a [SolidStart](https://docs.solidjs.com/solid-start) app
+- `docs`: a [Solid](https://www.solidjs.com/) single-page app with [Vitest](https://vitest.dev/) component tests
+- `web`: a [Solid](https://www.solidjs.com/) single-page app
 - `@repo/ui`: a stub Solid component library shared by both Solid applications
 - `@repo/eslint-config`: shared [ESLint](https://eslint.org/) flat configurations
 - `@repo/tailwind-config`: [Tailwind](https://tailwindcss.com/) v4 configurations
 
-Both applications are built with [SolidStart v2](https://docs.solidjs.com/solid-start/v2), which runs on [Vite](https://vite.dev/) and the [Nitro](https://nitro.build/) Vite plugin.
+Both applications use [Vite](https://vite.dev/) with `@solidjs/vite-plugin` and the `@solidjs/web` renderer.
 
 ## Build & Develop
 
@@ -60,6 +62,15 @@ To build all apps and packages:
 ```sh
 pnpm run build
 ```
+
+Preview either app's production build locally:
+
+```sh
+pnpm --filter docs preview
+pnpm --filter web preview
+```
+
+Deploy each app's `dist/` directory to a static host. Configure the host to fall back to `index.html` for application routes so direct links and browser refreshes work. The former SolidStart `start` command and Nitro server output are no longer used; `preview` is for local verification, not a production server.
 
 ### Develop
 
@@ -76,6 +87,8 @@ To run the Vitest component tests:
 ```sh
 pnpm run test
 ```
+
+Component tests render with Solid 2's native `render` from `@solidjs/web` and query the DOM using `@testing-library/dom`, rather than using the Solid 1 testing-library adapter.
 
 ### Lint and type-check
 

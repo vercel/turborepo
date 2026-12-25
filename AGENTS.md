@@ -16,7 +16,6 @@ Key rules:
 
 - Description must start with an uppercase letter
 - Scopes are not allowed
-- A change for apps/factory should always be marked `chore:`
 
 Examples:
 

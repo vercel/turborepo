@@ -32,7 +32,7 @@ fn fixture(name: &str) -> PathBuf {
 
 fn code_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    turborepo_trace_frameworks::fsx::walk_files(root, &mut |p| {
+    turborepo_trace_core::fsx::walk_files(root, &mut |p| {
         if p.extension().is_some_and(|e| e == "ts" || e == "tsx") {
             files.push(p.to_path_buf());
         }

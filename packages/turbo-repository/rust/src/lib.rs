@@ -8,7 +8,6 @@ use std::{
 use either::Either;
 use napi::Error;
 use napi_derive::napi;
-use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_lockfiles::{Package as ResolvedPackage, PackageSource as CorePackageSource};
 use turborepo_repository::{
@@ -21,8 +20,12 @@ use turborepo_repository::{
     },
 };
 use turborepo_scm::SCM;
+use turborepo_scope::{ChangedFilesDetector, GitRange};
 mod internal;
 mod static_workspace;
+
+#[cfg(test)]
+mod affected_packages_tests;
 
 #[napi]
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
@@ -135,7 +138,7 @@ pub struct LockfilePackages {
     pub errors: Vec<LockfileError>,
     /// Absolute path to the lockfile used for resolution.
     pub lockfile_path: String,
-    /// Lockfile family, such as `npm`, `pnpm`, `yarn`, or `bun`.
+    /// Lockfile family, such as `npm`, `pnpm`, `yarn`, `bun`, or `vlt`.
     pub lockfile_format: String,
     /// Package-manager-specific lockfile format version, when parsing
     /// succeeded.
@@ -353,7 +356,7 @@ impl Workspace {
     pub async fn packages_from_lockfile(&self) -> Result<Vec<String>, napi::Error> {
         let graph = self.graph()?;
         let identities = graph.javascript_external_package_identities();
-        if identities.is_empty() && graph.lockfile().is_none() {
+        if identities.is_empty() && graph.javascript().lockfile().is_none() {
             return Err(napi::Error::from_reason("No lockfile found"));
         }
 
@@ -393,6 +396,7 @@ impl Workspace {
         };
 
         let lockfile_version = graph
+            .javascript()
             .lockfile()
             .and_then(|lockfile| lockfile.format_version());
         let metadata = || LockfilePackagesMetadata {
@@ -411,6 +415,7 @@ impl Workspace {
                     match split_identity(identity.display_name()) {
                         Some((name, version)) => {
                             let source = graph
+                                .javascript()
                                 .lockfile()
                                 .map(|lockfile| {
                                     lockfile.package_source(&ResolvedPackage {
@@ -473,39 +478,6 @@ impl Workspace {
         }
     }
 
-    fn get_lockfile_contents(
-        graph: &PackageGraph,
-        changed_files: &HashSet<AnchoredSystemPathBuf>,
-        workspace_root: &AbsoluteSystemPath,
-        from_commit: &str,
-    ) -> LockfileContents {
-        let Some(lockfile_path) =
-            graph
-                .change_knowledge()
-                .resolution_paths()
-                .iter()
-                .find_map(|path| {
-                    let path = AnchoredSystemPath::new(path).ok()?;
-                    changed_files.contains(path).then_some(path)
-                })
-        else {
-            return LockfileContents::Unchanged;
-        };
-
-        let git = SCM::new(workspace_root);
-        let anchored_path = workspace_root.resolve(lockfile_path);
-        match git.previous_content(Some(from_commit), &anchored_path) {
-            Ok(previous_contents) => LockfileContents::Changed {
-                path: lockfile_path.to_owned(),
-                previous_contents,
-            },
-            Err(e) => {
-                debug!("{e}");
-                LockfileContents::UnknownChange
-            }
-        }
-    }
-
     /// Given a set of "changed" files, returns a set of packages that are
     /// "affected" by the changes. The `files` argument is expected to be a list
     /// of strings relative to the monorepo root and use the current system's
@@ -547,13 +519,20 @@ impl Workspace {
         let mapper = ChangeMapper::new(graph, vec![], change_detector);
 
         let lockfile_contents = if let Some(base) = base {
-            Self::get_lockfile_contents(graph, &changed_files, workspace_root, base)
+            let range = GitRange {
+                from_ref: Some(base.to_string()),
+                ..GitRange::default()
+            };
+            SCM::new(workspace_root).lockfile_contents(
+                workspace_root,
+                graph,
+                &range,
+                &changed_files,
+            )
         } else if graph
-            .change_knowledge()
-            .resolution_paths()
+            .resolution_files()
             .iter()
-            .filter_map(|path| AnchoredSystemPath::new(path).ok())
-            .any(|path| changed_files.contains(path))
+            .any(|file| changed_files.contains(file.path()))
         {
             LockfileContents::UnknownChange
         } else {

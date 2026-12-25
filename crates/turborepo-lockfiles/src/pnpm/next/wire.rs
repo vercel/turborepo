@@ -201,6 +201,17 @@ impl<'a> NextRef<'a> {
         self.with.as_ref()
     }
 
+    /// References this reference carries, all of which every copy of it
+    /// duplicates.
+    fn size(&self) -> usize {
+        let peers = self.with.as_ref().map_or(0, |with| {
+            with.values()
+                .map(NextRef::size)
+                .fold(0, usize::saturating_add)
+        });
+        1usize.saturating_add(peers)
+    }
+
     pub fn resolve(&self, alias: &str) -> Option<String> {
         key::resolve(alias, self.version)
     }
@@ -277,6 +288,27 @@ impl<'a> SnapshotEntry<'a> {
             .map(|(name, reference)| (*name, reference))
     }
 
+    /// References this entry carries, which every snapshot inheriting it
+    /// copies.
+    fn references(&self) -> impl Iterator<Item = &NextRef<'a>> {
+        [
+            &self.dependencies,
+            &self.optional_dependencies,
+            &self.peer_dependencies,
+            &self.transitive_peer_dependencies,
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(BTreeMap::values)
+    }
+
+    fn size(&self) -> usize {
+        let unbound = self.unbound_peer_dependencies.as_ref().map_or(0, Vec::len);
+        self.references()
+            .map(NextRef::size)
+            .fold(unbound, usize::saturating_add)
+    }
+
     pub fn reference_in_scope(&self, name: &str) -> Option<&NextRef<'a>> {
         [
             &self.dependencies,
@@ -351,6 +383,48 @@ impl<'a> SnapshotEntry<'a> {
             transitive_peer_dependencies: below,
             unbound_peer_dependencies: unbound,
             optional: opt_bool(map, "optional"),
+        })
+    }
+}
+
+/// Every snapshot of a package inherits a copy of the dependencies the package
+/// hoists for all of them, so a document of linear size restores to a model
+/// whose dependency entries grow with its square. Each copy is charged against
+/// a budget that grows with the entries the package declares itself, so a
+/// package that would exhaust memory is refused instead.
+struct SnapshotInheritance {
+    package: String,
+    spent: usize,
+    limit: usize,
+}
+
+/// Snapshot entries a package may materialize per entry it declares. Every pnpm
+/// v13 lockfile in `lockfile-tests/fixtures` spends under a twentieth of it.
+const INHERITANCE_BUDGET_FACTOR: usize = 32;
+
+impl SnapshotInheritance {
+    fn of<'a>(key: &str, shared: &SnapshotEntry<'a>, own: &[SnapshotEntry<'a>]) -> Self {
+        let inherited = shared.size();
+        let declared = own
+            .iter()
+            .map(SnapshotEntry::size)
+            .fold(inherited, usize::saturating_add)
+            .saturating_add(own.len());
+        SnapshotInheritance {
+            package: key.to_string(),
+            spent: inherited.saturating_mul(own.len()),
+            limit: declared.saturating_mul(INHERITANCE_BUDGET_FACTOR),
+        }
+    }
+
+    fn check(&self) -> Result<(), NextFormatError> {
+        if self.spent <= self.limit {
+            return Ok(());
+        }
+        Err(NextFormatError::SnapshotInheritanceExpansion {
+            package: self.package.clone(),
+            spent: self.spent,
+            limit: self.limit,
         })
     }
 }
@@ -434,14 +508,18 @@ impl<'a> Package<'a> {
         }
         let shared = SnapshotEntry::parse(map, what)?;
         let snapshots = match get(map, "snapshots").and_then(Value::as_sequence) {
-            Some(elements) if !elements.is_empty() => elements
-                .iter()
-                .enumerate()
-                .map(|(index, element)| {
-                    let what = &format!("{what}.snapshots[{index}]");
-                    Ok(SnapshotEntry::parse(as_map(element, what)?, what)?.over(&shared))
-                })
-                .collect::<Result<Vec<_>, NextFormatError>>()?,
+            Some(elements) if !elements.is_empty() => {
+                let own = elements
+                    .iter()
+                    .enumerate()
+                    .map(|(index, element)| {
+                        let what = &format!("{what}.snapshots[{index}]");
+                        SnapshotEntry::parse(as_map(element, what)?, what)
+                    })
+                    .collect::<Result<Vec<_>, NextFormatError>>()?;
+                SnapshotInheritance::of(key, &shared, &own).check()?;
+                own.into_iter().map(|own| own.over(&shared)).collect()
+            }
             _ => vec![shared],
         };
         Ok(Package {

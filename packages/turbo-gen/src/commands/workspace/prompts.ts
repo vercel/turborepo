@@ -10,12 +10,9 @@ import {
 import { minimatch } from "minimatch";
 import validName from "validate-npm-package-name";
 import type { Project, Workspace } from "@turbo/workspaces";
-import {
-  validateDirectory,
-  logger,
-  type DependencyGroups,
-  type PackageJson
-} from "@turbo/utils";
+import { validateDirectory } from "@turbo/utils/validate-directory";
+import * as logger from "@turbo/utils/logger";
+import type { DependencyGroups, PackageJson } from "@turbo/utils/types";
 import { getWorkspaceStructure } from "../../utils/get-workspace-structure";
 import type { WorkspaceType } from "../../generators/types";
 import { getWorkspaceList } from "../../utils/get-workspace-list";
@@ -228,6 +225,12 @@ export async function dependencies({
     ? (fs.readJsonSync(workspaceSource.paths.packageJson) as PackageJson)
     : undefined;
 
+  // pnpm requires "workspace:*", and vlt rewrites "*" to it on install
+  const workspaceDependencyVersion =
+    project.packageManager === "pnpm" || project.packageManager === "vlt"
+      ? "workspace:*"
+      : "*";
+
   for (const group of dependencyGroups) {
     // eslint-disable-next-line no-await-in-loop -- we want to ask this question group by group
     const selected = await checkbox<string>({
@@ -251,8 +254,7 @@ export async function dependencies({
 
       for (const dep of selected) {
         if (!existingDependencyKeys.has(dep)) {
-          newDependencyGroup[dep] =
-            project.packageManager === "pnpm" ? "workspace:*" : "*";
+          newDependencyGroup[dep] = workspaceDependencyVersion;
         }
       }
 
@@ -261,7 +263,7 @@ export async function dependencies({
       selectedDependencies[group] = selected.reduce(
         (acc, dep) => ({
           ...acc,
-          [dep]: project.packageManager === "pnpm" ? "workspace:*" : "*"
+          [dep]: workspaceDependencyVersion
         }),
         {}
       );

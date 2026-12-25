@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Runtime oracle for mock-aware loading (crates/query/src/mocks.rs,
-// crates/frameworks/src/mocks.rs).
+// Runtime oracle for mock-aware loading
+// (crates/turborepo-trace-graph/src/barrel/mocks.rs,
+// crates/turborepo-trace-frameworks/src/mocks.rs).
 //
 // The claim under test: a jest or vitest test that replaces a module with a mock does not
 // run the module's code, so a change that reaches the test only through the replaced
@@ -911,4 +912,4 @@ if (jsonOut) {
   fs.writeFileSync(jsonOut, JSON.stringify({ total, findings, cases: byShape }, null, 1));
 }
 if (!flag('--keep')) for (const r of Object.keys(RUNNER)) fs.rmSync(path.join(WORK, r), { recursive: true, force: true });
-process.exit(total.findings > 0 || total.graphFindings > 0 || singleMismatch > 0 ? 1 : 0);
+process.exit(total.findings > 0 || total.graphFindings > 0 || total.crashed > 0 || singleMismatch > 0 ? 1 : 0);

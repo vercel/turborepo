@@ -81,6 +81,12 @@ fn gzip(bytes: &[u8]) -> Vec<u8> {
     encoder.write_all(bytes).unwrap();
     encoder.finish().unwrap()
 }
+fn xz(bytes: &[u8]) -> Vec<u8> {
+    let options = lzma_rust2::XzOptions::with_preset(0);
+    let mut encoder = lzma_rust2::XzWriter::new(Vec::new(), options).unwrap();
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
 fn valid_tar() -> Vec<u8> {
     tar(&[("pkg/bin/tool", Regular, b"tool")])
 }
@@ -466,6 +472,94 @@ fn excluded_subtrees_skip_pax_named_entries_without_writing() {
         Err(UnsafePath)
     ));
 }
+// GNU tar's `--format=pax` writes these for every entry, as in the Linux
+// archives of git-lfs.
+const TIMES: &[(&str, &[u8])] = &[
+    ("mtime", b"1733284836.643153533"),
+    ("atime", b"1733284837.135154522"),
+    ("ctime", b"1733284836.643153533"),
+];
+
+#[test]
+fn pax_timestamps_are_ignored_and_the_entry_is_extracted() {
+    let entries = [
+        ("pkg/bin/", Directory, &b""[..], TIMES),
+        ("pkg/bin/tool", Regular, b"tool", TIMES),
+        ("pkg/README", Regular, b"readme", &TIMES[..1]),
+        ("pkg/plain", Regular, b"plain", &[]),
+        #[cfg(unix)]
+        ("pkg/bin/alias", Kind::Symlink, b"tool", TIMES),
+    ];
+    let archive = pax_tar(&entries);
+    for (bytes, format) in [(archive.clone(), Tar), (gzip(&archive), TarGz)] {
+        let extracted = unpack(bytes, format, limits()).unwrap();
+        let read = |path| fs::read(extracted.root_path().join(path)).unwrap();
+        assert_eq!(read("bin/tool"), b"tool");
+        assert_eq!(read("README"), b"readme");
+        assert_eq!(read("plain"), b"plain");
+        #[cfg(unix)]
+        assert_eq!(read("bin/alias"), b"tool");
+    }
+    // Timestamps neither defeat an exclusion nor cause one.
+    let excluded_path = [TIMES, UTF8].concat();
+    let archive = pax_tar(&[
+        ("pkg/bin/tool", Regular, b"tool", TIMES),
+        ("pkg/test/a", Regular, b"skipped", TIMES),
+        ("pkg/test/x.go", Regular, b"skipped", &excluded_path),
+    ]);
+    let extracted = unpack_excluding(archive, &["bin/tool"], &["test"]).unwrap();
+    assert!(extracted.root_path().join("bin/tool").is_file());
+    assert!(!extracted.root_path().join("test").exists());
+}
+#[test]
+fn pax_timestamps_do_not_admit_other_records_or_relax_entry_checks() {
+    // Ignoring any of these would extract something else than described.
+    for record in [
+        ("path", b"pkg/bin/other".as_slice()),
+        ("linkpath", b"other"),
+        ("size", b"1"),
+        ("GNU.sparse.major", b"1"),
+        ("SCHILY.xattr.security.capability", b"x"),
+        ("MTIME", b"1"),
+    ] {
+        for at in 0..=TIMES.len() {
+            let mut pax = TIMES.to_vec();
+            pax.insert(at, record);
+            let bytes = pax_tar(&[("pkg/bin/tool", Regular, b"tool", &pax)]);
+            rejected(bytes, Tar, limits(), UnsupportedEntry);
+        }
+    }
+    // The tar crate stops reading records at an empty line; ours must not.
+    for records in [
+        &b"11 mtime=1\n\n22 path=pkg/bin/other\n"[..],
+        b"\n11 mtime=1\n",
+        b"11 mtime=1\n\n",
+        b"11 mtime=1",
+        b"12 mtime=1\n",
+    ] {
+        let bytes = tar(&[
+            ("pkg/pax", Kind::XHeader, records),
+            ("pkg/bin/tool", Regular, b"tool"),
+        ]);
+        rejected(bytes, Tar, limits(), InvalidArchive);
+    }
+    let orphan = pax_tar(&[TOOL, ("", Regular, b"", TIMES)]);
+    rejected(orphan, Tar, limits(), InvalidArchive);
+    let repeated = pax_tar(&[
+        ("", Regular, b"", TIMES),
+        ("pkg/bin/tool", Regular, b"", TIMES),
+    ]);
+    rejected(repeated, Tar, limits(), InvalidArchive);
+    let traversal = tar(&[
+        ("pkg/pax", Kind::XHeader, b"11 mtime=1\n"),
+        ("pkg/../escape", Regular, b"x"),
+    ]);
+    rejected(traversal, Tar, limits(), UnsafePath);
+    let long = "1".repeat(1024);
+    let oversized: &[(&str, &[u8])] = &[("mtime", long.as_bytes())];
+    let bytes = pax_tar(&[("pkg/bin/tool", Regular, b"tool", oversized)]);
+    rejected(bytes, Tar, limits(), LimitExceeded);
+}
 #[test]
 fn exclusions_are_exact_and_cannot_hide_lookalikes_links_or_other_roots() {
     // Exact, case-sensitive whole components: lookalikes are still validated.
@@ -553,4 +647,64 @@ fn skipped_entries_keep_name_framing_strict_and_spend_the_entry_budget() {
         .err()
         .unwrap();
     assert!(matches!(error, LimitExceeded), "{error}");
+}
+
+#[test]
+fn tar_xz_extraction_enforces_integrity_and_limits() {
+    let raw = valid_tar();
+    let archive = xz(&raw);
+    let extracted = unpack(archive.clone(), TarXz, limits()).unwrap();
+    assert_eq!(
+        fs::read(extracted.root_path().join("bin/tool")).unwrap(),
+        b"tool"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        fs::metadata(extracted.root_path().join("bin/tool"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o755
+    );
+
+    // Concatenated multi-stream XZ archives decode cleanly.
+    let split = raw.len() / 2;
+    let mut multi = xz(&raw[..split]);
+    multi.extend_from_slice(&xz(&raw[split..]));
+    let extracted = unpack(multi, TarXz, limits()).unwrap();
+    assert_eq!(
+        fs::read(extracted.root_path().join("bin/tool")).unwrap(),
+        b"tool"
+    );
+
+    // Decoded size limits apply to the decompressed TAR stream.
+    let tight = Limits::new(raw.len() - 1, 32, 240, 8).unwrap();
+    rejected(archive.clone(), TarXz, tight, LimitExceeded);
+
+    // Empty, truncated, corrupted, and trailing-garbage XZ inputs are rejected.
+    rejected(Vec::new(), TarXz, limits(), InvalidArchive);
+    rejected(
+        b"not an xz stream".to_vec(),
+        TarXz,
+        limits(),
+        InvalidArchive,
+    );
+    rejected(
+        archive[..archive.len() - 1].to_vec(),
+        TarXz,
+        limits(),
+        InvalidArchive,
+    );
+    let mut corrupted = archive.clone();
+    let mid = corrupted.len() / 2;
+    corrupted[mid] ^= 0xff;
+    rejected(corrupted, TarXz, limits(), InvalidArchive);
+    let mut trailing = archive;
+    trailing.extend_from_slice(b"junk");
+    rejected(trailing, TarXz, limits(), InvalidArchive);
+
+    // TAR path validation still runs on decompressed entries.
+    let traversal = xz(&tar(&[("pkg/../escape", Regular, b"x")]));
+    rejected(traversal, TarXz, limits(), UnsafePath);
 }

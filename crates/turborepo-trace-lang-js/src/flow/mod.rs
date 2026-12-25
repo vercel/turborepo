@@ -163,7 +163,11 @@ mod stable;
 mod sym;
 #[cfg(test)]
 mod tests;
-mod value;
+
+#[cfg(test)]
+mod config_conformance;
+pub(crate) mod module;
+pub(crate) mod value;
 
 use std::collections::HashMap;
 
@@ -328,34 +332,17 @@ fn run(
     env_facts: bool,
     anchors: Option<AnchorRequest<'_>>,
 ) -> Option<FlowOutput> {
-    if src.len() > MAX_BYTES || dialect.dts {
-        return None;
-    }
-    let text = std::str::from_utf8(src).ok()?;
     let timing =
         turborepo_trace_core::debug::var_os("FLOW_TIMING").map(|_| std::time::Instant::now());
-    if !shallow_enough(src, dialect) {
-        return None;
-    }
+    let text = guard_source(src, dialect)?;
     let guard = timing.map(|t| t.elapsed());
-    // The parser and the scope analysis recurse over the syntax tree: give them
-    // their own stack, sized for the nesting bound above. A panic inside (a
-    // parser bug on unusual input) is contained by the join.
-    let out = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("turbo-trace-flow".into())
-            .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, || {
-                analyze(text, dialect, file_name, sites, env_facts, anchors)
-            })
-            .ok()?
-            .join()
-            .ok()?
+    let out = parse_on_stack(text, |text| {
+        analyze(text, dialect, file_name, sites, env_facts, anchors)
     });
     if let (Some(t), Some(g)) = (timing, guard) {
         // Debug aid: `flow <total µs> <guard µs> <sites> <bytes> <ok>` per analyzed
         // file.
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "flow {} {} {} {} {}",
             t.elapsed().as_micros(),
             g.as_micros(),
@@ -367,13 +354,50 @@ fn run(
     out
 }
 
+/// Bounds, converts, and parses `src` on a dedicated stack. Shared by the flow,
+/// module, facts, and declarative-config parses so recursive syntax cannot
+/// overflow the caller's stack.
+pub(crate) fn guarded_parse<T: Send>(
+    src: &[u8],
+    dialect: Dialect,
+    parse: impl FnOnce(&str) -> Option<T> + Send,
+) -> Option<T> {
+    let text = guard_source(src, dialect)?;
+    parse_on_stack(text, parse)
+}
+
+/// Rejects files too large, declaration files, and syntax too deep to parse
+/// recursively, returning the source text.
+fn guard_source(src: &[u8], dialect: Dialect) -> Option<&str> {
+    if src.len() > MAX_BYTES || dialect.dts {
+        return None;
+    }
+    let text = std::str::from_utf8(src).ok()?;
+    shallow_enough(src, dialect).then_some(text)
+}
+
+/// Runs `parse` on the analysis stack: the parser and scope analysis recurse
+/// over the syntax tree, and a panic inside (a parser bug on unusual input) is
+/// contained by the join.
+fn parse_on_stack<T: Send>(text: &str, parse: impl FnOnce(&str) -> Option<T> + Send) -> Option<T> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("turbo-trace-parse".into())
+            .stack_size(STACK_BYTES)
+            .spawn_scoped(scope, || parse(text))
+            .ok()?
+            .join()
+            .ok()?
+    })
+}
+
 /// Whether the syntax tree of `src` is certainly shallow enough to parse
 /// recursively: the bracket nesting and the number of tokens since the last
 /// separator (`;`, `,`, a statement start), summed over the open bracket
 /// levels, bound the depth of every tree the parser can build. (Bounding each
 /// level alone is not enough: 250 levels of 1,500 curried arrows are
 /// 375,000 nested functions, which overflowed the analysis thread's stack.)
-fn shallow_enough(src: &[u8], dialect: Dialect) -> bool {
+pub(crate) fn shallow_enough(src: &[u8], dialect: Dialect) -> bool {
     let mut lx = Lexer::new(src, dialect);
     // Per open bracket: tokens since the last separator, and whether it is the head
     // of an `if (...)`-like statement (its `)` does not end a value).
@@ -639,7 +663,11 @@ fn analyze(
                     Target::New(n) => engine.site_new(n),
                     Target::Call(c) => engine.site_load(c),
                 }?;
-                let val = to_js(v);
+                let val = if engine.charge_out(v.retained_bytes()) {
+                    to_js(v)
+                } else {
+                    JsVal::Unknown(origin::mark(Tag::Unknown, "", "output budget"))
+                };
                 Some(SiteValue {
                     uses: engine.env.uses(&val),
                     val,
@@ -659,7 +687,7 @@ fn analyze(
             anchors.map(|a| anchors::follow(&mut engine, text, a.uses, a.sites, a.templates));
         if turborepo_trace_core::debug::var_os("FLOW_TIMING").is_some() {
             // Debug aid: `flowparts <semantic µs> <index + evaluation µs> <steps>`.
-            eprintln!(
+            turborepo_stdio::stderrln!(
                 "flowparts {} {} {}",
                 (t_sem - t_parse).as_micros(),
                 t_sem.elapsed().as_micros(),
@@ -691,7 +719,11 @@ fn to_js(v: V<'_>) -> JsVal {
     for l in v.into_leaves() {
         let j = match l {
             // A number or a boolean is no path.
+            V::Bool(_) | V::Num(_) => continue,
             l if l.is_scalar() => continue,
+            V::Regex(..) | V::NextJestFactory | V::NextJestValue(_) => {
+                JsVal::Unknown(origin::mark(Tag::Unknown, "", "not a string"))
+            }
             V::Js(j) => j,
             V::Void => continue,
             V::Builtin(value::Builtin::Tmp) => JsVal::Path(

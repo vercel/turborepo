@@ -1,0 +1,226 @@
+//! Narrow only the inferred `cargo test --workspace --locked` task. Cargo's
+//! nightly unit graph supplies targets and compilation dependencies. Trace
+//! supplies file inputs. Without either, keep the original command.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use turborepo_repository::{cargo::CargoTaskContract, package_graph::PackageName};
+use turborepo_run::affected_tests::{
+    AffectedTests, AffectedTestsContext, InferredCommand, Narrowed,
+};
+use turborepo_task_id::TaskId;
+use turborepo_trace::{CargoSelection, CargoTests, Packages, Repo};
+
+pub(crate) struct CargoAffectedTests;
+
+impl AffectedTests for CargoAffectedTests {
+    fn narrow(
+        &self,
+        cx: &AffectedTestsContext<'_>,
+        tasks: &[InferredCommand<'_>],
+    ) -> HashMap<TaskId<'static>, Narrowed> {
+        let mut narrowed = HashMap::new();
+        let cargo: Vec<&InferredCommand<'_>> = tasks
+            .iter()
+            .filter(|task| is_cargo_workspace_test(&task.argv))
+            .collect();
+        if cargo.is_empty() {
+            return narrowed;
+        }
+
+        let packages = Packages::new(cx.package_graph);
+        let repo = Repo {
+            root: cx.repo_root,
+            cwd: cx.repo_root,
+            packages: &packages,
+            scm: cx.scm,
+            root_turbo_json: cx.root_turbo_json,
+            cache_dir: cx.cache_dir,
+        };
+        for task in cargo {
+            let Some(context) = cx
+                .package_graph
+                .package_task_context(&PackageName::from(task.id.package()))
+            else {
+                continue;
+            };
+            let Some(members) = context
+                .task_contract()
+                .contract::<CargoTaskContract>()
+                .and_then(CargoTaskContract::workspace_members)
+            else {
+                continue;
+            };
+            let selection = turborepo_rayon_compat::block_in_place(|| {
+                turborepo_trace::affected_cargo_packages(
+                    &repo,
+                    members,
+                    cx.scm_base.map(str::to_owned),
+                    cx.scm_head.map(str::to_owned),
+                    cx.probe_env,
+                )
+            });
+            let selected = match selection {
+                Ok(Some(selected)) => selected,
+                Ok(None) => continue,
+                Err(error) => {
+                    note(format!("affected tests: {error}; every test runs"));
+                    continue;
+                }
+            };
+            let crates = members.values().cloned().collect();
+            let result = narrow_cargo_test(&crates, &selected);
+            match &result {
+                Narrowed::Args(_) | Narrowed::Cargo { .. } => note(format!(
+                    "affected tests: {} runs the tests of {} of {} crates",
+                    task.id,
+                    selected.packages.len(),
+                    crates.len()
+                )),
+                Narrowed::Skip => note(format!(
+                    "affected tests: no test of {} is selected; it does not run",
+                    task.id
+                )),
+            }
+            narrowed.insert(task.id.clone(), result);
+        }
+        narrowed
+    }
+}
+
+/// Says what was narrowed. On stderr: stdout is the run's (`--dry=json`).
+fn note(message: String) {
+    turborepo_stdio::stderrln!("{message}");
+}
+
+/// Whether `argv` is the inferred command that runs the tests of a whole
+/// Cargo workspace.
+fn is_cargo_workspace_test(argv: &[String]) -> bool {
+    argv == ["cargo", "test", "--workspace", "--locked"]
+}
+
+/// Cargo applies `--test` to every package in one invocation. Keep the
+/// per-package names for CI even when the workspace needs a full crate.
+fn narrow_cargo_test(crates: &BTreeSet<String>, selection: &CargoSelection) -> Narrowed {
+    let selected = &selection.packages;
+    if selected.is_empty() {
+        return Narrowed::Skip;
+    }
+    let mut args: Vec<_> = crates
+        .iter()
+        .filter(|name| !selected.contains_key(*name))
+        .flat_map(|name| ["--exclude".to_owned(), name.clone()])
+        .collect();
+    if !args.is_empty() {
+        for feature in &selection.features {
+            args.push(format!("--features={feature}"));
+        }
+    }
+    let mut binaries = BTreeMap::new();
+    for (package, tests) in selected {
+        if let CargoTests::Integration(names) = tests {
+            binaries.insert(package.clone(), names.iter().cloned().collect::<Vec<_>>());
+        }
+    }
+    if binaries.is_empty() {
+        return Narrowed::Args(args);
+    }
+    if binaries.len() == selected.len() {
+        for name in binaries.values().flatten().collect::<BTreeSet<_>>() {
+            args.extend(["--test".to_owned(), name.clone()]);
+        }
+    }
+    Narrowed::Cargo { args, binaries }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(command: &str) -> Vec<String> {
+        command.split(' ').map(str::to_owned).collect()
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_inferred_command_that_runs_the_tests_of_a_workspace() {
+        assert!(is_cargo_workspace_test(&argv(
+            "cargo test --workspace --locked"
+        )));
+        for no in [
+            "cargo test --package=a --locked",
+            "cargo clippy --workspace --locked",
+            "cargo fmt --all",
+            "go test ./...",
+            "cargo",
+        ] {
+            assert!(!is_cargo_workspace_test(&argv(no)), "{no}");
+        }
+    }
+
+    fn packages(names: &[&str]) -> CargoSelection {
+        CargoSelection {
+            packages: names
+                .iter()
+                .map(|name| ((*name).to_owned(), CargoTests::Package))
+                .collect(),
+            features: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn only_integration_targets_can_share_test_filters() {
+        let crates = set(&["a", "b"]);
+        let mut selected = packages(&["b"]);
+        selected
+            .packages
+            .insert("a".into(), CargoTests::Integration(set(&["smoke"])));
+        assert_eq!(
+            narrow_cargo_test(&crates, &selected),
+            Narrowed::Cargo {
+                args: vec![],
+                binaries: BTreeMap::from([("a".into(), argv("smoke"))]),
+            }
+        );
+        selected.packages.insert(
+            "b".into(),
+            CargoTests::Integration(set(&["smoke", "other"])),
+        );
+        assert_eq!(
+            narrow_cargo_test(&crates, &selected),
+            Narrowed::Cargo {
+                args: argv("--test other --test smoke"),
+                binaries: BTreeMap::from([
+                    ("a".into(), argv("smoke")),
+                    ("b".into(), argv("other smoke"))
+                ]),
+            }
+        );
+    }
+
+    #[test]
+    fn the_crates_without_a_selected_test_are_excluded() {
+        let crates = set(&["a", "b", "c", "d"]);
+        assert_eq!(
+            narrow_cargo_test(&crates, &packages(&["b"])),
+            Narrowed::Args(argv("--exclude a --exclude c --exclude d"))
+        );
+        // Every crate is selected: nothing to add.
+        assert_eq!(
+            narrow_cargo_test(&crates, &packages(&["a", "b", "c", "d"])),
+            Narrowed::Args(Vec::new())
+        );
+    }
+
+    #[test]
+    fn a_task_without_a_selected_crate_does_not_run() {
+        let crates = set(&["a", "b"]);
+        assert_eq!(
+            narrow_cargo_test(&crates, &CargoSelection::default()),
+            Narrowed::Skip
+        );
+    }
+}

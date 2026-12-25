@@ -245,6 +245,15 @@ impl<'a, 's> Engine<'a, 's> {
     fn build_facts(&self) -> Facts<'a> {
         let mut f = Facts::default();
         for node in self.nodes.iter() {
+            if !self.charge_facts(1) {
+                // The scan did not finish: any untracked container may have been
+                // written. That is the conservative reading.
+                f.any_prop_write = true;
+                f.array_mutation = true;
+                f.array_reorder = true;
+                f.map_mutation = true;
+                break;
+            }
             match node.kind() {
                 AstKind::AssignmentExpression(a) => {
                     let (object, name): (&Expression<'a>, Option<&'a str>) = match &a.left {
@@ -480,19 +489,39 @@ impl<'a, 's> Engine<'a, 's> {
 
     /// Whether `sym` is declared once with a container literal (`{…}`, `[…]`,
     /// `new Set(…)`, `new Map(…)`, optionally frozen or cast) and never
-    /// assigned again.
+    /// assigned again. Computed once per symbol; a scan that exhausts the
+    /// fact budget is not eligible (the container is not trusted).
     pub(super) fn literal_binding(&self, sym: SymbolId) -> bool {
+        if let Some(&v) = self.literal_eligible.borrow().get(&sym) {
+            return v;
+        }
+        let v = self.literal_binding_scan(sym);
+        self.literal_eligible.borrow_mut().insert(sym, v);
+        v
+    }
+
+    fn literal_binding_scan(&self, sym: SymbolId) -> bool {
+        if !self.charge_facts(1) {
+            return false;
+        }
         let decl = self.scoping.symbol_declaration(sym);
         let AstKind::VariableDeclarator(d) = self.nodes.kind(decl) else {
             return false;
         };
         if !matches!(d.id, BindingPattern::BindingIdentifier(_))
             || !self.scoping.symbol_redeclarations(sym).is_empty()
-            || self
-                .scoping
-                .get_resolved_references(sym)
-                .any(|r| r.is_write())
         {
+            return false;
+        }
+        let mut exhausted = false;
+        let write = self.scoping.get_resolved_references(sym).any(|r| {
+            if !self.charge_facts(1) {
+                exhausted = true;
+                return true;
+            }
+            r.is_write()
+        });
+        if exhausted || write {
             return false;
         }
         let Some(init) = &d.init else { return false };
@@ -588,7 +617,7 @@ impl<'a, 's> Engine<'a, 's> {
             Some(false) => !nested(&v),
             None => false,
         };
-        let mut taint = exported && !frozen;
+        let mut taint = exported && !frozen && !self.module_mode;
         // `binding.sort()`, `binding.reverse()`, `binding.shift()`: positions change.
         let mut reordered = false;
         // Properties whose value is handed to code that is not evaluated.
@@ -750,16 +779,25 @@ impl<'a, 's> Engine<'a, 's> {
     /// Whether the alias `sym` of a tracked container is only read (and at most
     /// aliased to names that are only read).
     pub(super) fn only_read(&mut self, sym: SymbolId, depth: u32) -> bool {
-        if depth > 2
-            || self
-                .scoping
-                .get_resolved_references(sym)
-                .any(|r| r.is_write())
-        {
+        if depth > 2 || !self.charge_facts(1) {
+            return false;
+        }
+        let mut exhausted = false;
+        let write = self.scoping.get_resolved_references(sym).any(|r| {
+            if !self.charge_facts(1) {
+                exhausted = true;
+                return true;
+            }
+            r.is_write()
+        });
+        if exhausted || write {
             return false;
         }
         let scoping = self.scoping;
         for r in scoping.get_resolved_references(sym) {
+            if !self.charge_facts(1) {
+                return false;
+            }
             if !r.is_read() && self.sym.is_some() {
                 // A type position (cross-file facts only: the per-file pass judges it
                 // like any other use).
@@ -868,7 +906,7 @@ impl<'a, 's> Engine<'a, 's> {
                 }) else {
                     return Use::Taint;
                 };
-                if self.pure_callee(c, index) {
+                if self.pure_callee(c, index) || self.module_mode {
                     return Use::Read;
                 }
                 // A function of the file: its parameter is an alias.
@@ -916,6 +954,9 @@ impl<'a, 's> Engine<'a, 's> {
             {
                 Use::Taint
             }
+            AstKind::ObjectProperty(_) | AstKind::ReturnStatement(_) if self.module_mode => {
+                Use::Read
+            }
             AstKind::IfStatement(_)
             | AstKind::WhileStatement(_)
             | AstKind::DoWhileStatement(_)
@@ -925,7 +966,9 @@ impl<'a, 's> Engine<'a, 's> {
             | AstKind::ExpressionStatement(_)
             | AstKind::TSTypeQuery(_)
             | AstKind::SwitchStatement(_) => Use::Read,
-            AstKind::ExportSpecifier(_) | AstKind::ExportDefaultDeclaration(_) if frozen => {
+            AstKind::ExportSpecifier(_) | AstKind::ExportDefaultDeclaration(_)
+                if frozen || self.module_mode =>
+            {
                 Use::Read
             }
             _ => Use::Taint,

@@ -142,8 +142,8 @@ pub fn scan(files: &[PathBuf], apis: &[UrlApi], resolver: &dyn ImportResolver) -
     let t2 = std::time::Instant::now();
     let t = trpc::scan_trpc(&cache, files);
     if timing {
-        eprintln!("invoke timing: parse {} ms", t_parse.as_millis());
-        eprintln!(
+        turborepo_stdio::stderrln!("invoke timing: parse {} ms", t_parse.as_millis());
+        turborepo_stdio::stderrln!(
             "invoke timing: urls {} ms, actions {} ms, trpc {} ms",
             (t1 - t0).as_millis(),
             (t2 - t1).as_millis(),
@@ -278,7 +278,7 @@ pub fn relation_of<G: turborepo_trace_graph::GraphView>(
     let t0 = std::time::Instant::now();
     let mut rel = shared::shared_relation(app, graph, &scan.sites, &scan.strings, &trpc, &opts);
     if turborepo_trace_core::debug::var_os("INVOKE_TIMING").is_some() {
-        eprintln!(
+        turborepo_stdio::stderrln!(
             "invoke timing: relation {} ms ({} sites, {} url-like strings, {} files with sites, \
              {} sets)",
             t0.elapsed().as_millis(),

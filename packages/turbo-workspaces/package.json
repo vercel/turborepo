@@ -1,6 +1,6 @@
 {
   "name": "@turbo/workspaces",
-  "version": "2.11.14-canary.2",
+  "version": "2.11.18-canary.4",
   "description": "Tools for working with package managers",
   "homepage": "https://turborepo.dev",
   "bugs": {
@@ -26,31 +26,32 @@
     "build": "tsdown && tsc -p tsconfig.build.json"
   },
   "dependencies": {
-    "@inquirer/prompts": "^7.10.1",
-    "commander": "10.0.0",
-    "execa": "5.1.1",
-    "fast-glob": "3.2.12",
-    "fs-extra": "10.1.0",
-    "gradient-string": "2.0.1",
-    "js-yaml": "4.3.2",
-    "ora": "4.1.1",
-    "picocolors": "1.0.1",
-    "semver": "7.6.2",
-    "update-check": "1.5.4"
+    "@inquirer/prompts": "catalog:",
+    "commander": "catalog:",
+    "execa": "catalog:",
+    "fast-glob": "catalog:",
+    "fs-extra": "catalog:",
+    "gradient-string": "catalog:",
+    "js-yaml": "catalog:",
+    "jsonc-parser": "catalog:",
+    "ora": "catalog:",
+    "picocolors": "catalog:",
+    "semver": "catalog:",
+    "update-check": "catalog:"
   },
   "devDependencies": {
-    "@jest/globals": "30.3.0",
+    "@jest/globals": "catalog:",
     "@turbo/test-utils": "workspace:*",
     "@turbo/tsconfig": "workspace:*",
     "@turbo/utils": "workspace:*",
-    "@types/fs-extra": "9.0.13",
-    "@types/gradient-string": "1.1.2",
-    "@types/js-yaml": "4.0.5",
-    "@types/node": "18.17.4",
-    "@types/semver": "7.5.8",
-    "jest": "30.3.0",
-    "tsdown": "0.12.0",
-    "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-7": "npm:typescript@7.0.2"
+    "@types/fs-extra": "catalog:",
+    "@types/gradient-string": "catalog:",
+    "@types/js-yaml": "catalog:",
+    "@types/node": "catalog:",
+    "@types/semver": "catalog:",
+    "jest": "catalog:",
+    "tsdown": "catalog:",
+    "typescript": "catalog:",
+    "typescript-7": "catalog:"
   }
 }

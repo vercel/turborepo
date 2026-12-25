@@ -31,7 +31,21 @@ static FINDERS: LazyLock<[Finder<'static>; 7]> =
 /// negatives are bugs.
 #[inline]
 pub fn may_contain_refs(src: &[u8]) -> bool {
-    FINDERS.iter().any(|f| f.find(src).is_some())
+    FINDERS.iter().any(|f| f.find(src).is_some()) || escaped_ident(src)
+}
+
+/// `\u` can spell a loader identifier (`req\u0075ire`). Any such escape is
+/// admitted; a file with none cannot hide a loader that way.
+fn escaped_ident(src: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(rel) = memchr::memchr(b'\\', &src[i..]) {
+        let at = i + rel;
+        if src.get(at + 1) == Some(&b'u') {
+            return true;
+        }
+        i = at + 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -50,6 +64,8 @@ mod tests {
             b"new Worker('./w.js')",
             b"return __dirname + '/x'",
             b"f(process.cwd())",
+            br"req\u0075ire('x')",
+            br"module.\u0072equire('x')",
         ] {
             assert!(may_contain_refs(s), "{}", s.escape_ascii());
         }

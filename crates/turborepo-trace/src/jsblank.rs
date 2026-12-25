@@ -35,8 +35,9 @@ use std::collections::BTreeSet;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ArrowFunctionBody, BindingProperty, Expression, ObjectProperty, ObjectPropertyKind,
-    PropertyKey, PropertyKind, Statement, StaticMemberExpression, StringLiteral,
+    ArrowFunctionBody, BindingProperty, CallExpression, ComputedMemberExpression, Expression,
+    ObjectProperty, ObjectPropertyKind, PropertyKey, PropertyKind, Statement,
+    StaticMemberExpression, StringLiteral, TemplateLiteral,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -184,6 +185,102 @@ impl<'a> Visit<'a> for Finder {
         }
         walk::walk_binding_property(self, it);
     }
+
+    fn visit_computed_member_expression(&mut self, it: &ComputedMemberExpression<'a>) {
+        // A key that is not a string literal unequal to every site name may name
+        // a blanked function (`obj['re' + 'writes']`, `obj[key]`, `obj[`rewrites`]`).
+        if !self.sites.props.is_empty() && !proven_other_key(&it.expression, self.sites.props) {
+            self.used.get_or_insert(self.sites.props[0]);
+        }
+        walk::walk_computed_member_expression(self, it);
+    }
+
+    fn visit_template_literal(&mut self, it: &TemplateLiteral<'a>) {
+        if let Some(s) = template_string(it)
+            && let Some(n) = self.prop(&s)
+        {
+            self.used.get_or_insert(n);
+        }
+        walk::walk_template_literal(self, it);
+    }
+
+    fn visit_binary_expression(&mut self, it: &oxc_ast::ast::BinaryExpression<'a>) {
+        if it.operator.as_str() == "+"
+            && let Some(s) = concat_string(it)
+            && let Some(n) = self.prop(&s)
+        {
+            self.used.get_or_insert(n);
+        }
+        walk::walk_binary_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        // Reflective reads can invoke a blanked function without naming it.
+        if reflective_callee(&it.callee) && !self.sites.props.is_empty() {
+            self.used.get_or_insert(self.sites.props[0]);
+        }
+        walk::walk_call_expression(self, it);
+    }
+}
+
+/// Whether `e` is a string literal that is not one of `props`.
+fn proven_other_key(e: &Expression<'_>, props: &[&str]) -> bool {
+    match e {
+        Expression::StringLiteral(s) => s.value.as_str().is_some_and(|v| !props.contains(&v)),
+        Expression::ParenthesizedExpression(p) => proven_other_key(&p.expression, props),
+        _ => false,
+    }
+}
+
+fn template_string(it: &TemplateLiteral<'_>) -> Option<String> {
+    if !it.expressions.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for q in &it.quasis {
+        out.push_str(q.value.cooked?.as_str()?);
+    }
+    Some(out)
+}
+
+fn string_piece(e: &Expression<'_>) -> Option<String> {
+    match e {
+        Expression::StringLiteral(s) => s.value.as_str().map(str::to_owned),
+        Expression::TemplateLiteral(t) => template_string(t),
+        Expression::BinaryExpression(b) if b.operator.as_str() == "+" => concat_string(b),
+        Expression::ParenthesizedExpression(p) => string_piece(&p.expression),
+        _ => None,
+    }
+}
+
+fn concat_string(it: &oxc_ast::ast::BinaryExpression<'_>) -> Option<String> {
+    Some(format!(
+        "{}{}",
+        string_piece(&it.left)?,
+        string_piece(&it.right)?
+    ))
+}
+
+fn reflective_callee(callee: &Expression<'_>) -> bool {
+    let Expression::StaticMemberExpression(m) = callee else {
+        return false;
+    };
+    let Expression::Identifier(o) = &m.object else {
+        return false;
+    };
+    matches!(
+        (o.name.as_str(), m.property.name.as_str()),
+        ("Reflect", "get" | "apply" | "construct" | "ownKeys")
+            | (
+                "Object",
+                "keys"
+                    | "entries"
+                    | "values"
+                    | "getOwnPropertyNames"
+                    | "getOwnPropertyDescriptor"
+                    | "getOwnPropertySymbols"
+            )
+    )
 }
 
 /// `src` with its sites blanked; the error says why the revision has no such
@@ -347,6 +444,12 @@ mod tests {
             "const c = { rules() {} }; use(c.rules); export default c;\n",
             "const c = { rules() {} }; use(c['rules']); export default c;\n",
             "const c = { rules() {} }; const { rules } = c; export default c;\n",
+            "const c = { rules() {} }; use(c['ru' + 'les']); export default c;\n",
+            "const c = { rules() {} }; use(c[`rules`]); export default c;\n",
+            "const c = { rules() {} }; const k = 'rules'; use(c[k]); export default c;\n",
+            "const c = { rules() {} }; const invoke = (o, n) => o[n](); invoke(c, 'x'); export \
+             default c;\n",
+            "const c = { rules() {} }; Reflect.get(c, 'x'); export default c;\n",
         ] {
             let e = blanked("c.mjs", src, BODIES).unwrap_err();
             assert!(e.contains("`rules` is used outside its definition"), "{e}");

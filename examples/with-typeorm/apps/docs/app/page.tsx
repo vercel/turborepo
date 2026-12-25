@@ -13,7 +13,7 @@ function Gradient({
   small?: boolean;
   conic?: boolean;
   className?: string;
-}): JSX.Element {
+}): React.JSX.Element {
   return (
     <span
       className={[
@@ -52,7 +52,7 @@ const LINKS = [
   },
 ];
 
-export default async function Page(): Promise<JSX.Element> {
+export default async function Page(): Promise<React.JSX.Element> {
   const todoService = inject(TodoService);
 
   const todoList = await todoService.findAll();
@@ -63,8 +63,8 @@ export default async function Page(): Promise<JSX.Element> {
         todoList,
       },
       null,
-      2
-    )
+      2,
+    ),
   );
 
   return (

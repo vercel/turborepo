@@ -4,11 +4,14 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "The task graph: which tasks a command covers, their definitions, and their order."
+
 [lints]
 workspace = true
 
 [dependencies]
-convert_case = "0.6.0"
+convert_case = { workspace = true }
 futures = { workspace = true }
 itertools = { workspace = true }
 layout-rs = { workspace = true }
@@ -25,7 +28,7 @@ turborepo-env = { workspace = true }
 turborepo-errors = { workspace = true }
 turborepo-graph-utils = { path = "../turborepo-graph-utils" }
 turborepo-repository = { path = "../turborepo-repository" }
-turborepo-task-executor = { path = "../turborepo-task-executor" }
+turborepo-stdio = { workspace = true }
 turborepo-task-id = { path = "../turborepo-task-id" }
 turborepo-turbo-json = { path = "../turborepo-turbo-json" }
 turborepo-types = { workspace = true }
@@ -38,4 +41,7 @@ pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 turborepo-lockfiles = { path = "../turborepo-lockfiles" }
+turborepo-repository = { path = "../turborepo-repository", features = [
+  "test-support",
+] }
 turborepo-turbo-json = { path = "../turborepo-turbo-json" }

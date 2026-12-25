@@ -1,5 +1,5 @@
-import type { PackageManager } from "@turbo/utils";
-import { validateDirectory } from "@turbo/utils";
+import type { PackageManager } from "@turbo/utils/types";
+import { validateDirectory } from "@turbo/utils/validate-directory";
 import { input, select } from "@inquirer/prompts";
 import type { CreateCommandArgument } from "./types";
 
@@ -54,6 +54,7 @@ export async function packageManager({
       { pm: "pnpm", label: "pnpm" },
       { pm: "yarn", label: "yarn" },
       { pm: "bun", label: "bun" },
+      { pm: "vlt", label: "vlt" },
       { pm: "nub", label: "nub" },
       { pm: "aube", label: "aube" }
     ]

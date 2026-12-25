@@ -5,12 +5,16 @@ edition = { workspace = true }
 license = "MIT"
 description = "Task hashing utilities for Turborepo cache invalidation"
 
+[package.metadata]
+concept = "The cache key of a task and of a run, computed from their inputs."
+
 [dependencies]
 dashmap = { workspace = true }
 either = { workspace = true }
 globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 itertools = { workspace = true }
-rayon = "1.7.0"
+petgraph = { workspace = true }
+rayon = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -22,9 +26,7 @@ turborepo-env = { workspace = true }
 turborepo-frameworks = { workspace = true }
 turborepo-hash = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository" }
-turborepo-run-summary = { workspace = true }
 turborepo-scm = { workspace = true }
-turborepo-task-executor = { path = "../turborepo-task-executor" }
 turborepo-task-id = { workspace = true }
 turborepo-telemetry = { path = "../turborepo-telemetry" }
 turborepo-types = { workspace = true }
@@ -36,7 +38,7 @@ dunce = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository", features = [
-  "test-util",
+  "test-support",
 ] }
 
 [features]

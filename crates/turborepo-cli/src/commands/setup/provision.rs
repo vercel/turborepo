@@ -11,12 +11,13 @@ use turborepo_setup::{
     bun_provision::{BunPlan, BunTransport},
     go_provision::GoPlan,
     go_resolution::GoTransport,
+    host_tools::{HostToolConfig, HostTools},
     lock::{Installation, Platform, Snapshot, additional},
     mirror::Mirrors,
     node_provision::{NodePlan, NodeTransport},
     npm_provision::NpmPlan,
     package_manager::Manager,
-    pnpm_provision::{PnpmPlan, PnpmTransport},
+    pnpm_provision::{NodeBinding, PnpmPlan, PnpmTransport},
     python_provision::PythonPlan,
     python_resolution::PythonTransport,
     rust_provision::RustPlan,
@@ -30,7 +31,7 @@ use turborepo_tool_install::{Reuse, Selection};
 use turborepo_turbo_json::SetupMirrors;
 
 use super::{
-    Error,
+    Error, cleanup,
     output::{LockReminder, Note, ToolOutcome, ToolReport, ToolRow},
 };
 
@@ -44,6 +45,8 @@ pub(super) struct Transports {
     /// A fixture's tool store in place of the user's.
     #[cfg(any(test, feature = "test-support"))]
     pub tool_store: Option<std::path::PathBuf>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub catalog: Option<super::catalog::Fixture>,
     /// A mirror or fixture; otherwise built from the locked artifact origins.
     pub artifact: Option<ArtifactTransport>,
     pub go: GoTransport,
@@ -81,7 +84,6 @@ impl Transports {
             Some(mirror) => GoTransport::mirrored(policy, mirror)?,
             None => GoTransport::official(policy)?,
         };
-        // Also the private rustup's distribution server.
         let rustup = match &mirrors.rust {
             Some(mirror) => RustupTransport::mirrored(policy, mirror)?,
             None => RustupTransport::official(policy)?,
@@ -95,6 +97,8 @@ impl Transports {
             python,
             #[cfg(any(test, feature = "test-support"))]
             tool_store: None,
+            #[cfg(any(test, feature = "test-support"))]
+            catalog: None,
             // Otherwise built from the locked artifact origins.
             artifact: mirrors
                 .artifact
@@ -104,6 +108,13 @@ impl Transports {
             go,
             bun,
         })
+    }
+
+    pub(super) fn catalog(&mut self) -> Option<super::catalog::Fixture> {
+        #[cfg(any(test, feature = "test-support"))]
+        return self.catalog.take();
+        #[cfg(not(any(test, feature = "test-support")))]
+        None
     }
 
     /// The fixture's tool store, if any.
@@ -252,10 +263,12 @@ pub(super) struct Plans {
     pub rust: Option<RustPlan>,
     pub artifacts: Vec<ArtifactPlan>,
     pub go: Option<GoPlan>,
+    pub host_inventory: Vec<turborepo_tool_install::Tool>,
 }
 
 impl Plans {
-    /// Every tool these plans install, the complete desired selection.
+    /// Every tool these plans install or expose, the complete desired
+    /// selection.
     pub(super) fn tools(&self) -> Vec<turborepo_tool_install::Tool> {
         let mut tools: Vec<_> = [
             self.node.as_ref().map(NodePlan::inventory_tool),
@@ -273,6 +286,7 @@ impl Plans {
         .flatten()
         .cloned()
         .collect();
+        tools.extend(self.host_inventory.iter().cloned());
         tools.extend(
             self.artifacts
                 .iter()
@@ -289,6 +303,14 @@ pub(super) fn plans(
     snapshot: &Snapshot,
     lock: &turborepo_setup::lock::Lock,
 ) -> Result<Plans, Error> {
+    plans_with_host(snapshot, lock, &HostTools::empty())
+}
+
+pub(super) fn plans_with_host(
+    snapshot: &Snapshot,
+    lock: &turborepo_setup::lock::Lock,
+    host_tools: &HostTools,
+) -> Result<Plans, Error> {
     let platform = platform()?;
     super::lock_diagnostics::matching(snapshot, lock)?;
     let drift = snapshot.additional_drift(lock);
@@ -301,31 +323,54 @@ pub(super) fn plans(
              are supported",
         ));
     }
-    let node = if lock.tools().contains_key("node") {
-        let node = NodePlan::from_lock(lock, platform)?;
-        let version = semver::Version::parse(&node.inventory_tool().version)
-            .map_err(|_| Error::Unsupported("invalid locked Node version"))?;
-        if !snapshot
-            .node_requirements()?
-            .matches_locked_version(&version)
-        {
-            return Err(Error::Unsupported(
-                "locked Node does not satisfy native declarations",
-            ));
+    if !host_tools.is_empty() {
+        host_tools.validate_for_lock(snapshot, lock)?;
+    }
+    let mut host_inventory = Vec::new();
+    let host_node = host_tools.get("node");
+    let node = if let Some(locked_node) = lock.tools().get("node") {
+        if let Some(host) = host_node {
+            let version = semver::Version::parse(&locked_node.version)
+                .map_err(|_| Error::Unsupported("invalid locked Node version"))?;
+            if !snapshot
+                .node_requirements()?
+                .matches_locked_version(&version)
+            {
+                return Err(Error::Unsupported(
+                    "locked Node does not satisfy native declarations",
+                ));
+            }
+            host_inventory.push(host.inventory_tool("node", platform)?);
+            None
+        } else {
+            let node = NodePlan::from_lock(lock, platform)?;
+            let version = semver::Version::parse(&node.inventory_tool().version)
+                .map_err(|_| Error::Unsupported("invalid locked Node version"))?;
+            if !snapshot
+                .node_requirements()?
+                .matches_locked_version(&version)
+            {
+                return Err(Error::Unsupported(
+                    "locked Node does not satisfy native declarations",
+                ));
+            }
+            Some(node)
         }
-        Some(node)
     } else {
         None
     };
+    let node_binding = match (&node, host_node) {
+        (Some(node), _) => Some(NodeBinding::Managed(node)),
+        (None, Some(host)) => Some(NodeBinding::Host(host)),
+        (None, None) => None,
+    };
     let (mut pnpm, mut npm, mut yarn, mut bun) = (None, None, None, None);
     if let Some(manager) = snapshot.package_manager()? {
-        let node = || {
-            node.as_ref()
-                .ok_or(Error::Unsupported("a native Node declaration is required"))
-        };
+        let node =
+            || node_binding.ok_or(Error::Unsupported("a native Node declaration is required"));
         match manager.manager {
             Manager::Pnpm => {
-                pnpm = Some(PnpmPlan::from_declaration(
+                pnpm = Some(PnpmPlan::from_declaration_with_node(
                     lock,
                     platform,
                     node()?,
@@ -333,10 +378,10 @@ pub(super) fn plans(
                 )?);
             }
             Manager::Npm => {
-                npm = NpmPlan::from_declaration(lock, platform, node()?, &manager)?;
+                npm = NpmPlan::from_declaration_with_node(lock, platform, node()?, &manager)?;
             }
             Manager::Yarn => {
-                yarn = Some(YarnPlan::from_declaration(
+                yarn = Some(YarnPlan::from_declaration_with_node(
                     lock,
                     platform,
                     node()?,
@@ -349,9 +394,10 @@ pub(super) fn plans(
             _ => return Err(Error::Unsupported("package manager provisioning")),
         }
     }
+    let host_python = host_tools.get("python");
     let uv = match snapshot.uv_requirement()? {
         Some(requirement) => {
-            let plan = UvPlan::from_lock(lock, platform)?;
+            let plan = UvPlan::from_lock_with_host(lock, platform, host_python)?;
             let version = semver::Version::parse(&plan.inventory_tool().version)
                 .map_err(|_| Error::Unsupported("invalid locked uv version"))?;
             if !requirement.matches(&version) {
@@ -363,29 +409,66 @@ pub(super) fn plans(
         }
         None => None,
     };
-    let rustup = lock
-        .tools()
-        .contains_key("rustup")
-        .then(|| RustupPlan::from_lock(lock, platform))
-        .transpose()?;
+    let host_rust = host_tools.get("rust");
+    let rustup = if host_rust.is_none() {
+        lock.tools()
+            .contains_key("rustup")
+            .then(|| RustupPlan::from_lock(lock, platform))
+            .transpose()?
+    } else {
+        None
+    };
     let python = match snapshot.python_requirement()? {
         Some(requirement) => {
-            let plan = PythonPlan::from_lock(lock, platform)?;
-            let version = semver::Version::parse(&plan.inventory_tool().version)
-                .map_err(|_| Error::Unsupported("invalid locked Python version"))?;
-            if !requirement.matches(&version) {
-                return Err(Error::Unsupported(
-                    "locked Python does not satisfy native declarations",
-                ));
+            if let Some(host) = host_python {
+                let locked = lock
+                    .tools()
+                    .get("python")
+                    .ok_or(Error::Unsupported("invalid locked Python version"))?;
+                let version = semver::Version::parse(&locked.version)
+                    .map_err(|_| Error::Unsupported("invalid locked Python version"))?;
+                if !requirement.matches(&version) {
+                    return Err(Error::Unsupported(
+                        "locked Python does not satisfy native declarations",
+                    ));
+                }
+                host_inventory.push(host.inventory_tool("python", platform)?);
+                None
+            } else {
+                let plan = PythonPlan::from_lock(lock, platform)?;
+                let version = semver::Version::parse(&plan.inventory_tool().version)
+                    .map_err(|_| Error::Unsupported("invalid locked Python version"))?;
+                if !requirement.matches(&version) {
+                    return Err(Error::Unsupported(
+                        "locked Python does not satisfy native declarations",
+                    ));
+                }
+                Some(plan)
             }
-            Some(plan)
         }
         None => None,
     };
-    let rust = match (lock.tools().get("rust"), &rustup) {
-        (None, _) => None,
-        (Some(_), None) => return Err(Error::Unsupported("managed Rust requires locked rustup")),
-        (Some(tool), Some(_)) => {
+    let rust = match (lock.tools().get("rust"), &rustup, host_rust) {
+        (None, _, _) => None,
+        (Some(tool), _, Some(host)) => {
+            if !lock.tools().contains_key("rustup") {
+                return Err(Error::Unsupported("managed Rust requires locked rustup"));
+            }
+            let toolchain = snapshot.rust_toolchain()?.ok_or(Error::Unsupported(
+                "managed Rust requires a root rust-toolchain declaration",
+            ))?;
+            if !turborepo_setup::rust_provision::satisfies(&toolchain, tool) {
+                return Err(Error::Unsupported(
+                    "locked Rust does not satisfy the rust-toolchain declaration",
+                ));
+            }
+            host_inventory.push(host.inventory_tool("rust", platform)?);
+            None
+        }
+        (Some(_), None, None) => {
+            return Err(Error::Unsupported("managed Rust requires locked rustup"));
+        }
+        (Some(tool), Some(_), None) => {
             let toolchain = snapshot.rust_toolchain()?.ok_or(Error::Unsupported(
                 "managed Rust requires a root rust-toolchain declaration",
             ))?;
@@ -406,7 +489,12 @@ pub(super) fn plans(
                     "locked Go does not satisfy native declarations",
                 ));
             }
-            Some(GoPlan::from_lock(lock, platform)?)
+            if let Some(host) = host_tools.get("go") {
+                host_inventory.push(host.inventory_tool("go", platform)?);
+                None
+            } else {
+                Some(GoPlan::from_lock(lock, platform)?)
+            }
         }
         (None, None) => None,
         _ => return Err(Error::Unsupported("turbo.lock Go selection is undeclared")),
@@ -420,6 +508,7 @@ pub(super) fn plans(
         && go.is_none()
         && bun.is_none()
         && yarn.is_none()
+        && host_inventory.is_empty()
     {
         return Err(Error::Unsupported("turbo.lock selects no managed tools"));
     }
@@ -435,6 +524,7 @@ pub(super) fn plans(
         go,
         yarn,
         bun,
+        host_inventory,
     })
 }
 
@@ -549,12 +639,14 @@ pub(super) fn resolvable(snapshot: &Snapshot) -> Result<(), Error> {
 }
 
 /// The one candidate resolver behind setup's lock publication and `--plan`'s
-/// proposal. Callers run their own checks before calling it.
+/// proposal. Callers run their own checks before calling it, and say whether
+/// this run installs what it resolves.
 pub(super) fn resolve(
     runtime: &tokio::runtime::Runtime,
     request: turborepo_setup::lock::reconcile::Resolution<'_>,
     sources: &Transports,
     store: &turborepo_tool_install::UserStore,
+    uv_execution: turborepo_setup::native_resolution::UvExecution,
 ) -> Result<turborepo_setup::lock::Lock, turborepo_setup::lock::reconcile::Error> {
     runtime
         .block_on(
@@ -570,6 +662,7 @@ pub(super) fn resolve(
                         turborepo_setup::lock::reconcile::Error::Resolution(e.to_string())
                     })?,
                     store: Some(store),
+                    uv_execution,
                 },
                 &sources.rustup,
                 &sources.bun,
@@ -588,6 +681,7 @@ pub(super) fn run(
     discovery: &super::root::Discovery,
     snapshot: Snapshot,
     request: &super::SetupRequest,
+    host_config: &HostToolConfig,
     transports: Option<Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     lock_status: &dyn Fn(Option<&str>),
@@ -663,6 +757,7 @@ pub(super) fn run(
     };
     let mut trust = None;
     let mut transports = transports;
+    let mut resolved = Vec::new();
     let snapshot = if write {
         use turborepo_setup::lock::{WriteOutcome, reconcile};
         let trust = trust.insert(open_trust()?);
@@ -676,6 +771,10 @@ pub(super) fn run(
         check()?;
         snapshot.ensure_current()?;
         let policy = preflight()?;
+        let fixture = transports.as_mut().and_then(Transports::catalog);
+        let (snapshot, tools) =
+            super::catalog::resolve(snapshot, request, fixture, &policy, lock_status)?;
+        resolved = tools;
         let sources = transports
             .take()
             .map(Ok)
@@ -693,7 +792,13 @@ pub(super) fn run(
             false,
             |request| {
                 check().map_err(|e| reconcile::Error::Resolution(e.to_string()))?;
-                resolve(&runtime, request, &sources, trust.store())
+                resolve(
+                    &runtime,
+                    request,
+                    &sources,
+                    trust.store(),
+                    turborepo_setup::native_resolution::UvExecution::Downloaded,
+                )
             },
             |candidate| {
                 plans(&snapshot, candidate)
@@ -746,7 +851,20 @@ pub(super) fn run(
         } else {
             "frozen mode requires turbo.lock"
         }))?;
-    let plans = plans(&snapshot, lock)?;
+    // Only skip provisioning for tools the host can supply.
+    let mut exclude_dirs = vec![root.join(".turbo/bin")];
+    if let Some(store) = &tool_store {
+        exclude_dirs.push(store.clone());
+    } else if let Ok(default_store) = turborepo_tool_install::UserStore::default_root() {
+        exclude_dirs.push(default_store);
+    }
+    let host_tools = turborepo_setup::host_tools::probe_active_for_lock(
+        &snapshot,
+        lock,
+        host_config,
+        &exclude_dirs,
+    )?;
+    let plans = plans_with_host(&snapshot, lock, &host_tools)?;
     let desired = plans.tools();
     let Plans {
         node,
@@ -760,6 +878,7 @@ pub(super) fn run(
         go,
         yarn,
         bun,
+        host_inventory: _,
     } = plans;
     let trust = match trust {
         Some(trust) => trust,
@@ -802,7 +921,7 @@ pub(super) fn run(
     if offline {
         let mut missing = Vec::new();
         for tool in &desired {
-            if session.tree(tool)?.is_none() {
+            if !tool.is_host() && session.tree(tool)?.is_none() {
                 missing.push(tool.id.as_str());
             }
         }
@@ -938,7 +1057,13 @@ pub(super) fn run(
         (Some(plan), Some(rustup)) => {
             let scratch = session.scratch("rustup-")?;
             let rustup = rustup.executable(&session, prepared_rustup.as_ref(), scratch.path())?;
-            plan.prepare(&session, &desired, &rustup, &transports.rustup, preparation)?
+            runtime.block_on(plan.prepare(
+                &session,
+                &desired,
+                &rustup,
+                &transports.rustup,
+                preparation,
+            ))?
         }
         _ => None,
     };
@@ -1003,10 +1128,14 @@ pub(super) fn run(
         preflight().map_err(io::Error::other)?;
         revalidate(discovery).map_err(io::Error::other)?;
         snapshot.check_guard(&guard).map_err(io::Error::other)?;
-        Ok(trust.publish(env, None)?)
+        Ok(trust.publish_with_host(env, None, &host_tools)?)
     })?;
-    // Every adapter that transfers verified bytes itself. A Rust toolchain is
-    // fetched by the private rustup, so only its installer is counted.
+    cleanup::after_growth(
+        trust.store(),
+        &ensured.installed,
+        offline,
+        std::time::SystemTime::now(),
+    );
     let mut report = ToolReport {
         downloaded_bytes: [
             prepared_node.as_ref().map(|p| p.downloaded_bytes()),
@@ -1017,6 +1146,7 @@ pub(super) fn run(
             prepared_uv.as_ref().map(|p| p.downloaded_bytes()),
             prepared_python.as_ref().map(|p| p.downloaded_bytes()),
             prepared_rustup.as_ref().map(|p| p.downloaded_bytes()),
+            prepared_rust.as_ref().map(|p| p.downloaded_bytes()),
             prepared_go.as_ref().map(|p| p.downloaded_bytes()),
         ]
         .into_iter()
@@ -1031,11 +1161,15 @@ pub(super) fn run(
         ..ToolReport::default()
     };
     for tool in &desired {
-        let reused = !ensured.installed.contains(&tool.id);
-        let outcome = match (reused, force) {
-            (true, true) => ToolOutcome::Verified,
-            (true, false) => ToolOutcome::Reused,
-            (false, _) => ToolOutcome::Installed,
+        let outcome = if tool.is_host() {
+            ToolOutcome::Host
+        } else {
+            let reused = !ensured.installed.contains(&tool.id);
+            match (reused, force) {
+                (true, true) => ToolOutcome::Verified,
+                (true, false) => ToolOutcome::Reused,
+                (false, _) => ToolOutcome::Installed,
+            }
         };
         report.rows.push(ToolRow {
             id: tool.id.clone(),
@@ -1060,5 +1194,6 @@ pub(super) fn run(
     }
     report.previous = previous;
     report.lock_written = lock_written;
+    report.resolved = resolved;
     Ok(report)
 }

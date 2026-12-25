@@ -4,30 +4,35 @@ version = "0.1.0"
 edition = { workspace = true }
 license = "MIT"
 
+[package.metadata]
+concept = "Starting, tracking, and stopping child processes, with pseudoterminals and process-tree cleanup."
+
 [dev-dependencies]
+tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-tracing-test = { version = "0.2.4", features = ["no-env-filter"] }
+tracing-test = { workspace = true, features = ["no-env-filter"] }
 
 [dependencies]
 console = { workspace = true }
-ctrlc = { version = "3.4.0", features = ["termination"] }
 futures = { workspace = true }
 itertools = { workspace = true }
-libc = "0.2.140"
-portable-pty = "0.9.0"
-shared_child = "1.0.0"
-sysinfo = "0.27.7"
+libc = { workspace = true }
+portable-pty = { workspace = true }
+shared_child = { workspace = true }
+sysinfo = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
 tracing.workspace = true
 turbopath = { workspace = true }
+turborepo-signals = { workspace = true }
+turborepo-stdio = { workspace = true }
 turborepo-task-id = { workspace = true }
 
 [lints]
 workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_System_Diagnostics_ToolHelp",

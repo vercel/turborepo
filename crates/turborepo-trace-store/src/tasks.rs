@@ -38,10 +38,9 @@ use std::{
 
 use turborepo_trace_core::{
     AnalyzedEdge, Edge, FileAnalysis, Phase, RefFlags, RefKind, Span, Target, Tracer, Uncertainty,
-    UncertaintyKind,
+    UncertaintyKind, fsx,
     record::{self, Observations},
 };
-use turborepo_trace_frameworks::fsx;
 use turborepo_trace_tasks::{
     Options, Task,
     registry::Recognition,
@@ -63,7 +62,7 @@ pub const MEMBERS_LANG: &str = "task-members";
 /// builds).
 pub const PART_LANG: &str = "task-part";
 /// Version of the task integration, part of the options digest.
-pub const TASKS_VERSION: &str = "tasks-12";
+pub const TASKS_VERSION: &str = "tasks-27";
 
 /// The task workspace of one build, with name and root indexes for dependency
 /// closures.
@@ -159,6 +158,14 @@ struct HubView<'a> {
     pattern: &'a str,
     exclude: &'a [String],
     own: bool,
+}
+
+/// Paths to look up for a task entry, input, or config, plus a truncation
+/// reason when a written absolute path exceeded the elsewhere budget.
+#[derive(Default)]
+struct NamedPaths {
+    paths: Vec<(PathBuf, Option<String>)>,
+    truncated: Option<String>,
 }
 
 /// Task discovery for one build.
@@ -265,6 +272,7 @@ impl<'a> Tasks<'a> {
                 flags: RefFlags::empty(),
                 span: Span::DUMMY,
                 spec: spec.into(),
+                request: None,
                 uncertainty,
             },
             succ,
@@ -306,10 +314,15 @@ impl<'a> Tasks<'a> {
     /// - a host path ([`Tasks::host`]): nothing;
     /// - a path inside the repository: itself.
     ///
-    /// A path of the list that does not exist is a probe.
-    fn named(&self, p: &Path, written: &[PathBuf]) -> Vec<(PathBuf, Option<String>)> {
-        if let Some(text) = p.to_str().filter(|_| written.iter().any(|w| w == p)) {
-            return turborepo_trace_core::fs::seen_from_elsewhere(None, text)
+    /// A path of the list that does not exist is a probe. When an absolute
+    /// written path exceeds the elsewhere budget, `truncated` carries the
+    /// reason so the caller can attach an open uncertainty to the task instead
+    /// of silently dropping the dependency.
+    fn named(&self, p: &Path, written: &BTreeSet<PathBuf>) -> NamedPaths {
+        if let Some(text) = p.to_str().filter(|_| written.contains(p)) {
+            let seen = turborepo_trace_core::fs::seen_from_elsewhere(None, text);
+            let paths: Vec<(PathBuf, Option<String>)> = seen
+                .readings
                 .into_iter()
                 .map(|e| {
                     let label = format!(
@@ -320,11 +333,21 @@ impl<'a> Tasks<'a> {
                     (self.repo.join(&e.rel), Some(label))
                 })
                 .collect();
+            let truncated = seen.truncated.then(|| {
+                format!(
+                    "{text}: too long to read as the repository seen from another place; it may \
+                     name any file of the repository"
+                )
+            });
+            return NamedPaths { paths, truncated };
         }
         if self.host(p) {
-            return Vec::new();
+            return NamedPaths::default();
         }
-        vec![(p.to_path_buf(), None)]
+        NamedPaths {
+            paths: vec![(p.to_path_buf(), None)],
+            truncated: None,
+        }
     }
 
     /// A task's `inputs` (then its `data_inputs`, flagged `true`) in an order
@@ -570,12 +593,23 @@ impl<'a> Tasks<'a> {
             turborepo_trace_tasks::analyze_package(self.ws, pkg, &Options::default())
         });
         let shared_obs = frame.finish();
-        for t in &tasks {
-            out.discovery.extend_from(&t.decided_by);
+        // Discovery re-keys the shard. Putting these in each task's `key` would
+        // incorrectly make task discovery a TypeScript project observation.
+        let mut seen = std::collections::HashSet::new();
+        for task in &tasks {
+            out.discovery.extend_from(&task.decided_by);
+            for key in &task.decided_by.key {
+                if seen.insert(std::sync::Arc::as_ptr(key)) {
+                    out.discovery.extend_from(key);
+                }
+            }
+        }
+        out.discovery.key.clear();
+        let share_only = !can_copy_discovery(&shared_obs, tasks.len());
+        if tasks.is_empty() || share_only {
+            out.discovery.extend_from(&shared_obs);
         }
         if tasks.is_empty() {
-            // Nothing to attach the observations to: the shard keeps them key-only.
-            out.discovery = shared_obs;
             return out;
         }
         // Toolchain npm packages, resolved once per package.
@@ -795,8 +829,6 @@ impl<'a> Tasks<'a> {
             out.parts
                 .push((rel_path.clone(), crate::shard::PartRec { file: 0, outputs }));
         }
-        // Per task, in parallel (the root package has hundreds of tasks, each merging
-        // the package-wide observations), in task order.
         use rayon::prelude::*;
         type PerTask = (
             TaskRec,
@@ -808,14 +840,24 @@ impl<'a> Tasks<'a> {
             .par_iter()
             .map(|t| {
                 let mut dep_closures: Vec<String> = Vec::new();
+                let mut extra_uncertainties: Vec<String> = Vec::new();
                 let rel_path = format!("#{}", t.id);
                 let path = root_abs.join(&rel_path);
-                let mut obs = shared_obs.clone();
+                let mut obs = if share_only {
+                    extra_uncertainties.push(format!(
+                        "{}: package discovery observation budget exceeded",
+                        UncertaintyKind::ParseIncomplete
+                    ));
+                    Observations::default()
+                } else {
+                    shared_obs.clone()
+                };
                 obs.extend_from(&t.observations);
                 let mut edges = Vec::new();
-                let written = t.spec.written.as_slice();
+                let written = &t.spec.written;
                 for e in self.by_place(&t.spec.entries, |e| e.path.as_path()) {
-                    for (p, reading) in self.named(&e.path, written) {
+                    let named = self.named(&e.path, written);
+                    for (p, reading) in named.paths {
                         if fsx::exists(&p) {
                             let id = self.tracer.intern(&p);
                             edges.push(self.edge(
@@ -830,9 +872,26 @@ impl<'a> Tasks<'a> {
                             obs.missing.push(p);
                         }
                     }
+                    if let Some(detail) = named.truncated {
+                        edges.push(self.edge(
+                            &path,
+                            RefKind::Import,
+                            format!("task: {detail}"),
+                            Vec::new(),
+                            Vec::new(),
+                            Some(Uncertainty::new(
+                                UncertaintyKind::PatternTooBroad,
+                                Span::DUMMY,
+                                detail.clone(),
+                            )),
+                        ));
+                        extra_uncertainties
+                            .push(format!("{}: {detail}", UncertaintyKind::PatternTooBroad));
+                    }
                 }
                 for (i, data) in self.in_place_order(&t.spec.inputs, &t.spec.data_inputs) {
-                    for (p, reading) in self.named(i, written) {
+                    let named = self.named(i, written);
+                    for (p, reading) in named.paths {
                         if fsx::exists(&p) {
                             let id = self.tracer.intern(&p);
                             let e = self.edge(
@@ -851,14 +910,47 @@ impl<'a> Tasks<'a> {
                             obs.missing.push(p);
                         }
                     }
+                    if let Some(detail) = named.truncated {
+                        edges.push(self.edge(
+                            &path,
+                            RefKind::FsRead,
+                            format!("task: {detail}"),
+                            Vec::new(),
+                            Vec::new(),
+                            Some(Uncertainty::new(
+                                UncertaintyKind::PatternTooBroad,
+                                Span::DUMMY,
+                                detail.clone(),
+                            )),
+                        ));
+                        extra_uncertainties
+                            .push(format!("{}: {detail}", UncertaintyKind::PatternTooBroad));
+                    }
                 }
                 for c in self.by_place(&t.spec.configs, |c| c.as_path()) {
-                    for (p, _) in self.named(c, written) {
+                    let named = self.named(c, written);
+                    for (p, _) in named.paths {
                         if fsx::is_file(&p) {
                             obs.reads.push(p);
                         } else {
                             obs.missing.push(p);
                         }
+                    }
+                    if let Some(detail) = named.truncated {
+                        edges.push(self.edge(
+                            &path,
+                            RefKind::FsRead,
+                            format!("task: {detail}"),
+                            Vec::new(),
+                            Vec::new(),
+                            Some(Uncertainty::new(
+                                UncertaintyKind::PatternTooBroad,
+                                Span::DUMMY,
+                                detail.clone(),
+                            )),
+                        ));
+                        extra_uncertainties
+                            .push(format!("{}: {detail}", UncertaintyKind::PatternTooBroad));
                     }
                 }
                 for m in &t.spec.memberships {
@@ -1003,6 +1095,7 @@ impl<'a> Tasks<'a> {
                             crate::paths::without_repo(&self.repo.to_string_lossy(), &text)
                                 .into_owned()
                         })
+                        .chain(extra_uncertainties)
                         .collect(),
                     runs: encode_runs(&t.spec.runs, &t.spec.definition, &pkg.rel, self.repo),
                 };
@@ -1283,6 +1376,32 @@ fn is_npm_name(n: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'@' | b'/' | b'-' | b'_' | b'.'))
 }
 
+/// Decide once, before parallel analysis, so the same tasks keep their inputs
+/// regardless of scheduling. Explicit per-task inputs are never discarded.
+fn can_copy_discovery(obs: &Observations, tasks: usize) -> bool {
+    let paths = obs
+        .missing
+        .iter()
+        .chain(&obs.reads)
+        .chain(&obs.path_reads)
+        .chain(&obs.view_reads)
+        .chain(&obs.loader_reads)
+        .chain(&obs.links);
+    let bytes =
+        paths
+            .map(|p| p.as_os_str().len() + size_of::<PathBuf>())
+            .chain(obs.listings.iter().map(|(dir, pat)| {
+                dir.as_os_str().len() + pat.len() + size_of::<(PathBuf, String)>()
+            }))
+            .chain(
+                obs.packages
+                    .iter()
+                    .map(|name| name.len() + size_of::<String>()),
+            )
+            .fold(0usize, usize::saturating_add);
+    bytes.saturating_mul(tasks) <= 16 * 1024 * 1024
+}
+
 fn analysis(path: PathBuf, edges: Vec<AnalyzedEdge>, observations: Observations) -> FileAnalysis {
     let n = edges.len();
     FileAnalysis {
@@ -1319,4 +1438,17 @@ pub fn discover_workspace(root: &Path, out_dir: &Path) -> TaskWorkspace {
     let files = crate::walk::walk(root, out_dir, 0);
     let ws = Workspace::discover(root, &files);
     TaskWorkspace::from_roots(root, ws.packages.iter().map(|p| p.root.clone()))
+}
+
+#[cfg(test)]
+mod obs_budget_tests {
+    use super::{Observations, can_copy_discovery};
+
+    #[test]
+    fn package_observation_budget_stops_further_copies() {
+        let mut observations = Observations::default();
+        observations.reads.push("Makefile".into());
+        assert!(can_copy_discovery(&observations, 100));
+        assert!(!can_copy_discovery(&observations, usize::MAX));
+    }
 }

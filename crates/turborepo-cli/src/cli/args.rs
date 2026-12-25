@@ -1,17 +1,11 @@
-use std::{
-    env,
-    ffi::OsString,
-    fmt,
-    io::{self, Write},
-    str::FromStr,
-};
+use std::{ffi::OsString, fmt, io::Write, str::FromStr};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use miette::{Diagnostic, Report, SourceSpan};
 use serde::Serialize;
 use thiserror::Error;
 use tracing::{error, log::warn};
-use turborepo_run_opts::{DEFAULT_CACHE_WORKERS, ExecutionSelector, RunSelector};
+use turborepo_run::opts::{DEFAULT_CACHE_WORKERS, RunInvocation};
 use turborepo_telemetry::{
     events::{EventType, command::CommandEventBuilder, generic::GenericEventBuilder},
     track_usage,
@@ -21,8 +15,8 @@ use turborepo_types::{
 };
 use usage::{Args as UsageArgs, Cli, Subcommands, ValueEnum};
 
-use super::{exit_with_heap_profile, observability};
-use crate::{commands::prune, get_version};
+use super::{configuration, exit_with_heap_profile, flag_names, observability};
+use crate::{commands::prune, get_version, invocation::Invocation};
 const SUPPORTED_GRAPH_FILE_EXTENSIONS: [&str; 8] =
     ["svg", "png", "jpg", "pdf", "json", "html", "mermaid", "dot"];
 
@@ -65,7 +59,7 @@ pub struct Args {
     pub heap: Option<String>,
     /// Specify whether to use the streaming UI or TUI
     #[usage(long, global = true)]
-    pub ui: Option<UiModeArg>,
+    pub ui: Option<UIMode>,
     /// Override the login endpoint
     #[usage(long, global = true)]
     pub login: Option<String>,
@@ -147,250 +141,6 @@ impl From<Verbosity> for u8 {
     fn from(val: Verbosity) -> Self {
         let Verbosity { verbosity, v } = val;
         verbosity.unwrap_or(v)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ContinueModeArg {
-    #[default]
-    Never,
-    DependenciesSuccessful,
-    Always,
-}
-impl FromStr for ContinueModeArg {
-    type Err = String;
-    fn from_str(v: &str) -> Result<Self, String> {
-        match v {
-            "never" => Ok(Self::Never),
-            "dependencies-successful" => Ok(Self::DependenciesSuccessful),
-            "always" => Ok(Self::Always),
-            _ => Err(format!("invalid continue mode: {v}")),
-        }
-    }
-}
-impl From<ContinueModeArg> for ContinueMode {
-    fn from(v: ContinueModeArg) -> Self {
-        match v {
-            ContinueModeArg::Never => Self::Never,
-            ContinueModeArg::DependenciesSuccessful => Self::DependenciesSuccessful,
-            ContinueModeArg::Always => Self::Always,
-        }
-    }
-}
-impl fmt::Display for ContinueModeArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Never => "never",
-            Self::DependenciesSuccessful => "dependencies-successful",
-            Self::Always => "always",
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EnvModeArg {
-    Loose,
-    Strict,
-}
-impl FromStr for EnvModeArg {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "loose" => Ok(Self::Loose),
-            "strict" => Ok(Self::Strict),
-            _ => Err("expected one of: loose, strict".into()),
-        }
-    }
-}
-impl From<EnvModeArg> for EnvMode {
-    fn from(v: EnvModeArg) -> Self {
-        match v {
-            EnvModeArg::Loose => Self::Loose,
-            EnvModeArg::Strict => Self::Strict,
-        }
-    }
-}
-impl fmt::Display for EnvModeArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Loose => "loose",
-            Self::Strict => "strict",
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogOrderArg {
-    Auto,
-    Stream,
-    Grouped,
-}
-impl FromStr for LogOrderArg {
-    type Err = String;
-    fn from_str(v: &str) -> Result<Self, String> {
-        match v {
-            "auto" => Ok(Self::Auto),
-            "stream" => Ok(Self::Stream),
-            "grouped" => Ok(Self::Grouped),
-            _ => Err(format!("invalid log order: {v}")),
-        }
-    }
-}
-impl From<LogOrderArg> for LogOrder {
-    fn from(v: LogOrderArg) -> Self {
-        match v {
-            LogOrderArg::Auto => Self::Auto,
-            LogOrderArg::Stream => Self::Stream,
-            LogOrderArg::Grouped => Self::Grouped,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LogPrefixArg {
-    #[default]
-    Auto,
-    None,
-    Task,
-}
-impl FromStr for LogPrefixArg {
-    type Err = String;
-    fn from_str(v: &str) -> Result<Self, String> {
-        match v {
-            "auto" => Ok(Self::Auto),
-            "none" => Ok(Self::None),
-            "task" => Ok(Self::Task),
-            _ => Err(format!("invalid log prefix: {v}")),
-        }
-    }
-}
-impl From<LogPrefixArg> for LogPrefix {
-    fn from(v: LogPrefixArg) -> Self {
-        match v {
-            LogPrefixArg::Auto => Self::Auto,
-            LogPrefixArg::None => Self::None,
-            LogPrefixArg::Task => Self::Task,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OutputLogsModeArg {
-    Full,
-    None,
-    HashOnly,
-    NewOnly,
-    ErrorsOnly,
-}
-impl FromStr for OutputLogsModeArg {
-    type Err = String;
-    fn from_str(v: &str) -> Result<Self, String> {
-        match v {
-            "full" => Ok(Self::Full),
-            "none" => Ok(Self::None),
-            "hash-only" => Ok(Self::HashOnly),
-            "new-only" => Ok(Self::NewOnly),
-            "errors-only" => Ok(Self::ErrorsOnly),
-            _ => Err(format!("invalid output logs mode: {v}")),
-        }
-    }
-}
-impl From<OutputLogsModeArg> for OutputLogsMode {
-    fn from(v: OutputLogsModeArg) -> Self {
-        match v {
-            OutputLogsModeArg::Full => Self::Full,
-            OutputLogsModeArg::None => Self::None,
-            OutputLogsModeArg::HashOnly => Self::HashOnly,
-            OutputLogsModeArg::NewOnly => Self::NewOnly,
-            OutputLogsModeArg::ErrorsOnly => Self::ErrorsOnly,
-        }
-    }
-}
-
-impl fmt::Display for LogOrderArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Auto => "auto",
-            Self::Stream => "stream",
-            Self::Grouped => "grouped",
-        })
-    }
-}
-impl fmt::Display for LogPrefixArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Auto => "auto",
-            Self::None => "none",
-            Self::Task => "task",
-        })
-    }
-}
-impl fmt::Display for OutputLogsModeArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Full => "full",
-            Self::None => "none",
-            Self::HashOnly => "hash-only",
-            Self::NewOnly => "new-only",
-            Self::ErrorsOnly => "errors-only",
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiModeArg {
-    Tui,
-    Stream,
-}
-impl FromStr for UiModeArg {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "tui" => Ok(Self::Tui),
-            "stream" => Ok(Self::Stream),
-            _ => Err(format!("invalid UI mode: {value}")),
-        }
-    }
-}
-impl From<UiModeArg> for UIMode {
-    fn from(value: UiModeArg) -> Self {
-        match value {
-            UiModeArg::Tui => Self::Tui,
-            UiModeArg::Stream => Self::Stream,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DryRunModeArg {
-    Text,
-    Json,
-}
-impl FromStr for DryRunModeArg {
-    type Err = String;
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "text" => Ok(Self::Text),
-            "json" => Ok(Self::Json),
-            _ => Err(format!("invalid dry-run mode: {value}")),
-        }
-    }
-}
-impl From<DryRunModeArg> for DryRunMode {
-    fn from(value: DryRunModeArg) -> Self {
-        match value {
-            DryRunModeArg::Text => Self::Text,
-            DryRunModeArg::Json => Self::Json,
-        }
-    }
-}
-impl fmt::Display for DryRunModeArg {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Text => "text",
-            Self::Json => "json",
-        })
     }
 }
 
@@ -576,63 +326,90 @@ pub enum TelemetryCommand {
     Status,
 }
 
+/// A rejected command line.
+///
+/// Callers get the failure as a value instead of a message to match on, and
+/// [`Args::new`] is the one place that prints it and exits.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub(crate) enum ParseError {
+    /// The usage grammar rejected the arguments; already rendered.
+    #[error("{0}")]
+    Usage(String),
+    /// A boolean switch was given a value.
+    #[error("error: unexpected value for switch '{switch}'")]
+    UnexpectedSwitchValue { switch: String },
+    /// `--verbose` is only accepted by `turbo setup`.
+    #[error(
+        "error: The --verbose flag is not supported. Please use --verbosity instead.\n if you are \
+         trying to pass `--verbose` as a value, use `-- --verbose`."
+    )]
+    VerboseOutsideSetup,
+    /// `turbo exec` needs a program after `--`.
+    #[error(
+        "error: `turbo exec` requires a command after `--`, for example `turbo exec -- node \
+         --version`"
+    )]
+    ExecRequiresCommand,
+    /// Configuration flags before `config` did not parse as run options.
+    #[error("error: expected config options to parse as run options")]
+    ConfigOptionsWithoutRun,
+    /// A scalar flag was given more than once.
+    #[error("error: the argument '{flag}' cannot be used multiple times")]
+    DuplicateFlag { flag: String },
+}
+
 #[derive(Debug, Error, Diagnostic)]
 #[error("the argument '{flag}' cannot be used multiple times")]
-struct DuplicateArgument {
+pub(super) struct DuplicateArgument {
     flag: String,
     #[source_code]
-    args: String,
+    snippet: String,
     #[label("first flag declared here")]
     first: SourceSpan,
     #[label("but second flag declared here")]
     second: SourceSpan,
 }
 
-fn duplicate_argument(os_args: &[OsString], error_text: &str) -> Option<DuplicateArgument> {
-    let prefix = "error: the argument '";
-    let suffix = "' cannot be used multiple times";
-    let flag = error_text.strip_prefix(prefix)?.strip_suffix(suffix)?;
-    let mut args = String::new();
+pub(super) fn duplicate_argument(os_args: &[OsString], flag: &str) -> Option<DuplicateArgument> {
+    let mut snippet = String::new();
     let mut spans = Vec::new();
 
-    for arg in os_args.iter().skip(1) {
-        if !args.is_empty() {
-            args.push(' ');
-        }
-        let start = args.len();
+    // The rendered snippet holds the duplicated flag names and nothing else.
+    // This error gets pasted into shared logs, so a `--token` or header value,
+    // or anything after `--`, must not appear in it.
+    for arg in os_args.iter().skip(1).take_while(|arg| *arg != "--") {
         let arg = arg.to_string_lossy();
-        args.push_str(&arg);
-        if arg == flag
+        let is_flag = arg == flag
             || arg
                 .strip_prefix(flag)
-                .is_some_and(|rest| rest.starts_with('='))
-        {
-            spans.push((start, arg.len()).into());
+                .is_some_and(|rest| rest.starts_with('='));
+        if !is_flag {
+            continue;
         }
+        if !snippet.is_empty() {
+            snippet.push(' ');
+        }
+        let start = snippet.len();
+        snippet.push_str(flag);
+        spans.push((start, flag.len()).into());
     }
 
     Some(DuplicateArgument {
         flag: flag.into(),
-        args,
+        snippet,
         first: *spans.first()?,
         second: *spans.get(1)?,
     })
 }
 
 fn print_help(help: &str) {
-    let result = io::stdout().write_all(unwrap_flag_help(help).as_bytes());
-    if let Err(error) = result
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
+    if let Err(error) = turborepo_stdio::stdout().write_all(unwrap_flag_help(help).as_bytes()) {
         error!("failed to print help: {error}");
     }
 }
 
 fn eprint_help(help: &str) {
-    let result = io::stderr().write_all(unwrap_flag_help(help).as_bytes());
-    if let Err(error) = result
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
+    if let Err(error) = turborepo_stdio::stderr().write_all(unwrap_flag_help(help).as_bytes()) {
         error!("failed to print help: {error}");
     }
 }
@@ -662,30 +439,70 @@ pub(super) fn unwrap_flag_help(help: &str) -> String {
     output
 }
 
-impl Args {
-    /// Route setup before validating its tail or inferring a repository.
-    pub(crate) fn is_setup_command(words: &[OsString]) -> bool {
-        Self::selects_command(words, "setup")
-    }
+/// A parse outcome that leaves the process instead of running a command.
+enum ParseExit {
+    Help {
+        text: String,
+        stderr: bool,
+        code: i32,
+    },
+    Version,
+    Error(ParseError),
+}
 
-    /// The shell hook always runs in the invoking (global) binary.
-    pub(crate) fn is_hook_command(words: &[OsString]) -> bool {
-        Self::selects_command(words, "hook")
-    }
-
-    /// The command grammar, not a word scan, consumes global values and
-    /// distinguishes commands from task names and `--` tails.
-    fn selects_command(words: &[OsString], name: &str) -> bool {
-        let argv: Vec<_> = words.iter().skip(1).map(OsString::as_os_str).collect();
-        let mut parser = usage::Parser::new(Self::command(), &argv);
-        while let Some(Ok(event)) = parser.next_event() {
-            if let usage::Event::Command(command) = event {
-                return command.name == name;
+impl ParseExit {
+    /// The parser's only process exit. Prints the outcome and ends the process.
+    fn print_and_exit(self, os_args: &[OsString]) -> ! {
+        let code = match self {
+            Self::Help { text, stderr, code } => {
+                if stderr {
+                    eprint_help(&text);
+                } else {
+                    print_help(&text);
+                }
+                code
             }
-        }
-        false
+            Self::Version => {
+                // We have to override the --version flag because we use
+                // `get_version` instead of a hard-coded version or the crate
+                // version.
+                turborepo_stdio::stdoutln!("{}", get_version());
+                0
+            }
+            Self::Error(error) => {
+                match &error {
+                    ParseError::DuplicateFlag { flag } => {
+                        if let Some(duplicate) = duplicate_argument(os_args, flag) {
+                            turborepo_stdio::stderrln!("{:?}", Report::new(duplicate));
+                        } else {
+                            log_parse_error(&error);
+                        }
+                    }
+                    _ => log_parse_error(&error),
+                }
+                1
+            }
+        };
+        exit_with_heap_profile(code)
     }
+}
 
+fn log_parse_error(error: &ParseError) {
+    let message = error.to_string();
+    error!("{}", message.strip_prefix("error: ").unwrap_or(&message));
+}
+
+/// The words the grammar reads, and what the rewrites in front of it found.
+pub(crate) struct NormalizedWords {
+    /// Whether the legacy `--single-package` flag asked for single-package
+    /// mode, which is stripped from the words and set on the parsed command.
+    pub(crate) is_single_package: bool,
+    /// Whether the line asks for the configuration the run would use.
+    pub(crate) trailing_config: bool,
+    pub(crate) words: Vec<OsString>,
+}
+
+impl Args {
     /// With the `turbo trace` gate off, `turbo trace ...` is what it was before
     /// the command existed: `turbo run trace ...`, a task named trace. Run
     /// flags may come first (`turbo --filter web trace`, `turbo --no-daemon
@@ -735,51 +552,47 @@ impl Args {
     #[tracing::instrument(skip_all)]
     pub fn new(os_args: Vec<OsString>) -> Self {
         let os_args = Self::trace_is_a_task_without_the_gate(os_args);
-        if os_args.len() == 1 {
+        let outcome: Result<Args, ParseExit> = if os_args.len() == 1 {
             let help_args = [OsString::from("--help")];
-            if let usage::embedded::Outcome::Exit(exit) = Args::embedded_outcome(&help_args) {
+            match Args::embedded_outcome(&help_args) {
                 // `arg_required_else_help` prints help to stderr (clap parity).
-                eprint_help(&exit.text);
+                usage::embedded::Outcome::Exit(exit) => Err(ParseExit::Help {
+                    text: exit.text,
+                    stderr: true,
+                    code: 1,
+                }),
+                _ => unreachable!("--help must produce an exit outcome"),
             }
-            exit_with_heap_profile(1);
-        }
-
-        let help_requested = os_args
-            .iter()
-            .take_while(|arg| *arg != "--")
-            .any(|arg| matches!(arg.to_str(), Some("-h" | "--help")));
-        if help_requested {
-            let (_, words) = Self::remove_single_package(os_args);
-            let mut words: Vec<_> = words.collect();
-            Self::normalize_leading_run_flags(&mut words);
-            let help_args: Vec<_> = words.into_iter().skip(1).collect();
-            if let usage::embedded::Outcome::Exit(exit) = Args::embedded_outcome(&help_args) {
-                print_help(&exit.text);
-                exit_with_heap_profile(exit.code);
-            }
-            unreachable!("a help flag must produce an exit outcome");
-        }
-
-        let parsed_args = match Args::parse_args(os_args.clone()) {
-            Ok(args) => args,
-            Err(error_text) => {
-                if let Some(error) = duplicate_argument(&os_args, &error_text) {
-                    eprintln!("{:?}", Report::new(error));
-                } else {
-                    error!(
-                        "{}",
-                        error_text.strip_prefix("error: ").unwrap_or(&error_text)
-                    );
+        } else {
+            let help_requested = os_args
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| matches!(arg.to_str(), Some("-h" | "--help")));
+            if help_requested {
+                let (_, words) = Self::remove_single_package(os_args.clone());
+                let mut words: Vec<_> = words.collect();
+                Self::normalize_leading_run_flags(&mut words);
+                let help_args: Vec<_> = words.into_iter().skip(1).collect();
+                match Args::embedded_outcome(&help_args) {
+                    usage::embedded::Outcome::Exit(exit) => Err(ParseExit::Help {
+                        text: exit.text,
+                        stderr: false,
+                        code: exit.code,
+                    }),
+                    _ => unreachable!("a help flag must produce an exit outcome"),
                 }
-                exit_with_heap_profile(1);
+            } else {
+                match Args::parse_args(os_args.clone()) {
+                    Ok(args) if args.version => Err(ParseExit::Version),
+                    Ok(args) => Ok(args),
+                    Err(error) => Err(ParseExit::Error(error)),
+                }
             }
         };
-        // We have to override the --version flag because we use `get_version`
-        // instead of a hard-coded version or the crate version
-        if parsed_args.version {
-            println!("{}", get_version());
-            exit_with_heap_profile(0);
-        }
+        let parsed_args = match outcome {
+            Ok(args) => args,
+            Err(exit) => exit.print_and_exit(&os_args),
+        };
 
         if let Some(run_args) = parsed_args.run_args() {
             if run_args.no_cache {
@@ -851,30 +664,37 @@ impl Args {
         parsed_args
     }
 
-    pub(crate) fn parse_args(os_args: Vec<OsString>) -> Result<Self, String> {
+    /// The words the strict parse reads, after every rewrite it decides before
+    /// the grammar sees them.
+    ///
+    /// Three of them: the legacy `--single-package` flag is stripped, a
+    /// trailing `config` question is set aside as `__turbo_config_options`,
+    /// and the default command is inserted for a run flag in front of it.
+    /// `Args::new` and the start-up scan both read this, so neither can
+    /// read a line the other does not. The trace gate's rewrite stays with
+    /// those two, because it is a decision about which command was typed
+    /// rather than a rewrite of the words.
+    pub(crate) fn normalized_words(os_args: Vec<OsString>) -> NormalizedWords {
         let (is_single_package, single_package_free) = Self::remove_single_package(os_args);
         let mut words: Vec<OsString> = single_package_free.collect();
-        let is_exec = Self::selects_command(&words, "exec");
-        let config_flags = [
-            "--cache",
-            "--cache-dir",
-            "--concurrency",
-            "--daemon",
-            "--env-mode",
-            "--force",
-            "--log-order",
-            "--no-daemon",
-            "--remote-cache-read-only",
-            "--remote-only",
-            "--summarize",
-        ];
-        let trailing_config = !is_exec
+        let command = Invocation::named_command(&words);
+        // `turbo --concurrency=5 config` asks for the configuration the run
+        // would use. The word `config` is set aside before the parse so a flag
+        // that reads a value cannot take it, and a flag that only selects tasks
+        // leaves the line a run of a task named `config`. A line whose only word
+        // is the program name has nothing to ask, and a program can be named
+        // `config`.
+        let flags = words
+            .get(1..words.len().saturating_sub(1))
+            .unwrap_or_default();
+        let trailing_config = command != Some("exec")
             && words.last().is_some_and(|word| word == "config")
-            && !Self::is_setup_command(&words)
-            && words[1..words.len() - 1].iter().any(|word| {
+            && command != Some("setup")
+            && flags.iter().any(|word| {
                 word.to_str().is_some_and(|word| {
                     let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
-                    config_flags.contains(&flag)
+                    flag.strip_prefix("--")
+                        .is_some_and(|flag| configuration::CONFIGURATION_FLAGS.contains(&flag))
                 })
             });
         if trailing_config {
@@ -882,52 +702,48 @@ impl Args {
             words.insert(1, OsString::from("__turbo_config_options"));
         }
         Self::normalize_leading_run_flags(&mut words);
+        NormalizedWords {
+            is_single_package,
+            trailing_config,
+            words,
+        }
+    }
+
+    pub(crate) fn parse_args(os_args: Vec<OsString>) -> Result<Self, ParseError> {
+        let NormalizedWords {
+            is_single_package,
+            trailing_config,
+            words,
+        } = Self::normalized_words(os_args);
         Self::reject_duplicate_scalar_flags(&words)?;
-        // Arguments after `turbo exec --` belong to the program, even when
-        // they look like turbo switches.
+        // Arguments after `--` belong to the tasks, or to the program under
+        // `turbo exec`, even when they look like turbo switches.
         let turbo_words = words
             .iter()
-            .position(|word| is_exec && word == "--")
+            .position(|word| word == "--")
             .unwrap_or(words.len());
+        let switches = flag_names::switches(flag_names::root());
         for word in &words[..turbo_words] {
-            if matches!(
-                word.to_str(),
-                Some(
-                    "--preflight=true"
-                        | "--preflight=false"
-                        | "--color=true"
-                        | "--color=false"
-                        | "--no-color=true"
-                        | "--no-color=false"
-                )
-            ) {
-                return Err(format!(
-                    "error: unexpected value for switch '{}'",
-                    word.to_string_lossy()
-                ));
+            if let Some(switch) = flag_names::switch_with_value(&switches, word) {
+                return Err(ParseError::UnexpectedSwitchValue {
+                    switch: format!("--{switch}"),
+                });
             }
         }
         Self::reject_verbose_outside_setup(&words)?;
         let refs: Vec<&std::ffi::OsStr> = words.iter().map(OsString::as_os_str).collect();
         let mut args = Args::try_parse_from(&refs)
-            .map_err(|error| Args::render_failure(&refs[1..], &error))?;
+            .map_err(|error| ParseError::Usage(Args::render_failure(&refs[1..], &error)))?;
         if matches!(args.command, Some(Command::Setup { .. })) {
-            for word in &words {
-                if let Some((flag, _)) = word.to_str().and_then(|word| word.split_once('='))
-                    && [
-                        "--plan",
-                        "--check",
-                        "--force",
-                        "--frozen",
-                        "--no-frozen",
-                        "--offline",
-                        "--tools-only",
-                        "--no-lock",
-                        "--update-lock",
-                    ]
-                    .contains(&flag)
-                {
-                    return Err(format!("error: unexpected value for switch '{flag}'"));
+            // A setup control is a switch of its own command, not a global. The
+            // line above answers the global ones, which `turbo setup` also takes.
+            let setup_switches =
+                flag_names::switches(<SetupArgs as usage::spec::CommandArgs>::META);
+            for word in &words[..turbo_words] {
+                if let Some(switch) = flag_names::switch_with_value(&setup_switches, word) {
+                    return Err(ParseError::UnexpectedSwitchValue {
+                        switch: format!("--{switch}"),
+                    });
                 }
             }
         }
@@ -937,11 +753,7 @@ impl Args {
         }) = &args.command
             && command.first().is_none_or(|program| program.is_empty())
         {
-            return Err(
-                "error: `turbo exec` requires a command after `--`, for example `turbo exec -- \
-                 node --version`"
-                    .to_string(),
-            );
+            return Err(ParseError::ExecRequiresCommand);
         }
         if trailing_config {
             let Some(Command::Run {
@@ -949,7 +761,7 @@ impl Args {
                 run_args,
             }) = args.command.take()
             else {
-                return Err("error: expected config options to parse as run options".to_string());
+                return Err(ParseError::ConfigOptionsWithoutRun);
             };
             execution_args.tasks.clear();
             args.command = Some(Command::Config);
@@ -978,10 +790,6 @@ impl Args {
             execution_args.single_package = is_single_package;
         }
 
-        if env::var("TEST_RUN").is_ok() {
-            args.test_run = true;
-        }
-
         Ok(args)
     }
 
@@ -990,7 +798,7 @@ impl Args {
     /// accepting them before explicit subcommands. Let the parser consume
     /// flag values and short bundles rather than guessing which word is the
     /// task name.
-    fn normalize_leading_run_flags(words: &mut Vec<OsString>) {
+    pub(crate) fn normalize_leading_run_flags(words: &mut Vec<OsString>) {
         let root = Self::command();
         let Some(run) = root.default_subcommand else {
             return;
@@ -1024,47 +832,40 @@ impl Args {
         }
     }
 
-    fn reject_verbose_outside_setup(words: &[OsString]) -> Result<(), String> {
+    fn reject_verbose_outside_setup(words: &[OsString]) -> Result<(), ParseError> {
         let before_tail = words
             .iter()
             .position(|word| word == "--")
             .unwrap_or(words.len());
         if words[..before_tail].iter().any(|word| word == "--verbose")
-            && !Self::is_setup_command(words)
+            && !Invocation::scan(words).is_command("setup")
         {
-            return Err(
-                "error: The --verbose flag is not supported. Please use --verbosity instead.\n if \
-                 you are trying to pass `--verbose` as a value, use `-- --verbose`."
-                    .into(),
-            );
+            return Err(ParseError::VerboseOutsideSetup);
         }
         Ok(())
     }
 
-    fn reject_duplicate_scalar_flags(words: &[OsString]) -> Result<(), String> {
+    fn reject_duplicate_scalar_flags(words: &[OsString]) -> Result<(), ParseError> {
         use std::collections::HashSet;
 
-        let repeatable = [
-            "--args",
-            "--experimental-otel-header",
-            "--experimental-otel-resource",
-            "--filter",
-            "--global-deps",
-            "--packages",
-            "--scope",
-            "--tasks",
-        ];
+        // A flag that collects values is meant to be given again, one value per
+        // occurrence, so the table that declares it is what says whether a
+        // repeat is a mistake.
+        let repeatable = flag_names::collecting();
         let mut seen = HashSet::new();
         for word in words.iter().skip(1).take_while(|word| *word != "--") {
             let Some(word) = word.to_str() else { continue };
             let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
-            if !flag.starts_with("--") || repeatable.contains(&flag) {
+            let Some(name) = flag.strip_prefix("--") else {
+                continue;
+            };
+            if repeatable.contains(name) {
                 continue;
             }
             if !seen.insert(flag) {
-                return Err(format!(
-                    "error: the argument '{flag}' cannot be used multiple times"
-                ));
+                return Err(ParseError::DuplicateFlag {
+                    flag: flag.to_string(),
+                });
             }
         }
         Ok(())
@@ -1109,12 +910,13 @@ impl Args {
         }
     }
 
-    /// Normalize command-specific arguments into parser-agnostic selectors.
+    /// Normalize command-specific arguments into one parser-agnostic
+    /// invocation.
     ///
     /// Call this after runtime CLI normalization has applied repository mode
     /// and package inference to the parsed arguments.
-    pub(crate) fn selectors(&self) -> (RunSelector, ExecutionSelector) {
-        let default_execution_selector = ExecutionSelector {
+    pub(crate) fn run_invocation(&self) -> RunInvocation {
+        let default_invocation = RunInvocation {
             single_package: self.single_package,
             ..Default::default()
         };
@@ -1123,48 +925,42 @@ impl Args {
             Some(Command::Run {
                 run_args,
                 execution_args,
-            }) => (run_args.into(), execution_args.into()),
-            Some(Command::Watch { execution_args, .. }) => {
-                (RunSelector::default(), execution_args.into())
+            }) => {
+                let mut invocation: RunInvocation = execution_args.into();
+                invocation.graph = run_args.graph.as_deref().map(ToOwned::to_owned);
+                invocation.parallel = run_args.parallel;
+                invocation.dry_run = run_args.dry_run;
+                invocation.no_cache = run_args.no_cache;
+                invocation.cache_workers = run_args.cache_workers;
+                invocation
             }
+            Some(Command::Watch { execution_args, .. }) => execution_args.into(),
             Some(Command::Ls {
                 affected, filter, ..
-            }) => (
-                RunSelector::default(),
-                ExecutionSelector {
-                    filter: filter.clone(),
-                    affected: *affected,
-                    ..Default::default()
-                },
-            ),
-            Some(Command::Boundaries { filter, .. }) => (
-                RunSelector::default(),
-                ExecutionSelector {
-                    filter: filter.clone(),
-                    ..Default::default()
-                },
-            ),
+            }) => RunInvocation {
+                filter: filter.clone(),
+                affected: *affected,
+                ..Default::default()
+            },
+            Some(Command::Boundaries { filter, .. }) => RunInvocation {
+                filter: filter.clone(),
+                ..Default::default()
+            },
             Some(Command::Trace {
                 command: Some(TraceCommand::Affected(affected)),
-            }) => (
-                RunSelector::default(),
-                ExecutionSelector {
-                    filter: affected.filter.clone(),
-                    ..default_execution_selector
-                },
-            ),
+            }) => RunInvocation {
+                filter: affected.filter.clone(),
+                ..default_invocation
+            },
             Some(Command::Query {
                 subcommand: Some(QuerySubcommand::Ls(ls_args)),
                 ..
-            }) => (
-                RunSelector::default(),
-                ExecutionSelector {
-                    filter: ls_args.filter.clone(),
-                    affected: ls_args.affected,
-                    ..default_execution_selector
-                },
-            ),
-            _ => (RunSelector::default(), default_execution_selector),
+            }) => RunInvocation {
+                filter: ls_args.filter.clone(),
+                affected: ls_args.affected,
+                ..default_invocation
+            },
+            _ => default_invocation,
         }
     }
 
@@ -1197,7 +993,7 @@ impl Args {
         }
     }
 
-    pub(super) fn remove_single_package(
+    pub(crate) fn remove_single_package(
         args: Vec<OsString>,
     ) -> (bool, impl Iterator<Item = OsString>) {
         // We always pass --single-package in from the shim.
@@ -1235,14 +1031,14 @@ impl Args {
 /// Controls for repository provisioning, deliberately separate from task args.
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
 pub struct SetupArgs {
-    /// Report the proposed setup without writing or installing
+    /// Report setup without changing the repository or installing tools
     #[usage(long, conflicts = "check")]
     pub plan: bool,
     /// Re-hash installed tools without writing, resolving, or downloading.
     /// Lists dependency steps but does not check them
     #[usage(long, conflicts("force", "update_lock", "no_lock"))]
     pub check: bool,
-    /// Reinstall selected versions without refreshing resolution
+    /// Re-verify locked tools and reinstall missing or damaged trees
     #[usage(long)]
     pub force: bool,
     /// Require an existing, current turbo.lock (the default in CI)
@@ -1460,9 +1256,12 @@ pub enum Command {
     /// Windows, setup skips the link when the user cannot create symbolic
     /// links. 'turbo exec --print-env' prints the same environment.
     ///
-    /// In CI, cache the directory that TURBO_TOOL_STORE names, keyed on
-    /// turbo.lock. Setup trusts the tools in a restored store. 'turbo setup
-    /// --check' re-hashes them.
+    /// In CI, cache only the tool store's trees directory, keyed on turbo.lock.
+    /// Use a trusted cache: each tree includes its own integrity seal. On
+    /// Windows, run 'turbo setup --tools-only --plan --frozen' before restoring
+    /// trees so they inherit the store's private permissions. After restoring,
+    /// 'turbo setup --tools-only --force' re-hashes trees and rebuilds missing
+    /// environments and links.
     Setup {
         #[usage(flatten)]
         setup_args: SetupArgs,
@@ -1657,13 +1456,9 @@ pub enum TraceCommand {
     /// List the tests that the changes between two git refs, or the given
     /// files, can affect
     Affected(TraceAffectedArgs),
-    /// Show the chain of references from a test to a file
-    Why {
-        /// The test file
-        test: String,
-        /// The file the test may depend on
-        file: String,
-    },
+    /// Explain why a change selects a test: what changed, the code that
+    /// makes it matter and each step to the test
+    Why(TraceWhyArgs),
     /// Report the code the trace cannot analyze statically, and the
     /// assumptions it makes
     Lint {
@@ -1671,6 +1466,41 @@ pub enum TraceCommand {
         #[usage(long)]
         json: bool,
     },
+}
+
+#[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
+pub struct TraceWhyArgs {
+    /// The test file
+    pub test: Option<String>,
+    /// A file to take as the only change (default: the changes that
+    /// `turbo trace affected` reads)
+    pub file: Option<String>,
+    /// Base git ref for comparison, as for `turbo trace affected`
+    #[usage(long, conflicts = "changed")]
+    pub base: Option<String>,
+    /// Head git ref for comparison, as for `turbo trace affected`
+    #[usage(long, conflicts = "changed")]
+    pub head: Option<String>,
+    /// Use these files as the changes instead of reading them from git
+    #[usage(long, value_name = "FILE", num_args = 1..)]
+    pub changed: Vec<String>,
+    /// Only tests of these frameworks: jest, vitest, gotest, cargo-test or
+    /// all (default: all)
+    #[usage(long, value_name = "FRAMEWORK", num_args = 1..)]
+    pub tests: Vec<String>,
+    /// Make no assumptions: every uncertainty selects
+    #[usage(long)]
+    pub strict: bool,
+    /// Instead of one test, rank the code constructs that select the tests
+    /// of the change by the number of tests each selects
+    #[usage(long)]
+    pub summary: bool,
+    /// With --summary: list this many constructs (0: all)
+    #[usage(long, value_name = "N", default_value_t = 20, default = "20")]
+    pub top: usize,
+    /// Output the explanation as JSON
+    #[usage(long)]
+    pub json: bool,
 }
 
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
@@ -1691,8 +1521,8 @@ pub struct TraceAffectedArgs {
     /// A file that exists counts as modified, one that does not as deleted
     #[usage(long, value_name = "FILE", num_args = 1..)]
     pub changed: Vec<String>,
-    /// Only tests of these frameworks: jest, vitest, gotest, cargo-test or
-    /// all (default: all)
+    /// Only tests of these frameworks: jest, vitest, node-test, gotest,
+    /// cargo-test or all (default: all)
     #[usage(long, value_name = "FRAMEWORK", num_args = 1..)]
     pub tests: Vec<String>,
     /// Make no assumptions: every uncertainty selects
@@ -1700,11 +1530,15 @@ pub struct TraceAffectedArgs {
     pub strict: bool,
     /// Explain why each of these tests is or is not selected, instead of
     /// listing the selection
-    #[usage(long, value_name = "TEST", num_args = 1.., conflicts("json", "exit_code"))]
+    #[usage(long, value_name = "TEST", num_args = 1.., conflicts("json", "for_runners", "exit_code"))]
     pub explain: Vec<String>,
     /// Output the selection as JSON
     #[usage(long)]
     pub json: bool,
+    /// Output the selection as a JSON document for test runner plugins
+    /// (`TURBO_TRACE_SELECTION`)
+    #[usage(long, conflicts = "json")]
+    pub for_runners: bool,
     /// Exit with code 1 when a test is selected, 0 when none is, or 2 on
     /// errors. Useful for CI gating
     #[usage(long)]
@@ -1761,7 +1595,7 @@ pub struct ExecutionArgs {
     /// to continue running all tasks, even those whose dependencies have
     /// failed.
     #[usage(long = "continue", value_name = "CONTINUE", num_args = 0..=1, default = "never", default_missing = "always", require_equals = true)]
-    pub continue_execution: ContinueModeArg,
+    pub continue_execution: ContinueMode,
     /// Run turbo in single-package mode
     #[usage(long)]
     pub single_package: bool,
@@ -1776,7 +1610,7 @@ pub struct ExecutionArgs {
     /// Use "loose" to pass the entire existing environment.
     /// Use "strict" to use an allowlist specified in turbo.json.
     #[usage(long = "env-mode", num_args = 0..=1, default_missing = "strict")]
-    pub env_mode: Option<EnvModeArg>,
+    pub env_mode: Option<EnvMode>,
     /// Use the given selector to specify package(s) to act as
     /// entry points. The syntax mirrors pnpm's syntax, and
     /// additional documentation and examples can be found in
@@ -1795,13 +1629,13 @@ pub struct ExecutionArgs {
     /// only hashes for cached tasks. Use "none" to hide process
     /// output. (default full)
     #[usage(long)]
-    pub output_logs: Option<OutputLogsModeArg>,
+    pub output_logs: Option<OutputLogsMode>,
     /// Set type of task output order. Use "stream" to show
     /// output as soon as it is available. Use "grouped" to
     /// show output when a command has finished execution. Use "auto" to let
     /// turbo decide based on its own heuristics. (default auto)
     #[usage(long)]
-    pub log_order: Option<LogOrderArg>,
+    pub log_order: Option<LogOrder>,
     /// Output machine-readable NDJSON to stdout instead of human-readable
     /// text. Disables the TUI and forces stream mode.
     #[usage(long)]
@@ -1822,8 +1656,8 @@ pub struct ExecutionArgs {
     /// logs, so removing prefixes can make it difficult to associate logs
     /// with tasks. Use --log-order=grouped to prevent interleaving. (default
     /// auto)
-    #[usage(long, default_value_t = LogPrefixArg::Auto, default = "auto")]
-    pub log_prefix: LogPrefixArg,
+    #[usage(long, default_value_t = LogPrefix::Auto, default = "auto")]
+    pub log_prefix: LogPrefix,
     // NOTE: The following two are hidden because the generated help displays them incorrectly:
     // > Usage: turbo [OPTIONS] [TASKS]... [-- <FORWARDED_ARGS>...] [COMMAND]
     #[usage(hide = true)]
@@ -1832,16 +1666,16 @@ pub struct ExecutionArgs {
     pub pass_through_args: Vec<String>,
 }
 
-impl From<&ExecutionArgs> for ExecutionSelector {
+impl From<&ExecutionArgs> for RunInvocation {
     fn from(args: &ExecutionArgs) -> Self {
         Self {
-            output_logs: args.output_logs.map(Into::into),
-            log_prefix: args.log_prefix.into(),
+            output_logs: args.output_logs,
+            log_prefix: args.log_prefix,
             json: args.json,
             log_file: args.log_file.clone(),
             tasks: args.tasks.clone(),
             framework_inference: args.framework_inference,
-            continue_execution: args.continue_execution.into(),
+            continue_execution: args.continue_execution,
             pass_through_args: args.pass_through_args.clone(),
             only: args.only,
             single_package: args.single_package,
@@ -1849,6 +1683,7 @@ impl From<&ExecutionArgs> for ExecutionSelector {
             global_deps: args.global_deps.clone(),
             pkg_inference_root: args.pkg_inference_root.clone(),
             filter: args.filter.clone(),
+            ..Default::default()
         }
     }
 }
@@ -1883,7 +1718,7 @@ pub struct RunArgs {
     #[usage(long, default_value_t = DEFAULT_CACHE_WORKERS, default = "10")]
     pub cache_workers: u32,
     #[usage(alias = "dry", long = "dry-run", num_args = 0..=1, default_missing = "text")]
-    pub dry_run: Option<DryRunModeArg>,
+    pub dry_run: Option<DryRunMode>,
     /// Generate a graph of the task execution and output to a file when a
     /// filename is specified (.svg, .html, .mermaid, .dot). Outputs dot graph
     /// to stdout when no filename is provided.
@@ -1943,19 +1778,6 @@ impl Default for RunArgs {
     }
 }
 
-impl From<&RunArgs> for RunSelector {
-    fn from(args: &RunArgs) -> Self {
-        Self {
-            graph: args.graph.as_deref().map(ToOwned::to_owned),
-            parallel: args.parallel,
-            profile: args.profile.clone(),
-            dry_run: args.dry_run.map(Into::into),
-            no_cache: args.no_cache,
-            cache_workers: args.cache_workers,
-        }
-    }
-}
-
 impl RunArgs {
     pub fn remote_only(&self) -> Option<bool> {
         let remote_only = self.remote_only?;
@@ -1971,26 +1793,6 @@ impl RunArgs {
             (false, true) => Some(false),
             (false, false) => None,
             (true, true) => unreachable!(), // guaranteed by mutually exclusive `ArgGroup`
-        }
-    }
-
-    pub fn profile_file_and_include_args(&self) -> Option<(String, bool)> {
-        let resolve = |file: &str| -> String {
-            if file.is_empty() {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |duration| duration.as_millis());
-                format!("profile.{now}")
-            } else {
-                file.to_string()
-            }
-        };
-
-        match (self.profile.as_deref(), self.anon_profile.as_deref()) {
-            (Some(file), None) => Some((resolve(file), true)),
-            (None, Some(file)) => Some((resolve(file), false)),
-            (Some(_), Some(_)) => unreachable!(),
-            (None, None) => None,
         }
     }
 

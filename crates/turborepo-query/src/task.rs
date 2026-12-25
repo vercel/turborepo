@@ -1,8 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use async_graphql::{Any, Enum, InputObject, Json, Object, SimpleObject, Value};
-use turborepo_errors::Spanned;
-use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskDefinitionExt};
+use turborepo_types::TaskCommandOverride;
 
 use crate::{Array, Error, QueryRun, QueryTaskHash, QueryTaskId, package::Package};
 
@@ -17,6 +16,8 @@ pub struct Environment {
 pub(crate) enum TaskFields {
     Name,
     FullName,
+    /// The resolved command, or null for a task without one.
+    Command,
     /// Matches a label on either the resolved task or its package.
     Tag,
     /// Compares resolved experimentalCI JSON: a boolean, an object, or null
@@ -55,6 +56,10 @@ impl TaskPredicate {
         match (&pair.field, pair.value()) {
             (TaskFields::Name, Value::String(name)) => &task.name == name,
             (TaskFields::FullName, Value::String(name)) => task.task_id().full_name() == *name,
+            (TaskFields::Command, Value::Null) => task.resolved_command().is_none(),
+            (TaskFields::Command, Value::String(command)) => {
+                task.resolved_command().as_ref() == Some(command)
+            }
             (TaskFields::ExperimentalCi, value) => {
                 let Ok(value) = value.clone().into_json() else {
                     return false;
@@ -106,18 +111,17 @@ impl TaskPredicate {
 pub struct RepositoryTask {
     pub name: String,
     pub package: Package,
-    pub script: Option<Spanned<String>>,
+    pub(crate) path_ids: Option<Arc<HashSet<QueryTaskId>>>,
 }
 
 impl RepositoryTask {
     pub fn new(task_id: &QueryTaskId, run: &Arc<dyn QueryRun>) -> Result<Self, Error> {
         let package = Package::for_task(run.clone(), task_id.package.clone().into())?;
-        let script = package.get_tasks().get(&task_id.task).cloned();
 
         Ok(RepositoryTask {
             name: task_id.task.clone(),
             package,
-            script,
+            path_ids: None,
         })
     }
 
@@ -138,7 +142,7 @@ impl RepositoryTask {
             .transpose()
     }
 
-    fn task_id(&self) -> QueryTaskId {
+    pub(crate) fn task_id(&self) -> QueryTaskId {
         QueryTaskId::new(self.package.get_name().to_string(), self.name.clone())
     }
 
@@ -163,7 +167,7 @@ impl RepositoryTask {
             None => self
                 .package
                 .run()
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .package_task_context(self.package.get_name())
                 .is_some_and(|context| context.native_tasks().defines(&self.name)),
@@ -182,7 +186,7 @@ impl RepositoryTask {
             None => self
                 .package
                 .run()
-                .repo_context()
+                .workspace()
                 .pkg_dep_graph()
                 .package_task_context(self.package.get_name())
                 .and_then(|context| context.native_tasks().get(&self.name))
@@ -249,7 +253,9 @@ impl RepositoryTask {
     }
 
     async fn script(&self) -> Option<String> {
-        self.script.as_ref().map(|script| script.value.to_string())
+        self.package
+            .get_script(&self.name)
+            .map(|script| script.value.to_string())
     }
 
     /// The command Turbo will execute for this task, including implicit native
@@ -268,20 +274,10 @@ impl RepositoryTask {
         }
 
         let package_context = run
-            .repo_context()
+            .workspace()
             .pkg_dep_graph()
             .package_task_context(self.package.get_name())?;
-        let relative_log_file = TaskDefinition::workspace_relative_log_file(
-            &self.name,
-            package_context.log_namespace(),
-        );
-        Some(
-            package_context
-                .directory()
-                .to_owned()
-                .join(&relative_log_file)
-                .to_string(),
-        )
+        Some(package_context.task_log(&self.name).disk_path().to_string())
     }
 
     /// The hash this task contributes to cache lookups, matching the hash
@@ -335,11 +331,19 @@ impl RepositoryTask {
         filter: Option<TaskPredicate>,
     ) -> Result<Array<RepositoryTask>, Error> {
         let task_id = self.task_id();
-        self.collect_and_sort(
+        let dependencies = self.package.run().task_dependencies(&task_id);
+        let Some(ids) = &self.path_ids else {
+            return self.collect_and_sort(&task_id, dependencies, filter);
+        };
+        let mut tasks = self.collect_and_sort(
             &task_id,
-            self.package.run().task_dependencies(&task_id),
+            dependencies.into_iter().filter(|id| ids.contains(id)),
             filter,
-        )
+        )?;
+        for task in tasks.iter_mut() {
+            task.path_ids = Some(Arc::clone(ids));
+        }
+        Ok(tasks)
     }
 
     async fn indirect_dependents(

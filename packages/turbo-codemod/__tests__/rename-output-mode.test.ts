@@ -1,12 +1,24 @@
+import path from "node:path";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { type Schema } from "@turbo/types";
 import { describe, it, expect } from "@jest/globals";
-import { transformer } from "../src/transforms/rename-output-mode";
+import renameOutputMode, {
+  transformer
+} from "../src/transforms/rename-output-mode";
 
 describe("rename-output-mode", () => {
   const { useFixture } = setupTestFixtures({
     directory: __dirname,
     test: "rename-output-mode"
+  });
+
+  it("exports the transform metadata and function", () => {
+    expect(renameOutputMode.name).toBe("rename-output-mode");
+    expect(renameOutputMode.description).toBe(
+      'Rename the "outputMode" key to "outputLogs" in `turbo.json`'
+    );
+    expect(renameOutputMode.introducedIn).toBe("2.0.0-canary.0");
+    expect(renameOutputMode.transformer).toBe(transformer);
   });
 
   it("migrates turbo.json outputs - basic", () => {
@@ -110,7 +122,7 @@ describe("rename-output-mode", () => {
         "apps/web/turbo.json": {
           "action": "modified",
           "additions": 1,
-          "deletions": 0,
+          "deletions": 1,
         },
         "packages/ui/turbo.json": {
           "action": "modified",
@@ -124,6 +136,224 @@ describe("rename-output-mode", () => {
         },
       }
     `);
+  });
+
+  it("preserves comments, formatting, key order and CRLF across root and workspace configs", () => {
+    const { root, read, write } = useFixture({
+      fixture: "with-comments"
+    });
+    const rootPackageJson = read("package.json");
+    const webPackageJson = read("apps/web/package.json");
+    const uiPackageJson = read("packages/ui/package.json");
+    const uiBefore = [
+      "{",
+      "  /* Workspace ui comment */",
+      '  "extends": ["//"],',
+      '  "pipeline": {',
+      '    "test": {',
+      '      "outputMode": "new-only"',
+      "    }",
+      "  }",
+      "}",
+      ""
+    ].join("\r\n");
+    write("packages/ui/turbo.json", uiBefore);
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(result.changes["turbo.jsonc"]).toEqual({
+      action: "modified",
+      additions: 2,
+      deletions: 2
+    });
+    expect(result.changes[path.join("apps", "web", "turbo.jsonc")]).toEqual({
+      action: "modified",
+      additions: 1,
+      deletions: 1
+    });
+    expect(result.changes[path.join("packages", "ui", "turbo.json")]).toEqual({
+      action: "modified",
+      additions: 1,
+      deletions: 1
+    });
+
+    expect(read("turbo.jsonc")).toBe(
+      [
+        "{",
+        "  // Root schema comment",
+        '  "$schema": "https://turborepo.dev/schema.json",',
+        '  "pipeline": {',
+        '    "build": {',
+        "      // Task output mode comment",
+        '      "outputLogs": "hash-only", // build output mode',
+        '      "outputs": ["dist/**"]',
+        "    },",
+        '    "lint": {',
+        '      "outputLogs": "errors-only"',
+        "    },",
+        '    "dev": {}',
+        "  },",
+        '  "ui": "tui"',
+        "}",
+        ""
+      ].join("\n")
+    );
+
+    expect(read("apps/web/turbo.jsonc")).toBe(
+      [
+        "{",
+        "  // Workspace web comment",
+        '  "extends": ["//"],',
+        '  "pipeline": {',
+        '    "dev": {',
+        "      /* Old output mode key */",
+        '      "outputLogs": "none"',
+        "    }",
+        "  }",
+        "}",
+        ""
+      ].join("\n")
+    );
+
+    expect(read("packages/ui/turbo.json")).toBe(
+      [
+        "{",
+        "  /* Workspace ui comment */",
+        '  "extends": ["//"],',
+        '  "pipeline": {',
+        '    "test": {',
+        '      "outputLogs": "new-only"',
+        "    }",
+        "  }",
+        "}",
+        ""
+      ].join("\r\n")
+    );
+
+    expect(read("package.json")).toBe(rootPackageJson);
+    expect(read("apps/web/package.json")).toBe(webPackageJson);
+    expect(read("packages/ui/package.json")).toBe(uiPackageJson);
+  });
+
+  it("supports dry runs without modifying files", () => {
+    const { root, read } = useFixture({
+      fixture: "with-comments"
+    });
+    const rootBefore = read("turbo.jsonc");
+    const webBefore = read("apps/web/turbo.jsonc");
+    const uiBefore = read("packages/ui/turbo.json");
+    const packageJsonBefore = read("package.json");
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: true, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(result.changes["turbo.jsonc"].action).toBe("skipped");
+    expect(result.changes["turbo.jsonc"].additions).toBeGreaterThan(0);
+    expect(result.changes["turbo.jsonc"].deletions).toBeGreaterThan(0);
+    expect(result.changes[path.join("apps", "web", "turbo.jsonc")].action).toBe(
+      "skipped"
+    );
+    expect(
+      result.changes[path.join("apps", "web", "turbo.jsonc")].additions
+    ).toBeGreaterThan(0);
+    expect(
+      result.changes[path.join("packages", "ui", "turbo.json")].action
+    ).toBe("skipped");
+    expect(
+      result.changes[path.join("packages", "ui", "turbo.json")].additions
+    ).toBeGreaterThan(0);
+
+    expect(read("turbo.jsonc")).toBe(rootBefore);
+    expect(read("apps/web/turbo.jsonc")).toBe(webBefore);
+    expect(read("packages/ui/turbo.json")).toBe(uiBefore);
+    expect(read("package.json")).toBe(packageJsonBefore);
+  });
+
+  it("is idempotent on repeat application and keeps comments", () => {
+    const { root, read } = useFixture({
+      fixture: "with-comments"
+    });
+
+    const firstResult = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+    expect(firstResult.fatalError).toBeUndefined();
+
+    const rootAfterFirst = read("turbo.jsonc");
+    const webAfterFirst = read("apps/web/turbo.jsonc");
+    const uiAfterFirst = read("packages/ui/turbo.json");
+
+    const secondResult = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(secondResult.fatalError).toBeUndefined();
+    expect(secondResult.changes).toEqual({
+      "turbo.jsonc": { action: "unchanged", additions: 0, deletions: 0 },
+      [path.join("apps", "web", "turbo.jsonc")]: {
+        action: "unchanged",
+        additions: 0,
+        deletions: 0
+      },
+      [path.join("packages", "ui", "turbo.json")]: {
+        action: "unchanged",
+        additions: 0,
+        deletions: 0
+      }
+    });
+    expect(read("turbo.jsonc")).toBe(rootAfterFirst);
+    expect(read("apps/web/turbo.jsonc")).toBe(webAfterFirst);
+    expect(read("packages/ui/turbo.json")).toBe(uiAfterFirst);
+    expect(rootAfterFirst).toContain("// Root schema comment");
+    expect(webAfterFirst).toContain("// Workspace web comment");
+    expect(uiAfterFirst).toContain("/* Workspace ui comment */");
+  });
+
+  it("leaves a config untouched when a task already has outputLogs", () => {
+    const { root, read, write } = useFixture({
+      fixture: "old-output-mode"
+    });
+    const before = [
+      "{",
+      "  // Keep the conflicting keys untouched",
+      '  "$schema": "https://turborepo.dev/schema.json",',
+      '  "pipeline": {',
+      '    "build": {',
+      '      "outputMode": "hash-only",',
+      '      "outputLogs": "full"',
+      "    },",
+      '    "lint": {',
+      '      "outputMode": "errors-only"',
+      "    }",
+      "  }",
+      "}",
+      ""
+    ].join("\n");
+    write("turbo.json", before);
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError).toBeUndefined();
+    expect(result.changes).toEqual({
+      "turbo.json": {
+        action: "unchanged",
+        additions: 0,
+        deletions: 0
+      }
+    });
+    expect(read("turbo.json")).toBe(before);
   });
 
   it("migrates turbo.json outputs - dry", () => {
@@ -403,5 +633,47 @@ describe("rename-output-mode", () => {
     expect(result.fatalError?.message).toContain(
       "Found both turbo.json and turbo.jsonc"
     );
+  });
+
+  it("aborts without writing any file when the root config cannot be parsed", () => {
+    const { root, read, write } = useFixture({
+      fixture: "with-comments"
+    });
+    const invalid = '{ "pipeline": [ }';
+    write("turbo.jsonc", invalid);
+    const webBefore = read("apps/web/turbo.jsonc");
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError?.message).toContain(
+      "Could not read turbo.jsonc: "
+    );
+    expect(result.changes).toEqual({});
+    expect(read("turbo.jsonc")).toBe(invalid);
+    expect(read("apps/web/turbo.jsonc")).toBe(webBefore);
+  });
+
+  it("aborts without writing any file when a workspace config cannot be parsed", () => {
+    const { root, read, write } = useFixture({
+      fixture: "with-comments"
+    });
+    const rootBefore = read("turbo.jsonc");
+    const invalid = '{ "extends": ["//"], "pipeline": [ }';
+    write("apps/web/turbo.jsonc", invalid);
+
+    const result = transformer({
+      root,
+      options: { force: false, dryRun: false, print: false }
+    });
+
+    expect(result.fatalError?.message).toContain(
+      `Could not read ${path.join("apps", "web", "turbo.jsonc")}: `
+    );
+    expect(result.changes).toEqual({});
+    expect(read("turbo.jsonc")).toBe(rootBefore);
+    expect(read("apps/web/turbo.jsonc")).toBe(invalid);
   });
 });

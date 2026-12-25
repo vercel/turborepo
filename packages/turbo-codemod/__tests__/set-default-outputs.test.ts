@@ -4,7 +4,7 @@ import { describe, it, expect } from "@jest/globals";
 import {
   transformer,
   migrateConfig
-} from "../src/transforms/set-default-outputs";
+} from "../src/transforms/v1/set-default-outputs";
 
 describe("set-default-outputs", () => {
   const { useFixture } = setupTestFixtures({
@@ -141,7 +141,7 @@ describe("set-default-outputs", () => {
         "apps/web/turbo.json": {
           "action": "modified",
           "additions": 1,
-          "deletions": 0,
+          "deletions": 1,
         },
         "packages/ui/turbo.json": {
           "action": "modified",

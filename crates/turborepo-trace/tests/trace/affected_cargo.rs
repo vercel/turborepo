@@ -1,0 +1,658 @@
+//! Automatic Cargo test narrowing for workspace members whose test targets
+//! live outside their package directory.
+//!
+//! Cargo accepts a `[lib]` or `[[test]]` `path` outside the package directory
+//! (`../shared/src/lib.rs`). The `cargo-test` adapter discovers tests only
+//! below the package directory, so such a target is no entry of the trace's
+//! test inventory and none of its inputs are traced. Narrowing a workspace
+//! whose selection cannot see every target Cargo tests would skip unchanged
+//! failing tests: the command must run unchanged instead.
+//!
+//! Each workspace is `app` depending on `lib-a`; `lib-a` has the test target
+//! under test and no in-package test target. Test code: helpers outside
+//! `#[test]` functions unwrap and expect as the tests do.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+    process::Command,
+};
+
+use turbopath::AbsoluteSystemPathBuf;
+use turborepo_scm::SCM;
+use turborepo_trace::{CargoTests, Packages, Repo, affected_cargo_packages};
+
+fn write(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+fn git(root: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(["-C", root.to_str().unwrap()])
+        .args(["-c", "user.email=test@example.com", "-c", "user.name=test"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn cargo(root: &Path, args: &[&str]) {
+    let out = Command::new("cargo")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cargo {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The workspace members `cargo metadata` reports: package id to crate name.
+fn members(root: &Path) -> HashMap<String, String> {
+    let out = Command::new("cargo")
+        .current_dir(root)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cargo metadata: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<&str> = v["workspace_members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_str().unwrap())
+        .collect();
+    v["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| ids.contains(&p["id"].as_str().unwrap()))
+        .map(|p| {
+            (
+                p["id"].as_str().unwrap().to_owned(),
+                p["name"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// What automatic narrowing selects for the workspace at `root`: `None` leaves
+/// `cargo test --workspace --locked` unchanged.
+fn selected(root: &Path) -> Option<BTreeMap<String, CargoTests>> {
+    let abs = AbsoluteSystemPathBuf::try_from(root).unwrap();
+    let scm = SCM::new(&abs);
+    let packages = Packages::default();
+    let turbo_json = abs.join_component("turbo.json");
+    let cache = abs.join_components(&[".turbo", "cache"]);
+    let repo = Repo {
+        root: &abs,
+        cwd: &abs,
+        packages: &packages,
+        scm: &scm,
+        root_turbo_json: &turbo_json,
+        cache_dir: &cache,
+    };
+    affected_cargo_packages(
+        &repo,
+        &members(root),
+        Some("HEAD".to_owned()),
+        None,
+        &turborepo_repository::toolchain::ProbeEnv::default(),
+    )
+    .unwrap()
+    .map(|selection| selection.packages)
+}
+
+/// The committed workspace: `app` depends on `lib-a`, whose manifest is
+/// `lib_a_toml`.
+fn workspace(root: &Path, lib_a_toml: &str) {
+    write(root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        root,
+        ".config/nextest.toml",
+        "[profile.default]\nfail-fast = false\n",
+    );
+    write(
+        root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/app\", \"crates/lib-a\"]\nresolver = \"2\"\n",
+    );
+    write(
+        root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nlib-a = { path = \"../lib-a\" }\n",
+    );
+    write(
+        root,
+        "crates/app/src/main.rs",
+        "fn main() {\n    let _ = lib_a::greeting();\n}\n",
+    );
+    write(root, "crates/lib-a/Cargo.toml", lib_a_toml);
+    git(root, &["init", "-q"]);
+}
+
+fn commit(root: &Path, message: &str) {
+    cargo(root, &["generate-lockfile", "--offline"]);
+    git(root, &["add", "."]);
+    git(root, &["commit", "-qm", message]);
+}
+
+/// Commits the current tree, then modifies `rel`.
+fn change(root: &Path, rel: &str, text: &str) {
+    let before = std::fs::read_to_string(root.join(rel)).unwrap();
+    write(root, rel, &format!("{before}{text}"));
+}
+
+fn temp_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    (tmp, root)
+}
+
+/// `rel` under `crates/`, as a target path from a `crates/<member>` package.
+fn sibling_path(root: &Path, rel: &str, absolute: bool) -> String {
+    if absolute {
+        // The path is interpolated into a TOML double-quoted string, where a
+        // backslash starts an escape. Double it so Windows paths stay paths.
+        root.join("crates")
+            .join(rel)
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+    } else {
+        format!("../{rel}")
+    }
+}
+
+#[test]
+fn in_package_targets_still_narrow() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    );
+    commit(&root, "base");
+    change(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn farewell() -> &'static str {\n    \"bye\"\n}\n",
+    );
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([
+            ("app".to_owned(), CargoTests::Package),
+            ("lib-a".to_owned(), CargoTests::Package),
+        ])),
+        "a change to lib-a selects it and the app that links it"
+    );
+}
+
+#[test]
+fn workspace_path_entries_affect_consumers_and_explicit_readers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(&root, "crates/lib-a/src/lib.rs", "pub fn greeting() {}\n");
+    write(
+        &root,
+        "crates/app/tests/manifest.rs",
+        "#[test] fn manifest() { assert!(!include_str!(\"../../../Cargo.toml\").is_empty()); }\n",
+    );
+    commit(&root, "base");
+    change(
+        &root,
+        "Cargo.toml",
+        "\n[workspace.dependencies]\nlib-a = { path = 'crates/lib-a' }\n",
+    );
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([(
+            "app".to_owned(),
+            CargoTests::Integration(["manifest".to_owned()].into())
+        )]))
+    );
+    write(
+        &root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = \
+         '2021'\n[dependencies]\nlib-a.workspace = true\n",
+    );
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([("app".to_owned(), CargoTests::Package)]))
+    );
+    change(&root, "Cargo.toml", "\n[profile.test]\nopt-level = 1\n");
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn adopting_a_workspace_dependency_can_enable_tests_in_an_unchanged_member() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n[features]\nextra = []\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() {}\n#[test] fn defaults() { assert!(!cfg!(feature = \"extra\")); }\n",
+    );
+    commit(&root, "base");
+    change(
+        &root,
+        "Cargo.toml",
+        "\n[workspace.dependencies]\nlib-a = { path = 'crates/lib-a' }\n",
+    );
+    write(
+        &root,
+        "crates/app/Cargo.toml",
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2021'\n[dependencies]\nlib-a = { \
+         workspace = true, features = ['extra'] }\n",
+    );
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn changing_a_members_features_also_selects_other_consumers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n[features]\nextra=[]\n",
+    );
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers=['crates/*']\nresolver='2'\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> bool { cfg!(feature = \"extra\") }\n",
+    );
+    for name in ["consumer", "unrelated"] {
+        write(
+            &root,
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n"),
+        );
+        write(
+            &root,
+            &format!("crates/{name}/src/lib.rs"),
+            "pub fn f() {}\n",
+        );
+    }
+    change(
+        &root,
+        "crates/consumer/Cargo.toml",
+        "[dependencies]\nlib-a={path='../lib-a'}\n",
+    );
+    write(
+        &root,
+        "crates/consumer/src/lib.rs",
+        "#[test] fn check() { assert!(!lib_a::greeting()); }\n",
+    );
+    commit(&root, "baseline");
+    write(
+        &root,
+        "crates/app/Cargo.toml",
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlib-a={path='../\
+         lib-a', features=['extra']}\n",
+    );
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["app", "consumer", "lib-a"]
+    );
+}
+
+#[test]
+fn an_example_does_not_disable_narrowing() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    );
+    write(&root, "crates/lib-a/examples/demo.rs", "fn main() {}\n");
+    commit(&root, "base");
+    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([
+            ("app".to_owned(), CargoTests::Package),
+            ("lib-a".to_owned(), CargoTests::Package),
+        ])),
+        "an example Cargo compiles but does not test leaves narrowing in place"
+    );
+}
+
+#[test]
+fn a_test_body_edit_does_not_change_the_library_that_consumers_link() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    let file = "crates/lib-a/src/lib.rs";
+    let original = "pub fn greeting() -> u32 { 1 }\n#[cfg(test)]\nmod tests { #[test] fn check() \
+                    { assert_eq!(super::greeting(), 1); } }\n";
+    write(&root, file, original);
+    commit(&root, "base");
+    let broken = original.replace(", 1);", ", 2);");
+    write(&root, file, &broken);
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([("lib-a".to_owned(), CargoTests::Package)]))
+    );
+    write(&root, file, &broken.replace("{ 1 }", "{ 2 }"));
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn editing_tests_in_a_submodule_still_runs_the_owning_crate() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    let file = "crates/lib-a/src/helpers.rs";
+    let original = "pub fn greeting() {}\n#[cfg(test)] mod checks { fn old() {} }\n";
+    write(&root, file, original);
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "mod helpers; pub use helpers::greeting;\n",
+    );
+    commit(&root, "base");
+    write(&root, file, &original.replace("old", "new"));
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([("lib-a".to_owned(), CargoTests::Package)]))
+    );
+    change(&root, "crates/lib-a/src/lib.rs", "pub fn production() {}\n");
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn a_test_only_edit_is_still_a_change_to_embedded_source_bytes() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = 'lib-a'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    let file = "crates/lib-a/src/lib.rs";
+    let original = "pub fn greeting() {}\n#[cfg(test)] mod checks { fn old() {} }\n";
+    write(&root, file, original);
+    write(
+        &root,
+        "crates/app/src/main.rs",
+        "fn main() { println!(\"{}\", include_str!(\"../../lib-a/src/lib.rs\")); }\n",
+    );
+    commit(&root, "base");
+    write(&root, file, &original.replace("old", "new"));
+    assert_eq!(selected(&root).unwrap().len(), 2);
+}
+
+#[test]
+fn test_only_source_readers_do_not_reach_their_consumers() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers=['crates/*']\nresolver='2'\n",
+    );
+    write(
+        &root,
+        "crates/other/Cargo.toml",
+        "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let file = "crates/other/src/lib.rs";
+    let original = "#[cfg(test)] mod checks { fn old() {} }\n";
+    write(&root, file, original);
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        r#"pub fn greeting() {}
+        #[cfg(test)] mod tests {
+            const SOURCE: &str = include_str!("../../other/src/lib.rs");
+        }"#,
+    );
+    commit(&root, "base");
+    write(&root, file, &original.replace("old", "new"));
+    assert_eq!(
+        selected(&root).unwrap().into_keys().collect::<Vec<_>>(),
+        ["lib-a", "other"]
+    );
+}
+
+#[test]
+fn a_library_without_a_test_harness_still_narrows_its_doctests() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ntest = \
+         false\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    );
+    commit(&root, "base");
+    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([
+            ("app".to_owned(), CargoTests::Package),
+            ("lib-a".to_owned(), CargoTests::Package),
+        ])),
+        "a library whose doctests run keeps narrowing"
+    );
+}
+
+#[test]
+fn a_non_doctestable_library_is_not_a_test_root() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ntest = \
+         false\ncrate-type = [\"cdylib\"]\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    );
+    commit(&root, "base");
+    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([("app".to_owned(), CargoTests::Package)])),
+        "a cdylib with no test harness and no doctests is not a test root"
+    );
+}
+
+#[test]
+fn a_proc_macro_library_keeps_its_doctests() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ntest = \
+         false\nproc-macro = true\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    );
+    commit(&root, "base");
+    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([
+            ("app".to_owned(), CargoTests::Package),
+            ("lib-a".to_owned(), CargoTests::Package),
+        ])),
+        "a proc-macro library's doctests still run"
+    );
+}
+
+#[test]
+fn a_shared_target_outside_its_package_fails_open() {
+    let (_tmp, root) = temp_repo();
+    write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &root,
+        "crates/a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \
+         \"../b/src/lib.rs\"\n",
+    );
+    write(&root, "crates/a/fixture.txt", "a fixture\n");
+    write(
+        &root,
+        "crates/b/Cargo.toml",
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "crates/b/src/lib.rs",
+        "pub fn f() {}\n#[test]\nfn reads() {\n    let _ = \
+         std::fs::read_to_string(\"../a/fixture.txt\");\n}\n",
+    );
+    git(&root, &["init", "-q"]);
+    commit(&root, "base");
+    change(&root, "crates/a/fixture.txt", "changed\n");
+    assert_eq!(
+        selected(&root),
+        None,
+        "a package whose test root lies outside its directory must run the whole workspace test"
+    );
+}
+
+#[test]
+fn a_sibling_lib_root_runs_the_whole_workspace_test() {
+    for absolute in [false, true] {
+        for test_harness in [true, false] {
+            let (_tmp, root) = temp_repo();
+            let lib_path = sibling_path(&root, "shared/src/lib.rs", absolute);
+            let harness = if test_harness { "" } else { "test = false\n" };
+            workspace(
+                &root,
+                &format!(
+                    "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \
+                     \"2021\"\n\n[lib]\npath = \"{lib_path}\"\n{harness}"
+                ),
+            );
+            write(
+                &root,
+                "crates/shared/src/lib.rs",
+                "pub mod helper;\n\npub fn greeting() -> &'static str {\n    \
+                 helper::greeting()\n}\n",
+            );
+            write(
+                &root,
+                "crates/shared/src/helper.rs",
+                "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+            );
+            write(&root, "crates/lib-a/build.rs", "fn main() {}\n");
+            commit(&root, "base");
+            for (rel, text) in [
+                (".config/nextest.toml", "# changed\n"),
+                ("crates/shared/src/helper.rs", "// changed\n"),
+            ] {
+                change(&root, rel, text);
+                assert_eq!(
+                    selected(&root),
+                    None,
+                    "sibling lib root (absolute={absolute}, test_harness={test_harness}), changed \
+                     {rel}"
+                );
+                git(&root, &["checkout", "--", rel]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_sibling_test_root_runs_the_whole_workspace_test() {
+    for absolute in [false, true] {
+        let (_tmp, root) = temp_repo();
+        let test_path = sibling_path(&root, "shared/tests/it.rs", absolute);
+        workspace(
+            &root,
+            &format!(
+                "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \
+                 \"2021\"\n\n[lib]\ntest = false\ndoctest = false\n\n[[test]]\nname = \
+                 \"it\"\npath = \"{test_path}\"\n"
+            ),
+        );
+        write(
+            &root,
+            "crates/lib-a/src/lib.rs",
+            "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+        );
+        write(
+            &root,
+            "crates/shared/tests/it.rs",
+            "mod common;\n\n#[test]\nfn it() {\n    assert_eq!(common::expected(), 1);\n}\n",
+        );
+        write(
+            &root,
+            "crates/shared/tests/common/mod.rs",
+            "pub fn expected() -> u32 {\n    1\n}\n",
+        );
+        commit(&root, "base");
+        for (rel, text) in [
+            (".config/nextest.toml", "# changed\n"),
+            ("crates/shared/tests/common/mod.rs", "// changed\n"),
+            ("crates/lib-a/src/lib.rs", "// changed\n"),
+        ] {
+            change(&root, rel, text);
+            assert_eq!(
+                selected(&root),
+                None,
+                "sibling test root (absolute={absolute}), changed {rel}"
+            );
+            git(&root, &["checkout", "--", rel]);
+        }
+    }
+}

@@ -2,7 +2,9 @@
 //! when declared, plus root uv, CPython and Go selections captured by enabled
 //! ecosystems. Only `version_ids` resolve; every preserved selection is
 //! revalidated without network. Resolving CPython runs the verified locked uv
-//! offline to list downloads; nothing is installed.
+//! offline to list downloads; nothing is installed. A read-only plan runs only
+//! a uv the store already holds, so a mirror named by the checkout cannot turn
+//! planning into executing a binary.
 
 use std::collections::BTreeMap;
 
@@ -51,6 +53,20 @@ pub struct Transports<'a> {
     /// The tool store, so listing Python downloads runs an installed uv
     /// instead of downloading one.
     pub store: Option<&'a turborepo_tool_install::UserStore>,
+    /// Which uv may list Python downloads.
+    pub uv_execution: UvExecution,
+}
+
+/// Which uv resolution may run to list managed Python downloads. The checkout
+/// selects the uv mirror, and a mirror publishes both the archive and the
+/// checksums that verify it, so a verified download is not authenticated
+/// provenance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UvExecution {
+    /// The uv sealed in the shared tool store by an earlier setup run.
+    Installed,
+    /// The uv this run downloaded, for a run that installs what it resolves.
+    Downloaded,
 }
 
 pub async fn resolve(request: Resolution<'_>, sources: Transports<'_>) -> Result<Lock, Error> {
@@ -176,6 +192,12 @@ async fn uv_and_python(
                 .and_then(|uv| python_resolution::list(&uv).ok());
             let listing = match installed {
                 Some(listing) => listing,
+                None if sources.uv_execution == UvExecution::Installed => {
+                    return Err(Error::Unsupported(
+                        "listing managed Python downloads requires a uv installed in the tool \
+                         store; run turbo setup, then plan again",
+                    ));
+                }
                 None => {
                     // Verified scratch copy, dropped after listing; never
                     // activated. Its archive is retained so provisioning does

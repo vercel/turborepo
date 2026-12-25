@@ -215,6 +215,10 @@ pub enum EnvFact {
         line: u32,
         /// The assigned value.
         value: EnvValue,
+        /// A name and value passed to an arbitrary function may be a setter,
+        /// but may also be a getter with a fallback.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        candidate: bool,
         /// Byte span of the assigned expression, when the value has an
         /// alternative the extractor could not evaluate: a cross-file
         /// evaluator can be asked for it.

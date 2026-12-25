@@ -1,10 +1,11 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     backtrace::Backtrace,
     collections::HashSet,
     env::{self, VarError},
     fs,
     path::PathBuf,
-    process::Command,
 };
 
 use serde::Deserialize;
@@ -76,7 +77,7 @@ impl SCM {
         let Self::Git(git) = self else {
             return Ok(HashSet::new());
         };
-        let pathspec = git.root.anchor(turbo_root)?;
+        let pathspec = git.root().anchor(turbo_root)?;
         let pathspec = if pathspec.as_str().is_empty() {
             String::new()
         } else {
@@ -89,6 +90,34 @@ impl SCM {
         let mut tracked = HashSet::new();
         git.add_files_from_stdout(&mut tracked, turbo_root, output)?;
         Ok(changed_files.intersection(&tracked).cloned().collect())
+    }
+
+    /// Select changed paths tracked in the index or HEAD, plus paths that
+    /// appear in HEAD's history. Watch mode observes deletions directly, so a
+    /// committed deletion has no diff to supply the provenance that
+    /// [`Self::tracked_changed_files`] requires.
+    pub fn tracked_or_deleted_changed_files(
+        &self,
+        turbo_root: &AbsoluteSystemPath,
+        changed_files: &HashSet<AnchoredSystemPathBuf>,
+    ) -> Result<HashSet<AnchoredSystemPathBuf>, Error> {
+        let Self::Git(git) = self else {
+            return Ok(HashSet::new());
+        };
+        let mut tracked = self.tracked_changed_files(turbo_root, changed_files)?;
+        let missing: Vec<_> = changed_files.difference(&tracked).cloned().collect();
+        for path in missing {
+            let absolute = turbo_root.resolve(&path);
+            let relative = git.root().anchor(&absolute)?.to_unix();
+            let output = git.execute_git_command(
+                &["--literal-pathspecs", "log", "-1", "--format=%H"],
+                relative.as_str(),
+            )?;
+            if !output.is_empty() {
+                tracked.insert(path);
+            }
+        }
+        Ok(tracked)
     }
 
     /// get the actual changed files between two git refs
@@ -163,7 +192,7 @@ impl SCM {
     pub fn is_path_committed(&self, path: &AbsoluteSystemPath) -> Result<bool, Error> {
         match self {
             Self::Git(git) => {
-                let relative = git.root.anchor(path)?.to_unix();
+                let relative = git.root().anchor(path)?.to_unix();
                 let output = git.execute_git_command(
                     &[
                         "--literal-pathspecs",
@@ -594,7 +623,7 @@ impl GitRepo {
         // workspaces) that subprocess re-hashes every tracked file with
         // sha1dc and costs seconds of serial wall time.
         let info_attributes_exists = self
-            .root
+            .root()
             .join_components(&[".git", "info", "attributes"])
             .exists();
         if let Some((root, sensitivity)) =
@@ -741,10 +770,10 @@ impl GitRepo {
 
         use sha2::Digest;
 
-        let mut child = match Command::new(self.bin.as_std_path())
+        let mut child = match self
+            .cli
+            .command()
             .args(args)
-            .current_dir(&self.root)
-            .env("GIT_OPTIONAL_LOCKS", "0")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -844,7 +873,9 @@ impl GitRepo {
                 self.execute_git_command(&["rev-parse", "--end-of-options", &github_base_ref], "");
             match local_result {
                 Ok(_) => {
-                    eprintln!("Resolved base ref from GitHub Actions event: {github_base_ref}");
+                    turborepo_stdio::stderrln!(
+                        "Resolved base ref from GitHub Actions event: {github_base_ref}"
+                    );
                     return Ok(github_base_ref);
                 }
                 Err(local_error) if self.github_actions_remote_base_ref_fallback => {
@@ -853,17 +884,19 @@ impl GitRepo {
                         .execute_git_command(&["rev-parse", "--end-of-options", &remote_ref], "")
                     {
                         Ok(_) => {
-                            eprintln!("Resolved base ref from GitHub Actions event: {remote_ref}");
+                            turborepo_stdio::stderrln!(
+                                "Resolved base ref from GitHub Actions event: {remote_ref}"
+                            );
                             return Ok(remote_ref);
                         }
-                        Err(remote_error) => eprintln!(
+                        Err(remote_error) => turborepo_stdio::stderrln!(
                             "Failed to resolve base ref '{github_base_ref}' ({local_error}) or \
                              '{remote_ref}' ({remote_error}) from GitHub Actions event"
                         ),
                     }
                 }
                 Err(error) => {
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "Failed to resolve base ref '{github_base_ref}' from GitHub Actions \
                          event: {error}"
                     );
@@ -887,7 +920,7 @@ impl GitRepo {
         merge_base: bool,
         on_committed: impl FnOnce(&HashSet<AnchoredSystemPathBuf>),
     ) -> Result<HashSet<AnchoredSystemPathBuf>, Error> {
-        let turbo_root_relative_to_git_root = self.root.anchor(turbo_root)?;
+        let turbo_root_relative_to_git_root = self.root().anchor(turbo_root)?;
         let pathspec = turbo_root_relative_to_git_root.as_str();
 
         let mut files = HashSet::new();
@@ -958,11 +991,8 @@ impl GitRepo {
     }
 
     pub fn execute_git_command(&self, args: &[&str], pathspec: &str) -> Result<Vec<u8>, Error> {
-        let mut command = Command::new(self.bin.as_std_path());
-        command
-            .args(args)
-            .current_dir(&self.root)
-            .env("GIT_OPTIONAL_LOCKS", "0");
+        let mut command = self.cli.command();
+        command.args(args);
 
         if !pathspec.is_empty() {
             command.arg("--").arg(pathspec);
@@ -1002,7 +1032,7 @@ impl GitRepo {
         turbo_root: &AbsoluteSystemPath,
         path: &RelativeUnixPath,
     ) -> Result<AnchoredSystemPathBuf, Error> {
-        let absolute_file_path = self.root.join_unix_path(path);
+        let absolute_file_path = self.root().join_unix_path(path);
         let anchored_to_turbo_root_file_path = turbo_root.anchor(&absolute_file_path)?;
         Ok(anchored_to_turbo_root_file_path)
     }
@@ -1012,7 +1042,7 @@ impl GitRepo {
         base: &RangeBase,
         file_path: &AbsoluteSystemPath,
     ) -> Result<Vec<u8>, Error> {
-        let anchored_file_path = self.root.anchor(file_path)?;
+        let anchored_file_path = self.root().anchor(file_path)?;
         let revision = self.resolve_range_base(base)?;
         let arg = format!("{}:{}", revision, anchored_file_path.to_unix());
 
@@ -1229,7 +1259,7 @@ mod tests {
         let root = AbsoluteSystemPathBuf::try_from(path.as_path())?;
         let scm = SCM::new(&root);
         let repo_index = scm
-            .build_repo_index_eager()
+            .build_repo_index(16)
             .expect("failed to build repo index");
         let index_path = root.join_components(&[".git", "index"]);
         let index_before = fs::read(index_path.as_std_path())?;
@@ -3241,16 +3271,8 @@ mod tests {
     }
 
     fn make_git_repo(root: &AbsoluteSystemPath) -> GitRepo {
-        let bin = GitRepo::find_bin().expect("git binary required for tests");
-        GitRepo {
-            root: root.to_owned(),
-            bin,
-            attrs: std::sync::OnceLock::new(),
-            github_actions_remote_base_ref_fallback: false,
-            file_hash_mode: crate::FileHashMode::ContentOnly,
-            slowest_files: None,
-            change_prefetch: Default::default(),
-        }
+        let bin = crate::GitCli::find_bin().expect("git binary required for tests");
+        GitRepo::with_bin_and_root(bin, root.to_owned())
     }
 
     #[test]

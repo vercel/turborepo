@@ -1,12 +1,14 @@
 use std::{backtrace::Backtrace, collections::HashMap, io::Read};
 
 use petgraph::graph::DiGraph;
-use sha2::{Digest, Sha512};
 use tar::Entry;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
+};
 
+use super::Error;
 use crate::{
-    CacheError,
+    ArchivePathRemap,
     cache_archive::{
         restore_directory::{CachedDirTree, restore_directory, validate_restore_path},
         restore_manifest::RestoreManifest,
@@ -22,7 +24,7 @@ pub struct CacheReader<'a> {
 }
 
 impl<'a> CacheReader<'a> {
-    pub fn from_reader(reader: impl Read + 'a, is_compressed: bool) -> Result<Self, CacheError> {
+    pub fn from_reader(reader: impl Read + 'a, is_compressed: bool) -> Result<Self, Error> {
         let reader: Box<dyn Read> = if is_compressed {
             Box::new(zstd::Decoder::new(reader)?)
         } else {
@@ -32,7 +34,7 @@ impl<'a> CacheReader<'a> {
         Ok(CacheReader { reader })
     }
 
-    pub fn open(path: &AbsoluteSystemPathBuf) -> Result<Self, CacheError> {
+    pub fn open(path: &AbsoluteSystemPathBuf) -> Result<Self, Error> {
         let _span = tracing::info_span!("cache_reader_open").entered();
         let file = path.open()?;
         let is_compressed = path.extension() == Some("zst");
@@ -46,25 +48,21 @@ impl<'a> CacheReader<'a> {
         Ok(CacheReader { reader })
     }
 
-    pub fn get_sha(mut self) -> Result<Vec<u8>, CacheError> {
-        let mut hasher = Sha512::new();
-        let mut buffer = [0; 8192];
-        loop {
-            let n = self.reader.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buffer[..n]);
-        }
-
-        Ok(hasher.finalize().to_vec())
-    }
-
+    #[cfg(test)]
     pub fn restore(
         &mut self,
         anchor: &AbsoluteSystemPath,
         previous_manifest: Option<&RestoreManifest>,
-    ) -> Result<(Vec<AnchoredSystemPathBuf>, RestoreManifest), CacheError> {
+    ) -> Result<(Vec<AnchoredSystemPathBuf>, RestoreManifest), Error> {
+        self.restore_with_remap(anchor, previous_manifest, &ArchivePathRemap::none())
+    }
+
+    pub fn restore_with_remap(
+        &mut self,
+        anchor: &AbsoluteSystemPath,
+        previous_manifest: Option<&RestoreManifest>,
+        remap: &ArchivePathRemap,
+    ) -> Result<(Vec<AnchoredSystemPathBuf>, RestoreManifest), Error> {
         let _span = tracing::info_span!("cache_reader_restore").entered();
         let mut restored = Vec::new();
         let mut new_manifest = RestoreManifest::new();
@@ -79,6 +77,7 @@ impl<'a> CacheReader<'a> {
             dir_cache,
             anchor,
             previous_manifest,
+            remap,
             &mut new_manifest,
         )?;
         Ok((restored, new_manifest))
@@ -90,38 +89,80 @@ impl<'a> CacheReader<'a> {
         mut dir_cache: CachedDirTree,
         anchor: &AbsoluteSystemPath,
         previous_manifest: Option<&RestoreManifest>,
+        remap: &ArchivePathRemap,
         new_manifest: &mut RestoreManifest,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         let mut symlinks = Vec::new();
+        let mut remapped_dest_seen = false;
 
         for entry in tr.entries()? {
             let mut entry = entry?;
-            match restore_entry(&mut dir_cache, anchor, &mut entry, previous_manifest) {
-                Err(CacheError::LinkTargetDoesNotExist(_, _)) => {
+            let archive_path = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
+            validate_restore_path(&archive_path)?;
+
+            let (dest_path, was_remapped) = if entry.header().entry_type()
+                == tar::EntryType::Regular
+                && let Some(dest) = remap.archive_to_disk(&archive_path)
+            {
+                (dest.to_owned(), true)
+            } else {
+                (archive_path.clone(), false)
+            };
+
+            let dest_unix = dest_path.to_unix().into_inner();
+            if !remap.is_empty() && remap.matches_disk_unix(&dest_unix) {
+                if remapped_dest_seen {
+                    return Err(Error::ConflictingRestoreDestination(
+                        dest_unix,
+                        Backtrace::capture(),
+                    ));
+                }
+                remapped_dest_seen = true;
+            }
+
+            match restore_entry(
+                &mut dir_cache,
+                anchor,
+                &mut entry,
+                &dest_path,
+                previous_manifest,
+            ) {
+                Err(Error::LinkTargetDoesNotExist(_, _)) => {
                     symlinks.push(entry);
                 }
                 Err(e) => return Err(e),
                 Ok((restored_path, regular)) => {
-                    let key = restored_path.to_unix().into_inner();
+                    let archive_unix = was_remapped.then(|| archive_path.to_unix().into_inner());
                     match regular {
                         Some(RegularRestore::Skipped) => {
                             if let Some(existing) =
-                                previous_manifest.and_then(|m| m.files.get(&key))
+                                previous_manifest.and_then(|m| m.files.get(&dest_unix))
                             {
-                                new_manifest.order.push(key.clone());
-                                new_manifest.files.insert(key, *existing);
+                                new_manifest.order.push(dest_unix.clone());
+                                new_manifest.files.insert(dest_unix.clone(), *existing);
+                            }
+                            if let Some(archive_unix) = archive_unix {
+                                new_manifest.record_remap(archive_unix, dest_unix);
                             }
                         }
                         Some(RegularRestore::Written(Some(metadata))) => {
-                            let _ = new_manifest.record_file_metadata(key, &metadata);
+                            let _ = new_manifest.record_file_metadata(dest_unix.clone(), &metadata);
+                            if let Some(archive_unix) = archive_unix {
+                                new_manifest.record_remap(archive_unix, dest_unix);
+                            }
                         }
                         Some(RegularRestore::Written(None)) => {
                             let resolved = anchor.resolve(&restored_path);
-                            let _ = new_manifest.record_file(key, &resolved);
+                            let _ = new_manifest.record_file(dest_unix.clone(), &resolved);
+                            if let Some(archive_unix) = archive_unix {
+                                new_manifest.record_remap(archive_unix, dest_unix);
+                            }
                         }
                         None => match entry.header().entry_type() {
-                            tar::EntryType::Directory => new_manifest.record_dir(key),
-                            tar::EntryType::Symlink => record_symlink(new_manifest, key, &entry)?,
+                            tar::EntryType::Directory => new_manifest.record_dir(dest_unix),
+                            tar::EntryType::Symlink => {
+                                record_symlink(new_manifest, dest_unix, &entry)?
+                            }
                             _ => {}
                         },
                     }
@@ -133,6 +174,9 @@ impl<'a> CacheReader<'a> {
         let mut restored_symlinks =
             Self::topologically_restore_symlinks(&mut dir_cache, anchor, &symlinks, new_manifest)?;
         restored.append(&mut restored_symlinks);
+        // Every entry has landed, so the link graph is final.
+        #[cfg(any(unix, windows))]
+        dir_cache.validate_restored_symlinks(anchor)?;
         Ok(())
     }
 
@@ -141,7 +185,7 @@ impl<'a> CacheReader<'a> {
         anchor: &AbsoluteSystemPath,
         symlinks: &[Entry<'_, T>],
         new_manifest: &mut RestoreManifest,
-    ) -> Result<Vec<AnchoredSystemPathBuf>, CacheError> {
+    ) -> Result<Vec<AnchoredSystemPathBuf>, Error> {
         let mut graph = DiGraph::new();
         let mut entry_lookup = HashMap::new();
         let mut restored = Vec::new();
@@ -154,7 +198,7 @@ impl<'a> CacheReader<'a> {
             // symlink must have a linkname
             let linkname = entry
                 .link_name()?
-                .ok_or_else(|| CacheError::LinkTargetNotOnHeader(Backtrace::capture()))?;
+                .ok_or_else(|| Error::LinkTargetNotOnHeader(Backtrace::capture()))?;
 
             let processed_linkname = canonicalize_linkname(anchor, &processed_name, &linkname)?;
 
@@ -171,7 +215,7 @@ impl<'a> CacheReader<'a> {
         }
 
         let nodes = petgraph::algo::toposort(&graph, None)
-            .map_err(|_| CacheError::CycleDetected(Backtrace::capture()))?;
+            .map_err(|_| Error::CycleDetected(Backtrace::capture()))?;
 
         for node in nodes {
             let key = &graph[node];
@@ -193,21 +237,17 @@ fn restore_entry<T: Read>(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &mut Entry<T>,
+    dest_path: &AnchoredSystemPath,
     manifest: Option<&RestoreManifest>,
-) -> Result<(AnchoredSystemPathBuf, Option<RegularRestore>), CacheError> {
-    let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
-    validate_restore_path(&processed_name)?;
+) -> Result<(AnchoredSystemPathBuf, Option<RegularRestore>), Error> {
     let header = entry.header();
 
     match header.entry_type() {
         tar::EntryType::Directory => restore_directory(dir_cache, anchor, entry).map(|p| (p, None)),
-        tar::EntryType::Regular => restore_regular(dir_cache, anchor, entry, manifest)
+        tar::EntryType::Regular => restore_regular(dir_cache, anchor, entry, dest_path, manifest)
             .map(|(p, regular)| (p, Some(regular))),
         tar::EntryType::Symlink => restore_symlink(dir_cache, anchor, entry).map(|p| (p, None)),
-        ty => Err(CacheError::RestoreUnsupportedFileType(
-            ty,
-            Backtrace::capture(),
-        )),
+        ty => Err(Error::RestoreUnsupportedFileType(ty, Backtrace::capture())),
     }
 }
 
@@ -217,12 +257,12 @@ fn record_symlink<T: Read>(
     manifest: &mut RestoreManifest,
     key: String,
     entry: &Entry<T>,
-) -> Result<(), CacheError> {
+) -> Result<(), Error> {
     let target = entry
         .link_name()?
-        .ok_or_else(|| CacheError::LinkTargetNotOnHeader(Backtrace::capture()))?;
+        .ok_or_else(|| Error::LinkTargetNotOnHeader(Backtrace::capture()))?;
     let target = target.to_str().ok_or_else(|| {
-        CacheError::PathError(
+        Error::Path(
             turbopath::PathError::InvalidUnicode(target.to_string_lossy().to_string()),
             Backtrace::capture(),
         )
@@ -564,10 +604,10 @@ mod tests {
                 .restore(&anchor, None)
                 .expect_err("Git metadata entry must be rejected");
             assert!(
-                matches!(error, crate::CacheError::GitMetadataWrite(_, _))
+                matches!(error, crate::cache_archive::Error::GitMetadataWrite(_, _))
                     // The path parser already rejects some Windows aliases
                     // before they reach the Git metadata check.
-                    || cfg!(windows) && matches!(error, crate::CacheError::PathError(_, _))
+                    || cfg!(windows) && matches!(error, crate::cache_archive::Error::Path(_, _))
             );
             assert_eq!(fs::read_dir(output_dir.path())?.count(), 0);
         }
@@ -590,7 +630,7 @@ mod tests {
 
         assert!(matches!(
             reader.restore(&anchor, None),
-            Err(crate::CacheError::GitMetadataWrite(_, _))
+            Err(crate::cache_archive::Error::GitMetadataWrite(_, _))
         ));
         assert_eq!(fs::read(&hook)?, b"original hook");
         Ok(())
@@ -626,7 +666,7 @@ mod tests {
 
             assert!(matches!(
                 reader.restore(&anchor, None),
-                Err(crate::CacheError::GitMetadataWrite(_, _))
+                Err(crate::cache_archive::Error::GitMetadataWrite(_, _))
             ));
             // The symlink itself is harmless and must have been restored;
             // rejection must happen at the subsequent write destination.
@@ -897,6 +937,52 @@ mod tests {
         assert!(
             !outside_file.exists(),
             "chained symlink restore must not write outside anchor"
+        );
+
+        Ok(())
+    }
+
+    /// A `..` component is resolved by the kernel after the symlink it
+    /// follows, so a link accepted through an ordinary directory is retargeted
+    /// when a later entry replaces that directory with a symlink. The link must
+    /// not survive the rest of the restore.
+    #[cfg(unix)]
+    #[test]
+    fn restore_rejects_link_retargeted_by_later_directory_replacement() -> Result<()> {
+        let base_dir = tempdir()?;
+        let output_dir = base_dir.path().join("repo");
+        let host_file = base_dir.path().join("s");
+        fs::write(&host_file, b"host secret")?;
+        let tar = generate_raw_tar(&[
+            RawTarEntry::Directory { path: "d/x" },
+            RawTarEntry::File {
+                path: "d/s",
+                body: b"placeholder".to_vec(),
+            },
+            RawTarEntry::Symlink {
+                link_path: "d/link",
+                link_target: "x/../s",
+            },
+            RawTarEntry::Symlink {
+                link_path: "d/x",
+                link_target: "..",
+            },
+        ]);
+
+        let output_dir_path = output_dir.to_string_lossy();
+        let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
+        let mut reader = CacheReader::from_reader(&tar[..], false)?;
+
+        let result = reader.restore(anchor, None);
+
+        assert_ne!(
+            fs::read(output_dir.join("d/link")).ok().as_deref(),
+            Some(&b"host secret"[..]),
+            "restored link must not disclose a file outside the anchor"
+        );
+        assert!(
+            result.is_err(),
+            "a link retargeted by a later entry must reject the restore"
         );
 
         Ok(())
@@ -1526,7 +1612,7 @@ mod tests {
             assert!(
                 matches!(
                     result,
-                    Err(crate::CacheError::PathError(
+                    Err(crate::cache_archive::Error::Path(
                         turbopath::PathError::NotRelative(_),
                         _
                     ))

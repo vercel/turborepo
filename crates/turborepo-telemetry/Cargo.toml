@@ -6,6 +6,9 @@ license = "MIT"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[package.metadata]
+concept = "Anonymous product telemetry: events, opt-out, and upload."
+
 [lints]
 workspace = true
 
@@ -14,10 +17,9 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [dependencies]
-chrono = { workspace = true, features = ["serde"] }
 config = { version = "0.13.4", default-features = false, features = ["json"] }
 futures = { workspace = true }
-hex = "0.4.3"
+hex = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -29,7 +31,8 @@ turbopath = { workspace = true }
 turborepo-api-client = { workspace = true }
 turborepo-ci = { workspace = true }
 turborepo-dirs = { path = "../turborepo-dirs" }
-turborepo-ui = { workspace = true }
+turborepo-stdio = { workspace = true }
+turborepo-style = { workspace = true }
 turborepo-vercel-api = { workspace = true }
 url = { workspace = true }
-uuid = { version = "1.5.0", features = ["v4"] }
+uuid = { workspace = true }

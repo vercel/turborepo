@@ -1,17 +1,18 @@
-use std::{backtrace::Backtrace, collections::HashMap, io::BufWriter, time::UNIX_EPOCH};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::BufWriter,
+    time::UNIX_EPOCH,
+};
 
 use serde::{Deserialize, Serialize};
-use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, IntoUnix, RelativeUnixPath};
+#[cfg(test)]
+use turbopath::AnchoredSystemPathBuf;
+use turbopath::{AbsoluteSystemPath, IntoUnix, RelativeUnixPath};
 
-use crate::CacheError;
+use super::Error;
+use crate::{ArchivePathRemap, format::generate_temp_path};
 
-/// Version of what a manifest records. Only a manifest of this version
-/// records symlinks and directories as well as regular files (version 0
-/// recorded no symlinks), so only it can vouch that a whole restore is
-/// unnecessary. Older manifests
-/// still describe their regular files correctly, so the per-file skip during
-/// a restore keeps using them.
-const MANIFEST_VERSION: u32 = 1;
+const MANIFEST_VERSION: u32 = 2;
 
 /// Records the size, mtime, and mode of each file, every directory, and the
 /// target of each symlink in a cache archive's outputs, as they were on disk
@@ -28,6 +29,8 @@ pub struct RestoreManifest {
     /// never treat a symlink as unchanged.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     link_targets: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    applied_remaps: BTreeMap<String, String>,
     /// path (relative to anchor) -> (size_bytes, mtime_nanos, mode)
     pub files: HashMap<String, FileEntry>,
     /// Insertion-order list of paths so validate_all can return files in
@@ -58,6 +61,7 @@ impl Default for RestoreManifest {
         Self {
             version: MANIFEST_VERSION,
             link_targets: HashMap::new(),
+            applied_remaps: BTreeMap::new(),
             files: HashMap::new(),
             order: Vec::new(),
         }
@@ -71,6 +75,7 @@ impl RestoreManifest {
 
     /// Records every entry in `paths` (relative to `anchor`) as it currently
     /// is on disk: regular files, directories, and symlinks.
+    #[cfg(test)]
     pub fn from_disk(anchor: &AbsoluteSystemPath, paths: &[AnchoredSystemPathBuf]) -> Self {
         let mut manifest = Self::new();
         for path in paths {
@@ -151,7 +156,7 @@ impl RestoreManifest {
         &mut self,
         path: String,
         disk_path: &AbsoluteSystemPath,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         self.record_file_metadata(path, &disk_path.symlink_metadata()?)
     }
 
@@ -161,11 +166,11 @@ impl RestoreManifest {
         &mut self,
         path: String,
         meta: &std::fs::Metadata,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         let mtime_nanos = meta
             .modified()?
             .duration_since(UNIX_EPOCH)
-            .map_err(|e| CacheError::InvalidManifest(e.to_string()))?
+            .map_err(|e| Error::InvalidManifest(e.to_string()))?
             .as_nanos() as i128;
 
         #[cfg(unix)]
@@ -222,16 +227,35 @@ impl RestoreManifest {
         );
     }
 
+    pub fn record_remap(&mut self, archive_unix: String, disk_unix: String) {
+        self.applied_remaps.insert(archive_unix, disk_unix);
+    }
+
     /// Check every file in the manifest against disk. If ALL match,
     /// return the list of file paths (suitable for returning from fetch
-    /// without opening the tar). Returns None if any file is stale, or if
-    /// the manifest predates recording every kind of entry.
+    /// without opening the tar). Returns None if any file is stale, if
+    /// the manifest predates recording every kind of entry, or if its
+    /// recorded remaps do not match `remap`.
     pub fn validate_all(
         &self,
         anchor: &AbsoluteSystemPath,
+        remap: &ArchivePathRemap,
     ) -> Option<Vec<turbopath::AnchoredSystemPathBuf>> {
         if self.version != MANIFEST_VERSION {
             return None;
+        }
+        if !self.applied_remaps.is_empty() {
+            let expected = remap.entry_unix_pair()?;
+            if self.applied_remaps.len() != 1
+                || !self
+                    .applied_remaps
+                    .iter()
+                    .all(|(archive_unix, recorded_disk_unix)| {
+                        (archive_unix.as_str(), recorded_disk_unix.as_str()) == expected
+                    })
+            {
+                return None;
+            }
         }
         // Use the order vec when present so the returned list matches
         // the original archive order. Fall back to HashMap keys for
@@ -244,6 +268,9 @@ impl RestoreManifest {
 
         let mut paths = Vec::with_capacity(keys.len());
         for rel_path in keys {
+            if remap.matches_archive_unix(rel_path) {
+                return None;
+            }
             let Ok(anchored) = RelativeUnixPath::new(rel_path) else {
                 return None;
             };
@@ -257,6 +284,7 @@ impl RestoreManifest {
         Some(paths)
     }
 
+    #[cfg(test)]
     pub fn read(path: &AbsoluteSystemPath) -> Option<Self> {
         let contents = std::fs::read_to_string(path.as_path()).ok()?;
         serde_json::from_str(&contents).ok()
@@ -268,32 +296,37 @@ impl RestoreManifest {
         path: &AbsoluteSystemPath,
         max_bytes: u64,
     ) -> Result<Option<Self>, ManifestTooLarge> {
-        let Ok(mut file) = std::fs::File::open(path.as_path()) else {
+        // The manifest comes from the checkout: it is opened as a regular file
+        // and read one byte past the limit, so a link to a stream is refused and
+        // a file that keeps growing is too large instead of read in full.
+        let Ok(file) = turbopath::open_regular_file(path.as_path()) else {
             return Ok(None);
         };
-        if file.metadata().is_ok_and(|meta| meta.len() > max_bytes) {
+        let mut contents = Vec::new();
+        let mut bounded = std::io::Read::take(&file, max_bytes.saturating_add(1));
+        if std::io::Read::read_to_end(&mut bounded, &mut contents).is_err() {
+            return Ok(None);
+        }
+        if contents.len() as u64 > max_bytes {
             return Err(ManifestTooLarge);
         }
-        let mut contents = String::new();
-        if std::io::Read::read_to_string(&mut file, &mut contents).is_err() {
-            return Ok(None);
-        }
-        Ok(serde_json::from_str(&contents).ok())
+        Ok(serde_json::from_slice(&contents).ok())
     }
 
-    pub fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), CacheError> {
-        let Some(parent) = path.parent() else {
-            return Err(CacheError::InvalidFilePath(
-                path.to_string(),
-                Backtrace::capture(),
-            ));
-        };
-        let tmp_path =
-            parent.join_component(&format!("{}.tmp", path.file_name().unwrap_or("manifest")));
-        let file = std::fs::File::create(tmp_path.as_path())?;
-        let writer = BufWriter::new(file);
-        serde_json::to_writer(writer, self)
-            .map_err(|e| CacheError::InvalidManifest(e.to_string()))?;
+    pub fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), Error> {
+        // A restored archive can leave a link in the cache directory, naming
+        // Git metadata as its target. A fresh name, created exclusively, is
+        // what keeps this write off that link.
+        let tmp_path = generate_temp_path(path);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(tmp_path.as_path())?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, self)
+            .map_err(|e| Error::InvalidManifest(e.to_string()))?;
+        std::io::Write::flush(&mut writer)?;
+        drop(writer);
         std::fs::rename(tmp_path.as_path(), path.as_path())?;
         Ok(())
     }
@@ -322,7 +355,11 @@ mod tests {
         link.remove_file()?;
         link.symlink_to_file("a.txt/")?;
         assert!(!manifest.file_matches("link", &link));
-        assert!(manifest.validate_all(anchor).is_none());
+        assert!(
+            manifest
+                .validate_all(anchor, &crate::ArchivePathRemap::none())
+                .is_none()
+        );
         Ok(())
     }
 }

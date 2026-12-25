@@ -38,6 +38,15 @@ pub enum Error {
     #[error(transparent)]
     #[diagnostic(transparent)]
     MissingTurboJsonExtends(Box<MissingTurboJsonExtends>),
+    #[error(
+        "Package `{workspace}` extends `{selector}`, which matches multiple toolchains. Specify \
+         one of: {choices}"
+    )]
+    AmbiguousExtends {
+        workspace: PackageName,
+        selector: String,
+        choices: String,
+    },
     #[error(transparent)]
     #[diagnostic(transparent)]
     CyclicExtends(Box<CyclicExtends>),
@@ -85,6 +94,34 @@ impl From<TaskNameValidateError> for Error {
     fn from(err: TaskNameValidateError) -> Self {
         match err {
             TaskNameValidateError::InvalidTaskName(e) => Error::InvalidTaskName(e),
+        }
+    }
+}
+
+impl From<turborepo_turbo_json::AmbiguousExtends> for Error {
+    fn from(err: turborepo_turbo_json::AmbiguousExtends) -> Self {
+        Error::AmbiguousExtends {
+            workspace: err.workspace,
+            selector: err.selector,
+            choices: err.choices,
+        }
+    }
+}
+
+impl From<turborepo_turbo_json::ChainError<Error>> for Error {
+    fn from(err: turborepo_turbo_json::ChainError<Error>) -> Self {
+        use turborepo_turbo_json::ChainError;
+        match err {
+            ChainError::Load(err) => err,
+            ChainError::CyclicExtends(err) => Error::CyclicExtends(err),
+            ChainError::MissingTurboJsonExtends(err) => Error::MissingTurboJsonExtends(err),
+            ChainError::AmbiguousExtends(err) => (*err).into(),
+            ChainError::Validation { errors } => Error::Validation {
+                errors: errors
+                    .into_iter()
+                    .map(turborepo_config::Error::from)
+                    .collect(),
+            },
         }
     }
 }

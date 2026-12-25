@@ -1,0 +1,201 @@
+#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+
+use std::{fs, net::TcpListener, path::Path};
+
+use serde_json::Value;
+
+use crate::common::turbo_command;
+
+/// Variables that would let `maintain_agent_guidance` write a file into the
+/// fixture repository before the command runs.
+const AGENT_ENV: &[&str] = &[
+    "AI_AGENT",
+    "CURSOR_TRACE_ID",
+    "CURSOR_AGENT",
+    "GEMINI_CLI",
+    "CODEX_SANDBOX",
+    "AUGMENT_AGENT",
+    "OPENCODE_CLIENT",
+    "OPENCODE",
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "REPL_ID",
+];
+
+struct TelemetryRun {
+    status: Option<i32>,
+    stdout: String,
+    stderr: String,
+    events: Vec<Value>,
+}
+
+/// Runs `turbo` with standard telemetry enabled, a user config directory
+/// outside the repository, debug output of every flushed event, and a local
+/// proxy that accepts connections but never answers.
+fn run_with_telemetry(repo: &Path, args: &[&str], env: &[(&str, &str)]) -> TelemetryRun {
+    let config = tempfile::tempdir().expect("create telemetry config directory");
+    let proxy = TcpListener::bind("127.0.0.1:0").expect("bind telemetry proxy");
+    proxy.set_nonblocking(true).expect("nonblocking proxy");
+    let proxy_url = format!("http://{}", proxy.local_addr().expect("proxy address"));
+    let mut command = turbo_command(repo);
+    command
+        .env("HOME", config.path())
+        .env("XDG_CONFIG_HOME", config.path())
+        .env("TURBO_CONFIG_DIR_PATH", config.path())
+        .env("VERCEL_CONFIG_DIR_PATH", config.path())
+        .env("DO_NOT_TRACK", "0")
+        .env("TURBO_TELEMETRY_DEBUG", "1")
+        .env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("NO_PROXY", "")
+        .args(args);
+    for variable in AGENT_ENV {
+        command.env_remove(variable);
+    }
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command.output().expect("run turbo");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let events = telemetry_events(&stdout);
+    TelemetryRun {
+        status: output.status.code(),
+        stdout,
+        stderr,
+        events,
+    }
+}
+
+fn telemetry_events(stdout: &str) -> Vec<Value> {
+    stdout
+        .split("[telemetry event]")
+        .skip(1)
+        .map(|chunk| {
+            serde_json::Deserializer::from_str(chunk.trim_start())
+                .into_iter::<Value>()
+                .next()
+                .expect("telemetry event")
+                .expect("telemetry event JSON")
+        })
+        .collect()
+}
+
+fn root_event_count(run: &TelemetryRun, key: &str, value: &str) -> usize {
+    run.events
+        .iter()
+        .filter(|event| {
+            event.get("generic").is_some_and(|body| {
+                body.get("key").and_then(Value::as_str) == Some(key)
+                    && body.get("value").and_then(Value::as_str) == Some(value)
+                    && body.get("parent_id").is_none_or(Value::is_null)
+            })
+        })
+        .count()
+}
+
+fn has_command_call(run: &TelemetryRun, command: &str) -> bool {
+    run.events.iter().any(|event| {
+        let Some(body) = event.get("command") else {
+            return false;
+        };
+        body.get("command").and_then(Value::as_str) == Some(command)
+            && body.get("key").and_then(Value::as_str) == Some("command")
+            && body.get("value").and_then(Value::as_str) == Some("called")
+    })
+}
+
+#[test]
+fn telemetry_closes_after_a_successful_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_with_telemetry(dir.path(), &["bin"], &[]);
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    let first_line = run.stdout.lines().next().unwrap_or_default();
+    assert!(
+        first_line.ends_with(&format!("turbo{}", std::env::consts::EXE_SUFFIX)),
+        "expected the turbo binary path first, got: {}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "bin"), "{}", run.stdout);
+}
+
+#[test]
+fn telemetry_closes_after_a_failed_command() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("turbo.json"), "{}").unwrap();
+    let run = run_with_telemetry(dir.path(), &["boundaries"], &[]);
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("Unable to read package.json"),
+        "expected the package discovery diagnostic on stderr, got: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stdout.contains("Unable to read package.json"),
+        "errors stay on stderr, got: {}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "boundaries"), "{}", run.stdout);
+}
+
+#[test]
+fn telemetry_closes_when_a_command_returns_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_with_telemetry(dir.path(), &["login"], &[("TURBO_TEST_RUN", "1")]);
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert_eq!(
+        run.stdout.lines().next(),
+        Some("Login test run successful"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "login"), "{}", run.stdout);
+}

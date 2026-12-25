@@ -113,6 +113,16 @@ impl PackageKey {
             _ => None,
         }
     }
+
+    /// Returns true if this key is a valid top-level package name, either a
+    /// non-empty unscoped name or a `@scope/name` with both parts non-empty.
+    pub fn is_top_level(&self) -> bool {
+        match self {
+            Self::Simple(name) => !name.is_empty() && !name.starts_with('@'),
+            Self::Scoped { scope, name } => !scope.is_empty() && !name.is_empty(),
+            Self::Nested { .. } | Self::ScopedNested { .. } => false,
+        }
+    }
 }
 
 fn split_nested_key(s: &str) -> Option<(&str, &str)> {
@@ -184,10 +194,23 @@ pub enum PackageIdent {
     Root { name: String },
 }
 
+/// Split a `name@specifier` ident at the `@` that ends the package name.
+///
+/// A package name is either `name` or `@scope/name`, so the separator is the
+/// first `@` after an optional leading scope marker. Any later `@` belongs to
+/// the specifier, as in the userinfo of `pkg@git+ssh://git@host/repo.git` or
+/// the scope in `@scope/pkg@https://host/@scope/pkg/-/pkg-1.0.0.tgz`; splitting
+/// from the right cuts the ident inside those URLs.
+pub(super) fn split_ident(s: &str) -> Option<(&str, &str)> {
+    let start = usize::from(s.starts_with('@'));
+    let at = start + s[start..].find('@')?;
+    Some((&s[..at], &s[at + 1..]))
+}
+
 impl PackageIdent {
     /// Parse a package ident string.
     pub fn parse(s: &str) -> Self {
-        if let Some((name, rest)) = s.rsplit_once('@') {
+        if let Some((name, rest)) = split_ident(s) {
             // Handle workspace protocol
             if let Some(path) = rest.strip_prefix("workspace:") {
                 return Self::Workspace {
@@ -469,6 +492,20 @@ mod tests {
         assert_eq!(key.name(), "core");
         assert_eq!(key.to_string(), "@babel/core");
         assert_eq!(key.parent(), None);
+        assert!(key.is_top_level());
+    }
+
+    #[test]
+    fn test_package_key_is_top_level() {
+        assert!(PackageKey::parse("lodash").is_top_level());
+        assert!(PackageKey::parse("@babel/core").is_top_level());
+        assert!(!PackageKey::parse("").is_top_level());
+        assert!(!PackageKey::parse("@").is_top_level());
+        assert!(!PackageKey::parse("@scope").is_top_level());
+        assert!(!PackageKey::parse("@scope/").is_top_level());
+        assert!(!PackageKey::parse("@/pkg").is_top_level());
+        assert!(!PackageKey::parse("parent/child").is_top_level());
+        assert!(!PackageKey::parse("@scope/a/b").is_top_level());
     }
 
     #[test]
@@ -599,6 +636,30 @@ mod tests {
             }
             _ => panic!("Expected Git ident"),
         }
+    }
+
+    #[test]
+    fn test_package_ident_with_at_in_specifier() {
+        let ident = PackageIdent::parse("my-pkg@git+ssh://git@github.com/org/repo.git#abc123");
+        assert_eq!(
+            ident,
+            PackageIdent::Git {
+                name: "my-pkg".to_string(),
+                url: "git+ssh://git@github.com/org/repo.git#abc123".to_string(),
+                rev: None
+            }
+        );
+
+        let ident = PackageIdent::parse(
+            "@scope/tar-pkg@https://registry.npmjs.org/@scope/tar-pkg/-/tar-pkg-1.0.0.tgz",
+        );
+        assert_eq!(
+            ident,
+            PackageIdent::Tarball {
+                name: "@scope/tar-pkg".to_string(),
+                url: "https://registry.npmjs.org/@scope/tar-pkg/-/tar-pkg-1.0.0.tgz".to_string()
+            }
+        );
     }
 
     #[test]

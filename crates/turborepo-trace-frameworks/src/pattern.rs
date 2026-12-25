@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Serialize, Serializer};
+pub use turborepo_trace_core::glob_regex::{glob_is_exact, glob_to_regex};
 
 use crate::inputs::TestPattern;
 
@@ -313,207 +314,6 @@ fn translate(src: &str, flags: &str) -> String {
     out
 }
 
-/// A glob compiled to a regex. Returns the regex source (anchored) and whether
-/// the translation over-approximates (`!(...)`).
-pub fn glob_to_regex(glob: &str) -> (String, bool) {
-    let g = glob.strip_prefix("./").unwrap_or(glob);
-    let mut approx = false;
-    let body = glob_body(g, &mut approx);
-    (format!("^{body}$"), approx)
-}
-
-fn glob_body(g: &str, approx: &mut bool) -> String {
-    let b: Vec<char> = g.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        // Extglobs.
-        if matches!(c, '?' | '*' | '+' | '@' | '!')
-            && b.get(i + 1) == Some(&'(')
-            && let Some(close) = find_close(&b, i + 1, '(', ')')
-        {
-            let inner: String = b[i + 2..close].iter().collect();
-            let alts: Vec<String> = split_top(&inner, '|')
-                .iter()
-                .map(|a| glob_body(a, approx))
-                .collect();
-            let group = format!("(?:{})", alts.join("|"));
-            match c {
-                '?' => out.push_str(&format!("{group}?")),
-                '*' => out.push_str(&format!("{group}*")),
-                '+' => out.push_str(&format!("{group}+")),
-                '@' => out.push_str(&group),
-                _ => {
-                    *approx = true;
-                    out.push_str("[^/]*");
-                }
-            }
-            i = close + 1;
-            continue;
-        }
-        match c {
-            '*' => {
-                if b.get(i + 1) == Some(&'*') {
-                    let at_seg_start = i == 0 || b[i - 1] == '/';
-                    let mut j = i + 2;
-                    while b.get(j) == Some(&'*') {
-                        j += 1;
-                    }
-                    if at_seg_start && b.get(j) == Some(&'/') {
-                        out.push_str("(?:.*/)?");
-                        i = j + 1;
-                    } else if at_seg_start && j == b.len() {
-                        out.push_str(".*");
-                        i = j;
-                    } else {
-                        out.push_str("[^/]*");
-                        i = j;
-                    }
-                    continue;
-                }
-                out.push_str("[^/]*");
-            }
-            '?' => out.push_str("[^/]"),
-            '[' => match find_close(&b, i, '[', ']') {
-                Some(close) if close > i + 1 => {
-                    let mut cls: String = b[i + 1..close].iter().collect();
-                    if let Some(rest) = cls.strip_prefix('!') {
-                        cls = format!("^{rest}");
-                    }
-                    out.push('[');
-                    out.push_str(&cls.replace('\\', "\\\\").replace('[', "\\["));
-                    out.push(']');
-                    i = close + 1;
-                    continue;
-                }
-                _ => out.push_str("\\["),
-            },
-            '{' => match find_close(&b, i, '{', '}') {
-                Some(close) => {
-                    let inner: String = b[i + 1..close].iter().collect();
-                    let parts = split_top(&inner, ',');
-                    if parts.len() > 1 {
-                        let alts: Vec<String> =
-                            parts.iter().map(|a| glob_body(a, approx)).collect();
-                        out.push_str(&format!("(?:{})", alts.join("|")));
-                    } else {
-                        out.push_str(&regex::escape(&format!("{{{inner}}}")));
-                    }
-                    i = close + 1;
-                    continue;
-                }
-                None => out.push_str("\\{"),
-            },
-            // A plain group: picomatch keeps parentheses as a regex group, with `|`
-            // alternatives (`*.(test|spec).ts`).
-            '(' => match find_close(&b, i, '(', ')') {
-                Some(close) => {
-                    let inner: String = b[i + 1..close].iter().collect();
-                    let alts: Vec<String> = split_top(&inner, '|')
-                        .iter()
-                        .map(|a| glob_body(a, approx))
-                        .collect();
-                    out.push_str(&format!("(?:{})", alts.join("|")));
-                    i = close + 1;
-                    continue;
-                }
-                None => out.push_str("\\("),
-            },
-            '\\' if i + 1 < b.len() => {
-                out.push_str(&regex::escape(&b[i + 1].to_string()));
-                i += 2;
-                continue;
-            }
-            c => out.push_str(&regex::escape(&c.to_string())),
-        }
-        i += 1;
-    }
-    out
-}
-
-fn find_close(b: &[char], open_at: usize, open: char, close: char) -> Option<usize> {
-    let mut depth = 0;
-    let mut i = open_at;
-    while i < b.len() {
-        if b[i] == '\\' {
-            i += 2;
-            continue;
-        }
-        if b[i] == open {
-            depth += 1;
-        } else if b[i] == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Splits on `sep` outside `{}`, `()` and `[]`.
-fn split_top(s: &str, sep: char) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut depth = 0i32;
-    let mut cur = String::new();
-    for c in s.chars() {
-        match c {
-            '{' | '(' | '[' => depth += 1,
-            '}' | ')' | ']' => depth -= 1,
-            _ => {}
-        }
-        if c == sep && depth == 0 {
-            out.push(std::mem::take(&mut cur));
-        } else {
-            cur.push(c);
-        }
-    }
-    out.push(cur);
-    out
-}
-
-/// Whether the translation of `glob` is exact: it uses only constructs
-/// [`glob_to_regex`] implements with picomatch's meaning. Not exact: a negated
-/// extglob (approximated), a brace range (`{1..3}`), a POSIX class
-/// (`[[:alpha:]]`), an unbalanced bracket, a backslash at the end, a `|`
-/// outside a group (picomatch passes it to its regex, where `**/*.test.ts|**/*.
-/// spec.ts` matches `a.test.ts`; the translator takes it literally). An adapter
-/// may only conclude "this pattern matches no file" from an exact one.
-pub fn glob_is_exact(glob: &str) -> bool {
-    let (re, approx) = glob_to_regex(glob);
-    if approx
-        || Regex::new(&re).is_err()
-        || glob.contains("[[:")
-        || glob.ends_with('\\')
-        || split_top(glob, '|').len() > 1
-    {
-        return false;
-    }
-    let b: Vec<char> = glob.chars().collect();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            '\\' => i += 1,
-            '{' => match find_close(&b, i, '{', '}') {
-                Some(close) => {
-                    let inner: String = b[i + 1..close].iter().collect();
-                    if inner.contains("..") {
-                        return false;
-                    }
-                }
-                None => return false,
-            },
-            '(' if find_close(&b, i, '(', ')').is_none() => return false,
-            '[' if find_close(&b, i, '[', ']').is_none() => return false,
-            _ => {}
-        }
-        i += 1;
-    }
-    true
-}
-
 /// Whether `s` contains glob syntax.
 pub fn is_glob(s: &str) -> bool {
     s.contains(['*', '?', '[', '{']) || s.contains("+(") || s.contains("@(") || s.contains("!(")
@@ -562,13 +362,271 @@ impl CompiledPattern {
 pub(crate) fn automaton_text(p: &TestPattern) -> String {
     match p {
         TestPattern::Glob(g) => glob_to_regex(g).0,
-        TestPattern::Regex(r) => translate(r.source(), r.flags()),
+        TestPattern::Regex(r) => regex_automaton_text(r),
     }
+}
+
+/// A JS regex as an expression in the `regex` crate's syntax.
+pub(crate) fn regex_automaton_text(r: &JsRegex) -> String {
+    translate(r.source(), r.flags())
 }
 
 /// Matches a glob against a path (convenience for tests and callers).
 pub fn glob_matches(glob: &str, path: &str) -> bool {
     Regex::new(&glob_to_regex(glob).0).is_ok_and(|r| r.is_match(path))
+}
+
+/// How many leading segments of `pattern` can be matched by `rel` as a prefix
+/// of some descendant path (higher is more specific). `None` when `rel` is
+/// incompatible with the pattern's anchored prefix.
+///
+/// Compatibility is decided by the glob's full automaton ([`GlobMatcher`]),
+/// so constructs that cross directory segments (extglobs, globstar) are
+/// matched with the same semantics as [`glob_matches`]. The rank itself is a
+/// specificity hint for ordering recovery routes.
+pub fn prefix_rank(pattern: &str, rel: &str) -> Option<usize> {
+    GlobMatcher::new(pattern).rank(rel)
+}
+
+/// The full glob automaton's state after `rel`, encoded as words of bits.
+/// Two paths with equal states match the same descendants.
+pub fn prefix_state(pattern: &str, rel: &str) -> Vec<u64> {
+    GlobMatcher::new(pattern).state(rel)
+}
+
+enum GlobRead {
+    Invalid,
+    Dead,
+    State(regex_automata::util::primitives::StateID),
+    Fallback,
+}
+
+/// A glob's full-match automaton over path bytes, used by recovery filters to
+/// rank and distinguish routes with exactly the semantics of
+/// [`glob_matches`] / [`CompiledPattern`].
+pub(crate) struct GlobMatcher {
+    dfa: Option<regex_automata::dfa::dense::DFA<Vec<u32>>>,
+    invalid: bool,
+    /// Per brace alternative, the compiled segment matchers used only as a
+    /// progress hint when ranking compatible routes.
+    segments: Vec<Vec<Segment>>,
+}
+
+enum Segment {
+    Globstar,
+    Matcher(Option<Regex>),
+}
+
+impl Segment {
+    fn matches(&self, segment: &str) -> bool {
+        match self {
+            Segment::Globstar => false,
+            Segment::Matcher(Some(re)) => re.is_match(segment),
+            Segment::Matcher(None) => false,
+        }
+    }
+}
+
+impl GlobMatcher {
+    pub(crate) fn new(pattern: &str) -> Self {
+        let (source, _) = glob_to_regex(pattern);
+        let invalid = Regex::new(&source).is_err();
+        let dfa = if invalid {
+            None
+        } else {
+            use regex_automata::dfa::{StartKind, dense};
+            dense::Builder::new()
+                .configure(
+                    dense::Config::new()
+                        .start_kind(StartKind::Unanchored)
+                        .dfa_size_limit(Some(1 << 20))
+                        .determinize_size_limit(Some(1 << 20)),
+                )
+                .build(&source)
+                .ok()
+        };
+        let segments = expand_braces(pattern)
+            .into_iter()
+            .map(|pat| {
+                let pat = pat.strip_prefix("./").unwrap_or(&pat);
+                pat.split('/')
+                    .filter(|seg| !seg.is_empty())
+                    .map(|seg| {
+                        if seg == "**" {
+                            Segment::Globstar
+                        } else {
+                            Segment::Matcher(Regex::new(&glob_to_regex(seg).0).ok())
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            dfa,
+            invalid,
+            segments,
+        }
+    }
+
+    fn segment_prefix_rank(&self, rel: &str) -> Option<usize> {
+        let rel: Vec<&str> = rel.split('/').filter(|seg| !seg.is_empty()).collect();
+        self.segments
+            .iter()
+            .filter_map(|segments| {
+                segment_prefix_state(segments, &rel)
+                    .iter()
+                    .rposition(|&x| x)
+            })
+            .max()
+    }
+
+    fn read(&self, subject: &str) -> GlobRead {
+        if self.invalid {
+            return GlobRead::Invalid;
+        }
+        let Some(dfa) = &self.dfa else {
+            return GlobRead::Fallback;
+        };
+        use regex_automata::dfa::Automaton;
+        let input = regex_automata::Input::new(subject.as_bytes());
+        let Ok(mut sid) = dfa.start_state_forward(&input) else {
+            return GlobRead::Fallback;
+        };
+        for &b in subject.as_bytes() {
+            sid = dfa.next_state(sid, b);
+            if dfa.is_quit_state(sid) {
+                return GlobRead::Fallback;
+            }
+            if dfa.is_dead_state(sid) {
+                return GlobRead::Dead;
+            }
+        }
+        GlobRead::State(sid)
+    }
+
+    pub(crate) fn rank(&self, subject: &str) -> Option<usize> {
+        match self.read(subject) {
+            GlobRead::Invalid | GlobRead::Dead => None,
+            GlobRead::State(_) | GlobRead::Fallback => {
+                Some(self.segment_prefix_rank(subject).unwrap_or(0))
+            }
+        }
+    }
+
+    pub(crate) fn state(&self, subject: &str) -> Vec<u64> {
+        match self.read(subject) {
+            GlobRead::Invalid => vec![3],
+            GlobRead::Dead => vec![4],
+            GlobRead::State(sid) => vec![0, u64::from(sid.as_u32())],
+            GlobRead::Fallback => subject_bytes_state(subject),
+        }
+    }
+}
+
+fn subject_bytes_state(subject: &str) -> Vec<u64> {
+    let mut out = vec![2];
+    for chunk in subject.as_bytes().chunks(8) {
+        let mut word = 0u64;
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= u64::from(b) << (8 * i);
+        }
+        out.push(word);
+    }
+    out
+}
+
+fn segment_prefix_state(segments: &[Segment], rel: &[&str]) -> Vec<bool> {
+    let n = segments.len();
+    let mut states = vec![false; n + 1];
+    states[0] = true;
+    let close = |states: &mut Vec<bool>| {
+        let mut i = 0;
+        while i < n {
+            if states[i] && matches!(segments[i], Segment::Globstar) {
+                states[i + 1] = true;
+            }
+            i += 1;
+        }
+    };
+    close(&mut states);
+    for seg in rel {
+        let mut next = vec![false; n + 1];
+        for j in 0..=n {
+            if !states[j] {
+                continue;
+            }
+            if j < n && matches!(segments[j], Segment::Globstar) {
+                next[j] = true;
+            } else if j < n && segments[j].matches(seg) {
+                next[j + 1] = true;
+            }
+        }
+        close(&mut next);
+        states = next;
+    }
+    states
+}
+
+pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
+    expand_braces_capped(pattern).0
+}
+
+/// Expands `{a,b}` alternatives up to 256 results and reports whether any
+/// alternatives were dropped.
+pub(crate) fn expand_braces_capped(pattern: &str) -> (Vec<String>, bool) {
+    let b = pattern.as_bytes();
+    let Some(open) = b.iter().position(|&c| c == b'{') else {
+        return (vec![pattern.to_string()], false);
+    };
+    let mut depth = 0;
+    let mut close = None;
+    let mut commas = Vec::new();
+    for (i, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            b',' if depth == 1 => commas.push(i),
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return (vec![pattern.to_string()], false);
+    };
+    if commas.is_empty() {
+        return (vec![pattern.to_string()], false);
+    }
+    let mut starts = Vec::with_capacity(commas.len() + 1);
+    starts.push(open + 1);
+    starts.extend(commas.iter().map(|c| c + 1));
+    let mut ends = commas;
+    ends.push(close);
+    let prefix = &pattern[..open];
+    let suffix = &pattern[close + 1..];
+    let mut out = Vec::new();
+    let mut truncated = false;
+    for (start, end) in starts.iter().zip(&ends) {
+        if out.len() >= 256 {
+            truncated = true;
+            break;
+        }
+        let alt = &pattern[*start..*end];
+        let (rest, rest_truncated) = expand_braces_capped(&format!("{prefix}{alt}{suffix}"));
+        truncated |= rest_truncated;
+        for expanded in rest {
+            if out.len() >= 256 {
+                truncated = true;
+                break;
+            }
+            out.push(expanded);
+        }
+    }
+    (out, truncated)
 }
 
 #[cfg(test)]

@@ -6,13 +6,13 @@ use turbopath::AbsoluteSystemPath;
 use turborepo_boundaries::{BoundariesChecker, BoundariesContext};
 use turborepo_run::{boundaries::RunTurboJsonProvider, builder::RunBuilder};
 use turborepo_signals::{SignalHandler, listeners::get_signal};
+use turborepo_style::{BOLD_GREEN, color};
 use turborepo_telemetry::events::command::CommandEventBuilder;
-use turborepo_ui::{BOLD_GREEN, color};
 
-use crate::{cli, cli::BoundariesIgnore, commands::CommandBase};
+use crate::{cli, cli::BoundariesIgnore, commands::RunCtx};
 
 pub async fn run(
-    base: CommandBase,
+    base: RunCtx,
     telemetry: CommandEventBuilder,
     ignore: Option<BoundariesIgnore>,
     reason: Option<String>,
@@ -52,10 +52,10 @@ pub async fn run(
                     "automatically added by `turbo boundaries --ignore=all`".to_string()
                 })),
                 BoundariesIgnore::Prompt => {
-                    print!("{esc}c", esc = 27 as char);
-                    println!();
-                    println!();
-                    println!("{:?}", Report::new(diagnostic.clone()));
+                    turborepo_stdio::stdout!("{esc}c", esc = 27 as char);
+                    turborepo_stdio::stdoutln!();
+                    turborepo_stdio::stdoutln!();
+                    turborepo_stdio::stdoutln!("{:?}", Report::new(diagnostic.clone()));
                     let prompt = format!(
                         "Ignore this error by adding a {} comment?",
                         color!(run.color_config(), BOLD_GREEN, "@boundaries-ignore"),
@@ -90,7 +90,7 @@ pub async fn run(
                 Ok(path) => path.to_string(),
                 Err(_) => path.to_string(),
             };
-            println!(
+            turborepo_stdio::stdoutln!(
                 "{} {}",
                 color!(run.color_config(), BOLD_GREEN, "patching"),
                 short_path

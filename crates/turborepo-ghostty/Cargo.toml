@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Ghostty virtual terminal integration for the Turborepo TUI"
 
+[package.metadata]
+concept = "Virtual terminal that turns task output bytes into a screen the terminal UI draws."
+
 [lints]
 workspace = true
 

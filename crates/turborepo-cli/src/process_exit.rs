@@ -1,4 +1,5 @@
 //! Final process termination after explicit CLI cleanup.
+#![allow(clippy::disallowed_methods)]
 
 /// Exit with the CLI's status, preserving all 32 status bits on Windows.
 ///
@@ -13,14 +14,14 @@ pub fn exit(code: i32) -> ! {
 
     #[cfg(windows)]
     {
-        use std::io::{self, Write};
+        use std::io::Write;
 
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
         // Preserve the stdio flushing normally performed by Rust's exit cleanup.
         // As with that cleanup, output errors must not change the requested status.
-        let _ = io::stdout().flush();
-        let _ = io::stderr().flush();
+        let _ = turborepo_stdio::stdout().flush();
+        let _ = turborepo_stdio::stderr().flush();
 
         // SAFETY: GetCurrentProcess returns a valid pseudo-handle with termination
         // access. The cast preserves the full DWORD bit pattern, including negative

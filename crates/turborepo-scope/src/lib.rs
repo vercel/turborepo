@@ -17,6 +17,8 @@
 // Module declarations
 mod change_detector;
 pub mod filter;
+mod package_matcher;
+mod selection;
 pub mod simple_glob;
 pub mod target_selector;
 
@@ -24,29 +26,31 @@ use std::collections::HashMap;
 
 pub use change_detector::{ChangedFilesDetector, GitChangeDetector, ScopeChangeDetector};
 pub use filter::{FilterResolver, PackageInference, ResolutionError};
-pub use target_selector::{GitRange, InvalidSelectorError, TargetSelector};
+pub use package_matcher::PackageMatcher;
+pub use selection::Selection;
+pub use target_selector::{GitRange, InvalidSelectorError, TargetSelector, parse_target_selectors};
 use turbopath::AbsoluteSystemPath;
 use turborepo_repository::{
     change_mapper::PackageInclusionReason,
     package_graph::{PackageGraph, PackageName},
 };
-use turborepo_types::{FilterMode, ScopeOpts};
+use turborepo_types::FilterMode;
 
 /// Resolve through the production scope entry point with an injected change
 /// detector. Repository discovery and Git observations can both be supplied in
 /// memory by contract tests without changing the CLI path above.
-#[tracing::instrument(skip(opts, pkg_graph, change_detector))]
+#[tracing::instrument(skip(selection, pkg_graph, change_detector))]
 pub fn resolve_packages_with_change_detector<T: GitChangeDetector>(
-    opts: &ScopeOpts,
+    selection: &Selection,
     turbo_root: &AbsoluteSystemPath,
     pkg_graph: &PackageGraph,
     change_detector: T,
 ) -> Result<(HashMap<PackageName, PackageInclusionReason>, FilterMode), ResolutionError> {
-    let pkg_inference = opts.pkg_inference_root.as_ref().map(|pkg_inference_path| {
+    let pkg_inference = selection.pkg_inference_root().map(|pkg_inference_path| {
         PackageInference::calculate(turbo_root, pkg_inference_path, pkg_graph)
     });
     FilterResolver::new_with_change_detector(pkg_graph, turbo_root, pkg_inference, change_detector)
-        .resolve(&opts.affected_range, opts.get_filters())
+        .resolve(selection)
 }
 
 #[cfg(test)]

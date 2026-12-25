@@ -7,6 +7,8 @@
 //! - Integration with output watchers for output tracking
 //! - Task definition-aware output glob handling
 
+mod logs;
+
 use std::{
     collections::HashSet,
     io::Write,
@@ -15,6 +17,7 @@ use std::{
     time::Duration,
 };
 
+use globwalk::PatternSet;
 use itertools::Itertools;
 use tokio::sync::oneshot;
 use tracing::{debug, info, log::warn};
@@ -22,25 +25,29 @@ use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };
 use turborepo_cache::{
-    AsyncCache, CacheError, CacheHitMetadata, CacheOpts, CacheSource, http::UploadMap,
+    ArchivePathRemap, AsyncCache, CacheError, CacheHitMetadata, CacheOpts, CacheSource, UploadMap,
 };
 use turborepo_hash::{FileHashes, TurboHash};
+use turborepo_log::{CacheResult, OutputChannel, OutputLogs, grouping::TaskHandle};
 use turborepo_repository::package_graph::PackageTaskContext;
-use turborepo_scm::SCM;
+use turborepo_scm::{LazyGitState, SCM};
+use turborepo_style::{ColorConfig, ColorStripWriter, GREY, color};
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
 use turborepo_types::{
-    OutputLogsMode, RunCacheOpts, TaskDefinition, TaskDefinitionExt, TaskOutputs, TaskOutputsExt,
+    OutputLogsMode, RunCacheOpts, TaskDefinition, TaskDefinitionExt, TaskLogSpec, TaskOutputs,
+    TaskOutputsExt,
 };
-use turborepo_ui::{
-    ColorConfig, ColorStripWriter, GREY, LogWriter, color, tui::event::CacheResult,
-};
+
+pub use crate::logs::LogWriter;
 
 /// Errors that can occur during cache operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Failed to replay logs: {0}")]
-    Ui(#[from] turborepo_ui::Error),
+    #[error("Cannot read logs: {0}")]
+    CannotReadLogs(#[source] std::io::Error),
+    #[error("Cannot write logs: {0}")]
+    CannotWriteLogs(#[source] std::io::Error),
     #[error("Failed to access cache: {0}")]
     Cache(#[from] turborepo_cache::CacheError),
     #[error("Failed to find outputs to save: {0}")]
@@ -88,7 +95,7 @@ pub trait OutputWatcher: Send + Sync {
     fn get_changed_outputs(
         &self,
         hash: String,
-        output_globs: Vec<String>,
+        output_globs: PatternSet,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<HashSet<String>, OutputWatcherError>> + Send>,
     >;
@@ -98,8 +105,7 @@ pub trait OutputWatcher: Send + Sync {
     fn notify_outputs_written(
         &self,
         hash: String,
-        output_globs: Vec<String>,
-        output_exclusion_globs: Vec<String>,
+        output_globs: PatternSet,
         time_saved: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OutputWatcherError>> + Send>>;
 }
@@ -124,6 +130,9 @@ pub struct RunCache {
     repo_root: AbsoluteSystemPathBuf,
     output_watcher: Option<Arc<dyn OutputWatcher>>,
     ui: ColorConfig,
+    /// The Git state each written entry records, captured in the background at
+    /// run start.
+    scm_state: LazyGitState,
     /// When using `outputLogs: "errors-only"`, show task hashes when tasks
     /// complete successfully. Controlled by the `errorsOnlyShowHash` future
     /// flag.
@@ -144,6 +153,7 @@ pub struct TaskCacheContext<'task, 'package> {
 
 /// Trait used to output cache information to user
 impl RunCache {
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         cache: AsyncCache,
         repo_root: &AbsoluteSystemPath,
@@ -152,6 +162,7 @@ impl RunCache {
         output_watcher: Option<Arc<dyn OutputWatcher>>,
         ui: ColorConfig,
         is_dry_run: bool,
+        scm_state: LazyGitState,
     ) -> Self {
         let task_output_logs = if is_dry_run {
             Some(OutputLogsMode::None)
@@ -169,6 +180,7 @@ impl RunCache {
             output_watcher,
             ui,
             errors_only_show_hash: run_cache_opts.errors_only_show_hash,
+            scm_state,
         }
     }
 
@@ -195,17 +207,13 @@ impl RunCache {
             });
         }
         let package_directory = package_context.directory();
-        let log_file_path = self.repo_root.resolve(package_directory).resolve(
-            &TaskDefinition::workspace_relative_log_file(
-                task_id.task(),
-                package_context.log_namespace(),
-            ),
-        );
-        let repo_relative_globs = task_definition.repo_relative_hashable_outputs(
-            &task_id,
-            package_directory,
-            package_context.log_namespace(),
-        );
+        let log_spec = package_context.task_log(task_id.task());
+        let log_file_path = self.repo_root.resolve(log_spec.disk_path());
+        let log_remap = ArchivePathRemap::single(
+            log_spec.disk_path().to_owned(),
+            log_spec.archive_path().to_owned(),
+        )?;
+        let user_output_globs = task_definition.repo_relative_user_outputs(package_directory);
 
         let mut task_output_logs = task_definition.output_logs;
         if let Some(task_output_logs_override) = self.task_output_logs {
@@ -217,13 +225,14 @@ impl RunCache {
         Ok(TaskCache {
             expanded_outputs: Vec::new(),
             run_cache: self.clone(),
-            repo_relative_globs,
+            user_output_globs,
             hash: hash.to_owned(),
             task_id,
             task_output_logs,
             caching_disabled,
             log_file_path,
-            scoped_log: package_context.log_namespace().is_some(),
+            log_spec,
+            log_remap,
             shared_physical_directories: package_context.shared_physical_directories(),
             output_watcher: self.output_watcher.clone(),
             ui: self.ui,
@@ -281,6 +290,34 @@ fn has_scoped_task_log_name(path: &AbsoluteSystemPath) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(turborepo_types::is_scoped_task_log_filename)
+}
+
+fn has_centralized_task_log_name(path: &AbsoluteSystemPath) -> bool {
+    path.as_std_path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(turborepo_types::is_centralized_task_log_filename)
+}
+
+fn resolve_centralized_log_dir(
+    repo_root: &AbsoluteSystemPath,
+) -> (AbsoluteSystemPathBuf, AbsoluteSystemPathBuf) {
+    let centralized_dir_rel = turborepo_types::centralized_task_log_dir();
+    let logical = repo_root.resolve(&centralized_dir_rel);
+    let real_repo_root = repo_root
+        .to_realpath()
+        .unwrap_or_else(|_| repo_root.to_owned());
+    let physical = logical
+        .to_realpath()
+        .ok()
+        .or_else(|| {
+            logical
+                .parent()
+                .and_then(|parent| parent.to_realpath().ok())
+                .map(|parent| parent.join_component(turborepo_types::TASK_LOG_SUBDIR))
+        })
+        .unwrap_or_else(|| real_repo_root.resolve(&centralized_dir_rel));
+    (logical, physical)
 }
 
 fn expand_symlinked_output_roots(
@@ -404,14 +441,13 @@ fn exclusions_for_symlinked_prefix(
 pub struct TaskCache {
     expanded_outputs: Vec<AnchoredSystemPathBuf>,
     run_cache: Arc<RunCache>,
-    repo_relative_globs: TaskOutputs,
+    user_output_globs: TaskOutputs,
     hash: String,
     task_output_logs: OutputLogsMode,
     caching_disabled: bool,
     log_file_path: AbsoluteSystemPathBuf,
-    /// Use authoritative scope metadata: a legacy task name can resemble a
-    /// scoped filename without opting into scoped-log behavior.
-    scoped_log: bool,
+    log_spec: TaskLogSpec,
+    log_remap: ArchivePathRemap,
     shared_physical_directories: Arc<HashSet<std::path::PathBuf>>,
     output_watcher: Option<Arc<dyn OutputWatcher>>,
     ui: ColorConfig,
@@ -424,8 +460,8 @@ pub struct TaskCache {
 }
 
 impl TaskCache {
-    pub fn output_logs(&self) -> OutputLogsMode {
-        self.task_output_logs
+    pub fn output_logs(&self) -> OutputLogs {
+        log_output_logs(self.task_output_logs)
     }
 
     pub fn is_caching_disabled(&self) -> bool {
@@ -433,29 +469,20 @@ impl TaskCache {
     }
 
     /// Will read log file and write to output a line at a time
-    fn replay_log_file(
-        &self,
-        task_handle: &mut turborepo_log::grouping::TaskHandle,
-    ) -> Result<(), Error> {
+    fn replay_log_file(&self, task_handle: &mut TaskHandle) -> Result<(), Error> {
         if self.log_file_path.exists() {
-            let writer =
-                self.display_writer(task_handle.writer(turborepo_log::OutputChannel::Stdout));
-            turborepo_ui::replay_logs(writer, &self.log_file_path)?;
+            let writer = self.display_writer(task_handle.writer(OutputChannel::Stdout));
+            logs::replay_logs(writer, &self.log_file_path)?;
         }
 
         Ok(())
     }
 
-    pub fn on_error(
-        &self,
-        task_handle: &mut turborepo_log::grouping::TaskHandle,
-        tui_sender: Option<&turborepo_ui::sender::TaskSender>,
-    ) -> Result<(), Error> {
+    pub fn on_error(&self, task_handle: &mut TaskHandle) -> Result<(), Error> {
         if self.task_output_logs == OutputLogsMode::ErrorsOnly {
             if !self.errors_only_show_hash {
                 self.write_status(
                     task_handle,
-                    tui_sender,
                     &format!(
                         "cache miss, executing {}",
                         color!(self.ui, GREY, "{}", self.hash)
@@ -469,24 +496,17 @@ impl TaskCache {
         Ok(())
     }
 
-    /// Write a cache status message to the task output stream.
+    /// Report a cache status to the run's sinks through the task's handle,
+    /// and write its line to the task output stream.
     ///
-    /// This renders as plain text with the task's prefix — matching
-    /// the old `PrefixedUI::output()` behavior. Empty messages are
-    /// silently ignored.
-    fn write_status(
-        &self,
-        task_handle: &mut turborepo_log::grouping::TaskHandle,
-        tui_sender: Option<&turborepo_ui::sender::TaskSender>,
-        message: &str,
-        result: turborepo_ui::tui::event::CacheResult,
-    ) {
-        if let Some(sender) = tui_sender {
-            sender.status(message, result, self.task_output_logs.into());
-        }
+    /// The line renders as plain text with the task's prefix — matching the
+    /// old `PrefixedUI::output()` behavior. An empty message still reports
+    /// the cache result, which log persistence needs, but writes no line.
+    fn write_status(&self, task_handle: &mut TaskHandle, message: &str, result: CacheResult) {
+        task_handle.cache_status(message, result, log_output_logs(self.task_output_logs));
         if !message.is_empty() {
             let line = format!("{message}\n");
-            task_handle.task_output(turborepo_log::OutputChannel::Stdout, line.as_bytes());
+            task_handle.task_output(OutputChannel::Stdout, line.as_bytes());
         }
     }
 
@@ -531,39 +551,29 @@ impl TaskCache {
                 .is_some_and(|directory| self.shared_physical_directories.contains(directory))
     }
 
-    fn scoped_log_glob(&self) -> Option<String> {
-        self.scoped_log.then(|| {
-            AnchoredSystemPathBuf::relative_path_between(
-                &self.run_cache.repo_root,
-                &self.log_file_path,
-            )
-            .to_unix()
-            .to_string()
-        })
+    fn task_log_watcher_key(&self) -> String {
+        format!("{}-task-log", self.hash)
     }
 
     async fn notify_outputs_written(
         &self,
         watcher: &dyn OutputWatcher,
-        inclusions: Vec<String>,
-        exclusions: Vec<String>,
+        output_patterns: PatternSet,
         time_saved: u64,
     ) -> Result<(), OutputWatcherError> {
-        watcher
-            .notify_outputs_written(self.hash.clone(), inclusions, exclusions, time_saved)
-            .await?;
-        if let Some(log) = self.scoped_log_glob() {
-            // A separate registration lets the implicit log override user
-            // exclusions without weakening exclusions for ordinary artifacts.
+        if !output_patterns.inclusions().is_empty() {
             watcher
-                .notify_outputs_written(
-                    format!("{}-task-log", self.hash),
-                    vec![log],
-                    Vec::new(),
-                    time_saved,
-                )
+                .notify_outputs_written(self.hash.clone(), output_patterns, time_saved)
                 .await?;
         }
+        let log_glob = self.log_spec.disk_unix_path().to_string();
+        watcher
+            .notify_outputs_written(
+                self.task_log_watcher_key(),
+                PatternSet::new(&[log_glob], &[] as &[String]),
+                time_saved,
+            )
+            .await?;
         Ok(())
     }
 
@@ -585,8 +595,7 @@ impl TaskCache {
 
     pub async fn restore_outputs(
         &mut self,
-        task_handle: &mut turborepo_log::grouping::TaskHandle,
-        tui_sender: Option<&turborepo_ui::sender::TaskSender>,
+        task_handle: &mut TaskHandle,
         telemetry: &PackageTaskEventBuilder,
     ) -> Result<Option<CacheHitMetadata>, Error> {
         if self.caching_disabled || self.run_cache.reads_disabled {
@@ -609,64 +618,60 @@ impl TaskCache {
                     color!(self.ui, GREY, "{}", self.hash)
                 )
             };
-            self.write_status(
-                task_handle,
-                tui_sender,
-                &message,
-                turborepo_ui::tui::event::CacheResult::Miss,
-            );
+            self.write_status(task_handle, &message, CacheResult::Miss);
 
             return Ok(None);
         }
 
-        let validated_inclusions = self.repo_relative_globs.validated_inclusions()?;
+        let validated_inclusions = self.user_output_globs.validated_inclusions()?;
+        let validated_exclusions = self.user_output_globs.validated_exclusions()?;
 
         // If an output watcher is connected, check whether outputs have changed
         // since they were last written. When outputs are already on disk and
         // unchanged, we can skip the cache restore entirely — avoiding file writes
         // that would otherwise trigger the file watcher and cause an infinite
         // rebuild loop in `turbo watch`.
-        let inclusion_strings: Vec<String> = validated_inclusions
-            .iter()
-            .map(|g| g.as_ref().to_string())
-            .collect();
-        let changed_output_count = if let Some(output_watcher) = &self.output_watcher {
-            match output_watcher
-                .get_changed_outputs(self.hash.to_string(), inclusion_strings.clone())
-                .await
-            {
-                Ok(changed_output_globs) => changed_output_globs.len(),
-                Err(err) => {
-                    telemetry.track_error(TrackedErrors::DaemonSkipOutputRestoreCheckFailed);
-                    debug!(
-                        "Failed to check if we can skip restoring outputs for {}: {}. Proceeding \
-                         to check cache",
-                        self.task_id, err
-                    );
-                    self.repo_relative_globs.inclusions.len()
-                }
-            }
-        } else {
-            self.repo_relative_globs.inclusions.len()
-        };
+        let output_patterns = PatternSet::new(&validated_inclusions, &validated_exclusions);
 
-        let scoped_log_changed =
-            if let (Some(watcher), Some(log)) = (&self.output_watcher, self.scoped_log_glob()) {
-                match watcher
-                    .get_changed_outputs(format!("{}-task-log", self.hash), vec![log])
+        let has_changed_outputs = if let Some(output_watcher) = &self.output_watcher {
+            let user_outputs_changed = if output_patterns.inclusions().is_empty() {
+                false
+            } else {
+                match output_watcher
+                    .get_changed_outputs(self.hash.to_string(), output_patterns.clone())
                     .await
                 {
-                    Ok(changed) => !changed.is_empty(),
-                    Err(error) => {
-                        telemetry.track_error(TrackedErrors::DaemonSkipOutputRestoreCheckFailed);
-                        debug!(%error, "Failed to check scoped task log; restoring from cache");
+                    Ok(changed_output_globs) => !changed_output_globs.is_empty(),
+                    Err(err) => {
+                        telemetry.track_error(TrackedErrors::WatcherSkipOutputRestoreCheckFailed);
+                        debug!(
+                            "Failed to check if we can skip restoring outputs for {}: {}. \
+                             Proceeding to check cache",
+                            self.task_id, err
+                        );
                         true
                     }
                 }
-            } else {
-                false
             };
-        let has_changed_outputs = changed_output_count > 0 || scoped_log_changed;
+            let log_glob = self.log_spec.disk_unix_path().to_string();
+            let task_log_changed = match output_watcher
+                .get_changed_outputs(
+                    self.task_log_watcher_key(),
+                    PatternSet::new(&[log_glob], &[] as &[String]),
+                )
+                .await
+            {
+                Ok(changed) => !changed.is_empty(),
+                Err(error) => {
+                    telemetry.track_error(TrackedErrors::WatcherSkipOutputRestoreCheckFailed);
+                    debug!(%error, "Failed to check task log; restoring from cache");
+                    true
+                }
+            };
+            user_outputs_changed || task_log_changed
+        } else {
+            true
+        };
 
         let cache_status = if has_changed_outputs {
             // Note that we currently don't use the output globs when restoring, but we
@@ -675,10 +680,10 @@ impl TaskCache {
             let cache_status = self
                 .run_cache
                 .cache
-                .fetch(&self.run_cache.repo_root, &self.hash)
+                .fetch_with_remap(&self.run_cache.repo_root, &self.hash, &self.log_remap)
                 .await?;
 
-            let Some((cache_hit_metadata, restored_files)) = cache_status else {
+            let Some((cache_hit_metadata, mut restored_files)) = cache_status else {
                 let message = if self.task_output_logs == OutputLogsMode::ErrorsOnly
                     && self.errors_only_show_hash
                 {
@@ -698,33 +703,26 @@ impl TaskCache {
                         color!(self.ui, GREY, "{}", self.hash)
                     )
                 };
-                self.write_status(task_handle, tui_sender, &message, CacheResult::Miss);
+                self.write_status(task_handle, &message, CacheResult::Miss);
 
                 return Ok(None);
             };
 
+            restored_files.sort();
             self.expanded_outputs = restored_files;
 
-            if let Some(output_watcher) = &self.output_watcher {
-                let exclusion_strings: Vec<String> = self
-                    .repo_relative_globs
-                    .validated_exclusions()?
-                    .iter()
-                    .map(|g| g.as_ref().to_string())
-                    .collect();
-                if let Err(err) = self
+            if let Some(output_watcher) = &self.output_watcher
+                && let Err(err) = self
                     .notify_outputs_written(
                         output_watcher.as_ref(),
-                        inclusion_strings.clone(),
-                        exclusion_strings,
+                        output_patterns,
                         cache_hit_metadata.time_saved,
                     )
                     .await
-                {
-                    telemetry.track_error(TrackedErrors::DaemonFailedToMarkOutputsAsCached);
-                    let task_id = &self.task_id;
-                    debug!("Failed to mark outputs as cached for {task_id}: {err}");
-                }
+            {
+                telemetry.track_error(TrackedErrors::WatcherFailedToMarkOutputsAsCached);
+                let task_id = &self.task_id;
+                debug!("Failed to mark outputs as cached for {task_id}: {err}");
             }
 
             Some(cache_hit_metadata)
@@ -751,7 +749,6 @@ impl TaskCache {
             OutputLogsMode::HashOnly | OutputLogsMode::NewOnly => {
                 self.write_status(
                     task_handle,
-                    tui_sender,
                     &format!(
                         "cache hit{}, suppressing logs {}",
                         more_context,
@@ -764,7 +761,6 @@ impl TaskCache {
                 debug!("log file path: {}", self.log_file_path);
                 self.write_status(
                     task_handle,
-                    tui_sender,
                     &format!(
                         "cache hit{}, replaying logs {}",
                         more_context,
@@ -778,7 +774,6 @@ impl TaskCache {
                 debug!("log file path: {}", self.log_file_path);
                 self.write_status(
                     task_handle,
-                    tui_sender,
                     &format!(
                         "cache hit{}, replaying logs (no errors) {}",
                         more_context,
@@ -802,59 +797,80 @@ impl TaskCache {
             return Ok(());
         }
 
-        debug!("caching outputs: outputs: {:?}", &self.repo_relative_globs);
+        debug!("caching outputs: outputs: {:?}", &self.user_output_globs);
 
-        let validated_inclusions = self.repo_relative_globs.validated_inclusions()?;
-        let validated_exclusions = self.repo_relative_globs.validated_exclusions()?;
-        let files_to_be_cached = globwalk::globwalk(
-            &self.run_cache.repo_root,
-            &validated_inclusions,
-            &validated_exclusions,
-            globwalk::WalkType::All,
-        )?;
-        let followed_outputs = expand_symlinked_output_roots(
-            &self.run_cache.repo_root,
-            &validated_inclusions,
-            &validated_exclusions,
-        )?;
-        let mut files_to_be_cached = files_to_be_cached
-            .into_iter()
-            .chain(followed_outputs.iter().cloned())
-            .collect::<HashSet<_>>();
+        let validated_inclusions = self.user_output_globs.validated_inclusions()?;
+        let validated_exclusions = self.user_output_globs.validated_exclusions()?;
 
-        // Broad user output globs must not bundle a peer's managed task log,
-        // including through an output-directory symlink. Only followed outputs
-        // and digest-named log candidates need physical-path lookups; ordinary
-        // artifacts stay cheap. Literal alias paths need the same protection.
-        if !self.shared_physical_directories.is_empty() {
-            files_to_be_cached.retain(|path| {
-                if path == &self.log_file_path {
-                    return true;
-                }
-                if self.is_managed_scoped_log(path) {
+        let (mut user_files, followed_outputs) = if validated_inclusions.is_empty() {
+            (HashSet::new(), HashSet::new())
+        } else {
+            let files_to_be_cached = globwalk::globwalk(
+                &self.run_cache.repo_root,
+                &validated_inclusions,
+                &validated_exclusions,
+                globwalk::WalkType::All,
+            )?;
+            let followed_outputs = expand_symlinked_output_roots(
+                &self.run_cache.repo_root,
+                &validated_inclusions,
+                &validated_exclusions,
+            )?;
+            let merged = files_to_be_cached
+                .into_iter()
+                .chain(followed_outputs.iter().cloned())
+                .collect::<HashSet<_>>();
+            (merged, followed_outputs)
+        };
+
+        if !user_files.is_empty() {
+            let (logical_centralized_dir, real_centralized_dir) =
+                resolve_centralized_log_dir(&self.run_cache.repo_root);
+            let logical_legacy_log = self
+                .run_cache
+                .repo_root
+                .resolve(self.log_spec.archive_path());
+            let real_legacy_log = logical_legacy_log.to_realpath().ok();
+            let legacy_log_file_name = self.log_spec.archive_path().as_path().file_name();
+
+            user_files.retain(|path| {
+                if path == &logical_centralized_dir || logical_centralized_dir.contains(path) {
                     return false;
                 }
-                (!followed_outputs.contains(path) && !has_scoped_task_log_name(path))
-                    || path
-                        .to_realpath()
-                        .map(|physical| !self.is_managed_scoped_log(&physical))
-                        .unwrap_or(true)
+                if path == &logical_legacy_log {
+                    return false;
+                }
+                if !self.shared_physical_directories.is_empty() && self.is_managed_scoped_log(path)
+                {
+                    return false;
+                }
+                let needs_physical_check = followed_outputs.contains(path)
+                    || has_centralized_task_log_name(path)
+                    || has_scoped_task_log_name(path)
+                    || path.as_std_path().file_name() == legacy_log_file_name;
+                if needs_physical_check
+                    && let Ok(physical) = path.to_realpath()
+                    && (physical == real_centralized_dir
+                        || real_centralized_dir.contains(&physical)
+                        || real_legacy_log
+                            .as_ref()
+                            .is_some_and(|real_legacy| &physical == real_legacy)
+                        || (!self.shared_physical_directories.is_empty()
+                            && self.is_managed_scoped_log(&physical)))
+                {
+                    return false;
+                }
+                true
             });
         }
-        // Scoped logs are implicit outputs, even when a user glob excludes them.
-        if self.scoped_log && self.log_file_path.exists() {
-            files_to_be_cached.insert(self.log_file_path.clone());
-        }
 
-        for path in &files_to_be_cached {
+        for path in &user_files {
             if !self.run_cache.repo_root.contains(path) {
                 return Err(Error::OutputOutsideRepo(path.to_string()));
             }
         }
 
-        // If we're only caching the log output, *and* output globs are not empty,
-        // we should warn the user
-        if files_to_be_cached.len() == 1 && !self.repo_relative_globs.is_empty() {
+        if !self.user_output_globs.inclusions.is_empty() && user_files.is_empty() {
             let _ = self.warnings.lock().map(|mut warnings| {
                 warnings.push(format!(
                     "no output files found for task {}. Please check your `outputs` key in \
@@ -864,6 +880,11 @@ impl TaskCache {
             });
         }
 
+        let mut files_to_be_cached = user_files;
+        if self.log_file_path.exists() {
+            files_to_be_cached.insert(self.log_file_path.clone());
+        }
+
         let mut relative_paths = files_to_be_cached
             .into_iter()
             .map(|path| {
@@ -871,35 +892,31 @@ impl TaskCache {
             })
             .collect::<Vec<_>>();
         relative_paths.sort();
+        let (sha, dirty_hash) = recorded_git_state(&self.run_cache.scm_state).await;
         self.run_cache
             .cache
-            .put(
+            .put_with_remap(
                 self.run_cache.repo_root.clone(),
                 self.hash.clone(),
                 relative_paths.clone(),
+                self.log_remap.clone(),
                 duration.as_millis() as u64,
+                sha,
+                dirty_hash,
             )
             .await?;
 
         if let Some(output_watcher) = &self.output_watcher {
-            let inclusion_strings: Vec<String> = validated_inclusions
-                .iter()
-                .map(|g| g.as_ref().to_string())
-                .collect();
-            let exclusion_strings: Vec<String> = validated_exclusions
-                .iter()
-                .map(|g| g.as_ref().to_string())
-                .collect();
+            let output_patterns = PatternSet::new(&validated_inclusions, &validated_exclusions);
             if let Err(err) = self
                 .notify_outputs_written(
                     output_watcher.as_ref(),
-                    inclusion_strings,
-                    exclusion_strings,
+                    output_patterns,
                     duration.as_millis() as u64,
                 )
                 .await
             {
-                telemetry.track_error(TrackedErrors::DaemonFailedToMarkOutputsAsCached);
+                telemetry.track_error(TrackedErrors::WatcherFailedToMarkOutputsAsCached);
                 let task_id = &self.task_id;
                 debug!("failed to mark outputs as cached for {task_id}: {err}");
             }
@@ -915,6 +932,16 @@ impl TaskCache {
     }
 }
 
+/// Why the config hash that keys [`ConfigCache`] could not be computed. The
+/// hash is derived here, so its failures live here too.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigHashError {
+    #[error("Unable to determine config cache base")]
+    InvalidBase,
+    #[error("Unable to hash config cache inputs")]
+    HashFailed,
+}
+
 /// Cache for configuration files (like task access tracing config).
 #[derive(Clone)]
 pub struct ConfigCache {
@@ -923,6 +950,7 @@ pub struct ConfigCache {
     config_file: AbsoluteSystemPathBuf,
     anchored_path: AnchoredSystemPathBuf,
     cache: AsyncCache,
+    scm_state: LazyGitState,
 }
 
 impl ConfigCache {
@@ -931,6 +959,7 @@ impl ConfigCache {
         repo_root: AbsoluteSystemPathBuf,
         config_path: &[&str],
         cache: AsyncCache,
+        scm_state: LazyGitState,
     ) -> Self {
         let config_file = repo_root.join_components(config_path);
         ConfigCache {
@@ -939,6 +968,7 @@ impl ConfigCache {
             config_file: config_file.clone(),
             anchored_path: AnchoredSystemPathBuf::relative_path_between(&repo_root, &config_file),
             cache,
+            scm_state,
         }
     }
 
@@ -960,12 +990,15 @@ impl ConfigCache {
         match self.exists() {
             true => {
                 debug!("config file exists, caching");
+                let (sha, dirty_hash) = recorded_git_state(&self.scm_state).await;
                 self.cache
                     .put(
                         self.repo_root.clone(),
                         self.hash.clone(),
                         vec![self.anchored_path.clone()],
                         0,
+                        sha,
+                        dirty_hash,
                     )
                     .await
             }
@@ -981,28 +1014,35 @@ impl ConfigCache {
     pub fn calculate_config_hash(
         scm: &SCM,
         repo_root: &AbsoluteSystemPathBuf,
-    ) -> Result<String, CacheError> {
+    ) -> Result<String, ConfigHashError> {
         // empty path to get all files
-        let anchored_root = match AnchoredSystemPath::new("") {
-            Ok(anchored_root) => anchored_root,
-            Err(_) => return Err(CacheError::ConfigCacheInvalidBase),
-        };
+        let anchored_root =
+            AnchoredSystemPath::new("").map_err(|_| ConfigHashError::InvalidBase)?;
 
         // empty inputs to get all files
         let inputs: Vec<String> = vec![];
-        let hash_object =
-            match scm.get_package_file_hashes(repo_root, anchored_root, &inputs, false, None, None)
-            {
-                Ok(hash_object) => hash_object,
-                Err(_) => return Err(CacheError::ConfigCacheError),
-            };
+        let hash_object = scm
+            .get_package_file_hashes(repo_root, anchored_root, &inputs, false, None, None)
+            .map_err(|_| ConfigHashError::HashFailed)?;
 
         let mut file_hashes: Vec<_> = hash_object.into_iter().collect();
         file_hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         FileHashes(file_hashes)
             .try_hash()
-            .map_err(|_| CacheError::ConfigCacheError)
+            .map_err(|_| ConfigHashError::HashFailed)
     }
+}
+
+/// The Git state a written entry records. Every write that knows the run's Git
+/// state asks here first, so one entry's provenance is decided in one place:
+/// a write that runs while the background capture is still going waits for it
+/// rather than recording nothing.
+async fn recorded_git_state(scm_state: &LazyGitState) -> (Option<String>, Option<String>) {
+    let state = scm_state.get_resolved().await;
+    (
+        state.and_then(|state| state.sha.clone()),
+        state.and_then(|state| state.dirty_hash.clone()),
+    )
 }
 
 /// Build a "cache hit produced by sha: <sha>" or "cache hit produced by sha:
@@ -1017,6 +1057,21 @@ fn format_sha_context(meta: Option<&CacheHitMetadata>) -> Option<String> {
             format!("cache hit produced by sha: {sha}")
         }
     })
+}
+
+/// Translate a task's configured output verbosity into the value sinks
+/// receive with its cache status.
+///
+/// A cache hit ends without ever reporting a started task, so the cache status
+/// is what carries the verbosity that log persistence needs.
+fn log_output_logs(mode: OutputLogsMode) -> OutputLogs {
+    match mode {
+        OutputLogsMode::Full => OutputLogs::Full,
+        OutputLogsMode::None => OutputLogs::None,
+        OutputLogsMode::HashOnly => OutputLogs::HashOnly,
+        OutputLogsMode::NewOnly => OutputLogs::NewOnly,
+        OutputLogsMode::ErrorsOnly => OutputLogs::ErrorsOnly,
+    }
 }
 
 #[cfg(test)]
@@ -1034,23 +1089,34 @@ mod test {
         time::Duration,
     };
 
+    use globwalk::PatternSet;
     use serde_json::json;
     use tempfile::tempdir;
-    use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-    use turborepo_cache::{AsyncCache, CacheActions, CacheConfig, CacheOpts, LazyScmState};
-    use turborepo_log::{LogSink, Logger, OutputChannel, grouping::GroupingLayer};
+    use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
+    use turborepo_cache::{ArchivePathRemap, AsyncCache, CacheActions, CacheConfig, CacheOpts};
+    use turborepo_log::{
+        CacheResult, LogSink, Logger, OutputChannel, OutputLogs, TaskEvent, TaskResult,
+        grouping::GroupingLayer,
+    };
     use turborepo_repository::{
+        bootstrap::Registry,
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
+        toolchain::ToolchainId,
     };
+    use turborepo_scm::{GitState, LazyGitState};
+    use turborepo_style::ColorConfig;
     use turborepo_task_id::TaskId;
     use turborepo_telemetry::events::task::PackageTaskEventBuilder;
-    use turborepo_types::{
-        OutputLogsMode, RunCacheOpts, TaskDefinition, TaskDefinitionExt, TaskOutputs,
-    };
-    use turborepo_ui::ColorConfig;
+    use turborepo_types::{OutputLogsMode, RunCacheOpts, TaskDefinition, TaskLogSpec, TaskOutputs};
 
     use super::{OutputWatcher, OutputWatcherError, RunCache, TaskCache, TaskCacheContext};
+
+    fn resolved_git_state() -> LazyGitState {
+        let state = LazyGitState::new();
+        state.resolve(None);
+        state
+    }
 
     fn local_cache_opts(repo_root: &AbsoluteSystemPathBuf) -> CacheOpts {
         CacheOpts {
@@ -1120,7 +1186,7 @@ mod test {
             )
             .unwrap();
         PackageGraph::builder_optional(repo_root, None)
-            .with_cargo()
+            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
             .unwrap()
@@ -1128,15 +1194,7 @@ mod test {
 
     fn run_cache(repo_root: &AbsoluteSystemPathBuf) -> Arc<RunCache> {
         let cache_opts = local_cache_opts(repo_root);
-        let cache = AsyncCache::new(
-            &cache_opts,
-            repo_root,
-            None,
-            None,
-            None,
-            LazyScmState::resolved(None),
-        )
-        .unwrap();
+        let cache = AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
         Arc::new(RunCache::new(
             cache,
             repo_root,
@@ -1145,6 +1203,7 @@ mod test {
             None,
             ColorConfig::new(false),
             false,
+            resolved_git_state(),
         ))
     }
 
@@ -1157,35 +1216,44 @@ mod test {
         let cache = run_cache(&repo_root);
         let definition = TaskDefinition::default();
 
+        let root_ctx = graph.package_task_context(&PackageName::Root).unwrap();
         let root = cache
             .task_cache(TaskCacheContext {
                 task_definition: &definition,
-                package_context: &graph.package_task_context(&PackageName::Root).unwrap(),
+                package_context: &root_ctx,
                 task_id: TaskId::new("//", "build"),
                 hash: "root-hash",
             })
             .unwrap();
         assert_eq!(
             root.log_file_path,
-            repo_root.join_components(&[".turbo", "turbo-build.log"])
+            repo_root.resolve(root_ctx.task_log("build").disk_path())
         );
         let app_task = TaskId::from_static("app".to_string(), "build#variant".to_string());
+        let app_ctx = graph
+            .package_task_context(&PackageName::from("app"))
+            .unwrap();
+        let app_definition = TaskDefinition {
+            outputs: TaskOutputs {
+                inclusions: vec!["dist/**".to_string()],
+                exclusions: Vec::new(),
+            },
+            ..Default::default()
+        };
         let app = cache
             .task_cache(TaskCacheContext {
-                task_definition: &definition,
-                package_context: &graph
-                    .package_task_context(&PackageName::from("app"))
-                    .unwrap(),
+                task_definition: &app_definition,
+                package_context: &app_ctx,
                 task_id: app_task.clone(),
                 hash: "app-hash",
             })
             .unwrap();
         assert_eq!(
             app.log_file_path,
-            repo_root.join_components(&["packages", "app", ".turbo", "turbo-build#variant.log",])
+            repo_root.resolve(app_ctx.task_log("build#variant").disk_path())
         );
         assert!(
-            app.repo_relative_globs
+            app.user_output_globs
                 .inclusions
                 .iter()
                 .all(|glob| glob
@@ -1217,7 +1285,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn unshared_task_name_resembling_scoped_log_keeps_legacy_behavior() {
+    async fn unshared_task_name_resembling_scoped_log_keeps_ordinary_artifacts() {
         let tmp = tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
         let graph = javascript_graph(&root, "packages").await;
@@ -1240,8 +1308,6 @@ mod test {
                 hash: "ordinary-task",
             })
             .unwrap();
-        assert!(super::is_scoped_task_log(&task.log_file_path));
-        assert!(task.scoped_log_glob().is_none());
         let mut writer = task.output_writer(std::io::sink()).unwrap();
         writeln!(writer, "ordinary log").unwrap();
         writer.flush().unwrap();
@@ -1252,42 +1318,18 @@ mod test {
         )
         .await
         .unwrap();
-        // Compare with an ordinary legacy task instead of imposing different
-        // output-exclusion semantics on the lookalike filename.
-        let mut control = cache
-            .task_cache(TaskCacheContext {
-                task_definition: &definition,
-                package_context: &graph
-                    .package_task_context(&PackageName::from("app"))
-                    .unwrap(),
-                task_id: TaskId::new("app", "build"),
-                hash: "ordinary-control",
-            })
-            .unwrap();
-        let mut writer = control.output_writer(std::io::sink()).unwrap();
-        writeln!(writer, "ordinary log").unwrap();
-        writer.flush().unwrap();
-        drop(writer);
-        control
-            .save_outputs(
-                Duration::from_millis(1),
-                &PackageTaskEventBuilder::new("app", "build"),
-            )
-            .await
-            .unwrap();
         assert_eq!(
-            task.expanded_outputs.is_empty(),
-            control.expanded_outputs.is_empty()
+            task.expanded_outputs,
+            vec![task.log_spec.disk_path().to_owned()]
         );
 
-        // Nor should a broad legacy output glob lose an ordinary artifact that
-        // happens to resemble the scoped naming convention.
         let artifact = root.join_components(&[
             "packages",
             "app",
             ".turbo",
             "turbo-build-other-1234567890abcdef.log",
         ]);
+        artifact.ensure_dir().unwrap();
         artifact.create_with_contents("ordinary artifact").unwrap();
         let definition = TaskDefinition {
             outputs: TaskOutputs {
@@ -1340,22 +1382,25 @@ mod test {
 
         let mut log_paths = HashSet::new();
         for package in [PackageName::Root, PackageName::from("cargo-workspace")] {
+            let ctx = graph.package_task_context(&package).unwrap();
             let task_cache = cache
                 .task_cache(TaskCacheContext {
                     task_definition: &definition,
-                    package_context: &graph.package_task_context(&package).unwrap(),
+                    package_context: &ctx,
                     task_id: TaskId::new(package.as_str(), "build").into_owned(),
                     hash: "hash",
                 })
                 .unwrap();
-            let relative =
-                TaskDefinition::workspace_relative_log_file("build", Some(package.as_str()));
-            assert_eq!(task_cache.log_file_path, repo_root.resolve(&relative));
+            let expected_spec = ctx.task_log("build");
+            assert_eq!(
+                task_cache.log_file_path,
+                repo_root.resolve(expected_spec.disk_path())
+            );
             assert!(log_paths.insert(task_cache.log_file_path.clone()));
             assert_eq!(
-                task_cache.repo_relative_globs,
+                task_cache.user_output_globs,
                 TaskOutputs {
-                    inclusions: vec![relative.to_unix().to_string(), "dist/**".to_string()],
+                    inclusions: vec!["dist/**".to_string()],
                     exclusions: Vec::new(),
                 }
             );
@@ -1408,16 +1453,24 @@ mod test {
         task_output_logs: OutputLogsMode,
         errors_only_show_hash: bool,
     ) -> TaskCache {
-        let cache_opts = local_cache_opts(repo_root);
-        let cache = AsyncCache::new(
-            &cache_opts,
+        task_cache_for_outputs_with_scm_state(
             repo_root,
-            None,
-            None,
-            None,
-            LazyScmState::resolved(None),
+            outputs,
+            task_output_logs,
+            errors_only_show_hash,
+            resolved_git_state(),
         )
-        .unwrap();
+    }
+
+    fn task_cache_for_outputs_with_scm_state(
+        repo_root: &AbsoluteSystemPathBuf,
+        outputs: Vec<String>,
+        task_output_logs: OutputLogsMode,
+        errors_only_show_hash: bool,
+        scm_state: LazyGitState,
+    ) -> TaskCache {
+        let cache_opts = local_cache_opts(repo_root);
+        let cache = AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let ui = ColorConfig::new(true);
         let run_cache = Arc::new(RunCache {
@@ -1431,12 +1484,26 @@ mod test {
             output_watcher: None,
             ui,
             errors_only_show_hash,
+            scm_state,
         });
+
+        let log_spec = TaskLogSpec::new(
+            "pkg",
+            AnchoredSystemPath::new("pkg").unwrap(),
+            "build",
+            None,
+        );
+        let log_file_path = repo_root.resolve(log_spec.disk_path());
+        let log_remap = ArchivePathRemap::single(
+            log_spec.disk_path().to_owned(),
+            log_spec.archive_path().to_owned(),
+        )
+        .unwrap();
 
         TaskCache {
             expanded_outputs: Vec::new(),
             run_cache,
-            repo_relative_globs: TaskOutputs {
+            user_output_globs: TaskOutputs {
                 inclusions: outputs,
                 exclusions: Vec::new(),
             },
@@ -1444,8 +1511,9 @@ mod test {
             task_id: TaskId::new("pkg", "build"),
             task_output_logs,
             caching_disabled: false,
-            log_file_path: repo_root.join_components(&["pkg", ".turbo", "turbo-build.log"]),
-            scoped_log: false,
+            log_file_path,
+            log_spec,
+            log_remap,
             shared_physical_directories: Arc::default(),
             output_watcher: None,
             ui,
@@ -1457,11 +1525,29 @@ mod test {
     #[derive(Default)]
     struct RecordingSink {
         output: Mutex<Vec<u8>>,
+        task_events: Mutex<Vec<TaskEvent>>,
     }
 
     impl RecordingSink {
         fn output_string(&self) -> String {
             String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
+        }
+
+        fn cache_statuses(&self) -> Vec<(String, String, CacheResult, OutputLogs)> {
+            self.task_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|event| match event {
+                    TaskEvent::CacheStatus {
+                        task,
+                        status,
+                        result,
+                        output_logs,
+                    } => Some((task.clone(), status.clone(), *result, *output_logs)),
+                    _ => None,
+                })
+                .collect()
         }
     }
 
@@ -1471,12 +1557,22 @@ mod test {
         fn task_output(&self, _task: &str, _channel: OutputChannel, bytes: &[u8]) {
             self.output.lock().unwrap().extend_from_slice(bytes);
         }
+
+        fn task_event(&self, event: &TaskEvent) {
+            self.task_events.lock().unwrap().push(event.clone());
+        }
     }
 
     fn recording_task_handle() -> (Arc<RecordingSink>, turborepo_log::grouping::TaskHandle) {
+        recording_task_handle_in(turborepo_log::grouping::GroupingMode::Passthrough)
+    }
+
+    fn recording_task_handle_in(
+        mode: turborepo_log::grouping::GroupingMode,
+    ) -> (Arc<RecordingSink>, turborepo_log::grouping::TaskHandle) {
         let sink = Arc::new(RecordingSink::default());
         let logger = Arc::new(Logger::new(vec![Box::new(sink.clone())]));
-        let layer = GroupingLayer::new(logger, turborepo_log::grouping::GroupingMode::Passthrough);
+        let layer = GroupingLayer::new(logger, mode);
         let handle = layer.task("pkg#build");
         (sink, handle)
     }
@@ -1544,7 +1640,7 @@ mod test {
         fn get_changed_outputs(
             &self,
             _hash: String,
-            _output_globs: Vec<String>,
+            _output_globs: PatternSet,
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<Output = Result<HashSet<String>, OutputWatcherError>>
@@ -1563,8 +1659,7 @@ mod test {
         fn notify_outputs_written(
             &self,
             _hash: String,
-            _output_globs: Vec<String>,
-            _output_exclusion_globs: Vec<String>,
+            _output_globs: PatternSet,
             _time_saved: u64,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), OutputWatcherError>> + Send>,
@@ -1579,6 +1674,10 @@ mod test {
         }
     }
 
+    fn patterns(include: &[&str], exclude: &[&str]) -> PatternSet {
+        PatternSet::new(include, exclude)
+    }
+
     // The OutputWatcher trait defines the contract that both the DaemonClient
     // (current) and the in-process GlobWatcher (future) must satisfy. These
     // tests characterize the exact behaviors that TaskCache relies on.
@@ -1587,7 +1686,7 @@ mod test {
     async fn output_watcher_no_changes_returns_empty_set() {
         let watcher = MockOutputWatcher::returning_no_changes();
         let result = watcher
-            .get_changed_outputs("abc123".into(), vec!["dist/**".into()])
+            .get_changed_outputs("abc123".into(), patterns(&["dist/**"], &[]))
             .await;
         assert!(result.is_ok());
         assert!(result.unwrap().is_empty());
@@ -1600,7 +1699,7 @@ mod test {
         let result = watcher
             .get_changed_outputs(
                 "abc123".into(),
-                vec!["dist/**".into(), ".next/**".into(), "build/**".into()],
+                patterns(&["dist/**", ".next/**", "build/**"], &[]),
             )
             .await;
         let changed = result.unwrap();
@@ -1615,7 +1714,7 @@ mod test {
         // treating all outputs as changed (normal cache restore path).
         let watcher = MockOutputWatcher::returning_get_error();
         let result = watcher
-            .get_changed_outputs("abc123".into(), vec!["dist/**".into()])
+            .get_changed_outputs("abc123".into(), patterns(&["dist/**"], &[]))
             .await;
         assert!(result.is_err());
         // The error should be displayable for logging
@@ -1630,8 +1729,7 @@ mod test {
         let result = watcher
             .notify_outputs_written(
                 "abc123".into(),
-                vec!["dist/**".into()],
-                vec!["dist/cache/**".into()],
+                patterns(&["dist/**"], &["dist/cache/**"]),
                 1500,
             )
             .await;
@@ -1645,7 +1743,7 @@ mod test {
         // continue — it's not a fatal error.
         let watcher = MockOutputWatcher::returning_notify_error();
         let result = watcher
-            .notify_outputs_written("abc123".into(), vec!["dist/**".into()], vec![], 0)
+            .notify_outputs_written("abc123".into(), patterns(&["dist/**"], &[]), 0)
             .await;
         assert!(result.is_err());
     }
@@ -1659,7 +1757,7 @@ mod test {
 
         // First check: nothing changed
         let result = watcher
-            .get_changed_outputs("hash1".into(), vec!["dist/**".into()])
+            .get_changed_outputs("hash1".into(), patterns(&["dist/**"], &[]))
             .await
             .unwrap();
         assert!(result.is_empty());
@@ -1667,7 +1765,7 @@ mod test {
 
         // Notify after restore
         watcher
-            .notify_outputs_written("hash1".into(), vec!["dist/**".into()], vec![], 500)
+            .notify_outputs_written("hash1".into(), patterns(&["dist/**"], &[]), 500)
             .await
             .unwrap();
         assert_eq!(watcher.notify_calls(), 1);
@@ -1675,7 +1773,7 @@ mod test {
         // Second check: still unchanged in this mock (real GlobWatcher would
         // track actual file changes between calls)
         let result = watcher
-            .get_changed_outputs("hash1".into(), vec!["dist/**".into()])
+            .get_changed_outputs("hash1".into(), patterns(&["dist/**"], &[]))
             .await
             .unwrap();
         assert!(result.is_empty());
@@ -1689,11 +1787,11 @@ mod test {
         let watcher = MockOutputWatcher::returning_all_changed(vec!["dist/**".into()]);
 
         let result1 = watcher
-            .get_changed_outputs("hash-a".into(), vec!["dist/**".into()])
+            .get_changed_outputs("hash-a".into(), patterns(&["dist/**"], &[]))
             .await
             .unwrap();
         let result2 = watcher
-            .get_changed_outputs("hash-b".into(), vec!["dist/**".into()])
+            .get_changed_outputs("hash-b".into(), patterns(&["dist/**"], &[]))
             .await
             .unwrap();
 
@@ -1720,12 +1818,7 @@ mod test {
             (OutputLogsMode::None, false, true),
             (OutputLogsMode::ErrorsOnly, false, true),
         ] {
-            let task_cache = task_cache_for_outputs_with_mode(
-                &repo_root,
-                vec!["pkg/.turbo/turbo-build.log".to_string()],
-                mode,
-                false,
-            );
+            let task_cache = task_cache_for_outputs_with_mode(&repo_root, Vec::new(), mode, false);
             let _ = task_cache.log_file_path.remove_file();
 
             let mut terminal = Vec::new();
@@ -1783,14 +1876,14 @@ mod test {
         ] {
             let mut task_cache = task_cache_for_outputs_with_mode(
                 &repo_root,
-                vec!["pkg/.turbo/turbo-build.log".to_string()],
+                Vec::new(),
                 mode,
                 errors_only_show_hash,
             );
             let (sink, mut handle) = recording_task_handle();
 
             let result = task_cache
-                .restore_outputs(&mut handle, None, &telemetry)
+                .restore_outputs(&mut handle, &telemetry)
                 .await
                 .unwrap();
             assert!(result.is_none());
@@ -1806,26 +1899,68 @@ mod test {
     }
 
     #[tokio::test]
+    async fn save_outputs_records_the_git_state_it_waits_for() {
+        let temp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+
+        let scm_state = LazyGitState::new();
+        let mut task = task_cache_for_outputs_with_scm_state(
+            &repo_root,
+            Vec::new(),
+            OutputLogsMode::None,
+            false,
+            scm_state.clone(),
+        );
+        task.log_file_path.ensure_dir().unwrap();
+        task.log_file_path
+            .create_with_contents("cached-output\n")
+            .unwrap();
+
+        // The save runs while the Git state is still being captured, so it
+        // waits for the capture rather than storing an entry without
+        // provenance.
+        let resolver = scm_state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            resolver.resolve(Some(GitState {
+                sha: Some("late-sha".to_string()),
+                dirty_hash: Some("late-dirty".to_string()),
+            }));
+        });
+        task.save_outputs(
+            Duration::from_millis(10),
+            &PackageTaskEventBuilder::new("pkg", "build"),
+        )
+        .await
+        .unwrap();
+        task.run_cache.cache.wait().await.unwrap();
+
+        let meta_path = repo_root.join_components(&[".turbo", "cache", "test-hash-meta.json"]);
+        let meta: serde_json::Value =
+            serde_json::from_str(&meta_path.read_to_string().unwrap()).unwrap();
+        assert_eq!(meta["sha"], "late-sha");
+        assert_eq!(meta["dirty_hash"], "late-dirty");
+    }
+
+    #[tokio::test]
     async fn cache_hit_status_respects_output_log_modes() {
         let temp = tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let log_file = repo_root.join_components(&["pkg", ".turbo", "turbo-build.log"]);
-        log_file.ensure_dir().unwrap();
-        log_file.create_with_contents("cached-output\n").unwrap();
 
         let telemetry = PackageTaskEventBuilder::new("pkg", "build");
-        let mut warmer = task_cache_for_outputs_with_mode(
-            &repo_root,
-            vec!["pkg/.turbo/turbo-build.log".to_string()],
-            OutputLogsMode::Full,
-            false,
-        );
+        let mut warmer =
+            task_cache_for_outputs_with_mode(&repo_root, Vec::new(), OutputLogsMode::Full, false);
+        warmer.log_file_path.ensure_dir().unwrap();
+        warmer
+            .log_file_path
+            .create_with_contents("cached-output\n")
+            .unwrap();
         warmer
             .save_outputs(Duration::from_millis(10), &telemetry)
             .await
             .unwrap();
         warmer.run_cache.cache.wait().await.unwrap();
-        log_file.remove_file().unwrap();
+        warmer.log_file_path.remove_file().unwrap();
 
         for (mode, errors_only_show_hash, expected, replays_cached_output) in [
             (
@@ -1857,14 +1992,14 @@ mod test {
         ] {
             let mut task_cache = task_cache_for_outputs_with_mode(
                 &repo_root,
-                vec!["pkg/.turbo/turbo-build.log".to_string()],
+                Vec::new(),
                 mode,
                 errors_only_show_hash,
             );
             let (sink, mut handle) = recording_task_handle();
 
             let result = task_cache
-                .restore_outputs(&mut handle, None, &telemetry)
+                .restore_outputs(&mut handle, &telemetry)
                 .await
                 .unwrap();
             assert!(result.is_some());
@@ -1887,23 +2022,83 @@ mod test {
     async fn errors_only_replays_log_file_on_error() {
         let temp = tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let log_file = repo_root.join_components(&["pkg", ".turbo", "turbo-build.log"]);
-        log_file.ensure_dir().unwrap();
-        log_file.create_with_contents("error-output\n").unwrap();
 
         let task_cache = task_cache_for_outputs_with_mode(
             &repo_root,
-            vec!["pkg/.turbo/turbo-build.log".to_string()],
+            Vec::new(),
             OutputLogsMode::ErrorsOnly,
             false,
         );
+        task_cache.log_file_path.ensure_dir().unwrap();
+        task_cache
+            .log_file_path
+            .create_with_contents("error-output\n")
+            .unwrap();
         let (sink, mut handle) = recording_task_handle();
 
-        task_cache.on_error(&mut handle, None).unwrap();
+        task_cache.on_error(&mut handle).unwrap();
 
         let output = sink.output_string();
         assert!(output.contains("cache miss, executing test-hash"));
         assert!(output.contains("error-output"));
+    }
+
+    /// A cache status travels on the task's handle, so a sink sees the same
+    /// status the user sees as text, and sees it once.
+    #[tokio::test]
+    async fn cache_status_is_reported_through_the_task_handle() {
+        let temp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
+        let mut task_cache =
+            task_cache_for_outputs_with_mode(&repo_root, Vec::new(), OutputLogsMode::Full, false);
+        let (sink, mut handle) = recording_task_handle();
+
+        assert!(
+            task_cache
+                .restore_outputs(&mut handle, &telemetry)
+                .await
+                .unwrap()
+                .is_none(),
+            "the fixture has no cache entry"
+        );
+
+        let statuses = sink.cache_statuses();
+        assert_eq!(statuses.len(), 1, "one status, reported once: {statuses:?}");
+        let (task, status, result, output_logs) = &statuses[0];
+        assert_eq!(task, &task_cache.task_id.to_string());
+        assert_eq!(status, "cache miss, executing test-hash");
+        assert_eq!(*result, CacheResult::Miss);
+        assert_eq!(*output_logs, OutputLogs::Full);
+        assert_eq!(sink.output_string(), format!("{status}\n"));
+    }
+
+    /// Grouped log order holds a task's output until it ends. The cache status
+    /// must not wait with it, or a grouped run reports a hit only once the task
+    /// it describes is over.
+    #[tokio::test]
+    async fn grouped_log_order_does_not_delay_the_cache_status() {
+        let temp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
+        let mut task_cache =
+            task_cache_for_outputs_with_mode(&repo_root, Vec::new(), OutputLogsMode::Full, false);
+        let (sink, mut handle) =
+            recording_task_handle_in(turborepo_log::grouping::GroupingMode::Grouped);
+
+        task_cache
+            .restore_outputs(&mut handle, &telemetry)
+            .await
+            .unwrap();
+
+        assert_eq!(sink.cache_statuses().len(), 1);
+        assert!(
+            sink.output_string().is_empty(),
+            "grouped mode still holds the status line"
+        );
+
+        handle.finish(TaskResult::Success);
+        assert_eq!(sink.output_string(), "cache miss, executing test-hash\n");
     }
 
     #[tokio::test]
@@ -1942,7 +2137,7 @@ mod test {
             task_cache.task_output_logs = OutputLogsMode::ErrorsOnly;
             task_cache.errors_only_show_hash = true;
             let (sink, mut handle) = recording_task_handle();
-            task_cache.on_error(&mut handle, None).unwrap();
+            task_cache.on_error(&mut handle).unwrap();
             assert_eq!(sink.output_string(), expected, "{ui:?} replay");
         }
     }
@@ -2198,5 +2393,254 @@ mod test {
         .unwrap();
 
         assert!(task_cache.expanded_outputs().contains(&expected));
+    }
+
+    #[tokio::test]
+    async fn centralized_logs_never_create_package_turbo_dir_on_miss_or_legacy_hit() {
+        let tmp = tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let graph = javascript_graph(&root, "packages").await;
+        let cache = run_cache(&root);
+        let definition = TaskDefinition {
+            output_logs: OutputLogsMode::Full,
+            ..Default::default()
+        };
+        let app_ctx = graph
+            .package_task_context(&PackageName::from("app"))
+            .unwrap();
+        let mut task = cache
+            .task_cache(TaskCacheContext {
+                task_definition: &definition,
+                package_context: &app_ctx,
+                task_id: TaskId::new("app", "build"),
+                hash: "centralized-miss-hit",
+            })
+            .unwrap();
+        let pkg_turbo = root.join_components(&["packages", "app", ".turbo"]);
+        let telemetry = PackageTaskEventBuilder::new("app", "build");
+
+        let (_, mut handle) = recording_task_handle();
+        assert!(
+            task.restore_outputs(&mut handle, &telemetry)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        {
+            let mut writer = task.output_writer(std::io::sink()).unwrap();
+            writeln!(writer, "fresh centralized output").unwrap();
+            writer.flush().unwrap();
+        }
+        task.save_outputs(Duration::from_millis(5), &telemetry)
+            .await
+            .unwrap();
+        cache.cache.wait().await.unwrap();
+        assert!(!pkg_turbo.exists());
+        assert!(task.log_file_path.exists());
+
+        task.log_file_path.remove_file().unwrap();
+        let (sink, mut handle) = recording_task_handle();
+        assert!(
+            task.restore_outputs(&mut handle, &telemetry)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(!pkg_turbo.exists());
+        assert_eq!(
+            task.log_file_path.read_to_string().unwrap(),
+            "fresh centralized output\n"
+        );
+        assert!(sink.output_string().contains("fresh centralized output\n"));
+
+        let legacy_log = pkg_turbo.join_component("turbo-build.log");
+        legacy_log.ensure_dir().unwrap();
+        legacy_log.create_with_contents("from old turbo\n").unwrap();
+        cache
+            .cache
+            .put(
+                root.clone(),
+                "legacy-tarball-hash".to_string(),
+                vec![
+                    AnchoredSystemPathBuf::from_raw("packages/app/.turbo/turbo-build.log").unwrap(),
+                ],
+                10,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        cache.cache.wait().await.unwrap();
+        pkg_turbo.remove_dir_all().unwrap();
+        task.log_file_path.remove_file().unwrap();
+
+        let mut legacy_task = cache
+            .task_cache(TaskCacheContext {
+                task_definition: &definition,
+                package_context: &app_ctx,
+                task_id: TaskId::new("app", "build"),
+                hash: "legacy-tarball-hash",
+            })
+            .unwrap();
+        let (sink, mut handle) = recording_task_handle();
+        assert!(
+            legacy_task
+                .restore_outputs(&mut handle, &telemetry)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(!pkg_turbo.exists());
+        assert_eq!(
+            legacy_task.log_file_path.read_to_string().unwrap(),
+            "from old turbo\n"
+        );
+        assert!(sink.output_string().contains("from old turbo\n"));
+    }
+
+    #[tokio::test]
+    async fn save_outputs_excludes_stale_legacy_log_but_keeps_user_files_in_package_turbo_dir() {
+        let tmp = tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let graph = javascript_graph(&root, "packages").await;
+        let cache = run_cache(&root);
+        let definition = TaskDefinition {
+            outputs: TaskOutputs {
+                inclusions: vec![".turbo/**".to_string()],
+                exclusions: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let app_ctx = graph
+            .package_task_context(&PackageName::from("app"))
+            .unwrap();
+        let mut task = cache
+            .task_cache(TaskCacheContext {
+                task_definition: &definition,
+                package_context: &app_ctx,
+                task_id: TaskId::new("app", "build"),
+                hash: "stale-legacy-filter",
+            })
+            .unwrap();
+
+        let stale_legacy = root.join_components(&["packages", "app", ".turbo", "turbo-build.log"]);
+        stale_legacy.ensure_dir().unwrap();
+        stale_legacy.create_with_contents("stale log").unwrap();
+        let user_notes = root.join_components(&["packages", "app", ".turbo", "notes.log"]);
+        user_notes.create_with_contents("user notes").unwrap();
+        {
+            let mut writer = task.output_writer(std::io::sink()).unwrap();
+            writeln!(writer, "real centralized log").unwrap();
+            writer.flush().unwrap();
+        }
+
+        let telemetry = PackageTaskEventBuilder::new("app", "build");
+        task.save_outputs(Duration::from_millis(5), &telemetry)
+            .await
+            .unwrap();
+        cache.cache.wait().await.unwrap();
+
+        assert!(
+            task.expanded_outputs()
+                .contains(&root.anchor(&user_notes).unwrap())
+        );
+        assert!(
+            task.expanded_outputs()
+                .contains(&task.log_spec.disk_path().to_owned())
+        );
+        assert!(
+            !task
+                .expanded_outputs()
+                .contains(&root.anchor(&stale_legacy).unwrap())
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn broad_root_globs_never_capture_peer_centralized_logs_even_through_symlinked_turbo() {
+        let tmp = tempdir().unwrap();
+        let base = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let root = base.join_component("repo");
+        root.create_dir_all().unwrap();
+        let real_turbo = root.join_component("real-turbo");
+        real_turbo.create_dir_all().unwrap();
+        std::os::unix::fs::symlink("real-turbo", root.join_component(".turbo")).unwrap();
+
+        let graph = javascript_graph(&root, "packages").await;
+        let cache = run_cache(&root);
+        let peer_ctx = graph
+            .package_task_context(&PackageName::from("app"))
+            .unwrap();
+        let peer_task = cache
+            .task_cache(TaskCacheContext {
+                task_definition: &TaskDefinition::default(),
+                package_context: &peer_ctx,
+                task_id: TaskId::new("app", "build"),
+                hash: "peer-build",
+            })
+            .unwrap();
+        {
+            let mut writer = peer_task.output_writer(std::io::sink()).unwrap();
+            writeln!(writer, "peer secret log").unwrap();
+            writer.flush().unwrap();
+        }
+
+        let root_definition = TaskDefinition {
+            outputs: TaskOutputs {
+                inclusions: vec![
+                    "**".to_string(),
+                    ".turbo/**".to_string(),
+                    "real-turbo/**".to_string(),
+                ],
+                exclusions: vec![
+                    ".turbo/cache/**".to_string(),
+                    "real-turbo/cache/**".to_string(),
+                ],
+            },
+            ..Default::default()
+        };
+        let mut root_task = cache
+            .task_cache(TaskCacheContext {
+                task_definition: &root_definition,
+                package_context: &graph.package_task_context(&PackageName::Root).unwrap(),
+                task_id: TaskId::new("//", "build"),
+                hash: "root-broad",
+            })
+            .unwrap();
+        {
+            let mut writer = root_task.output_writer(std::io::sink()).unwrap();
+            writeln!(writer, "root log").unwrap();
+            writer.flush().unwrap();
+        }
+
+        let telemetry = PackageTaskEventBuilder::new("//", "build");
+        root_task
+            .save_outputs(Duration::from_millis(5), &telemetry)
+            .await
+            .unwrap();
+        cache.cache.wait().await.unwrap();
+
+        assert!(
+            root_task
+                .expanded_outputs()
+                .contains(&root_task.log_spec.disk_path().to_owned())
+        );
+        assert!(
+            !root_task
+                .expanded_outputs()
+                .iter()
+                .any(|p| p.as_str().contains("turbo-app-build-")),
+            "root broad glob must not capture peer centralized log: {:?}",
+            root_task.expanded_outputs()
+        );
     }
 }

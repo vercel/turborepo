@@ -68,6 +68,8 @@ Cargo packages come in three types:
 
 All three package types can be used as targets for [`--filter`](/docs/reference/run#--filter-string) and [`affected`](/docs/reference/run#--affected) calculations.
 
+If other languages share the name `vercel-blob`, `vercel-blob#test` selects all matching tasks. Use [`--filter=rust:vercel-blob`](/docs/reference/run#filtering-by-toolchain) or `rust:vercel-blob#test` to select only the Rust crate.
+
 ## Built-in tasks
 
 Turborepo natively registers tasks that are common to all Cargo workspaces.
@@ -86,6 +88,22 @@ Turborepo natively registers tasks that are common to all Cargo workspaces.
 | Workspace package                        | `turbo format`           | `cargo fmt --all`                         |
 
 You can use [`--filter`](/docs/reference/run#--filter-string) to target a specific crate in the workspace.
+
+### Affected tests
+
+On macOS, Linux, and Windows, the workspace package's `test` task uses [Cargo's unit graph](https://doc.rust-lang.org/cargo/reference/unstable.html#unit-graph) to select affected crates. This requires nightly Cargo with `--unit-graph` support. Turborepo uses the active toolchain and does not install or switch to nightly for test selection.
+
+Turborepo adds `--exclude <crate>` for every unaffected crate. If only integration test binaries are affected, Turborepo also adds `--test <name>` for each selected target. If no tests are affected, the task does not run. On stable Cargo or when the graph or changes are unavailable, the task runs the full workspace suite. A clean checkout without changes also runs the full suite.
+
+```bash title="Terminal"
+turbo run test
+```
+
+```txt title="Output (stderr)"
+affected tests: acme-rust#test runs the tests of 2 of 14 crates
+```
+
+[Visit the `turbo trace` reference to learn how the tests are selected](/docs/reference/trace#in-turbo-run).
 
 ### Pass Cargo flags
 

@@ -2,10 +2,10 @@ use super::*;
 
 fn task_hasher_with_file_inputs<'a>(
     repo_root: &'a AbsoluteSystemPathBuf,
-    run_opts: &'a TestRunOpts,
+    config: HashConfig,
     env: &'a EnvironmentVariableMap,
-    file_inputs: HashMap<TaskId<'static>, Arc<FileHashes>>,
-) -> TaskHasher<'a, TestRunOpts> {
+    file_inputs: HashMap<TaskId<'static>, Arc<FileHashes<OidHash>>>,
+) -> TaskHasher<'a> {
     let hashes = file_inputs
         .iter()
         .map(|(task_id, file_hashes)| (task_id.clone(), file_hashes.as_ref().clone().hash()))
@@ -15,7 +15,7 @@ fn task_hasher_with_file_inputs<'a>(
             hashes,
             expanded_hashes: file_inputs,
         },
-        run_opts,
+        config,
         env,
         &crate::global_hash::TEST_GLOBAL_HASHES,
         repo_root,
@@ -36,7 +36,7 @@ fn jit_task_definition(globs: &[&str]) -> TaskDefinition {
 }
 
 fn calculate_deferred_task_hash(
-    hasher: &TaskHasher<'_, TestRunOpts>,
+    hasher: &TaskHasher<'_>,
     repo_root: &AbsoluteSystemPathBuf,
     graph: &PackageGraph,
     task_id: &TaskId<'static>,
@@ -48,7 +48,6 @@ fn calculate_deferred_task_hash(
             TaskHashRequest {
                 task_id,
                 task_definition: definition,
-                task_env_mode: EnvMode::Strict,
                 package_context: &graph.package_task_context(&package).unwrap(),
                 dependency_set: &[],
                 telemetry: PackageTaskEventBuilder::new(task_id.package(), task_id.task()),
@@ -62,6 +61,7 @@ fn calculate_deferred_task_hash(
             },
         )
         .unwrap()
+        .hash
 }
 
 fn write_file(repo_root: &AbsoluteSystemPathBuf, package: &str, path: &str, contents: &str) {
@@ -72,7 +72,7 @@ fn write_file(repo_root: &AbsoluteSystemPathBuf, package: &str, path: &str, cont
     absolute_path.create_with_contents(contents).unwrap();
 }
 
-fn empty_eager_inputs() -> Arc<FileHashes> {
+fn empty_eager_inputs() -> Arc<FileHashes<OidHash>> {
     Arc::new(FileHashes(Vec::new()))
 }
 
@@ -83,15 +83,12 @@ async fn jit_inputs_are_hashed_after_dependency_files_are_materialized() {
     let graph = javascript_graph(&repo_root).await;
     let task_id = TaskId::new("app", "build").into_owned();
     let definition = jit_task_definition(&["src/generated/**"]);
-    let run_opts = TestRunOpts {
-        single_package: true,
-    };
     let env = EnvironmentVariableMap::default();
 
     write_file(&repo_root, "app", "src/generated/schema.txt", "schema-v1\n");
     let first_hasher = task_hasher_with_file_inputs(
         &repo_root,
-        &run_opts,
+        test_hash_config(true),
         &env,
         HashMap::from([(task_id.clone(), empty_eager_inputs())]),
     );
@@ -99,7 +96,6 @@ async fn jit_inputs_are_hashed_after_dependency_files_are_materialized() {
         .insert_deferred_hash(
             &task_id,
             &definition,
-            EnvMode::Strict,
             &graph
                 .package_task_context(&PackageName::from("app"))
                 .unwrap(),
@@ -117,7 +113,7 @@ async fn jit_inputs_are_hashed_after_dependency_files_are_materialized() {
     write_file(&repo_root, "app", "src/generated/schema.txt", "schema-v2\n");
     let second_hasher = task_hasher_with_file_inputs(
         &repo_root,
-        &run_opts,
+        test_hash_config(true),
         &env,
         HashMap::from([(task_id.clone(), empty_eager_inputs())]),
     );
@@ -137,15 +133,12 @@ fn hash_jit_dependency_and_startup_descendant(
     generate_definition: &TaskDefinition,
     build: &TaskId<'static>,
     build_definition: &TaskDefinition,
-    build_inputs: Arc<FileHashes>,
+    build_inputs: Arc<FileHashes<OidHash>>,
 ) -> (String, String) {
-    let run_opts = TestRunOpts {
-        single_package: true,
-    };
     let env = EnvironmentVariableMap::default();
     let hasher = task_hasher_with_file_inputs(
         repo_root,
-        &run_opts,
+        test_hash_config(true),
         &env,
         HashMap::from([
             (generate.clone(), empty_eager_inputs()),
@@ -156,12 +149,7 @@ fn hash_jit_dependency_and_startup_descendant(
         .package_task_context(&PackageName::from(generate.package()))
         .unwrap();
     hasher
-        .insert_deferred_hash(
-            generate,
-            generate_definition,
-            EnvMode::Strict,
-            &generate_context,
-        )
+        .insert_deferred_hash(generate, generate_definition, &generate_context)
         .unwrap();
     let generate_hash =
         calculate_deferred_task_hash(&hasher, repo_root, graph, generate, generate_definition);
@@ -174,12 +162,12 @@ fn hash_jit_dependency_and_startup_descendant(
         .calculate_task_hash(
             build,
             build_definition,
-            EnvMode::Strict,
             &build_context,
             &[&generate_node],
             PackageTaskEventBuilder::new(build.package(), build.task()),
         )
-        .unwrap();
+        .unwrap()
+        .hash;
     (generate_hash, build_hash)
 }
 

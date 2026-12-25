@@ -8,7 +8,6 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_repository::{
     change_mapper::PackageInclusionReason,
     package_graph::{PackageGraph, PackageName},
-    package_json::PackageJson,
     relationships::{DependencyKind, Relationship},
     toolchain::{
         DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
@@ -17,8 +16,9 @@ use turborepo_repository::{
     },
 };
 use turborepo_scope::{
-    GitChangeDetector,
+    GitChangeDetector, GitRange, Selection,
     filter::{FilterResolver, ResolutionError},
+    parse_target_selectors,
 };
 
 struct ObservedCargoWorkspace(AbsoluteSystemPathBuf);
@@ -33,7 +33,6 @@ impl RepositoryContributor for ObservedCargoWorkspace {
             let package = |name: &str, relationships: Vec<Relationship>| {
                 DiscoveredPackage::package(
                     Some(name.to_string()),
-                    PackageJson::default(),
                     self.0.join_components(&["crates", name, "Cargo.toml"]),
                 )
                 .with_native_relationships(relationships)
@@ -56,7 +55,6 @@ impl RepositoryContributor for ObservedCargoWorkspace {
                 ),
                 DiscoveredPackage::aggregate(
                     "rust-workspace".to_string(),
-                    PackageJson::default(),
                     self.0.join_component("Cargo.toml"),
                 )
                 .with_native_relationships(
@@ -89,13 +87,9 @@ struct ChangedCrate(&'static str);
 impl GitChangeDetector for ChangedCrate {
     fn changed_packages(
         &self,
-        from_ref: Option<&str>,
-        _to_ref: Option<&str>,
-        _include_uncommitted: bool,
-        _allow_unknown_objects: bool,
-        _merge_base: bool,
+        range: &GitRange,
     ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-        assert_eq!(from_ref, Some("HEAD"));
+        assert_eq!(range.from_ref.as_deref(), Some("HEAD"));
         Ok(HashMap::from([(
             PackageName::from(self.0),
             PackageInclusionReason::IncludedByFilter {
@@ -134,7 +128,13 @@ fn cargo_scopes_are_selected_by_authoritative_manifest_identity() {
 
     let resolver =
         FilterResolver::new_with_change_detector(&graph, &root, None, ChangedCrate("lib-a"));
-    let (selected, _) = resolver.resolve(&None, &["lib-a".to_string()]).unwrap();
+    let (selected, _) = resolver
+        .resolve(&Selection::new(
+            parse_target_selectors(["lib-a"]).unwrap(),
+            None,
+            None,
+        ))
+        .unwrap();
     assert_eq!(
         selected
             .into_keys()
@@ -152,7 +152,11 @@ fn cargo_production_edges_affect_dependents_without_a_task_cycle() {
     let resolver =
         FilterResolver::new_with_change_detector(&graph, &root, None, ChangedCrate("lib-a"));
     let (affected, _) = resolver
-        .resolve(&Some((Some("HEAD".to_string()), None)), &[])
+        .resolve(&Selection::new(
+            Vec::new(),
+            Some((Some("HEAD".to_string()), None)),
+            None,
+        ))
         .unwrap();
     let names = affected
         .into_keys()

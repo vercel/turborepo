@@ -5,6 +5,9 @@ edition = { workspace = true }
 license = "MIT"
 description = "Task-level filtering and affected detection for Turborepo"
 
+[package.metadata]
+concept = "Task selection: apply the same selectors to a built task graph."
+
 [lints]
 workspace = true
 
@@ -23,3 +26,4 @@ wax = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros"] }
 turborepo-errors = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }

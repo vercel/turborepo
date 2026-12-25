@@ -1,5 +1,7 @@
 //! Offline repeat is strict external provenance, not a repo-readiness shortcut.
 //! Anything it cannot repeat installs from intact trees in the tool store.
+#![allow(clippy::disallowed_methods)]
+
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 use turborepo_setup::activation::ActivationPlan;
@@ -348,6 +350,7 @@ fn offline_repeat_rechecks_original_sources_discovery_and_trust_before_success()
         let result = crate::cli::dispatch_setup(&args, |args, setup_args| {
             run_with_policy(args, setup_args, Some(provision::Transports {
                 bun: turborepo_setup::bun_provision::BunTransport::loopback_http_for_tests("http://127.0.0.1:1").unwrap(),
+                catalog: None,
                 artifact: None,
                 tool_store: Some(f.owned.home().to_owned()),
                 node: turborepo_setup::node_provision::NodeTransport::loopback_http_for_tests("http://127.0.0.1:1").unwrap(),

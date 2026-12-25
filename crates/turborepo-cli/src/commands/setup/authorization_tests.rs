@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     cell::Cell,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
