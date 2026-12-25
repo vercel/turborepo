@@ -106,8 +106,8 @@ pub struct AffectedCmd {
     /// Let every uncertainty trigger --on-uncertain, including the ones that
     /// are covered or ignored by default: JS/TS imports that don't resolve
     /// (covered by the paths their resolution probed), committed generated
-    /// files, file reads whose path comes from the environment or the
-    /// command line, and code evaluation (--strict-eval).
+    /// files, file reads whose path comes from the command line, and code
+    /// evaluation (--strict-eval).
     pub strict: bool,
     /// Ignore type-only edges (pure test execution; typecheck reads them).
     pub runtime_only: bool,

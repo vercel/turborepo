@@ -892,13 +892,9 @@ fn covered_uncertainty_selects_only_inside_its_scope() {
     assert_eq!(json["uncertainty"]["open"], 1, "{json}");
 }
 
-/// Uncertainty that something else already covers doesn't put a test on the
-/// "always selected" floor: an import that
-/// doesn't resolve is covered by the paths its resolution probed, and a read of
-/// a path from the environment is an input from outside the repository.
-/// `--strict` counts both.
+/// Imports are covered by probes. Unresolved environment inputs are not.
 #[test]
-fn unresolved_imports_and_env_reads_are_not_open() {
+fn unresolved_imports_are_probed_but_env_reads_stay_open() {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     write(r, "package.json", r#"{"name":"r","version":"1.0.0"}"#);
@@ -911,8 +907,7 @@ fn unresolved_imports_and_env_reads_are_not_open() {
     write(
         r,
         "src/env-read.js",
-        // A value derived from the variable: the env registry does not resolve it (a bare
-        // `process.env.DATA_FILE` that nothing assigns would leave no record at all).
+        // A transformed variable has no static path bound.
         "const fs = require('fs');\nmodule.exports = \
          fs.readFileSync(process.env.DATA_FILE.split(':')[0], 'utf8');\n",
     );
@@ -932,24 +927,37 @@ fn unresolved_imports_and_env_reads_are_not_open() {
     write(r, "docs/readme.txt", "x");
     ok(r, &["graph", "build"]);
 
-    // An unrelated change selects only the test that loads a module named by the
-    // environment: that one executes code nothing bounds.
-    assert_eq!(affected(r, &["docs/readme.txt"]), ["test/env-load.test.js"]);
+    assert_eq!(
+        affected(r, &["docs/readme.txt"]),
+        ["test/env-load.test.js", "test/env-read.test.js"]
+    );
     assert_eq!(
         affected(r, &["src/plain.js"]),
-        ["test/env-load.test.js", "test/plain.test.js"]
+        [
+            "test/env-load.test.js",
+            "test/env-read.test.js",
+            "test/plain.test.js"
+        ]
     );
     // The missing module appears: the import now resolves, and its test is
     // selected.
     write(r, "src/not-there.js", "module.exports = 2;\n");
     assert_eq!(
         affected(r, &["src/not-there.js"]),
-        ["test/env-load.test.js", "test/missing-dep.test.js"]
+        [
+            "test/env-load.test.js",
+            "test/env-read.test.js",
+            "test/missing-dep.test.js"
+        ]
     );
     std::fs::remove_file(r.join("src/not-there.js")).unwrap();
     assert_eq!(
         affected(r, &["src/not-there.js"]),
-        ["test/env-load.test.js", "test/missing-dep.test.js"],
+        [
+            "test/env-load.test.js",
+            "test/env-read.test.js",
+            "test/missing-dep.test.js"
+        ],
         "deleted again"
     );
 
@@ -974,7 +982,7 @@ fn unresolved_imports_and_env_reads_are_not_open() {
         ]
     );
 
-    // Reported: --explain says why they don't count, and the JSON counts them.
+    // Reported: --explain says why they differ, and the JSON counts them.
     let ex = ok(
         r,
         &[
@@ -996,7 +1004,7 @@ fn unresolved_imports_and_env_reads_are_not_open() {
         "{ex}"
     );
     assert!(
-        ex.contains("ignored by default src/env-read.js:2 env_dependent (--strict counts it)"),
+        ex.contains("uncertain (env_dependent) src/env-read.js"),
         "{ex}"
     );
     let json = ok(
@@ -1012,7 +1020,7 @@ fn unresolved_imports_and_env_reads_are_not_open() {
         ],
     );
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(v["uncertainty"]["open"], 1, "{json}");
+    assert_eq!(v["uncertainty"]["open"], 2, "{json}");
     assert_eq!(v["uncertainty"]["probed"], 1, "{json}");
-    assert_eq!(v["uncertainty"]["ignored"], 1, "{json}");
+    assert_eq!(v["uncertainty"]["ignored"], 0, "{json}");
 }

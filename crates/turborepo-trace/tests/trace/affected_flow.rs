@@ -120,10 +120,9 @@ fn local_reader_of_known_directories() {
     );
 }
 
-/// A path taken from the environment at module level: an input from outside the
-/// repository, ignored by default; `--strict` counts it.
+/// Even a guarded path can point into the repository.
 #[test]
-fn environment_path_is_not_open() {
+fn an_unassigned_environment_path_stays_open() {
     let d = repo();
     let r = d.path();
     write(
@@ -139,7 +138,7 @@ fn environment_path_is_not_open() {
         "src/client.test.js",
         "require('./client');\ntest('c', () => {});\n",
     );
-    assert_eq!(affected(r, &["unrelated.txt"]), Vec::<String>::new());
+    assert_eq!(affected(r, &["unrelated.txt"]), ["src/client.test.js"]);
     assert_eq!(affected(r, &["src/client.js"]), ["src/client.test.js"]);
 }
 

@@ -1,8 +1,8 @@
 //! `affected` on file reads and module loads whose path comes from
 //! an environment variable (`turborepo_trace_store::compose::env`): the values
 //! the repository assigns are dependencies of the reader, a value that is only
-//! ever set outside the repository is none, and an assignment that cannot be
-//! evaluated keeps the reader open.
+//! ever set outside the repository can still name a file inside it, and an
+//! assignment that cannot be evaluated keeps the reader open.
 //!
 //! `--strict`
 //! counts every uncertainty record, so "nothing selected under `--strict`"
@@ -88,6 +88,157 @@ const HELPERS: &str = "export function firstSet(...keys: string[]): string {\n  
                        string): string {\n  const found = process.env[key];\n  if (!found) {\n    \
                        return otherwise;\n  }\n  return found;\n}\n";
 
+#[test]
+fn a_bare_environment_path_can_name_a_repository_file() {
+    let d = repo();
+    let r = d.path();
+    write(r, "data/input.txt", "before");
+    write(
+        r,
+        "src/read.js",
+        "const fs = require('node:fs'); module.exports = () => fs.readFileSync(process.env.FILE);",
+    );
+    write(
+        r,
+        "src/read.test.js",
+        "const read = require('./read'); test('input', () => read());",
+    );
+    write(r, "src/other.test.js", "test('other', () => {});");
+    write(
+        r,
+        "src/bounded.test.js",
+        "const fs = require('node:fs'); test('bounded', () => fs.readFileSync(process.env.DIR + \
+         '/other.txt'));",
+    );
+    assert_eq!(affected(r, &["data/input.txt"]), ["src/read.test.js"]);
+    write(r, "src/setup.js", "process.env.FILE = 'data/config.txt';");
+    assert_eq!(affected(r, &["data/input.txt"]), none());
+    write(r, "src/setup.js", "");
+    assert_eq!(affected(r, &["data/input.txt"]), ["src/read.test.js"]);
+}
+
+const PICK: &str = "export function pick(): string {\n  return (globalThis as any).plugin;\n}\n";
+
+#[test]
+fn unbound_helper_keeps_a_known_fallback_as_a_dependency() {
+    let d = repo();
+    let r = d.path();
+    write(r, "lib/env.ts", HELPERS);
+    write(
+        r,
+        "src/read.ts",
+        "import { readFileSync } from 'node:fs';\nimport path from 'node:path';\nimport { envOr } \
+         from '../lib/env';\nexport const read = () => readFileSync(envOr('INPUT_FILE', \
+         path.join(__dirname, 'fixture.txt')), 'utf8');\n",
+    );
+    write(
+        r,
+        "src/read.test.ts",
+        "import { read } from './read';\ntest('r', () => { read(); });\n",
+    );
+    write(r, "src/fixture.txt", "x\n");
+    assert_eq!(affected(r, &["unrelated.txt"]), ["src/read.test.ts"]);
+    assert_eq!(affected(r, &["src/fixture.txt"]), ["src/read.test.ts"]);
+    assert_eq!(
+        affected_with(r, &["src/fixture.txt"], &["--on-uncertain", "ignore"]),
+        ["src/read.test.ts"]
+    );
+    write(
+        r,
+        "hints.toml",
+        "[[env]]\nname = \"INPUT_FILE\"\nvalues = []\n",
+    );
+    assert_eq!(strict(r, &["unrelated.txt"]), none());
+    assert_eq!(affected(r, &["src/fixture.txt"]), ["src/read.test.ts"]);
+}
+
+#[test]
+fn mixed_call_does_not_blame_bounded_environment_path_for_call_failure() {
+    let d = repo();
+    let r = d.path();
+    write(r, "lib/env.ts", &format!("{HELPERS}{PICK}"));
+    write(
+        r,
+        "src/read.ts",
+        "import { readFileSync } from 'node:fs';\nimport { envOr, pick } from \
+         '../lib/env';\nexport const read = (c: boolean) => readFileSync(c ? envOr('DATA_FILE', \
+         '/tmp/fallback.txt') : pick(), 'utf8');\n",
+    );
+    write(
+        r,
+        "src/read.test.ts",
+        "import { read } from './read';\ntest('r', () => { read(true); });\n",
+    );
+    write(
+        r,
+        "setup.js",
+        "process.env.DATA_FILE = 'src/fixture.txt';\n",
+    );
+    write(r, "src/fixture.txt", "x\n");
+    assert_eq!(affected(r, &["unrelated.txt"]), none());
+    assert_eq!(affected(r, &["src/fixture.txt"]), ["src/read.test.ts"]);
+    assert_eq!(
+        affected_with(r, &["src/fixture.txt"], &["--on-uncertain", "ignore"]),
+        ["src/read.test.ts"]
+    );
+}
+
+#[test]
+fn mixed_call_keeps_an_unbound_environment_path_open_in_either_order() {
+    for expr in [
+        "c ? envOr('DATA_FILE', '/tmp/fallback.txt') : pick()",
+        "c ? pick() : envOr('DATA_FILE', '/tmp/fallback.txt')",
+    ] {
+        let d = repo();
+        let r = d.path();
+        write(r, "lib/env.ts", &format!("{HELPERS}{PICK}"));
+        write(
+            r,
+            "src/read.ts",
+            &format!(
+                "import {{ readFileSync }} from 'node:fs';\nimport {{ envOr, pick }} from \
+                 '../lib/env';\nexport const read = (c: boolean) => readFileSync({expr}, \
+                 'utf8');\n"
+            ),
+        );
+        write(
+            r,
+            "src/read.test.ts",
+            "import { read } from './read';\ntest('r', () => { read(true); });\n",
+        );
+        assert_eq!(
+            affected(r, &["unrelated.txt"]),
+            ["src/read.test.ts"],
+            "{expr}"
+        );
+        write(
+            r,
+            "hints.toml",
+            "[[env]]\nname = \"DATA_FILE\"\nvalues = []\n",
+        );
+        assert_eq!(affected(r, &["unrelated.txt"]), none(), "{expr}");
+    }
+}
+
+#[test]
+fn one_assignment_does_not_cover_a_different_variable() {
+    let d = repo();
+    let r = d.path();
+    write(
+        r,
+        "src/client.test.js",
+        "const fs = require('fs'); fs.readFileSync(process.env.X ?? process.env.Y);",
+    );
+    write(r, "setup.js", "process.env.X = 'x.txt';");
+    assert_eq!(affected(r, &["unrelated.txt"]), ["src/client.test.js"]);
+    write(
+        r,
+        "setup.js",
+        "process.env.X = 'x.txt'; process.env.Y = 'y.txt';",
+    );
+    assert_eq!(affected(r, &["unrelated.txt"]), none());
+}
+
 /// A setup file assigns the variable to a fixture in the repository: the
 /// fixture is a dependency of the reader, and so is the assignment.
 #[test]
@@ -116,9 +267,8 @@ fn fixture_assigned_in_a_setup_file() {
     assert_eq!(affected(r, &["test/setup.js"]), ["src/client.test.js"]);
 }
 
-/// A variable nobody in the repository assigns, read through a helper of
-/// another file with a fallback outside the repository: no dependency, and no
-/// record.
+/// An external fallback is only one alternative: the variable can still
+/// select a repository file through a helper in another module.
 #[test]
 fn helper_with_an_external_fallback() {
     let d = repo();
@@ -136,7 +286,12 @@ fn helper_with_an_external_fallback() {
         "src/token.test.ts",
         "import { token } from './token';\ntest('t', async () => { await token(); });\n",
     );
-    assert_eq!(affected(r, &["unrelated.txt"]), none());
+    assert_eq!(affected(r, &["unrelated.txt"]), ["src/token.test.ts"]);
+    write(
+        r,
+        "hints.toml",
+        "[[env]]\nname = \"ACME_CLIENT_CERT\"\nvalues = []\n",
+    );
     assert_eq!(strict(r, &["unrelated.txt"]), none());
     assert_eq!(affected(r, &["src/token.ts"]), ["src/token.test.ts"]);
     // The helper is a dependency like any import.
@@ -183,8 +338,7 @@ fn helper_with_assignments_in_tests() {
 
 /// An assignment that cannot be evaluated keeps the reader's record, as an
 /// environment read with the reason (whatever the extractor called it: here a
-/// call of a helper): the env registry owns it, not the name scan. While reads
-/// from the environment are ignored by default, `--strict` shows it.
+/// call of a helper): the env registry owns it, not the name scan.
 #[test]
 fn unevaluable_assignment_keeps_the_record() {
     let d = repo();
@@ -211,10 +365,13 @@ fn unevaluable_assignment_keeps_the_record() {
     );
     assert_eq!(strict(r, &["unrelated.txt"]), ["src/token.test.ts"]);
     let why = affected_with(r, &["unrelated.txt"], &["--explain", "src/token.test.ts"]).join("\n");
-    assert!(why.contains("src/token.ts:3 env_dependent"), "{why}");
-    // Without that assignment the record is gone.
+    assert!(
+        why.contains("uncertain (env_dependent) src/token.ts"),
+        "{why}"
+    );
+    // Without an assignment the variable can still name a repository file.
     write(r, "scripts/run.ts", "export {};\n");
-    assert_eq!(strict(r, &["unrelated.txt"]), none());
+    assert_eq!(affected(r, &["unrelated.txt"]), ["src/token.test.ts"]);
 }
 
 /// A helper that is not a template (it transforms the value) stays an unknown
@@ -397,7 +554,8 @@ fn declared_value() {
     write(r, "src/client.js", CLIENT);
     write(r, "src/client.test.js", CLIENT_TEST);
     write(r, "ci/prices.json", "{}\n");
-    assert_eq!(affected(r, &["ci/prices.json"]), none());
+    assert_eq!(affected(r, &["ci/prices.json"]), ["src/client.test.js"]);
+    assert_eq!(affected(r, &["unrelated.txt"]), ["src/client.test.js"]);
     write(
         r,
         "hints.toml",
@@ -415,6 +573,11 @@ fn switch_off() {
     let r = d.path();
     write(r, "src/client.js", CLIENT);
     write(r, "src/client.test.js", CLIENT_TEST);
+    write(
+        r,
+        "setup.js",
+        "process.env.PRICES_FIXTURE = 'fixture.json';",
+    );
     assert_eq!(strict(r, &["unrelated.txt"]), none());
     let o = Command::new(support::harness())
         // The hints file of these tests (`turbo trace` reads none).

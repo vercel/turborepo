@@ -112,11 +112,11 @@ fn hubs() -> MemGraph {
     open(
         &mut b,
         quiet,
-        UncertaintyKind::EnvDependent,
+        UncertaintyKind::ComputedSpecifier,
         3,
-        "readFileSync(process.env.DATA)",
+        "readFileSync(process.argv[2])",
     );
-    b.uncertainty_class(Effect::Read, Origin::Env);
+    b.uncertainty_class(Effect::Read, Origin::Argv);
     open(
         &mut b,
         quiet,
@@ -303,9 +303,7 @@ fn strict_options_open_more_records() {
     assert_eq!(
         classes(&r)
             .iter()
-            .filter(|(c, _)| c.contains("env_dependent")
-                || c.contains("eval")
-                || c.contains("unresolved"))
+            .filter(|(c, _)| c.contains("argv") || c.contains("eval") || c.contains("unresolved"))
             .map(|(_, n)| (n[3], n[4]))
             .collect::<Vec<_>>(),
         [(1, 0); 3]
