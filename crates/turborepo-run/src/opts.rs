@@ -482,20 +482,25 @@ impl RunOpts {
     }
 }
 
+/// The repository options the resolved configuration selects.
+pub fn repo_opts_from_config(
+    repo_root: &AbsoluteSystemPath,
+    config: &ConfigurationOptions,
+) -> RepoOpts {
+    let root_turbo_json_path = config
+        .root_turbo_json_path(repo_root)
+        .unwrap_or_else(|_| repo_root.join_component(CONFIG_FILE));
+
+    RepoOpts {
+        root_turbo_json_path,
+        allow_no_package_manager: config.allow_no_package_manager(),
+        allow_no_turbo_json: config.allow_no_turbo_json(),
+    }
+}
+
 impl<'a> From<OptsInputs<'a>> for RepoOpts {
     fn from(inputs: OptsInputs<'a>) -> Self {
-        let root_turbo_json_path = inputs
-            .config
-            .root_turbo_json_path(inputs.repo_root)
-            .unwrap_or_else(|_| inputs.repo_root.join_component(CONFIG_FILE));
-        let allow_no_package_manager = inputs.config.allow_no_package_manager();
-        let allow_no_turbo_json = inputs.config.allow_no_turbo_json();
-
-        RepoOpts {
-            root_turbo_json_path,
-            allow_no_package_manager,
-            allow_no_turbo_json,
-        }
+        repo_opts_from_config(inputs.repo_root, inputs.config)
     }
 }
 
@@ -629,7 +634,8 @@ fn scope_opts_from_inputs(
     })
 }
 
-fn api_client_opts_from_config(config: &ConfigurationOptions) -> APIClientOpts {
+/// The API client options the resolved configuration selects.
+pub fn api_client_opts_from_config(config: &ConfigurationOptions) -> APIClientOpts {
     let api_url = config.api_url().to_string();
     let timeout = config.timeout();
     let upload_timeout = config.upload_timeout();

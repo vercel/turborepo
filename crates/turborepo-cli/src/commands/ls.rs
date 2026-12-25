@@ -21,7 +21,7 @@ use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_style::{BOLD, BOLD_GREEN, ColorConfig, GREY, color, cwrite, cwriteln};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
-use crate::{cli, cli::OutputFormat, commands::CommandBase};
+use crate::{cli, cli::OutputFormat, commands::RunCtx};
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
@@ -106,7 +106,7 @@ struct PackageDetailsList {
 }
 
 pub async fn run(
-    base: CommandBase,
+    base: RunCtx,
     packages: Vec<String>,
     telemetry: CommandEventBuilder,
     output: Option<OutputFormat>,

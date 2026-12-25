@@ -13,7 +13,7 @@ use turborepo_style::{BOLD, GREY, color};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_watch as watch;
 
-use crate::commands::{CommandBase, bin, docs, generate, get_mfe_port, link, login, ls, prune};
+use crate::commands::{RunCtx, bin, docs, generate, get_mfe_port, link, login, ls, prune};
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
@@ -113,7 +113,7 @@ pub struct DiscoveredTasks {
 }
 
 pub async fn discover_picker_tasks(
-    base: &CommandBase,
+    base: &RunCtx,
     telemetry: CommandEventBuilder,
     handler: &SignalHandler,
 ) -> Result<DiscoveredTasks, Error> {
@@ -155,7 +155,7 @@ pub async fn discover_picker_tasks(
 }
 
 pub async fn potential_tasks(
-    base: &CommandBase,
+    base: &RunCtx,
     telemetry: CommandEventBuilder,
 ) -> Result<BTreeMap<String, Vec<String>>, Error> {
     let signal = get_signal()?;
