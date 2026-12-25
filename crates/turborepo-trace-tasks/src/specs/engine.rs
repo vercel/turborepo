@@ -6,8 +6,7 @@ use std::{
     rc::Rc,
 };
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use super::format::{Default, Rule, RuleRef, Search, Seg, ToolSpec, ValueSpec, parse_path, pkg};
@@ -828,6 +827,8 @@ pub fn env_refs(s: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_trace_core::Fsx;
+
     use super::*;
     use crate::registry::Budget;
 
@@ -890,6 +891,7 @@ check = [{ use = "write", read_outputs = "gen outputs" }]
                 scripts: &[],
                 depth: 0,
                 budget: &Budget::default(),
+                fs: &Fsx,
             };
             let mut out = TaskSpec::default();
             let r = spec.recognize(&cmd, &cx, &mut out);

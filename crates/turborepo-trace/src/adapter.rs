@@ -1,30 +1,26 @@
 //! The adapters to Turborepo: the JavaScript workspace members come from
 //! turbo's package graph ([`Packages`]), and the changed files from turbo's
-//! SCM layer (`SCM::changed_files`, the same code as `turbo run --affected`)
-//! with a status layer on top ([`ScmChanges`]). The base ref is resolved and
-//! validated by turbo too (`GitRepo::resolve_base`). `turbo trace` starts the
-//! same `changed_files` queries while turbo builds its package graph
-//! ([`prefetch_requests`]), so the git scans overlap the build.
+//! SCM layer (`SCM::changed_files_with_status`: the same range arguments as
+//! `turbo run --affected`'s `SCM::changed_files`, with each path's status and
+//! whether it was a symbolic link at the base) ([`ScmChanges`]). The base ref
+//! is resolved and validated by turbo too (`GitRepo::resolve_base`).
 //!
-//! turbo lists changed paths without a status (`git diff --name-only
-//! --no-renames`, plus uncommitted and untracked files). The selection needs to
-//! know which paths were added, modified or deleted, and which were symbolic
-//! links at the base: the status layer reads that from the trees, a path's
-//! existence at the base (`git ls-tree`) and in the working tree. A rename is a
-//! deletion and an addition, as in the crate's own diff (`crate::lockdiff`).
+//! A rename is a deletion and an addition, as in the crate's own diff
+//! (`crate::lockdiff`). With `--head`, the changes from the base to `head` and
+//! from `head` to the working tree count together.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use turbopath::AbsoluteSystemPath;
-use turborepo_repository::package_graph::{PackageGraph, PackageName};
-use turborepo_scm::{GitRepo, SCM, git::ChangedFilesRequest};
+use turborepo_repository::package_graph::{PackageGraph, PackageGraphNodeKind, PackageName};
+use turborepo_scm::{
+    GitRepo, SCM,
+    git::{ChangedFile, ChangedFileStatus, ChangedFilesRequest},
+};
 use turborepo_trace_graph::{Change, ChangeKind, ChangeList, ChangeSource};
 use turborepo_trace_store::workspace::{ListedMembers, Members};
 
-use crate::lockdiff::{Git, git};
+use crate::lockdiff::Git;
 
 /// The JavaScript workspace members of turbo's package graph: the directories
 /// of its `package.json` packages, relative to the repository root,
@@ -34,9 +30,14 @@ pub(crate) fn js_member_dirs(graph: &PackageGraph) -> Vec<String> {
         .package_scope_directories()
         .filter(|(name, _)| *name != PackageName::Root)
         .filter(|(name, _)| {
-            graph
-                .package_view(name)
-                .is_some_and(|v| v.is_package_json_scope())
+            graph.package_view(name).is_some_and(|view| {
+                matches!(
+                    view.kind(),
+                    PackageGraphNodeKind::Package | PackageGraphNodeKind::RootJavaScript
+                ) && view
+                    .task_contract()
+                    .is_some_and(|contract| contract.is_package_json_scope())
+            })
         })
         .map(|(_, dir)| dir.to_unix().to_string())
         .filter(|d| !d.is_empty())
@@ -143,16 +144,17 @@ impl ScmChanges {
                 };
             }
         };
-        // The queries of `prefetch_requests`, with the same arguments: the base as
-        // given (turbo resolves it again, to the same ref).
-        let changes = queries(base, head, !exact)
-            .into_iter()
-            .try_fold(BTreeSet::new(), |mut out, q| {
-                changed_paths(root, scm, &q, &mut out).map(|()| out)
-            })
-            .and_then(|paths| {
-                with_status(root.as_std_path(), &git, &paths).map_err(|e| format!("{e:#}"))
-            });
+        let changes = match queries(base, head, !exact).as_slice() {
+            [q] => changed_paths_with_status(scm, root, q).map(change_list),
+            [overall, committed, working] => changed_paths_with_status(scm, root, overall)
+                .and_then(|overall| {
+                    changed_paths_with_status(scm, root, committed).and_then(|committed| {
+                        changed_paths_with_status(scm, root, working)
+                            .map(|working| merge_head_changes(overall, committed, working))
+                    })
+                }),
+            _ => unreachable!("queries returns one or three queries"),
+        };
         // The changes are against the merge base, and so must be the base's
         // contents: the merge base itself when there is one (`main` may have
         // moved on since), the ref when there are several (a criss-cross
@@ -203,8 +205,8 @@ pub(crate) fn resolve_base(scm: &SCM, given: Option<&str>) -> Result<String, Str
     }
 }
 
-/// One `SCM::changed_files` query: from `from` (`None`: the base turbo
-/// resolves) to `to` (`None`: HEAD, and with `uncommitted` the working
+/// One `SCM::changed_files_with_status` query: from `from` (`None`: the base
+/// turbo resolves) to `to` (`None`: HEAD, and with `uncommitted` the working
 /// tree).
 struct Query {
     from: Option<String>,
@@ -214,9 +216,9 @@ struct Query {
 }
 
 /// The queries of the changes from `base` to `head`: from the merge base of
-/// `base` and HEAD to the working tree; with `head`, from that merge base to
-/// `head`, and from `head` to the working tree. From `base` itself without
-/// `merge_base`.
+/// `base` and HEAD to the working tree; with `head`, that same query plus the
+/// changes from that merge base to `head`, and from `head` to the working
+/// tree. From `base` itself without `merge_base`.
 fn queries(base: Option<&str>, head: Option<&str>, merge_base: bool) -> Vec<Query> {
     let base = base.filter(|b| !b.is_empty()).map(str::to_owned);
     match head {
@@ -226,27 +228,36 @@ fn queries(base: Option<&str>, head: Option<&str>, merge_base: bool) -> Vec<Quer
             uncommitted: true,
             merge_base,
         }],
-        Some(h) => vec![
-            Query {
-                from: base,
-                to: Some(h.to_owned()),
-                uncommitted: false,
-                merge_base,
-            },
-            Query {
-                from: Some(h.to_owned()),
-                to: None,
-                uncommitted: true,
-                merge_base: false,
-            },
-        ],
+        Some(h) => {
+            let h = h.to_owned();
+            vec![
+                Query {
+                    from: base.clone(),
+                    to: None,
+                    uncommitted: true,
+                    merge_base,
+                },
+                Query {
+                    from: base,
+                    to: Some(h.clone()),
+                    uncommitted: false,
+                    merge_base,
+                },
+                Query {
+                    from: Some(h),
+                    to: None,
+                    uncommitted: true,
+                    merge_base: false,
+                },
+            ]
+        }
     }
 }
 
-/// The `SCM::changed_files` queries [`ScmChanges`] will make for the changes
-/// from `base` to `head` at `root`, for `SCM::prefetch_changes` (through
-/// `RunBuilder::prefetch_changed_files`): started before turbo's package
-/// graph is built, they overlap it.
+/// The `SCM::changed_files_with_status` queries [`ScmChanges`] will make for
+/// the changes from `base` to `head` at `root`, for `SCM::prefetch_changes`
+/// (through `RunBuilder::prefetch_changed_files`): started before turbo's
+/// package graph is built, they overlap it.
 pub fn prefetch_requests(
     root: &AbsoluteSystemPath,
     base: Option<&str>,
@@ -261,18 +272,18 @@ pub fn prefetch_requests(
             to_commit: q.to,
             include_uncommitted: q.uncommitted,
             merge_base: q.merge_base,
+            with_status: true,
         })
         .collect()
 }
 
-/// Adds the paths of one `SCM::changed_files` query to `out`.
-fn changed_paths(
-    root: &AbsoluteSystemPath,
+/// The changed files of one `SCM::changed_files_with_status` query.
+fn changed_paths_with_status(
     scm: &SCM,
+    root: &AbsoluteSystemPath,
     q: &Query,
-    out: &mut BTreeSet<String>,
-) -> Result<(), String> {
-    match scm.changed_files(
+) -> Result<Vec<ChangedFile>, String> {
+    match scm.changed_files_with_status(
         root,
         q.from.as_deref(),
         q.to.as_deref(),
@@ -280,10 +291,7 @@ fn changed_paths(
         false,
         q.merge_base,
     ) {
-        Ok(Ok(files)) => {
-            out.extend(files.iter().map(|f| f.to_unix().to_string()));
-            Ok(())
-        }
+        Ok(Ok(files)) => Ok(files),
         Ok(Err(range)) => Err(format!(
             "cannot diff {} against {}",
             range.from_ref.as_deref().unwrap_or("the base"),
@@ -293,61 +301,83 @@ fn changed_paths(
     }
 }
 
-/// The status of each changed path: from its existence at each merge base of
-/// `base` and HEAD (one, or several in a criss-cross history, as the crate's
-/// own diff) and in the working tree. A path at neither is not a change.
-fn with_status(root: &Path, g: &Git, paths: &BTreeSet<String>) -> anyhow::Result<ChangeList> {
+fn trace_kind(status: ChangedFileStatus) -> ChangeKind {
+    match status {
+        ChangedFileStatus::Added => ChangeKind::Added,
+        ChangedFileStatus::Modified => ChangeKind::Modified,
+        ChangedFileStatus::Deleted => ChangeKind::Deleted,
+    }
+}
+
+/// The engine's change list of one query's changed files.
+fn change_list(files: Vec<ChangedFile>) -> ChangeList {
     let mut changes = Vec::new();
     let mut links = BTreeSet::new();
-    let full = |p: &str| format!("{}{p}", g.prefix);
-    let list: Vec<&String> = paths.iter().collect();
-    for b in &g.bases {
-        let mut at_base: std::collections::HashMap<String, bool> = Default::default();
-        for chunk in list.chunks(512) {
-            let mut args = vec![
-                "ls-tree".to_owned(),
-                "-z".to_owned(),
-                b.clone(),
-                "--".to_owned(),
-            ];
-            args.extend(chunk.iter().map(|p| full(p)));
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let out = git(&g.toplevel, &args)?;
-            // `<mode> SP <type> SP <object> TAB <path>`
-            for entry in out.split('\0').filter(|e| !e.is_empty()) {
-                // A directory at the base is no file there: a file in its place
-                // now is added.
-                if let Some((meta, path)) = entry.split_once('\t')
-                    && !meta.starts_with("040000 ")
-                    && let Some(rel) = path.strip_prefix(&g.prefix)
-                {
-                    at_base.insert(rel.to_owned(), meta.starts_with("120000 "));
-                }
-            }
+    for f in files {
+        if f.is_symlink_at_base {
+            links.insert(f.path.to_string());
         }
-        for p in &list {
-            let base_link = at_base.get(p.as_str()).copied();
-            // A directory in its place now: the file (or link) is deleted, as git
-            // says (the files below it are added).
-            let now = std::fs::symlink_metadata(root.join(p.as_str())).is_ok_and(|m| !m.is_dir());
-            let kind = match (base_link.is_some(), now) {
-                (true, true) => ChangeKind::Modified,
-                (false, true) => ChangeKind::Added,
-                (true, false) => ChangeKind::Deleted,
-                (false, false) => continue,
-            };
-            if base_link == Some(true) {
-                links.insert((*p).clone());
-            }
-            changes.push(Change::new(kind, p.as_str()));
-        }
+        changes.push(Change::new(trace_kind(f.status), f.path.as_str()));
     }
     changes.sort();
     changes.dedup();
-    Ok(ChangeList {
+    ChangeList {
         changes,
         links_at_base: links.into_iter().collect(),
-    })
+    }
+}
+
+/// The changes of `--head`: the base-to-working-tree query is the final state
+/// of each path against every merge base. The committed and working-tree
+/// queries add paths that differ between `head` and the working tree but are
+/// unchanged between the base and the working tree. A path in both is judged
+/// by whether it exists at the base and in the working tree; a path deleted at
+/// `head` and present again in the working tree is modified, and one added at
+/// `head` and gone from the working tree is not a change.
+fn merge_head_changes(
+    overall: Vec<ChangedFile>,
+    committed: Vec<ChangedFile>,
+    working: Vec<ChangedFile>,
+) -> ChangeList {
+    let extra = {
+        let overall_paths: BTreeSet<&str> = overall.iter().map(|f| f.path.as_str()).collect();
+        let working_by_path: BTreeMap<&str, &ChangedFile> =
+            working.iter().map(|f| (f.path.as_str(), f)).collect();
+        let mut in_committed = BTreeSet::new();
+        let mut extra = Vec::new();
+        for f in &committed {
+            in_committed.insert(f.path.as_str());
+            if overall_paths.contains(f.path.as_str()) {
+                continue;
+            }
+            let Some(w) = working_by_path.get(f.path.as_str()) else {
+                extra.push(f.clone());
+                continue;
+            };
+            let base_present = f.status != ChangedFileStatus::Added;
+            let worktree_present = w.status != ChangedFileStatus::Deleted;
+            let status = match (base_present, worktree_present) {
+                (true, true) => ChangedFileStatus::Modified,
+                (false, true) => ChangedFileStatus::Added,
+                (true, false) => ChangedFileStatus::Deleted,
+                (false, false) => continue,
+            };
+            extra.push(ChangedFile {
+                path: f.path.clone(),
+                status,
+                is_symlink_at_base: f.is_symlink_at_base,
+            });
+        }
+        for w in &working {
+            if !in_committed.contains(w.path.as_str()) && !overall_paths.contains(w.path.as_str()) {
+                extra.push(w.clone());
+            }
+        }
+        extra
+    };
+    let mut merged = overall;
+    merged.extend(extra);
+    change_list(merged)
 }
 
 #[cfg(test)]
@@ -520,6 +550,16 @@ mod tests {
         std::fs::write(p, text).unwrap();
     }
 
+    fn head_sha(dir: &Path) -> String {
+        let o = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git rev-parse HEAD");
+        String::from_utf8(o.stdout).unwrap().trim().to_owned()
+    }
+
     /// The crate's own changes for `--since <base>`: the diff against the
     /// merge base and the untracked files.
     fn ours(root: &Path, base: &str) -> (BTreeSet<(String, String)>, Vec<String>) {
@@ -533,7 +573,7 @@ mod tests {
         (set, g.links_at_base())
     }
 
-    /// The changes through turbo's SCM layer and the status layer.
+    /// The changes through turbo's SCM layer, with status.
     fn theirs(
         root: &Path,
         base: &str,
@@ -605,8 +645,8 @@ mod tests {
         d
     }
 
-    /// The status layer over turbo's SCM layer gives the changes the crate's
-    /// own diff gives: adds, deletes, renames (as a deletion and an
+    /// turbo's SCM query with status gives the changes the crate's own diff
+    /// gives: adds, deletes, renames (as a deletion and an
     /// addition), directories made and removed, links at the base,
     /// committed and uncommitted changes.
     #[test]
@@ -749,6 +789,141 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    /// The changes compare against every merge base of a criss-cross history,
+    /// as the crate's own diff does.
+    #[test]
+    fn several_merge_bases_match_the_engine_diff() {
+        let d = tempfile::tempdir().unwrap();
+        let r = std::fs::canonicalize(d.path()).unwrap();
+        git(&r, &["init", "-q"]);
+        write(&r, "a.js", "module.exports = 1;\n");
+        write(&r, "m.js", "module.exports = 2;\n");
+        git(&r, &["add", "-A"]);
+        git(&r, &["commit", "-qm", "base"]);
+        git(&r, &["checkout", "-qb", "feature"]);
+        write(&r, "a.js", "module.exports = 10;\n");
+        git(&r, &["commit", "-qam", "feature: a"]);
+        let f1 = head_sha(&r);
+        git(&r, &["checkout", "-q", "main"]);
+        write(&r, "m.js", "module.exports = 20;\n");
+        git(&r, &["commit", "-qam", "main: m"]);
+        let m1 = head_sha(&r);
+        git(
+            &r,
+            &["merge", "-q", "--no-ff", "-m", "main merges feature", &f1],
+        );
+        git(&r, &["checkout", "-q", "feature"]);
+        git(
+            &r,
+            &["merge", "-q", "--no-ff", "-m", "feature merges main", &m1],
+        );
+        write(&r, "c.js", "module.exports = 30;\n");
+        git(&r, &["add", "-A"]);
+        git(&r, &["commit", "-qm", "feature: c"]);
+
+        let (a, la) = ours(&r, "main");
+        let (b, lb) = theirs(&r, "main", None);
+        assert_eq!(a, b, "own diff (left) vs turbo's SCM (right)");
+        assert_eq!(la, lb, "links at the base");
+        for expected in [
+            ("modified", "a.js"),
+            ("modified", "m.js"),
+            ("added", "c.js"),
+        ] {
+            assert!(
+                a.contains(&(expected.0.to_owned(), expected.1.to_owned())),
+                "{expected:?}: {a:?}"
+            );
+        }
+    }
+
+    /// A file changed on the branch and changed back to the base's content in
+    /// the working tree is not a change, as the crate's own diff says.
+    #[test]
+    fn a_change_reverted_to_the_base_is_not_a_change() {
+        let d = change_repo(&[("src/x.js", "module.exports = 1;\n")]);
+        let r = std::fs::canonicalize(d.path()).unwrap();
+        git(&r, &["checkout", "-qb", "work"]);
+        write(&r, "src/x.js", "module.exports = 2;\n");
+        git(&r, &["commit", "-qam", "change"]);
+        write(&r, "src/x.js", "module.exports = 1;\n");
+
+        let (a, la) = ours(&r, "main");
+        let (b, lb) = theirs(&r, "main", None);
+        assert!(a.is_empty(), "{a:?}");
+        assert_eq!(a, b, "own diff (left) vs turbo's SCM (right)");
+        assert_eq!(la, lb, "links at the base");
+    }
+
+    /// `--head HEAD`: a file added at head, then removed from the index while
+    /// still in the working tree, remains an addition.
+    #[test]
+    fn head_keeps_an_untracked_addition_after_staged_removal() {
+        let d = change_repo(&[("src/keep.js", "module.exports = 1;\n")]);
+        let r = std::fs::canonicalize(d.path()).unwrap();
+        git(&r, &["checkout", "-qb", "work"]);
+        write(&r, "src/new.js", "module.exports = 2;\n");
+        git(&r, &["add", "-A"]);
+        git(&r, &["commit", "-qm", "add new"]);
+        git(&r, &["rm", "--cached", "-q", "src/new.js"]);
+
+        let (a, la) = ours(&r, "main");
+        assert!(
+            a.contains(&("added".to_owned(), "src/new.js".to_owned())),
+            "{a:?}"
+        );
+        let (b, lb) = theirs(&r, "main", Some("HEAD"));
+        assert_eq!(a, b, "own diff (left) vs turbo's SCM + head (right)");
+        assert_eq!(la, lb, "links at the base");
+        let (c, lc) = theirs(&r, "main", None);
+        assert_eq!(a, c, "own diff (left) vs turbo's SCM (right)");
+        assert_eq!(la, lc, "links at the base");
+    }
+
+    /// `--head HEAD`: with two merge bases, a path deleted in the working tree
+    /// stays deleted when head matches it in one merge base.
+    #[test]
+    fn head_keeps_a_deletion_from_an_unchanged_merge_base() {
+        let d = tempfile::tempdir().unwrap();
+        let r = std::fs::canonicalize(d.path()).unwrap();
+        git(&r, &["init", "-q"]);
+        write(&r, "base.js", "module.exports = 0;\n");
+        git(&r, &["add", "-A"]);
+        git(&r, &["commit", "-qm", "base"]);
+        git(&r, &["checkout", "-qb", "feature"]);
+        write(&r, "x.js", "module.exports = 1;\n");
+        git(&r, &["add", "-A"]);
+        git(&r, &["commit", "-qm", "feature: x"]);
+        let f1 = head_sha(&r);
+        git(&r, &["checkout", "-q", "main"]);
+        write(&r, "m.js", "module.exports = 2;\n");
+        git(&r, &["add", "-A"]);
+        git(&r, &["commit", "-qm", "main: m"]);
+        let m1 = head_sha(&r);
+        git(
+            &r,
+            &["merge", "-q", "--no-ff", "-m", "main merges feature", &f1],
+        );
+        git(&r, &["checkout", "-q", "feature"]);
+        git(
+            &r,
+            &["merge", "-q", "--no-ff", "-m", "feature merges main", &m1],
+        );
+        std::fs::remove_file(r.join("x.js")).unwrap();
+
+        let (a, la) = ours(&r, "main");
+        assert!(
+            a.contains(&("deleted".to_owned(), "x.js".to_owned())),
+            "{a:?}"
+        );
+        let (b, lb) = theirs(&r, "main", Some("HEAD"));
+        assert_eq!(a, b, "own diff (left) vs turbo's SCM + head (right)");
+        assert_eq!(la, lb, "links at the base");
+        let (c, lc) = theirs(&r, "main", None);
+        assert_eq!(a, c, "own diff (left) vs turbo's SCM (right)");
+        assert_eq!(la, lc, "links at the base");
+    }
+
     /// A small repository on `main`: one commit.
     fn change_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
         let d = tempfile::tempdir().unwrap();
@@ -787,10 +962,8 @@ mod tests {
         );
     }
 
-    /// A file replaced by a directory of the same name. git (and
-    /// the crate's own diff) says the file is deleted; the status layer sees
-    /// a path that exists at the base and "exists" now (as a directory) and
-    /// calls it modified.
+    /// A file replaced by a directory of the same name. git says the file is
+    /// deleted, and so does the SCM query with status.
     #[test]
     fn file_replaced_by_a_directory_is_deleted() {
         let d = change_repo(&[("src/data", "module.exports = 1;\n")]);
@@ -803,9 +976,8 @@ mod tests {
         assert_eq!(a, b, "own diff (left) vs turbo's SCM + status (right)");
     }
 
-    /// A link replaced by a directory. git says the link is
-    /// deleted (and it was a link at the base); the status layer says
-    /// modified.
+    /// A link replaced by a directory. git says the link is deleted (and it
+    /// was a link at the base), and so does the SCM query with status.
     #[cfg(unix)]
     #[test]
     fn link_replaced_by_a_directory_is_deleted() {

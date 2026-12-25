@@ -55,6 +55,93 @@ fn affected(root: &Path, changed: &str) -> Vec<String> {
     )
 }
 
+#[test]
+fn direct_file_parameter_uses_the_callers_path() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    write(root, "package.json", r#"{"name":"app","version":"1.0.0"}"#);
+    write(root, "jest.config.js", "module.exports = {};");
+    write(
+        root,
+        "src/read.ts",
+        "import fs from 'node:fs'; export function read(p: string) {return fs.readFileSync(p, \
+         'utf8');}",
+    );
+    for key in ["a", "b"] {
+        write(root, &format!("data/{key}.txt"), key);
+        write(
+            root,
+            &format!("test/{key}.test.ts"),
+            &format!(
+                "import {{ read }} from '../src/read'; import {{ join }} from 'node:path'; \
+                 test('data/a.txt', () => \
+                 expect(read(join(__dirname,'../data/{key}.txt'))).toBe('{key}'));"
+            ),
+        );
+    }
+    let args = ["affected", "--tests", "jest", "--changed", "data/a.txt"];
+    assert_eq!(
+        affected_unbound(root, "data/a.txt"),
+        ["test/a.test.ts", "test/b.test.ts"]
+    );
+    let default = [("TURBO_TRACE_DEBUG_BIND", "")];
+    assert_eq!(lines_env(root, &args, &default), ["test/a.test.ts"]);
+    write(
+        root,
+        "test/b.test.ts",
+        "import { read } from '../src/read'; import { join } from 'node:path'; \
+         read(join(__dirname,'../data/a.txt'));",
+    );
+    assert_eq!(
+        lines_env(root, &args, &default),
+        ["test/a.test.ts", "test/b.test.ts"]
+    );
+}
+
+#[test]
+fn a_reader_called_through_a_namespace_can_receive_an_environment_path() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    write(root, "package.json", r#"{"name":"app","version":"1.0.0"}"#);
+    write(root, "jest.config.js", "module.exports = {};");
+    write(
+        root,
+        "src/read.ts",
+        "import fs from 'node:fs'; export function read(p: string) {return fs.readFileSync(p);}",
+    );
+    write(root, "src/index.ts", "export * from './read';");
+    write(
+        root,
+        "test/direct.test.ts",
+        "import { read } from '../src/read'; read(process.env.FILE);",
+    );
+    write(
+        root,
+        "test/dynamic.test.ts",
+        "import * as api from '../src'; api[process.env.KEY](process.env.FILE);",
+    );
+    write(
+        root,
+        "src/other.ts",
+        "export function other(){return 'other.txt'}",
+    );
+    write(
+        root,
+        "test/computed.test.ts",
+        "import { read } from '../src/read'; import {other} from '../src/other'; read(other());",
+    );
+    write(root, "test/other.test.ts", "test('other', () => {});");
+    write(root, "data/input.txt", "ok");
+    assert_eq!(
+        lines_env(
+            root,
+            &["affected", "--tests", "jest", "--changed", "data/input.txt"],
+            &[("TURBO_TRACE_DEBUG_BIND", "")]
+        ),
+        ["test/direct.test.ts", "test/dynamic.test.ts"]
+    );
+}
+
 fn affected_unbound(root: &Path, changed: &str) -> Vec<String> {
     lines_env(
         root,

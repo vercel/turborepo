@@ -11,8 +11,7 @@
 
 use std::path::Path;
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::{Args, add_glob, find_up, opt, positionals},
@@ -650,6 +649,8 @@ pub fn go_package_arg(base: &Path, p: &str, out: &mut TaskSpec) -> bool {
 mod tests {
     use std::path::Path;
 
+    use turborepo_trace_core::Fsx;
+
     use super::*;
     use crate::{
         registry::Budget,
@@ -672,6 +673,7 @@ mod tests {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         for opt in NODE_VALUE_OPTS {
             let line = format!("node --test {opt}");

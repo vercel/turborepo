@@ -1,18 +1,18 @@
 //! Shim module for turborepo-cli.
 //!
 //! This module provides the integration between the `turborepo-shim` crate and
-//! `turborepo-cli`. It implements the traits required by the shim.
+//! `turborepo-cli`. It supplies the CLI's managed-run requirement, executes the
+//! returned plan, and checks for updates before running or handing off.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use miette::Diagnostic;
 use thiserror::Error;
+use turbo_updater::{UpdateCheckConfig, display_update_check};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-use turborepo_repository::inference::RepoState;
-use turborepo_shim::{
-    ChildSpawner, ConfigProvider, Handoff, ShimArgs, ShimConfigurationOptions, ShimResult,
-    ShimRuntime, TurboRunner,
-};
+use turborepo_dirs::ConfigDirs;
+use turborepo_repository::package_manager::PackageManager;
+use turborepo_shim::{HandOffKind, Plan, PlanError, ShimArgs, UpdateCheck};
 use turborepo_style::ColorConfig;
 use turborepo_tracing::TurboSubscriber;
 
@@ -21,7 +21,7 @@ use crate::{cli, env::Env, get_version, invocation::Invocation};
 /// Errors that can occur during shim execution.
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
-    /// Error from the shim runtime
+    /// Error from the shim
     #[error(transparent)]
     #[diagnostic(transparent)]
     Shim(#[from] turborepo_shim::Error),
@@ -32,90 +32,43 @@ pub enum Error {
     Cli(#[from] cli::Error),
 }
 
-/// Implementation of `TurboRunner` that calls into `turborepo-cli`'s CLI.
-struct TurboCliRunner<'a> {
-    subscriber: &'a TurboSubscriber,
-    query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
-    env: &'a Env,
-    invocation: Invocation<'a>,
-}
-
-impl<'a> TurboCliRunner<'a> {
-    fn new(
-        subscriber: &'a TurboSubscriber,
-        query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
-        env: &'a Env,
-        invocation: Invocation<'a>,
-    ) -> Self {
-        Self {
-            subscriber,
-            query_server,
-            env,
-            invocation,
+/// The CLI grammar/config owner validates managed setup before any local
+/// handoff, update check, or implicit download, and reports what a
+/// repository-local CLI must support to run it.
+fn managed_run_requirement(
+    invocation: &Invocation<'_>,
+    env: &Env,
+    root: &AbsoluteSystemPath,
+    ui: ColorConfig,
+) -> Result<Option<turborepo_shim::capabilities::Requirement>, cli::Error> {
+    // Without a root lock, or a `turbo setup --no-lock` selection in its
+    // place, the repository is unmanaged: keep existing routing, including
+    // a local CLI's own argument diagnostics. Unreadable inventory is left
+    // to managed selection to report.
+    let lock = std::fs::symlink_metadata(root.join_component("turbo.lock").as_std_path());
+    if lock.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        && crate::commands::setup::trust::records_clone_local(root.as_std_path(), None)
+            .is_ok_and(|selected| !selected)
+    {
+        return Ok(None);
+    }
+    let words = invocation.args().to_vec();
+    let args = match managed_run_args(words.clone()) {
+        Ok(Some(args)) => args,
+        Ok(None) => return Ok(None),
+        Err(_) => {
+            // Never hand unparseable arguments to an unvalidated local CLI.
+            // Args::new reports them exactly like the normal CLI, then exits.
+            cli::Args::new(words);
+            unreachable!("Args::new exits for arguments that fail to parse");
         }
+    };
+    let discovers = discovers_only(args.command.as_ref());
+    let ctx = crate::commands::ConfigCtx::new(&args, root.to_owned(), get_version(), ui, env)?;
+    if discovers && !crate::commands::managed::discovery_probes_tools(&ctx.future_flags()) {
+        return Ok(None);
     }
-}
-
-impl TurboRunner for TurboCliRunner<'_> {
-    type Error = cli::Error;
-
-    fn is_global_command(&self) -> bool {
-        self.invocation.is_global_command()
-    }
-
-    fn managed_run_requirement(
-        &self,
-        root: &AbsoluteSystemPath,
-        ui: ColorConfig,
-    ) -> Result<Option<turborepo_shim::capabilities::Requirement>, Self::Error> {
-        // Without a root lock, or a `turbo setup --no-lock` selection in its
-        // place, the repository is unmanaged: keep existing routing, including
-        // a local CLI's own argument diagnostics. Unreadable inventory is left
-        // to managed selection to report.
-        let lock = std::fs::symlink_metadata(root.join_component("turbo.lock").as_std_path());
-        if lock.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            && crate::commands::setup::trust::records_clone_local(root.as_std_path(), None)
-                .is_ok_and(|selected| !selected)
-        {
-            return Ok(None);
-        }
-        let words = self.invocation.args().to_vec();
-        let args = match managed_run_args(words.clone()) {
-            Ok(Some(args)) => args,
-            Ok(None) => return Ok(None),
-            Err(_) => {
-                // Never hand unparseable arguments to an unvalidated local CLI.
-                // Args::new reports them exactly like the normal CLI, then exits.
-                cli::Args::new(words);
-                unreachable!("Args::new exits for arguments that fail to parse");
-            }
-        };
-        let discovers = discovers_only(args.command.as_ref());
-        let ctx =
-            crate::commands::ConfigCtx::new(&args, root.to_owned(), get_version(), ui, self.env)?;
-        // Without a probe that needs a managed tool, routing is unchanged.
-        if discovers && !crate::commands::managed::discovery_probes_tools(&ctx.future_flags()) {
-            return Ok(None);
-        }
-        crate::commands::managed::requirement(&ctx).map_err(Into::into)
-    }
-
-    fn run(
-        &self,
-        handoff: &Handoff,
-        repo_state: Option<RepoState>,
-        ui: ColorConfig,
-    ) -> Result<i32, Self::Error> {
-        cli::run(
-            handoff,
-            repo_state,
-            self.subscriber,
-            ui,
-            self.query_server.clone(),
-            self.env,
-            self.invocation.clone(),
-        )
-    }
+    crate::commands::managed::requirement(&ctx).map_err(Into::into)
 }
 
 /// Preserve Args::new's informational exits before inspecting managed setup.
@@ -163,43 +116,33 @@ fn discovers_only(command: Option<&cli::Command>) -> bool {
     }
 }
 
-/// Implementation of `ConfigProvider` that uses `turborepo-cli`'s configuration
-/// system.
-struct TurboConfigProvider<'a> {
-    env: &'a Env,
-}
-
-impl ConfigProvider for TurboConfigProvider<'_> {
-    fn get_config(
-        &self,
-        root: &AbsoluteSystemPath,
-        root_turbo_json: Option<&AbsoluteSystemPathBuf>,
-    ) -> ShimConfigurationOptions {
-        // When the full config pipeline succeeds, its value is authoritative —
-        // higher-priority sources such as environment variables are already
-        // folded in.  Only fall back to reading turbo.json directly when the
-        // pipeline itself errors (e.g. malformed global config or auth files),
-        // which can cause it to abort before reaching the turbo.json source.
-        // Falling back unconditionally would allow turbo.json to override a
-        // higher-priority source like `TURBO_NO_UPDATE_NOTIFIER=0`.
-        let no_update_notifier = match crate::cli::configuration_inputs(self.env).and_then(
-            |(environment, file_inputs)| {
-                crate::config::resolve_configuration_for_shim(
-                    root,
-                    root_turbo_json,
-                    environment,
-                    file_inputs,
-                )
-            },
-        ) {
-            Ok(config) => config.no_update_notifier(),
-            Err(e) => {
-                tracing::debug!("Failed to resolve configuration for shim: {e}");
-                read_no_update_notifier_from_turbo_json(root, root_turbo_json)
-            }
-        };
-
-        ShimConfigurationOptions::new(Some(no_update_notifier))
+/// Resolves whether the update notifier is disabled for a repository.
+///
+/// When the full config pipeline succeeds, its value is authoritative —
+/// higher-priority sources such as environment variables are already folded
+/// in. Only fall back to reading turbo.json directly when the pipeline itself
+/// errors (e.g. malformed global config or auth files), which can cause it to
+/// abort before reaching the turbo.json source. Falling back unconditionally
+/// would allow turbo.json to override a higher-priority source like
+/// `TURBO_NO_UPDATE_NOTIFIER=0`.
+fn no_update_notifier(
+    env: &Env,
+    root: &AbsoluteSystemPath,
+    root_turbo_json: Option<&AbsoluteSystemPathBuf>,
+) -> bool {
+    match crate::cli::configuration_inputs(env).and_then(|(environment, file_inputs)| {
+        crate::config::resolve_configuration_for_shim(
+            root,
+            root_turbo_json,
+            environment,
+            file_inputs,
+        )
+    }) {
+        Ok(config) => config.no_update_notifier(),
+        Err(e) => {
+            tracing::debug!("Failed to resolve configuration for shim: {e}");
+            read_no_update_notifier_from_turbo_json(root, root_turbo_json)
+        }
     }
 }
 
@@ -246,35 +189,87 @@ fn read_no_update_notifier_from_turbo_json(
     }
 }
 
+fn set_miette_hook(color_config: ColorConfig) {
+    if color_config.should_strip_ansi() {
+        // Let's not crash just because we failed to set up the hook
+        let _ = miette::set_hook(Box::new(|_| {
+            Box::new(
+                miette::MietteHandlerOpts::new()
+                    .show_related_errors_as_nested()
+                    .color(false)
+                    .unicode(false)
+                    .build(),
+            )
+        }));
+    } else {
+        let _ = miette::set_hook(Box::new(|_| {
+            Box::new(
+                miette::MietteHandlerOpts::new()
+                    .show_related_errors_as_nested()
+                    .build(),
+            )
+        }));
+    }
+}
+
+fn try_check_for_updates(env: &Env, update: &UpdateCheck) {
+    let package_manager = update
+        .package_manager
+        .as_ref()
+        .unwrap_or(&PackageManager::Npm);
+    let footer = "Follow @turborepo for updates: https://x.com/turborepo";
+    let interval = if update.force_update_check {
+        Some(Duration::ZERO)
+    } else {
+        None
+    };
+    let config_no_update =
+        no_update_notifier(env, &update.repo_root, update.root_turbo_json.as_ref());
+    let _ = display_update_check(UpdateCheckConfig {
+        package_name: "turbo",
+        github_repo: "https://github.com/vercel/turborepo",
+        footer: Some(footer),
+        current_version: &update.current_version,
+        timeout: None,
+        interval,
+        package_manager,
+        config_no_update,
+    });
+}
+
 /// Hands off to another turbo (a repository's local CLI) so that killing this
 /// turbo kills it and everything it started: on Unix this process becomes it,
 /// and on Windows it runs in a kill-on-close job object.
-struct TurboChildSpawner;
-
-impl ChildSpawner for TurboChildSpawner {
-    fn hand_off(
-        &self,
-        command: std::process::Command,
-    ) -> std::io::Result<std::process::ExitStatus> {
-        turborepo_process::hand_off(command)
-    }
+fn hand_off(command: std::process::Command, kind: HandOffKind) -> Result<i32, Error> {
+    // On Unix, turbo's spawner returns only if the other turbo cannot start:
+    // this process became it, so signals, Ctrl+C, and the status are its own.
+    let exit_status = turborepo_process::hand_off(command)
+        .map_err(|error| Error::Shim(kind.process_error(error)))?;
+    Ok(exit_status.code().unwrap_or_else(|| {
+        tracing::debug!("child turbo failed to report exit code");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let signal = exit_status.signal();
+            let core_dumped = exit_status.core_dumped();
+            tracing::debug!(
+                "child turbo caught signal {:?}. Core dumped? {}",
+                signal,
+                core_dumped
+            );
+        }
+        2
+    }))
 }
 
 /// Main entry point for the shim.
 ///
-/// This function creates the runtime with all the necessary implementations
-/// and calls into the `turborepo-shim` crate to execute the appropriate turbo
-/// binary.
+/// This function builds the startup arguments, asks `turborepo-shim` to plan
+/// the invocation, checks for updates, and carries the plan out in-process or
+/// by handing off to another `turbo`.
 ///
-/// The execution flow matches the original shim behavior exactly:
-/// 1. Build the startup arguments from the scanned command line
-/// 2. Create TurboSubscriber with verbosity and color config
-/// 3. Create runtime with trait implementations
-/// 4. Execute shim logic (miette hook setup, repo inference, turbo execution)
-///
-/// The config-directory overrides are resolved and applied once inside
-/// `turborepo_shim::run_with_args`, which carries the resolved value in its
-/// handoff instead of normalizing the environment here.
+/// The config-directory overrides are resolved once here and carried through
+/// the plan so the in-process CLI receives the same value the shim used.
 pub fn run(
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
     env: &Env,
@@ -318,19 +313,63 @@ pub fn run(
 
     let _span = tracing::info_span!("shim_run").entered();
 
-    // Create the runtime with all implementations
-    let runtime = ShimRuntime::new(
-        TurboCliRunner::new(&subscriber, query_server, env, invocation),
-        TurboConfigProvider { env },
-        TurboChildSpawner,
-    );
+    // Resolve the config-directory overrides once, before anything reads them,
+    // and install the resolved value process-wide instead of normalizing the
+    // environment in two places. Spawned CLIs get the same value through an
+    // explicit `Command::env`.
+    let config_dirs = ConfigDirs::resolve();
+    config_dirs.clone().install();
+    set_miette_hook(color_config);
 
-    // Run the shim with pre-parsed args (avoids double parsing)
-    let shim_result = turborepo_shim::run_with_args(&runtime, args);
-    match shim_result {
-        ShimResult::Ok(code) => Ok(code),
-        ShimResult::ShimError(e) => Err(Error::Shim(e)),
-        ShimResult::CliError(e) => Err(Error::Cli(e)),
+    let plan =
+        match turborepo_shim::plan(&config_dirs, args, color_config, is_global, |root, ui| {
+            managed_run_requirement(&invocation, env, root, ui)
+        }) {
+            Ok(plan) => plan,
+            Err(PlanError::Shim(error)) => return Err(Error::Shim(error)),
+            Err(PlanError::Cli(error)) => return Err(Error::Cli(error)),
+        };
+
+    // The update notice must print before a hand-off replaces this process.
+    if let Some(update_check) = plan.update_check() {
+        try_check_for_updates(env, update_check);
+    }
+
+    match plan {
+        Plan::RunHere {
+            handoff,
+            repo_state,
+            ui,
+            invocation_dir,
+            update_check: _,
+        } => {
+            if let Some(invocation_dir) = invocation_dir {
+                // cli::run checks for this env var, rather than an arg, so that we can support
+                // calling old versions without passing unknown flags.
+                #[allow(clippy::disallowed_methods)]
+                unsafe {
+                    std::env::set_var(
+                        turborepo_shim::INVOCATION_DIR_ENV_VAR,
+                        invocation_dir.as_path(),
+                    );
+                }
+            }
+            cli::run(
+                &handoff,
+                repo_state.map(|state| *state),
+                &subscriber,
+                ui,
+                query_server,
+                env,
+                invocation,
+            )
+            .map_err(Error::Cli)
+        }
+        Plan::HandOff {
+            command,
+            kind,
+            update_check: _,
+        } => hand_off(command, kind),
     }
 }
 
@@ -866,9 +905,7 @@ mod tests {
     }
 
     #[test]
-    fn shim_config_provider_honors_env_precedence_and_falls_back_on_broken_global_config() {
-        use turborepo_shim::ConfigProvider;
-
+    fn update_notifier_setting_honors_env_precedence_and_falls_back_on_broken_global_config() {
         let tmp = TempDir::new().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
         root.join_component("turbo.json")
@@ -886,8 +923,7 @@ mod tests {
             ("TURBO_CONFIG_DIR_PATH".into(), config_dir.as_str().into()),
             ("TURBO_NO_UPDATE_NOTIFIER".into(), "0".into()),
         ]);
-        let provider = super::TurboConfigProvider { env: &env_override };
-        assert!(!provider.get_config(&root, None).no_update_notifier());
+        assert!(!super::no_update_notifier(&env_override, &root, None));
 
         // Break the global config file so the pipeline errors and falls back to
         // reading root turbo.json via RootConfig.
@@ -899,9 +935,6 @@ mod tests {
             .unwrap();
         let env_broken_global =
             crate::Env::from_vars([("TURBO_CONFIG_DIR_PATH".into(), config_dir.as_str().into())]);
-        let provider = super::TurboConfigProvider {
-            env: &env_broken_global,
-        };
-        assert!(provider.get_config(&root, None).no_update_notifier());
+        assert!(super::no_update_notifier(&env_broken_global, &root, None));
     }
 }

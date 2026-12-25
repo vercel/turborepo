@@ -23,14 +23,16 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{Platform, UncertaintyKind};
+use turborepo_trace_core::{
+    Fsx, Platform, UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 use turborepo_trace_lang_go::{
     BuildContext, header::scan_go_header, modules::is_bundled_std, package::package_files,
 };
 
 use crate::{
-    Framework, ModuleResolver, fsx,
-    fsx::PathFsx,
+    Framework, ModuleResolver,
     inputs::{
         FrameworkInputs, FrameworkUncertainty, GlobalInputs, InputRef, InputRole, MembershipSpec,
         PackageRef, Project, ResolutionOverrides, SnapshotPolicy, Target, TestDiscovery,
@@ -213,11 +215,11 @@ impl Framework for GoTest {
         CONFIG_NAMES
     }
 
-    fn is_config_file(&self, path: &Path) -> bool {
+    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
         path.file_name().is_some_and(|n| n == "go.mod")
     }
 
-    fn discover(&self, root: &Path) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         walk_go_dirs(root, &mut |d| {
             let m = d.join("go.mod");
@@ -229,14 +231,14 @@ impl Framework for GoTest {
         out
     }
 
-    fn config_for(&self, test: &Path) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
         test.parent()?
             .ancestors()
             .map(|d| d.join("go.mod"))
             .find(|m| m.fx_is_file())
     }
 
-    fn load(&self, config: &Path) -> FrameworkInputs {
+    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
         let root = config.parent().unwrap_or(Path::new("/")).to_path_buf();
         let mut uncertainties = Vec::new();
         let module = module_path(config);
@@ -339,6 +341,7 @@ impl Framework for GoTest {
         test: &Path,
         src: &[u8],
         _resolver: &dyn ModuleResolver,
+        _fs: &Fsx,
     ) -> TestInputs {
         let mut out = TestInputs {
             test: test.to_path_buf(),
@@ -452,10 +455,10 @@ mod tests {
     #[test]
     fn project_and_discovery() {
         let root = fixture();
-        let found = GoTest.discover(&root);
+        let found = GoTest.discover(&root, &Fsx);
         assert!(found.contains(&root.join("go.mod")));
         assert!(found.contains(&root.join("lib/go.mod")));
-        let inputs = GoTest.load(&root.join("go.mod"));
+        let inputs = GoTest.load(&root.join("go.mod"), &Fsx);
         let p = &inputs.projects[0];
         assert_eq!(p.name, "example.com/basic");
         assert!(p.global.config_files.contains(&root.join("go.sum")));
@@ -480,7 +483,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            GoTest.config_for(&root.join("internal/util/util_test.go")),
+            GoTest.config_for(&root.join("internal/util/util_test.go"), &Fsx),
             Some(root.join("go.mod"))
         );
     }
@@ -488,10 +491,16 @@ mod tests {
     #[test]
     fn test_inputs_cover_package_testdata_and_imports() {
         let root = fixture();
-        let inputs = GoTest.load(&root.join("go.mod"));
+        let inputs = GoTest.load(&root.join("go.mod"), &Fsx);
         let test = root.join("internal/util/util_test.go");
         let src = fsx::read(&test).unwrap();
-        let ti = GoTest.test_inputs(&inputs.projects[0], &test, &src, &SimpleResolver::default());
+        let ti = GoTest.test_inputs(
+            &inputs.projects[0],
+            &test,
+            &src,
+            &SimpleResolver::default(),
+            &Fsx,
+        );
         let paths: Vec<String> = ti
             .entries
             .iter()
@@ -549,6 +558,7 @@ mod tests {
             &main_test,
             &fsx::read(&main_test).unwrap(),
             &SimpleResolver::default(),
+            &Fsx,
         );
         assert_eq!(ti.probes, [root.join("testdata")]);
     }
@@ -600,9 +610,15 @@ mod tests {
         }
         std::fs::create_dir_all(&deep).unwrap();
 
-        let inputs = GoTest.load(&root.join("go.mod"));
+        let inputs = GoTest.load(&root.join("go.mod"), &Fsx);
         let src = fsx::read(&test).unwrap();
-        let ti = GoTest.test_inputs(&inputs.projects[0], &test, &src, &SimpleResolver::default());
+        let ti = GoTest.test_inputs(
+            &inputs.projects[0],
+            &test,
+            &src,
+            &SimpleResolver::default(),
+            &Fsx,
+        );
         let testdata = ti
             .entries
             .iter()
@@ -654,7 +670,7 @@ mod tests {
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join("go.mod"), format!("module example.com/m{i}\n")).unwrap();
         }
-        let inputs = GoTest.load(&root.join("go.mod"));
+        let inputs = GoTest.load(&root.join("go.mod"), &Fsx);
         assert!(
             inputs.uncertainties.is_empty(),
             "{:?}",

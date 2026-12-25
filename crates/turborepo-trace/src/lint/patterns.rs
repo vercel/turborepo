@@ -22,9 +22,9 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::Result;
-use turborepo_trace_core::DirCache;
+use turborepo_trace_core::{DirCache, Fsx, fsx};
 use turborepo_trace_frameworks::{
-    FrameworkInputs, fsx,
+    FrameworkInputs,
     location::{self, Culprit, DiscoverySpec, ProjectSpec, Tree, Verdict},
 };
 use turborepo_trace_graph::{GraphView, NodeId};
@@ -46,7 +46,7 @@ fn load(
 ) -> FrameworkInputs {
     let fs = Arc::new(DirCache::new());
     fs.confine(root, []);
-    fsx::with_fs(&fs, || fw.load(config))
+    fsx::with_fs(&fs, || fw.load(config, &Fsx))
 }
 
 /// The repository's files (from the root, sorted): the nodes of the graph that
@@ -159,12 +159,12 @@ pub fn above_root(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
         } else {
             files
                 .iter()
-                .filter(|rel| fw.is_config_file(&ctx.root.join(rel)))
+                .filter(|rel| fw.is_config_file(&ctx.root.join(rel), &Fsx))
                 .collect()
         };
         for rel in configs {
             let config = ctx.root.join(rel);
-            if !fw.is_config_file(&config) {
+            if !fw.is_config_file(&config, &Fsx) {
                 continue;
             }
             let inputs = load(fw, ctx.root, &config);
@@ -240,11 +240,11 @@ pub fn above_root_note(root: &Path, rel: &str) -> Option<String> {
         let fs = Arc::new(DirCache::new());
         fs.confine(root, []);
         let Some(config) =
-            fsx::with_fs(&fs, || fw.config_for(&abs)).filter(|c| c.starts_with(root))
+            fsx::with_fs(&fs, || fw.config_for(&abs, &Fsx)).filter(|c| c.starts_with(root))
         else {
             continue;
         };
-        let inputs = fsx::with_fs(&fs, || fw.load(&config));
+        let inputs = fsx::with_fs(&fs, || fw.load(&config, &Fsx));
         for project in &inputs.projects {
             let Some((spec, fell_back)) = ProjectSpec::of(&project.discovery) else {
                 continue;

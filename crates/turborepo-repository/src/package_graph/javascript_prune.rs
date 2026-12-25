@@ -762,26 +762,8 @@ mod tests {
     use super::*;
     use crate::{
         package_graph::PackageGraph, package_json::PackageJson, package_manager::PackageManager,
+        test_support::StaticPackageDiscovery,
     };
-
-    struct Discovery(PackageManager);
-
-    impl crate::discovery::PackageDiscovery for Discovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<crate::discovery::DiscoveryResponse, crate::discovery::Error> {
-            Ok(crate::discovery::DiscoveryResponse {
-                package_manager: self.0.clone(),
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<crate::discovery::DiscoveryResponse, crate::discovery::Error> {
-            self.discover_packages().await
-        }
-    }
 
     fn graph_with_manifests(
         root: &AbsoluteSystemPathBuf,
@@ -796,7 +778,7 @@ mod tests {
             .unwrap()
             .block_on(
                 PackageGraph::builder(root, PackageJson::from_value(root_manifest).unwrap())
-                    .with_package_discovery(Discovery(package_manager))
+                    .with_package_discovery(StaticPackageDiscovery::empty(package_manager))
                     .with_package_jsons(Some(manifests))
                     .build(),
             )

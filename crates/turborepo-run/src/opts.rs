@@ -109,27 +109,11 @@ pub enum RemoteCacheDisabledReason {
 pub enum Error {
     #[error("Expected `run` command.")]
     ExpectedRun,
-    #[error(transparent)]
-    ParseFloat(#[from] std::num::ParseFloatError),
-    #[error(
-        "Invalid percentage value for `--concurrency` flag. This should be a percentage of CPU \
-         cores, between 1% and 100%: {0}"
-    )]
-    InvalidConcurrencyPercentage(f64),
-    #[error(
-        "Invalid value for `--concurrency` flag. This should be a positive integer greater than \
-         or equal to 1: {0}"
-    )]
-    ConcurrencyOutOfBounds(String),
     #[error(
         "Cannot set `cache` config and other cache options (`force`, `remoteOnly`, \
          `remoteCacheReadOnly`) at the same time."
     )]
     OverlappingCacheOptions,
-    #[error("Invalid cacheMaxAge: {0}")]
-    CacheMaxAge(String),
-    #[error("Invalid cacheMaxSize: {0}")]
-    CacheMaxSize(String),
     #[error(transparent)]
     Path(#[from] turbopath::PathError),
     #[error(transparent)]
@@ -504,19 +488,11 @@ impl<'a> From<OptsInputs<'a>> for RepoOpts {
     }
 }
 
-const DEFAULT_CONCURRENCY: u32 = 10;
-
 impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
     type Error = self::Error;
 
     fn try_from(inputs: OptsInputs) -> Result<Self, Self::Error> {
-        let concurrency = inputs
-            .config
-            .concurrency
-            .as_deref()
-            .map(parse_concurrency)
-            .transpose()?
-            .unwrap_or(DEFAULT_CONCURRENCY);
+        let concurrency = inputs.config.concurrency()?;
 
         let graph = inputs.invocation.graph.as_deref().map(|file| match file {
             "" => GraphOpts::Stdout,
@@ -576,28 +552,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for RunOpts {
             is_github_actions,
             output,
         })
-    }
-}
-
-#[expect(
-    clippy::result_large_err,
-    reason = "retain the existing run-option error type for invalid concurrency"
-)]
-fn parse_concurrency(concurrency_raw: &str) -> Result<u32, self::Error> {
-    if let Some(percent) = concurrency_raw.strip_suffix('%') {
-        let percent = percent.parse::<f64>()?;
-        return if percent > 0.0 && percent.is_finite() {
-            let num_cpus = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1);
-            Ok((num_cpus as f64 * percent / 100.0).max(1.0) as u32)
-        } else {
-            Err(Error::InvalidConcurrencyPercentage(percent))
-        };
-    }
-    match concurrency_raw.parse::<u32>() {
-        Ok(concurrency) if concurrency >= 1 => Ok(concurrency),
-        Ok(_) | Err(_) => Err(Error::ConcurrencyOutOfBounds(concurrency_raw.to_string())),
     }
 }
 
@@ -721,34 +675,15 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
             cache.remote.write = false;
         }
 
-        // Note that we don't currently use the team_id value here. In the future, we
-        // should probably verify that we only use the signature value when the
-        // configured team_id matches the final resolved team_id.
-        let unused_remote_cache_opts_team_id =
-            inputs.config.team_id().map(|team_id| team_id.to_string());
         let signature = inputs.config.signature();
         let enforce_signature_key_length = inputs.config.future_flags().longer_signature_key;
         let remote_cache_opts = Some(RemoteCacheOpts::new(
-            unused_remote_cache_opts_team_id,
             signature,
             enforce_signature_key_length,
         ));
 
-        let cache_max_age = inputs
-            .config
-            .cache_max_age()
-            .map(turborepo_cache::duration::parse_human_duration)
-            .transpose()
-            .map_err(|e| Error::CacheMaxAge(e.to_string()))?
-            .filter(|d| !d.is_zero());
-
-        let cache_max_size = inputs
-            .config
-            .cache_max_size()
-            .map(turborepo_cache::size::parse_human_size)
-            .transpose()
-            .map_err(|e| Error::CacheMaxSize(e.to_string()))?
-            .filter(|&s| s > 0);
+        let cache_max_age = inputs.config.cache_max_age()?;
+        let cache_max_size = inputs.config.cache_max_size()?;
 
         let cache_opts = CacheOpts {
             // Use pre-computed cache directory to avoid duplicate git process spawning

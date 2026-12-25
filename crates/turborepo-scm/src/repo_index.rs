@@ -4,7 +4,7 @@ use turbopath::RelativeUnixPathBuf;
 use crate::{
     Error, GitHashes, GitRepo, IgnoreSnapshot, OidHash,
     git_path::{UnsupportedGitPath, parse_git_path, parse_path, path_to_git_path_bytes},
-    ls_tree::{GitPathList, SortedGitHashes},
+    ls_tree::SortedGitHashes,
     status::RepoStatusEntry,
 };
 
@@ -43,32 +43,15 @@ pub struct RepoGitIndex {
 }
 
 impl RepoGitIndex {
-    #[cfg(test)]
-    pub(crate) fn new_for_testing(
-        ls_tree_hashes: SortedGitHashes,
-        status_entries: Vec<RepoStatusEntry>,
-    ) -> Self {
-        Self {
-            ls_tree_hashes,
-            status_entries,
-            unsupported_paths: Vec::new(),
-            untracked_symlinks: Vec::new(),
-            untracked_entries_populated: true,
-            diff_skip_blocked: true,
-            eol_sensitive: false,
-            cache_tree_root: None,
-        }
-    }
-
     #[tracing::instrument(skip(git))]
-    pub fn new(git: &GitRepo) -> Result<Self, Error> {
+    pub(crate) fn new(git: &GitRepo) -> Result<Self, Error> {
         let mut index = Self::new_tracked(git)?;
         index.populate_all_untracked(git)?;
         Ok(index)
     }
 
     #[tracing::instrument(skip(git))]
-    pub fn new_tracked(git: &GitRepo) -> Result<Self, Error> {
+    pub(crate) fn new_tracked(git: &GitRepo) -> Result<Self, Error> {
         Self::new_from_gix_index(git)
     }
 
@@ -315,182 +298,13 @@ impl RepoGitIndex {
         })
     }
 
-    /// Build the index from parallel git subprocesses + a race for untracked
-    /// file discovery.
-    ///
-    /// Runs four operations concurrently:
-    /// - `git ls-tree -r HEAD` for committed blob OIDs
-    /// - `git diff-index HEAD` for modified/deleted files
-    /// - `walk_candidate_files` (8-thread ignore-crate walk)
-    /// - `git ls-files --others` (single-threaded git subprocess)
-    ///
-    /// The two untracked approaches race. On macOS, the multi-threaded walk
-    /// typically wins (~440ms vs ~530ms). On Linux, the git subprocess wins
-    /// (~230ms vs ~470ms). Using whichever finishes first guarantees no
-    /// regressions on any platform.
-    #[tracing::instrument(skip(git, prefixes))]
-    pub fn new_from_subprocess_and_walk(
-        git: &GitRepo,
-        prefixes: &[RelativeUnixPathBuf],
-    ) -> Result<Self, Error> {
-        use std::{sync::mpsc, thread};
-
-        enum UntrackedResult {
-            /// Direct untracked file list from `git ls-files --others`
-            LsFiles(Result<GitPathList, Error>),
-            /// All candidate files (tracked + untracked) from the walk;
-            /// must be filtered against ls_tree to find untracked
-            Walk(Result<WalkedPaths, Error>),
-        }
-
-        let git1 = git.clone();
-        let git2 = git.clone();
-        let git3 = git.clone();
-        let walk_root = git.root().as_std_path().to_path_buf();
-        let walk_prefixes: Vec<_> = prefixes.to_vec();
-
-        let ls_tree_handle =
-            thread::spawn(move || git1.git_ls_tree_repo_root_sorted_with_unsupported());
-        let diff_index_handle =
-            thread::spawn(move || git2.git_diff_index_repo_root_with_unsupported());
-
-        // Race: spawn both untracked discovery methods, use whichever
-        // finishes first.
-        let (untracked_tx, untracked_rx) = mpsc::channel();
-
-        let tx1 = untracked_tx.clone();
-        let _ls_files_handle = thread::spawn(move || {
-            let result = git3.git_ls_files_untracked_with_unsupported();
-            let _ = tx1.send(UntrackedResult::LsFiles(result));
-        });
-
-        let tx2 = untracked_tx;
-        let _walk_handle = thread::spawn(move || {
-            let result = walk_candidate_files_with_unsupported(&walk_root, Some(&walk_prefixes));
-            let _ = tx2.send(UntrackedResult::Walk(result));
-        });
-
-        let tree_state = ls_tree_handle
-            .join()
-            .map_err(|_| Error::git_error("git ls-tree thread panicked"))??;
-        let status_state = diff_index_handle
-            .join()
-            .map_err(|_| Error::git_error("git diff-index thread panicked"))??;
-        let ls_tree_hashes = tree_state.hashes;
-        let mut status_entries = status_state.entries;
-        let mut unsupported_paths = tree_state.unsupported_paths;
-        unsupported_paths.extend(status_state.unsupported_paths);
-
-        // Use whichever untracked result arrives first.
-        let untracked_winner = untracked_rx
-            .recv()
-            .map_err(|_| Error::git_error("both untracked discovery threads failed"))?;
-
-        match untracked_winner {
-            UntrackedResult::LsFiles(result) => {
-                let untracked_files = result?;
-                debug!(
-                    "untracked race winner: git ls-files ({} files)",
-                    untracked_files.paths.len()
-                );
-                unsupported_paths.extend(untracked_files.unsupported_paths);
-                for path in untracked_files.paths {
-                    status_entries.push(RepoStatusEntry {
-                        path,
-                        is_delete: false,
-                        is_untracked: true,
-                    });
-                }
-            }
-            UntrackedResult::Walk(result) => {
-                let candidates = result?;
-                debug!(
-                    "untracked race winner: walk ({} candidates)",
-                    candidates.paths.len()
-                );
-                unsupported_paths.extend(candidates.unsupported_paths);
-                let untracked = filter_untracked_from_candidates(
-                    candidates.paths,
-                    &ls_tree_hashes,
-                    &status_entries,
-                );
-                for path in untracked {
-                    status_entries.push(RepoStatusEntry {
-                        path,
-                        is_delete: false,
-                        is_untracked: true,
-                    });
-                }
-            }
-        }
-
-        status_entries.sort_by(|a, b| a.path.cmp(&b.path));
-        unsupported_paths.sort();
-        unsupported_paths.dedup();
-
-        debug!(
-            "built repo git index (subprocess + walk race): clean_count={}, status_count={}",
-            ls_tree_hashes.len(),
-            status_entries.len(),
-        );
-
-        Ok(Self {
-            ls_tree_hashes,
-            status_entries,
-            unsupported_paths,
-            untracked_symlinks: Vec::new(),
-            untracked_entries_populated: true,
-            // The subprocess path has no per-entry verification or
-            // cache-tree access; the dirty hash always runs the diff.
-            diff_skip_blocked: true,
-            eol_sensitive: false,
-            cache_tree_root: None,
-        })
-    }
-
     #[tracing::instrument(skip(self, git))]
-    pub fn populate_all_untracked(&mut self, git: &GitRepo) -> Result<(), Error> {
+    pub(crate) fn populate_all_untracked(&mut self, git: &GitRepo) -> Result<(), Error> {
         self.populate_untracked(git, None)
     }
 
-    /// Populate untracked entries from pre-walked candidate files.
-    ///
-    /// This is the fast path used when the filesystem walk ran in parallel
-    /// with index construction. The candidates are filtered against the
-    /// tracked index to identify truly untracked files.
-    pub fn populate_untracked_from_candidates(&mut self, candidates: Vec<RelativeUnixPathBuf>) {
-        if self.untracked_entries_populated {
-            return;
-        }
-
-        let before_status_count = self.status_entries.len();
-        let untracked = filter_untracked_from_candidates(
-            candidates,
-            &self.ls_tree_hashes,
-            &self.status_entries,
-        );
-        for path in untracked {
-            self.status_entries.push(RepoStatusEntry {
-                path,
-                is_delete: false,
-                is_untracked: true,
-            });
-        }
-
-        self.status_entries.sort_by(|a, b| a.path.cmp(&b.path));
-        self.untracked_entries_populated = true;
-
-        debug!(
-            "populated repo git index from pre-walked candidates: added_count={}, status_count={}",
-            self.status_entries
-                .len()
-                .saturating_sub(before_status_count),
-            self.status_entries.len(),
-        );
-    }
-
     #[tracing::instrument(skip(self, git, prefixes))]
-    pub fn populate_untracked_for_prefixes(
+    pub(crate) fn populate_untracked_for_prefixes(
         &mut self,
         git: &GitRepo,
         prefixes: &[RelativeUnixPathBuf],
@@ -567,7 +381,7 @@ impl RepoGitIndex {
     /// cache-tree root plus whether the caller must also verify that eol
     /// conversion is inert (`core.autocrlf` off, no attribute sources
     /// outside the repo) before trusting the proof.
-    pub fn tracked_diff_clean_root(
+    pub(crate) fn tracked_diff_clean_root(
         &self,
         info_attributes_exists: bool,
     ) -> Option<(&str, EolSensitivity)> {
@@ -596,7 +410,7 @@ impl RepoGitIndex {
             .map(|root| (root, sensitivity))
     }
 
-    pub fn append_dirty_status_to_hasher(&self, hasher: &mut sha2::Sha256) -> bool {
+    pub(crate) fn append_dirty_status_to_hasher(&self, hasher: &mut sha2::Sha256) -> bool {
         use sha2::Digest;
 
         let mut has_untracked = false;
@@ -626,7 +440,7 @@ impl RepoGitIndex {
     ///   paths
     /// - `to_hash` contains git-root-relative paths for files that need hashing
     ///   (modified/untracked files within the package)
-    pub fn get_package_hashes(
+    pub(crate) fn get_package_hashes(
         &self,
         pkg_prefix: &RelativeUnixPathBuf,
     ) -> Result<(GitHashes, Vec<RelativeUnixPathBuf>), Error> {
@@ -730,7 +544,7 @@ impl RepoGitIndex {
     ///
     /// Status entries always win over ls-tree entries so modified tracked files
     /// are conservatively re-hashed instead of reusing stale blob IDs.
-    pub fn partition_existing_paths_for_hashing(
+    pub(crate) fn partition_existing_paths_for_hashing(
         &self,
         paths: impl IntoIterator<Item = RelativeUnixPathBuf>,
     ) -> (
@@ -782,166 +596,6 @@ impl WalkedPaths {
     fn is_empty(&self) -> bool {
         self.paths.is_empty() && self.symlink_paths.is_empty() && self.unsupported_paths.is_empty()
     }
-}
-
-/// Walk the working tree to collect candidate files (all non-gitignored
-/// files within scope). This is the I/O-bound phase that can run without
-/// the git index.
-///
-/// Uses the `ignore` crate's native gitignore support to read .gitignore
-/// files from disk as the walker descends. This matches standard git
-/// behavior and handles tracked, untracked, and nested .gitignore files.
-///
-/// Returns all candidate paths relative to `git_root`. The caller must
-/// filter these against the tracked index to identify truly untracked files.
-#[tracing::instrument(skip(git_root, prefixes))]
-pub fn walk_candidate_files(
-    git_root: &std::path::Path,
-    prefixes: Option<&[RelativeUnixPathBuf]>,
-) -> Result<Vec<RelativeUnixPathBuf>, Error> {
-    let walked = walk_candidate_files_with_unsupported(git_root, prefixes)?;
-    if let Some(path) = walked.unsupported_paths.into_iter().next() {
-        return Err(path.into_error());
-    }
-
-    Ok(walked.paths)
-}
-
-fn walk_candidate_files_with_unsupported(
-    git_root: &std::path::Path,
-    prefixes: Option<&[RelativeUnixPathBuf]>,
-) -> Result<WalkedPaths, Error> {
-    use std::sync::mpsc;
-
-    use ignore::WalkBuilder;
-
-    let root = std::sync::Arc::new(git_root.to_path_buf());
-    let scope = std::sync::Arc::new(UntrackedScope::new(prefixes));
-
-    let (tx, rx) = mpsc::channel::<WalkedPaths>();
-
-    let walker = WalkBuilder::new(root.as_path())
-        .follow_links(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(true)
-        .require_git(false)
-        .ignore(false)
-        .parents(false)
-        .hidden(false)
-        .filter_entry({
-            let root = root.clone();
-            let scope = scope.clone();
-            move |entry| {
-                if entry.file_name() == ".git" {
-                    return false;
-                }
-                let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
-                let path = entry.path();
-
-                let rel_path = match path.strip_prefix(root.as_path()) {
-                    Ok(rel) => rel,
-                    Err(_) => return false,
-                };
-                let rel_path = path_to_git_path_bytes(rel_path);
-
-                if is_dir {
-                    scope.should_visit_dir_bytes(rel_path.as_ref())
-                } else {
-                    scope.should_consider_file_bytes(
-                        rel_path.as_ref(),
-                        entry.file_name() == ".gitignore",
-                    )
-                }
-            }
-        })
-        .threads(rayon::current_num_threads().min(8))
-        .build_parallel();
-
-    struct FlushOnDrop {
-        batch: WalkedPaths,
-        tx: mpsc::Sender<WalkedPaths>,
-    }
-
-    impl Drop for FlushOnDrop {
-        fn drop(&mut self) {
-            if !self.batch.is_empty() {
-                let batch = WalkedPaths {
-                    paths: std::mem::take(&mut self.batch.paths),
-                    symlink_paths: std::mem::take(&mut self.batch.symlink_paths),
-                    unsupported_paths: std::mem::take(&mut self.batch.unsupported_paths),
-                };
-                let _ = self.tx.send(batch);
-            }
-        }
-    }
-
-    walker.run(|| {
-        let root = root.clone();
-        let mut guard = FlushOnDrop {
-            batch: WalkedPaths::new(),
-            tx: tx.clone(),
-        };
-
-        Box::new(move |entry| {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => return ignore::WalkState::Continue,
-            };
-
-            // Skip anything that isn't a regular file (directories,
-            // symlinks, sockets, FIFOs, device nodes).
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                return ignore::WalkState::Continue;
-            }
-
-            let abs_path = entry.into_path();
-            let rel_path = match abs_path.strip_prefix(root.as_path()) {
-                Ok(rel) => rel,
-                Err(_) => return ignore::WalkState::Continue,
-            };
-
-            match parse_path(rel_path, "working tree path") {
-                Ok(Ok(path)) => guard.batch.paths.push(path),
-                Ok(Err(path)) => guard.batch.unsupported_paths.push(path),
-                Err(_) => {}
-            }
-
-            ignore::WalkState::Continue
-        })
-    });
-    drop(tx);
-
-    let mut candidates = WalkedPaths::new();
-    for batch in rx.iter() {
-        candidates.paths.extend(batch.paths);
-        candidates.unsupported_paths.extend(batch.unsupported_paths);
-    }
-
-    Ok(candidates)
-}
-
-/// Filter pre-walked candidate files against the git index to identify
-/// truly untracked files. This is the CPU-bound phase that runs after
-/// the tracked index is ready.
-fn filter_untracked_from_candidates(
-    candidates: Vec<RelativeUnixPathBuf>,
-    ls_tree_hashes: &SortedGitHashes,
-    status_entries: &[RepoStatusEntry],
-) -> Vec<RelativeUnixPathBuf> {
-    candidates
-        .into_iter()
-        .filter(|path| {
-            let s = path.as_str();
-            let in_ls_tree = ls_tree_hashes
-                .binary_search_by(|(p, _)| p.as_str().cmp(s))
-                .is_ok();
-            let in_status = status_entries
-                .binary_search_by(|e| e.path.as_str().cmp(s))
-                .is_ok();
-            !in_ls_tree && !in_status
-        })
-        .collect()
 }
 
 /// Walk the working tree to find untracked files (files on disk that are
@@ -1401,7 +1055,7 @@ fn parent_path_bytes(path: &[u8]) -> &[u8] {
 /// Whether the clean-tree proof from [`RepoGitIndex::tracked_diff_clean_root`]
 /// additionally depends on git's eol conversion being inert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EolSensitivity {
+pub(crate) enum EolSensitivity {
     /// The proof holds under any git config.
     ConfigIndependent,
     /// The proof requires `core.autocrlf` to be unset/false and no attribute
@@ -1711,15 +1365,6 @@ mod tests {
             eol_sensitive: false,
             cache_tree_root: None,
         }
-    }
-
-    fn make_unpopulated_index(
-        ls_tree: Vec<(&str, &str)>,
-        status: Vec<(&str, bool)>,
-    ) -> RepoGitIndex {
-        let mut index = make_index(ls_tree, status);
-        index.untracked_entries_populated = false;
-        index
     }
 
     fn write_file(root: &std::path::Path, rel_path: &str, contents: &str) {
@@ -2091,35 +1736,6 @@ mod tests {
             &root.join("packages/core/dist/index.js"),
             false,
         ));
-    }
-
-    #[test]
-    fn test_walk_candidate_files_respects_prefixes_gitignore_and_empty_dirs() {
-        let tempdir = TempDir::new().unwrap();
-        let root = tempdir.path();
-
-        write_file(root, ".gitignore", "*.log\nnode_modules/\n");
-        write_file(root, "packages/ui/.gitignore", "output/\n");
-        write_file(root, "packages/ui/src/button.tsx", "button");
-        write_file(root, "packages/ui/output/bundle.js", "ignored ui output");
-        write_file(root, "apps/web/output/bundle.js", "web output");
-        write_file(root, "apps/web/debug.log", "ignored log");
-        write_file(root, "packages/core/index.ts", "outside prefix");
-        std::fs::create_dir_all(root.join("packages/ui/empty")).unwrap();
-
-        let prefixes = [path("packages/ui"), path("apps/web")];
-        let mut candidates = walk_candidate_files(root, Some(&prefixes)).unwrap();
-        candidates.sort();
-
-        assert_eq!(
-            candidates,
-            vec![
-                path(".gitignore"),
-                path("apps/web/output/bundle.js"),
-                path("packages/ui/.gitignore"),
-                path("packages/ui/src/button.tsx"),
-            ]
-        );
     }
 
     #[test]
@@ -2763,49 +2379,6 @@ mod tests {
                 path("pkg/untracked.ts"),
             ]
         );
-    }
-
-    #[test]
-    fn test_populate_untracked_from_candidates_filters_known_paths_and_is_idempotent() {
-        let mut index = make_unpopulated_index(
-            vec![
-                ("pkg/clean.ts", "aaa"),
-                ("pkg/deleted.ts", "bbb"),
-                ("pkg/sub/clean.ts", "ccc"),
-            ],
-            vec![
-                ("other/dirty.ts", false),
-                ("pkg/deleted.ts", true),
-                ("pkg/dirty.ts", false),
-            ],
-        );
-
-        index.populate_untracked_from_candidates(vec![
-            path("pkg/new-b.ts"),
-            path("pkg/clean.ts"),
-            path("pkg/dirty.ts"),
-            path("pkg/deleted.ts"),
-            path("pkg/new-a.ts"),
-            path("other/new.ts"),
-        ]);
-
-        let (hashes, to_hash) = index.get_package_hashes(&path("pkg")).unwrap();
-        assert_eq!(hashes.len(), 2);
-        assert!(hashes.contains_key(&path("clean.ts")));
-        assert!(hashes.contains_key(&path("sub/clean.ts")));
-        assert!(!hashes.contains_key(&path("deleted.ts")));
-        assert_eq!(
-            to_hash,
-            vec![
-                path("pkg/dirty.ts"),
-                path("pkg/new-a.ts"),
-                path("pkg/new-b.ts"),
-            ]
-        );
-
-        index.populate_untracked_from_candidates(vec![path("pkg/new-c.ts")]);
-        let (_, to_hash_after_second_populate) = index.get_package_hashes(&path("pkg")).unwrap();
-        assert_eq!(to_hash_after_second_populate, to_hash);
     }
 }
 

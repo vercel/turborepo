@@ -1767,7 +1767,7 @@ pub(crate) fn seen_state(cx: &Cx, loc: &Path) -> Arc<Seen> {
             // link that comes to lead to another place where nothing is, is followed to
             // that place by a new trace. (A config's walk that listed the link's directory
             // used to leave a record of the link by accident, while it led nowhere:
-            // `turborepo_trace_frameworks::fsx`, `entries`.)
+            // `turborepo_trace_core::fsx`, `entries`.)
             for place in &seen.would_lead {
                 h.str(&rel_to(&cx.repo, &cx.repo, place));
             }
@@ -2310,7 +2310,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         let _ = std::thread::Builder::new()
             .name("turbo-trace-binindex".into())
             .spawn(move || {
-                turborepo_trace_frameworks::fsx::with_fs(&fs, || {
+                turborepo_trace_core::fsx::with_fs(&fs, || {
                     turborepo_trace_tasks::recognizers::bins::npm::prewarm_index(&root)
                 })
             });

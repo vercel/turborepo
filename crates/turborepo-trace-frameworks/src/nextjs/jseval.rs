@@ -321,7 +321,7 @@ impl JsFile {
 
     /// Reads and parses a file.
     pub fn read(path: &Path) -> Option<JsFile> {
-        let src = crate::fsx::read(path).ok()?;
+        let src = turborepo_trace_core::fsx::read(path).ok()?;
         Some(JsFile::parse(path, src))
     }
 

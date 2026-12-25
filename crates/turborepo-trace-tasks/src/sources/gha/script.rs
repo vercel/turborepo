@@ -1157,6 +1157,8 @@ pub fn shebang_interpreter(src: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_trace_core::Fsx;
+
     use super::*;
     use crate::registry::Budget;
 
@@ -1227,6 +1229,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         let parsed = crate::shell::parse("local x=1; read -r y < in.txt; shift", root, &env);
         let mut out = TaskSpec::default();
@@ -1271,6 +1274,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         let run = |script: &str| {
             let parsed = shell::parse(script, root, &env);
@@ -1686,6 +1690,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         let mut out = TaskSpec::default();
         registry().recognize(&cmd, &cx, &mut out);
@@ -1703,7 +1708,7 @@ mod tests {
         for _ in 0..40 {
             body.push_str("bash c.sh\n");
         }
-        turborepo_trace_frameworks::fsx::with_contents(
+        turborepo_trace_core::fsx::with_contents(
             vec![
                 (wide, body.into_bytes()),
                 (child, b"cat notes.txt\n".to_vec()),
@@ -1739,7 +1744,7 @@ mod tests {
             files.push((root.join(format!("c{i}.sh")), b"echo ok\n".to_vec()));
         }
         files.push((wide, body.into_bytes()));
-        turborepo_trace_frameworks::fsx::with_contents(files, || {
+        turborepo_trace_core::fsx::with_contents(files, || {
             let out = recognize_at(&root, "bash wide.sh");
             assert!(
                 out.uncertainties

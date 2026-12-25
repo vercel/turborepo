@@ -1266,33 +1266,14 @@ mod test {
     /// A monorepo with a Next.js package `web` and a plain package `other`.
     async fn nextjs_graph_at(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
         use turborepo_repository::{
-            discovery::{DiscoveryResponse, PackageDiscovery},
-            package_manager::PackageManager,
+            package_manager::PackageManager, test_support::StaticPackageDiscovery,
         };
-
-        struct InjectedDiscovery;
-        impl PackageDiscovery for InjectedDiscovery {
-            async fn discover_packages(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                Ok(DiscoveryResponse {
-                    package_manager: PackageManager::Npm,
-                    workspaces: vec![],
-                })
-            }
-
-            async fn discover_packages_blocking(
-                &self,
-            ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-                self.discover_packages().await
-            }
-        }
 
         PackageGraph::builder(
             repo_root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(InjectedDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(HashMap::from([
             (
                 repo_root.join_components(&["apps", "web", "package.json"]),
@@ -2234,6 +2215,7 @@ mod test {
             !graph
                 .package_task_context(&PackageName::Root)
                 .unwrap()
+                .task_contract()
                 .is_package_json_scope()
         );
         let task_id = TaskId::new("//", "build");

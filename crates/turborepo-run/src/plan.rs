@@ -14,11 +14,9 @@ use turbopath::AbsoluteSystemPath;
 use turborepo_engine::{Built, Engine, EngineBuilder, task_has_command, task_participates};
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_errors::Spanned;
-use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_repository::{
     bootstrap::{EcosystemDescriptor, Registry, ecosystem_descriptors},
     change_mapper::PackageInclusionReason,
-    discovery::{CachingPackageDiscovery, LocalPackageDiscovery},
     package_graph::{LazyPlan, PackageGraph, PackageName, TaskEntrypointPreference},
     repo_files::RepoFiles,
     toolchain::ToolchainId,
@@ -29,7 +27,7 @@ use turborepo_scope::{
     filter::ResolutionError,
 };
 use turborepo_task_id::{TaskId, TaskName};
-use turborepo_turbo_json::{FutureFlags, TurboJson};
+use turborepo_turbo_json::{FutureFlags, TurboJson, TurboJsonLoader};
 use turborepo_types::{FilterMode, ScopeOpts, TaskDefinition};
 
 use crate::{Error, engine_loader::EngineTurboJsonLoader, opts::Opts, scope};
@@ -267,8 +265,8 @@ struct PassEngineContext<'a> {
 
 struct SettleInput<'a> {
     pkg_dep_graph: Arc<PackageGraph>,
-    lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
-    turbo_json_loader: &'a UnifiedTurboJsonLoader,
+    lazy_plan: Option<LazyPlan>,
+    turbo_json_loader: &'a TurboJsonLoader,
     root_turbo_json: &'a TurboJson,
     env_at_execution_start: &'a EnvironmentVariableMap,
     scm: &'a SCM,
@@ -284,8 +282,8 @@ pub(crate) struct TaskPlanningInput<'a> {
     pub(crate) add_all_tasks: bool,
     pub(crate) should_validate_engine: bool,
     pub(crate) pkg_dep_graph: Arc<PackageGraph>,
-    pub(crate) lazy_plan: Option<LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
-    pub(crate) turbo_json_loader: &'a UnifiedTurboJsonLoader,
+    pub(crate) lazy_plan: Option<LazyPlan>,
+    pub(crate) turbo_json_loader: &'a TurboJsonLoader,
     pub(crate) root_turbo_json: &'a TurboJson,
     pub(crate) env_at_execution_start: &'a EnvironmentVariableMap,
     pub(crate) scm: &'a SCM,
@@ -1220,7 +1218,7 @@ impl<'a> TaskPlanner<'a> {
 
     /// Owners demanded by engine construction that the plan has not loaded.
     fn newly_demanded_owners(
-        lazy_plan: Option<&LazyPlan<CachingPackageDiscovery<LocalPackageDiscovery>>>,
+        lazy_plan: Option<&LazyPlan>,
         demands: &HashSet<ToolchainId>,
     ) -> HashSet<ToolchainId> {
         match lazy_plan {
@@ -1249,7 +1247,7 @@ impl<'a> TaskPlanner<'a> {
         settled: SettledEngine,
         selection: SelectionStrategy,
         root_turbo_json: &TurboJson,
-        turbo_json_loader: &UnifiedTurboJsonLoader,
+        turbo_json_loader: &TurboJsonLoader,
         scm: &SCM,
     ) -> Result<SettledEngine, Error> {
         let SettledEngine {

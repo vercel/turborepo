@@ -33,19 +33,20 @@
 //! rootdir's `pyproject.toml` (`[project]` or `[tool.poetry]` `name`) is the
 //! [`crate::PackageRef`] (`pypi`).
 //!
-//! Files are read through [`crate::fsx`] (the shared dir cache when one is
-//! active).
+//! Files are read through [`turborepo_trace_core::fsx`] (the shared dir cache
+//! when one is active).
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::UncertaintyKind;
+use turborepo_trace_core::{
+    Fsx, UncertaintyKind,
+    fsx::{self, PathFsx},
+};
 
 pub use crate::iniconf::{IniValue, ini_section, toml_table};
 use crate::{
     Framework,
     common::ModuleResolver,
-    fsx,
-    fsx::PathFsx,
     inputs::{
         FrameworkInputs, FrameworkUncertainty, GlobalInputs, ImportRoots, InputRef, InputRole,
         MembershipSpec, PackageRef, Project, ResolutionOverrides, Target, TestDiscovery,
@@ -135,11 +136,11 @@ impl Framework for Pytest {
         CONFIG_NAMES
     }
 
-    fn is_config_file(&self, path: &Path) -> bool {
+    fn is_config_file(&self, path: &Path, _fs: &Fsx) -> bool {
         is_pytest_config(path)
     }
 
-    fn discover(&self, root: &Path) -> Vec<PathBuf> {
+    fn discover(&self, root: &Path, _fs: &Fsx) -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut visit = |d: &Path| {
             if let Some(c) = CONFIG_NAMES
@@ -158,7 +159,7 @@ impl Framework for Pytest {
         out
     }
 
-    fn config_for(&self, test: &Path) -> Option<PathBuf> {
+    fn config_for(&self, test: &Path, _fs: &Fsx) -> Option<PathBuf> {
         let (rootdir, config) = rootdir_for(test);
         config.or_else(|| {
             let setup = rootdir.join("setup.py");
@@ -166,7 +167,7 @@ impl Framework for Pytest {
         })
     }
 
-    fn load(&self, config: &Path) -> FrameworkInputs {
+    fn load(&self, config: &Path, _fs: &Fsx) -> FrameworkInputs {
         let cfg = load_config(config);
         inputs_of(&cfg)
     }
@@ -177,6 +178,7 @@ impl Framework for Pytest {
         test: &Path,
         src: &[u8],
         _resolver: &dyn ModuleResolver,
+        _fs: &Fsx,
     ) -> TestInputs {
         let cfg = match &project.config_file {
             Some(c) => load_config(c),

@@ -7,6 +7,7 @@
 use turbopath::RelativeUnixPath;
 use turborepo_errors::Spanned;
 use turborepo_task_id::TaskName;
+use turborepo_types::{TaskDefinition, TaskInputs};
 use turborepo_unescape::UnescapedString;
 
 use crate::{
@@ -480,7 +481,140 @@ fn is_identifier(value: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+fn resolve_task_inputs(
+    inputs: ProcessedInputs,
+    turbo_root_path: &RelativeUnixPath,
+) -> Result<TaskInputs, Error> {
+    if inputs.legacy_startup && inputs.structured_startup {
+        return Err(duplicate_startup_error(None));
+    }
+
+    // Resolve all globs with the turbo_root path
+    // Absolute path validation was already done during glob parsing
+    let globs = inputs.resolve(turbo_root_path);
+    let default = inputs.default;
+    let jit_globs = inputs.resolve_jit(turbo_root_path);
+    let jit_default = inputs.jit_default;
+    let dependency_outputs =
+        inputs
+            .dependency_outputs
+            .map(|input| turborepo_types::DependencyOutputsInput {
+                from: input.from.map(|from| {
+                    from.into_iter()
+                        .map(|entry| entry.into_inner().into())
+                        .collect()
+                }),
+                globs: input
+                    .globs
+                    .iter()
+                    .map(|glob| glob.resolve(turbo_root_path))
+                    .collect(),
+            });
+    let eager = default || !globs.is_empty() || (!jit_default && jit_globs.is_empty());
+
+    Ok(TaskInputs {
+        globs,
+        derived_globs: Vec::new(),
+        default,
+        jit_globs,
+        jit_default,
+        dependency_outputs,
+        eager,
+    })
+}
+
 impl TaskConfig {
+    /// Resolves the merged task configuration into the engine's task
+    /// definition, resolving globs against `path_to_repo_root`.
+    pub fn resolve(self, path_to_repo_root: &RelativeUnixPath) -> Result<TaskDefinition, Error> {
+        let outputs = self
+            .outputs
+            .map(|outputs| crate::task_outputs_from_processed(outputs.value, path_to_repo_root))
+            .transpose()?
+            .unwrap_or_default();
+
+        let cache = self.cache.is_none_or(|c| c.into_inner());
+        let interactive = self
+            .interactive
+            .as_ref()
+            .map(|value| value.value)
+            .unwrap_or_default();
+
+        if let Some(interactive) = &self.interactive {
+            let (span, text) = interactive.span_and_text("turbo.json");
+            if cache && interactive.value {
+                return Err(Error::InteractiveNoCacheable { span, text });
+            }
+        }
+
+        let persistent = *self.persistent.unwrap_or_default();
+        let interruptible = self.interruptible.unwrap_or_default();
+        if *interruptible && !persistent {
+            let (span, text) = interruptible.span_and_text("turbo.json");
+            return Err(Error::InterruptibleButNotPersistent { span, text });
+        }
+
+        let mut topological_dependencies: Vec<Spanned<TaskName<'static>>> = Vec::new();
+        let mut task_dependencies: Vec<Spanned<TaskName<'static>>> = Vec::new();
+        if let Some(depends_on) = self.depends_on {
+            for dependency in depends_on.value {
+                let (entry, depspan) = dependency.split();
+                let (task, topological) = entry.into_parts();
+                if topological {
+                    topological_dependencies.push(depspan.to(task));
+                } else {
+                    task_dependencies.push(depspan.to(task));
+                }
+            }
+        }
+
+        task_dependencies.sort_by(|a, b| a.value.cmp(&b.value));
+        topological_dependencies.sort_by(|a, b| a.value.cmp(&b.value));
+
+        let env = self
+            .env
+            .map(|env| env.value.into_iter().map(String::from).collect())
+            .unwrap_or_default();
+
+        let inputs = self
+            .inputs
+            .map(|inputs| resolve_task_inputs(inputs.value, path_to_repo_root))
+            .transpose()?
+            .unwrap_or_default();
+
+        let pass_through_env = self
+            .pass_through_env
+            .map(|env| env.value.into_iter().map(String::from).collect());
+
+        let with = self.with.map(|with_tasks| with_tasks.value);
+
+        Ok(TaskDefinition {
+            tags: self.tags.map(|tags| tags.value).unwrap_or_default(),
+            outputs,
+            cache,
+            topological_dependencies,
+            task_dependencies,
+            env,
+            inputs,
+            pass_through_env,
+            output_logs: *self.output_logs.unwrap_or_default(),
+            persistent,
+            interruptible: *interruptible,
+            interactive,
+            env_mode: self.env_mode.map(|mode| *mode.as_inner()),
+            with,
+            experimental_ci: self.experimental_ci.map(Spanned::into_inner),
+            // Deliberately not converted here: the engine builder resolves
+            // the override across the whole chain (scoped vs unscoped
+            // positions, toolchain fan-out) and sets it afterward. See
+            // `resolve_command_override`.
+            command: None,
+            // Never from turbo.json: the run adds them to an inferred command.
+            added_args: Vec::new(),
+            cargo_test_binaries: Default::default(),
+        })
+    }
+
     /// Creates a processed task definition from raw task
     pub fn from_raw(
         raw_task: RawTaskDefinition,
@@ -778,6 +912,246 @@ mod tests {
         assert!(crate::HasConfigBeyondExtends::has_config_beyond_extends(
             &processed
         ));
+    }
+
+    #[test]
+    fn test_resolve_task_tags_inheritance() {
+        let root = crate::RawRootTurboJson::parse(
+            r#"{"tasks":{"build":{"tags":["root","root"]}}}"#,
+            "turbo.json",
+        )
+        .unwrap();
+        let root_task = root
+            .tasks
+            .unwrap()
+            .get(&TaskName::from("build"))
+            .unwrap()
+            .value
+            .clone();
+        for (config, expected) in [
+            (r#"{}"#, vec!["root", "root"]),
+            (
+                r#"{"tags":["package","","$TURBO_EXTENDS$","package"]}"#,
+                vec!["root", "root", "package", "", "package"],
+            ),
+            (r#"{"tags":[]}"#, vec![]),
+            (r#"{"tags":["$TURBO_EXTENDS$"]}"#, vec!["root", "root"]),
+            (r#"{"extends":false,"tags":["package"]}"#, vec!["package"]),
+            (
+                r#"{"extends":false,"tags":["$TURBO_EXTENDS$","package"]}"#,
+                vec!["package"],
+            ),
+            (r#"{"extends":false,"tags":["$TURBO_EXTENDS$"]}"#, vec![]),
+            (r#"{"extends":false,"tags":[]}"#, vec![]),
+        ] {
+            let package = crate::RawPackageTurboJson::parse(
+                &format!(r#"{{"extends":["//"],"tasks":{{"build":{config}}}}}"#),
+                "packages/web/turbo.json",
+            )
+            .unwrap();
+            let raw = package
+                .tasks
+                .unwrap()
+                .get(&TaskName::from("build"))
+                .unwrap()
+                .value
+                .clone();
+            let processed = TaskConfig::from_raw(raw.clone(), &FutureFlags::default()).unwrap();
+            let mut merged = if raw.extends.as_ref().is_some_and(|extends| !extends.value) {
+                assert!(crate::HasConfigBeyondExtends::has_config_beyond_extends(
+                    &raw
+                ));
+                assert!(crate::HasConfigBeyondExtends::has_config_beyond_extends(
+                    &processed
+                ));
+                TaskConfig::default()
+            } else {
+                TaskConfig::from_raw(root_task.clone(), &FutureFlags::default()).unwrap()
+            };
+            merged.merge(processed);
+            let task = merged
+                .resolve(RelativeUnixPath::new("../..").unwrap())
+                .unwrap();
+            assert_eq!(task.tags, expected, "{config}");
+        }
+        for (tags, expected) in [
+            (r#"["$TURBO_EXTENDS$","root","root"]"#, vec!["root", "root"]),
+            (r#"["$TURBO_EXTENDS$"]"#, vec![]),
+        ] {
+            let root = crate::RawRootTurboJson::parse(
+                &format!(r#"{{"tasks":{{"build":{{"tags":{tags}}}}}}}"#),
+                "turbo.json",
+            )
+            .unwrap();
+            let raw = root
+                .tasks
+                .unwrap()
+                .get(&TaskName::from("build"))
+                .unwrap()
+                .value
+                .clone();
+            let task = TaskConfig::from_raw(raw, &FutureFlags::default())
+                .unwrap()
+                .resolve(RelativeUnixPath::new(".").unwrap())
+                .unwrap();
+            assert_eq!(
+                task.tags, expected,
+                "marker must be stripped without a parent"
+            );
+        }
+        assert!(TaskDefinition::default().tags.is_empty());
+        let empty = TaskConfig::from_raw(RawTaskDefinition::default(), &FutureFlags::default())
+            .unwrap()
+            .resolve(RelativeUnixPath::new(".").unwrap())
+            .unwrap();
+        assert!(empty.tags.is_empty());
+    }
+
+    #[test]
+    fn test_resolve_merged_task_config_precedence() {
+        let root = crate::RawRootTurboJson::parse(
+            r#"{
+                "tasks": {
+                    "build": {
+                        "tags": ["root"],
+                        "cache": false,
+                        "outputs": ["dist/**"],
+                        "inputs": ["src/**"],
+                        "dependsOn": ["lint", "^build"]
+                    }
+                }
+            }"#,
+            "turbo.json",
+        )
+        .unwrap();
+        let root_task = root
+            .tasks
+            .unwrap()
+            .get(&TaskName::from("build"))
+            .unwrap()
+            .value
+            .clone();
+        let package = crate::RawPackageTurboJson::parse(
+            r#"{
+                "extends": ["//"],
+                "tasks": {
+                    "build": {
+                        "tags": ["$TURBO_EXTENDS$", "package"],
+                        "cache": true,
+                        "outputs": ["build/**"],
+                        "inputs": ["$TURBO_EXTENDS$", "lib/**"]
+                    }
+                }
+            }"#,
+            "packages/web/turbo.json",
+        )
+        .unwrap();
+        let package_task = package
+            .tasks
+            .unwrap()
+            .get(&TaskName::from("build"))
+            .unwrap()
+            .value
+            .clone();
+
+        let mut merged = TaskConfig::from_raw(root_task, &FutureFlags::default()).unwrap();
+        merged.merge(TaskConfig::from_raw(package_task, &FutureFlags::default()).unwrap());
+        let task = merged
+            .resolve(RelativeUnixPath::new("../..").unwrap())
+            .unwrap();
+
+        assert_eq!(task.tags, vec!["root", "package"]);
+        assert!(task.cache);
+        assert_eq!(task.outputs.inclusions, vec!["build/**"]);
+        assert_eq!(task.inputs.globs, vec!["src/**", "lib/**"]);
+        assert_eq!(
+            task.topological_dependencies
+                .iter()
+                .map(|dep| dep.as_inner().to_string())
+                .collect::<Vec<_>>(),
+            vec!["build"]
+        );
+        assert_eq!(
+            task.task_dependencies
+                .iter()
+                .map(|dep| dep.as_inner().to_string())
+                .collect::<Vec<_>>(),
+            vec!["lint"]
+        );
+    }
+
+    #[test]
+    fn test_resolve_reports_invalid_interactive_and_interruptible_tasks() {
+        let resolve = |json: &str| {
+            let raw = crate::RawRootTurboJson::parse(json, "turbo.json").unwrap();
+            raw.tasks
+                .unwrap()
+                .0
+                .into_values()
+                .next()
+                .unwrap()
+                .into_inner()
+        };
+
+        let config = TaskConfig::from_raw(
+            resolve(r#"{"tasks":{"build":{"interactive":true,"cache":false}}}"#),
+            &FutureFlags::default(),
+        )
+        .unwrap()
+        .resolve(RelativeUnixPath::new(".").unwrap())
+        .unwrap();
+        assert!(config.interactive);
+        assert!(!config.cache);
+
+        let err = TaskConfig::from_raw(
+            resolve(r#"{"tasks":{"build":{"interactive":true}}}"#),
+            &FutureFlags::default(),
+        )
+        .unwrap()
+        .resolve(RelativeUnixPath::new(".").unwrap())
+        .unwrap_err();
+        let Error::InteractiveNoCacheable {
+            span: Some(span),
+            text,
+        } = err
+        else {
+            panic!("expected InteractiveNoCacheable with a span, got: {err:?}");
+        };
+        assert_eq!(
+            &text.inner()[span.offset()..span.offset() + span.len()],
+            "true"
+        );
+        assert_eq!(text.name(), "turbo.json");
+
+        let config = TaskConfig::from_raw(
+            resolve(r#"{"tasks":{"dev":{"persistent":true,"interruptible":true}}}"#),
+            &FutureFlags::default(),
+        )
+        .unwrap()
+        .resolve(RelativeUnixPath::new(".").unwrap())
+        .unwrap();
+        assert!(config.persistent);
+        assert!(config.interruptible);
+
+        let err = TaskConfig::from_raw(
+            resolve(r#"{"tasks":{"dev":{"interruptible":true}}}"#),
+            &FutureFlags::default(),
+        )
+        .unwrap()
+        .resolve(RelativeUnixPath::new(".").unwrap())
+        .unwrap_err();
+        let Error::InterruptibleButNotPersistent {
+            span: Some(span),
+            text,
+        } = err
+        else {
+            panic!("expected InterruptibleButNotPersistent with a span, got: {err:?}");
+        };
+        assert_eq!(
+            &text.inner()[span.offset()..span.offset() + span.len()],
+            "true"
+        );
+        assert_eq!(text.name(), "turbo.json");
     }
 
     #[test]

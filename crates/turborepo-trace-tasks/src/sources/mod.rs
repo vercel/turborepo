@@ -16,8 +16,7 @@
 //!   [`SourceCx::find_files`], which skips nested packages and `node_modules`,
 //!   for sources whose files can live in subdirectories (Dockerfiles,
 //!   workflows).
-//! - Read files only through [`turborepo_trace_frameworks::fsx`] (shared
-//!   `DirCache`).
+//! - Read files only through [`turborepo_trace_core::fsx`] (shared `DirCache`).
 //! - The defining files (the `package.json`, `turbo.json`, `Makefile`) go into
 //!   [`DiscoveredTask::files`]; they are config inputs of the task.
 //! - [`Contribution::Augments`] adds to a task another source defines and is
@@ -50,7 +49,8 @@ use std::{
 };
 
 use serde::Serialize;
-use turborepo_trace_frameworks::fsx;
+pub use turborepo_trace_core::Fsx;
+use turborepo_trace_core::fsx;
 
 use crate::{
     registry::Recognizer,
@@ -567,6 +567,8 @@ pub struct SourceCx<'a> {
     pub workspace: &'a Workspace,
     /// The package being scanned.
     pub package: &'a Package,
+    /// The file-access handle ([`Fsx`]).
+    pub fs: &'a Fsx,
 }
 
 /// Directories one package discovery walk may enter.
@@ -601,13 +603,13 @@ impl SourceCx<'_> {
     ) -> (Vec<PathBuf>, bool) {
         let mut out = Vec::new();
         let mut incomplete = false;
-        let root = fsx::dir_identity(&self.workspace.root);
+        let root = self.fs.dir_identity(&self.workspace.root);
         // Visit the shortest route first: a deep alias may have too little
         // depth left to discover a project below the same directory.
         let mut queue = VecDeque::from([(self.package.dir.clone(), 0)]);
-        let mut seen = HashSet::from([fsx::dir_identity(&self.package.dir)]);
+        let mut seen = HashSet::from([self.fs.dir_identity(&self.package.dir)]);
         'walk: while let Some((dir, depth)) = queue.pop_front() {
-            let Some(entries) = fsx::read_dir_links(&dir) else {
+            let Some(entries) = self.fs.read_dir_links(&dir) else {
                 continue;
             };
             for (path, is_dir, is_link) in entries {
@@ -632,13 +634,14 @@ impl SourceCx<'_> {
                 // Ownership is lexical. A package may link to shared config in
                 // a sibling package, but discovery must stay in the checkout.
                 let identity = if is_link {
-                    let Some(target) = fsx::realpath(&path).filter(|p| p.starts_with(&root)) else {
+                    let Some(target) = self.fs.realpath(&path).filter(|p| p.starts_with(&root))
+                    else {
                         incomplete = true;
                         continue;
                     };
                     target
                 } else {
-                    fsx::dir_identity(&path)
+                    self.fs.dir_identity(&path)
                 };
                 if seen.insert(identity) {
                     if seen.len() > MAX_DISCOVERY_DIRS {
@@ -773,7 +776,7 @@ fn read_manifests(
 mod discovery_walk_tests {
     use std::{fs, os::unix::fs::symlink};
 
-    use super::{SourceCx, Workspace};
+    use super::{Fsx, SourceCx, Workspace};
 
     #[test]
     fn linked_root_still_finds_files_under_an_in_package_link() {
@@ -790,6 +793,7 @@ mod discovery_walk_tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
+            fs: &Fsx,
         };
         let (files, incomplete) = cx.find_files_capped(4, &|n| n == "marker.txt");
         assert!(
@@ -814,6 +818,7 @@ mod discovery_walk_tests {
         let cx = SourceCx {
             workspace: &ws,
             package: &ws.packages[0],
+            fs: &Fsx,
         };
         let (files, incomplete) = cx.find_files_capped(4, &|name| name == "project.json");
         assert!(!incomplete);
@@ -834,6 +839,7 @@ mod discovery_walk_tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
+            fs: &Fsx,
         };
         let (files, incomplete) = cx.find_files_capped(4, &|n| n.ends_with(".txt"));
         assert!(!incomplete);
@@ -862,6 +868,7 @@ mod discovery_walk_tests {
         let cx = SourceCx {
             workspace: &ws,
             package: pkg,
+            fs: &Fsx,
         };
         let (files, incomplete) = cx.find_files_capped(4, &|n| n.ends_with(".txt"));
         assert!(incomplete);

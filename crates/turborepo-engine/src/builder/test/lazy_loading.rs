@@ -29,7 +29,7 @@ use turborepo_repository::{
 };
 use turborepo_task_id::{TaskId, TaskName};
 
-use super::{MockDiscovery, MockLockfile, TestTurboJsonLoader, turbo_json};
+use super::{MockLockfile, TestTurboJsonLoader, turbo_json};
 use crate::{BuilderError, EngineBuilder, MissingTaskError, TaskNode};
 
 /// A native contributor that is inventory-only until loaded: its inventory
@@ -119,7 +119,11 @@ impl RepositoryContributor for DeclaredDependencyContributor {
                         .with_native_relationships(vec![Relationship::internal(
                             "native",
                             DependencyKind::Production,
-                        )]),
+                        )])
+                        .with_task_contract(
+                            turborepo_repository::task_contracts::ScopeTaskContract::empty()
+                                .with_package_json_scope(),
+                        ),
                 ],
                 vec![WorkspaceRoot::new(
                     "declared-relationships",
@@ -132,10 +136,10 @@ impl RepositoryContributor for DeclaredDependencyContributor {
     fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
         Box::pin(async move {
             Ok(DiscoveredPackageScopes::new(
-                vec![DiscoveredPackageScope::new(
-                    Some(self.name.to_string()),
-                    self.manifest_path(),
-                )],
+                vec![
+                    DiscoveredPackageScope::new(Some(self.name.to_string()), self.manifest_path())
+                        .with_package_json_scope(),
+                ],
                 vec![WorkspaceRoot::new(
                     "declared-relationships",
                     self.repo_root.clone(),
@@ -274,7 +278,11 @@ fn inventory_graph(
     let lazy = runtime
         .block_on(
             PackageGraph::builder(repo_root, PackageJson::default())
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(
+                    turborepo_repository::test_support::StaticPackageDiscovery::empty(
+                        turborepo_repository::package_manager::PackageManager::Npm,
+                    ),
+                )
                 .with_lockfile(Some(Box::new(MockLockfile)))
                 .with_package_jsons(Some(web_package_jsons(repo_root, web)))
                 .with_contributor(contributor)
@@ -424,7 +432,11 @@ fn topological_dependency_through_declared_native_dep_loads_real_metadata() {
     let (_graph, mut plan) = runtime
         .block_on(
             PackageGraph::builder(&repo_root, PackageJson::default())
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(
+                    turborepo_repository::test_support::StaticPackageDiscovery::empty(
+                        turborepo_repository::package_manager::PackageManager::Npm,
+                    ),
+                )
                 .with_lockfile(Some(Box::new(MockLockfile)))
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(DeclaredDependencyContributor {
@@ -521,7 +533,11 @@ async fn javascript_scoped_selections_do_not_load_native_contributors() {
         &repo_root,
     ));
     let (graph, mut plan) = PackageGraph::builder(&repo_root, PackageJson::default())
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(
+            turborepo_repository::test_support::StaticPackageDiscovery::empty(
+                turborepo_repository::package_manager::PackageManager::Npm,
+            ),
+        )
         .with_lockfile(Some(Box::new(MockLockfile)))
         .with_package_jsons(Some(web_package_jsons(&repo_root, web_package_json(&[]))))
         .with_contributor(go.clone())
@@ -644,7 +660,11 @@ fn unqualified_missing_task_loads_catalogue_then_errors_exactly() {
     let (graph, mut plan) = runtime
         .block_on(
             PackageGraph::builder(&repo_root, PackageJson::default())
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(
+                    turborepo_repository::test_support::StaticPackageDiscovery::empty(
+                        turborepo_repository::package_manager::PackageManager::Npm,
+                    ),
+                )
                 .with_lockfile(Some(Box::new(MockLockfile)))
                 .with_package_jsons(Some(web_package_jsons(&repo_root, web_package_json(&[]))))
                 .with_contributor(Arc::new(contributor))
@@ -697,7 +717,11 @@ fn unqualified_task_defined_only_by_native_catalogue_settles_to_zero_tasks() {
     let (graph, mut plan) = runtime
         .block_on(
             PackageGraph::builder(&repo_root, PackageJson::default())
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(
+                    turborepo_repository::test_support::StaticPackageDiscovery::empty(
+                        turborepo_repository::package_manager::PackageManager::Npm,
+                    ),
+                )
                 .with_lockfile(Some(Box::new(MockLockfile)))
                 .with_package_jsons(Some(web_package_jsons(&repo_root, web_package_json(&[]))))
                 .with_contributor(Arc::new(contributor))
@@ -776,7 +800,11 @@ fn strict_entrypoint_catalogue_query_answers_only_from_loaded_owners() {
     let (graph, mut plan) = runtime
         .block_on(
             PackageGraph::builder(&repo_root, PackageJson::default())
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(
+                    turborepo_repository::test_support::StaticPackageDiscovery::empty(
+                        turborepo_repository::package_manager::PackageManager::Npm,
+                    ),
+                )
                 .with_lockfile(Some(Box::new(MockLockfile)))
                 .with_package_jsons(Some(web_package_jsons(&repo_root, web_package_json(&[]))))
                 .with_contributor(Arc::new(contributor))
@@ -829,7 +857,11 @@ fn root_internal_native_dependency_joins_the_closure_before_hashing() {
     let (_graph, mut plan) = runtime
         .block_on(
             PackageGraph::builder(&repo_root, root)
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(
+                    turborepo_repository::test_support::StaticPackageDiscovery::empty(
+                        turborepo_repository::package_manager::PackageManager::Npm,
+                    ),
+                )
                 .with_lockfile(Some(Box::new(MockLockfile)))
                 .with_package_jsons(Some(web_package_jsons(&repo_root, web_package_json(&[]))))
                 .with_contributor(Arc::new(DeclaredDependencyContributor {

@@ -7,8 +7,9 @@
 //!   reasons;
 //! - the compiled-in plugin traits [`Language`] and [`Resolver`] ([`lang`]);
 //! - shared infrastructure: the concurrent [`PathInterner`], the read-once
-//!   [`DirCache`] ([`fs`]), `--ignore` globs ([`glob`]), graph-mode observation
-//!   recording ([`record`]) and memoized lookups that replay their observations
+//!   [`DirCache`] ([`fs`]), file access through [`fsx`], `--ignore` globs
+//!   ([`glob`]), path globs ([`path_glob`]), graph-mode observation recording
+//!   ([`record`]) and memoized lookups that replay their observations
 //!   ([`memo`]);
 //! - shared language building blocks: the target [`Platform`] ([`platform`]),
 //!   package boundaries ([`boundary`]) and the API-table format ([`api`]);
@@ -47,7 +48,9 @@ pub mod debug;
 pub mod env;
 pub mod eval;
 pub mod fs;
+pub mod fsx;
 pub mod glob;
+pub mod glob_regex;
 pub mod intern;
 pub mod lang;
 pub mod lexkit;
@@ -59,6 +62,7 @@ pub mod names;
 mod options;
 pub mod os;
 pub mod output;
+pub mod path_glob;
 pub mod platform;
 pub mod record;
 pub mod resolve_path;
@@ -69,6 +73,7 @@ mod trace;
 pub use analyze::{AnalyzeInput, AnalyzedEdge, CachedExtraction, FILE_HEAD_BYTES, FileAnalysis};
 pub use boundary::PackageBoundary;
 pub use fs::DirCache;
+pub use fsx::Fsx;
 pub use intern::PathInterner;
 pub use lang::{
     EnvRoot, ExtraEdge, ExtractCx, LangId, Language, LanguageSet, PackageIdentity, ProjectCx,
