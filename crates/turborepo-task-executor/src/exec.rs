@@ -1181,6 +1181,8 @@ mod tests {
         };
         let async_cache =
             turborepo_cache::AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
+        let scm_state = turborepo_scm::LazyGitState::new();
+        scm_state.resolve(None);
         let run_cache = Arc::new(turborepo_run_cache::RunCache::new(
             async_cache.clone(),
             repo_root,
@@ -1189,7 +1191,7 @@ mod tests {
             None,
             turborepo_style::ColorConfig::new(false),
             false,
-            turborepo_scm::LazyGitState::resolved(None),
+            scm_state,
         ));
         let definition = turborepo_types::TaskDefinition {
             cache: true,

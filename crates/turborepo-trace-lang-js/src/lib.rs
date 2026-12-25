@@ -24,6 +24,7 @@
 
 pub mod extract;
 pub mod flow;
+pub mod imports;
 pub mod lexer;
 pub mod mocks;
 pub mod names;
@@ -36,6 +37,7 @@ pub mod xfile;
 use std::path::Path;
 
 pub use extract::{Binding, BindingSource, Extraction, Imported, ScanOptions, scan, scan_named};
+pub use imports::{Comment, CommentKind, Import, Imports, imports};
 pub use lexer::{Dialect, Jsx};
 use turborepo_trace_core::{ExtractCx, LangId, Language, ProjectCx, RefSink, Resolver};
 

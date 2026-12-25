@@ -377,7 +377,10 @@ pub(crate) fn unknown_tests(
     frameworks: &[String],
     not_tests: &[Glob],
 ) -> Vec<NodeId> {
-    let asked = |f: &str| frameworks.iter().any(|t| t == f || t == "all");
+    let asked = |f: &str| {
+        crate::api::Framework::from_id(f).is_some()
+            && frameworks.iter().any(|t| t == f || t == "all")
+    };
     let (js, py, go) = (
         asked("jest") || asked("vitest"),
         asked("pytest"),
@@ -647,7 +650,8 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
     // not part of it) is never asked for, also not by `all`: a task that starts its
     // tests always starts (step 3).
     let asked = |f: &str| {
-        crate::api::FRAMEWORKS.contains(&f) && i.frameworks.iter().any(|t| t == f || t == "all")
+        crate::api::Framework::from_id(f).is_some()
+            && i.frameworks.iter().any(|t| t == f || t == "all")
     };
     for n in unknown_tests(g, i.entries, i.frameworks, i.not_tests) {
         acc.entry(dir_of_node(n))

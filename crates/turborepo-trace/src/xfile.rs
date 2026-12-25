@@ -19,7 +19,7 @@
 //! `TURBO_TRACE_DEBUG_BIND=1` binds module loads, `TURBO_TRACE_DEBUG_BIND=all`
 //! file reads too, and `TURBO_TRACE_DEBUG_BIND=0` nothing.
 //!
-//! Binding is **on by default** ([`BIND_BY_DEFAULT`]);
+//! By default, bind module loads and file reads through a direct parameter;
 //! `TURBO_TRACE_DEBUG_BIND=0` turns it off.
 //!
 //! The result is a function of the composed graph (which covers the contents of
@@ -64,7 +64,7 @@ use turborepo_trace_graph::{
 };
 use turborepo_trace_lang_js::xfile::{
     FileFacts,
-    bind::{self, DepValue, Importer, Select, World},
+    bind::{self, DepValue, Importer, Reads, Select, World},
     codec, file_facts, trace,
 };
 use turborepo_trace_store::{BoundDep, BoundTarget, ClosedSite, ClosedTable, Graph, Kept};
@@ -794,7 +794,10 @@ fn site_files(g: &Graph, select: Select) -> Vec<u32> {
                 && matches!(u.origin, Origin::Param | Origin::Call | Origin::Imported)
                 && match u.effect {
                     Effect::Load => select.loads,
-                    Effect::Read => select.reads,
+                    Effect::Read => {
+                        select.reads == Reads::All
+                            || (select.reads == Reads::Direct && u.origin == Origin::Param)
+                    }
                     Effect::None => false,
                 }
         });
@@ -833,16 +836,17 @@ fn site_files(g: &Graph, select: Select) -> Vec<u32> {
 }
 
 /// Whether cross-file binding runs when `TURBO_TRACE_DEBUG_BIND` is not set.
-/// **On**: it was measured to cost at most 1.1 times the time without it on
-/// large repositories. `TURBO_TRACE_DEBUG_BIND=0` turns it off,
-/// `TURBO_TRACE_DEBUG_BIND=1` on (`all`: file reads too), whatever the default.
+/// Bind loads and direct read parameters. `TURBO_TRACE_DEBUG_BIND=0` turns it
+/// off, `TURBO_TRACE_DEBUG_BIND=1` on (`all`: file reads too), whatever the
+/// default.
 pub(crate) const BIND_BY_DEFAULT: bool = true;
 
 /// What is bound, from `TURBO_TRACE_DEBUG_BIND`: `None` when binding is off,
-/// else `loads` (module loads) or `all` (module loads and file reads).
+/// else `loads` (module loads), `direct` (also direct file parameters), or
+/// `all`.
 fn mode() -> Option<&'static str> {
     match turborepo_trace_core::debug::var("BIND").ok().as_deref() {
-        None | Some("") => BIND_BY_DEFAULT.then_some("loads"),
+        None | Some("") => BIND_BY_DEFAULT.then_some("direct"),
         Some("0") => None,
         Some("all") => Some("all"),
         Some(_) => Some("loads"),
@@ -1049,9 +1053,8 @@ fn derived_loads(g: &Graph, earlier: &Patch) -> HashMap<u32, Vec<u32>> {
     m
 }
 
-/// The patch that binds parameter-dependent module loads (and, with
-/// `TURBO_TRACE_DEBUG_BIND=all`, file reads) of `g` to the files that supply
-/// their values. `None` when binding is off ([`BIND_BY_DEFAULT`],
+/// The patch that binds module loads and file reads of `g` to the files that
+/// supply their values. `None` when binding is off ([`BIND_BY_DEFAULT`],
 /// `TURBO_TRACE_DEBUG_BIND`) or there is nothing to bind. `earlier` is the
 /// patch of the derived layers before it: a file that loads a module through
 /// one of its edges holds that module too.
@@ -1135,7 +1138,11 @@ pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<Patch> {
 fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
     let select = Select {
         loads: true,
-        reads: mode == "all",
+        reads: match mode {
+            "direct" => Reads::Direct,
+            "all" => Reads::All,
+            _ => Reads::Off,
+        },
     };
     // (Whether there is a site at all follows from what composition reads: no
     // file's contents were consulted.)
@@ -1287,7 +1294,7 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
                                 | turborepo_trace_core::RefKind::Worker
                                 | turborepo_trace_core::RefKind::ChildProcess
                         )
-                        || select.reads
+                        || select.reads != Reads::Off
                 }) {
                     let closed = bound.closed.iter().any(|c| c.file == r && c.at == sink.at);
                     let deps: Vec<_> = bound

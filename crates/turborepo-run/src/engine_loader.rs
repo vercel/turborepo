@@ -1,16 +1,15 @@
-use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
 use turborepo_repository::package_graph::PackageName;
 use turborepo_task_graph::BuilderError;
-use turborepo_turbo_json::TurboJson;
+use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
 
 /// Adapts the shared turbo.json loader to the engine's error boundary.
 ///
 /// The newtype is local to turborepo-run because both the loader type and the
 /// engine trait are defined in other crates.
-pub struct EngineTurboJsonLoader<'a>(&'a UnifiedTurboJsonLoader);
+pub struct EngineTurboJsonLoader<'a>(&'a TurboJsonLoader);
 
 impl<'a> EngineTurboJsonLoader<'a> {
-    pub fn new(loader: &'a UnifiedTurboJsonLoader) -> Self {
+    pub fn new(loader: &'a TurboJsonLoader) -> Self {
         Self(loader)
     }
 

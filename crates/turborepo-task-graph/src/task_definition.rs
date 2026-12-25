@@ -1,14 +1,12 @@
-//! Task definition conversion from processed turbo.json.
+//! Task definition conversion from parsed turbo.json task definitions.
 //!
 //! This module provides the `TaskDefinitionFromProcessed` trait for converting
-//! `ProcessedTaskDefinition` to `TaskDefinition`.
+//! `TaskConfig` to `TaskDefinition`.
 
 use turbopath::RelativeUnixPath;
 use turborepo_errors::Spanned;
 use turborepo_task_id::TaskName;
-use turborepo_turbo_json::{
-    ProcessedTaskDefinition, TaskInputsFromProcessed, task_outputs_from_processed,
-};
+use turborepo_turbo_json::{TaskConfig, TaskInputsFromProcessed, task_outputs_from_processed};
 use turborepo_types::{TaskDefinition, TaskInputs};
 
 use crate::BuilderError;
@@ -18,9 +16,9 @@ use crate::BuilderError;
 /// This allows for clean conversion from the turbo.json parsed representation
 /// to the engine's internal task definition format.
 pub trait TaskDefinitionFromProcessed {
-    /// Creates a TaskDefinition from a ProcessedTaskDefinition
+    /// Creates a TaskDefinition from a TaskConfig
     fn from_processed(
-        processed: ProcessedTaskDefinition,
+        processed: TaskConfig,
         path_to_repo_root: &RelativeUnixPath,
     ) -> Result<TaskDefinition, BuilderError>;
 
@@ -35,13 +33,13 @@ pub trait TaskDefinitionFromProcessed {
 
 impl TaskDefinitionFromProcessed for TaskDefinition {
     fn from_processed(
-        processed: ProcessedTaskDefinition,
+        processed: TaskConfig,
         path_to_repo_root: &RelativeUnixPath,
     ) -> Result<TaskDefinition, BuilderError> {
         // Convert outputs with turbo_root resolution
         let outputs = processed
             .outputs
-            .map(|outputs| task_outputs_from_processed(outputs, path_to_repo_root))
+            .map(|outputs| task_outputs_from_processed(outputs.value, path_to_repo_root))
             .transpose()?
             .unwrap_or_default();
 
@@ -73,7 +71,7 @@ impl TaskDefinitionFromProcessed for TaskDefinition {
         let mut topological_dependencies: Vec<Spanned<TaskName>> = Vec::new();
         let mut task_dependencies: Vec<Spanned<TaskName>> = Vec::new();
         if let Some(depends_on) = processed.depends_on {
-            for dependency in depends_on.deps {
+            for dependency in depends_on.value {
                 let (entry, depspan) = dependency.split();
                 let (task, topological) = entry.into_parts();
                 if topological {
@@ -89,24 +87,24 @@ impl TaskDefinitionFromProcessed for TaskDefinition {
 
         let env = processed
             .env
-            .map(|env| env.vars.into_iter().map(String::from).collect())
+            .map(|env| env.value.into_iter().map(String::from).collect())
             .unwrap_or_default();
 
         // Convert inputs with turbo_root resolution
         let inputs = processed
             .inputs
-            .map(|inputs| TaskInputs::from_processed(inputs, path_to_repo_root))
+            .map(|inputs| TaskInputs::from_processed(inputs.value, path_to_repo_root))
             .transpose()?
             .unwrap_or_default();
 
         let pass_through_env = processed
             .pass_through_env
-            .map(|env| env.vars.into_iter().map(String::from).collect());
+            .map(|env| env.value.into_iter().map(String::from).collect());
 
-        let with = processed.with.map(|with_tasks| with_tasks.tasks);
+        let with = processed.with.map(|with_tasks| with_tasks.value);
 
         Ok(TaskDefinition {
-            tags: processed.tags.map(|tags| tags.labels).unwrap_or_default(),
+            tags: processed.tags.map(|tags| tags.value).unwrap_or_default(),
             outputs,
             cache,
             topological_dependencies,
@@ -138,7 +136,7 @@ impl TaskDefinitionFromProcessed for TaskDefinition {
     ) -> Result<TaskDefinition, BuilderError> {
         use turborepo_turbo_json::FutureFlags;
         // Use default FutureFlags for backward compatibility
-        let processed = ProcessedTaskDefinition::from_raw(raw_task, &FutureFlags::default())?;
+        let processed = TaskConfig::from_raw(raw_task, &FutureFlags::default())?;
         <TaskDefinition as TaskDefinitionFromProcessed>::from_processed(
             processed,
             path_to_repo_root,
@@ -237,17 +235,19 @@ mod tests {
                 .unwrap()
                 .value
                 .clone();
-            let processed =
-                ProcessedTaskDefinition::from_raw(raw.clone(), &FutureFlags::default()).unwrap();
+            let processed = TaskConfig::from_raw(raw.clone(), &FutureFlags::default()).unwrap();
             let mut merged = if raw.extends.as_ref().is_some_and(|extends| !extends.value) {
                 assert!(
                     turborepo_turbo_json::HasConfigBeyondExtends::has_config_beyond_extends(&raw)
                 );
-                assert!(processed.has_config_beyond_extends());
-                ProcessedTaskDefinition::default()
+                assert!(
+                    turborepo_turbo_json::HasConfigBeyondExtends::has_config_beyond_extends(
+                        &processed
+                    )
+                );
+                TaskConfig::default()
             } else {
-                ProcessedTaskDefinition::from_raw(root_task.clone(), &FutureFlags::default())
-                    .unwrap()
+                TaskConfig::from_raw(root_task.clone(), &FutureFlags::default()).unwrap()
             };
             merged.merge(processed);
             let task =

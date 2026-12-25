@@ -370,47 +370,28 @@ mod tests {
     };
 
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
-    use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
     use turborepo_query_api::{AffectedPackagesError, BoundariesFuture};
     use turborepo_repository::{
         change_mapper::{
             AllPackageChangeReason, ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents,
             PackageChanges, PackageInclusionReason,
         },
-        discovery::{DiscoveryResponse, PackageDiscovery},
+        discovery::DiscoveryResponse,
         package_graph::{ExternalDependencyChange, PackageGraph, PackageName, WorkspacePackage},
         package_json::PackageJson,
         package_manager::PackageManager,
+        test_support::StaticPackageDiscovery,
     };
     use turborepo_run_context::Workspace;
     use turborepo_scm::SCM;
     use turborepo_style::ColorConfig;
     use turborepo_task_graph::Building;
     use turborepo_task_id::TaskId;
-    use turborepo_turbo_json::TurboJson;
+    use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
     use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskInputs};
 
     use super::*;
     use crate::{Package, QueryRun};
-
-    struct MockDiscovery;
-
-    impl PackageDiscovery for MockDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-            Ok(DiscoveryResponse {
-                package_manager: PackageManager::Npm,
-                workspaces: vec![],
-            })
-        }
-
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<DiscoveryResponse, turborepo_repository::discovery::Error> {
-            self.discover_packages().await
-        }
-    }
 
     async fn make_pkg_graph(repo_root: &AbsoluteSystemPath, packages: &[&str]) -> PackageGraph {
         let mut pkgs = HashMap::new();
@@ -430,7 +411,7 @@ mod tests {
         )
         .unwrap();
         PackageGraph::builder(repo_root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(pkgs))
             .build()
             .await
@@ -466,7 +447,7 @@ mod tests {
         pkg_dep_graph: PackageGraph,
         root_turbo_json: TurboJson,
     ) -> Workspace {
-        let turbo_json_loader = UnifiedTurboJsonLoader::noop(HashMap::from([(
+        let turbo_json_loader = TurboJsonLoader::noop(HashMap::from([(
             PackageName::Root,
             root_turbo_json.clone(),
         )]));
@@ -997,7 +978,7 @@ mod tests {
             root,
             PackageJson::from_value(serde_json::json!({ "name": "root" })).unwrap(),
         )
-        .with_package_discovery(MockDiscovery)
+        .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
         .with_package_jsons(Some(HashMap::from([(js_manifest, js_package)])))
         .with_lockfile(Some(Box::new(PicocolorsLockfile)))
         .with_contributor(Arc::new(MemoryGoContributor {
@@ -1068,7 +1049,7 @@ mod tests {
             })
             .collect();
         let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(packages))
             .build()
             .await
@@ -1247,7 +1228,7 @@ mod tests {
             })
             .collect();
         let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(packages))
             .build()
             .await
@@ -1289,7 +1270,7 @@ mod tests {
             ));
             config
         };
-        run.workspace.turbo_json_loader = UnifiedTurboJsonLoader::noop(HashMap::from([
+        run.workspace.turbo_json_loader = TurboJsonLoader::noop(HashMap::from([
             (PackageName::Root, run.workspace.root_turbo_json.clone()),
             (
                 PackageName::from("app-a"),
@@ -1341,7 +1322,7 @@ mod tests {
             ));
             config
         };
-        run.workspace.turbo_json_loader = UnifiedTurboJsonLoader::noop(HashMap::from([
+        run.workspace.turbo_json_loader = TurboJsonLoader::noop(HashMap::from([
             (PackageName::Root, run.workspace.root_turbo_json.clone()),
             (
                 PackageName::from("app-a"),
@@ -1730,7 +1711,7 @@ mod tests {
             );
         }
         let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["packages", "app", "package.json"]),
                 PackageJson {
@@ -1887,7 +1868,7 @@ mod tests {
         }
         let root_manifest = PackageJson::load(&root.join_component("package.json")).unwrap();
         let pkg_dep_graph = PackageGraph::builder(root, root_manifest)
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(pkgs))
             .build()
             .await
@@ -2022,13 +2003,14 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let app_manifest = root.join_components(&["packages", "app", "package.json"]);
         let lib_manifest = root.join_components(&["packages", "lib", "package.json"]);
-        let response = DiscoveryResponse {
+        let response = StaticPackageDiscovery::from(DiscoveryResponse {
             package_manager: PackageManager::Npm,
             workspaces: [app_manifest.clone(), lib_manifest.clone()]
                 .into_iter()
                 .map(|path| WorkspaceData::new(path, None).unwrap())
                 .collect(),
-        };
+        });
+        let observed_discovery = response.clone();
         let manifests = HashMap::from([
             (
                 app_manifest,
@@ -2046,17 +2028,9 @@ mod tests {
                 .unwrap(),
             ),
         ]);
-        let discovery_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let loader_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery({
-                let calls = discovery_calls.clone();
-                move || {
-                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let response = response.clone();
-                    async move { Ok(response) }
-                }
-            })
+            .with_package_discovery(response)
             .with_package_json_loader({
                 let calls = loader_calls.clone();
                 move |path: &AbsoluteSystemPath| {
@@ -2074,7 +2048,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        assert_eq!(discovery_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(observed_discovery.calls(), 1);
         assert_eq!(loader_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(
             graph
@@ -2244,7 +2218,7 @@ mod tests {
     async fn cargo_query_run(root: &AbsoluteSystemPath, javascript: bool) -> Arc<MockQueryRun> {
         let mut builder = if javascript {
             PackageGraph::builder_optional(root, Some(PackageJson::default()))
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
                 .with_package_jsons(Some(HashMap::from([(
                     root.join_components(&["packages", "web", "package.json"]),
                     PackageJson::from_value(serde_json::json!({
@@ -2254,7 +2228,7 @@ mod tests {
                 )])))
         } else {
             PackageGraph::builder_optional(root, None)
-                .with_package_discovery(MockDiscovery)
+                .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
                 .with_package_jsons(Some(HashMap::new()))
         };
         builder = builder.with_contributor(Arc::new(QueryCargoContributor {
@@ -3049,7 +3023,7 @@ mod tests {
             ..Default::default()
         };
         let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(MockDiscovery)
+            .with_package_discovery(StaticPackageDiscovery::empty(PackageManager::Npm))
             .with_package_jsons(Some(HashMap::from([(js_path, js)])))
             .with_contributor(Arc::new(QueryPythonContributor {
                 root: root.to_owned(),

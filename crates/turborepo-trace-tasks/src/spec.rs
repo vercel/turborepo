@@ -2,7 +2,7 @@
 //! The task data model: [`TaskId`], [`TaskSpec`] and [`Command`].
 //!
 //! Every path in a [`TaskSpec`] is absolute (lexically normalized, see
-//! [`turborepo_trace_frameworks::fsx::normalize`]); the graph store turns them
+//! [`turborepo_trace_core::fsx::normalize`]); the graph store turns them
 //! into repo-relative paths. A path need not exist: a missing input is a probe
 //! (creating it changes the task), a missing output is simply not produced yet.
 //!
@@ -424,7 +424,7 @@ pub const OUTPUT_DIRS: &[&str] = &[
 /// else [`OutputKind::Artifact`].
 ///
 /// This approximates "tracked and not gitignored": no gitignore matcher is
-/// reachable from this crate through [`turborepo_trace_frameworks::fsx`] (the
+/// reachable from this crate through [`turborepo_trace_core::fsx`] (the
 /// store's walk has one, but the store depends on this crate), and reading
 /// `.gitignore` files directly would bypass the recorded filesystem. The
 /// existence check goes through `fsx`, so it is recorded as a probe of the
@@ -438,7 +438,7 @@ pub fn write_kind(path: &Path, repo_root: &Path) -> OutputKind {
         .into_iter()
         .flat_map(|p| p.components())
         .any(|c| OUTPUT_DIRS.iter().any(|d| c.as_os_str() == *d));
-    if !in_output_dir && turborepo_trace_frameworks::fsx::is_file(path) {
+    if !in_output_dir && turborepo_trace_core::fsx::is_file(path) {
         OutputKind::InPlace
     } else {
         OutputKind::Artifact
@@ -1559,9 +1559,9 @@ impl Command {
 
     /// Resolves `p` against the command's cwd. A relative path that leaves the
     /// repository and comes back in names what it names inside, wherever
-    /// the checkout is ([`turborepo_trace_frameworks::fsx::join_written`]).
+    /// the checkout is ([`turborepo_trace_core::fsx::join_written`]).
     pub fn path(&self, p: &str) -> PathBuf {
-        turborepo_trace_frameworks::fsx::join_written(&self.cwd, p)
+        turborepo_trace_core::fsx::join_written(&self.cwd, p)
     }
 }
 

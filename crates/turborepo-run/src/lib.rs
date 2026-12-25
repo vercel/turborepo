@@ -30,7 +30,6 @@ use std::{
 };
 
 use chrono::{DateTime, Local};
-use shared_child::SharedChild;
 use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, instrument};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
@@ -51,7 +50,7 @@ pub struct RunBuilderInput {
 
 use turborepo_ci::Vendor;
 pub use turborepo_env::EnvironmentVariableMap;
-use turborepo_microfrontends_config::{MicrofrontendsConfigs, UnifiedTurboJsonLoader};
+use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_process::ProcessManager;
 use turborepo_query_api::{QueryTaskHash, QueryTaskId};
 use turborepo_repository::{
@@ -78,7 +77,7 @@ use turborepo_task_hash::{
 };
 use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_tui::{self as tui, TuiSender};
-use turborepo_turbo_json::TurboJson;
+use turborepo_turbo_json::{TurboJson, TurboJsonLoader};
 use turborepo_types::{TaskDefinition, UIMode};
 use turborepo_ui::TerminalSink;
 
@@ -532,7 +531,7 @@ impl Run {
         .emit();
     }
 
-    pub fn turbo_json_loader(&self) -> &UnifiedTurboJsonLoader {
+    pub fn turbo_json_loader(&self) -> &TurboJsonLoader {
         &self.workspace.turbo_json_loader
     }
 
@@ -1108,7 +1107,7 @@ fn spawn_pty_resize_listener(
 
 // Graph visualizer helper types and functions
 
-/// Implementation of `ChildSpawner` for graph visualizer using `SharedChild`.
+/// Implementation of `ChildSpawner` for graph visualizer using `SpawnedChild`.
 struct SharedChildSpawner;
 
 impl turborepo_task_graph::ChildSpawner for SharedChildSpawner {
@@ -1119,8 +1118,8 @@ impl turborepo_task_graph::ChildSpawner for SharedChildSpawner {
     }
 }
 
-/// Wrapper around `Arc<SharedChild>` to implement `ChildProcess` trait.
-struct SharedChildWrapper(Arc<SharedChild>);
+/// Wrapper around `SpawnedChild` to implement `ChildProcess` trait.
+struct SharedChildWrapper(turborepo_process::SpawnedChild);
 
 impl turborepo_task_graph::ChildProcess for SharedChildWrapper {
     fn take_stdin(&self) -> Option<Box<dyn Write + Send>> {
@@ -1427,7 +1426,7 @@ impl turborepo_query_api::QueryRun for Run {
             self.execution.filter_selectors.clone(),
         )
         .with_affected_range(Some((base, head)));
-        builder::RunBuilder::calculate_filtered_packages(
+        plan::calculate_filtered_packages(
             self.repo_root(),
             &self.execution.opts,
             &selection,
@@ -1445,7 +1444,7 @@ impl turborepo_query_api::QueryRun for Run {
         base: Option<&str>,
         head: Option<&str>,
     ) -> Result<turborepo_types::TaskInputChanges, turborepo_query_api::AffectedPackagesError> {
-        match builder::changed_files_for_affected_range(self.scm(), self.repo_root(), base, head)
+        match plan::changed_files_for_affected_range(self.scm(), self.repo_root(), base, head)
             .map_err(|e| turborepo_query_api::AffectedPackagesError::Other(Box::new(e)))?
         {
             Ok(files) => Ok(files),

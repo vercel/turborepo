@@ -402,11 +402,9 @@ mod test {
     use turbopath::AbsoluteSystemPath;
     use turborepo_errors::Spanned;
     use turborepo_repository::{
-        bootstrap::Registry,
-        discovery::{DiscoveryResponse, PackageDiscovery, WorkspaceData},
-        package_graph::PackageGraph,
-        package_json::PackageJson,
-        toolchain::ToolchainId,
+        bootstrap::Registry, discovery::WorkspaceData, package_graph::PackageGraph,
+        package_json::PackageJson, package_manager::PackageManager,
+        test_support::StaticPackageDiscovery, toolchain::ToolchainId,
     };
 
     use super::*;
@@ -414,61 +412,39 @@ mod test {
 
     type TaskDefinitionEngine<S = Built> = TaskGraph<S, TaskDefinition>;
 
-    struct DummyDiscovery(turbopath::AbsoluteSystemPathBuf);
+    fn dummy_discovery(tmp: &tempfile::TempDir) -> StaticPackageDiscovery {
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let workspaces = [("a", true), ("b", true), ("c", false)]
+            .into_iter()
+            .map(|(name, had_build)| {
+                let package_json = root.join_component(&format!("{name}.json"));
 
-    impl PackageDiscovery for DummyDiscovery {
-        async fn discover_packages(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            // our workspace has three packages, two of which have a build script
-            let workspaces = [("a", true), ("b", true), ("c", false)]
-                .into_iter()
-                .map(|(name, had_build)| {
-                    let path = &self.0;
-                    let package_json = path.join_component(&format!("{}.json", name));
+                let scripts = if had_build {
+                    BTreeMap::from_iter([
+                        ("build".to_string(), Spanned::new("echo built!".to_string())),
+                        (
+                            "dev".to_string(),
+                            Spanned::new("echo running dev!".to_string()),
+                        ),
+                    ])
+                } else {
+                    BTreeMap::default()
+                };
 
-                    let scripts = if had_build {
-                        BTreeMap::from_iter([
-                            ("build".to_string(), Spanned::new("echo built!".to_string())),
-                            (
-                                "dev".to_string(),
-                                Spanned::new("echo running dev!".to_string()),
-                            ),
-                        ])
-                    } else {
-                        BTreeMap::default()
-                    };
+                let package = PackageJson {
+                    name: Some(Spanned::new(name.to_string())),
+                    scripts,
+                    ..Default::default()
+                };
 
-                    let package = PackageJson {
-                        name: Some(Spanned::new(name.to_string())),
-                        scripts,
-                        ..Default::default()
-                    };
+                let file = std::fs::File::create(package_json.as_std_path()).unwrap();
+                serde_json::to_writer(file, &package).unwrap();
 
-                    let file = std::fs::File::create(package_json.as_std_path()).unwrap();
-                    serde_json::to_writer(file, &package).unwrap();
-
-                    WorkspaceData::new(package_json, None).unwrap()
-                })
-                .collect();
-
-            Ok(DiscoveryResponse {
-                package_manager: turborepo_repository::package_manager::PackageManager::Pnpm,
-                workspaces,
+                WorkspaceData::new(package_json, None).unwrap()
             })
-        }
+            .collect();
 
-        async fn discover_packages_blocking(
-            &self,
-        ) -> Result<
-            turborepo_repository::discovery::DiscoveryResponse,
-            turborepo_repository::discovery::Error,
-        > {
-            self.discover_packages().await
-        }
+        StaticPackageDiscovery::new(PackageManager::Pnpm, workspaces)
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -507,7 +483,7 @@ mod test {
 
         let mut engine: TaskDefinitionEngine<Building> = TaskGraph::new();
         for (package, task) in [
-            // JS package with a build script (DummyDiscovery gives "a" one).
+            // JS package with a build script (the fixture gives "a" one).
             ("a", "build"),
             // JS package without any scripts.
             ("c", "build"),
@@ -523,9 +499,7 @@ mod test {
         let engine = engine.seal();
 
         let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(DummyDiscovery(
-                turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
-            ))
+            .with_package_discovery(dummy_discovery(&tmp))
             .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
             .build()
             .await
@@ -566,9 +540,7 @@ mod test {
         }
         let engine = engine.seal();
         let graph = PackageGraph::builder(root, PackageJson::default())
-            .with_package_discovery(DummyDiscovery(
-                turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
-            ))
+            .with_package_discovery(dummy_discovery(&tmp))
             .build()
             .await
             .unwrap();
@@ -612,9 +584,7 @@ mod test {
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
-        .with_package_discovery(DummyDiscovery(
-            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
-        ));
+        .with_package_discovery(dummy_discovery(&tmp));
 
         let graph = graph_builder.build().await.unwrap();
 
@@ -666,9 +636,7 @@ mod test {
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
-        .with_package_discovery(DummyDiscovery(
-            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
-        ));
+        .with_package_discovery(dummy_discovery(&tmp));
 
         let graph = graph_builder.build().await.unwrap();
 
@@ -701,9 +669,7 @@ mod test {
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
-        .with_package_discovery(DummyDiscovery(
-            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
-        ));
+        .with_package_discovery(dummy_discovery(&tmp));
 
         let graph = graph_builder.build().await.unwrap();
 
@@ -736,9 +702,7 @@ mod test {
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
-        .with_package_discovery(DummyDiscovery(
-            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
-        ))
+        .with_package_discovery(dummy_discovery(&tmp))
         .build()
         .await
         .unwrap();
@@ -779,9 +743,7 @@ mod test {
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
-        .with_package_discovery(DummyDiscovery(
-            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
-        ))
+        .with_package_discovery(dummy_discovery(&tmp))
         .build()
         .await
         .unwrap();
@@ -828,9 +790,7 @@ mod test {
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
-        .with_package_discovery(DummyDiscovery(
-            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
-        ))
+        .with_package_discovery(dummy_discovery(&tmp))
         .build()
         .await
         .unwrap();
@@ -897,9 +857,7 @@ mod test {
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
-        .with_package_discovery(DummyDiscovery(
-            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
-        ))
+        .with_package_discovery(dummy_discovery(&tmp))
         .build()
         .await
         .unwrap();
@@ -951,9 +909,7 @@ mod test {
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
-        .with_package_discovery(DummyDiscovery(
-            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
-        ))
+        .with_package_discovery(dummy_discovery(&tmp))
         .build()
         .await
         .unwrap();
@@ -997,9 +953,7 @@ mod test {
             AbsoluteSystemPath::from_std_path(tmp.path()).unwrap(),
             PackageJson::default(),
         )
-        .with_package_discovery(DummyDiscovery(
-            turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap(),
-        ))
+        .with_package_discovery(dummy_discovery(&tmp))
         .build()
         .await
         .unwrap();

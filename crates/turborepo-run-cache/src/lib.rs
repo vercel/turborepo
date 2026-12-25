@@ -7,6 +7,8 @@
 //! - Integration with output watchers for output tracking
 //! - Task definition-aware output glob handling
 
+mod logs;
+
 use std::{
     collections::HashSet,
     io::Write,
@@ -36,13 +38,16 @@ use turborepo_types::{
     OutputLogsMode, RunCacheOpts, TaskDefinition, TaskDefinitionExt, TaskLogSpec, TaskOutputs,
     TaskOutputsExt,
 };
-use turborepo_ui::LogWriter;
+
+pub use crate::logs::LogWriter;
 
 /// Errors that can occur during cache operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("Failed to replay logs: {0}")]
-    Ui(#[from] turborepo_ui::Error),
+    #[error("Cannot read logs: {0}")]
+    CannotReadLogs(#[source] std::io::Error),
+    #[error("Cannot write logs: {0}")]
+    CannotWriteLogs(#[source] std::io::Error),
     #[error("Failed to access cache: {0}")]
     Cache(#[from] turborepo_cache::CacheError),
     #[error("Failed to find outputs to save: {0}")]
@@ -467,7 +472,7 @@ impl TaskCache {
     fn replay_log_file(&self, task_handle: &mut TaskHandle) -> Result<(), Error> {
         if self.log_file_path.exists() {
             let writer = self.display_writer(task_handle.writer(OutputChannel::Stdout));
-            turborepo_ui::replay_logs(writer, &self.log_file_path)?;
+            logs::replay_logs(writer, &self.log_file_path)?;
         }
 
         Ok(())
@@ -1107,6 +1112,12 @@ mod test {
 
     use super::{OutputWatcher, OutputWatcherError, RunCache, TaskCache, TaskCacheContext};
 
+    fn resolved_git_state() -> LazyGitState {
+        let state = LazyGitState::new();
+        state.resolve(None);
+        state
+    }
+
     fn local_cache_opts(repo_root: &AbsoluteSystemPathBuf) -> CacheOpts {
         CacheOpts {
             cache_dir: repo_root.as_path().join(".turbo/cache"),
@@ -1192,7 +1203,7 @@ mod test {
             None,
             ColorConfig::new(false),
             false,
-            LazyGitState::resolved(None),
+            resolved_git_state(),
         ))
     }
 
@@ -1447,7 +1458,7 @@ mod test {
             outputs,
             task_output_logs,
             errors_only_show_hash,
-            LazyGitState::resolved(None),
+            resolved_git_state(),
         )
     }
 

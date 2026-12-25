@@ -1,5 +1,6 @@
 //! A small path glob matcher: `*`, `?`, `[abc]`, `[!a-z]`, `{a,b}` and `**`
-//! segments.
+//! segments. Shared by the graph query language and the file-system access log
+//! ([`crate::fsx`]).
 //!
 //! `*`, `?` and classes never match `/`. `**` as a whole segment matches zero
 //! or more segments (`a/**/b` matches `a/b` and `a/x/y/b`; `a/**` matches

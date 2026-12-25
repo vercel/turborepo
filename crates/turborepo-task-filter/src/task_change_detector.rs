@@ -312,7 +312,7 @@ fn is_global_change(
         // A matcher compilation failure is conservative: select all tasks.
         if global_deps_matcher
             .as_ref()
-            .map_or(true, |matcher| matcher.is_match(file_str))
+            .map_or(true, |matcher| matcher.is_match(file.to_unix().as_str()))
         {
             return true;
         }

@@ -54,8 +54,6 @@ pub enum Error {
     #[error(transparent)]
     SignalHandler(#[from] turborepo_signals::listeners::Error),
     #[error(transparent)]
-    UI(#[from] turborepo_ui::Error),
-    #[error(transparent)]
     Tui(#[from] tui::Error),
     #[error(transparent)]
     MicroFrontends(#[from] turborepo_microfrontends::Error),

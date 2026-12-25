@@ -2,8 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::{fsx, jsconfig};
+use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_frameworks::jsconfig;
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use crate::spec::{Command, EntryLang, Membership, TaskSpec};

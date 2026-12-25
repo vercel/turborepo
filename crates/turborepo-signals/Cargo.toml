@@ -13,7 +13,11 @@ libc = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
 
+[target.'cfg(unix)'.dependencies]
+signal-hook-registry = { workspace = true }
+
 [dev-dependencies]
+serial_test = { workspace = true }
 
 [lints]
 workspace = true

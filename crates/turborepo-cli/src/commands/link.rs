@@ -20,7 +20,7 @@ use turborepo_style::CYAN;
 use turborepo_style::{BOLD, DialoguerTheme, GREY};
 use turborepo_vercel_api::{CachingStatus, Team};
 
-use crate::{commands::CommandBase, config};
+use crate::{commands::ConfigCtx, config};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -169,7 +169,7 @@ pub(crate) async fn verify_caching_enabled<'a>(
 }
 
 pub async fn link(
-    base: &mut CommandBase,
+    base: &ConfigCtx,
     scope: Option<String>,
     modify_gitignore: bool,
     yes: bool,
@@ -177,12 +177,12 @@ pub async fn link(
     let homedir_path = home_dir().ok_or_else(|| Error::HomeDirectoryNotFound)?;
     let homedir = homedir_path.to_string_lossy();
     let repo_root_with_tilde = base.repo_root.to_string().replacen(&*homedir, "~", 1);
-    let api_url = base.opts().api_client_opts.api_url.clone();
+    let api_url = base.api_client_opts().api_url.clone();
     let api_client = base.api_client()?;
 
-    let mut token = base.opts().api_client_opts.token.clone().ok_or_else(|| {
+    let mut token = base.api_client_opts().token.clone().ok_or_else(|| {
         let command = base.color_config.apply(BOLD.apply_to("`npx turbo login`"));
-        if base.opts().api_client_opts.vercel_dpop_login_detected {
+        if base.api_client_opts().vercel_dpop_login_detected {
             Error::VercelDpopLogin { command }
         } else {
             Error::TokenNotFound { command }
@@ -306,14 +306,14 @@ fn should_enable_caching() -> Result<bool, Error> {
 }
 
 #[cfg(test)]
-fn select_team<'a>(_: &CommandBase, teams: &'a [Team]) -> Result<SelectedTeam<'a>, Error> {
+fn select_team<'a>(_: &ConfigCtx, teams: &'a [Team]) -> Result<SelectedTeam<'a>, Error> {
     let mut rng = rand::rng();
     let idx = rng.random_range(0..teams.len());
     Ok(SelectedTeam::Team(&teams[idx]))
 }
 
 #[cfg(not(test))]
-fn select_team<'a>(base: &CommandBase, teams: &'a [Team]) -> Result<SelectedTeam<'a>, Error> {
+fn select_team<'a>(base: &ConfigCtx, teams: &'a [Team]) -> Result<SelectedTeam<'a>, Error> {
     let team_names = teams
         .iter()
         .map(|team| team.name.as_str())
@@ -347,12 +347,12 @@ fn select_team<'a>(base: &CommandBase, teams: &'a [Team]) -> Result<SelectedTeam
 }
 
 #[cfg(test)]
-fn should_link_remote_cache(_: &CommandBase, _: &str) -> Result<bool, Error> {
+fn should_link_remote_cache(_: &ConfigCtx, _: &str) -> Result<bool, Error> {
     Ok(true)
 }
 
 #[cfg(not(test))]
-fn should_link_remote_cache(base: &CommandBase, location: &str) -> Result<bool, Error> {
+fn should_link_remote_cache(base: &ConfigCtx, location: &str) -> Result<bool, Error> {
     let prompt = format!(
         "{}{} {}{}",
         base.color_config.apply(BOLD.apply_to(GREY.apply_to("? "))),
@@ -396,12 +396,11 @@ mod test {
     use tempfile::{NamedTempFile, TempDir};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_run::opts::{Ambient, Opts};
     use turborepo_style::ColorConfig;
     use turborepo_vercel_api_mock::start_test_server;
 
     use crate::{
-        commands::{CommandBase, link},
+        commands::{ConfigCtx, link},
         config::TurborepoConfigBuilder,
     };
 
@@ -432,15 +431,16 @@ mod test {
             .build()
             .unwrap();
 
-        let mut base = CommandBase::from_opts(
-            Opts::new(&repo_root, &Default::default(), config, Ambient::default()).unwrap(),
+        let ctx = ConfigCtx::from_config(
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
-            crate::Env::capture(),
+            &crate::Env::capture(),
+            &config,
+            None,
         );
 
-        let result = link::link(&mut base, None, false, false).await;
+        let result = link::link(&ctx, None, false, false).await;
 
         // Linking is the only thing that writes the local team, so a cache that
         // can't be linked must never leave one behind.
@@ -635,15 +635,16 @@ mod test {
             .with_token(Some("token".to_string()))
             .build_with_inputs(std::collections::HashMap::new(), file_inputs.clone())?;
 
-        let mut base = CommandBase::from_opts(
-            Opts::new(&repo_root, &Default::default(), config, Ambient::default())?,
+        let ctx = ConfigCtx::from_config(
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
-            crate::Env::capture(),
+            &crate::Env::capture(),
+            &config,
+            None,
         );
 
-        link::link(&mut base, None, true, false).await?;
+        link::link(&ctx, None, true, false).await?;
 
         assert!(
             fs::read_to_string(repo_root.join_component(".gitignore"))?
@@ -653,7 +654,7 @@ mod test {
         handle.abort();
 
         // read the config
-        let updated_config = TurborepoConfigBuilder::new(&base.repo_root)
+        let updated_config = TurborepoConfigBuilder::new(&ctx.repo_root)
             .build_with_inputs(std::collections::HashMap::new(), file_inputs)?;
         let team_id = updated_config.team_id();
 
@@ -693,15 +694,16 @@ mod test {
         let config = TurborepoConfigBuilder::new(&repo_root)
             .build_with_inputs(std::collections::HashMap::new(), file_inputs)?;
 
-        let mut base = CommandBase::from_opts(
-            Opts::new(&repo_root, &Default::default(), config, Ambient::default())?,
+        let ctx = ConfigCtx::from_config(
             repo_root,
             "1.0.0",
             ColorConfig::new(false),
-            crate::Env::default(),
+            &crate::Env::default(),
+            &config,
+            None,
         );
 
-        let err = link::link(&mut base, None, false, true).await.unwrap_err();
+        let err = link::link(&ctx, None, false, true).await.unwrap_err();
         assert!(matches!(err, link::Error::VercelDpopLogin { .. }), "{err}");
         assert!(
             err.to_string().contains("device-bound DPoP login")

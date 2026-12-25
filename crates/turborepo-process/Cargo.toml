@@ -15,7 +15,6 @@ tracing-test = { workspace = true, features = ["no-env-filter"] }
 
 [dependencies]
 console = { workspace = true }
-ctrlc = { version = "3.4.0", features = ["termination"] }
 futures = { workspace = true }
 itertools = { workspace = true }
 libc = { workspace = true }
@@ -25,6 +24,7 @@ sysinfo = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
 tracing.workspace = true
 turbopath = { workspace = true }
+turborepo-signals = { workspace = true }
 turborepo-stdio = { workspace = true }
 turborepo-task-id = { workspace = true }
 

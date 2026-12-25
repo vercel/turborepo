@@ -1551,6 +1551,33 @@ fn test_filter_hint_when_cargo_disabled() {
 }
 
 #[test]
+fn test_tag_filter_hint_when_cargo_disabled() {
+    let tempdir = cargo_tempdir();
+    setup_cargo_monorepo(tempdir.path());
+
+    fs::write(
+        tempdir.path().join("turbo.json"),
+        r#"{ "tasks": { "build": { "dependsOn": ["^build"] } } }"#,
+    )
+    .unwrap();
+
+    let output = run_turbo(
+        tempdir.path(),
+        &["build", "--filter=tag:ci", "--filter=app", "--dry=json"],
+    );
+    assert!(!output.status.success(), "tag filter miss must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("No package found with name 'app'"),
+        "expected filter miss: {stderr}"
+    );
+    assert!(
+        stderr.contains("experimentalCargoWorkspaces"),
+        "expected the opt-in hint: {stderr}"
+    );
+}
+
+#[test]
 fn test_task_filter_hint_when_cargo_disabled() {
     let tempdir = cargo_tempdir();
     setup_cargo_monorepo(tempdir.path());
@@ -2652,6 +2679,49 @@ fn test_inferred_workspace_test_ignores_unrelated_tool_junction() {
         workspace_test_command(dir),
         "cargo test --workspace --locked --exclude lib-a"
     );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn test_inferred_workspace_test_tracks_relative_directory_symlinks() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    let data = dir.join("shared/data.txt");
+    fs::create_dir_all(data.parent().unwrap()).unwrap();
+    fs::write(&data, "before").unwrap();
+    fs::create_dir(app.join("fixtures")).unwrap();
+    let alias = app.join("fixtures/alias");
+    let target = Path::new("..").join("..").join("..").join("shared");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, &alias).unwrap();
+    #[cfg(windows)]
+    if let Err(err) = std::os::windows::fs::symlink_dir(target, &alias) {
+        // ERROR_PRIVILEGE_NOT_HELD on hosts without Developer Mode.
+        if err.raw_os_error() == Some(1314) {
+            return;
+        }
+        panic!("could not create fixture symlink: {err}");
+    }
+    assert_eq!(
+        fs::read_to_string(alias.join("data.txt")).unwrap(),
+        "before"
+    );
+    fs::write(
+        app.join("src/main.rs"),
+        r#"fn main() {}
+#[test] fn fixture() { std::fs::read_to_string("fixtures/alias/data.txt").unwrap(); }"#,
+    )
+    .unwrap();
+    commit_changes(dir);
+    for text in ["after", "changed again"] {
+        fs::write(&data, text).unwrap();
+        assert_eq!(
+            workspace_test_command(dir),
+            "cargo test --workspace --locked --exclude lib-a"
+        );
+    }
 }
 
 #[cfg(windows)]
