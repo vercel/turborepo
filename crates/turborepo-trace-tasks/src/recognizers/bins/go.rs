@@ -7,7 +7,7 @@
 //! `go run pkg@version` is already a `go:<pkg>` toolchain package (the `go`
 //! recognizer in [`crate::recognizers::run`]).
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind};
 
 use crate::{
     recognizers::{
@@ -28,7 +28,7 @@ impl Recognizer for GoTool {
     fn programs(&self) -> &'static [&'static str] {
         &["go"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         let mut a = cmd.args();
         cmd.program_name() == Some("go")
             && a.next() == Some("tool")
@@ -39,10 +39,10 @@ impl Recognizer for GoTool {
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("system", "go");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let name = cmd.args().nth(1).unwrap_or("");
-        let declared = find_up(&cmd.cwd, "go.mod", Some(cx.repo_root))
-            .and_then(|m| fsx::read_to_string(m).ok())
+        let declared = find_up(cx.fs, &cmd.cwd, "go.mod", Some(cx.repo_root))
+            .and_then(|m| cx.fs.read_to_string(m).ok())
             .and_then(|text| declared_tool(&text, name));
         let what = match &declared {
             Some(path) => {
@@ -52,7 +52,7 @@ impl Recognizer for GoTool {
             None => format!("go tool `{name}`"),
         };
         let rest: Vec<&str> = cmd.args().skip(2).collect();
-        add_existing_files(cmd, &rest, out);
+        add_existing_files(cx.fs, cmd, &rest, out);
         out.uncertain(
             UncertaintyKind::UnknownCommand,
             format!("{what}: inputs not modelled"),

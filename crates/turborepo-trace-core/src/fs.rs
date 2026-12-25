@@ -251,8 +251,9 @@ type ViewResult = Result<(Arc<[u8]>, bool), io::ErrorKind>;
 ///
 /// The cache never invalidates: it assumes the filesystem does not change while
 /// it is in use. Call [`DirCache::clear`] to drop everything.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DirCache {
+    id: u64,
     dirs: DashMap<Box<[u8]>, Slot<Option<Arc<DirListing>>>>,
     links: DashMap<Box<[u8]>, Slot<Option<LinkInfo>>>,
     /// Memo for [`DirCache::read_link`].
@@ -737,7 +738,41 @@ struct Confine {
     roots: Vec<PathBuf>,
 }
 
+impl Default for DirCache {
+    fn default() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        DirCache {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            dirs: DashMap::new(),
+            links: DashMap::new(),
+            readlinks: DashMap::new(),
+            #[cfg(windows)]
+            checkout_links: DashMap::new(),
+            contents: DashMap::new(),
+            views: DashMap::new(),
+            loader_views: DashMap::new(),
+            exact_dirs: DashMap::new(),
+            canon: LinkResolver::default(),
+            dirs_read: AtomicU64::new(0),
+            links_resolved: AtomicU64::new(0),
+            record: false,
+            confine: OnceLock::new(),
+            #[cfg(windows)]
+            incomplete_listing: OnceLock::new(),
+            hidden: OnceLock::new(),
+            hidden_named: OnceLock::new(),
+        }
+    }
+}
+
 impl DirCache {
+    /// A process-wide unique identity for this cache. Memo tables key on it so
+    /// values computed through one cache are never returned for another, even
+    /// when a freed cache's address is reused.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Declares the tree the result is a function of
     /// ([`crate::TraceOptions::confined`]): `base` (the repository root)
     /// plus `roots`, the directories outside it that hold the

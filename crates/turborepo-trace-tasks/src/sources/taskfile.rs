@@ -27,7 +27,7 @@ use std::{
 };
 
 use serde_json::Value;
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::{Args, add_glob, opt, positionals},
@@ -460,8 +460,8 @@ fn eval_env(
 }
 
 /// The first Taskfile in `dir`.
-pub fn find_taskfile(dir: &Path) -> Option<PathBuf> {
-    fsx::first_existing(dir, TASKFILE_NAMES)
+pub fn find_taskfile(fs: &Fsx, dir: &Path) -> Option<PathBuf> {
+    fs.first_existing(dir, TASKFILE_NAMES)
 }
 
 /// `Taskfile.yml`.
@@ -477,11 +477,12 @@ impl TaskSource for Taskfile {
     }
 
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
-        let Some(file) = find_taskfile(&cx.package.dir) else {
+        let Some(file) = find_taskfile(cx.fs, &cx.package.dir) else {
             return Vec::new();
         };
         let root_dir = cx.package.dir.clone();
         let mut l = Loader {
+            fs: cx.fs,
             root_dir: root_dir.clone(),
             rel_root: repo_rel(&cx.workspace.root, &root_dir),
             out: Vec::new(),
@@ -503,7 +504,8 @@ impl TaskSource for Taskfile {
     }
 }
 
-struct Loader {
+struct Loader<'a> {
+    fs: &'a Fsx,
     root_dir: PathBuf,
     rel_root: String,
     out: Vec<DiscoveredTask>,
@@ -511,7 +513,7 @@ struct Loader {
     docs: BTreeMap<PathBuf, Arc<Value>>,
 }
 
-impl Loader {
+impl Loader<'_> {
     fn id(&self, name: &str) -> TaskId {
         TaskId::other("taskfile", format!("{}:{name}", self.rel_root))
     }
@@ -552,7 +554,7 @@ impl Loader {
         if self.bound.exhausted() {
             return None;
         }
-        let src = fsx::read_to_string(file).ok()?;
+        let src = self.fs.read_to_string(file).ok()?;
         if !self.bound.charge_parsed(src.len()) {
             return None;
         }
@@ -639,8 +641,8 @@ impl Loader {
                     continue;
                 }
                 let mut p = fsx::join(&tf_dir, &path);
-                if fsx::is_dir(&p) {
-                    match find_taskfile(&p) {
+                if self.fs.is_dir(&p) {
+                    match find_taskfile(self.fs, &p) {
                         Some(f) => p = f,
                         None => continue,
                     }
@@ -660,7 +662,7 @@ impl Loader {
                     format!("{ns}:{name}")
                 };
                 let sub_vars = eval_vars(inc_vars, &vars, &self.bound);
-                if !fsx::is_file(&p) {
+                if !self.fs.is_file(&p) {
                     continue; // `optional: true`, or a missing include (task fails).
                 }
                 if self.bound.exhausted() {
@@ -736,7 +738,7 @@ impl Loader {
                         if let Some(g) = scalar(&x) {
                             let (g, ok) = self.expand(&g, &tvars);
                             if ok {
-                                add_glob(&cwd, &g, "taskfile sources", &mut spec);
+                                add_glob(self.fs, &cwd, &g, "taskfile sources", &mut spec);
                             } else {
                                 spec.uncertain(
                                     UncertaintyKind::PartialSpecifier,
@@ -748,7 +750,13 @@ impl Loader {
                 }
             }
             for e in excludes {
-                add_glob(&cwd, &format!("!{e}"), "taskfile sources", &mut spec);
+                add_glob(
+                    self.fs,
+                    &cwd,
+                    &format!("!{e}"),
+                    "taskfile sources",
+                    &mut spec,
+                );
             }
             for g in list(def.get("generates")) {
                 let Some(g) = scalar(&g) else { continue };
@@ -997,17 +1005,17 @@ impl Recognizer for TaskCli {
         ) {
             (Some(t), _) => {
                 let p = cmd.path(t);
-                if fsx::is_dir(&p) {
-                    find_taskfile(&p)
+                if cx.fs.is_dir(&p) {
+                    find_taskfile(cx.fs, &p)
                 } else {
                     Some(p)
                 }
             }
-            (None, Some(d)) => find_taskfile(&cmd.path(d)),
+            (None, Some(d)) => find_taskfile(cx.fs, &cmd.path(d)),
             (None, None) => {
                 let mut found = None;
                 for d in cmd.cwd.ancestors() {
-                    if let Some(f) = find_taskfile(d) {
+                    if let Some(f) = find_taskfile(cx.fs, d) {
                         found = Some(f);
                         break;
                     }
@@ -1128,6 +1136,7 @@ mod tests {
 
     fn load_includes(dir: &Path, visit_cap: u32) -> Vec<DiscoveredTask> {
         let mut l = Loader {
+            fs: crate::test_fs(),
             root_dir: dir.to_path_buf(),
             rel_root: ".".into(),
             out: Vec::new(),

@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::find_up,
@@ -66,9 +66,9 @@ pub type Aliases = Vec<(String, Vec<String>)>;
 
 /// The `[alias]` table of the cargo config in `dir/.cargo/`: (config file,
 /// aliases).
-pub fn aliases(dir: &Path) -> Option<(PathBuf, Aliases)> {
-    let file = fsx::first_existing(&dir.join(".cargo"), &["config.toml", "config"])?;
-    let src = fsx::read_to_string(&file).ok()?;
+pub fn aliases(fs: &Fsx, dir: &Path) -> Option<(PathBuf, Aliases)> {
+    let file = fs.first_existing(&dir.join(".cargo"), &["config.toml", "config"])?;
+    let src = fs.read_to_string(&file).ok()?;
     let t: toml::Table = toml::from_str(&src).ok()?;
     let mut out = Vec::new();
     if let Some(a) = t.get("alias").and_then(|a| a.as_table()) {
@@ -118,14 +118,14 @@ impl TaskSource for CargoAliases {
     /// ([`crate::sources::with_decided_by`]), so that a binary that comes
     /// or goes makes a store analyze the package with the alias again.
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
-        crate::sources::with_decided_by(|| self.discover_aliases(cx))
+        crate::sources::with_decided_by(cx.fs, || self.discover_aliases(cx))
     }
 }
 
 impl CargoAliases {
     fn discover_aliases(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         let dir = &cx.package.dir;
-        let Some((file, list)) = aliases(dir) else {
+        let Some((file, list)) = aliases(cx.fs, dir) else {
             return Vec::new();
         };
         let rel = repo_rel(&cx.workspace.root, dir);
@@ -141,7 +141,7 @@ impl CargoAliases {
                 .chain(words.iter().map(|w| quote(w)))
                 .collect();
             t.lines.push(line.join(" "));
-            crate_entries(&words, dir, &cx.workspace.root, &mut t.spec);
+            crate_entries(cx.fs, &words, dir, &cx.workspace.root, &mut t.spec);
             out.push(t);
         }
         crate::sources::gha::script::sanitize_lines(&mut out);
@@ -151,11 +151,12 @@ impl CargoAliases {
 
 /// A nested Cargo workspace owns its own build inputs, even when the repo
 /// root is also a workspace. Standalone crates use their manifest directory.
-pub fn workspace_root(dir: &Path, repo_root: &Path) -> Option<PathBuf> {
-    let nearest = find_up(dir, "Cargo.toml", Some(repo_root))?;
+pub fn workspace_root(fs: &Fsx, dir: &Path, repo_root: &Path) -> Option<PathBuf> {
+    let nearest = find_up(fs, dir, "Cargo.toml", Some(repo_root))?;
     let package = nearest.parent()?;
     for root in package.ancestors().take_while(|p| p.starts_with(repo_root)) {
-        let Some(manifest) = fsx::read_to_string(root.join("Cargo.toml"))
+        let Some(manifest) = fs
+            .read_to_string(root.join("Cargo.toml"))
             .ok()
             .and_then(|s| s.parse::<toml::Table>().ok())
         else {
@@ -187,11 +188,11 @@ pub fn workspace_root(dir: &Path, repo_root: &Path) -> Option<PathBuf> {
 
 /// The directory of the workspace member named `name` (or whose directory is
 /// named so).
-pub fn find_crate(ws_root: &Path, name: &str) -> Option<PathBuf> {
-    let src = fsx::read_to_string(ws_root.join("Cargo.toml")).ok()?;
+pub fn find_crate(fs: &Fsx, ws_root: &Path, name: &str) -> Option<PathBuf> {
+    let src = fs.read_to_string(ws_root.join("Cargo.toml")).ok()?;
     let t: toml::Table = toml::from_str(&src).ok()?;
     let pkg_name = |dir: &Path| -> Option<String> {
-        let s = fsx::read_to_string(dir.join("Cargo.toml")).ok()?;
+        let s = fs.read_to_string(dir.join("Cargo.toml")).ok()?;
         let t: toml::Table = toml::from_str(&s).ok()?;
         t.get("package")?.get("name")?.as_str().map(str::to_string)
     };
@@ -213,7 +214,7 @@ pub fn find_crate(ws_root: &Path, name: &str) -> Option<PathBuf> {
         if crate::glob::is_glob(&m) {
             let (prefix, rest) = crate::glob::split_static_prefix(&m);
             let base = fsx::join(ws_root, prefix);
-            if let Some(entries) = fsx::read_dir(&base) {
+            if let Some(entries) = fs.read_dir(&base) {
                 for (p, is_dir) in entries {
                     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                     if is_dir && crate::glob::matches(rest, n) {
@@ -231,7 +232,7 @@ pub fn find_crate(ws_root: &Path, name: &str) -> Option<PathBuf> {
         .or_else(|| {
             dirs.iter().find(|d| {
                 d.file_name().and_then(|n| n.to_str()) == Some(name)
-                    && fsx::is_file(&d.join("Cargo.toml"))
+                    && fs.is_file(&d.join("Cargo.toml"))
             })
         })
         .cloned()
@@ -239,7 +240,7 @@ pub fn find_crate(ws_root: &Path, name: &str) -> Option<PathBuf> {
 
 /// For `run`/`build` expansions naming a package: the crate's roots as Rust
 /// entries, its manifest as a config, the toolchain file as an input.
-fn crate_entries(words: &[String], cwd: &Path, repo_root: &Path, spec: &mut TaskSpec) {
+fn crate_entries(fs: &Fsx, words: &[String], cwd: &Path, repo_root: &Path, spec: &mut TaskSpec) {
     let sub = words
         .iter()
         .find(|w| !w.starts_with('-') && !w.starts_with('+'))
@@ -247,7 +248,7 @@ fn crate_entries(words: &[String], cwd: &Path, repo_root: &Path, spec: &mut Task
     if !matches!(sub, Some("run" | "r" | "build" | "b")) {
         return;
     }
-    let Some(ws) = workspace_root(cwd, repo_root) else {
+    let Some(ws) = workspace_root(fs, cwd, repo_root) else {
         return;
     };
     spec.tool("system", "cargo");
@@ -269,7 +270,7 @@ fn crate_entries(words: &[String], cwd: &Path, repo_root: &Path, spec: &mut Task
         match w {
             "-p" | "--package" => {
                 if let Some(v) = val(&mut i) {
-                    crates.push(find_crate(&ws, &v));
+                    crates.push(find_crate(fs, &ws, &v));
                 }
             }
             "--manifest-path" => {
@@ -283,7 +284,7 @@ fn crate_entries(words: &[String], cwd: &Path, repo_root: &Path, spec: &mut Task
                     .or_else(|| w.strip_prefix("-p"))
                 {
                     if !v.is_empty() {
-                        crates.push(find_crate(&ws, v));
+                        crates.push(find_crate(fs, &ws, v));
                     }
                 } else if let Some(v) = w.strip_prefix("--manifest-path=") {
                     crates.push(fsx::join(cwd, v).parent().map(Path::to_path_buf));
@@ -295,14 +296,14 @@ fn crate_entries(words: &[String], cwd: &Path, repo_root: &Path, spec: &mut Task
         spec.config(c.join("Cargo.toml"));
         for r in ["src/main.rs", "src/lib.rs", "build.rs"] {
             let p = c.join(r);
-            if fsx::is_file(&p) {
+            if fs.is_file(&p) {
                 spec.entry(p, EntryLang::Rust);
             }
         }
-        if let Some(bins) = fsx::read_dir(&c.join("src/bin")) {
+        if let Some(bins) = fs.read_dir(&c.join("src/bin")) {
             for (p, is_dir) in bins {
                 let main = if is_dir { p.join("main.rs") } else { p };
-                if main.extension().is_some_and(|e| e == "rs") && fsx::is_file(&main) {
+                if main.extension().is_some_and(|e| e == "rs") && fs.is_file(&main) {
                     spec.entry(main, EntryLang::Rust);
                 }
             }
@@ -341,7 +342,7 @@ impl Recognizer for CargoAlias {
         // The nearest `.cargo/config.toml` defining the alias, up to the repo root.
         let mut found = None;
         for d in cmd.cwd.ancestors() {
-            if let Some((file, list)) = aliases(d)
+            if let Some((file, list)) = aliases(cx.fs, d)
                 && let Some((_, words)) = list.into_iter().find(|(n, _)| *n == sub)
             {
                 found = Some((d.to_path_buf(), file, words));
@@ -363,7 +364,7 @@ impl Recognizer for CargoAlias {
             },
             "cargo alias",
         );
-        crate_entries(&words, &cmd.cwd, cx.repo_root, out);
+        crate_entries(cx.fs, &words, &cmd.cwd, cx.repo_root, out);
         if EXPANDING.with(|e| e.get()) >= 4 {
             return Recognition::Full;
         }

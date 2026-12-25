@@ -24,7 +24,7 @@ use std::{
 };
 
 use serde_json::{Map, Value};
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     recognizers::util::add_glob,
@@ -85,15 +85,15 @@ fn strs(v: Option<&Value>) -> Vec<String> {
 }
 
 /// Reads `nx.json` at `root`.
-pub fn read_nx_json(root: &Path) -> Option<Value> {
-    let s = fsx::read_to_string(root.join("nx.json")).ok()?;
+pub fn read_nx_json(fs: &Fsx, root: &Path) -> Option<Value> {
+    let s = fs.read_to_string(root.join("nx.json")).ok()?;
     parse_jsonc(&s)
 }
 
 /// Loads the project rooted at `dir` (`project.json`, else `package.json` with
 /// an `nx` key).
-pub fn load_project(dir: &Path) -> Option<Project> {
-    let pj = read_json(&dir.join("package.json"));
+pub fn load_project(fs: &Fsx, dir: &Path) -> Option<Project> {
+    let pj = read_json(fs, &dir.join("package.json"));
     let pkg_name = pj
         .as_ref()
         .and_then(|p| p.get("name"))
@@ -110,7 +110,7 @@ pub fn load_project(dir: &Path) -> Option<Project> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| ".".into());
     let project_json = dir.join("project.json");
-    if let Ok(s) = fsx::read_to_string(&project_json) {
+    if let Ok(s) = fs.read_to_string(&project_json) {
         let j = parse_jsonc(&s).unwrap_or(Value::Null);
         // A package.json `nx` key adds to project.json.
         let mut targets = obj(pj
@@ -159,21 +159,21 @@ pub fn load_project(dir: &Path) -> Option<Project> {
 /// Every project of the nx workspace at `root` (directories with
 /// `project.json`, or a `package.json` with an `nx` key), up to 6 levels deep,
 /// sorted by directory.
-pub fn index(root: &Path) -> Vec<Project> {
+pub fn index(fs: &Fsx, root: &Path) -> Vec<Project> {
     let mut out = Vec::new();
-    walk(root, 0, &mut out);
+    walk(fs, root, 0, &mut out);
     out.sort_by(|a, b| a.dir.cmp(&b.dir));
     out
 }
 
-fn walk(dir: &Path, depth: usize, out: &mut Vec<Project>) {
-    if let Some(p) = load_project(dir) {
+fn walk(fs: &Fsx, dir: &Path, depth: usize, out: &mut Vec<Project>) {
+    if let Some(p) = load_project(fs, dir) {
         out.push(p);
     }
     if depth >= 6 {
         return;
     }
-    let Some(entries) = fsx::read_dir(dir) else {
+    let Some(entries) = fs.read_dir(dir) else {
         return;
     };
     for (p, is_dir) in entries {
@@ -183,7 +183,7 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<Project>) {
             && !n.starts_with('.')
             && !matches!(n, "dist" | "build" | "target" | "tmp" | "coverage" | "out")
         {
-            walk(&p, depth + 1, out);
+            walk(fs, &p, depth + 1, out);
         }
     }
 }
@@ -209,11 +209,11 @@ impl TaskSource for Nx {
 
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         let root = &cx.workspace.root;
-        let nx_json = read_nx_json(root);
+        let nx_json = read_nx_json(cx.fs, root);
         // Not an nx workspace and no project file here: nothing to find. Checked before
         // the walk below, which otherwise lists the whole package tree (the
         // repository for the root package) on every non-nx repository.
-        if nx_json.is_none() && !fsx::is_file(&cx.package.dir.join("project.json")) {
+        if nx_json.is_none() && !cx.fs.is_file(&cx.package.dir.join("project.json")) {
             return Vec::new();
         }
         // Project files of this package (its own root and non-package subdirectories).
@@ -233,7 +233,9 @@ impl TaskSource for Nx {
         let mut all: Option<Vec<Project>> = None;
         let mut out = Vec::new();
         for d in dirs {
-            let Some(p) = load_project(&d) else { continue };
+            let Some(p) = load_project(cx.fs, &d) else {
+                continue;
+            };
             // Projects inferred from package.json alone (no `nx` key) have no explicit
             // targets here: their scripts are npm tasks.
             if p.targets.is_empty() {
@@ -282,7 +284,7 @@ fn dep_projects(
     all: &mut Option<Vec<Project>>,
     root: &Path,
 ) -> Vec<Project> {
-    let all = all.get_or_insert_with(|| index(root));
+    let all = all.get_or_insert_with(|| index(cx.fs, root));
     let mut out: Vec<Project> = Vec::new();
     let pkg = cx.workspace.packages.iter().find(|k| k.dir == p.dir);
     match pkg {
@@ -484,6 +486,7 @@ fn named_fallback(exp: &mut NamedExpand<'_>, spec: &mut TaskSpec, p: &Project, d
 /// Resolves one `inputs` entry into `spec`.
 #[allow(clippy::too_many_arguments)]
 fn add_input(
+    fs: &Fsx,
     ws: &Ws<'_>,
     p: &Project,
     deps: &[Project],
@@ -500,7 +503,7 @@ fn add_input(
         Value::String(s) => {
             if let Some(n) = s.strip_prefix('^') {
                 for (i, d) in deps.iter().enumerate() {
-                    add_named(ws, d, &[], n, spec, negations, exp);
+                    add_named(fs, ws, d, &[], n, spec, negations, exp);
                     if exp.spent() {
                         for rest in &deps[i + 1..] {
                             named_fallback(exp, spec, rest, NAMED_BUDGET);
@@ -509,14 +512,14 @@ fn add_input(
                     }
                 }
             } else if s.contains('{') || s.contains('/') || s.contains('*') || s.starts_with('!') {
-                fileset(ws, p, s, spec, negations);
+                fileset(fs, ws, p, s, spec, negations);
             } else {
-                add_named(ws, p, deps, s, spec, negations, exp);
+                add_named(fs, ws, p, deps, s, spec, negations, exp);
             }
         }
         Value::Object(o) => {
             if let Some(f) = o.get("fileset").and_then(Value::as_str) {
-                fileset(ws, p, f, spec, negations);
+                fileset(fs, ws, p, f, spec, negations);
             }
             if let Some(e) = o.get("env").and_then(Value::as_str) {
                 spec.env.push(e.to_string());
@@ -532,7 +535,7 @@ fn add_input(
                     || o.get("projects").and_then(Value::as_str) == Some("dependencies");
                 if to_deps {
                     for (i, d) in deps.iter().enumerate() {
-                        add_named(ws, d, &[], n, spec, negations, exp);
+                        add_named(fs, ws, d, &[], n, spec, negations, exp);
                         if exp.spent() {
                             for rest in &deps[i + 1..] {
                                 named_fallback(exp, spec, rest, NAMED_BUDGET);
@@ -541,7 +544,7 @@ fn add_input(
                         }
                     }
                 } else {
-                    add_named(ws, p, deps, n, spec, negations, exp);
+                    add_named(fs, ws, p, deps, n, spec, negations, exp);
                 }
             }
         }
@@ -552,7 +555,9 @@ fn add_input(
 /// Resolves named input `name` in project `p` (project `namedInputs`, else
 /// `nx.json`). An undefined `default` is the whole project. A cycle or a spent
 /// budget keeps that project directory and records an uncertainty.
+#[allow(clippy::too_many_arguments)]
 fn add_named(
+    fs: &Fsx,
     ws: &Ws<'_>,
     p: &Project,
     deps: &[Project],
@@ -577,7 +582,7 @@ fn add_named(
     match p.named_inputs.get(name).or_else(|| exp.global.get(name)) {
         Some(Value::Array(items)) => {
             for (i, item) in items.iter().enumerate() {
-                add_input(ws, p, deps, item, spec, negations, exp);
+                add_input(fs, ws, p, deps, item, spec, negations, exp);
                 if exp.spent() {
                     if i + 1 < items.len() {
                         named_fallback(exp, spec, p, NAMED_BUDGET);
@@ -597,6 +602,7 @@ fn add_named(
 
 /// A fileset pattern.
 fn fileset(
+    fs: &Fsx,
     ws: &Ws<'_>,
     p: &Project,
     s: &str,
@@ -618,7 +624,7 @@ fn fileset(
     if neg {
         negations.push((base, rest.to_string()));
     } else {
-        add_glob(&base, rest, "nx inputs", spec);
+        add_glob(fs, &base, rest, "nx inputs", spec);
     }
 }
 
@@ -636,7 +642,7 @@ fn target(
     let id = target_id(&p.name, tname);
     let mut base = DiscoveredTask::new(id.clone(), tname, ws.root.to_path_buf());
     base.files.push(p.file.clone());
-    if fsx::is_file(&ws.nx_file) {
+    if cx.fs.is_file(&ws.nx_file) {
         base.files.push(ws.nx_file.clone());
     }
     let mut spec_v = TaskSpec::default();
@@ -697,7 +703,7 @@ fn target(
             _ => {
                 for n in list {
                     if n == "*" || crate::glob::is_glob(&n) {
-                        for x in index(ws.root) {
+                        for x in index(cx.fs, ws.root) {
                             if crate::glob::matches(&n, &x.name) {
                                 spec.dep(
                                     TaskRef::Id {
@@ -727,7 +733,7 @@ fn target(
     let declared = def.get("inputs").and_then(Value::as_array).cloned();
     if let Some(inputs) = &declared {
         for (i, input) in inputs.iter().enumerate() {
-            add_input(ws, p, deps, input, spec, &mut negations, &mut named);
+            add_input(cx.fs, ws, p, deps, input, spec, &mut negations, &mut named);
             if named.spent() {
                 if i + 1 < inputs.len() {
                     named_fallback(&mut named, spec, p, NAMED_BUDGET);
@@ -806,7 +812,7 @@ fn target(
     };
     let mut lines: Vec<(PathBuf, String)> = Vec::new();
     let pdir = p.dir.clone();
-    let find_cfg = |names: &[&str]| fsx::first_existing(&pdir, names);
+    let find_cfg = |names: &[&str]| cx.fs.first_existing(&pdir, names);
     match exec_short.as_str() {
         "nx:noop" => {}
         "nx:run-commands" => {
@@ -1002,7 +1008,16 @@ fn target(
             );
             if declared.is_none() {
                 if p.named_inputs.contains_key("default") || named.global.contains_key("default") {
-                    add_named(ws, p, deps, "default", spec, &mut negations, &mut named);
+                    add_named(
+                        cx.fs,
+                        ws,
+                        p,
+                        deps,
+                        "default",
+                        spec,
+                        &mut negations,
+                        &mut named,
+                    );
                 } else {
                     spec.membership(p.dir.clone(), "**", format!("nx executor `{other}`"));
                 }
@@ -1032,14 +1047,14 @@ fn target(
                 Value::String(s) => {
                     if let Some(abs) = ws_path(&s, p, ws.root, &options) {
                         let rel = repo_rel(ws.root, &abs);
-                        add_glob(ws.root, &rel, "nx assets", spec);
+                        add_glob(cx.fs, ws.root, &rel, "nx assets", spec);
                     }
                 }
                 Value::Object(o) => {
                     let input = o.get("input").and_then(Value::as_str).unwrap_or(".");
                     let glob = o.get("glob").and_then(Value::as_str).unwrap_or("**");
                     if let Some(abs) = ws_path(input, p, ws.root, &options) {
-                        add_glob(&abs, glob, "nx assets", spec);
+                        add_glob(cx.fs, &abs, glob, "nx assets", spec);
                     }
                 }
                 _ => {}
@@ -1077,7 +1092,7 @@ fn target(
         }
     }
     for (b, n) in negations {
-        add_glob(&b, &format!("!{n}"), "nx inputs", spec);
+        add_glob(cx.fs, &b, &format!("!{n}"), "nx inputs", spec);
     }
     let _ = cx;
     base.spec = spec_v;
@@ -1114,7 +1129,7 @@ impl Recognizer for NxCli {
             .cwd
             .ancestors()
             .take_while(|d| d.starts_with(cx.repo_root))
-            .find(|d| fsx::is_file(&d.join("nx.json")))
+            .find(|d| cx.fs.is_file(&d.join("nx.json")))
             .unwrap_or(cx.repo_root)
             .to_path_buf();
         // Option values: `-t a b`, `--targets=a,b`, `--target a`, `-p x y`,
@@ -1160,7 +1175,7 @@ impl Recognizer for NxCli {
             );
         };
         let add_all = |out: &mut TaskSpec, t: &str, filter: &[String]| {
-            for x in index(&root) {
+            for x in index(cx.fs, &root) {
                 if filter.is_empty() || filter.iter().any(|f| crate::glob::matches(f, &x.name)) {
                     out.dep(
                         TaskRef::Id {
@@ -1235,7 +1250,7 @@ impl Recognizer for NxCli {
                                 .cwd
                                 .ancestors()
                                 .take_while(|d| d.starts_with(&root))
-                                .find_map(load_project);
+                                .find_map(|d| load_project(cx.fs, d));
                             match proj {
                                 Some(p) => add(out, &p.name, t),
                                 None => add_all(out, t, &[]),
@@ -1251,7 +1266,6 @@ impl Recognizer for NxCli {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_core::Fsx;
 
     use super::*;
 
@@ -1319,6 +1333,7 @@ mod tests {
         let global = ws.nx_json.get("namedInputs").and_then(Value::as_object);
         let mut exp = NamedExpand::new(global);
         add_input(
+            crate::test_fs(),
             &ws,
             &p,
             &[],
@@ -1425,7 +1440,7 @@ mod tests {
         let cx = SourceCx {
             workspace: &workspace,
             package: &package,
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let inputs: Vec<Value> = (0..MAX_NAMED_STEPS)
             .map(|i| Value::String(format!("{{projectRoot}}/a{i}.ts")))
@@ -1458,7 +1473,7 @@ mod tests {
         let cx = SourceCx {
             workspace: &ws,
             package: &ws.packages[0],
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let found = Nx.discover(&cx);
         assert!(
@@ -1475,6 +1490,8 @@ mod tests {
         for i in 0..super::super::MAX_DISCOVERY_DIRS {
             std::fs::create_dir(root.join(format!("d{i:04}"))).unwrap();
         }
+        let fresh: &'static crate::Fsx = Box::leak(Box::new(crate::Fsx::default()));
+        let cx = SourceCx { fs: fresh, ..cx };
         let capped = Nx.discover(&cx);
         assert!(
             capped.iter().any(|t| {

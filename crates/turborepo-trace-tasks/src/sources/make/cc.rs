@@ -16,7 +16,7 @@ use std::{
 };
 
 use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded_bytes};
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
     registry::{Recognition, RecognizeCx, Recognizer},
@@ -63,7 +63,7 @@ impl Recognizer for Cc {
         COMPILERS
     }
 
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         cmd.program_name().is_some_and(is_compiler)
     }
 
@@ -173,7 +173,7 @@ impl Recognizer for Cc {
             out.input(f.clone());
         }
         let roots: Vec<PathBuf> = sources.iter().chain(&forced).cloned().collect();
-        partial |= include_closure(&roots, &quote_dirs, &inc_dirs, cx.repo_root, out);
+        partial |= include_closure(cx.fs, &roots, &quote_dirs, &inc_dirs, cx.repo_root, out);
         if partial {
             Recognition::Partial
         } else {
@@ -186,6 +186,7 @@ impl Recognizer for Cc {
 /// input; a quoted include found nowhere is a probe in the including file's
 /// directory. Returns true when a computed include was seen.
 pub fn include_closure(
+    fs: &Fsx,
     roots: &[PathBuf],
     quote_dirs: &[PathBuf],
     inc_dirs: &[PathBuf],
@@ -233,7 +234,7 @@ pub fn include_closure(
             let found = search
                 .iter()
                 .map(|d| fsx::join(d, &name))
-                .find(|p| p.starts_with(repo) && fsx::is_file(p));
+                .find(|p| p.starts_with(repo) && fs.is_file(p));
             match found {
                 Some(p) => {
                     if seen.insert(p.clone()) {

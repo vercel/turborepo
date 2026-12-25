@@ -13,12 +13,15 @@ use std::{
     time::Duration,
 };
 
-use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     registry::{Budget, Recognition, RecognizeCx, registry},
     shell,
     spec::{TaskSpec, TestRun},
 };
+
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
 
 /// Package arguments: about a megabyte of script.
 const PACKAGES: usize = 100_000;
@@ -44,7 +47,7 @@ fn recognize(script: &str) -> (Recognition, TaskSpec) {
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
-        fs: &Fsx,
+        fs: test_fs(),
     };
     let mut out = TaskSpec::default();
     let rep = registry().recognize(&cmd, &cx, &mut out);

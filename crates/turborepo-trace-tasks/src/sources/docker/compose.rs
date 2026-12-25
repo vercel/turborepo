@@ -22,10 +22,7 @@ use std::{
 };
 
 use serde_yaml_ng::Value;
-use turborepo_trace_core::{
-    UncertaintyKind,
-    fsx::{self, PathFsx},
-};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use super::dockerfile::{BuildVars, VarValue};
 use crate::{
@@ -149,7 +146,7 @@ fn scalar(v: &Value) -> Option<String> {
 }
 
 /// The tasks of compose file `file`.
-pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
+pub fn tasks(fs: &Fsx, ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
     let rel = ws.rel(file);
     let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
     let _guard = match super::guard_compose(file) {
@@ -167,14 +164,16 @@ pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
         }
     };
     let env_file = dir.join(".env");
-    let env = fsx::read_to_string(&env_file)
+    let env = fs
+        .read_to_string(&env_file)
         .map(|s| dotenv(&s))
         .unwrap_or_default();
     let mut file_task =
         DiscoveredTask::new(TaskId::docker(rel.clone(), None), rel.clone(), dir.clone());
     file_task.files.push(file.to_path_buf());
     file_task.spec.config(env_file.clone());
-    let parsed: Option<Value> = fsx::read_to_string(file)
+    let parsed: Option<Value> = fs
+        .read_to_string(file)
         .ok()
         .and_then(|s| serde_yaml_ng::from_str::<Value>(&s).ok())
         .map(|mut v| {
@@ -215,6 +214,7 @@ pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
         {
             if let Some(f) = def.get("file").and_then(scalar) {
                 host_path(
+                    fs,
                     &f,
                     &dir,
                     &env,
@@ -226,7 +226,7 @@ pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
     }
     for (name, svc) in services {
         let Some(name) = scalar(name) else { continue };
-        service_files(svc, &dir, &env, &mut file_task.spec);
+        service_files(fs, svc, &dir, &env, &mut file_task.spec);
         let Some(build) = svc.get("build") else {
             continue;
         };
@@ -343,7 +343,7 @@ pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
         }
         let ctx: PathBuf = fsx::join(&dir, &ctx_s);
         let df_path = fsx::join(&ctx, dockerfile.as_deref().unwrap_or("Dockerfile"));
-        let a = super::analyze(ws, &df_path, inline.as_deref(), Some(&ctx), &args);
+        let a = super::analyze(fs, ws, &df_path, inline.as_deref(), Some(&ctx), &args);
         if a.stopped {
             spec.uncertain(
                 UncertaintyKind::UnknownCommand,
@@ -407,6 +407,7 @@ pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
 /// directory a membership. Named volumes, absolute and home-relative paths and
 /// paths with unknown variables are not repository files.
 fn host_path(
+    fs: &Fsx,
     raw: &str,
     dir: &Path,
     env: &BTreeMap<String, String>,
@@ -421,7 +422,7 @@ fn host_path(
         return;
     }
     let p = fsx::join(dir, &s);
-    if p.fx_is_dir() {
+    if fs.is_dir(&p) {
         spec.membership(p, "**", reason);
     } else {
         spec.input(p);
@@ -431,7 +432,13 @@ fn host_path(
 /// The repository files one service is configured with: bind mounts (`volumes`,
 /// short `./host:/container[:ro]` and long `{type: bind, source: ./host}`
 /// syntax) and `env_file`.
-fn service_files(svc: &Value, dir: &Path, env: &BTreeMap<String, String>, spec: &mut TaskSpec) {
+fn service_files(
+    fs: &Fsx,
+    svc: &Value,
+    dir: &Path,
+    env: &BTreeMap<String, String>,
+    spec: &mut TaskSpec,
+) {
     for v in svc
         .get("volumes")
         .and_then(Value::as_sequence)
@@ -442,13 +449,13 @@ fn service_files(svc: &Value, dir: &Path, env: &BTreeMap<String, String>, spec: 
             Value::String(s) => {
                 // A name without a path separator is a named volume.
                 if let Some(host) = s.split(':').next() {
-                    host_path(host, dir, env, "compose bind mount", spec);
+                    host_path(fs, host, dir, env, "compose bind mount", spec);
                 }
             }
             Value::Mapping(_) => {
                 let bind = v.get("type").and_then(scalar).is_none_or(|t| t == "bind");
                 if let (true, Some(src)) = (bind, v.get("source").and_then(scalar)) {
-                    host_path(&src, dir, env, "compose bind mount", spec);
+                    host_path(fs, &src, dir, env, "compose bind mount", spec);
                 }
             }
             _ => {}
@@ -469,7 +476,7 @@ fn service_files(svc: &Value, dir: &Path, env: &BTreeMap<String, String>, spec: 
         } else {
             format!("./{f}")
         };
-        host_path(&f, dir, env, "compose env_file", spec);
+        host_path(fs, &f, dir, env, "compose env_file", spec);
     }
 }
 

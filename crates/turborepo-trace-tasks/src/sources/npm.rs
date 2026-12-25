@@ -43,7 +43,7 @@ impl TaskSource for NpmScripts {
 
     fn discover(&self, cx: &SourceCx<'_>) -> Vec<DiscoveredTask> {
         let pj = cx.package.dir.join("package.json");
-        let Some(manifest) = read_json(&pj) else {
+        let Some(manifest) = read_json(cx.fs, &pj) else {
             return Vec::new();
         };
         let Some(scripts) = manifest.get("scripts").and_then(|s| s.as_object()) else {
@@ -373,7 +373,7 @@ fn bun(
                 );
             }
             for a in args {
-                crate::recognizers::util::add_path_input(cmd, a, "bun test files", out);
+                crate::recognizers::util::add_path_input(cx.fs, cmd, a, "bun test files", out);
             }
             for n in ["bunfig.toml", "tsconfig.json"] {
                 out.input(cmd.cwd.join(n));
@@ -661,7 +661,10 @@ impl Recognizer for Concurrently {
                 }
                 Recognition::Full
             } else {
-                let parsed = crate::shell::parse(t, &cmd.cwd, cx.env);
+                let mut parsed = crate::shell::parse(t, &cmd.cwd, cx.env);
+                for c in &mut parsed.commands {
+                    c.repo_root = Some(cx.repo_root.to_path_buf());
+                }
                 if parsed.expansion_budget_exhausted {
                     out.membership(
                         cx.repo_root.to_path_buf(),
@@ -762,8 +765,6 @@ impl Recognizer for Lerna {
 mod tests {
     use std::collections::BTreeMap;
 
-    use turborepo_trace_core::Fsx;
-
     use crate::{
         registry::{Budget, RecognizeCx, registry},
         shell,
@@ -789,7 +790,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let mut out = TaskSpec::default();
         for c in &parsed.commands {
@@ -823,8 +824,6 @@ mod tests {
 mod recognition_tests {
     use std::path::Path;
 
-    use turborepo_trace_core::Fsx;
-
     use super::*;
     use crate::{registry::Budget, shell, spec::Word};
 
@@ -842,7 +841,7 @@ mod recognition_tests {
             scripts,
             depth: 0,
             budget,
-            fs: &Fsx,
+            fs: crate::test_fs(),
         }
     }
 

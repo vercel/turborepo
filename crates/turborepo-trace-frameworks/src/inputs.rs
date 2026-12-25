@@ -770,8 +770,11 @@ impl TestDiscovery {
 
     /// Lists the tests under the roots (sorted, deduplicated). Skips
     /// `node_modules` and `.git`.
-    pub fn enumerate(&self) -> Vec<PathBuf> {
-        let m = self.matcher();
+    pub fn enumerate(&self, fs: &turborepo_trace_core::Fsx) -> Vec<PathBuf> {
+        let mut m = self.matcher();
+        if m.repo.is_none() {
+            m.repo = fs.base();
+        }
         let mut out = Vec::new();
         for r in &self.roots {
             let mut visit = |p: &Path| {
@@ -779,7 +782,7 @@ impl TestDiscovery {
                     out.push(p.to_path_buf());
                 }
             };
-            if !turborepo_trace_core::fsx::walk_files(r, &mut visit) {
+            if !fs.walk_files(r, &mut visit) {
                 let states = FilterStates::new(&m);
                 // One fallback per include alternative preserves distinct
                 // include states instead of collapsing them to a max rank.
@@ -799,7 +802,7 @@ impl TestDiscovery {
                         TestPattern::Regex(_) => vec![None],
                     };
                     for alt in alternatives {
-                        turborepo_trace_core::fsx::walk_files_dedup(
+                        fs.walk_files_dedup(
                             r,
                             &mut |d| m.excludes_below(d),
                             &mut |d| m.include_route_filter(index, alt.as_deref(), &states, d),
@@ -816,8 +819,11 @@ impl TestDiscovery {
 
     /// Whether any file below the roots is a test, using the same bounded walk
     /// and include-aware recovery as [`TestDiscovery::enumerate`].
-    pub(crate) fn any_test(&self) -> bool {
-        let m = self.matcher();
+    pub(crate) fn any_test(&self, fs: &turborepo_trace_core::Fsx) -> bool {
+        let mut m = self.matcher();
+        if m.repo.is_none() {
+            m.repo = fs.base();
+        }
         for r in &self.roots {
             let found = std::cell::Cell::new(false);
             let mut visit = |p: &Path| {
@@ -825,7 +831,7 @@ impl TestDiscovery {
                     found.set(true);
                 }
             };
-            if !turborepo_trace_core::fsx::walk_files(r, &mut visit) {
+            if !fs.walk_files(r, &mut visit) {
                 let states = FilterStates::new(&m);
                 for index in 0..self.include.len() {
                     let alternatives: Vec<Option<String>> = match &self.include[index] {
@@ -843,7 +849,7 @@ impl TestDiscovery {
                         TestPattern::Regex(_) => vec![None],
                     };
                     for alt in alternatives {
-                        turborepo_trace_core::fsx::walk_files_dedup(
+                        fs.walk_files_dedup(
                             r,
                             &mut |d| m.excludes_below(d),
                             &mut |d| m.include_route_filter(index, alt.as_deref(), &states, d),
@@ -1080,8 +1086,7 @@ fn pattern_subject<'a>(p: &CompiledPattern, abs: &'a str, rel: &'a Option<String
 }
 
 impl DiscoveryMatcher<'_> {
-    /// Names the repository root (absolute, real), for a matcher that is asked
-    /// outside [`turborepo_trace_core::fsx::with_fs`]: where the part of a path
+    /// Names the repository root (absolute, real): where the part of a path
     /// starts that is the repository's ([`DiscoveryMatcher::candidate`]).
     pub fn rooted(mut self, repo: &Path) -> Self {
         self.repo = Some(repo.to_path_buf());
@@ -1090,10 +1095,9 @@ impl DiscoveryMatcher<'_> {
 
     /// Where the repository's part of `path` starts.
     fn local_offset(&self, path: &Path) -> usize {
-        match &self.repo {
-            Some(r) => turborepo_trace_core::fs::shared_prefix(r, path),
-            None => turborepo_trace_core::fsx::local_offset(path),
-        }
+        self.repo
+            .as_ref()
+            .map_or(0, |r| turborepo_trace_core::fs::shared_prefix(r, path))
     }
 
     /// `path` (absolute) as text and the path from the glob base on, when the
@@ -1597,6 +1601,12 @@ fn push_glob_literal(out: &mut String, c: char) {
 mod tests {
     use super::*;
 
+    fn handle(
+        fs: &std::sync::Arc<turborepo_trace_core::fs::DirCache>,
+    ) -> turborepo_trace_core::Fsx {
+        turborepo_trace_core::Fsx::new(std::sync::Arc::clone(fs))
+    }
+
     #[test]
     fn mapper_groups_and_prefix_aliases() {
         let r = ResolutionOverrides {
@@ -1667,7 +1677,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1706,7 +1716,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1753,7 +1763,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1794,7 +1804,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1837,7 +1847,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1885,7 +1895,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1932,7 +1942,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -1973,7 +1983,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2015,7 +2025,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2058,7 +2068,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2105,7 +2115,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2149,7 +2159,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2176,14 +2186,14 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
                 .any(|p| p == &src.join("loop/loop/loop/loop/foo.test.ts")),
             "{tests:?}"
         );
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
     /// Recovery deduplication must preserve remaining depth: a deeper route
@@ -2218,14 +2228,14 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         let mut expected = src.join("loop/loop/loop/loop/z");
         for _ in 0..10 {
             expected = expected.join("d");
         }
         expected.push("foo.test.ts");
         assert!(tests.iter().any(|p| p == &expected), "{tests:?}");
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
     /// A hexadecimal regex escape must be consumed as one escape, not split
@@ -2252,7 +2262,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2281,14 +2291,14 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
                 .any(|p| p == &src.join("loop/loop/loop/loop/foo.test.ts")),
             "{tests:?}"
         );
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
     /// An optional escaped separator must not become a mandatory path segment
@@ -2315,14 +2325,14 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
                 .any(|p| p == &src.join("loop/loop/loop/loop/loopthird/next/foo.test.ts")),
             "{tests:?}"
         );
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
     /// A hex escape encoding `/` must keep splitting recovery segments rather
@@ -2349,14 +2359,14 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
                 .any(|p| p == &src.join("loop/loop/loop/loop/third/next/foo.test.ts")),
             "{tests:?}"
         );
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
     #[test]
@@ -2431,7 +2441,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2472,7 +2482,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        assert!(turborepo_trace_core::fsx::with_fs(&fs, || d.any_test()));
+        assert!(d.any_test(&handle(&fs)));
     }
 
     fn regex_escape(s: &str) -> String {
@@ -2523,7 +2533,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2567,7 +2577,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2612,7 +2622,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()
@@ -2655,7 +2665,7 @@ mod tests {
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
-        let tests = turborepo_trace_core::fsx::with_fs(&fs, || d.enumerate());
+        let tests = d.enumerate(&handle(&fs));
         assert!(
             tests
                 .iter()

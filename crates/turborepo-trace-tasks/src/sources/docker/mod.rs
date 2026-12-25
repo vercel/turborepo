@@ -714,12 +714,18 @@ fn is_url(s: &str) -> bool {
 /// Infers the build context of a standalone Dockerfile: the directory (from the
 /// Dockerfile's own up to the repo root) where most `COPY` sources exist; ties
 /// go to the nearest.
-pub fn infer_context(ws: &Workspace, dockerfile: &Path, df: &dockerfile::Dockerfile) -> PathBuf {
-    infer_context_with_uncertainty(ws, dockerfile, df).0
+pub fn infer_context(
+    fs: &Fsx,
+    ws: &Workspace,
+    dockerfile: &Path,
+    df: &dockerfile::Dockerfile,
+) -> PathBuf {
+    infer_context_with_uncertainty(fs, ws, dockerfile, df).0
 }
 
 /// [`infer_context`] plus whether the scanner could not resolve all sources.
 fn infer_context_with_uncertainty(
+    fs: &Fsx,
     ws: &Workspace,
     dockerfile: &Path,
     df: &dockerfile::Dockerfile,
@@ -776,8 +782,7 @@ fn infer_context_with_uncertainty(
     let score = |d: &Path| {
         // Only the names checked are observed (a full listing would be shared by every
         // task of the package).
-        let Some(entries) = turborepo_trace_core::record::pause_listings(|| fsx::read_dir(d))
-        else {
+        let Some(entries) = turborepo_trace_core::record::pause_listings(|| fs.read_dir(d)) else {
             return 0;
         };
         turborepo_trace_core::record::listing(d, &narrow);
@@ -818,6 +823,7 @@ fn infer_context_with_uncertainty(
 /// context `context` (inferred when `None`) and build args `args` (values
 /// `None` are set from the environment: unknown).
 pub fn analyze(
+    fs: &Fsx,
     ws: &Workspace,
     path: &Path,
     inline: Option<&str>,
@@ -826,7 +832,8 @@ pub fn analyze(
 ) -> Analysis {
     let text = match inline {
         Some(t) => Some(t.to_string()),
-        None => fsx::read(path)
+        None => fs
+            .read(path)
             .ok()
             .map(|b| String::from_utf8_lossy(&b).into_owned()),
     };
@@ -834,7 +841,7 @@ pub fn analyze(
     let df = dockerfile::parse(text.as_deref().unwrap_or(""));
     let (ctx, inferred_uncertain) = match context {
         Some(c) => (c.to_path_buf(), false),
-        None => infer_context_with_uncertainty(ws, path, &df),
+        None => infer_context_with_uncertainty(fs, ws, path, &df),
     };
     let _guard = match enter_analysis(0, path, &ctx) {
         Ok(g) => g,
@@ -857,11 +864,12 @@ pub fn analyze(
     ignore_files.push(ctx.join(".dockerignore"));
     let ig = ignore_files
         .iter()
-        .find_map(|f| fsx::read_to_string(f).ok())
+        .find_map(|f| fs.read_to_string(f).ok())
         .map(|s| Ignore::parse(&s))
         .unwrap_or_default();
     a.ignore_files = ignore_files;
     let mut cx = Cx {
+        fs,
         ws,
         ctx: &ctx,
         ig: &ig,
@@ -1021,6 +1029,7 @@ fn stopped_analysis(path: &Path, ctx: PathBuf, why: &str) -> Analysis {
 
 /// What instruction evaluation needs.
 struct Cx<'a> {
+    fs: &'a Fsx,
     ws: &'a Workspace,
     ctx: &'a Path,
     ig: &'a Ignore,
@@ -1556,7 +1565,10 @@ impl Cx<'_> {
             .iter()
             .filter_map(|(k, v)| v.known().map(|v| (k.clone(), v.to_owned())))
             .collect();
-        let parsed = crate::shell::parse(&script, &cwd, &env);
+        let mut parsed = crate::shell::parse(&script, &cwd, &env);
+        for cmd in &mut parsed.commands {
+            cmd.repo_root = Some(self.ws.root.clone());
+        }
         let Some(pkg) = self
             .ws
             .package_of(&cwd)
@@ -1571,13 +1583,14 @@ impl Cx<'_> {
                 .membership(pkg.dir.clone(), "**", "unsupported shell syntax");
         }
         stage.spec.uncertainties.extend(parsed.uncertainties);
-        let scripts: Vec<String> = crate::sources::read_json(&pkg.dir.join("package.json"))
-            .and_then(|m| {
-                m.get("scripts")
-                    .and_then(|s| s.as_object())
-                    .map(|o| o.keys().cloned().collect())
-            })
-            .unwrap_or_default();
+        let scripts: Vec<String> =
+            crate::sources::read_json(self.fs, &pkg.dir.join("package.json"))
+                .and_then(|m| {
+                    m.get("scripts")
+                        .and_then(|s| s.as_object())
+                        .map(|o| o.keys().cloned().collect())
+                })
+                .unwrap_or_default();
         for cmd in &parsed.commands {
             let mut scratch = TaskSpec::default();
             let rcx = RecognizeCx {
@@ -1588,7 +1601,7 @@ impl Cx<'_> {
                 scripts: &scripts,
                 depth: 0,
                 budget: &Budget::default(),
-                fs: &Fsx,
+                fs: self.fs,
             };
             // Only task deps and toolchain names are kept, which no listing decides.
             let rep = turborepo_trace_core::record::pause_listings(|| {
@@ -1844,9 +1857,9 @@ impl TaskSource for DockerSource {
         for f in files {
             let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if is_compose_name(name) {
-                out.extend(compose::tasks(ws, &f));
+                out.extend(compose::tasks(cx.fs, ws, &f));
             } else {
-                let a = analyze(ws, &f, None, None, &BuildVars::new());
+                let a = analyze(cx.fs, ws, &f, None, None, &BuildVars::new());
                 out.extend(a.tasks(ws));
             }
         }
@@ -2077,7 +2090,7 @@ fn build_command(
             out.membership(cmd.path(v), "**", "docker --build-context");
         }
     }
-    if !fsx::is_file(&file) {
+    if !cx.fs.is_file(&file) {
         out.input(file.clone());
         out.uncertain(
             UncertaintyKind::UnresolvedSpecifier,
@@ -2090,7 +2103,7 @@ fn build_command(
         return Recognition::Partial;
     }
     let ws = workspace_for(cx);
-    let inferred = analyze(&ws, &file, None, None, &BuildVars::new());
+    let inferred = analyze(cx.fs, &ws, &file, None, None, &BuildVars::new());
     if inferred.stopped {
         return docker_cycle(out, &file, &ctx, &inferred);
     }
@@ -2100,7 +2113,7 @@ fn build_command(
     let a = if same {
         inferred
     } else {
-        analyze(&ws, &file, None, Some(&ctx), &bargs)
+        analyze(cx.fs, &ws, &file, None, Some(&ctx), &bargs)
     };
     if a.stopped {
         return docker_cycle(out, &file, &ctx, &a);
@@ -2165,8 +2178,8 @@ fn workspace_for(cx: &RecognizeCx<'_>) -> std::sync::Arc<Workspace> {
     static M: OnceLock<RecMemo<(PathBuf, PathBuf), Arc<Workspace>>> = OnceLock::new();
     let discovered = D
         .get_or_init(RecMemo::new)
-        .get_or(cx.repo_root.to_path_buf(), || {
-            Arc::new(Workspace::discover(cx.repo_root))
+        .get_or(cx.fs, cx.repo_root.to_path_buf(), || {
+            Arc::new(Workspace::discover_with_fs(cx.fs, cx.repo_root))
         });
     let rel =
         crate::sources::norm_rel(&crate::sources::make::rel_of(cx.repo_root, cx.package_root));
@@ -2176,11 +2189,12 @@ fn workspace_for(cx: &RecognizeCx<'_>) -> std::sync::Arc<Workspace> {
         return discovered;
     }
     M.get_or_init(RecMemo::new).get_or(
+        cx.fs,
         (cx.repo_root.to_path_buf(), cx.package_root.to_path_buf()),
         || {
             let mut rels: Vec<String> = discovered.packages.iter().map(|p| p.rel.clone()).collect();
             rels.push(rel);
-            Arc::new(Workspace::from_roots(cx.repo_root, rels))
+            Arc::new(Workspace::from_roots_with_fs(cx.fs, cx.repo_root, rels))
         },
     )
 }
@@ -2268,7 +2282,7 @@ fn compose_command(
         if f.is_empty() && !from_env.is_empty() {
             from_env
         } else if f.is_empty() {
-            match fsx::first_existing(
+            match cx.fs.first_existing(
                 &dir,
                 &[
                     "compose.yaml",
@@ -2303,7 +2317,7 @@ fn compose_command(
     for f in &files {
         let rel = crate::sources::make::rel_of(cx.repo_root, f);
         out.config(f.clone());
-        let tasks = compose::tasks(&ws, f);
+        let tasks = compose::tasks(cx.fs, &ws, f);
         if !discoverable(cx.repo_root, f, is_compose_name) {
             // No `docker:` task for this file: inline the services' analysis.
             for t in tasks {
@@ -2505,6 +2519,7 @@ mod tests {
         }
         src.push_str("ENV TASK=build\nRUN pnpm run $TASK\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -2543,6 +2558,7 @@ mod tests {
         }
         src.push_str("ENV TASK=build\nRUN pnpm run $TASK\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -2575,7 +2591,10 @@ mod tests {
             "FROM alpine\nENV SRC=src\nCOPY package.json /app/package.json\nCOPY $SRC /app/src\n";
         let df = dockerfile::parse(src);
         let dockerfile = root.join("apps/web/Dockerfile");
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        assert_eq!(
+            infer_context(crate::test_fs(), &ws, &dockerfile, &df),
+            root.join("apps/web")
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -2593,7 +2612,10 @@ mod tests {
                    SRC=${SRC:-src}\nCOPY package.json /app/package.json\nCOPY $SRC /app/src\n";
         let df = dockerfile::parse(src);
         let dockerfile = root.join("apps/web/Dockerfile");
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        assert_eq!(
+            infer_context(crate::test_fs(), &ws, &dockerfile, &df),
+            root.join("apps/web")
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -2619,6 +2641,7 @@ mod tests {
             "FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV TASK=build\nRUN pnpm run $TASK\n",
         );
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -2662,6 +2685,7 @@ mod tests {
         }
         src.push_str(&format!("ENV LAST={last}\nFROM base\nRUN pnpm run $TASK\n"));
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -2697,7 +2721,10 @@ mod tests {
                    /app/src\n";
         let df = dockerfile::parse(src);
         let dockerfile = root.join("apps/web/Dockerfile");
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        assert_eq!(
+            infer_context(crate::test_fs(), &ws, &dockerfile, &df),
+            root.join("apps/web")
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -2725,8 +2752,18 @@ mod tests {
             local_sources(&df),
             vec!["config.json".to_string(), "client".to_string()]
         );
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
-        let a = analyze(&ws, &dockerfile, Some(src), None, &BuildVars::new());
+        assert_eq!(
+            infer_context(crate::test_fs(), &ws, &dockerfile, &df),
+            root.join("apps/web")
+        );
+        let a = analyze(
+            crate::test_fs(),
+            &ws,
+            &dockerfile,
+            Some(src),
+            None,
+            &BuildVars::new(),
+        );
         assert_eq!(a.context, root.join("apps/web"));
         let memberships = &a.stages[1].spec.memberships;
         assert!(
@@ -2761,6 +2798,7 @@ mod tests {
         let src = "FROM alpine AS base\nARG SRC=client\nFROM base\nARG SRC\nCOPY ${SRC:-src} \
                    /out\nFROM base\nARG SRC=other\nCOPY ${SRC:-src} /other\n";
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(src),
@@ -2825,8 +2863,18 @@ mod tests {
             local_sources(&df),
             vec!["config.json".to_string(), "client".to_string()]
         );
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
-        let a = analyze(&ws, &dockerfile, Some(src), None, &BuildVars::new());
+        assert_eq!(
+            infer_context(crate::test_fs(), &ws, &dockerfile, &df),
+            root.join("apps/web")
+        );
+        let a = analyze(
+            crate::test_fs(),
+            &ws,
+            &dockerfile,
+            Some(src),
+            None,
+            &BuildVars::new(),
+        );
         assert_eq!(a.context, root.join("apps/web"));
         let memberships = &a.stages[0].spec.memberships;
         assert!(
@@ -2862,6 +2910,7 @@ mod tests {
         let src = "FROM alpine\nENV A=old\nENV A=new B=$A C=${B:-fallback}\nCOPY $A /a\nCOPY $B \
                    /b\nCOPY $C /c\n";
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(src),
@@ -2912,6 +2961,7 @@ mod tests {
             "FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV TASK=build\nRUN pnpm run $TASK\n",
         );
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -2952,7 +3002,7 @@ mod tests {
         src.push_str("packages/shared /app/shared\n");
         let df = dockerfile::parse(&src);
         let dockerfile = root.join("apps/web/docker/Dockerfile");
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        assert_eq!(infer_context(crate::test_fs(), &ws, &dockerfile, &df), root);
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -2964,6 +3014,7 @@ mod tests {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
         let analyze_src = |src: &str| {
             analyze(
+                crate::test_fs(),
                 &ws,
                 Path::new("/nonexistent-docker/Dockerfile"),
                 Some(src),
@@ -3014,6 +3065,7 @@ mod tests {
         }
         src.push_str("COPY $V0 ./dst\nCOPY $V39 ./dst\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(&src),
@@ -3046,6 +3098,7 @@ mod tests {
         let mut src = String::from("FROM alpine\nENV A=$MISSING\n");
         src.push_str("COPY ${A:+src}/file /out\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(&src),
@@ -3091,6 +3144,7 @@ mod tests {
         }
         src.push_str("WORKDIR /app/${P}../other\nRUN pnpm run build\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/repo/Dockerfile"),
             Some(&src),
@@ -3137,6 +3191,7 @@ mod tests {
         }
         src.push_str("COPY apps/api ${P}../other\nRUN pnpm run build\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/repo/Dockerfile"),
             Some(&src),
@@ -3173,6 +3228,7 @@ mod tests {
         let mut src = String::from("FROM alpine\nCOPY app /app\nWORKDIR /app\nENV A=$MISSING\n");
         src.push_str("ENV TASK=${A:+build}\nRUN pnpm run $TASK\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -3224,6 +3280,7 @@ mod tests {
         }
         src.push_str("ENV A=${A}x\nENV B=$A\nENV TASK=${B:+build}\nRUN pnpm run $TASK\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -3253,6 +3310,7 @@ mod tests {
         src.push_str(&"$A".repeat(16_385));
         src.push_str("\nCOPY ${B:+src/}file /out\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(&src),
@@ -3300,6 +3358,7 @@ mod tests {
         }
         src.push_str("ENV A=${A}x\nARG B=$A\nENV TASK=${B:+build}\nRUN pnpm run $TASK\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -3327,6 +3386,7 @@ mod tests {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
         let src = "FROM alpine\nENV A=x$MISSING\nENV B=${A##*}\nCOPY ${B:+src/}file /out\n";
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(src),
@@ -3369,6 +3429,7 @@ mod tests {
         }
         src.push_str("WORKDIR /app/${P}../other\nRUN pnpm --filter @acme/api run build\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/repo/Dockerfile"),
             Some(&src),
@@ -3402,6 +3463,7 @@ mod tests {
         let mut src = String::from("FROM alpine\nENV A=$MISSING\n");
         src.push_str("ARG B=${A:+src}\nCOPY $B /out\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(&src),
@@ -3449,7 +3511,7 @@ mod tests {
         )
         .unwrap();
         let ws = Workspace::from_roots(&root, Vec::<String>::new());
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        assert_eq!(infer_context(crate::test_fs(), &ws, &dockerfile, &df), root);
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -3465,6 +3527,7 @@ mod tests {
         }
         src.push_str("COPY --exclude=**$H . /out\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(&src),
@@ -3507,6 +3570,7 @@ mod tests {
         let mut args = BuildVars::new();
         args.insert("UNRELATED".into(), dockerfile::VarValue::Known("1".into()));
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(&src),
@@ -3540,6 +3604,7 @@ mod tests {
         }
         src.push_str("ENV V0=src\nCOPY $V0 /out\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(&src),
@@ -3575,6 +3640,7 @@ mod tests {
         }
         copy.push_str("COPY --from=b${H} /x /y\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(&copy),
@@ -3589,6 +3655,7 @@ mod tests {
         }
         from.push_str("FROM alpine AS b\nFROM alpine AS c\nFROM b${H}\n");
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(&from),
@@ -3607,6 +3674,7 @@ mod tests {
                    ARG APP\nCOPY apps/${APP} ./x\nRUN pnpm build\nFROM nginx:1.27\nCOPY --from=build /app/dist /usr/share/nginx/html\n\
                    ADD https://example.com/x.tgz /tmp/\n";
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(src),
@@ -3656,6 +3724,7 @@ mod tests {
             vec![(ctx.join(".dockerignore"), ignore.into_bytes())],
             || {
                 analyze(
+                    crate::test_fs(),
                     &ws,
                     Path::new("/nonexistent-docker/Dockerfile"),
                     Some("FROM node:20\nCOPY . .\n"),
@@ -3694,6 +3763,7 @@ mod tests {
         std::fs::write(dir.join("app,notes.txt"), "x\n").unwrap();
         let ws = Workspace::from_roots(&dir, Vec::<String>::new());
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &dir.join("Dockerfile"),
             None,
@@ -3747,6 +3817,7 @@ mod tests {
         .unwrap();
         let ws = Workspace::from_roots(&dir, Vec::<String>::new());
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &dir.join("a.Dockerfile"),
             None,
@@ -3799,7 +3870,7 @@ mod tests {
         );
         std::fs::write(root.join("compose.yaml"), yaml).unwrap();
         let ws = Workspace::from_roots(&root, Vec::<String>::new());
-        let tasks = compose::tasks(&ws, &root.join("compose.yaml"));
+        let tasks = compose::tasks(crate::test_fs(), &ws, &root.join("compose.yaml"));
         let service = tasks
             .iter()
             .find(|t| t.name == "app")
@@ -3841,6 +3912,7 @@ mod tests {
             let root = Path::new("/nonexistent-docker");
             let ws = Workspace::from_roots(root, Vec::<String>::new());
             let a = analyze(
+                crate::test_fs(),
                 &ws,
                 &root.join("Dockerfile"),
                 Some(&src),
@@ -3869,9 +3941,16 @@ mod tests {
                    ${SRC:-apps/web/src} /out\n";
         let df = dockerfile::parse(src);
         let dockerfile = root.join("apps/web/Dockerfile");
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        assert_eq!(infer_context(crate::test_fs(), &ws, &dockerfile, &df), root);
         std::fs::write(&dockerfile, src).unwrap();
-        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        let a = analyze(
+            crate::test_fs(),
+            &ws,
+            &dockerfile,
+            None,
+            None,
+            &BuildVars::new(),
+        );
         assert_eq!(a.context, root);
         // Numeric `COPY --from` still names the earlier stage.
         assert!(a.stages[1].deps.contains(&0), "{:?}", a.stages[1].deps);
@@ -3908,7 +3987,7 @@ mod tests {
         let df = dockerfile::parse(&src);
         let dockerfile = root.join("apps/web/Dockerfile");
         assert!(local_sources_scanned(&df).1);
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        assert_eq!(infer_context(crate::test_fs(), &ws, &dockerfile, &df), root);
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -3933,9 +4012,16 @@ mod tests {
         let df = dockerfile::parse(&src);
         let dockerfile = root.join("apps/web/Dockerfile");
         assert!(local_sources_scanned(&df).1);
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        assert_eq!(infer_context(crate::test_fs(), &ws, &dockerfile, &df), root);
         std::fs::write(&dockerfile, &src).unwrap();
-        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        let a = analyze(
+            crate::test_fs(),
+            &ws,
+            &dockerfile,
+            None,
+            None,
+            &BuildVars::new(),
+        );
         assert_eq!(a.context, root);
         std::fs::remove_dir_all(&root).ok();
     }
@@ -3966,6 +4052,7 @@ mod tests {
             let df = dockerfile::parse(src);
             assert!(local_sources_scanned(&df).1, "{src}");
             let a = analyze(
+                crate::test_fs(),
                 &ws,
                 Path::new("/nonexistent-docker/Dockerfile"),
                 Some(src),
@@ -4014,6 +4101,7 @@ mod tests {
         let df = dockerfile::parse(&src);
         assert!(local_sources_scanned(&df).1);
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(&src),
@@ -4060,6 +4148,7 @@ mod tests {
             let root = Path::new("/nonexistent-docker");
             let ws = Workspace::from_roots(root, Vec::<String>::new());
             let a = analyze(
+                crate::test_fs(),
                 &ws,
                 &root.join("Dockerfile"),
                 Some(&src),
@@ -4090,6 +4179,7 @@ mod tests {
             let df = dockerfile::parse(src);
             assert_eq!(local_sources(&df), vec!["src/file".to_string()], "{src}");
             let a = analyze(
+                crate::test_fs(),
                 &ws,
                 Path::new("/nonexistent-docker/Dockerfile"),
                 Some(src),
@@ -4117,6 +4207,7 @@ mod tests {
         let df = dockerfile::parse(src);
         assert_eq!(local_sources(&df), vec!["file".to_string()]);
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(src),
@@ -4154,7 +4245,7 @@ mod tests {
         );
         std::fs::write(root.join("compose.yaml"), yaml).unwrap();
         let ws = Workspace::from_roots(&root, Vec::<String>::new());
-        let tasks = compose::tasks(&ws, &root.join("compose.yaml"));
+        let tasks = compose::tasks(crate::test_fs(), &ws, &root.join("compose.yaml"));
         let service = tasks
             .iter()
             .find(|t| t.name == "app")
@@ -4196,6 +4287,7 @@ mod tests {
             "FROM alpine\nARG SEED={seed}\n{env}COPY . /repo\nWORKDIR /repo\nRUN pnpm run $TASK\n"
         );
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -4247,6 +4339,7 @@ mod tests {
              pnpm run $TASK\n"
         );
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -4298,6 +4391,7 @@ mod tests {
              pnpm run $TASK\n"
         );
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -4351,6 +4445,7 @@ mod tests {
                  run $TASK\n"
             );
             let a = analyze(
+                crate::test_fs(),
                 &ws,
                 &root.join("Dockerfile"),
                 Some(&src),
@@ -4402,6 +4497,7 @@ mod tests {
             "FROM alpine\nARG SEED={seed}\n{env}COPY . /repo\nWORKDIR /repo\nRUN pnpm run $TASK\n"
         );
         let a = analyze(
+            crate::test_fs(),
             &ws,
             &root.join("Dockerfile"),
             Some(&src),
@@ -4436,6 +4532,7 @@ mod tests {
         let df = dockerfile::parse(src);
         assert_eq!(local_sources(&df), vec!["a\\b".to_string()]);
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(src),
@@ -4472,9 +4569,16 @@ mod tests {
         let df = dockerfile::parse(src);
         let dockerfile = root.join("apps/web/Dockerfile");
         assert!(local_sources_scanned(&df).1);
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        assert_eq!(infer_context(crate::test_fs(), &ws, &dockerfile, &df), root);
         std::fs::write(&dockerfile, src).unwrap();
-        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        let a = analyze(
+            crate::test_fs(),
+            &ws,
+            &dockerfile,
+            None,
+            None,
+            &BuildVars::new(),
+        );
         assert_eq!(a.context, root);
         // The earlier named stage carries a local COPY source and must keep
         // conservative dependency coverage too.
@@ -4528,9 +4632,16 @@ mod tests {
         let df = dockerfile::parse(&src);
         let dockerfile = root.join("apps/web/Dockerfile");
         assert!(local_sources_scanned(&df).1);
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        assert_eq!(infer_context(crate::test_fs(), &ws, &dockerfile, &df), root);
         std::fs::write(&dockerfile, &src).unwrap();
-        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        let a = analyze(
+            crate::test_fs(),
+            &ws,
+            &dockerfile,
+            None,
+            None,
+            &BuildVars::new(),
+        );
         assert_eq!(a.context, root);
         let spec = &a.stages[0].spec;
         assert!(!spec.uncertainties.is_empty(), "{:?}", spec.memberships);
@@ -4566,9 +4677,16 @@ mod tests {
         let df = dockerfile::parse(&src);
         let dockerfile = root.join("apps/web/Dockerfile");
         assert!(local_sources_scanned(&df).1);
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        assert_eq!(infer_context(crate::test_fs(), &ws, &dockerfile, &df), root);
         std::fs::write(&dockerfile, &src).unwrap();
-        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        let a = analyze(
+            crate::test_fs(),
+            &ws,
+            &dockerfile,
+            None,
+            None,
+            &BuildVars::new(),
+        );
         assert_eq!(a.context, root);
         let spec = &a.stages[0].spec;
         assert!(!spec.uncertainties.is_empty(), "{:?}", spec.memberships);
@@ -4598,9 +4716,16 @@ mod tests {
         let df = dockerfile::parse(src);
         let dockerfile = root.join("apps/web/Dockerfile");
         assert!(local_sources_scanned(&df).1);
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        assert_eq!(infer_context(crate::test_fs(), &ws, &dockerfile, &df), root);
         std::fs::write(&dockerfile, src).unwrap();
-        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        let a = analyze(
+            crate::test_fs(),
+            &ws,
+            &dockerfile,
+            None,
+            None,
+            &BuildVars::new(),
+        );
         assert_eq!(a.context, root);
         assert!(
             !a.stages[1].spec.uncertainties.is_empty(),
@@ -4640,9 +4765,19 @@ mod tests {
         let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
         let df = dockerfile::parse(&src);
         let dockerfile = root.join("apps/web/Dockerfile");
-        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        assert_eq!(
+            infer_context(crate::test_fs(), &ws, &dockerfile, &df),
+            root.join("apps/web")
+        );
         std::fs::write(&dockerfile, &src).unwrap();
-        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        let a = analyze(
+            crate::test_fs(),
+            &ws,
+            &dockerfile,
+            None,
+            None,
+            &BuildVars::new(),
+        );
         assert_eq!(a.context, root.join("apps/web"));
         let last = &a.stages.last().unwrap().spec;
         assert!(last.uncertainties.is_empty(), "{:?}", last.uncertainties);
@@ -4663,6 +4798,7 @@ mod tests {
         let df = dockerfile::parse(src);
         assert_eq!(local_sources(&df), vec!["$B".to_string()]);
         let a = analyze(
+            crate::test_fs(),
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
             Some(src),
@@ -4707,7 +4843,7 @@ mod tests {
         );
         std::fs::write(root.join("compose.yaml"), yaml).unwrap();
         let ws = Workspace::from_roots(&root, Vec::<String>::new());
-        let tasks = compose::tasks(&ws, &root.join("compose.yaml"));
+        let tasks = compose::tasks(crate::test_fs(), &ws, &root.join("compose.yaml"));
         let service = tasks
             .iter()
             .find(|t| t.name == "app")

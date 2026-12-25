@@ -49,7 +49,7 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
 
 /// Adds a framework adapter's inputs to `out`; returns false if it had
 /// uncertainties.
-pub fn add_framework_inputs(fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
+pub fn add_framework_inputs(fs: &Fsx, fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
     let mut complete = true;
     if let Some(c) = &fi.config_file {
         add_code_config(c, out);
@@ -106,7 +106,7 @@ pub fn add_framework_inputs(fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
                 FwTarget::Path(p) => out.entry(p.clone(), EntryLang::of(p)),
                 FwTarget::Module { request, from_dir } => {
                     if turborepo_trace_frameworks::common::is_path_request(request) {
-                        out.entry(resolve_js_file(from_dir, request), EntryLang::Js);
+                        out.entry(resolve_js_file(fs, from_dir, request), EntryLang::Js);
                     } else {
                         out.tool("npm", package_name(request));
                     }
@@ -130,7 +130,7 @@ pub fn add_framework_inputs(fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
         {
             for t in &p.discovery.include {
                 if let turborepo_trace_frameworks::TestPattern::Glob(g) = t {
-                    add_glob(base, g, &format!("{} test files", fi.framework), out);
+                    add_glob(fs, base, g, &format!("{} test files", fi.framework), out);
                 }
             }
             for u in &p.uncertainties {
@@ -235,14 +235,13 @@ impl Recognizer for Jest {
                 return Recognition::Partial;
             }
             Some(c) => Some(cmd.path(c)),
-            None => {
-                up_to_package(cmd, cx).find_map(turborepo_trace_frameworks::jest::config_in_dir)
-            }
+            None => up_to_package(cmd, cx)
+                .find_map(|d| turborepo_trace_frameworks::jest::config_in_dir(cx.fs, d)),
         };
         match config {
             Some(c) => {
-                let fi = turborepo_trace_frameworks::jest::Jest.load(&c, &Fsx);
-                if add_framework_inputs(&fi, out) {
+                let fi = turborepo_trace_frameworks::jest::Jest.load(&c, cx.fs);
+                if add_framework_inputs(cx.fs, &fi, out) {
                     Recognition::Full
                 } else {
                     Recognition::Partial
@@ -263,7 +262,7 @@ impl Recognizer for Jest {
                 for n in turborepo_trace_frameworks::jest::Jest.config_file_names() {
                     out.input(root.join(n));
                 }
-                if let Some(b) = find_up(&root, "babel.config.js", Some(cx.repo_root)) {
+                if let Some(b) = find_up(cx.fs, &root, "babel.config.js", Some(cx.repo_root)) {
                     add_code_config(&b, out);
                 }
                 Recognition::Full
@@ -300,7 +299,7 @@ impl Recognizer for Vitest {
     fn programs(&self) -> &'static [&'static str] {
         &["vitest"]
     }
-    fn recognize(&self, cmd: &Command, _cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
+    fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("npm", "vitest");
         let args = Args::new(
             cmd,
@@ -333,15 +332,15 @@ impl Recognizer for Vitest {
             .unwrap_or_else(|| cmd.cwd.clone());
         let config = match opt(&args, &["-c", "--config"]) {
             Some(c) => Some(cmd.path(c)),
-            None => find_config(&root, VITEST_CONFIGS),
+            None => find_config(cx.fs, &root, VITEST_CONFIGS),
         };
         for n in VITEST_CONFIGS {
             out.input(root.join(n));
         }
         match config {
             Some(c) => {
-                let fi = turborepo_trace_frameworks::vitest::Vitest.load(&c, &Fsx);
-                let complete = add_framework_inputs(&fi, out);
+                let fi = turborepo_trace_frameworks::vitest::Vitest.load(&c, cx.fs);
+                let complete = add_framework_inputs(cx.fs, &fi, out);
                 if let Some(d) = opt(&args, &["--dir"]) {
                     out.test_run("vitest", cmd.path(d));
                     out.membership(cmd.path(d), "**", "vitest --dir");
@@ -431,15 +430,16 @@ impl Recognizer for Pytest {
         let config = match opt(&args, &["-c", "--config-file"]) {
             Some(c) => Some(cmd.path(c)),
             None => turborepo_trace_frameworks::pytest_config_for(
+                cx.fs,
                 &cmd.cwd.join("__turbotrace_probe__.py"),
             ),
         };
         // Without the pytest adapter (feature `python`), what the run reads is unknown.
         let mut complete = turborepo_trace_frameworks::PYTHON;
         if let Some(c) = &config
-            && let Some(fi) = turborepo_trace_frameworks::pytest_inputs(c)
+            && let Some(fi) = turborepo_trace_frameworks::pytest_inputs(cx.fs, c)
         {
-            complete = add_framework_inputs(&fi, out);
+            complete = add_framework_inputs(cx.fs, &fi, out);
         }
         for p in [
             "pytest.ini",
@@ -460,11 +460,11 @@ impl Recognizer for Pytest {
             let (stat, _) = crate::glob::split_static_prefix(path_part);
             out.test_run("pytest", cmd.path(stat.trim_end_matches('/')));
             if crate::glob::is_glob(path_part) {
-                add_glob(&cmd.cwd, path_part, "pytest paths", out);
+                add_glob(cx.fs, &cmd.cwd, path_part, "pytest paths", out);
                 continue;
             }
             let abs = cmd.path(path_part);
-            if fsx::is_dir(&abs) {
+            if cx.fs.is_dir(&abs) {
                 out.membership(abs, "**/*.py", "pytest paths");
             } else {
                 out.entry(abs, EntryLang::Python);
@@ -531,13 +531,13 @@ impl Recognizer for Playwright {
         }
         let config = match opt(&args, &["-c", "--config"]) {
             Some(c) => Some(cmd.path(c)),
-            None => find_config(&cmd.cwd, PLAYWRIGHT_CONFIGS),
+            None => find_config(cx.fs, &cmd.cwd, PLAYWRIGHT_CONFIGS),
         };
         let mut complete = true;
         match &config {
             Some(c) => {
-                let fi = turborepo_trace_frameworks::playwright::Playwright.load(c, &Fsx);
-                complete = add_framework_inputs(&fi, out);
+                let fi = turborepo_trace_frameworks::playwright::Playwright.load(c, cx.fs);
+                complete = add_framework_inputs(cx.fs, &fi, out);
             }
             None => {
                 out.test_run("playwright", cmd.cwd.clone());
@@ -692,7 +692,7 @@ impl Recognizer for GoTest {
     fn programs(&self) -> &'static [&'static str] {
         &["go", "gotestsum"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         go_launch(cmd).is_some()
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
@@ -707,7 +707,7 @@ impl Recognizer for GoTest {
                 return Recognition::Partial;
             }
         };
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let words: Vec<&str> = cmd.args().skip(1).collect();
         let stop = words
             .iter()
@@ -830,7 +830,7 @@ impl Recognizer for Cargo {
     fn programs(&self) -> &'static [&'static str] {
         &["cargo"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         cmd.program_name() == Some("cargo")
             && matches!(
                 cmd.args()
@@ -894,7 +894,7 @@ impl Recognizer for Cargo {
         .collect_all();
         let manifest = match opt(&args, &["--manifest-path"]) {
             Some(m) => Some(cmd.path(m)),
-            None => find_up(&cmd.cwd, "Cargo.toml", Some(cx.repo_root)),
+            None => find_up(cx.fs, &cmd.cwd, "Cargo.toml", Some(cx.repo_root)),
         };
         let Some(manifest) = manifest else {
             out.uncertain(
@@ -905,7 +905,7 @@ impl Recognizer for Cargo {
             return Recognition::Partial;
         };
         let crate_dir = manifest.parent().unwrap_or(&cmd.cwd).to_path_buf();
-        let root = crate::sources::cargo_alias::workspace_root(&crate_dir, cx.repo_root)
+        let root = crate::sources::cargo_alias::workspace_root(cx.fs, &crate_dir, cx.repo_root)
             .unwrap_or_else(|| crate_dir.clone());
         let sub = positionals(&args).first().copied().unwrap_or("");
         if matches!(
@@ -968,7 +968,9 @@ impl Recognizer for Cargo {
                 let packages = opts(&args, &["-p", "--package"]);
                 let own = packages.len() == 1
                     && !flag(&args, &["--workspace", "--all"])
-                    && fsx::read_to_string(&manifest)
+                    && cx
+                        .fs
+                        .read_to_string(&manifest)
                         .ok()
                         .and_then(|s| s.parse::<toml::Table>().ok())
                         .and_then(|t| Some(t.get("package")?.get("name")?.as_str()? == packages[0]))
@@ -1085,13 +1087,13 @@ impl Recognizer for GenericTest {
         };
         for c in configs {
             let p = cmd.cwd.join(c);
-            if fsx::is_file(&p) {
+            if cx.fs.is_file(&p) {
                 add_code_config(&p, out);
             }
         }
         if let Some(c) = opt(&args, &["--config", "-c", "--config-dir"]) {
             let p = cmd.path(c);
-            if fsx::is_dir(&p) {
+            if cx.fs.is_dir(&p) {
                 out.membership(p, "**", format!("{prog} config dir"));
             } else {
                 add_code_config(&p, out);
@@ -1099,7 +1101,7 @@ impl Recognizer for GenericTest {
         }
         for r in crate::recognizers::util::opts(&args, &["-r", "--require", "--file"]) {
             if r.starts_with('.') || r.starts_with('/') {
-                out.entry(resolve_js_file(&cmd.cwd, r), EntryLang::Js);
+                out.entry(resolve_js_file(cx.fs, &cmd.cwd, r), EntryLang::Js);
             } else {
                 out.tool("npm", package_name(r));
             }
@@ -1141,10 +1143,10 @@ impl Recognizer for GenericTest {
         }
         for p in pos {
             if crate::glob::is_glob(p) {
-                add_glob(&cmd.cwd, p, &format!("{prog} test files"), out);
+                add_glob(cx.fs, &cmd.cwd, p, &format!("{prog} test files"), out);
             } else {
                 let abs = cmd.path(p);
-                if fsx::is_dir(&abs) {
+                if cx.fs.is_dir(&abs) {
                     out.membership(abs, "**", format!("{prog} test files"));
                 } else {
                     out.entry(abs.clone(), EntryLang::of(&abs));
@@ -1298,7 +1300,7 @@ mod tests {
             ..FrameworkInputs::default()
         };
         let mut spec = TaskSpec::default();
-        add_framework_inputs(&fi, &mut spec);
+        add_framework_inputs(crate::test_fs(), &fi, &mut spec);
         let omitted = PathBuf::from("/repo/proj-256");
         assert!(
             spec.runs.iter().any(|r| matches!(

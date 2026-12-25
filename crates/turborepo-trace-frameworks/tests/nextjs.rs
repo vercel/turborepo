@@ -31,6 +31,10 @@ use turborepo_trace_frameworks::{
 };
 use turborepo_trace_graph::{ChangeKind, ChangeSet, EdgeSpec, MemGraph, RefKind, Verdict};
 
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../turborepo-trace-testkit/fixtures/frameworks")
@@ -54,7 +58,7 @@ fn snap(name: &str, v: serde_json::Value, root: &Path) {
 /// relative to the importer (enough for these fixtures).
 fn graph(root: &Path) -> MemGraph {
     let mut files = Vec::new();
-    turborepo_trace_core::fsx::walk_files(root, &mut |p| {
+    new_fs().walk_files(root, &mut |p| {
         let e = p.extension().and_then(|e| e.to_str()).unwrap_or("");
         if matches!(e, "ts" | "tsx" | "js" | "mjs" | "css" | "json") {
             files.push(p.to_path_buf());
@@ -73,10 +77,11 @@ fn graph(root: &Path) -> MemGraph {
         if f.extension().is_some_and(|e| e == "css" || e == "json") {
             continue;
         }
-        let js = JsFile::read(f).unwrap();
+        let js = JsFile::read(&new_fs(), f).unwrap();
         for imp in &js.imports {
             let to = turborepo_trace_frameworks::ModuleResolver::resolve(
                 &r,
+                &new_fs(),
                 &imp.module,
                 f.parent().unwrap(),
             );
@@ -96,7 +101,7 @@ fn graph(root: &Path) -> MemGraph {
 #[test]
 fn route_table() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = NextApp::load(&new_fs(), &root);
     let routes: Vec<_> = app
         .table
         .routes
@@ -132,7 +137,7 @@ fn route_table() {
 #[test]
 fn segment_closures() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = NextApp::load(&new_fs(), &root);
     let mut out = serde_json::Map::new();
     for id in [
         "page:app/[team]/settings/page.tsx",
@@ -172,7 +177,7 @@ fn segment_closures() {
 #[test]
 fn next_config() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = NextApp::load(&new_fs(), &root);
     let mut c = serde_json::to_value(&app.config).unwrap();
     c.as_object_mut().unwrap().remove("files");
     c.as_object_mut().unwrap().remove("code_files");
@@ -188,7 +193,7 @@ fn next_config() {
             .any(|f| f.ends_with("redirects.mjs"))
     );
 
-    let pages = NextApp::load(&fixture("next-pages"));
+    let pages = NextApp::load(&new_fs(), &fixture("next-pages"));
     assert_eq!(pages.config.base_path.as_deref(), Some("/shop"));
     assert_eq!(pages.config.i18n.as_ref().unwrap().locales, ["en", "de"]);
     // An env-dependent redirect list: kept, marked conditional.
@@ -213,7 +218,7 @@ fn match_table(app: &NextApp, urls: &[&str]) -> serde_json::Value {
 #[test]
 fn matcher() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = NextApp::load(&new_fs(), &root);
     let v = match_table(
         &app,
         &[
@@ -271,7 +276,7 @@ fn matcher() {
     )));
 
     let proot = fixture("next-pages");
-    let pages = NextApp::load(&proot);
+    let pages = NextApp::load(&new_fs(), &proot);
     let v = match_table(
         &pages,
         &[
@@ -290,7 +295,7 @@ fn matcher() {
 #[test]
 fn framework_inputs() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = NextApp::load(&new_fs(), &root);
     let mut v = serde_json::to_value(app.framework_inputs()).unwrap();
     // Probes depend on what is absent; keep the snapshot readable.
     let probes = v["projects"][0]["global"]["probes"]
@@ -328,7 +333,7 @@ fn framework_inputs() {
 #[test]
 fn fetch_sites() {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = NextApp::load(&new_fs(), &root);
     let files: Vec<PathBuf> = [
         "components/members.tsx",
         "components/nav.tsx",
@@ -338,7 +343,12 @@ fn fetch_sites() {
     .iter()
     .map(|f| root.join(f))
     .collect();
-    let sites = select::scan_sites(&files, &default_url_apis(), &SimpleResolver::default());
+    let sites = select::scan_sites(
+        &new_fs(),
+        &files,
+        &default_url_apis(),
+        &SimpleResolver::default(),
+    );
     let resolved = select::resolve_sites(&app, &sites, &RequestContext::default());
     let rows: Vec<_> = resolved
         .iter()
@@ -377,10 +387,11 @@ fn fetch_sites() {
 }
 
 fn specs(root: &Path) -> Vec<SpecVisits> {
-    let (inputs, _) = playwright::load_config(&root.join("playwright.config.ts"));
+    let (inputs, _) = playwright::load_config(&new_fs(), &root.join("playwright.config.ts"));
     let resolver = SimpleResolver::default();
-    let files = Files::new(&resolver);
-    playwright::discover_specs(&inputs)
+    let h = new_fs();
+    let files = Files::new(&resolver, &h);
+    playwright::discover_specs(&new_fs(), &inputs)
         .iter()
         .map(|s| extract_visits(s, &files, &ExtractOptions::default()))
         .collect()
@@ -391,13 +402,13 @@ fn playwright_config_and_visits() {
     let root = fixture("next-app");
     let pw: &dyn Framework = framework("playwright").unwrap();
     assert_eq!(
-        pw.config_for(&root.join("e2e/home.spec.ts"), &Fsx),
+        pw.config_for(&root.join("e2e/home.spec.ts"), &new_fs()),
         Some(root.join("playwright.config.ts"))
     );
-    let (inputs, base) = playwright::load_config(&root.join("playwright.config.ts"));
+    let (inputs, base) = playwright::load_config(&new_fs(), &root.join("playwright.config.ts"));
     assert_eq!(inputs.projects.len(), 2);
     assert_eq!(base.0[0].1.as_deref(), Some("http://localhost:3000"));
-    let found: Vec<String> = playwright::discover_specs(&inputs)
+    let found: Vec<String> = playwright::discover_specs(&new_fs(), &inputs)
         .iter()
         .map(|p| {
             p.strip_prefix(&root)
@@ -413,7 +424,7 @@ fn playwright_config_and_visits() {
         &root.join("e2e/home.spec.ts"),
         b"",
         &SimpleResolver::default(),
-        &Fsx,
+        &new_fs(),
     );
     assert_eq!(
         ti.memberships[0].dir,
@@ -473,18 +484,23 @@ struct Setup {
 
 fn setup() -> Setup {
     let root = fixture("next-app");
-    let app = NextApp::load(&root);
+    let app = NextApp::load(&new_fs(), &root);
     let g = graph(&root);
     let specs = specs(&root);
     let mut files = Vec::new();
-    turborepo_trace_core::fsx::walk_files(&root, &mut |p| {
+    new_fs().walk_files(&root, &mut |p| {
         if p.extension().is_some_and(|e| e == "ts" || e == "tsx")
             && !p.to_string_lossy().contains("/e2e/")
         {
             files.push(p.to_path_buf());
         }
     });
-    let raw = select::scan_sites(&files, &default_url_apis(), &SimpleResolver::default());
+    let raw = select::scan_sites(
+        &new_fs(),
+        &files,
+        &default_url_apis(),
+        &SimpleResolver::default(),
+    );
     let sites = select::resolve_sites(&app, &raw, &RequestContext::default());
     let same = SameTokens(root.clone());
     Setup {

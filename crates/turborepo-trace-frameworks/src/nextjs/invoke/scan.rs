@@ -1431,8 +1431,9 @@ impl<'a, 'r> Engine<'a, 'r> {
             // The framework calls a route's entry functions (a page with its props, a
             // handler with the request, a server action with its arguments): no call binds
             // their parameters, so the site stays here, unknown from the request.
-            let owner =
-                owner.filter(|&func| !crate::nextjs::source::request_entry(&f, func as usize));
+            let owner = owner.filter(|&func| {
+                !crate::nextjs::source::request_entry(self.files.fs, &f, func as usize)
+            });
             if let Some(func) = owner {
                 // Would binding the parameters help? Probe with a literal path.
                 let probe: Vec<Tpl> = tpls

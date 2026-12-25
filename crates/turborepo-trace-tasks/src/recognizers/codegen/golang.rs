@@ -36,7 +36,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use super::{
     config::{self, add_spec, as_str, entries, get, get_path, str_list, unknown},
@@ -243,7 +243,7 @@ impl Recognizer for GoGenerate {
     fn programs(&self) -> &'static [&'static str] {
         &["go"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         cmd.program_name() == Some("go") && cmd.args().next() == Some("generate")
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
@@ -258,7 +258,7 @@ impl Recognizer for GoGenerate {
             return finish(out, before);
         };
         out.tool("system", "go");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let args = Args::new(
             cmd,
             1,
@@ -288,7 +288,7 @@ impl Recognizer for GoGenerate {
             {
                 (fsx::join(&base, p), false, "*.go")
             } else {
-                match local_package_dir(&base, cx.repo_root, p) {
+                match local_package_dir(cx.fs, &base, cx.repo_root, p) {
                     Some(d) => (d, false, "*.go"),
                     None => {
                         unknown(
@@ -301,7 +301,7 @@ impl Recognizer for GoGenerate {
                     }
                 }
             };
-            let Some(hold) = PackageHold::enter(&dir) else {
+            let Some(hold) = PackageHold::enter(cx.fs, &dir) else {
                 unknown(
                     out,
                     &dir,
@@ -317,7 +317,7 @@ impl Recognizer for GoGenerate {
                 "go generate package"
             };
             out.membership(dir.clone(), pattern, reason);
-            if walk_go_files(&dir, recursive, &mut files) {
+            if walk_go_files(cx.fs, &dir, recursive, &mut files) {
                 unknown(
                     out,
                     &dir,
@@ -328,7 +328,7 @@ impl Recognizer for GoGenerate {
         }
         let mut expanded = 0usize;
         for f in files {
-            let Ok(src) = fsx::read(&f) else { continue };
+            let Ok(src) = cx.fs.read(&f) else { continue };
             let scan = scan_directives(&src);
             if scan.truncated {
                 unknown(
@@ -354,7 +354,7 @@ impl Recognizer for GoGenerate {
                     break;
                 }
                 expanded += d.command.len();
-                let Some(_directive) = DirectiveHold::enter(&f, d.line) else {
+                let Some(_directive) = DirectiveHold::enter(cx.fs, &f, d.line) else {
                     unknown(
                         out,
                         &dir,
@@ -374,7 +374,10 @@ impl Recognizer for GoGenerate {
                 }
                 let mut env = cx.env.clone();
                 env.extend(directive_env(&f, d.line, &src));
-                let parsed = crate::shell::parse(&d.command, &dir, &env);
+                let mut parsed = crate::shell::parse(&d.command, &dir, &env);
+                for c in &mut parsed.commands {
+                    c.repo_root = Some(cx.repo_root.to_path_buf());
+                }
                 if parsed.expansion_budget_exhausted {
                     out.membership(
                         cx.repo_root.to_path_buf(),
@@ -417,8 +420,8 @@ thread_local! {
     static GENERATE_ACTIVE: RefCell<GenerateActive> = RefCell::new(GenerateActive::new());
 }
 
-fn path_key(p: &Path) -> PathBuf {
-    fsx::realpath(p).unwrap_or_else(|| fsx::normalize(p))
+fn path_key(fs: &Fsx, p: &Path) -> PathBuf {
+    fs.realpath(p).unwrap_or_else(|| fsx::normalize(p))
 }
 
 struct NestGuard;
@@ -457,8 +460,8 @@ impl Drop for NestGuard {
 struct PackageHold(PathBuf);
 
 impl PackageHold {
-    fn enter(dir: &Path) -> Option<Self> {
-        let id = path_key(dir);
+    fn enter(fs: &Fsx, dir: &Path) -> Option<Self> {
+        let id = path_key(fs, dir);
         let inserted = GENERATE_ACTIVE.with(|g| g.borrow_mut().packages.insert(id.clone()));
         inserted.then_some(Self(id))
     }
@@ -475,8 +478,8 @@ impl Drop for PackageHold {
 struct DirectiveHold((PathBuf, u32));
 
 impl DirectiveHold {
-    fn enter(file: &Path, line: u32) -> Option<Self> {
-        let id = (path_key(file), line);
+    fn enter(fs: &Fsx, file: &Path, line: u32) -> Option<Self> {
+        let id = (path_key(fs, file), line);
         let inserted = GENERATE_ACTIVE.with(|g| g.borrow_mut().directives.insert(id.clone()));
         inserted.then_some(Self(id))
     }
@@ -503,20 +506,20 @@ fn take_generate_call() -> bool {
 
 /// Whether a directory entry is part of a Go package walk. Directory symlinks
 /// are not entered: `go` does not follow them.
-pub(crate) fn descend_go_dir(path: &Path, name: &str) -> bool {
-    !skip_go_dir(name) && !fsx::is_link(path)
+pub(crate) fn descend_go_dir(fs: &Fsx, path: &Path, name: &str) -> bool {
+    !skip_go_dir(name) && !fs.is_link(path)
 }
 
 /// `.go` files in `dir` (and below with `recursive`, Go's `./...` rules).
 /// Directory symlinks are not entered. `true` when the walk stopped early; the
 /// caller keeps the package membership.
-pub fn walk_go_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> bool {
+pub fn walk_go_files(fs: &Fsx, dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> bool {
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
     let mut seen = HashSet::new();
     let mut listed = 0usize;
     let mut truncated = false;
     while let Some((d, depth)) = stack.pop() {
-        let id = path_key(&d);
+        let id = path_key(fs, &d);
         if !seen.insert(id) {
             continue;
         }
@@ -525,14 +528,14 @@ pub fn walk_go_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> boo
             truncated = true;
             break;
         }
-        let Some(entries) = fsx::read_dir(&d) else {
+        let Some(entries) = fs.read_dir(&d) else {
             continue;
         };
         let mut subdirs = Vec::new();
         for (p, is_dir) in entries {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if is_dir {
-                if !recursive || !descend_go_dir(&p, name) {
+                if !recursive || !descend_go_dir(fs, &p, name) {
                     continue;
                 }
                 if depth >= 32 {
@@ -546,7 +549,7 @@ pub fn walk_go_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> boo
         }
         for s in subdirs {
             // A nested module is not part of `./...`.
-            if !fsx::is_file(&s.join("go.mod")) {
+            if !fs.is_file(&s.join("go.mod")) {
                 stack.push((s, depth + 1));
             }
         }
@@ -557,12 +560,12 @@ pub fn walk_go_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> boo
 
 /// The module directory of an import path inside the current module (`go.mod`
 /// above `cwd`).
-pub fn local_package_dir(cwd: &Path, repo_root: &Path, path: &str) -> Option<PathBuf> {
+pub fn local_package_dir(fs: &Fsx, cwd: &Path, repo_root: &Path, path: &str) -> Option<PathBuf> {
     if path == "." || path.starts_with("./") || path.starts_with("../") {
         return Some(fsx::join(cwd, path));
     }
-    let gomod = find_up(cwd, "go.mod", Some(repo_root))?;
-    let text = fsx::read_to_string(&gomod).ok()?;
+    let gomod = find_up(fs, cwd, "go.mod", Some(repo_root))?;
+    let text = fs.read_to_string(&gomod).ok()?;
     let module = text.lines().find_map(|l| {
         l.trim()
             .strip_prefix("module ")
@@ -695,7 +698,7 @@ impl Recognizer for GoRunTool {
     fn programs(&self) -> &'static [&'static str] {
         &["go"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         cmd.program_name() == Some("go")
             && Self::split(cmd).is_some_and(|(p, _)| {
                 go_tool_program(&p).is_some()
@@ -709,7 +712,7 @@ impl Recognizer for GoRunTool {
             return Recognition::Partial;
         };
         out.tool("system", "go");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         if path.contains('/') {
             out.tool("go", path.split('@').next().unwrap_or(&path));
         }
@@ -720,7 +723,7 @@ impl Recognizer for GoRunTool {
         // dropped).
         let mut c = cmd.shifted(at);
         c.argv[0] = Word::lit(prog.clone());
-        match registry().find(&c) {
+        match registry().find_with(cx.fs, &c) {
             Some(r) if r.id() != self.id() => r.recognize(&c, cx, out),
             _ => {
                 out.uncertain(
@@ -806,12 +809,12 @@ impl GoRunGenerator {
         (next < words.len()).then_some((next + 1, pkgs))
     }
 
-    fn is_local(cmd: &Command, pkg: &str) -> bool {
+    fn is_local(fs: &Fsx, cmd: &Command, pkg: &str) -> bool {
         pkg.ends_with(".go")
             || pkg == "."
             || pkg.starts_with("./")
             || pkg.starts_with("../")
-            || local_package_dir(&cmd.cwd, Path::new("/"), pkg).is_some()
+            || local_package_dir(fs, &cmd.cwd, Path::new("/"), pkg).is_some()
     }
 }
 
@@ -822,9 +825,9 @@ impl Recognizer for GoRunGenerator {
     fn programs(&self) -> &'static [&'static str] {
         &["go"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, fs: &Fsx) -> bool {
         cmd.program_name() == Some("go")
-            && Self::split(cmd).is_some_and(|(_, pkgs)| Self::is_local(cmd, &pkgs[0]))
+            && Self::split(cmd).is_some_and(|(_, pkgs)| Self::is_local(fs, cmd, &pkgs[0]))
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
@@ -832,12 +835,12 @@ impl Recognizer for GoRunGenerator {
             return Recognition::Partial;
         };
         out.tool("system", "go");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         for p in &pkgs {
             if p.ends_with(".go") {
                 out.entry(cmd.path(p), EntryLang::Go);
             } else {
-                match local_package_dir(&cmd.cwd, cx.repo_root, p) {
+                match local_package_dir(cx.fs, &cmd.cwd, cx.repo_root, p) {
                     Some(d) => go_package(&d, &[], out),
                     None => out.tool("go", p.as_str()),
                 }
@@ -866,11 +869,11 @@ impl Recognizer for GoRunGenerator {
                     continue;
                 }
                 if let Some(v) = inline {
-                    gen_arg_input(cmd, v, out);
+                    gen_arg_input(cx.fs, cmd, v, out);
                 }
                 continue;
             }
-            gen_arg_input(cmd, w, out);
+            gen_arg_input(cx.fs, cmd, w, out);
         }
         finish(out, before)
     }
@@ -878,16 +881,16 @@ impl Recognizer for GoRunGenerator {
 
 /// A generator argument that names an existing file: an input (specs with their
 /// `$ref`s).
-fn gen_arg_input(cmd: &Command, v: &str, out: &mut TaskSpec) {
+fn gen_arg_input(fs: &Fsx, cmd: &Command, v: &str, out: &mut TaskSpec) {
     let p = cmd.path(v);
-    if v.is_empty() || !fsx::is_file(&p) {
+    if v.is_empty() || !fs.is_file(&p) {
         return;
     }
     if matches!(
         p.extension().and_then(|e| e.to_str()),
         Some("json" | "yaml" | "yml" | "graphql" | "graphqls")
     ) {
-        add_spec(&cmd.cwd, v, &cmd.cwd, out);
+        add_spec(fs, &cmd.cwd, v, &cmd.cwd, out);
     } else {
         out.input(p);
     }
@@ -906,7 +909,7 @@ impl Recognizer for GoJsonschema {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
         out.tool("go", "github.com/omissis/go-jsonschema");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let args = Args::new(
             cmd,
             0,
@@ -937,7 +940,7 @@ impl Recognizer for GoJsonschema {
             );
         }
         for p in pos {
-            add_spec(&cmd.cwd, p, &cmd.cwd, out);
+            add_spec(cx.fs, &cmd.cwd, p, &cmd.cwd, out);
         }
         for o in crate::recognizers::util::opts(&args, &["--schema-output"]) {
             // `--schema-output=<schema id>=<file>`
@@ -981,7 +984,7 @@ impl Recognizer for Stringer {
             ("golang.org/x/tools/cmd/stringer", "_string.go")
         };
         out.tool("go", tool);
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let args = Args::new(
             cmd,
             0,
@@ -1036,7 +1039,7 @@ impl Recognizer for Mockgen {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
         out.tool("go", "go.uber.org/mock/mockgen");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let args = Args::new(
             cmd,
             0,
@@ -1066,7 +1069,7 @@ impl Recognizer for Mockgen {
         } else {
             let pos = positionals(&args);
             match pos.first() {
-                Some(pkg) => match local_package_dir(&cmd.cwd, cx.repo_root, pkg) {
+                Some(pkg) => match local_package_dir(cx.fs, &cmd.cwd, cx.repo_root, pkg) {
                     Some(d) => {
                         if let Some(dst) = &dest {
                             exclude.extend(rel_in(&d, dst));
@@ -1120,7 +1123,7 @@ impl Recognizer for OapiCodegen {
             "go",
             "github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen",
         );
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let args = Args::new(
             cmd,
             0,
@@ -1145,7 +1148,7 @@ impl Recognizer for OapiCodegen {
         if let Some(c) = opt(&args, &["-config", "--config"]) {
             let p = cmd.path(c);
             let dir = config::dir_of(&p);
-            match config::load(&p, out) {
+            match config::load(cx.fs, &p, out) {
                 Some(v) => {
                     if output.is_none()
                         && let Some(o) = get(&v, "output").as_ref().and_then(as_str)
@@ -1191,7 +1194,7 @@ impl Recognizer for OapiCodegen {
         }
         match positionals(&args).first() {
             Some(spec) => {
-                add_spec(&cmd.cwd, spec, &cmd.cwd, out);
+                add_spec(cx.fs, &cmd.cwd, spec, &cmd.cwd, out);
             }
             None => unknown(
                 out,
@@ -1220,7 +1223,7 @@ impl Recognizer for Easyjson {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
         out.tool("go", "github.com/mailru/easyjson/easyjson");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let args = Args::new(
             cmd,
             0,
@@ -1239,7 +1242,7 @@ impl Recognizer for Easyjson {
         }
         for p in pos {
             let f = cmd.path(p);
-            let (dir, outp) = if fsx::is_dir(&f) || !p.ends_with(".go") {
+            let (dir, outp) = if cx.fs.is_dir(&f) || !p.ends_with(".go") {
                 let name = f
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1274,7 +1277,7 @@ impl Recognizer for Ent {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
         out.tool("go", "entgo.io/ent/cmd/ent");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let args = Args::new(
             cmd,
             0,
@@ -1309,7 +1312,7 @@ impl Recognizer for Ent {
             );
             return finish(out, before);
         };
-        let schema_dir = match local_package_dir(&cmd.cwd, cx.repo_root, schema) {
+        let schema_dir = match local_package_dir(cx.fs, &cmd.cwd, cx.repo_root, schema) {
             Some(d) => d,
             None => {
                 out.tool("go", *schema);
@@ -1323,13 +1326,13 @@ impl Recognizer for Ent {
                 .or_else(|| t.strip_prefix("file="))
                 .unwrap_or(t);
             if let Some(g) = t.strip_prefix("glob=") {
-                crate::recognizers::util::add_glob(&cmd.cwd, g, "ent templates", out);
+                crate::recognizers::util::add_glob(cx.fs, &cmd.cwd, g, "ent templates", out);
             } else {
-                crate::recognizers::util::add_path_input(cmd, t, "ent templates", out);
+                crate::recognizers::util::add_path_input(cx.fs, cmd, t, "ent templates", out);
             }
         }
         if let Some(h) = opt(&args, &["--header"])
-            && fsx::is_file(&cmd.path(h))
+            && cx.fs.is_file(&cmd.path(h))
         {
             out.input(cmd.path(h));
         }
@@ -1359,7 +1362,7 @@ impl Recognizer for Wire {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
         out.tool("go", "github.com/google/wire/cmd/wire");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let args =
             Args::new(cmd, 0, &["-output_file_prefix", "-tags", "-header_file"]).collect_all();
         let mut pos = positionals(&args);
@@ -1383,7 +1386,7 @@ impl Recognizer for Wire {
             out.input(cmd.path(h));
         }
         for p in pos {
-            let Some(d) = local_package_dir(&cmd.cwd, cx.repo_root, p) else {
+            let Some(d) = local_package_dir(cx.fs, &cmd.cwd, cx.repo_root, p) else {
                 unknown(
                     out,
                     &cmd.cwd,
@@ -1415,7 +1418,7 @@ impl Recognizer for Gqlgen {
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
         out.tool("go", "github.com/99designs/gqlgen");
-        go_module_configs(&cmd.cwd, cx.repo_root, out);
+        go_module_configs(cx.fs, &cmd.cwd, cx.repo_root, out);
         let args = Args::new(cmd, 0, &["--config", "-c"]).collect_all();
         match positionals(&args).first().copied() {
             None | Some("generate") => {}
@@ -1436,8 +1439,9 @@ impl Recognizer for Gqlgen {
                 let mut found = None;
                 let mut d = Some(cmd.cwd.as_path());
                 while let Some(x) = d {
-                    if let Some(p) =
-                        fsx::first_existing(x, &[".gqlgen.yml", "gqlgen.yml", "gqlgen.yaml"])
+                    if let Some(p) = cx
+                        .fs
+                        .first_existing(x, &[".gqlgen.yml", "gqlgen.yml", "gqlgen.yaml"])
                     {
                         found = Some(p);
                         break;
@@ -1461,7 +1465,7 @@ impl Recognizer for Gqlgen {
             return finish(out, before);
         };
         let dir = config::dir_of(&cfg);
-        let Some(v) = config::load(&cfg, out) else {
+        let Some(v) = config::load(cx.fs, &cfg, out) else {
             unknown(
                 out,
                 &dir,
@@ -1475,6 +1479,7 @@ impl Recognizer for Gqlgen {
             .unwrap_or_else(|| vec!["graph/*.graphqls".into()]);
         for s in schemas {
             config::add_location(
+                cx.fs,
                 &dir,
                 &s,
                 config::PathRole::Data,
@@ -1555,7 +1560,7 @@ impl Recognizer for Gqlgen {
         pkgs.sort();
         pkgs.dedup();
         for p in pkgs {
-            match local_package_dir(&dir, cx.repo_root, &p) {
+            match local_package_dir(cx.fs, &dir, cx.repo_root, &p) {
                 Some(d) => go_package(&d, &[], out),
                 None => out.tool("go", p),
             }
@@ -1568,7 +1573,7 @@ impl Recognizer for Gqlgen {
 mod tests {
     use std::collections::BTreeMap;
 
-    use turborepo_trace_core::{Fsx, fsx};
+    use turborepo_trace_core::Fsx;
 
     use super::*;
     use crate::{
@@ -1655,9 +1660,9 @@ mod tests {
         std::fs::write(root.join("a.go"), "package p\n").unwrap();
         std::fs::write(sub.join("b.go"), "package sub\n").unwrap();
         std::os::unix::fs::symlink(&sub, root.join("alias")).unwrap();
-        let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+        let fs = Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()));
         let mut files = Vec::new();
-        let truncated = fsx::with_fs(&fs, || walk_go_files(&root, true, &mut files));
+        let truncated = walk_go_files(&fs, &root, true, &mut files);
         assert!(!truncated);
         let rels: Vec<String> = files
             .iter()
@@ -1705,7 +1710,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &budget,
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let mut out = TaskSpec::default();
         let rec = GoGenerate.recognize(&cmd, &cx, &mut out);
@@ -1758,7 +1763,7 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &budget,
-            fs: &Fsx,
+            fs: crate::test_fs(),
         };
         let mut out = TaskSpec::default();
         OapiCodegen.recognize(&cmd, &cx, &mut out);

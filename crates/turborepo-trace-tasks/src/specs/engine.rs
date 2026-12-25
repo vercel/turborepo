@@ -279,7 +279,7 @@ impl Run<'_> {
                 let mut found = None;
                 while let Some(x) = d {
                     let names: Vec<&str> = c.names.iter().map(String::as_str).collect();
-                    found = fsx::first_existing(x, &names);
+                    found = self.cx.fs.first_existing(x, &names);
                     if found.is_some() || x == self.cx.repo_root {
                         break;
                     }
@@ -289,13 +289,13 @@ impl Run<'_> {
             }
             None => {
                 let names: Vec<&str> = c.names.iter().map(String::as_str).collect();
-                fsx::first_existing(&search_dir, &names)
+                self.cx.fs.first_existing(&search_dir, &names)
             }
         };
         let (dir, value) = match located {
             Some(p) => {
                 let dir = dir_of(&p);
-                let v = config::load(&p, out);
+                let v = config::load(self.cx.fs, &p, out);
                 if v.is_none()
                     && let Some(m) = &c.unreadable
                 {
@@ -306,9 +306,9 @@ impl Run<'_> {
             }
             None => {
                 let from_pkg = c.package_key.as_ref().and_then(|k| {
-                    let pj = find_up(cwd, "package.json", Some(self.cx.repo_root))?;
+                    let pj = find_up(self.cx.fs, cwd, "package.json", Some(self.cx.repo_root))?;
                     out.config(pj.clone());
-                    let v = crate::sources::read_json(&pj)?
+                    let v = crate::sources::read_json(self.cx.fs, &pj)?
                         .get(k)
                         .map(config::from_json)?;
                     Some((dir_of(&pj), v))
@@ -425,10 +425,10 @@ impl Run<'_> {
         }
         // `package.json` is read (and recorded) even when an earlier source wins.
         if let Some(k) = &vs.pkg
-            && let Some(pj) = find_up(&cwd, "package.json", Some(self.cx.repo_root))
+            && let Some(pj) = find_up(self.cx.fs, &cwd, "package.json", Some(self.cx.repo_root))
         {
             out.config(pj.clone());
-            if let Some(j) = crate::sources::read_json(&pj) {
+            if let Some(j) = crate::sources::read_json(self.cx.fs, &pj) {
                 let w = self.walk(&Rc::new(config::from_json(&j)), k, &dir_of(&pj), vs);
                 if items.is_empty() {
                     report(w, &mut items, out, "package.json");
@@ -440,7 +440,7 @@ impl Run<'_> {
                 Some(b) => {
                     let first = self.value(b, out).first().map(Item::path);
                     match first {
-                        Some(p) if fsx::is_dir(&p) => p,
+                        Some(p) if self.cx.fs.is_dir(&p) => p,
                         Some(p) => dir_of(&p),
                         None => cwd.clone(),
                     }
@@ -457,9 +457,11 @@ impl Run<'_> {
             match &vs.default {
                 Some(Default::One(d)) => push(d),
                 Some(Default::Candidates(cs)) => {
-                    let found = cs
-                        .iter()
-                        .position(|c| fsx::exists(&fsx::join(&base, c.trim_end_matches('/'))));
+                    let found = cs.iter().position(|c| {
+                        self.cx
+                            .fs
+                            .exists(&fsx::join(&base, c.trim_end_matches('/')))
+                    });
                     // Missing candidates before the one used are probes.
                     for c in &cs[..found.unwrap_or(cs.len())] {
                         let p = fsx::join(&base, c.trim_end_matches('/'));
@@ -726,7 +728,9 @@ impl Run<'_> {
                 };
                 let reason = r.reason.clone().unwrap_or_else(|| format!("{id} input"));
                 let glob = r.glob.as_deref().unwrap_or("**");
-                add_location(&it.base, &it.text, role, glob, &reason, ctx, out);
+                add_location(
+                    self.cx.fs, &it.base, &it.text, role, glob, &reason, ctx, out,
+                );
             }
             "membership" => {
                 let reason = r.reason.clone().unwrap_or_else(|| id.to_string());
@@ -735,7 +739,10 @@ impl Run<'_> {
             "config" => add_code_config(&path, out),
             "env" => out.env.push(it.text.clone()),
             "run" => {
-                let parsed = crate::shell::parse(&it.text, &it.base, self.cx.env);
+                let mut parsed = crate::shell::parse(&it.text, &it.base, self.cx.env);
+                for c in &mut parsed.commands {
+                    c.repo_root = Some(self.cx.repo_root.to_path_buf());
+                }
                 if parsed.expansion_budget_exhausted {
                     out.membership(
                         self.cx.repo_root.to_path_buf(),
@@ -827,7 +834,6 @@ pub fn env_refs(s: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace_core::Fsx;
 
     use super::*;
     use crate::registry::Budget;
@@ -891,7 +897,7 @@ check = [{ use = "write", read_outputs = "gen outputs" }]
                 scripts: &[],
                 depth: 0,
                 budget: &Budget::default(),
-                fs: &Fsx,
+                fs: crate::test_fs(),
             };
             let mut out = TaskSpec::default();
             let r = spec.recognize(&cmd, &cx, &mut out);

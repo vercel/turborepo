@@ -12,12 +12,15 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     registry::{Budget, Recognition, RecognizeCx, registry},
     shell,
     spec::{TaskSpec, TestRun},
 };
+
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
 
 /// Wrappers in the chain: the arguments of a 600 kB script, which is what turns
 /// a command copy per wrapper level into hundreds of megabytes.
@@ -91,7 +94,7 @@ fn recognize(script: &str) -> (Recognition, TaskSpec) {
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
-        fs: &Fsx,
+        fs: test_fs(),
     };
     let mut out = TaskSpec::default();
     let rep = registry().recognize(&cmd, &cx, &mut out);

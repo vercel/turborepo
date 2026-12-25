@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use turborepo_trace_core::{DirCache, fsx::with_fs};
+use turborepo_trace_core::{DirCache, Fsx};
 use turborepo_trace_tasks::sources::Workspace;
 
 fn discover(root: &std::path::Path) -> Workspace {
     let fs = Arc::new(DirCache::new());
-    with_fs(&fs, || Workspace::discover(root))
+    Workspace::discover_with_fs(&Fsx::new(fs), root)
 }
 
 fn write(root: &std::path::Path, rel: &str, contents: &str) {

@@ -50,10 +50,7 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::{
-    eval::Value,
-    fsx::{self, PathFsx},
-};
+use turborepo_trace_core::{Fsx, eval::Value, fsx};
 pub use turborepo_trace_lang_js::mocks::MockScan;
 use turborepo_trace_lang_js::{
     extract::config::ConfigVal,
@@ -85,6 +82,7 @@ enum Module {
 struct Cx<'a> {
     project: Option<&'a Project>,
     resolver: &'a dyn ModuleResolver,
+    fs: &'a Fsx,
     dir: &'a Path,
     /// What the requests of this file stand for (a file names the same module
     /// in several calls: a mock, `requireActual` in its factory, an
@@ -122,7 +120,7 @@ impl Cx<'_> {
         };
         let files = requests
             .iter()
-            .map(|r| self.resolver.resolve_all(r, self.dir))
+            .map(|r| self.resolver.resolve_all(self.fs, r, self.dir))
             .find(|f| !f.is_empty())
             .unwrap_or_default();
         if files.is_empty() {
@@ -135,7 +133,7 @@ impl Cx<'_> {
         let mut modules: Vec<PathBuf> = files
             .iter()
             .filter(|p| {
-                p.file_name().is_some_and(|n| n != "package.json") && !fsx::in_node_modules(p)
+                p.file_name().is_some_and(|n| n != "package.json") && !self.fs.in_node_modules(p)
             })
             .map(|p| fsx::normalize(p))
             .collect();
@@ -151,21 +149,21 @@ impl Cx<'_> {
 
 /// The manual mock next to `module` (`<dir>/__mocks__/<file name>`), if it
 /// exists.
-fn manual_mock(module: &Path) -> Option<PathBuf> {
+fn manual_mock(fs: &Fsx, module: &Path) -> Option<PathBuf> {
     let p = module.parent()?.join("__mocks__").join(module.file_name()?);
-    p.fx_is_file().then(|| fsx::normalize(&p))
+    fs.is_file(&p).then(|| fsx::normalize(&p))
 }
 
 /// Whether jest loads `file` as an ES module: `.mjs` / `.mts`, or `.js` in a
 /// package with `"type": "module"`. `jest.mock` does not replace what such a
 /// file imports statically.
-fn jest_esm(file: &Path, root: &Path) -> bool {
+fn jest_esm(fs: &Fsx, file: &Path, root: &Path) -> bool {
     match file.extension().and_then(|e| e.to_str()) {
         Some("mjs" | "mts") => true,
         Some("js") => {
             let mut dir = file.parent();
             while let Some(d) = dir {
-                if let Ok(text) = fsx::read_to_string(d.join("package.json")) {
+                if let Ok(text) = fs.read_to_string(d.join("package.json")) {
                     return serde_json::from_str::<serde_json::Value>(&text)
                         .ok()
                         .and_then(|v| {
@@ -234,9 +232,9 @@ const WRAPPER_BUILTINS: &[&str] = &[
 /// `@swc/core`, esbuild, sucrase, TypeScript; a relative or computed
 /// one) may be what produces the code instead: not known to hoist (runner
 /// `jx`).
-fn wrapper_hoists(file: &Path) -> bool {
+fn wrapper_hoists(fs: &Fsx, file: &Path) -> bool {
     use turborepo_trace_core::RefKind;
-    let Ok(src) = fsx::read(file) else {
+    let Ok(src) = fs.read(file) else {
         return false;
     };
     let ex = turborepo_trace_lang_js::scan(
@@ -571,7 +569,7 @@ fn exports_delegate(src: &[u8], file: &Path) -> bool {
 /// `babel-jest`) and for a table of known transformers; a pattern counts unless
 /// it is proven not to match a code file (a style or asset stub). A pattern
 /// that misses a sample path still counts.
-pub fn transform_keeps_mocks(tv: Option<&ConfigVal>, root: &Path) -> Option<String> {
+pub fn transform_keeps_mocks(fs: &Fsx, tv: Option<&ConfigVal>, root: &Path) -> Option<String> {
     for alt in tv.map(ConfigVal::alternatives).unwrap_or_default() {
         match alt {
             ConfigVal::Null => {}
@@ -595,8 +593,8 @@ pub fn transform_keeps_mocks(tv: Option<&ConfigVal>, root: &Path) -> Option<Stri
                         };
                         let local = PathBuf::from(crate::common::replace_root_dir(request, root));
                         let wrapper = local.is_absolute()
-                            && !fsx::in_node_modules(&local)
-                            && wrapper_hoists(&local);
+                            && !fs.in_node_modules(&local)
+                            && wrapper_hoists(fs, &local);
                         if !hoists(request) && !wrapper {
                             return Some(format!(
                                 "the transform '{request}' is not known to hoist mock calls"
@@ -617,6 +615,7 @@ pub fn transform_keeps_mocks(tv: Option<&ConfigVal>, root: &Path) -> Option<Stri
 /// keeps all). `replaces`: the file is a test or a setup file, where a hoisted
 /// top-level call replaces the module for the whole test; a helper's calls only
 /// count against replacements.
+#[allow(clippy::too_many_arguments)]
 pub fn mock_inputs(
     project: Option<&Project>,
     runner: &str,
@@ -624,6 +623,7 @@ pub fn mock_inputs(
     scan: &MockScan,
     replaces: bool,
     resolver: &dyn ModuleResolver,
+    fs: &Fsx,
     out: &mut TestInputs,
 ) {
     if scan.is_empty() {
@@ -632,6 +632,7 @@ pub fn mock_inputs(
     let cx = Cx {
         project,
         resolver,
+        fs,
         dir: file.parent().unwrap_or(Path::new("/")),
         modules: Default::default(),
     };
@@ -698,6 +699,7 @@ pub fn mock_inputs(
             MockCx {
                 project: p,
                 resolver,
+                fs,
                 test_dir: cx.dir,
             }
             .mocked(r, &name, out);
@@ -725,7 +727,7 @@ pub fn mock_inputs(
                     None
                 }
                 MockArg::Bare => match cx.module(r) {
-                    Module::File(module) => match manual_mock(&module) {
+                    Module::File(module) => match manual_mock(fs, &module) {
                         Some(manual) => {
                             if replaces && c.api.role == MockRole::Replace && c.top_level {
                                 replaced.push(Replaced {
@@ -803,7 +805,7 @@ pub fn mock_inputs(
                     && matches!(l.name.as_str(), "mock" | "doMock")
                     && !haste(r)
                     && let Module::File(module) = cx.module(r)
-                    && let Some(mock) = manual_mock(&module)
+                    && let Some(mock) = manual_mock(fs, &module)
                 {
                     let l = LazyMock { mock, module };
                     if !out.lazy_mocks.contains(&l) {
@@ -823,7 +825,7 @@ pub fn mock_inputs(
     }
     if runner == "jest"
         && let Some(p) = project
-        && jest_esm(file, &p.root_dir)
+        && jest_esm(fs, file, &p.root_dir)
     {
         hazard(
             out,
@@ -846,6 +848,10 @@ mod tests {
     use super::*;
     use crate::SimpleResolver;
 
+    fn fs() -> Fsx {
+        Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+    }
+
     fn inputs(dir: &Path, src: &str, replaces: bool) -> TestInputs {
         let mut out = TestInputs::default();
         let file = dir.join("a.test.ts");
@@ -858,6 +864,7 @@ mod tests {
             &SimpleResolver {
                 extensions: vec!["ts".into()],
             },
+            &fs(),
             &mut out,
         );
         out
@@ -918,7 +925,7 @@ mod tests {
         let s = |v: &str| ConfigVal::Str(Value::Str(v.into()));
         let code = r"^.+\.(t|j)sx?$";
         // No table: jest's default, babel-jest.
-        assert_eq!(transform_keeps_mocks(None, Path::new("/repo")), None);
+        assert_eq!(transform_keeps_mocks(&fs(), None, Path::new("/repo")), None);
         for known in [
             "@swc/jest",
             "babel-jest",
@@ -928,7 +935,7 @@ mod tests {
             "/repo/node_modules/@swc/jest/index.js",
         ] {
             assert_eq!(
-                transform_keeps_mocks(Some(&table(&[(code, s(known))])), Path::new("/repo")),
+                transform_keeps_mocks(&fs(), Some(&table(&[(code, s(known))])), Path::new("/repo")),
                 None,
                 "{known}"
             );
@@ -938,11 +945,18 @@ mod tests {
             (code, ConfigVal::Arr(vec![s("@swc/jest"), table(&[])])),
             (r"\.(css|svg)$", s("/repo/stub.js")),
         ]);
-        assert_eq!(transform_keeps_mocks(Some(&t), Path::new("/repo")), None);
+        assert_eq!(
+            transform_keeps_mocks(&fs(), Some(&t), Path::new("/repo")),
+            None
+        );
         for unknown in ["esbuild-jest", "/repo/transform.js", "@swc/core"] {
             assert!(
-                transform_keeps_mocks(Some(&table(&[(code, s(unknown))])), Path::new("/repo"))
-                    .is_some(),
+                transform_keeps_mocks(
+                    &fs(),
+                    Some(&table(&[(code, s(unknown))])),
+                    Path::new("/repo")
+                )
+                .is_some(),
                 "{unknown}"
             );
         }
@@ -990,7 +1004,7 @@ mod tests {
             ("<rootDir>/cond.cjs", false),
         ] {
             assert_eq!(
-                transform_keeps_mocks(Some(&table(&[(code, s(file))])), d.path()).is_none(),
+                transform_keeps_mocks(&fs(), Some(&table(&[(code, s(file))])), d.path()).is_none(),
                 ok,
                 "{file}"
             );
@@ -998,6 +1012,7 @@ mod tests {
         // An entry that is not a string, a table with unknown keys.
         assert!(
             transform_keeps_mocks(
+                &fs(),
                 Some(&table(&[(code, ConfigVal::Unknown("f()".into()))])),
                 Path::new("/repo")
             )
@@ -1007,7 +1022,7 @@ mod tests {
         if let ConfigVal::Obj(o) = &mut open {
             o.open = Some("...spread".into());
         }
-        assert!(transform_keeps_mocks(Some(&open), Path::new("/repo")).is_some());
+        assert!(transform_keeps_mocks(&fs(), Some(&open), Path::new("/repo")).is_some());
         // A filename or directory pattern is not skipped because it misses a sample
         // path. A non-hoisting transformer on it is a hazard. An extension stub is not.
         for (pattern, hazard) in [
@@ -1016,8 +1031,12 @@ mod tests {
             (r"\.(css|svg)$", false),
         ] {
             assert_eq!(
-                transform_keeps_mocks(Some(&table(&[(pattern, s("<rootDir>/own.cjs"))])), d.path())
-                    .is_some(),
+                transform_keeps_mocks(
+                    &fs(),
+                    Some(&table(&[(pattern, s("<rootDir>/own.cjs"))])),
+                    d.path()
+                )
+                .is_some(),
                 hazard,
                 "{pattern}"
             );
@@ -1053,6 +1072,7 @@ mod tests {
             &SimpleResolver {
                 extensions: vec!["ts".into()],
             },
+            &fs(),
             &mut out,
         );
         assert!(out.replaced.is_empty(), "{:?}", out.replaced);

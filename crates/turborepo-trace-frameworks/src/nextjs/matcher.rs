@@ -22,7 +22,6 @@ use std::{
 };
 
 use serde::Serialize;
-use turborepo_trace_core::fsx::PathFsx;
 
 use super::{
     config::{Cond, NextConfig, Rule},
@@ -239,6 +238,7 @@ pub struct Matcher<'a> {
     /// unsupported, the middleware may run).
     mw_patterns: Option<Vec<Option<super::p2r::PathPattern>>>,
     public_dir: Option<PathBuf>,
+    public_fs: Option<turborepo_trace_core::Fsx>,
     ctx: RequestContext,
 }
 
@@ -422,6 +422,7 @@ impl<'a> Matcher<'a> {
             rules,
             mw_patterns,
             public_dir,
+            public_fs: None,
             ctx: RequestContext::default(),
         }
     }
@@ -502,8 +503,9 @@ impl<'a> Matcher<'a> {
     }
 
     /// Serves `public/` files from `dir`.
-    pub fn with_public(mut self, dir: PathBuf) -> Self {
+    pub fn with_public(mut self, fs: &turborepo_trace_core::Fsx, dir: PathBuf) -> Self {
         self.public_dir = Some(dir);
+        self.public_fs = Some(fs.clone());
         self
     }
 
@@ -687,7 +689,8 @@ impl<'a> Matcher<'a> {
         {
             let rel = target.path_string();
             let f = pd.join(rel.trim_start_matches('/'));
-            if rel != "/" && f.fx_is_file() {
+            let exists = self.public_fs.as_ref().is_some_and(|fs| fs.is_file(&f));
+            if rel != "/" && exists {
                 m.outcome = Outcome::Public(rel);
                 return;
             }

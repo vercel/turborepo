@@ -10,7 +10,7 @@
 //! | `swagger-typescript-api [generate] -p spec -o dir [-n name] [--modular] [-t tpl]` | spec, templates | `<dir>/<name>` (default `Api.ts`), or `<dir>` with `--modular` |
 //! | `openapi --input spec --output dir` (openapi-typescript-codegen) | spec | `<dir>` |
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use super::{
@@ -93,13 +93,19 @@ impl Recognizer for OpenapiGenerator {
             "generate" => {}
             "validate" => {
                 if let Some(i) = opt(&args, &["-i", "--input-spec"]) {
-                    add_spec(&cmd.cwd, i, &cmd.cwd, out);
+                    add_spec(cx.fs, &cmd.cwd, i, &cmd.cwd, out);
                 }
                 return finish(out, before);
             }
             "batch" => {
                 for p in &pos[1..] {
-                    crate::recognizers::util::add_path_input(cmd, p, "openapi batch config", out);
+                    crate::recognizers::util::add_path_input(
+                        cx.fs,
+                        cmd,
+                        p,
+                        "openapi batch config",
+                        out,
+                    );
                 }
                 unknown(
                     out,
@@ -123,7 +129,7 @@ impl Recognizer for OpenapiGenerator {
         }
         // Config file values are defaults for the flags.
         let cfg = opt(&args, &["-c", "--config"]).map(|c| cmd.path(c));
-        let cv = cfg.as_ref().and_then(|c| config::load(c, out));
+        let cv = cfg.as_ref().and_then(|c| config::load(cx.fs, c, out));
         let cfg_str = |k: &str| {
             cv.as_ref()
                 .and_then(|v| get(v, k))
@@ -147,7 +153,7 @@ impl Recognizer for OpenapiGenerator {
         }
         match input {
             Some(i) => {
-                add_spec(&cmd.cwd, &i, &cmd.cwd, out);
+                add_spec(cx.fs, &cmd.cwd, &i, &cmd.cwd, out);
                 let o = output
                     .map(|o| cmd.path(&o))
                     .unwrap_or_else(|| cmd.cwd.clone());
@@ -157,7 +163,7 @@ impl Recognizer for OpenapiGenerator {
             None => {
                 // openapitools.json generators.
                 let key = opt(&args, &["--generator-key"]);
-                let gens = config::load(&tools_json, out)
+                let gens = config::load(cx.fs, &tools_json, out)
                     .and_then(|v| get(&v, "generator-cli"))
                     .and_then(|g| get(&g, "generators"))
                     .map(|g| entries(&g));
@@ -175,11 +181,12 @@ impl Recognizer for OpenapiGenerator {
                             };
                             match s("inputSpec") {
                                 Some(i) => {
-                                    add_spec(&cmd.cwd, &i, &cmd.cwd, out);
+                                    add_spec(cx.fs, &cmd.cwd, &i, &cmd.cwd, out);
                                 }
                                 None => {
                                     if let Some(gl) = s("glob") {
                                         crate::recognizers::util::add_glob(
+                                            cx.fs,
                                             &cmd.cwd,
                                             &gl,
                                             "openapi specs",
@@ -233,7 +240,7 @@ impl Recognizer for HeyApi {
     fn programs(&self) -> &'static [&'static str] {
         &["openapi-ts"]
     }
-    fn recognize(&self, cmd: &Command, _cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
+    fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
         out.tool("npm", "@hey-api/openapi-ts");
         let args = Args::new(
@@ -259,13 +266,13 @@ impl Recognizer for HeyApi {
             opt(&args, &["-i", "--input"]),
             opt(&args, &["-o", "--output"]),
         ) {
-            add_spec(&cmd.cwd, i, &cmd.cwd, out);
+            add_spec(cx.fs, &cmd.cwd, i, &cmd.cwd, out);
             out.output(cmd.path(o));
             return finish(out, before);
         }
         let cfg = match opt(&args, &["-f", "--file"]) {
             Some(f) => Some(cmd.path(f)),
-            None => fsx::first_existing(
+            None => cx.fs.first_existing(
                 &cmd.cwd,
                 &[
                     "openapi-ts.config.ts",
@@ -287,7 +294,7 @@ impl Recognizer for HeyApi {
             );
             return finish(out, before);
         };
-        let Some(v) = config::load(&cfg, out) else {
+        let Some(v) = config::load(cx.fs, &cfg, out) else {
             unknown(
                 out,
                 &cmd.cwd,
@@ -332,7 +339,7 @@ impl Recognizer for HeyApi {
                 None => path_of("output"),
             };
             for i in ins {
-                add_spec(&cmd.cwd, &i, &cmd.cwd, out);
+                add_spec(cx.fs, &cmd.cwd, &i, &cmd.cwd, out);
             }
             for o in outs {
                 out.output(fsx::join(&cmd.cwd, &o));
@@ -360,7 +367,7 @@ impl Recognizer for SwaggerTypescriptApi {
     fn programs(&self) -> &'static [&'static str] {
         &["swagger-typescript-api", "sta"]
     }
-    fn recognize(&self, cmd: &Command, _cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
+    fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
         out.tool("npm", "swagger-typescript-api");
         let args = Args::new(
@@ -387,7 +394,7 @@ impl Recognizer for SwaggerTypescriptApi {
         .collect_all();
         match opt(&args, &["-p", "--path"]) {
             Some(p) => {
-                add_spec(&cmd.cwd, p, &cmd.cwd, out);
+                add_spec(cx.fs, &cmd.cwd, p, &cmd.cwd, out);
             }
             None => unknown(
                 out,
@@ -423,7 +430,7 @@ impl Recognizer for OpenapiCodegen {
     fn programs(&self) -> &'static [&'static str] {
         &["openapi", "openapi-typescript-codegen"]
     }
-    fn matches(&self, cmd: &Command) -> bool {
+    fn matches(&self, cmd: &Command, _fs: &Fsx) -> bool {
         match cmd.program_name() {
             Some("openapi-typescript-codegen") => true,
             Some("openapi") => cmd
@@ -432,7 +439,7 @@ impl Recognizer for OpenapiCodegen {
             _ => false,
         }
     }
-    fn recognize(&self, cmd: &Command, _cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
+    fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         let before = out.uncertainties.len();
         out.tool("npm", "openapi-typescript-codegen");
         let args = Args::new(
@@ -453,7 +460,7 @@ impl Recognizer for OpenapiCodegen {
         )
         .collect_all();
         if let Some(i) = opt(&args, &["-i", "--input"]) {
-            add_spec(&cmd.cwd, i, &cmd.cwd, out);
+            add_spec(cx.fs, &cmd.cwd, i, &cmd.cwd, out);
         }
         if let Some(r) = opt(&args, &["--request"]) {
             out.input(cmd.path(r));

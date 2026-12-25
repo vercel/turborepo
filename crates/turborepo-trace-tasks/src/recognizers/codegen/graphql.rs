@@ -21,7 +21,7 @@
 
 use std::path::Path;
 
-use turborepo_trace_core::{UncertaintyKind, fsx};
+use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use super::{
@@ -107,16 +107,16 @@ impl Recognizer for GraphqlCodegen {
             return Recognition::Ignored;
         }
         for r in opts(&args, &["-r", "--require"]) {
-            require(cmd, r, out);
+            require(cx.fs, cmd, r, out);
         }
         let project = opt(&args, &["-p", "--project"]);
         let (cfg, value) = match opt(&args, &["-c", "--config"]) {
             Some(c) => {
                 let p = cmd.path(c);
-                let v = config::load(&p, out);
+                let v = config::load(cx.fs, &p, out);
                 (Some(p), v)
             }
-            None => find_config(cmd, out),
+            None => find_config(cx.fs, cmd, out),
         };
         let cfg_dir = cfg
             .as_ref()
@@ -142,22 +142,22 @@ impl Recognizer for GraphqlCodegen {
             n.starts_with(".graphqlrc") || n.starts_with("graphql.config")
         });
         if is_graphql_config {
-            graphql_config(cmd, &value, project, &cfg_dir, out);
+            graphql_config(cx.fs, cmd, &value, project, &cfg_dir, out);
         } else {
-            codegen_config(cmd, &value, None, None, &cfg_dir, out);
+            codegen_config(cx.fs, cmd, &value, None, None, &cfg_dir, out);
         }
-        let _ = cx;
         finish(out, before)
     }
 }
 
 /// The codegen config in the cwd, `package.json#codegen`, or graphql-config.
 fn find_config(
+    fs: &Fsx,
     cmd: &Command,
     out: &mut TaskSpec,
 ) -> (Option<std::path::PathBuf>, Option<ConfigVal>) {
-    if let Some(p) = fsx::first_existing(&cmd.cwd, CODEGEN_NAMES) {
-        let v = config::load(&p, out);
+    if let Some(p) = fs.first_existing(&cmd.cwd, CODEGEN_NAMES) {
+        let v = config::load(fs, &p, out);
         return (Some(p), v);
     }
     for n in CODEGEN_NAMES.iter().take(5) {
@@ -165,13 +165,13 @@ fn find_config(
     }
     let pj = cmd.cwd.join("package.json");
     out.config(pj.clone());
-    if let Some(m) = crate::sources::read_json(&pj)
+    if let Some(m) = crate::sources::read_json(fs, &pj)
         && let Some(c) = m.get("codegen")
     {
         return (Some(pj), Some(config::from_json(c)));
     }
-    if let Some(p) = fsx::first_existing(&cmd.cwd, GRAPHQL_CONFIG_NAMES) {
-        let v = config::load(&p, out);
+    if let Some(p) = fs.first_existing(&cmd.cwd, GRAPHQL_CONFIG_NAMES) {
+        let v = config::load(fs, &p, out);
         return (Some(p), v);
     }
     out.config(cmd.cwd.join(".graphqlrc.yml"));
@@ -180,6 +180,7 @@ fn find_config(
 
 /// graphql-config: `schema`/`documents` per project plus `extensions.codegen`.
 fn graphql_config(
+    fs: &Fsx,
     cmd: &Command,
     v: &ConfigVal,
     project: Option<&str>,
@@ -220,6 +221,7 @@ fn graphql_config(
             continue;
         }
         codegen_config(
+            fs,
             cmd,
             &codegen,
             get(&p, "schema").as_ref(),
@@ -232,6 +234,7 @@ fn graphql_config(
 
 /// A codegen config object (`schema`, `documents`, `generates`, `require`).
 fn codegen_config(
+    fs: &Fsx,
     cmd: &Command,
     v: &ConfigVal,
     outer_schema: Option<&ConfigVal>,
@@ -241,21 +244,21 @@ fn codegen_config(
 ) {
     let base = &cmd.cwd;
     if let Some(s) = outer_schema {
-        schema(base, s, cfg_dir, out);
+        schema(fs, base, s, cfg_dir, out);
     }
     if let Some(d) = outer_docs {
-        documents(base, d, cfg_dir, out);
+        documents(fs, base, d, cfg_dir, out);
     }
     if let Some(s) = get(v, "schema") {
-        schema(base, &s, cfg_dir, out);
+        schema(fs, base, &s, cfg_dir, out);
     }
     let docs = get(v, "documents");
     if let Some(d) = &docs {
-        documents(base, d, cfg_dir, out);
+        documents(fs, base, d, cfg_dir, out);
     }
     if let Some(r) = get(v, "require") {
         for m in str_list(&r).0 {
-            require(cmd, &m, out);
+            require(fs, cmd, &m, out);
         }
     }
     let Some(generates) = get(v, "generates") else {
@@ -291,21 +294,21 @@ fn codegen_config(
         }
         let target = fsx::join(base, &path);
         if let Some(s) = get(&opts, "schema") {
-            schema(base, &s, cfg_dir, out);
+            schema(fs, base, &s, cfg_dir, out);
         }
         if let Some(d) = get(&opts, "documents") {
-            documents(base, &d, cfg_dir, out);
+            documents(fs, base, &d, cfg_dir, out);
         }
         for p in get(&opts, "plugins")
             .or_else(|| matches!(opts, ConfigVal::Arr(_)).then(|| opts.clone()))
             .map(|p| plugin_names(&p))
             .unwrap_or_default()
         {
-            plugin_tool(cmd, &p, out);
+            plugin_tool(fs, cmd, &p, out);
         }
         let preset = get(&opts, "preset").as_ref().and_then(as_str);
         if let Some(p) = &preset {
-            plugin_tool(cmd, &format!("preset-{p}"), out);
+            plugin_tool(fs, cmd, &format!("preset-{p}"), out);
         }
         match preset.as_deref() {
             Some("near-operation-file" | "near-operation-file-preset") => {
@@ -342,10 +345,11 @@ fn codegen_config(
 }
 
 /// `schema`: string, list, or object keyed by location.
-fn schema(base: &Path, v: &ConfigVal, cfg_dir: &Path, out: &mut TaskSpec) {
+fn schema(fs: &Fsx, base: &Path, v: &ConfigVal, cfg_dir: &Path, out: &mut TaskSpec) {
     for loc in locations(v, cfg_dir, "schema", out) {
         if loc.starts_with('!') || crate::glob::is_glob(&loc) || config::is_url(&loc) {
             add_location(
+                fs,
                 base,
                 &loc,
                 PathRole::Code,
@@ -361,18 +365,19 @@ fn schema(base: &Path, v: &ConfigVal, cfg_dir: &Path, out: &mut TaskSpec) {
             out.entry(p.clone(), EntryLang::Js);
             out.input(p);
         } else {
-            add_spec(base, &loc, cfg_dir, out);
+            add_spec(fs, base, &loc, cfg_dir, out);
         }
     }
 }
 
 /// `documents`: globs with negations.
-fn documents(base: &Path, v: &ConfigVal, cfg_dir: &Path, out: &mut TaskSpec) {
+fn documents(fs: &Fsx, base: &Path, v: &ConfigVal, cfg_dir: &Path, out: &mut TaskSpec) {
     let locs = locations(v, cfg_dir, "documents", out);
     // Positive globs first so negations apply to them.
     let (neg, pos): (Vec<_>, Vec<_>) = locs.into_iter().partition(|l| l.starts_with('!'));
     for l in pos.iter().chain(neg.iter()) {
         add_location(
+            fs,
             base,
             l,
             PathRole::Data,
@@ -437,9 +442,9 @@ fn plugin_names(v: &ConfigVal) -> Vec<String> {
 
 /// A plugin name: a local file is an entry, a short name the
 /// `@graphql-codegen/<name>` package, anything else a package.
-fn plugin_tool(cmd: &Command, name: &str, out: &mut TaskSpec) {
+fn plugin_tool(fs: &Fsx, cmd: &Command, name: &str, out: &mut TaskSpec) {
     if name.starts_with('.') || name.starts_with('/') {
-        let p = crate::recognizers::util::resolve_js_file(&cmd.cwd, name);
+        let p = crate::recognizers::util::resolve_js_file(fs, &cmd.cwd, name);
         out.entry(p, EntryLang::Js);
     } else if name.starts_with('@') || name.contains("codegen") {
         out.tool("npm", crate::recognizers::run::package_name(name));
@@ -448,9 +453,9 @@ fn plugin_tool(cmd: &Command, name: &str, out: &mut TaskSpec) {
     }
 }
 
-fn require(cmd: &Command, m: &str, out: &mut TaskSpec) {
+fn require(fs: &Fsx, cmd: &Command, m: &str, out: &mut TaskSpec) {
     if m.starts_with('.') || m.starts_with('/') {
-        let p = crate::recognizers::util::resolve_js_file(&cmd.cwd, m);
+        let p = crate::recognizers::util::resolve_js_file(fs, &cmd.cwd, m);
         out.entry(p, EntryLang::Js);
     } else {
         out.tool("npm", crate::recognizers::run::package_name(m));
@@ -461,7 +466,7 @@ fn require(cmd: &Command, m: &str, out: &mut TaskSpec) {
 mod tests {
     use std::collections::BTreeMap;
 
-    use turborepo_trace_core::{Fsx, fsx};
+    use turborepo_trace_core::Fsx;
 
     use super::*;
     use crate::{
@@ -495,6 +500,7 @@ mod tests {
             .commands
             .remove(0);
         let budget = Budget::new();
+        let fs = Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()));
         let cx = RecognizeCx {
             repo_root: &root,
             package_root: &root,
@@ -503,13 +509,10 @@ mod tests {
             scripts: &[],
             depth: 0,
             budget: &budget,
-            fs: &Fsx,
+            fs: &fs,
         };
-        let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
         let mut out = TaskSpec::default();
-        fsx::with_fs(&fs, || {
-            GraphqlCodegen.recognize(&cmd, &cx, &mut out);
-        });
+        GraphqlCodegen.recognize(&cmd, &cx, &mut out);
         let listed = out
             .entries
             .iter()

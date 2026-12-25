@@ -229,11 +229,12 @@ fn trace_side(
 ) {
     let mut out = BTreeMap::new();
     let mut tasks = BTreeMap::new();
+    let fs = turborepo_trace_core::Fsx::default();
     for pkg in &ws.packages {
         let cx = SourceCx {
             workspace: ws,
             package: pkg,
-            fs: &Fsx,
+            fs: &fs,
         };
         for t in analyze_package(ws, pkg, &Options::default()) {
             tasks.insert(

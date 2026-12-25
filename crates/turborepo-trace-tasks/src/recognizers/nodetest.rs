@@ -31,7 +31,7 @@
 
 use std::path::Path;
 
-use turborepo_trace_core::fsx;
+use turborepo_trace_core::Fsx;
 use turborepo_trace_frameworks::nodetest::{self, Parsed, Run};
 
 use crate::{
@@ -84,11 +84,11 @@ pub fn record(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> bool {
         Some((_, v)) => Some(v.text.as_str()),
         None => cx.env.get("NODE_OPTIONS").map(String::as_str),
     };
-    let parsed = nodetest::parse(program, &args, node_options, &real.cwd);
+    let parsed = nodetest::parse(cx.fs, program, &args, node_options, &real.cwd);
     let run = match parsed {
         Parsed::NotATestRun => {
             // Another program of the node family with `--test` (`ts-node --test`).
-            if nodetest::parse("node", &args, None, &real.cwd) == Parsed::NotATestRun {
+            if nodetest::parse(cx.fs, "node", &args, None, &real.cwd) == Parsed::NotATestRun {
                 return false;
             }
             out.test_run(nodetest::UNMAPPED, real.cwd.clone());
@@ -102,7 +102,7 @@ pub fn record(cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> bool {
             && !computed_options
             && built_before(run, out).is_none()
             && claimed(run, cx)
-            && !names_a_link(run)
+            && !names_a_link(cx.fs, run)
     });
     match mapped {
         Some(run) => {
@@ -126,7 +126,7 @@ fn claimed(run: &Run, cx: &RecognizeCx<'_>) -> bool {
     let Some(script) = cx.task_name else {
         return false;
     };
-    nodetest::manifest_scripts(&cx.package_root.join("package.json"))
+    nodetest::manifest_scripts(cx.fs, &cx.package_root.join("package.json"))
         .iter()
         .any(|(name, runs)| name == script && runs.iter().any(|r| r.same_command(run)))
 }
@@ -134,7 +134,7 @@ fn claimed(run: &Run, cx: &RecognizeCx<'_>) -> bool {
 /// Whether a file the run names is a symbolic link: Node runs it by the
 /// link's path, and the graph has the file it leads to, which the run may not
 /// name.
-fn names_a_link(run: &Run) -> bool {
+fn names_a_link(fs: &Fsx, run: &Run) -> bool {
     use turborepo_trace_frameworks::{TestPattern, pattern::CompiledPattern};
     let is_link = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
     let mut link = false;
@@ -146,7 +146,7 @@ fn names_a_link(run: &Run) -> bool {
             continue;
         }
         let glob = CompiledPattern::new(&TestPattern::Glob(rest.to_owned()));
-        fsx::walk_files_matching(&base, "**", &mut |p| {
+        fs.walk_files_matching(&base, "**", &mut |p| {
             if let Ok(rel) = p.strip_prefix(&base)
                 && glob.matches(&rel.to_string_lossy())
             {

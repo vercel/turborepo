@@ -9,7 +9,6 @@
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use turborepo_trace_core::fsx::PathFsx;
 
 use super::p2r::PathPattern;
 
@@ -115,13 +114,17 @@ pub fn strip_jsonc(s: &str) -> String {
 impl Microfrontends {
     /// Loads the config next to the app (or in an ancestor up to `stop`), for
     /// the app whose `package.json` name is `pkg_name`.
-    pub fn load(app_root: &Path, pkg_name: Option<&str>) -> Microfrontends {
+    pub fn load(
+        fs: &turborepo_trace_core::Fsx,
+        app_root: &Path,
+        pkg_name: Option<&str>,
+    ) -> Microfrontends {
         let mut m = Microfrontends::default();
-        let Some(file) = turborepo_trace_core::fsx::first_existing(app_root, MFE_NAMES) else {
+        let Some(file) = fs.first_existing(app_root, MFE_NAMES) else {
             return m;
         };
         m.file = Some(file.clone());
-        let text = match turborepo_trace_core::fsx::read_to_string(&file) {
+        let text = match fs.read_to_string(&file) {
             Ok(t) => t,
             Err(e) => {
                 m.errors.push(e.to_string());
@@ -197,16 +200,16 @@ pub struct Middleware {
 
 impl Middleware {
     /// Finds the middleware of the app at `root`.
-    pub fn load(root: &Path) -> Middleware {
+    pub fn load(fs: &turborepo_trace_core::Fsx, root: &Path) -> Middleware {
         let files: Vec<PathBuf> = MIDDLEWARE_NAMES
             .iter()
             .map(|n| root.join(n))
-            .filter(|p| p.fx_is_file())
+            .filter(|p| fs.is_file(p))
             .collect();
         let mut matcher = None;
         if let Some(f) = files.first() {
             use turborepo_trace_lang_js::extract::config::{ConfigVal, NoLoad, eval_config};
-            let src = turborepo_trace_core::fsx::read(f).unwrap_or_default();
+            let src = fs.read(f).unwrap_or_default();
             let m = eval_config(
                 &src,
                 turborepo_trace_lang_js::Dialect::from_path(f),

@@ -28,9 +28,9 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use turborepo_trace_core::fsx;
+use turborepo_trace_core::{Fsx, fsx};
 
-use super::{Memo, link_cache};
+use super::Memo;
 use crate::{
     registry::RecognizeCx,
     sources::{Workspace, read_json},
@@ -76,6 +76,7 @@ pub fn find_installed(
     type Key = (String, Option<PathBuf>, PathBuf, PathBuf, PathBuf);
     static M: OnceLock<super::RecMemo<Key, Option<Found>>> = OnceLock::new();
     M.get_or_init(super::RecMemo::new).get_or(
+        cx.fs,
         (
             name.to_string(),
             explicit.map(Path::to_path_buf),
@@ -94,10 +95,10 @@ fn find_installed_uncached(
     cx: &RecognizeCx<'_>,
 ) -> Option<Found> {
     if let Some(p) = explicit {
-        if !fsx::is_file(p) {
+        if !cx.fs.is_file(p) {
             return None;
         }
-        return Some(classify(&shim_target(p), cx, ".bin"));
+        return Some(classify(&shim_target(cx.fs, p), cx, ".bin"));
     }
     let dirs = search_dirs(cmd, cx);
     // A `.bin` entry whose target is gone is a stale install: the manifests decide,
@@ -105,9 +106,9 @@ fn find_installed_uncached(
     let mut stale = None;
     for d in &dirs {
         let p = d.join("node_modules/.bin").join(name);
-        if fsx::is_file(&p) {
-            let t = shim_target(&p);
-            if fsx::exists(&t) {
+        if cx.fs.is_file(&p) {
+            let t = shim_target(cx.fs, &p);
+            if cx.fs.exists(&t) {
                 return Some(classify(&t, cx, ".bin"));
             }
             stale.get_or_insert(t);
@@ -116,17 +117,18 @@ fn find_installed_uncached(
     if let Some(f) = workspace_bin(name, cx) {
         return Some(f);
     }
-    dependency_bin(name, &dirs, cx)
-        .or_else(|| stale.map(|t| classify(&canonical_prefix(&t), cx, ".bin (target missing)")))
+    dependency_bin(name, &dirs, cx).or_else(|| {
+        stale.map(|t| classify(&canonical_prefix(cx.fs, &t), cx, ".bin (target missing)"))
+    })
 }
 
 /// `p` with its longest existing prefix canonicalized (a missing file below a
 /// symlinked package directory).
-fn canonical_prefix(p: &Path) -> PathBuf {
+fn canonical_prefix(fs: &Fsx, p: &Path) -> PathBuf {
     for a in p.ancestors().skip(1) {
-        if fsx::exists(a) {
+        if fs.exists(a) {
             let rest = p.strip_prefix(a).unwrap_or(Path::new(""));
-            return link_cache().0.canonicalize(a).path.join(rest);
+            return fs.cache().canonicalize(a).path.join(rest);
         }
     }
     p.to_path_buf()
@@ -164,12 +166,12 @@ fn search_dirs(cmd: &Command, cx: &RecognizeCx<'_>) -> Vec<PathBuf> {
 
 /// Where a `.bin` entry leads: the symlink target, the target named by a shell
 /// shim, or the file itself.
-pub fn shim_target(p: &Path) -> PathBuf {
-    let (cache, _) = link_cache();
+pub fn shim_target(fs: &Fsx, p: &Path) -> PathBuf {
+    let cache = fs.cache();
     if let Some(t) = cache.symlink_target(p) {
         return t.to_path_buf();
     }
-    let Ok(bytes) = fsx::read(p) else {
+    let Ok(bytes) = fs.read(p) else {
         return p.to_path_buf();
     };
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(64 * 1024)]);
@@ -178,7 +180,7 @@ pub fn shim_target(p: &Path) -> PathBuf {
     };
     let dir = p.parent().unwrap_or(p);
     let joined = fsx::join(dir, &rel);
-    if fsx::exists(&joined) {
+    if fs.exists(&joined) {
         cache.canonicalize(&joined).path
     } else {
         joined
@@ -225,7 +227,7 @@ pub fn classify(target: &Path, cx: &RecognizeCx<'_>, via: &'static str) -> Found
         .ok()
         .map(Path::to_path_buf)
         .or_else(|| {
-            let real = link_cache().0.canonicalize(root).path;
+            let real = cx.fs.cache().canonicalize(root).path;
             target.strip_prefix(&real).ok().map(Path::to_path_buf)
         });
     if let Some(rel) = rel
@@ -237,14 +239,14 @@ pub fn classify(target: &Path, cx: &RecognizeCx<'_>, via: &'static str) -> Found
             .and_then(|d| {
                 d.ancestors()
                     .take_while(|a| a.starts_with(root))
-                    .find(|a| fsx::is_file(&a.join("package.json")))
+                    .find(|a| cx.fs.is_file(&a.join("package.json")))
             })
             .unwrap_or(root)
             .to_path_buf();
         return Found::FirstParty { file, pkg_dir, via };
     }
     Found::ThirdParty {
-        package: package_of_path(target).unwrap_or_else(|| {
+        package: package_of_path(cx.fs, target).unwrap_or_else(|| {
             target
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -256,7 +258,7 @@ pub fn classify(target: &Path, cx: &RecognizeCx<'_>, via: &'static str) -> Found
 
 /// The npm package containing `p` (`…/node_modules/@scope/name/bin/x` →
 /// `@scope/name`), preferring the manifest's `name`.
-pub fn package_of_path(p: &Path) -> Option<String> {
+pub fn package_of_path(fs: &Fsx, p: &Path) -> Option<String> {
     for d in p.ancestors().skip(1) {
         let parent = d.parent()?;
         let pname = parent.file_name()?.to_string_lossy();
@@ -273,7 +275,7 @@ pub fn package_of_path(p: &Path) -> Option<String> {
         } else {
             continue;
         };
-        let named = read_json(&d.join("package.json"))
+        let named = read_json(fs, &d.join("package.json"))
             .and_then(|m| m.get("name").and_then(|n| n.as_str()).map(str::to_string));
         return Some(named.unwrap_or(derived));
     }
@@ -323,7 +325,7 @@ fn manifest_deps(cx: &RecognizeCx<'_>) -> Vec<String> {
         dirs.push(cx.repo_root);
     }
     for d in dirs {
-        let Some(m) = read_json(&d.join("package.json")) else {
+        let Some(m) = read_json(cx.fs, &d.join("package.json")) else {
             continue;
         };
         for field in [
@@ -349,14 +351,14 @@ fn dependency_bin(name: &str, dirs: &[PathBuf], cx: &RecognizeCx<'_>) -> Option<
     for dep in manifest_deps(cx) {
         for d in dirs {
             let pj = d.join("node_modules").join(&dep).join("package.json");
-            let Some(m) = read_json(&pj) else {
+            let Some(m) = read_json(cx.fs, &pj) else {
                 continue;
             };
             if let Some((_, target)) = bin_map(&m).into_iter().find(|(k, _)| k == name) {
                 let pkg = pj.parent().unwrap_or(d);
                 let file = fsx::join(pkg, &target);
-                let real = if fsx::exists(&file) {
-                    link_cache().0.canonicalize(&file).path
+                let real = if cx.fs.exists(&file) {
+                    cx.fs.cache().canonicalize(&file).path
                 } else {
                     file
                 };
@@ -387,15 +389,15 @@ struct BinIndex {
 }
 
 impl BinIndex {
-    fn build(root: &Path) -> BinIndex {
+    fn build(fs: &Fsx, root: &Path) -> BinIndex {
         // Built once per shared cache and repo; what it reads is not attributed to the
         // task that happens to build it (the matching manifest is re-read per
         // lookup instead).
         let frame = turborepo_trace_core::record::start();
-        let ws = Workspace::discover(root);
+        let ws = Workspace::discover_with_fs(fs, root);
         let mut idx = BinIndex::default();
         for p in &ws.packages {
-            let Some(m) = read_json(&p.dir.join("package.json")) else {
+            let Some(m) = read_json(fs, &p.dir.join("package.json")) else {
                 continue;
             };
             for (name, target) in bin_map(&m) {
@@ -412,11 +414,11 @@ impl BinIndex {
 }
 
 /// The workspace bin index of `root`, memoized per dir cache
-/// ([`super::link_cache`]).
-fn index(root: &Path) -> Arc<BinIndex> {
+/// (see `super::RecMemo`).
+fn index(fs: &Fsx, root: &Path) -> Arc<BinIndex> {
     static M: OnceLock<Memo<Arc<BinIndex>>> = OnceLock::new();
     M.get_or_init(Memo::new)
-        .get_or(root, || Arc::new(BinIndex::build(root)))
+        .get_or(fs, root, || Arc::new(BinIndex::build(fs, root)))
         .0
 }
 
@@ -425,14 +427,14 @@ fn index(root: &Path) -> Arc<BinIndex> {
 /// and every task resolving a binary waits for it). A no-op when it is already
 /// built; observations are unaffected (the index is built outside any task's
 /// recording, see [`BinIndex::build`]).
-pub fn prewarm_index(root: &Path) {
-    let _ = index(root);
+pub fn prewarm_index(fs: &Fsx, root: &Path) {
+    let _ = index(fs, root);
 }
 
 /// Step 2: a workspace package's `bin`. With several candidates, the one the
 /// task package depends on wins.
 fn workspace_bin(name: &str, cx: &RecognizeCx<'_>) -> Option<Found> {
-    let idx = index(cx.repo_root);
+    let idx = index(cx.fs, cx.repo_root);
     let cands = idx.by_name.get(name)?;
     let deps = manifest_deps(cx);
     let pick = cands
@@ -441,7 +443,7 @@ fn workspace_bin(name: &str, cx: &RecognizeCx<'_>) -> Option<Found> {
         .or_else(|| cands.iter().find(|b| b.pkg_dir == cx.package_root))
         .unwrap_or(&cands[0]);
     // Record the manifest that defines the bin for this task.
-    let _ = fsx::read(pick.pkg_dir.join("package.json"));
+    let _ = cx.fs.read(pick.pkg_dir.join("package.json"));
     Some(Found::FirstParty {
         file: pick.file.clone(),
         pkg_dir: pick.pkg_dir.clone(),
@@ -488,10 +490,19 @@ mod tests {
     #[test]
     fn package_paths() {
         let p = Path::new("/r/node_modules/.pnpm/jest@30/node_modules/jest/bin/jest.js");
-        assert_eq!(package_of_path(p).as_deref(), Some("jest"));
+        assert_eq!(
+            package_of_path(crate::test_fs(), p).as_deref(),
+            Some("jest")
+        );
         let p = Path::new("/r/node_modules/@scope/tool/cli.js");
-        assert_eq!(package_of_path(p).as_deref(), Some("@scope/tool"));
-        assert_eq!(package_of_path(Path::new("/r/packages/x/cli.js")), None);
+        assert_eq!(
+            package_of_path(crate::test_fs(), p).as_deref(),
+            Some("@scope/tool")
+        );
+        assert_eq!(
+            package_of_path(crate::test_fs(), Path::new("/r/packages/x/cli.js")),
+            None
+        );
     }
 
     #[test]

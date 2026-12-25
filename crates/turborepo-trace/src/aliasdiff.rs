@@ -52,7 +52,7 @@ use std::{
     path::Path,
 };
 
-use turborepo_trace_core::Fsx;
+use turborepo_trace_core::{DirCache, Fsx};
 use turborepo_trace_frameworks::inputs::{Alias, FrameworkInputs, ResolutionOverrides};
 use turborepo_trace_graph::{Cause, Change, ChangeKind, Engine, GraphView, NodeId, NodeSet};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
@@ -391,8 +391,9 @@ fn alias_edit(
         return Err("not exactly one alias value differs".to_owned());
     }
     let abs = root.join(path);
+    let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
     // Dependencies run through vite make requests the graph does not record.
-    let loaded = turborepo_trace_frameworks::jsconfig::load(&abs, Default::default());
+    let loaded = turborepo_trace_frameworks::jsconfig::load(&fs, &abs, Default::default());
     let inlines = INLINING_KEYS.iter().any(|k| new.contains(k))
         || loaded
             .value
@@ -401,7 +402,7 @@ fn alias_edit(
     if inlines {
         return Err("the config may run dependencies through vite".to_owned());
     }
-    let head = fw.load(&abs, &Fsx);
+    let head = fw.load(&abs, &fs);
     // The same for every other config file the adapter read (a base config it
     // merges).
     let others = head
@@ -422,7 +423,7 @@ fn alias_edit(
     }
     let base = turborepo_trace_core::fsx::with_contents(
         vec![(abs.clone(), old.as_bytes().to_vec())],
-        || fw.load(&abs, &Fsx),
+        || fw.load(&abs, &fs),
     );
     Ok((base, head))
 }
@@ -446,6 +447,7 @@ pub fn effects(
     };
     let view = engine.graph();
     let g = view.base();
+    let fs = Fsx::new(std::sync::Arc::new(DirCache::new()));
     for c in changes {
         let name = file_name(&c.path);
         if c.kind != ChangeKind::Modified
@@ -524,7 +526,7 @@ pub fn effects(
         // was not looked at: it stays selected.
         let abs = root.join(&c.path);
         let (governed, merged): (Vec<NodeId>, Vec<NodeId>) = tests.iter().partition(|t| {
-            fw.config_for(&root.join(g.path(**t)), &Fsx)
+            fw.config_for(&root.join(g.path(**t)), &fs)
                 .is_some_and(|cf| cf == abs)
         });
         let (selected, files) = reaching(engine, &governed, &changed);

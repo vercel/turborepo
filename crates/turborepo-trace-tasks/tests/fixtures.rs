@@ -12,7 +12,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     Options, discover,
     registry::{Budget, RecognizeCx, registry},
@@ -20,6 +19,10 @@ use turborepo_trace_tasks::{
     sources::Workspace,
     spec::TaskSpec,
 };
+
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -38,7 +41,7 @@ fn family(name: &str) -> String {
     let ws = Workspace::from_roots(&root, Vec::<String>::new());
     let pkg = &ws.packages[0];
     let scripts: Vec<String> =
-        turborepo_trace_tasks::sources::read_json(&root.join("package.json"))
+        turborepo_trace_tasks::sources::read_json(test_fs(), &root.join("package.json"))
             .and_then(|m| {
                 m.get("scripts")
                     .and_then(|s| s.as_object())
@@ -63,7 +66,7 @@ fn family(name: &str) -> String {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
-            fs: &Fsx,
+            fs: test_fs(),
         };
         let mut recs = Vec::new();
         for c in &parsed.commands {

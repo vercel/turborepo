@@ -2305,14 +2305,12 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     // assemble phase. Same shared dir cache, so the index is the one lookups
     // use.
     if walk_state.0.is_none() {
-        let fs = Arc::clone(tracer.fs_arc());
+        let fs = turborepo_trace_core::Fsx::new(Arc::clone(tracer.fs_arc()));
         let root = repo.clone();
         let _ = std::thread::Builder::new()
             .name("turbo-trace-binindex".into())
             .spawn(move || {
-                turborepo_trace_core::fsx::with_fs(&fs, || {
-                    turborepo_trace_tasks::recognizers::bins::npm::prewarm_index(&root)
-                })
+                turborepo_trace_tasks::recognizers::bins::npm::prewarm_index(&fs, &root)
             });
     }
     let env_roots: Vec<PathBuf> = tracer
@@ -2354,6 +2352,11 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
     // gone).
     let pack = shard::Pack::open(&store);
     let _ = std::fs::remove_file(crate::cache_dir(&out).join(crate::cache_file::PACK));
+    let fw_configs = crate::fw::ConfigPaths::new(
+        turborepo_trace_core::Fsx::new(Arc::clone(tracer.fs_arc())),
+        &repo,
+        &files,
+    );
     let cx = Cx {
         task_graph,
         opts_digest: options_digest(opts, &tracer),
@@ -2367,7 +2370,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         env_roots,
         ws,
         store: store.clone(),
-        fw_configs: crate::fw::ConfigPaths::new(&repo, &files),
+        fw_configs,
         members: Default::default(),
         walked_dirs,
         tree_index: Default::default(),

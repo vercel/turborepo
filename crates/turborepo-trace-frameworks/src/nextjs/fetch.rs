@@ -793,7 +793,10 @@ mod tests {
 
     fn fetch_arg(code: &str) -> Vec<Tpl> {
         let resolver = SimpleResolver::default();
-        let files = Files::new(&resolver);
+        let fs = turborepo_trace_core::Fsx::new(std::sync::Arc::new(
+            turborepo_trace_core::DirCache::new(),
+        ));
+        let files = Files::new(&resolver, &fs);
         let f = files.insert(JsFile::parse(
             Path::new("/app/x.tsx"),
             code.as_bytes().to_vec(),

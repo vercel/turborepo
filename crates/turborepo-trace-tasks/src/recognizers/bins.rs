@@ -43,7 +43,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
-use turborepo_trace_core::{DirCache, UncertaintyKind, fsx};
+use turborepo_trace_core::{DirCache, Fsx, UncertaintyKind};
 
 use self::npm::Found;
 use crate::{
@@ -83,27 +83,7 @@ pub struct Resolved {
     pub recognition: Recognition,
 }
 
-/// The dir cache for link resolution and memo keys: the active shared cache
-/// (inside [`fsx::with_fs`], e.g. store builds), else one process-wide cache.
-/// Outside a shared cache `fsx::cache()` hands out a fresh cache per call,
-/// which would re-list every directory on each canonicalization; callers there
-/// (the `tasks` CLI, tests) are one-shot.
-pub(crate) fn link_cache() -> (Arc<DirCache>, bool) {
-    static PROCESS: OnceLock<Arc<DirCache>> = OnceLock::new();
-    // `fsx::cache()` returns the active shared cache, or a fresh one each call.
-    let (a, b) = (fsx::cache(), fsx::cache());
-    if Arc::ptr_eq(&a, &b) {
-        (a, true)
-    } else {
-        (
-            Arc::clone(PROCESS.get_or_init(|| Arc::new(DirCache::new()))),
-            false,
-        )
-    }
-}
-
-/// A memo of pure functions of the filesystem, per shared dir cache (only
-/// inside [`fsx::with_fs`]; elsewhere [`RecMemo::get_or`] just computes). The
+/// A memo of pure functions of the filesystem, per shared dir cache. The
 /// first computation runs under [`turborepo_trace_core::record::capture`];
 /// every use, the first included, replays what it observed into the caller's
 /// frame, so callers record exactly what recomputing would. Computations run
@@ -114,7 +94,7 @@ pub(crate) struct RecMemo<K, V> {
 }
 
 type RecMemoMap<K, V> = HashMap<
-    (usize, K),
+    (u64, K),
     (
         Weak<DirCache>,
         V,
@@ -129,18 +109,13 @@ impl<K: std::hash::Hash + Eq, V: Clone> RecMemo<K, V> {
         }
     }
 
-    pub(crate) fn get_or(&self, key: K, f: impl FnOnce() -> V) -> V {
+    pub(crate) fn get_or(&self, fs: &Fsx, key: K, f: impl FnOnce() -> V) -> V {
         use turborepo_trace_core::record;
-        let (cache, shared) = link_cache();
-        if !shared {
-            return f();
-        }
-        let k = (Arc::as_ptr(&cache) as usize, key);
+        let cache = fs.cache();
+        let k = (cache.id(), key);
         {
             let map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((w, v, obs)) = map.get(&k)
-                && w.upgrade().is_some_and(|c| Arc::ptr_eq(&c, &cache))
-            {
+            if let Some((_, v, obs)) = map.get(&k) {
                 let (v, obs) = (v.clone(), Arc::clone(obs));
                 drop(map);
                 record::replay(&obs);
@@ -155,10 +130,8 @@ impl<K: std::hash::Hash + Eq, V: Clone> RecMemo<K, V> {
                 map.retain(|_, (w, _, _)| w.strong_count() > 0);
             }
             match map.get(&k) {
-                Some((w, v, _)) if w.upgrade().is_some_and(|c| Arc::ptr_eq(&c, &cache)) => {
-                    v.clone()
-                }
-                _ => {
+                Some((_, v, _)) => v.clone(),
+                None => {
                     map.insert(k, (Arc::downgrade(&cache), v.clone(), Arc::clone(&obs)));
                     v
                 }
@@ -169,10 +142,10 @@ impl<K: std::hash::Hash + Eq, V: Clone> RecMemo<K, V> {
     }
 }
 
-/// Memo key: the dir cache's address and a path.
-type MemoKey = (usize, PathBuf);
+/// Memo key: the dir cache's identity and a path.
+type MemoKey = (u64, PathBuf);
 
-/// Values computed once per dir cache (see [`link_cache`]) and path.
+/// Values computed once per dir cache and path.
 pub(crate) struct Memo<V> {
     map: Mutex<HashMap<MemoKey, (Weak<DirCache>, V)>>,
 }
@@ -186,13 +159,11 @@ impl<V: Clone> Memo<V> {
 
     /// The memoized value for `key`, or `f()` (run under the lock). The flag
     /// tells whether the value was memoized.
-    pub(crate) fn get_or(&self, key: &Path, f: impl FnOnce() -> V) -> (V, bool) {
-        let (cache, _) = link_cache();
-        let k = (Arc::as_ptr(&cache) as usize, key.to_path_buf());
+    pub(crate) fn get_or(&self, fs: &Fsx, key: &Path, f: impl FnOnce() -> V) -> (V, bool) {
+        let cache = fs.cache();
+        let k = (cache.id(), key.to_path_buf());
         let mut map = self.map.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((w, v)) = map.get(&k)
-            && w.upgrade().is_some_and(|c| Arc::ptr_eq(&c, &cache))
-        {
+        if let Some((_, v)) = map.get(&k) {
             return (v.clone(), true);
         }
         if map.len() > 4096 {
@@ -204,22 +175,14 @@ impl<V: Clone> Memo<V> {
     }
 }
 
-/// [`wrapper::scan`], memoized. Inside a shared cache every task that runs the
-/// bin records what the scan observed (its spec depends on it): the files it
-/// read and the paths its import resolution looked for. With a plain memo the
-/// probes landed on whichever task scanned first, which depends on thread
-/// scheduling.
-fn scan_memo(file: &Path, pkg_dir: &Path) -> wrapper::Scan {
-    if link_cache().1 {
-        static R: OnceLock<RecMemo<PathBuf, wrapper::Scan>> = OnceLock::new();
-        return R
-            .get_or_init(RecMemo::new)
-            .get_or(file.to_path_buf(), || wrapper::scan(file, pkg_dir));
-    }
-    static M: OnceLock<Memo<wrapper::Scan>> = OnceLock::new();
-    M.get_or_init(Memo::new)
-        .get_or(file, || wrapper::scan(file, pkg_dir))
-        .0
+/// [`wrapper::scan`], memoized. Every task that runs the bin records what the
+/// scan observed (its spec depends on it): the files it read and the paths its
+/// import resolution looked for. With a plain memo the probes landed on
+/// whichever task scanned first, which depends on thread scheduling.
+fn scan_memo(fs: &Fsx, file: &Path, pkg_dir: &Path) -> wrapper::Scan {
+    static R: OnceLock<RecMemo<PathBuf, wrapper::Scan>> = OnceLock::new();
+    R.get_or_init(RecMemo::new)
+        .get_or(fs, file.to_path_buf(), || wrapper::scan(fs, file, pkg_dir))
 }
 
 /// Whether `prog` (as written) is an explicit `node_modules/.bin/x` path.
@@ -296,12 +259,12 @@ pub fn resolve_unknown(
 }
 
 /// The language of a bin file: by extension, else by shebang.
-fn bin_lang(file: &Path) -> EntryLang {
+fn bin_lang(fs: &Fsx, file: &Path) -> EntryLang {
     let l = EntryLang::of(file);
     if l != EntryLang::Auto {
         return l;
     }
-    let Ok(b) = fsx::read(file) else {
+    let Ok(b) = fs.read(file) else {
         return EntryLang::Auto;
     };
     let first = b.split(|&c| c == b'\n').next().unwrap_or(&[]);
@@ -338,23 +301,23 @@ fn first_party(
 ) -> Resolved {
     out.config(pkg_dir.join("package.json"));
     let args: Vec<&str> = cmd.args().collect();
-    if !fsx::is_file(file) {
+    if !cx.fs.is_file(file) {
         out.entry(file.to_path_buf(), EntryLang::of(file));
         out.membership(pkg_dir, "**", format!("bin `{name}` target not built"));
         out.uncertain(
             UncertaintyKind::GeneratedFile,
             format!("bin `{name}` ({via}) → `{}` does not exist", rel(file, cx)),
         );
-        add_existing_files(cmd, &args, out);
+        add_existing_files(cx.fs, cmd, &args, out);
         return Resolved {
             recognizer: ids::BIN,
             recognition: Recognition::Partial,
         };
     }
-    match bin_lang(file) {
+    match bin_lang(cx.fs, file) {
         EntryLang::Js => {
             out.entry(file.to_path_buf(), EntryLang::Js);
-            let scan = scan_memo(file, pkg_dir);
+            let scan = scan_memo(cx.fs, file, pkg_dir);
             // The bin is part of how the task runs what it starts: its entry file and the
             // files of its package that the entry imports define the task
             // ([`crate::runs`]).
@@ -407,7 +370,7 @@ fn first_party(
                     recognition: Recognition::Partial,
                 };
             }
-            add_existing_files(cmd, &args, out);
+            add_existing_files(cx.fs, cmd, &args, out);
             if scan.cwd {
                 out.membership(
                     cmd.cwd.clone(),
@@ -426,10 +389,10 @@ fn first_party(
         }
         EntryLang::Python => {
             out.entry(file.to_path_buf(), EntryLang::Python);
-            add_existing_files(cmd, &args, out);
+            add_existing_files(cx.fs, cmd, &args, out);
             Resolved {
                 recognizer: ids::BIN,
-                recognition: python_cwd(file, cmd, name, out),
+                recognition: python_cwd(cx.fs, file, cmd, name, out),
             }
         }
         lang => {
@@ -450,8 +413,8 @@ fn first_party(
 
 /// `Partial` plus a cwd membership if the Python file reads relative to the
 /// cwd.
-fn python_cwd(file: &Path, cmd: &Command, name: &str, out: &mut TaskSpec) -> Recognition {
-    let src = fsx::read(file).unwrap_or_default();
+fn python_cwd(fs: &Fsx, file: &Path, cmd: &Command, name: &str, out: &mut TaskSpec) -> Recognition {
+    let src = fs.read(file).unwrap_or_default();
     let src = String::from_utf8_lossy(&src);
     if src.contains("os.getcwd") || src.contains("Path.cwd") || src.contains("Path('.')") {
         out.membership(
@@ -482,7 +445,7 @@ fn third_party(
         let mut fwd = cmd.clone();
         fwd.argv[0] = Word::lit(t);
         fwd.redirects.clear();
-        if registry().find(&fwd).is_some() {
+        if registry().find_with(cx.fs, &fwd).is_some() {
             let rep = registry().recognize(&fwd, cx, out);
             return Resolved {
                 recognizer: ids::PACKAGE,
@@ -491,7 +454,7 @@ fn third_party(
         }
     }
     let args: Vec<&str> = cmd.args().collect();
-    add_existing_files(cmd, &args, out);
+    add_existing_files(cx.fs, cmd, &args, out);
     out.uncertain(
         UncertaintyKind::UnknownCommand,
         format!(
@@ -534,11 +497,11 @@ fn console_script(
         };
         out.config(cs.pyproject.clone());
         let args: Vec<&str> = cmd.args().collect();
-        add_existing_files(cmd, &args, out);
+        add_existing_files(cx.fs, cmd, &args, out);
         let recognition = match &cs.module_file {
             Some(f) => {
                 out.entry(f.clone(), EntryLang::Python);
-                python_cwd(f, cmd, name, out)
+                python_cwd(cx.fs, f, cmd, name, out)
             }
             None => {
                 out.entry(cs.probe.clone(), EntryLang::Python);
@@ -561,5 +524,21 @@ fn console_script(
     {
         let _ = (name, cmd, cx, out);
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Memo;
+
+    #[test]
+    fn memo_keeps_caches_apart() {
+        let a = crate::Fsx::default();
+        let b = crate::Fsx::default();
+        let memo = Memo::new();
+        assert_eq!(memo.get_or(&a, std::path::Path::new("k"), || 1), (1, false));
+        assert_eq!(memo.get_or(&a, std::path::Path::new("k"), || 2), (1, true));
+        assert_eq!(memo.get_or(&b, std::path::Path::new("k"), || 3), (3, false));
+        assert_eq!(memo.get_or(&b, std::path::Path::new("k"), || 4), (3, true));
     }
 }

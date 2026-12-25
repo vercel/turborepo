@@ -7,8 +7,12 @@
 
 use std::path::{Path, PathBuf};
 
-use turborepo_trace_core::fsx;
-use turborepo_trace_frameworks::{Framework, Fsx, jest::Jest, vitest::Vitest};
+use turborepo_trace_core::{Fsx, fsx};
+use turborepo_trace_frameworks::{Framework, jest::Jest, vitest::Vitest};
+
+fn new_fs() -> Fsx {
+    Fsx::new(std::sync::Arc::new(turborepo_trace_core::DirCache::new()))
+}
 
 fn write(root: &Path, rel: &str, contents: &str) {
     let p = root.join(rel);
@@ -51,7 +55,7 @@ fn a_jest_config_that_lists_its_own_directory_is_a_project_of_its_own_options() 
     );
     write(&r, "examples/one/package.json", "{}");
     write(&r, "examples/two/jest.config.js", "module.exports = {};\n");
-    let inputs = Jest.load(&r.join("jest.config.js"), &Fsx);
+    let inputs = Jest.load(&r.join("jest.config.js"), &new_fs());
     assert_eq!(roots(&inputs, &r), ["", "examples/one", "examples/two"]);
     // The project of the config itself has the config's options.
     let own = serde_json::to_string(&inputs.projects[0].discovery).unwrap();
@@ -68,14 +72,14 @@ fn a_projects_glob_that_matches_its_own_config_ends() {
         "export default { test: { projects: ['../*'] } };\n",
     );
     write(&r, "packages/a/src/a.ts", "export {};\n");
-    let inputs = Vitest.load(&r.join("packages/c/vitest.config.ts"), &Fsx);
+    let inputs = Vitest.load(&r.join("packages/c/vitest.config.ts"), &new_fs());
     assert_eq!(roots(&inputs, &r), ["packages/a", "packages/c"]);
     write(
         &r,
         "packages/c/jest.config.js",
         "module.exports = { projects: ['<rootDir>/../*'] };\n",
     );
-    let inputs = Jest.load(&r.join("packages/c/jest.config.js"), &Fsx);
+    let inputs = Jest.load(&r.join("packages/c/jest.config.js"), &new_fs());
     assert_eq!(roots(&inputs, &r), ["packages/a", "packages/c"]);
 }
 
@@ -93,7 +97,7 @@ fn configs_that_list_each_other_end() {
         "b/jest.config.js",
         "module.exports = { projects: ['<rootDir>/../a'] };\n",
     );
-    let inputs = Jest.load(&r.join("a/jest.config.js"), &Fsx);
+    let inputs = Jest.load(&r.join("a/jest.config.js"), &new_fs());
     assert_eq!(roots(&inputs, &r), ["a"]);
 }
 
@@ -111,7 +115,7 @@ fn the_log_of_a_projects_glob() {
     write(&r, "packages/a/jest.config.js", "module.exports = {};\n");
     write(&r, "packages/b/package.json", r#"{"name":"b"}"#);
     write(&r, "packages/b/src/deep/x.js", "");
-    let (inputs, log) = fsx::with_log(|| Jest.load(&r.join("jest.config.js"), &Fsx));
+    let (inputs, log) = fsx::with_log(|| Jest.load(&r.join("jest.config.js"), &new_fs()));
     assert_eq!(roots(&inputs, &r), ["packages/a", "packages/b"]);
     let rel = |p: &Path| p.strip_prefix(&r).unwrap().to_string_lossy().into_owned();
     let listed: Vec<(String, &str)> = log
@@ -157,7 +161,7 @@ fn the_choice_of_a_discovery_is_a_part_of_the_log() {
          ['**/*.spec.js'], verbose: shared.verbose };\n",
     );
     write(&r, "src/a.test.js", "");
-    let load = || fsx::with_log(|| Jest.load(&r.join("jest.config.js"), &Fsx));
+    let load = || fsx::with_log(|| Jest.load(&r.join("jest.config.js"), &new_fs()));
     let (inputs, log) = load();
     let choice = inputs.projects[0]
         .discovery
@@ -222,7 +226,7 @@ fn a_discovery_that_can_match_nothing_is_no_choice() {
     );
     write(&r, "src/a.test.js", "");
     write(&r, "src/b.spec.js", "");
-    let inputs = Jest.load(&r.join("jest.config.js"), &Fsx);
+    let inputs = Jest.load(&r.join("jest.config.js"), &new_fs());
     let d = &inputs.projects[0].discovery;
     let choice = d.choice.as_deref().expect("a choice");
     assert!(choice.fell_back && !choice.configured_can_match);
@@ -250,10 +254,9 @@ fn the_log_has_the_links_a_real_path_crossed() {
     write(&r, "src/real/x.js", "");
     turborepo_trace_core::os::symlink("real", r.join("src/linked")).unwrap();
     // Through a cache, as in a graph build: it knows the links of a real path.
-    let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
-    let (inputs, log) = fsx::with_fs(&fs, || {
-        fsx::with_log(|| Jest.load(&r.join("jest.config.js"), &Fsx))
-    });
+    let cache = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+    let fs = Fsx::new(cache);
+    let (inputs, log) = fsx::with_log(|| Jest.load(&r.join("jest.config.js"), &fs));
     let p = &inputs.projects[0];
     assert!(p.uncertainties.is_empty(), "{:?}", p.uncertainties);
     assert_eq!(
@@ -297,9 +300,8 @@ fn a_glob_goes_through_a_link_as_the_runner_s_library_does() {
     };
     let glob = |pattern: &str, dirs: bool, links: Links| {
         let abs = r.join(pattern);
-        fsx::with_fs(&fs, || {
-            rel(fsx::expand_glob(&abs.to_string_lossy(), dirs, links))
-        })
+        let handle = Fsx::new(std::sync::Arc::clone(&fs));
+        rel(handle.expand_glob(&abs.to_string_lossy(), dirs, links))
     };
     // A plain segment names the link: entered by node-glob and by the libraries
     // that follow links, not by a walk that skips them.
@@ -356,11 +358,11 @@ fn a_glob_goes_through_a_link_as_the_runner_s_library_does() {
 fn a_walk_through_a_link_logs_the_link_and_the_directories_behind_it() {
     let (_t, r) = tmp();
     linked_tree(&r, "jest.config.js");
-    let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+    let cache = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+    let fs = Fsx::new(cache);
     let pattern = r.join("pack*/**/jest.config.js");
-    let (found, log) = fsx::with_fs(&fs, || {
-        fsx::with_log(|| fsx::expand_glob(&pattern.to_string_lossy(), false, fsx::Links::Follow))
-    });
+    let (found, log) =
+        fsx::with_log(|| fs.expand_glob(&pattern.to_string_lossy(), false, fsx::Links::Follow));
     assert_eq!(found.len(), 3, "{found:?}");
     let rel = |p: &Path| p.strip_prefix(&r).unwrap().to_string_lossy().into_owned();
     let asked: Vec<String> = log.asked.iter().map(|p| rel(p)).collect();
@@ -395,10 +397,9 @@ fn a_linked_directory_in_a_jest_projects_glob() {
             "jest.config.js",
             &format!("module.exports = {{ projects: ['<rootDir>/{projects}'] }};\n"),
         );
-        let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
-        fsx::with_fs(&fs, || {
-            roots(&Jest.load(&r.join("jest.config.js"), &Fsx), &r)
-        })
+        let cache = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+        let fs = Fsx::new(cache);
+        roots(&Jest.load(&r.join("jest.config.js"), &fs), &r)
     };
     assert_eq!(
         load("packages/*/jest.config.js"),
@@ -425,10 +426,9 @@ fn a_linked_directory_in_a_vitest_projects_glob() {
             "vitest.config.js",
             &format!("export default {{ test: {{ projects: ['{projects}'] }} }};\n"),
         );
-        let fs = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
-        let mut found = fsx::with_fs(&fs, || {
-            roots(&Vitest.load(&r.join("vitest.config.js"), &Fsx), &r)
-        });
+        let cache = std::sync::Arc::new(turborepo_trace_core::DirCache::new());
+        let fs = Fsx::new(cache);
+        let mut found = roots(&Vitest.load(&r.join("vitest.config.js"), &fs), &r);
         found.sort();
         found
     };

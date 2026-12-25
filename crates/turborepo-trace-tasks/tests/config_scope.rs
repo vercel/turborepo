@@ -14,12 +14,15 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     registry::{Budget, RecognizeCx, registry},
     shell,
     spec::TaskSpec,
 };
+
+fn test_fs() -> &'static turborepo_trace_core::Fsx {
+    Box::leak(Box::new(turborepo_trace_core::Fsx::default()))
+}
 
 /// Entries in the config. Each one is two extracted values, so a per-value copy
 /// of the config is what makes memory quadratic.
@@ -159,7 +162,7 @@ fn a_large_config_is_extracted_without_copying_it_per_value() {
         scripts: &[],
         depth: 0,
         budget: &Budget::default(),
-        fs: &Fsx,
+        fs: test_fs(),
     };
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);

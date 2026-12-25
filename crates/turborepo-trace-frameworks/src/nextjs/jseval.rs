@@ -320,8 +320,8 @@ impl JsFile {
     }
 
     /// Reads and parses a file.
-    pub fn read(path: &Path) -> Option<JsFile> {
-        let src = turborepo_trace_core::fsx::read(path).ok()?;
+    pub fn read(fs: &turborepo_trace_core::Fsx, path: &Path) -> Option<JsFile> {
+        let src = fs.read(path).ok()?;
         Some(JsFile::parse(path, src))
     }
 
@@ -2128,12 +2128,12 @@ impl JsFile {
 /// Resolves first-party module specifiers to files.
 pub trait ImportResolver {
     /// The file `spec` imported from `from` refers to, if first-party.
-    fn resolve(&self, from: &Path, spec: &str) -> Option<PathBuf>;
+    fn resolve(&self, fs: &turborepo_trace_core::Fsx, from: &Path, spec: &str) -> Option<PathBuf>;
 }
 
 impl ImportResolver for crate::common::SimpleResolver {
-    fn resolve(&self, from: &Path, spec: &str) -> Option<PathBuf> {
-        crate::common::ModuleResolver::resolve(self, spec, from.parent()?)
+    fn resolve(&self, fs: &turborepo_trace_core::Fsx, from: &Path, spec: &str) -> Option<PathBuf> {
+        crate::common::ModuleResolver::resolve(self, fs, spec, from.parent()?)
     }
 }
 
@@ -2143,6 +2143,7 @@ type DeclMemo = HashMap<(u32, String), Option<(u32, String)>>;
 /// A cache of parsed files plus the import resolver.
 pub struct Files<'r> {
     resolver: &'r dyn ImportResolver,
+    pub(crate) fs: &'r turborepo_trace_core::Fsx,
     cache: RefCell<HashMap<PathBuf, Option<Rc<JsFile>>>>,
     by_id: RefCell<Vec<Rc<JsFile>>>,
     /// `(importing file id, local name)` → `(declaring file id, local name
@@ -2152,9 +2153,10 @@ pub struct Files<'r> {
 
 impl<'r> Files<'r> {
     /// A cache over `resolver`.
-    pub fn new(resolver: &'r dyn ImportResolver) -> Self {
+    pub fn new(resolver: &'r dyn ImportResolver, fs: &'r turborepo_trace_core::Fsx) -> Self {
         Files {
             resolver,
+            fs,
             cache: RefCell::new(HashMap::new()),
             by_id: RefCell::new(Vec::new()),
             decls: RefCell::new(HashMap::new()),
@@ -2204,7 +2206,8 @@ impl<'r> Files<'r> {
             let cache = self.cache.borrow();
             paths.iter().filter(|p| !cache.contains_key(*p)).collect()
         };
-        let parsed: Vec<Option<JsFile>> = todo.par_iter().map(|p| JsFile::read(p)).collect();
+        let parsed: Vec<Option<JsFile>> =
+            todo.par_iter().map(|p| JsFile::read(self.fs, p)).collect();
         for (p, f) in todo.into_iter().zip(parsed) {
             let f = f.map(|f| self.register(f));
             self.cache.borrow_mut().insert(p.clone(), f);
@@ -2224,7 +2227,7 @@ impl<'r> Files<'r> {
         if let Some(f) = self.cache.borrow().get(path) {
             return f.clone();
         }
-        let f = JsFile::read(path).map(|f| self.register(f));
+        let f = JsFile::read(self.fs, path).map(|f| self.register(f));
         self.cache
             .borrow_mut()
             .insert(path.to_path_buf(), f.clone());
@@ -2250,7 +2253,7 @@ impl<'r> Files<'r> {
 
     /// Resolves an import of `from`.
     pub fn resolve(&self, from: &Path, spec: &str) -> Option<PathBuf> {
-        self.resolver.resolve(from, spec)
+        self.resolver.resolve(self.fs, from, spec)
     }
 
     /// The file and local name the export `name` of `f` is declared under,
@@ -3452,7 +3455,7 @@ impl<'a, 'r> Eval<'a, 'r> {
             format!("{}.{}", p.name, path.join("."))
         };
         let chain: Vec<&str> = path.iter().map(String::as_str).collect();
-        let src = super::source::param_source(f, func, param, &chain);
+        let src = super::source::param_source(self.files.fs, f, func, param, &chain);
         if p.rest {
             return wild_from(&name, src);
         }
@@ -4469,7 +4472,10 @@ mod tests {
     /// The value of the argument of the call of `needle` in `code`.
     fn eval_call(code: &str, needle: &str) -> Vec<Tpl> {
         let resolver = SimpleResolver::default();
-        let files = Files::new(&resolver);
+        let fs = turborepo_trace_core::Fsx::new(std::sync::Arc::new(
+            turborepo_trace_core::DirCache::new(),
+        ));
+        let files = Files::new(&resolver, &fs);
         let f = files.insert(JsFile::parse(
             std::path::Path::new("/app/x.tsx"),
             code.as_bytes().to_vec(),
@@ -4508,7 +4514,10 @@ mod tests {
     /// The alternatives of the argument of the first call of `needle`.
     fn alts(path: &str, code: &str, needle: &str) -> Vec<Tpl> {
         let resolver = SimpleResolver::default();
-        let files = Files::new(&resolver);
+        let fs = turborepo_trace_core::Fsx::new(std::sync::Arc::new(
+            turborepo_trace_core::DirCache::new(),
+        ));
+        let files = Files::new(&resolver, &fs);
         let f = files.insert(JsFile::parse(Path::new(path), code.as_bytes().to_vec()));
         let k = (0..f.toks.len())
             .find(|&k| f.text(k) == needle && f.kind(k + 1) == TokKind::LParen)
