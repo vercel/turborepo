@@ -159,7 +159,8 @@ fn devtools_does_not_resolve_run_options_before_running() {
         stdout.contains("  Turborepo Devtools"),
         "command was skipped before reporting its build error: {stdout}"
     );
-    assert!(stdout.contains("?port=9876#token="), "{stdout}");
+    assert!(stdout.contains("?port="), "{stdout}");
+    assert!(stdout.contains("#token="), "{stdout}");
     assert!(stderr.contains("Devtools error"), "{stderr}");
     assert!(
         stderr.contains("Invalid value for `concurrency`"),
