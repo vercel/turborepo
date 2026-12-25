@@ -3,8 +3,8 @@
 use std::{borrow::Cow, collections::HashSet, path::Path, sync::Mutex};
 
 use turborepo_trace_core::{
-    Base, CachedExtraction, LangId, Part, Phase, RawRef, RefFlags, RefKind, Span, Specifier,
-    Tracer, Uncertainty, UncertaintyKind,
+    Base, CachedExtraction, LangId, Origin, Part, Phase, RawRef, RefFlags, RefKind, Span,
+    Specifier, Tracer, Uncertainty, UncertaintyKind,
 };
 use turborepo_trace_graph as q;
 
@@ -51,33 +51,23 @@ fn kind_index(k: RefKind) -> u8 {
         .expect("listed kind") as u8
 }
 
-/// The query-side uncertainty kind of a stored index.
-// Invariant: the graph crate's vocabulary has the same names as core's (unit-tested).
-#[allow(clippy::expect_used)]
-pub fn query_unc_kind(i: u8) -> q::UncertaintyKind {
-    let k = UNCERTAINTY_KINDS
+/// The uncertainty kind of a stored index.
+pub fn query_unc_kind(i: u8) -> UncertaintyKind {
+    UNCERTAINTY_KINDS
         .get(i as usize)
         .copied()
-        .unwrap_or(UncertaintyKind::UnsupportedSyntax);
-    q::UncertaintyKind::parse(k.as_str()).expect("same vocabulary")
+        .unwrap_or(UncertaintyKind::UnsupportedSyntax)
 }
 
 /// The packed query attribute of a core edge.
-// Invariant: the graph crate's vocabulary has the same names as core's (unit-tested).
-#[allow(clippy::expect_used)]
 pub fn edge_attr(kind: RefKind, phase: Phase, flags: RefFlags) -> u16 {
-    let k = q::RefKind::parse(kind.as_str()).expect("same vocabulary");
-    let p = match phase {
-        Phase::Runtime => q::Phase::Runtime,
-        Phase::Build => q::Phase::Build,
-    };
-    // Bits 0..5 are shared; core `NAMES` is not carried over, core `LOCATED` has
-    // its own query bit (bits 6 and 7 of the query set are the store's marks).
+    // Bits 0..4 are shared; core `NAMES` is not carried over and `LOCATED` has
+    // its own query flag bit.
     let mut f = q::RefFlags::from_bits_truncate(flags.bits() as u8 & 0x1f);
     if flags.contains(RefFlags::LOCATED) {
         f |= q::RefFlags::LOCATED;
     }
-    let mut attr = q::EdgeAttr::new(k, p, f);
+    let mut attr = q::EdgeAttr::new(kind, phase, f);
     if flags.contains(RefFlags::CONFIG) {
         attr = attr.config();
     }
@@ -107,24 +97,15 @@ fn origin_index(o: turborepo_trace_core::Origin) -> u8 {
         .expect("listed origin") as u8
 }
 
-/// The query-side origin of a stored index.
-// Invariant: the graph crate's vocabulary has the same names as core's (unit-tested).
-#[allow(clippy::expect_used)]
-pub fn query_origin(i: u8) -> q::Origin {
-    let o = turborepo_trace_core::Origin::ALL
-        .get(i as usize)
-        .copied()
-        .unwrap_or_default();
-    q::Origin::parse(o.as_str()).expect("same vocabulary")
+/// The origin of a stored index.
+pub fn query_origin(i: u8) -> Origin {
+    Origin::ALL.get(i as usize).copied().unwrap_or_default()
 }
 
 /// The stored effect ([`crate::shard::FileUncRec::effect`]) of a reference
 /// kind.
-// Invariant: the graph crate's vocabulary has the same names as core's (unit-tested).
-#[allow(clippy::expect_used)]
 pub fn effect_of(kind: RefKind) -> u8 {
-    let k = q::RefKind::parse(kind.as_str()).expect("same vocabulary");
-    match q::Effect::of(k) {
+    match q::Effect::of(kind) {
         q::Effect::None => crate::shard::EFFECT_NONE,
         q::Effect::Load => crate::shard::EFFECT_LOAD,
         q::Effect::Read => crate::shard::EFFECT_READ,
@@ -427,20 +408,30 @@ mod tests {
 
     #[test]
     fn vocabularies_match_query() {
-        assert_eq!(UNCERTAINTY_KINDS.len(), q::UncertaintyKind::ALL.len());
+        assert_eq!(UNCERTAINTY_KINDS, UncertaintyKind::ALL);
         for (i, k) in UNCERTAINTY_KINDS.iter().enumerate() {
+            assert_eq!(query_unc_kind(i as u8), *k);
             assert_eq!(query_unc_kind(i as u8).as_str(), k.as_str());
         }
+        assert_eq!(query_unc_kind(u8::MAX), UncertaintyKind::UnsupportedSyntax);
         for k in RefKind::ALL {
-            assert!(q::RefKind::parse(k.as_str()).is_some(), "{k}");
+            assert_eq!(RefKind::parse(k.as_str()), Some(k), "{k}");
         }
+        for (i, o) in Origin::ALL.iter().enumerate() {
+            assert_eq!(query_origin(i as u8), *o);
+        }
+        assert_eq!(query_origin(u8::MAX), Origin::Unknown);
         let a = q::EdgeAttr(edge_attr(
             RefKind::Require,
             Phase::Runtime,
             RefFlags::OPTIONAL | RefFlags::TYPE_ONLY,
         ));
-        assert_eq!(a.kind(), q::RefKind::Require);
+        assert_eq!(a.kind(), RefKind::Require);
         assert!(a.flags().contains(q::RefFlags::TYPE_ONLY));
+        assert_eq!(
+            a.flags().names().collect::<Vec<_>>(),
+            ["optional", "type_only"]
+        );
     }
 
     #[test]

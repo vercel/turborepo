@@ -4,6 +4,7 @@
 use std::{borrow::Cow, fmt};
 
 use bitflags::bitflags;
+use serde::{Deserialize, Serialize};
 
 pub use crate::lexkit::Span;
 
@@ -30,7 +31,8 @@ impl FileId {
 }
 
 /// What a reference means to the program that contains it.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RefKind {
     /// Static import (`import x from`, `import a.b`, Go `import`).
     Import,
@@ -54,10 +56,6 @@ pub enum RefKind {
     Worker,
     /// A child process script (`child_process.fork`).
     ChildProcess,
-    /// A static asset referenced by location rather than read through a tracked
-    /// API, such as `new URL('./x.png', import.meta.url)` or a data file
-    /// located by a package special case. A leaf with reason `asset`.
-    Asset,
     /// A native addon (`.node`, Python extension module).
     NativeAddon,
     /// A shared library loaded by a native addon.
@@ -65,6 +63,10 @@ pub enum RefKind {
     /// A manifest consulted during resolution (`package.json`, `go.mod`,
     /// `Cargo.toml`).
     Manifest,
+    /// A static asset referenced by location rather than read through a tracked
+    /// API, such as `new URL('./x.png', import.meta.url)` or a data file
+    /// located by a package special case. A leaf with reason `asset`.
+    Asset,
 }
 
 impl RefKind {
@@ -106,6 +108,16 @@ impl RefKind {
             RefKind::Manifest => "manifest",
             RefKind::Asset => "asset",
         }
+    }
+
+    /// Parses a stable name ([`RefKind::as_str`]).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// All stable names, in declaration order, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(|k| k.as_str())
     }
 
     /// Whether targets of this kind are source code that should itself be
@@ -163,7 +175,8 @@ impl fmt::Display for RefKind {
 }
 
 /// When a file is needed.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Phase {
     /// Needed to run the program.
     Runtime,
@@ -172,12 +185,31 @@ pub enum Phase {
 }
 
 impl Phase {
+    /// Every phase, in declaration order.
+    pub const ALL: [Phase; 2] = [Phase::Runtime, Phase::Build];
+
     /// Stable lowercase name used in outputs.
     pub const fn as_str(self) -> &'static str {
         match self {
             Phase::Runtime => "runtime",
             Phase::Build => "build",
         }
+    }
+
+    /// Parses a stable name ([`Phase::as_str`]).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+
+    /// All stable names, in declaration order, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(|p| p.as_str())
+    }
+}
+
+impl fmt::Display for Phase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -534,7 +566,10 @@ pub struct Uncertainty {
 /// Values the analysis knows to lie outside the repository (temporary
 /// directories, absolute system paths) are not uncertain at all and get no
 /// record.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Origin {
     /// Not analyzed, or the analysis could not tell.
     #[default]
@@ -583,6 +618,22 @@ impl Origin {
             Origin::Call => "call",
             Origin::Data => "data",
         }
+    }
+
+    /// Parses a stable name ([`Origin::as_str`]).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|o| o.as_str() == s)
+    }
+
+    /// All stable names, in declaration order, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(|o| o.as_str())
+    }
+}
+
+impl fmt::Display for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -638,7 +689,8 @@ impl Uncertainty {
 }
 
 /// Categories of uncertainty.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UncertaintyKind {
     /// `require(x)`: nothing known.
     ComputedSpecifier,
@@ -683,6 +735,26 @@ pub enum UncertaintyKind {
 }
 
 impl UncertaintyKind {
+    /// Every kind, in declaration order (the index stored in shards).
+    pub const ALL: [UncertaintyKind; 16] = [
+        UncertaintyKind::ComputedSpecifier,
+        UncertaintyKind::PartialSpecifier,
+        UncertaintyKind::PatternTooBroad,
+        UncertaintyKind::UnresolvedSpecifier,
+        UncertaintyKind::AliasedLoader,
+        UncertaintyKind::EvalLike,
+        UncertaintyKind::EnvDependent,
+        UncertaintyKind::CwdDependent,
+        UncertaintyKind::ConditionalResolution,
+        UncertaintyKind::GeneratedFile,
+        UncertaintyKind::CaseMismatch,
+        UncertaintyKind::ParseIncomplete,
+        UncertaintyKind::UnsupportedSyntax,
+        UncertaintyKind::OutsideBase,
+        UncertaintyKind::UnknownCommand,
+        UncertaintyKind::ShellUnsupported,
+    ];
+
     /// Stable snake_case name used in outputs.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -703,6 +775,16 @@ impl UncertaintyKind {
             UncertaintyKind::UnknownCommand => "unknown_command",
             UncertaintyKind::ShellUnsupported => "shell_unsupported",
         }
+    }
+
+    /// Parses a stable name ([`UncertaintyKind::as_str`]).
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// All stable names, in declaration order, for error messages.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::ALL.into_iter().map(|k| k.as_str())
     }
 }
 
@@ -816,5 +898,52 @@ mod tests {
         assert_eq!(r.base, Base::Cwd);
         assert_eq!(r.flags, RefFlags::OPTIONAL);
         assert_eq!(r.phase, Phase::Build);
+    }
+
+    #[test]
+    fn vocabulary_names_and_serde() {
+        for (i, k) in RefKind::ALL.into_iter().enumerate() {
+            assert_eq!(k as usize, i);
+            assert_eq!(RefKind::parse(k.as_str()), Some(k));
+            let json = format!("\"{}\"", k.as_str());
+            assert_eq!(serde_json::to_string(&k).unwrap(), json);
+            assert_eq!(serde_json::from_str::<RefKind>(&json).unwrap(), k);
+        }
+        for (i, p) in Phase::ALL.into_iter().enumerate() {
+            assert_eq!(p as usize, i);
+            assert_eq!(Phase::parse(p.as_str()), Some(p));
+            let json = format!("\"{}\"", p.as_str());
+            assert_eq!(serde_json::to_string(&p).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Phase>(&json).unwrap(), p);
+        }
+        for (i, k) in UncertaintyKind::ALL.into_iter().enumerate() {
+            assert_eq!(k as usize, i);
+            assert_eq!(UncertaintyKind::parse(k.as_str()), Some(k));
+            let json = format!("\"{}\"", k.as_str());
+            assert_eq!(serde_json::to_string(&k).unwrap(), json);
+            assert_eq!(serde_json::from_str::<UncertaintyKind>(&json).unwrap(), k);
+        }
+        for (i, o) in Origin::ALL.into_iter().enumerate() {
+            assert_eq!(o as usize, i);
+            assert_eq!(Origin::parse(o.as_str()), Some(o));
+            let json = format!("\"{}\"", o.as_str());
+            assert_eq!(serde_json::to_string(&o).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Origin>(&json).unwrap(), o);
+        }
+        assert_eq!(RefKind::parse("nope"), None);
+        let err = serde_json::from_str::<RefKind>("\"nope\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown variant `nope`"), "{err}");
+        assert_eq!(
+            RefKind::names().collect::<Vec<_>>(),
+            RefKind::ALL
+                .into_iter()
+                .map(|k| k.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(Phase::names().collect::<Vec<_>>(), ["runtime", "build"]);
+        assert_eq!(UncertaintyKind::names().count(), 16);
+        assert_eq!(Origin::names().count(), 8);
     }
 }
