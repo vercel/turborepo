@@ -71,6 +71,7 @@ mod trace;
 pub use analyze::{AnalyzeInput, AnalyzedEdge, CachedExtraction, FILE_HEAD_BYTES, FileAnalysis};
 pub use boundary::PackageBoundary;
 pub use fs::DirCache;
+pub use fsx::Fsx;
 pub use intern::PathInterner;
 pub use lang::{
     EnvRoot, ExtraEdge, ExtractCx, LangId, Language, LanguageSet, PackageIdentity, ProjectCx,

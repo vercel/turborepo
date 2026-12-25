@@ -3,9 +3,9 @@
 //! One JSON document for a CI pipeline. It carries two things side by side:
 //!
 //! - what the selection **would** run: per package, the `selected` test files
-//!   with the class of their reason, the `unselected` ones (known and cleared)
-//!   and the `unknown` ones (files that look like tests and are no entry of
-//!   this evaluation);
+//!   with the reason they are selected, the `unselected` ones (known and
+//!   cleared) and the `unknown` ones (files that look like tests and are no
+//!   entry of this evaluation);
 //! - what the caller **must** run: `run`, at the top and per package. It is
 //!   decided by the [`Mode`]: `shadow` (the default) makes it the full set,
 //!   `enforce` makes it the selection. It is also the full set whenever
@@ -30,10 +30,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use turborepo_trace_core::glob::Glob;
 use turborepo_trace_graph::{
-    AffectedReport, Cause, Change, EntryResult, GraphView, NodeId, NodeSet, PackageId,
-    PackageVersion, Verdict,
+    AffectedReport, Change, GraphView, NodeId, NodeSet, PackageId, PackageVersion, Verdict,
+    glob::Glob,
 };
 use turborepo_trace_store::Graph;
 
@@ -41,7 +40,7 @@ use turborepo_trace_store::Graph;
 pub(crate) const SCHEMA: &str = "turbotrace-selection";
 /// The `version` field: bumped when a field changes meaning or goes away. New
 /// fields don't bump it.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 /// The debug variable of the switch ([`Mode`]): `TURBO_TRACE_DEBUG_MODE`.
 pub(crate) const MODE_ENV: &str = "MODE";
 /// The switch: what `run` carries.
@@ -128,19 +127,8 @@ pub(crate) struct Reason {
 pub(crate) struct Selected {
     /// Relative to the repository root.
     pub(crate) path: String,
-    /// The class of the chain `--explain` prints for it: `test-changed` (the
-    /// file itself), `change` (a changed file reaches it), `dependency` (a
-    /// third-party package resolves differently), `name` (a string of
-    /// loaded code names a changed path), `task` (a CI job, a script or a
-    /// service that runs it changed), `uncertain` (it reaches code that can't
-    /// be analyzed: selected on every change), `unknown` (the same when
-    /// uncertain tests are reported as unknown), `not-in-graph` (an entry that
-    /// is no traced source file).
-    pub(crate) reason: String,
-    /// What the chain starts at: the changed path, the package, or the file
-    /// with the uncertain site. Absent for `test-changed`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) via: Option<String>,
+    /// Why the file is selected.
+    pub(crate) reason: crate::api::Reason,
     /// The frameworks that run the file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) frameworks: Vec<String>,
@@ -475,54 +463,6 @@ fn test_like(path: &str, js: bool, py: bool, go: bool) -> bool {
     }
 }
 
-/// The class of an entry's reason and what its chain starts at.
-pub(crate) fn reason_of(g: &Graph, e: &EntryResult) -> (&'static str, Option<String>) {
-    let entry = g.path(e.entry);
-    let site = || {
-        e.uncertain
-            .as_ref()
-            .map(|u| g.path(u.node).to_owned())
-            .filter(|p| p != entry)
-    };
-    if e.verdict == Verdict::Unknown {
-        return ("unknown", site());
-    }
-    let first_is_task = e
-        .witness
-        .first()
-        .is_some_and(|&n| turborepo_trace_store::tasks::is_pseudo_lang(g.lang(n)));
-    let from = |path: &str| {
-        if path == entry {
-            ("test-changed", None)
-        } else if first_is_task {
-            ("task", Some(path.to_owned()))
-        } else {
-            ("change", Some(path.to_owned()))
-        }
-    };
-    match (&e.cause, &e.uncertain) {
-        (Some(Cause::Package { package }), _) => {
-            let info = g.package_info(*package);
-            (
-                "dependency",
-                Some(format!("{}@{}", info.name, info.version.as_str())),
-            )
-        }
-        (Some(Cause::Named { path, .. }), _) => ("name", Some(path.clone())),
-        (Some(Cause::Modified { path } | Cause::Deleted { path }), _) => from(path),
-        (Some(Cause::Probe { added, .. }), _) => from(added),
-        (Some(Cause::Membership { path, .. } | Cause::Scope { path, .. }), _) => from(path),
-        (None, Some(_)) => ("uncertain", site()),
-        (None, None) => (
-            "change",
-            e.witness
-                .first()
-                .map(|&n| g.path(n).to_owned())
-                .filter(|p| p != entry),
-        ),
-    }
-}
-
 /// The entries of `sorted` (by path) whose path is `dir` or below it, as
 /// [`under`] says: `dir` itself, then the contiguous range of paths that start
 /// with `dir/`.
@@ -603,14 +543,12 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
             continue;
         }
         hit.insert(e.entry);
-        let (reason, via) = reason_of(g, e);
         acc.entry(dir_of_node(e.entry))
             .or_default()
             .selected
             .push(Selected {
                 path: g.path(e.entry).to_owned(),
-                reason: reason.to_owned(),
-                via,
+                reason: crate::api::Reason::from_cause(g, e),
                 frameworks: g
                     .test_frameworks(e.entry)
                     .into_iter()
@@ -638,8 +576,7 @@ pub(crate) fn build(i: &Input<'_>) -> Document {
         match i.missing_verdict {
             Some(_) => a.selected.push(Selected {
                 path: m.clone(),
-                reason: "not-in-graph".to_owned(),
-                via: None,
+                reason: crate::api::Reason::NotInGraph,
                 frameworks: Vec::new(),
             }),
             None => a.unselected.push(m.clone()),
@@ -1159,6 +1096,27 @@ mod tests {
     }
 
     #[test]
+    fn selected_reason_round_trips_as_a_typed_reason() {
+        let selected = Selected {
+            path: "a.test.js".to_owned(),
+            reason: crate::api::Reason::FileChanged {
+                file_path: "src/a.js".to_owned(),
+            },
+            frameworks: vec!["jest".to_owned()],
+        };
+        let value = serde_json::to_value(&selected).unwrap();
+        assert_eq!(
+            value["reason"],
+            serde_json::json!({
+                "__typename": "FileChanged",
+                "filePath": "src/a.js",
+            })
+        );
+        assert!(value.get("via").is_none());
+        assert_eq!(serde_json::from_value::<Selected>(value).unwrap(), selected);
+    }
+
+    #[test]
     fn reads_only_its_own_version() {
         let doc = Document::failed(
             Mode::Shadow,
@@ -1170,12 +1128,15 @@ mod tests {
         );
         let text = serde_json::to_string(&doc).unwrap();
         assert_eq!(Document::parse(&text).unwrap(), doc);
-        let other = text.replace("\"version\":1", "\"version\":2");
+        let other = text.replace(
+            &format!("\"version\":{VERSION}"),
+            &format!("\"version\":{}", VERSION + 1),
+        );
         assert!(
             Document::parse(&other)
                 .unwrap_err()
                 .to_string()
-                .contains("version 2")
+                .contains(&format!("version {}", VERSION + 1))
         );
         let other = text.replace(SCHEMA, "something-else");
         assert!(Document::parse(&other).is_err());

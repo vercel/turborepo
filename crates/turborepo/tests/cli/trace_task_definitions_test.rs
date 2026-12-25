@@ -25,7 +25,7 @@ use std::{
 
 use turborepo_trace_tasks::{
     Options, TaskRef, analyze_package,
-    sources::{SourceCx, TaskSource, Workspace, turbo::Turbo},
+    sources::{Fsx, SourceCx, TaskSource, Workspace, turbo::Turbo},
 };
 
 use crate::common::{run_turbo_with_env, setup};
@@ -233,6 +233,7 @@ fn trace_side(
         let cx = SourceCx {
             workspace: ws,
             package: pkg,
+            fs: &Fsx,
         };
         for t in analyze_package(ws, pkg, &Options::default()) {
             tasks.insert(

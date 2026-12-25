@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use turborepo_trace_core::Fsx;
 use turborepo_trace_tasks::{
     Options, discover,
     registry::{Budget, RecognizeCx, registry},
@@ -62,6 +63,7 @@ fn family(name: &str) -> String {
             scripts: &scripts,
             depth: 0,
             budget: &Budget::default(),
+            fs: &Fsx,
         };
         let mut recs = Vec::new();
         for c in &parsed.commands {
