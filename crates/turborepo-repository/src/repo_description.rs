@@ -12,10 +12,7 @@ use crate::package_manager::{Family, JsPackageManager, PackageManagerVariant, Re
 /// The facts TypeScript tools need about one repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(
-    export,
-    export_to = "../../../packages/turbo-utils/src/generated/repo-description.ts"
-)]
+#[ts(export_to = "../../../packages/turbo-utils/src/generated/repo-description.ts")]
 pub struct RepoDescription {
     /// Absolute path to the repository root.
     pub root: String,
@@ -210,33 +207,50 @@ mod tests {
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../packages/turbo-utils/src/generated/repo-description.ts");
-        let declarations = [
-            RepoDescription::decl(),
-            RepoPackageManager::decl(),
-            RepoPackage::decl(),
-            RegistryCommand::decl(),
-            PackageManagerVariant::decl(),
-            Family::decl(),
-        ];
-        // `#[ts(export)]` writes this file from a generated test that runs in
-        // parallel with this one; retry until a complete write is visible.
-        let mut last_missing = None;
-        for _ in 0..100 {
-            let Ok(generated) = std::fs::read_to_string(&path) else {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                continue;
-            };
-            last_missing = declarations
-                .iter()
-                .find(|declaration| !generated.contains(&format!("export {declaration}")))
-                .cloned();
-            if last_missing.is_none() {
-                return;
+        let generated = std::fs::read_to_string(&path).unwrap();
+        for (kind, declaration, docs) in [
+            (
+                "RepoDescription",
+                RepoDescription::decl(),
+                RepoDescription::docs(),
+            ),
+            (
+                "RepoPackageManager",
+                RepoPackageManager::decl(),
+                RepoPackageManager::docs(),
+            ),
+            ("RepoPackage", RepoPackage::decl(), RepoPackage::docs()),
+            (
+                "RegistryCommand",
+                RegistryCommand::decl(),
+                RegistryCommand::docs(),
+            ),
+            (
+                "PackageManagerVariant",
+                PackageManagerVariant::decl(),
+                PackageManagerVariant::docs(),
+            ),
+            ("PackageManagerFamily", Family::decl(), Family::docs()),
+        ] {
+            assert!(
+                generated.contains(&format!("export {declaration}")),
+                "generated TypeScript is missing {kind}"
+            );
+            if let Some(docs) = docs {
+                assert!(
+                    generated.contains(&docs),
+                    "generated TypeScript is missing the docs for {kind}"
+                );
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let declaration = last_missing.expect("file never became readable");
-        panic!("generated TypeScript is missing {declaration}");
+    }
+
+    #[test]
+    #[ignore = "regenerates the committed TypeScript file; run with --ignored"]
+    fn export_bindings_repodescription() {
+        use ts_rs::TS;
+
+        RepoDescription::export_all().expect("could not export RepoDescription");
     }
 
     #[test]
