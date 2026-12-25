@@ -1,6 +1,8 @@
 use std::{fmt, str::FromStr as _};
 
-use globwalk::{Matcher, PatternSet, Settings, ValidatedGlob, WalkError, WalkType};
+use globwalk::{
+    Matcher, PatternSet, Settings, ValidatedGlob, WalkError, WalkType, fix_glob_pattern,
+};
 use itertools::Itertools as _;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathError};
 
@@ -65,6 +67,20 @@ impl PartialEq for WorkspaceGlobs {
 
 impl Eq for WorkspaceGlobs {}
 
+fn first_invalid_directory_glob(
+    raw_inclusions: &[String],
+    raw_exclusions: &[String],
+) -> Option<Error> {
+    raw_inclusions.iter().chain(raw_exclusions).find_map(|raw| {
+        let fixed = fix_glob_pattern(raw).into_owned();
+        let single = PatternSet::new(std::slice::from_ref(&fixed), &[] as &[String]);
+        single
+            .exact_matcher()
+            .err()
+            .map(|err| Error::invalid_glob(fixed, err))
+    })
+}
+
 fn compile_directory_matcher(
     raw_inclusions: &[String],
     raw_exclusions: &[String],
@@ -72,11 +88,13 @@ fn compile_directory_matcher(
     PatternSet::new(raw_inclusions, raw_exclusions)
         .exact_matcher()
         .map_err(|err| {
-            let fixed = match &err {
-                WalkError::BadPattern(pattern, _) => pattern.clone(),
-                _ => raw_inclusions.iter().chain(raw_exclusions).join(","),
-            };
-            Error::invalid_glob(fixed, err)
+            first_invalid_directory_glob(raw_inclusions, raw_exclusions).unwrap_or_else(|| {
+                let fixed = match &err {
+                    WalkError::BadPattern(pattern, _) => pattern.clone(),
+                    _ => raw_inclusions.iter().chain(raw_exclusions).join(","),
+                };
+                Error::invalid_glob(fixed, err)
+            })
         })
 }
 
@@ -194,19 +212,25 @@ mod test {
     #[test]
     fn directory_globs_preserve_error_context() {
         for pattern in ["[", "{a,", "<a:0,0>"] {
-            let err = WorkspaceGlobs::new(vec![pattern], vec![]).unwrap_err();
-            assert!(
-                matches!(err, Error::Glob { .. }),
-                "{pattern}: expected a glob error"
-            );
-            assert!(
-                err.to_string()
-                    .starts_with(&format!("Invalid workspace glob {pattern}: ")),
-                "{pattern}: {err}"
-            );
+            for (inclusions, exclusions) in [
+                (vec![pattern], Vec::<&str>::new()),
+                (Vec::<&str>::new(), vec![pattern]),
+            ] {
+                let err = WorkspaceGlobs::new(inclusions, exclusions).unwrap_err();
+                assert!(
+                    matches!(err, Error::Glob { .. }),
+                    "{pattern}: expected a glob error"
+                );
+                assert!(
+                    err.to_string()
+                        .starts_with(&format!("Invalid workspace glob {pattern}: ")),
+                    "{pattern}: {err}"
+                );
+            }
         }
         // Repeated globstars are normalized before compilation.
         WorkspaceGlobs::new(vec!["packages/**/**"], vec![]).unwrap();
+        WorkspaceGlobs::new(vec![], vec!["packages/**/**"]).unwrap();
     }
 
     #[test]
