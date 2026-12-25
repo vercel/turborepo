@@ -117,10 +117,19 @@ fn apply_task(def: &TurboTask, pkg_dir: &Path, nested: &[PathBuf], spec: &mut Ta
         if def.default_inputs || def.default_jit_inputs {
             declared.membership(pkg_dir.to_path_buf(), "**", "turbo inputs $TURBO_DEFAULT$");
         }
-        for i in &def.inputs {
+        let mut positives = Vec::new();
+        let mut negatives = Vec::new();
+        for i in def.inputs.iter().chain(&def.jit_inputs) {
+            if i.starts_with('!') {
+                negatives.push(i);
+            } else {
+                positives.push(i);
+            }
+        }
+        for i in positives {
             add_resolved_glob(pkg_dir, i, "turbo inputs", &mut declared);
         }
-        for i in &def.jit_inputs {
+        for i in negatives {
             add_resolved_glob(pkg_dir, i, "turbo inputs", &mut declared);
         }
         for m in &mut declared.memberships {

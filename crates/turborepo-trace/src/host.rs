@@ -59,6 +59,12 @@ impl std::fmt::Debug for LoaderState {
     }
 }
 
+fn is_javascript_scope(s: &Scope) -> bool {
+    s.qualified
+        .as_deref()
+        .is_some_and(|q| q.starts_with("javascript:"))
+}
+
 impl DiskModel {
     /// Snapshots the package scopes of `graph` for the loader.
     pub fn from_graph(graph: &PackageGraph) -> DiskModel {
@@ -179,47 +185,53 @@ impl DiskModel {
             .map_err(|e| format!("root turbo.json {}: {e}", root_turbo.display()))?;
 
         let mut dirs: BTreeMap<PackageName, AnchoredSystemPathBuf> = BTreeMap::new();
-        let mut add = |identity: PackageName, rel: &str| {
-            let raw = if rel == "." { "" } else { rel };
-            if let Ok(anchored) = AnchoredSystemPathBuf::from_raw(raw) {
-                dirs.entry(identity).or_insert(anchored);
+        let mut covered = BTreeSet::new();
+        let add_scope = |s: &Scope, dirs: &mut BTreeMap<PackageName, AnchoredSystemPathBuf>| {
+            let raw = if s.rel == "." { "" } else { s.rel.as_str() };
+            let Ok(anchored) = AnchoredSystemPathBuf::from_raw(raw) else {
+                return;
+            };
+            dirs.entry(s.identity.clone())
+                .or_insert_with(|| anchored.clone());
+            if s.bare != "//" {
+                let bare = PackageName::from(s.bare.as_str());
+                if bare != s.identity {
+                    // Bare selectors in JavaScript configs resolve in the declaring
+                    // JavaScript toolchain; a same-named native package must not
+                    // shadow it in the shared loader.
+                    if is_javascript_scope(s) {
+                        dirs.insert(bare, anchored.clone());
+                    } else {
+                        dirs.entry(bare).or_insert_with(|| anchored.clone());
+                    }
+                }
+            }
+            if let Some(q) = &s.qualified {
+                let qualified = PackageName::from(q.as_str());
+                if qualified != s.identity && Some(q.as_str()) != Some(s.bare.as_str()) {
+                    dirs.entry(qualified).or_insert(anchored);
+                }
             }
         };
-        let mut covered = BTreeSet::new();
         for scopes in self.scopes.values() {
             for s in scopes {
-                add(s.identity.clone(), &s.rel);
                 covered.insert(s.rel.clone());
-                if s.bare != "//" {
-                    let bare = PackageName::from(s.bare.as_str());
-                    if bare != s.identity {
-                        add(bare, &s.rel);
-                    }
-                }
-                if let Some(q) = &s.qualified {
-                    let qualified = PackageName::from(q.as_str());
-                    if qualified != s.identity && Some(q.as_str()) != Some(s.bare.as_str()) {
-                        add(qualified, &s.rel);
-                    }
-                }
+                add_scope(s, &mut dirs);
             }
         }
         if self.scopes.is_empty() {
             for (name, rel) in disk_package_dirs(root) {
                 let identity = PackageName::from(name.as_str());
-                add(identity, &rel);
+                let raw = if rel == "." { "" } else { rel.as_str() };
+                if let Ok(anchored) = AnchoredSystemPathBuf::from_raw(raw) {
+                    dirs.entry(identity).or_insert(anchored);
+                }
                 covered.insert(rel);
             }
         }
         if let Some(s) = extra {
-            add(s.identity.clone(), &s.rel);
-            if s.bare != "//" {
-                let bare = PackageName::from(s.bare.as_str());
-                if bare != s.identity {
-                    add(bare, &s.rel);
-                }
-            }
             covered.insert(s.rel.clone());
+            add_scope(s, &mut dirs);
         }
         let reader = TurboJsonReader::new(abs_root);
         let loader = TurboJsonLoader::workspace(
@@ -261,34 +273,6 @@ impl DiskModel {
             at = d.parent();
         }
         false
-    }
-
-    fn has_mfe_dependency(&self, root: &Path, app_root: &Path) -> bool {
-        let rel = app_root
-            .strip_prefix(root)
-            .ok()
-            .map(|r| r.to_string_lossy().replace('\\', "/"));
-        let rel = rel.as_deref().unwrap_or("");
-        let mut best: Option<(usize, bool)> = None;
-        for scopes in self.scopes.values() {
-            for s in scopes {
-                let s_rel = if s.rel == "." { "" } else { s.rel.as_str() };
-                let matches =
-                    s_rel.is_empty() || rel == s_rel || rel.starts_with(&format!("{s_rel}/"));
-                if matches {
-                    let depth = s_rel.matches('/').count() + usize::from(!s_rel.is_empty());
-                    if best.is_none_or(|(d, _)| depth > d) {
-                        best = Some((depth, s.has_mfe_dep));
-                    }
-                }
-            }
-        }
-        if let Some((_, has)) = best
-            && (has || !self.scopes.is_empty())
-        {
-            return has;
-        }
-        self.has_mfe_dep_on_disk(root, app_root)
     }
 
     fn root_and_files<'a>(
@@ -659,6 +643,12 @@ impl DiskModel {
             Ok(chain) => chain,
             Err(e) => {
                 let mut files = root_files;
+                // Chain resolution may have read extended configs in other
+                // packages before failing; keep all covered package configs as
+                // observations so a repair invalidates the cached error.
+                for rel in &state.covered {
+                    files.extend(package_config_candidates(root, rel));
+                }
                 files.extend(package_config_candidates(root, query.rel));
                 files.sort();
                 files.dedup();
@@ -821,7 +811,11 @@ impl DiskModel {
                 };
             }
         };
-        let has_dep = self.has_mfe_dependency(root, app_root);
+        let has_dep = if self.scopes.is_empty() {
+            self.has_mfe_dep_on_disk(root, app_root)
+        } else {
+            self.scopes.values().flatten().any(|s| s.has_mfe_dep)
+        };
         match load_config(abs_root, &anchored, has_dep) {
             Ok(Some(config)) => {
                 let file = config
