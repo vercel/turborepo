@@ -16,7 +16,11 @@ use biome_deserialize::{
 };
 use biome_deserialize_macros::Deserializable;
 use miette::{NamedSource, SourceSpan};
-use schemars::JsonSchema;
+use schemars::{
+    JsonSchema,
+    r#gen::SchemaGenerator,
+    schema::{InstanceType, ObjectValidation, Schema, SchemaObject},
+};
 use serde::Serialize;
 use ts_rs::TS;
 use turborepo_errors::{Spanned, WithMetadata};
@@ -139,7 +143,39 @@ pub struct RawAdditionalToolDeclaration {
     /// Platforms without an artifact are unsupported for this tool. Not
     /// allowed with `from`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<PlatformArtifactsSchema>")]
     pub artifacts: Option<Artifacts>,
+}
+
+struct PlatformArtifactsSchema;
+
+impl JsonSchema for PlatformArtifactsSchema {
+    fn schema_name() -> String {
+        "PlatformArtifacts".to_string()
+    }
+
+    fn schema_id() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("turborepo-turbo-json/setup/additional_tools/PlatformArtifacts")
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let platform = generator.subschema_for::<ArtifactPlatform>();
+        let artifact = generator.subschema_for::<RawAdditionalToolArtifact>();
+        SchemaObject {
+            instance_type: Some(InstanceType::Object.into()),
+            object: Some(Box::new(ObjectValidation {
+                property_names: Some(Box::new(platform)),
+                additional_properties: Some(Box::new(artifact)),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+        .into()
+    }
+
+    fn is_referenceable() -> bool {
+        false
+    }
 }
 
 impl Deserializable for RawAdditionalTool {

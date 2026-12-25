@@ -19,7 +19,7 @@ use turborepo_trace::{
 };
 
 use crate::{
-    cli::{self, Args, TraceAffectedArgs, TraceCommand, TraceWhyArgs},
+    cli::{self, Args, CliCommand, TraceAffectedArgs, TraceCommand, TraceWhyArgs},
     commands::{RunCtx, exec},
 };
 
@@ -193,25 +193,31 @@ fn why_request(
 
 /// Runs `turbo trace <command>` after the gate. With `affected --exit-code`
 /// every error becomes exit code 2 (turbo's `--exit-code` contract).
-pub async fn run(
-    base: RunCtx,
-    args: &Args,
-    telemetry: CommandEventBuilder,
-    command: Option<TraceCommand>,
-) -> Result<i32, cli::Error> {
-    let exit_code_contract = matches!(
-        &command,
-        Some(TraceCommand::Affected(TraceAffectedArgs {
-            exit_code: true,
-            ..
-        }))
-    );
-    match run_inner(base, args, telemetry, command).await {
-        Err(error) if exit_code_contract => {
-            turborepo_stdio::stderrln!("{:?}", miette::Report::new(error));
-            Ok(2)
+pub(crate) struct Trace<'a> {
+    pub command: Option<TraceCommand>,
+    pub args: &'a Args,
+}
+
+impl CliCommand for Trace<'_> {
+    type Context = RunCtx;
+    const NAME: &'static str = "trace";
+
+    async fn run(self, base: RunCtx, telemetry: CommandEventBuilder) -> Result<i32, cli::Error> {
+        let Trace { command, args } = self;
+        let exit_code_contract = matches!(
+            &command,
+            Some(TraceCommand::Affected(TraceAffectedArgs {
+                exit_code: true,
+                ..
+            }))
+        );
+        match run_inner(base, args, telemetry, command).await {
+            Err(error) if exit_code_contract => {
+                turborepo_stdio::stderrln!("{:?}", miette::Report::new(error));
+                Ok(2)
+            }
+            result => result,
         }
-        result => result,
     }
 }
 

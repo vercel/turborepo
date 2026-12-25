@@ -171,6 +171,57 @@ fn trace_is_not_supported_on_windows_yet() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn trace_reports_the_selection_on_stdout_with_clean_stderr() {
+    let dir = fixture("trace_jest");
+    let output = trace(
+        dir.path(),
+        &["affected", "--changed", "packages/math/src/add.js"],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let selected: BTreeSet<String> = stdout(&output).lines().map(str::to_owned).collect();
+    assert_selects(&selected, &[JEST_ADD, JEST_TOTAL], &[JEST_MUL, JEST_GREET]);
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+}
+
+#[test]
+fn trace_reports_errors_on_stderr_with_exit_code_one() {
+    let dir = fixture("trace_jest");
+    let output = trace(dir.path(), &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stdout(&output).is_empty(),
+        "unexpected stdout: {}",
+        stdout(&output)
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("turbo trace affected") || err.contains("not supported on Windows"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn trace_stops_before_running_when_run_options_are_invalid() {
+    let dir = fixture("trace_jest");
+    let output = trace_with_env(
+        dir.path(),
+        &["affected", "--changed", JEST_ADD],
+        &[("TURBO_CONCURRENCY", "invalid")],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stdout(&output).is_empty(),
+        "unexpected stdout: {}",
+        stdout(&output)
+    );
+    let err = stderr(&output);
+    assert!(err.contains("Invalid value for"), "{err}");
+    assert!(!err.contains("turbo trace affected"), "{err}");
+}
+
 // ---------------------------------------------------------------------------
 // Gate on: selection on the jest fixture.
 //
@@ -266,6 +317,28 @@ fn jest_affected_relative_to_the_invocation_directory() {
     assert!(output.status.success(), "{}", stderr(&output));
     let selected: BTreeSet<String> = stdout(&output).lines().map(str::to_owned).collect();
     // Output paths stay relative to the repository root.
+    assert_selects(&selected, &[JEST_GREET], &[JEST_TOTAL]);
+}
+
+#[cfg(unix)]
+#[test]
+fn jest_affected_relative_to_the_handed_invocation_cwd() {
+    let dir = fixture("trace_jest");
+    let app = dir.path().join("packages/app");
+    let output = turbo_at(
+        dir.path(),
+        dir.path(),
+        &[
+            "--skip-infer",
+            "trace",
+            "affected",
+            "--changed",
+            "src/greet.js",
+        ],
+        &[("TURBO_INVOCATION_CWD", app.to_str().unwrap())],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let selected: BTreeSet<String> = stdout(&output).lines().map(str::to_owned).collect();
     assert_selects(&selected, &[JEST_GREET], &[JEST_TOTAL]);
 }
 
