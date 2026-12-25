@@ -133,6 +133,8 @@ pub struct TaskEnvConfiguration {
 pub struct TaskSummaryTaskDefinition {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     cargo_test_binaries: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    cargo_test_libraries: BTreeMap<String, turborepo_types::CargoLibraryTests>,
     outputs: Vec<String>,
     cache: bool,
     depends_on: Vec<String>,
@@ -378,6 +380,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             command: _,
             added_args: _,
             cargo_test_binaries,
+            cargo_test_libraries,
         } = value;
 
         let mut outputs = inclusions;
@@ -405,6 +408,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
 
         Self {
             cargo_test_binaries,
+            cargo_test_libraries,
             outputs,
             cache,
             depends_on,

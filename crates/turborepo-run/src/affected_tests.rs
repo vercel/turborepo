@@ -59,10 +59,11 @@ pub struct InferredCommand<'a> {
 pub enum Narrowed {
     /// These arguments are added to the task's command, after its own.
     Args(Vec<String>),
-    /// Integration targets for shards that can use a narrower command.
+    /// Test targets for shards that can use a narrower command.
     Cargo {
         args: Vec<String>,
         binaries: std::collections::BTreeMap<String, Vec<String>>,
+        libraries: std::collections::BTreeMap<String, turborepo_types::CargoLibraryTests>,
     },
     /// No test of the task is selected: it does not run.
     Skip,
@@ -139,9 +140,14 @@ fn narrow_definition(definition: &mut TaskDefinition, narrowed: Narrowed) {
     }
     match narrowed {
         Narrowed::Args(args) => definition.added_args = args,
-        Narrowed::Cargo { args, binaries } => {
+        Narrowed::Cargo {
+            args,
+            binaries,
+            libraries,
+        } => {
             definition.added_args = args;
             definition.cargo_test_binaries = binaries;
+            definition.cargo_test_libraries = libraries;
         }
         Narrowed::Skip => definition.command = Some(TaskCommandOverride::OptOut),
     }

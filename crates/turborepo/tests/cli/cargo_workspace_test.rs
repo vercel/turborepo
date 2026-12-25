@@ -2793,13 +2793,67 @@ fn test_inferred_workspace_test_keeps_test_inputs_out_of_normal_builds() {
     text.push_str("\n#[cfg(test)] mod tests;\n");
     fs::write(lib, text).unwrap();
     fs::write(src.join("tests.rs"), "#[test] fn example() {}\n").unwrap();
+    let tests = dir.join("crates/lib-a/tests");
+    fs::create_dir(&tests).unwrap();
+    fs::write(tests.join("other.rs"), "#[test] fn other() {}\n").unwrap();
     commit_changes(dir);
 
     // Cargo builds lib-a/src/lib.rs twice. The unit linked by app has no tests.rs.
     fs::write(src.join("tests.rs"), "#[test] fn changed() {}\n").unwrap();
+    let task = workspace_test_task(dir);
+    // A single Cargo command cannot combine --lib and --doc. Shards can.
+    assert_eq!(
+        task["command"],
+        "cargo test --workspace --locked --exclude app"
+    );
+    assert_eq!(
+        task["resolvedTaskDefinition"]["cargoTestLibraries"],
+        serde_json::json!({"lib-a": {"doctests": true}})
+    );
+
+    fs::write(tests.join("other.rs"), "#[test] fn changed_too() {}\n").unwrap();
+    let task = workspace_test_task(dir);
+    assert!(
+        task["resolvedTaskDefinition"]
+            .get("cargoTestLibraries")
+            .is_none()
+    );
+    assert!(
+        task["resolvedTaskDefinition"]
+            .get("cargoTestBinaries")
+            .is_none()
+    );
+}
+
+#[test]
+fn test_inferred_workspace_test_runs_only_the_library_without_doctests() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let lib = dir.join("crates/lib-a");
+    let manifest = lib.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[lib]\ndoctest = false\n");
+    fs::write(manifest, text).unwrap();
+    let source = lib.join("src/lib.rs");
+    let mut text = fs::read_to_string(&source).unwrap();
+    text.push_str("\n#[cfg(test)] mod tests { #[test] fn before() {} }\n");
+    fs::write(&source, &text).unwrap();
+    fs::create_dir(lib.join("tests")).unwrap();
+    fs::write(lib.join("tests/other.rs"), "#[test] fn other() {}\n").unwrap();
+    commit_changes(dir);
+
+    fs::write(&source, text.replace("before", "after")).unwrap();
     assert_eq!(
         workspace_test_command(dir),
-        "cargo test --workspace --locked --exclude app"
+        "cargo test --workspace --locked --exclude app --lib"
+    );
+
+    // A production edit reaches the integration binary and app as well.
+    fs::write(source, text.replace("hello", "goodbye")).unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked"
     );
 }
 

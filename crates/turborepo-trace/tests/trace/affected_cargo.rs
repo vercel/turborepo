@@ -424,6 +424,26 @@ fn a_test_only_edit_is_still_a_change_to_embedded_source_bytes() {
 }
 
 #[test]
+fn an_integration_test_can_read_the_library_source_it_links() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname='lib-a'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    let file = "crates/lib-a/src/lib.rs";
+    let original = "pub fn greeting() {}\n#[cfg(test)] mod checks { fn old() {} }\n";
+    write(&root, file, original);
+    write(
+        &root,
+        "crates/lib-a/tests/source.rs",
+        r#"#[test] fn source() { assert!(include_str!("../src/lib.rs").contains("old")); }"#,
+    );
+    commit(&root, "base");
+    write(&root, file, &original.replace("old", "new"));
+    assert_eq!(selected(&root).unwrap()["lib-a"], CargoTests::Package);
+}
+
+#[test]
 fn test_only_source_readers_do_not_reach_their_consumers() {
     let (_tmp, root) = temp_repo();
     workspace(
