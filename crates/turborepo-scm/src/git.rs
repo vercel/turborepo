@@ -2759,7 +2759,12 @@ mod tests {
         let (repo_root, repo_path) = setup_repository(Some("main"))?;
         let root = AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap();
         let file = root.join_component("todo.txt");
-        file.create_with_contents("test shared SCM options")?;
+        file.create_with_contents("test shared SCM options")
+            .map_err(|source| Error::Io {
+                operation: "test_from_options_applies_github_actions_fallback",
+                source,
+                backtrace: std::backtrace::Backtrace::capture(),
+            })?;
         let commit = commit_file(&repo_path, Path::new("todo.txt"), None);
 
         run_git(&repo_path, &["checkout", "--detach", &commit]);
