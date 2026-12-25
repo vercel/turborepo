@@ -42,20 +42,32 @@ impl SimpleGlob {
             Self::String(name) => Some(graph.resolve_package_selector(name)),
             _ => None,
         };
-        let qualified_pattern = matches!(self, Self::Regex(regex) if regex.as_str().contains(':'));
         move |package| {
             if let Some(matches) = &exact {
                 return matches.contains(package);
             }
-            if matches!(self, Self::Any) {
-                return true;
+            self.matches_package_name(graph, package)
+        }
+    }
+
+    /// Whether `package` matches an exact or wildcard package pattern.
+    pub fn matches_package(&self, graph: &PackageGraph, package: &PackageName) -> bool {
+        if let Self::String(name) = self {
+            return graph.resolve_package_selector(name).contains(package);
+        }
+        self.matches_package_name(graph, package)
+    }
+
+    fn matches_package_name(&self, graph: &PackageGraph, package: &PackageName) -> bool {
+        if matches!(self, Self::Any) {
+            return true;
+        }
+        let qualified_pattern = matches!(self, Self::Regex(regex) if regex.as_str().contains(':'));
+        match graph.package_selectors(package) {
+            Some((bare, qualified)) => {
+                self.is_match(if qualified_pattern { &qualified } else { bare })
             }
-            match graph.package_selectors(package) {
-                Some((bare, qualified)) => {
-                    self.is_match(if qualified_pattern { &qualified } else { bare })
-                }
-                None => self.is_match(package.as_ref()),
-            }
+            None => self.is_match(package.as_ref()),
         }
     }
 
