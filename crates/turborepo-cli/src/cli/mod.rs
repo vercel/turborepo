@@ -711,13 +711,15 @@ async fn dispatch_command(
             .await
         }
         Command::Trace { command } => {
-            let event = CommandEventBuilder::new("trace").with_parent(root_telemetry);
-            let command = command.clone();
-
-            event.track_call();
-            let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-
-            Ok(trace::run(base, cli_args, event, command).await?)
+            dispatch(
+                trace::Trace {
+                    command: command.clone(),
+                    args: cli_args,
+                },
+                root_telemetry,
+                || run_ctx(cli_args, repo_root, version, color_config, env, resolved),
+            )
+            .await
         }
         #[allow(unused_variables)]
         Command::Daemon {
