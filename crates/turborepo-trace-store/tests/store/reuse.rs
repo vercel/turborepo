@@ -27,7 +27,9 @@ fn rebuild(root: &Path) -> BuildReport {
         threads: 2,
         ..Default::default()
     };
-    build(&opts, &langs()).unwrap()
+    let mut r = build(&opts, &langs()).unwrap();
+    r.wait_for_writes();
+    r
 }
 
 fn traced_roots(r: &BuildReport, before: &BuildReport) -> Vec<String> {

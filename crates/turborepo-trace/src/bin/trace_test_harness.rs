@@ -377,6 +377,8 @@ pub mod graph {
                 root: c.root,
                 graph: c.graph,
                 members: fixture_members(),
+                cwd: None,
+                cache_base: None,
             }
         }
     }
@@ -684,8 +686,10 @@ type Out<'a> = std::io::BufWriter<std::io::StdoutLock<'a>>;
 fn export(
     c: ExportCmd,
     out: &mut Out<'_>,
+    cwd: &std::path::Path,
 ) -> Result<turborepo_trace::ExitCode, turborepo_trace::Error> {
-    let loc = c.loc.into();
+    let mut loc: turborepo_trace::commands::GraphLoc = c.loc.into();
+    loc.cwd = Some(cwd.to_path_buf());
     let format = c.format;
     turborepo_trace::commands::with_graph(&loc, c.no_refresh, |g, root| match format {
         ExportFormat::Json => turborepo_trace_graph::json::write_json(g, Some(root), false, out),
@@ -698,13 +702,11 @@ fn export(
 fn deps(
     c: DepsCmd,
     out: &mut Out<'_>,
+    cwd: &std::path::Path,
 ) -> Result<turborepo_trace::ExitCode, turborepo_trace::Error> {
     use turborepo_trace_graph::{AffectedOptions, Engine, EngineOptions, output};
-    let loc: turborepo_trace::commands::GraphLoc = c.loc.into();
-    let cwd = std::env::current_dir().map_err(|source| turborepo_trace::Error::Io {
-        operation: "deps",
-        source,
-    })?;
+    let mut loc: turborepo_trace::commands::GraphLoc = c.loc.into();
+    loc.cwd = Some(cwd.to_path_buf());
     turborepo_trace::commands::with_graph(&loc, false, |g, root| {
         let root = std::path::Path::new(root);
         let mut lits = Vec::new();
@@ -768,12 +770,14 @@ struct FloorCmd {
 fn floor(
     c: FloorCmd,
     out: &mut Out<'_>,
+    cwd: &std::path::Path,
 ) -> Result<turborepo_trace::ExitCode, turborepo_trace::Error> {
     use std::io::Write;
 
     use turborepo_trace::commands::{self, AffectedCmd, AffectedFormat, LintCmd, LintFormat};
     let failed = |e: serde_json::Error| turborepo_trace::Error::Failed(e.to_string());
-    let loc: commands::GraphLoc = c.loc.into();
+    let mut loc: commands::GraphLoc = c.loc.into();
+    loc.cwd = Some(cwd.to_path_buf());
     let mut lint = Vec::new();
     commands::lint(
         LintCmd {
@@ -858,19 +862,34 @@ fn main() -> std::process::ExitCode {
 
     use turborepo_trace::commands;
     let cli = Cli::parse();
+    let cwd = std::path::absolute(".")
+        .map(|p| turborepo_trace_core::fs::normalize(&p))
+        .unwrap_or_else(|_| PathBuf::from("."));
     let stdout = std::io::stdout();
     let mut out = std::io::BufWriter::new(stdout.lock());
     let r = match cli.command {
-        Command::Affected(c) => commands::affected(c.into(), &mut out),
-        Command::Lint(c) => commands::lint(c.into(), &mut out),
+        Command::Affected(c) => {
+            let mut cmd: commands::AffectedCmd = c.into();
+            cmd.loc.cwd = Some(cwd.clone());
+            commands::affected(cmd, &mut out)
+        }
+        Command::Lint(c) => {
+            let mut cmd: commands::LintCmd = c.into();
+            cmd.loc.cwd = Some(cwd.clone());
+            commands::lint(cmd, &mut out)
+        }
         Command::Graph {
             command: GraphCmd::Build(c),
-        } => commands::graph_build(c.into(), &mut out),
+        } => {
+            let mut cmd: commands::BuildCmd = c.into();
+            cmd.loc.cwd = Some(cwd.clone());
+            commands::graph_build(cmd, &mut out)
+        }
         Command::Graph {
             command: GraphCmd::Export(c),
-        } => export(c, &mut out),
-        Command::Deps(c) => deps(c, &mut out),
-        Command::Floor(c) => floor(c, &mut out),
+        } => export(c, &mut out, &cwd),
+        Command::Deps(c) => deps(c, &mut out, &cwd),
+        Command::Floor(c) => floor(c, &mut out, &cwd),
     };
     let flushed = out.flush();
     match (r, flushed) {

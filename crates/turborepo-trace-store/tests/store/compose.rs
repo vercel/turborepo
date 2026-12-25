@@ -241,9 +241,8 @@ fn eviction_keeps_the_snapshot_and_trims_the_rest() {
     // An edit re-keys a shard: the store holds the previous version of it.
     write(&r, "packages/b/src/index.ts", "export default 3;\n");
     build(&opts(&r, &out, Externals::Opaque), &langs()).unwrap();
-    turborepo_trace_store::wait_for_cache_writes();
     let before = export(&out);
-    let cache = turborepo_trace_store::cache_dir(&out);
+    let cache = turborepo_trace_store::cache_dir(&out, None);
     // The caches this build wrote, whatever they are, and a file of the user's
     // that no build wrote: only the former is the cleanup's to delete.
     let mut written: Vec<String> = std::fs::read_dir(&cache)
@@ -941,7 +940,6 @@ fn open_warm(out: &Path) -> bool {
     let reused = g.load_stats().reused;
     g.warm();
     drop(g);
-    turborepo_trace_store::wait_for_cache_writes();
     reused
 }
 
@@ -1038,7 +1036,6 @@ fn a_derived_layer_is_carried_across_an_edit_when_its_owner_says_so() {
     let settle = |g: Graph| {
         g.warm();
         drop(g);
-        turborepo_trace_store::wait_for_cache_writes();
     };
     rebuild();
     let g = Graph::open(&out).unwrap();

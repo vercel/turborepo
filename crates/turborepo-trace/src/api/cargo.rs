@@ -12,8 +12,7 @@ use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_trace_graph::{EdgeAttr, GraphView, NodeSet, Patch, Phase, RefFlags, RefKind};
 
 use super::{
-    ChangeInput, Error, Framework, Repo, host_defaults, run_selection, scm_source, supported,
-    unsupported_config,
+    ChangeInput, Error, Framework, Repo, run_selection, scm_source, supported, unsupported_config,
 };
 use crate::{affected::Entries, selection::Run};
 
@@ -69,7 +68,6 @@ pub fn affected_cargo_packages(
     if unsupported_config(repo).is_some() || members.is_empty() {
         return Ok(None);
     }
-    host_defaults();
     let Ok((source, changed)) = scm_source(repo, base.as_deref(), head.as_deref()) else {
         return Ok(None);
     };

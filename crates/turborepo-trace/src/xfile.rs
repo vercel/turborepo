@@ -46,8 +46,9 @@
 //! `TURBO_TRACE_DEBUG_DERIVED_CACHE=0` turns this off too.
 //!
 //! The string scan ([`crate::names`]) asks for the lookup tables that binding
-//! closed ([`closed_spans`]): their strings are not names of the file
-//! (`TURBO_TRACE_DEBUG_BIND_NAMES=0` keeps them, for measurements).
+//! closed ([`closed_spans`] of the tables [`patch`] returns): their strings are
+//! not names of the file (`TURBO_TRACE_DEBUG_BIND_NAMES=0` keeps them, for
+//! measurements).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -69,25 +70,17 @@ use turborepo_trace_lang_js::xfile::{
 };
 use turborepo_trace_store::{BoundDep, BoundTarget, ClosedSite, ClosedTable, Graph, Kept};
 
-/// The closed tables of the last [`patch`] of this process, by node: the string
-/// values of a table that only leave it through bound keys, into module loads
-/// that are closed. The string scan ([`crate::names`]) asks for them: such a
-/// string is not a name the file can hand to a read.
-static CLOSED_TABLES: Mutex<Vec<ClosedTable>> = Mutex::new(Vec::new());
-
-/// The closed tables of the last [`patch`] as regions whose strings are not
-/// names ([`crate::names::ClosedSpan`]): a string that only occurs inside the
-/// table's literal can reach nothing but the module loads the table is read
-/// for, and those are bound to the files that pass the keys.
-pub(crate) fn closed_spans() -> Vec<crate::names::ClosedSpan> {
+/// The closed tables as regions whose strings are not names
+/// ([`crate::names::ClosedSpan`]): a string that only occurs inside the table's
+/// literal can reach nothing but the module loads the table is read for, and
+/// those are bound to the files that pass the keys. Each table keeps its node
+/// and span, in the order binding returned them.
+pub(crate) fn closed_spans(tables: &[ClosedTable]) -> Vec<crate::names::ClosedSpan> {
     // `TURBO_TRACE_DEBUG_BIND_NAMES=0` keeps the names (an A/B switch for
     // measurements).
     if turborepo_trace_core::debug::var_os("BIND_NAMES").is_some_and(|v| v == "0") {
         return Vec::new();
     }
-    let Ok(tables) = CLOSED_TABLES.lock() else {
-        return Vec::new();
-    };
     tables
         .iter()
         .map(|t| crate::names::ClosedSpan {
@@ -1053,17 +1046,24 @@ fn derived_loads(g: &Graph, earlier: &Patch) -> HashMap<u32, Vec<u32>> {
     m
 }
 
+/// The result of cross-file binding: its patch and the closed tables the
+/// string scan must not read as names.
+pub(crate) struct BoundPatch {
+    pub(crate) patch: Patch,
+    pub(crate) tables: Vec<ClosedTable>,
+}
+
 /// The patch that binds module loads and file reads of `g` to the files that
-/// supply their values. `None` when binding is off ([`BIND_BY_DEFAULT`],
-/// `TURBO_TRACE_DEBUG_BIND`) or there is nothing to bind. `earlier` is the
-/// patch of the derived layers before it: a file that loads a module through
-/// one of its edges holds that module too.
+/// supply their values, and its closed tables. `None` when binding is off
+/// ([`BIND_BY_DEFAULT`], `TURBO_TRACE_DEBUG_BIND`). `earlier` is the patch of
+/// the derived layers before it: a file that loads a module through one of its
+/// edges holds that module too.
 ///
 /// The result is cached with the graph's other derived layers
 /// ([`Graph::cached_patch`], `cache/derived-bound`;
 /// `TURBO_TRACE_DEBUG_DERIVED_CACHE=0` always computes), except when the debug
 /// output is asked for, which needs the facts.
-pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<Patch> {
+pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<BoundPatch> {
     let mode = mode()?;
     let t = Instant::now();
     let key = bound_key(mode, earlier);
@@ -1128,10 +1128,7 @@ pub(crate) fn patch(g: &Graph, earlier: &Patch, stats: bool) -> Option<Patch> {
             }
         );
     }
-    if let Ok(mut t) = CLOSED_TABLES.lock() {
-        *t = tables;
-    }
-    (!patch.is_empty()).then_some(patch)
+    Some(BoundPatch { patch, tables })
 }
 
 /// Binds the sites of `g` (see [`patch`]).
@@ -1477,5 +1474,42 @@ fn compute(g: &Graph, derived: HashMap<u32, Vec<u32>>, mode: &str) -> Bound {
         // or its contents were not the graph's) may have them next time: the result is
         // then not a function of contents the graph knows.
         consulted: consulted.filter(|_| world.transient.lock().is_ok_and(|t| t.is_empty())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_spans_keep_each_tables_span_and_order() {
+        let tables = vec![
+            ClosedTable {
+                node: NodeId(7),
+                at: [90, 120],
+                specs: vec!["services/a".to_owned()],
+            },
+            ClosedTable {
+                node: NodeId(2),
+                at: [10, 40],
+                specs: vec!["services/b".to_owned(), "services/c".to_owned()],
+            },
+        ];
+        let spans = closed_spans(&tables);
+        assert_eq!(
+            spans,
+            vec![
+                crate::names::ClosedSpan {
+                    node: NodeId(7),
+                    start: 90,
+                    end: 120,
+                },
+                crate::names::ClosedSpan {
+                    node: NodeId(2),
+                    start: 10,
+                    end: 40,
+                },
+            ]
+        );
     }
 }

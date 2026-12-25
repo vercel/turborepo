@@ -242,7 +242,7 @@ fn a_symlinked_cache_is_refused() {
     let (_t, r) = repo();
     build(&opts(&r), &langs()).unwrap();
     let out = out(&r);
-    let cache = turborepo_trace_store::cache_dir(&out);
+    let cache = turborepo_trace_store::cache_dir(&out, None);
     let elsewhere = tempfile::tempdir().unwrap();
     std::fs::write(elsewhere.path().join("hashes"), "keep").unwrap();
     std::fs::remove_dir_all(&cache).unwrap();

@@ -22,14 +22,15 @@ pub enum Externals {
 /// Options for one [`crate::Tracer`]. Languages and resolvers read them through
 /// [`crate::ExtractCx`], [`crate::ProjectCx`] and [`crate::ResolveCx`].
 ///
-/// `base` and `cwd` are made absolute and normalized by
-/// [`crate::TracerBuilder::build`].
+/// `base` and `cwd` are normalized by [`crate::TracerBuilder::build`]. A
+/// relative value is resolved against the other when that one is absolute,
+/// and an unset one defaults to the other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceOptions {
     /// Output paths are relative to this directory. Files outside it are
     /// reported.
     pub base: PathBuf,
-    /// The process working directory at runtime, for cwd-relative reads.
+    /// The runtime working directory for cwd-relative reads.
     pub cwd: PathBuf,
     /// Which phases to include.
     pub phase: PhaseFilter,

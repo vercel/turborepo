@@ -146,7 +146,7 @@ fn build_with(
 /// [`refresh_equals_cold`] with the languages `langs`.
 fn refresh_equals_cold_with(root: &Path, what: &str, langs: &[Arc<dyn Language>]) -> BuildReport {
     let out = root.join(".turbotrace");
-    let r = build(&opts(root, &out), langs).unwrap();
+    let mut r = build(&opts(root, &out), langs).unwrap();
     let fresh = tempfile::tempdir().unwrap();
     build(&opts(root, fresh.path()), langs).unwrap();
     let (got_json, got_keys) = export(&out);
@@ -202,6 +202,7 @@ fn refresh_equals_cold_with(root: &Path, what: &str, langs: &[Arc<dyn Language>]
         store_bytes(&out) == store_bytes(fresh.path()),
         "{what}: the stores differ in bytes under equal keys"
     );
+    r.wait_for_writes();
     r
 }
 

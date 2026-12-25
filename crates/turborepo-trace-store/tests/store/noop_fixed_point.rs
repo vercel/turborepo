@@ -45,9 +45,9 @@ fn rebuild(root: &Path, out: &Path) -> BuildReport {
         threads: 2,
         ..Default::default()
     };
-    let r = build(&opts, &langs()).unwrap();
+    let mut r = build(&opts, &langs()).unwrap();
     // The observation cache is written in the background.
-    turborepo_trace_store::wait_for_cache_writes_in(out);
+    r.wait_for_writes();
     r
 }
 

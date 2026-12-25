@@ -19,8 +19,9 @@
 //! cache/hashes        content hashes keyed by (dev, inode, size, mtime_ns)
 //! ```
 //!
-//! `cache/` is [`cache_dir`]: below the graph directory by default, and in a
-//! per-machine directory when the host sets one ([`set_machine_cache`]).
+//! `cache/` is [`cache_dir`] of the graph: below the graph directory by
+//! default, and in a per-machine directory when the host passes one in
+//! [`GraphOptions::cache_dir`].
 //!
 //! [`artifact`] packs the manifest and the shards into one file and installs it
 //! elsewhere: a fresh checkout restores the graph of a nearby commit and
@@ -60,7 +61,10 @@ mod treeindex;
 pub mod walk;
 pub mod workspace;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub use build::{BuildReport, Externals, build};
 pub use compose::{
@@ -84,14 +88,9 @@ pub const GRAPH_DIR: &str = ".turbotrace";
 /// graph directory out of the tree wherever it is.
 pub const DEFAULT_GRAPH_PATH: &str = ".turbo/trace";
 
-/// Where the caches of every graph directory live: `None` (the default),
-/// `<graph dir>/cache`; `Some(base)`, a directory per graph directory below
-/// `base` ([`set_machine_cache`]).
-static MACHINE_CACHE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
-
-/// Keeps the caches of every graph directory of this process below `base`, one
-/// directory per graph directory (named by a digest of its real path), instead
-/// of in `<graph dir>/cache`. `None` restores the default.
+/// The cache directory of the graph directory `out`: `<out>/cache` when `base`
+/// is `None`, else a directory per graph directory below `base`, named by a
+/// digest of the graph directory's real path.
 ///
 /// Some caches are keyed by this machine's file stamps (`hashes`, `manifests`,
 /// `walk`, `obs`, and the names layer's `names-data`: device, inode, size and
@@ -103,17 +102,7 @@ static MACHINE_CACHE: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::ne
 /// function of the tree. Every cache moves, not only the stamp-keyed ones:
 /// what stays in the graph directory is what may travel, and that list stays
 /// short enough to check ([`artifact`], "What travels").
-pub fn set_machine_cache(base: Option<PathBuf>) {
-    *MACHINE_CACHE.write().unwrap_or_else(|e| e.into_inner()) = base;
-}
-
-/// The cache directory of the graph directory `out`: `<out>/cache`, or the
-/// per-machine one ([`set_machine_cache`]).
-pub fn cache_dir(out: &Path) -> PathBuf {
-    let base = MACHINE_CACHE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+pub fn cache_dir(out: &Path, base: Option<&Path>) -> PathBuf {
     match base {
         None => out.join("cache"),
         Some(base) => {
@@ -124,19 +113,18 @@ pub fn cache_dir(out: &Path) -> PathBuf {
     }
 }
 
-/// Creates [`cache_dir`] of `out` (best effort) and returns it. A per-machine
-/// cache directory gets a `graph-dir` file naming the graph directory it
-/// belongs to, for whoever wonders what it is.
-pub(crate) fn create_cache_dir(out: &Path) -> PathBuf {
-    let dir = cache_dir(out);
-    if private_cache_dir(&dir).is_err() {
-        return dir;
+/// Creates the cache directory `cache` of `out` (best effort) and returns it. A
+/// per-machine cache directory gets a `graph-dir` file naming the graph
+/// directory it belongs to, for whoever wonders what it is.
+pub(crate) fn create_cache_dir(out: &Path, cache: &Path) -> PathBuf {
+    if private_cache_dir(cache).is_err() {
+        return cache.to_path_buf();
     }
-    let named = dir.join("graph-dir");
-    if !dir.starts_with(out) && !named.exists() {
+    let named = cache.join("graph-dir");
+    if !cache.starts_with(out) && !named.exists() {
         let _ = write_atomic(&named, format!("{}\n", real_path(out).display()).as_bytes());
     }
-    dir
+    cache.to_path_buf()
 }
 
 /// `p` with its longest existing ancestor resolved (links, `..`), so that a
@@ -163,8 +151,12 @@ fn real_path(p: &Path) -> PathBuf {
 pub struct GraphOptions {
     /// Repository root.
     pub root: PathBuf,
-    /// Store directory; default `<root>/.turbo/trace` ([`DEFAULT_GRAPH_PATH`]).
+    /// Store directory; relative paths are relative to `root`; default
+    /// `<root>/.turbo/trace` ([`DEFAULT_GRAPH_PATH`]).
     pub out: Option<PathBuf>,
+    /// Cache directory for this graph; default `<out>/cache`. A host that keeps
+    /// caches in a per-machine directory passes [`cache_dir`] of this graph.
+    pub cache_dir: Option<PathBuf>,
     /// Third-party policy.
     pub externals: Externals,
     /// Resolution conditions (empty: the language defaults).
@@ -192,6 +184,7 @@ impl Default for GraphOptions {
         GraphOptions {
             root: PathBuf::from("."),
             out: None,
+            cache_dir: None,
             externals: Externals::Opaque,
             conditions: Vec::new(),
             all_conditions: false,
@@ -210,9 +203,7 @@ impl GraphOptions {
     pub fn out_dir(&self, root: &Path) -> PathBuf {
         match &self.out {
             Some(o) if o.is_absolute() => o.clone(),
-            Some(o) => std::env::current_dir()
-                .map(|c| c.join(o))
-                .unwrap_or_else(|_| o.clone()),
+            Some(o) => root.join(o),
             None => root.join(DEFAULT_GRAPH_PATH),
         }
     }
@@ -279,94 +270,97 @@ fn not_link(path: &Path) -> Result<(), Error> {
     }
 }
 
-/// Cache writes left running in the background, counted per graph directory
-/// (see [`wait_for_cache_writes_in`]). A count, not a list of handles that a
-/// waiter takes: the build of one graph must wait for that graph's writes
-/// whoever else waits meanwhile (builds of other graphs in the same process, as
-/// in parallel tests, used to take each other's handles, and a refresh then
-/// read the observation cache before it was written).
-static WRITES: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
-/// Signalled whenever a write counted in [`WRITES`] ends.
-static WRITE_DONE: std::sync::Condvar = std::sync::Condvar::new();
-
-/// The key of a graph directory in [`WRITES`]: its real path, so that two
-/// spellings of one directory wait for each other.
-fn writes_key(out: &Path) -> PathBuf {
-    std::fs::canonicalize(out).unwrap_or_else(|_| out.to_path_buf())
+/// One background cache write, signalled when the write has finished (before
+/// any state it frees after the write).
+#[derive(Default)]
+struct WriteDone {
+    done: std::sync::Mutex<bool>,
+    cond: std::sync::Condvar,
 }
 
-/// One background cache write below a graph directory: counted from its
-/// creation until it is dropped (when the write is done, when it panicked, or
-/// when its thread never started).
-struct Writing(PathBuf);
-
-impl Writing {
-    fn begin(out: &Path) -> Writing {
-        let key = writes_key(out);
-        *WRITES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(key.clone())
-            .or_default() += 1;
-        Writing(key)
+impl WriteDone {
+    fn finish(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cond.notify_all();
     }
-}
 
-impl Drop for Writing {
-    fn drop(&mut self) {
-        let mut w = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(n) = w.get_mut(&self.0) {
-            *n -= 1;
-            if *n == 0 {
-                w.remove(&self.0);
-            }
+    fn wait(&self) {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.cond.wait(done).unwrap_or_else(|e| e.into_inner());
         }
-        drop(w);
-        WRITE_DONE.notify_all();
     }
 }
 
-/// Runs `f` (a cache write below the graph directory `out`) on a background
-/// thread, then `then` (freeing state) on the same thread after the write is
-/// accounted done. [`wait_for_cache_writes_in`] (so the next [`build`] of that
-/// graph) and [`wait_for_cache_writes`] wait for `f` only.
+struct Signal(Arc<WriteDone>);
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+/// Pending background cache writes returned to the caller that started them.
+/// Waiting waits for the writes; dropping the guard also waits.
+#[derive(Default)]
+pub struct CacheWrites {
+    pending: Vec<Arc<WriteDone>>,
+}
+
+impl std::fmt::Debug for CacheWrites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CacheWrites")
+            .field("pending", &self.pending.len())
+            .finish()
+    }
+}
+
+impl CacheWrites {
+    /// Waits until every write has finished, freeing what it held.
+    pub fn wait(&mut self) {
+        for write in self.pending.drain(..) {
+            write.wait();
+        }
+    }
+
+    fn push(&mut self, write: Arc<WriteDone>) {
+        self.pending.push(write);
+    }
+
+    pub(crate) fn extend(&mut self, mut other: CacheWrites) {
+        self.pending.append(&mut other.pending);
+    }
+}
+
+impl Drop for CacheWrites {
+    fn drop(&mut self) {
+        self.wait();
+    }
+}
+
+/// Runs `f` (a cache write) on a background thread, then `then` (freeing
+/// state) on the same thread after the write is accounted done. The returned
+/// guard waits for `f` only.
 pub(crate) fn spawn_cache_write(
-    out: &Path,
     f: impl FnOnce() + Send + 'static,
     then: impl FnOnce() + Send + 'static,
-) {
-    let writing = Writing::begin(out);
-    // A thread that cannot be spawned drops the closure, and `writing` with it.
-    let _ = std::thread::Builder::new()
+) -> CacheWrites {
+    let done = Arc::new(WriteDone::default());
+    let signal = Signal(Arc::clone(&done));
+    // A thread that cannot be spawned drops the closure, and `signal` with it.
+    let spawned = std::thread::Builder::new()
         .name("turbo-trace-cache-write".into())
         .spawn(move || {
             f();
-            drop(writing);
+            drop(signal);
             then();
         });
-}
-
-fn wait_while(pending: impl Fn(&std::collections::BTreeMap<PathBuf, usize>) -> bool) {
-    let mut w = WRITES.lock().unwrap_or_else(|e| e.into_inner());
-    while pending(&w) {
-        w = WRITE_DONE.wait(w).unwrap_or_else(|e| e.into_inner());
+    if spawned.is_err() {
+        done.finish();
     }
-}
-
-/// Waits until the cache writes that builds and graph loads of this process
-/// left running below the graph directory `out` are on disk. [`build`] does
-/// this before it reads them.
-pub fn wait_for_cache_writes_in(out: &Path) {
-    let key = writes_key(out);
-    wait_while(|w| w.contains_key(&key));
-}
-
-/// Waits until no cache write of this process is running, for any graph
-/// directory. Call before the process exits after a [`build`] (a write cut
-/// short leaves the previous cache, plus a temporary file).
-pub fn wait_for_cache_writes() {
-    wait_while(|w| !w.is_empty());
+    let mut writes = CacheWrites::default();
+    writes.push(done);
+    writes
 }
 
 /// Writes `bytes` to `path` (as [`write_atomic`] does) unless the file already
@@ -587,13 +581,13 @@ pub struct EvictReport {
 /// ([`shard::Pack`]), not a file per shard, and after [`gc`] holds no shard the
 /// manifest leaves out.
 ///
-/// The limits apply to the rest of the graph directory, the caches below
-/// [`cache_dir`] (the per-machine directory when the host sets one): a cache
-/// file last written more than `max_age` ago is removed, then the least
-/// recently used ones are removed while the graph directory is over
-/// `max_size`. A snapshot that is over `max_size` on its own keeps the store
-/// and loses the caches. Every cache file is state a build recomputes, so
-/// eviction costs a slower next build and changes no result.
+/// The limits apply to the rest of the graph directory, its cache directory
+/// ([`evict_in`] takes the per-machine one): a cache file last written more
+/// than `max_age` ago is removed, then the least recently used ones are removed
+/// while the graph directory is over `max_size`. A snapshot that is over
+/// `max_size` on its own keeps the store and loses the caches. Every cache file
+/// is state a build recomputes, so eviction costs a slower next build and
+/// changes no result.
 ///
 /// Only the cache files a build writes ([`CACHE_FILES`]) are removed, and only
 /// when they are regular files: a symbolic link at the graph directory, above
@@ -607,13 +601,23 @@ pub fn evict(
     max_age: Option<std::time::Duration>,
     max_size: Option<u64>,
 ) -> Result<EvictReport, Error> {
+    evict_in(out, &out.join("cache"), max_age, max_size)
+}
+
+/// [`evict`] with the graph directory's cache directory `cache` (for a host
+/// that keeps the caches outside the graph directory).
+pub fn evict_in(
+    out: &Path,
+    cache: &Path,
+    max_age: Option<std::time::Duration>,
+    max_size: Option<u64>,
+) -> Result<EvictReport, Error> {
     let manifest = Manifest::read(out);
     // Before anything below them is deleted: a commit can add `.turbo/trace`, or
     // its cache directory, as a link to anywhere.
     let base = manifest.as_ref().map(|m| PathBuf::from(&m.root));
-    let cache = cache_dir(out);
     real_dir(out, base.as_deref())?;
-    real_dir(&cache, base.as_deref())?;
+    real_dir(cache, base.as_deref())?;
     let mut report = EvictReport::default();
     match &manifest {
         // The store already holds exactly the snapshot: there is nothing to
@@ -642,7 +646,7 @@ pub fn evict(
         + std::fs::metadata(out.join("graph.json")).map_or(0, |m| m.len());
     let mut cached = 0u64;
     let mut files = Vec::new();
-    for file in files_below(&cache) {
+    for file in files_below(cache) {
         // Only the caches a build writes are the cleanup's to delete: a graph
         // directory is checkout-controlled and may hold anything.
         if !CACHE_FILES.contains(&file.name.as_str()) {
@@ -689,20 +693,20 @@ pub fn evict(
     Ok(report)
 }
 
-/// The names of the files a build or a query keeps in the caches below
-/// [`cache_dir`], one constant per file in [`cache_file`], and [`CACHE_FILES`]:
-/// a cache is named once, so a writer and the eviction cannot list different
+/// The names of the files a build or a query keeps in a graph's cache
+/// directory, one constant per file in [`cache_file`], and [`CACHE_FILES`]: a
+/// cache is named once, so a writer and the eviction cannot list different
 /// names.
 macro_rules! cache_files {
     ($($(#[$doc:meta])* $name:ident = $file:literal;)*) => {
-        /// The names of the files a build or a query keeps in the caches below
-        /// [`crate::cache_dir`], one constant per file: the writer and
+        /// The names of the files a build or a query keeps in a graph's cache
+        /// directory, one constant per file: the writer and
         /// [`crate::CACHE_FILES`] use the same constant.
         pub mod cache_file {
             $($(#[$doc])* pub const $name: &str = $file;)*
         }
 
-        /// The files in the caches below [`cache_dir`] that [`evict`] may
+        /// The files in a graph's cache directory that eviction may
         /// delete, and the only ones: the cache directory is checkout-controlled
         /// when it sits in the graph directory, so a file there that no build or
         /// query wrote is not the cleanup's to delete. Every name of
@@ -812,53 +816,37 @@ mod tests {
 
     use super::*;
 
-    /// A wait for one graph directory's cache writes ends when they are on
-    /// disk, also while another thread waits (for every graph, as the
-    /// process does before it exits, or for another graph, as a parallel
-    /// build does). The waits used to share one list of handles, and the
-    /// first waiter took them all: the other returned at once.
+    /// The guard a build returns waits for its write, and dropping it waits
+    /// too.
     #[test]
-    fn a_wait_for_a_graphs_cache_writes_is_not_taken_by_another_waiter() {
-        let a = Path::new("/nonexistent/turbo-trace-writes-test/a");
-        let b = Path::new("/nonexistent/turbo-trace-writes-test/b");
+    fn a_cache_write_guard_waits_for_its_write() {
         let written = Arc::new(AtomicBool::new(false));
         let (release, released) = std::sync::mpsc::channel::<()>();
         let w = Arc::clone(&written);
-        spawn_cache_write(
-            a,
+        let mut writes = spawn_cache_write(
             move || {
                 let _ = released.recv();
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(50));
                 w.store(true, Ordering::SeqCst);
             },
             || {},
         );
-        // Nothing is being written below `b`.
-        wait_for_cache_writes_in(b);
         assert!(!written.load(Ordering::SeqCst));
-        // Another waiter, for every graph, is already waiting when this thread starts
-        // to.
-        let other = std::thread::spawn(wait_for_cache_writes);
-        std::thread::sleep(std::time::Duration::from_millis(50));
         release.send(()).unwrap();
-        wait_for_cache_writes_in(a);
+        writes.wait();
         assert!(written.load(Ordering::SeqCst));
-        other.join().unwrap();
-    }
-
-    /// A write that panics is not waited for forever, nor one that is never
-    /// started.
-    #[test]
-    fn a_failed_cache_write_ends_the_wait() {
-        let a = Path::new("/nonexistent/turbo-trace-writes-test/fails");
+        // Dropping another guard waits as well.
+        let w = Arc::new(AtomicBool::new(false));
+        let w2 = Arc::clone(&w);
+        drop(spawn_cache_write(
+            move || w2.store(true, Ordering::SeqCst),
+            || {},
+        ));
+        assert!(w.load(Ordering::SeqCst));
         spawn_cache_write(
-            a,
             || panic!("a cache write fails (expected in this test)"),
             || {},
         );
-        wait_for_cache_writes_in(a);
-        drop(Writing::begin(a));
-        wait_for_cache_writes_in(a);
     }
 
     #[test]

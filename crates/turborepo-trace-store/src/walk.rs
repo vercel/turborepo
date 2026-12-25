@@ -97,17 +97,27 @@ pub struct Walk {
 
 /// A digest identifying the current walk cache file, if any.
 pub fn cache_token(out_dir: &Path) -> Option<u128> {
-    std::fs::read(crate::cache_dir(out_dir).join(crate::cache_file::WALK))
+    cache_token_in(&out_dir.join("cache"))
+}
+
+pub(crate) fn cache_token_in(cache_dir: &Path) -> Option<u128> {
+    std::fs::read(cache_dir.join(crate::cache_file::WALK))
         .ok()
         .map(|b| xxhash_rust::xxh3::xxh3_128(&b))
 }
 
 /// [`walk`], reusing the previous result when no directory changed (see the
-/// module docs). When some did (and no ignore file changed), only the changed
-/// directories and their ancestors are listed again; every other directory's
-/// subtree comes from the cache.
+/// module docs).
 pub fn walk_cached(root: &Path, out_dir: &Path, threads: usize) -> Walk {
-    let cache = crate::cache_dir(out_dir).join(crate::cache_file::WALK);
+    walk_cached_in(root, out_dir, &out_dir.join("cache"), threads)
+}
+
+/// [`walk_cached`] with the walk cache in `cache_dir` (which is not always
+/// below `out_dir`). When some directories changed (and no ignore file
+/// changed), only the changed directories and their ancestors are listed again;
+/// every other directory's subtree comes from the cache.
+pub fn walk_cached_in(root: &Path, out_dir: &Path, cache_dir: &Path, threads: usize) -> Walk {
+    let cache = cache_dir.join(crate::cache_file::WALK);
     let old = std::fs::read(&cache).ok();
     let mut incremental = None;
     if let Some(bytes) = &old
@@ -168,7 +178,7 @@ pub fn walk_cached(root: &Path, out_dir: &Path, threads: usize) -> Walk {
         turborepo_stdio::stderrln!("walk cache: not trusted (recent directories {recent:?})");
     }
     if trusted {
-        crate::create_cache_dir(out_dir);
+        crate::create_cache_dir(out_dir, cache_dir);
         let _ = crate::write_atomic(&cache, &encode(root, &stamp, &files));
     } else {
         let _ = std::fs::remove_file(&cache);
