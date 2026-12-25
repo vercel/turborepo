@@ -578,29 +578,13 @@ impl RunBuilder {
         };
         let (scm_tx, scm_rx) = tokio::sync::oneshot::channel();
         let change_prefetch_requests = self.change_prefetch_requests();
+        let scm_options = self.opts.scm_options();
         let repo_index_task = {
             let repo_root = self.repo_root.clone();
-            let git_root = self.opts.git_root.clone();
-            let github_actions_remote_base_ref_fallback = self
-                .opts
-                .future_flags
-                .github_actions_remote_base_ref_fallback;
-            let file_hash_mode = if self.opts.future_flags.hash_file_permissions {
-                turborepo_scm::FileHashMode::ExecutableBit
-            } else {
-                turborepo_scm::FileHashMode::ContentOnly
-            };
             let skip_repo_index = self.skip_repo_index_and_scm_state;
             let prefetch_summary_scm_state = self.opts.run_opts.dry_run.is_some();
             tokio::task::spawn_blocking(move || {
-                let scm = match git_root {
-                    Some(root) => SCM::new_with_git_root(&repo_root, root),
-                    None => SCM::new(&repo_root),
-                }
-                .with_file_hash_mode(file_hash_mode)
-                .with_github_actions_remote_base_ref_fallback(
-                    github_actions_remote_base_ref_fallback,
-                );
+                let scm = SCM::from_options(&repo_root, scm_options);
                 // Change detection needs nothing from the package graph, so
                 // its git subprocesses overlap graph construction. Scope
                 // resolution consumes the results through this SCM handle.
@@ -798,13 +782,7 @@ impl RunBuilder {
                     // is joined below. Detect inline so the run reaches that
                     // point.
                     (
-                        SCM::new(&self.repo_root).with_file_hash_mode(
-                            if self.opts.future_flags.hash_file_permissions {
-                                turborepo_scm::FileHashMode::ExecutableBit
-                            } else {
-                                turborepo_scm::FileHashMode::ContentOnly
-                            },
-                        ),
+                        SCM::from_options(&self.repo_root, self.opts.scm_options()),
                         None,
                     )
                 }

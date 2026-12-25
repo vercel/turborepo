@@ -99,6 +99,16 @@ fn spawn_turbo_watch_with_tasks_and_stdio(
     stdout: Stdio,
     stderr: Stdio,
 ) -> Child {
+    spawn_turbo_watch_with_args_and_stdio(test_dir, tasks, &[], stdout, stderr)
+}
+
+fn spawn_turbo_watch_with_args_and_stdio(
+    test_dir: &Path,
+    tasks: &[&str],
+    extra_args: &[&str],
+    stdout: Stdio,
+    stderr: Stdio,
+) -> Child {
     let turbo_bin = assert_cmd::cargo::cargo_bin("turbo");
     let mut cmd = std::process::Command::new(turbo_bin);
     #[cfg(unix)]
@@ -110,6 +120,9 @@ fn spawn_turbo_watch_with_tasks_and_stdio(
     cmd.arg("watch");
     for task in tasks {
         cmd.arg(task);
+    }
+    for arg in extra_args {
+        cmd.arg(arg);
     }
     for key in crate::common::ambient_turbo_env_keys() {
         cmd.env_remove(&key);
@@ -676,6 +689,64 @@ fn watch_clean_shutdown_on_sigint() {
             }
             Err(e) => panic!("error waiting for turbo watch: {e}"),
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_json_keeps_stdout_machine_readable() {
+    use nix::{
+        sys::signal::{self, Signal},
+        unistd::Pid,
+    };
+
+    let (_tempdir, test_dir) = setup_watch_test();
+    let guard = WatchGuard::new(spawn_turbo_watch_with_args_and_stdio(
+        &test_dir,
+        &["build"],
+        &["--json"],
+        Stdio::piped(),
+        Stdio::piped(),
+    ));
+
+    let initial = wait_for_markers(&test_dir, "a", 1, Duration::from_secs(30));
+    assert!(initial >= 1, "initial watch run did not complete");
+
+    let mut child = guard.take();
+    let pid = Pid::from_raw(child.id() as i32);
+    signal::kill(Pid::from_raw(-pid.as_raw()), Signal::SIGINT).expect("failed to send SIGINT");
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() <= Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                stop_watch(child);
+                panic!("turbo watch did not exit within 10s after SIGINT");
+            }
+            Err(e) => panic!("error waiting for turbo watch: {e}"),
+        }
+    };
+
+    let output = child.wait_with_output().expect("failed to collect output");
+    assert!(
+        status.success(),
+        "turbo watch should exit cleanly on SIGINT\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.trim().lines().collect();
+    assert!(
+        !lines.is_empty(),
+        "watch --json should write NDJSON to stdout"
+    );
+    for line in lines {
+        serde_json::from_str::<serde_json::Value>(line)
+            .unwrap_or_else(|_| panic!("invalid JSON line from watch --json: {line}"));
     }
 }
 
