@@ -738,8 +738,10 @@ impl GitRepo {
         inputs: &[S],
         repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
-        let pkg_prefix = package_path.to_unix();
-        let package_unix_path = pkg_prefix.as_str();
+        let package_unix_path_buf = package_path.to_unix();
+        let package_unix_path = package_unix_path_buf.as_str();
+        let full_pkg_path = turbo_root.resolve(package_path);
+        let pkg_prefix = self.root().anchor(&full_pkg_path)?.to_unix();
 
         let mut includes = Vec::new();
         let mut excludes = Vec::new();
@@ -768,8 +770,6 @@ impl GitRepo {
         // single stat syscall instead of compiling a glob regex and walking a
         // directory tree.
         if !includes.is_empty() {
-            let full_pkg_path = turbo_root.resolve(package_path);
-
             let mut glob_inclusions = Vec::new();
             let mut literal_to_hash = Vec::new();
             let mut outside_root = Vec::new();
