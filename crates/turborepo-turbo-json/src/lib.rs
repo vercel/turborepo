@@ -19,7 +19,7 @@ use std::{collections::HashSet, sync::Arc};
 use turbopath::{AbsoluteSystemPath, RelativeUnixPath};
 use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
-use turborepo_task_id::{TaskId, TaskName};
+use turborepo_task_id::TaskName;
 use turborepo_types::EnvMode;
 use turborepo_unescape::UnescapedString;
 
@@ -52,7 +52,8 @@ pub use raw::{
 };
 pub use resolver::{
     AmbiguousExtends, ChainError, ChainLoader, ConfigResolver, CyclicExtends,
-    MissingTurboJsonExtends, TaskLookup, resolve_extends,
+    MissingTurboJsonExtends, TaskKeys, TaskLookup, resolve_extends, task_definition,
+    task_is_excluded,
 };
 pub use setup::{
     AdditionalTool, AdditionalToolSource, ArtifactFormat, ArtifactPlatform, BUILTIN_REGISTRY,
@@ -279,22 +280,6 @@ impl TurboJson {
             turbo_json.future_flags = future_flags;
         }
         Ok(Some(turbo_json))
-    }
-
-    /// Get a task definition from this TurboJson by task ID or task name
-    pub fn task(
-        &self,
-        task_id: &TaskId,
-        task_name: &TaskName,
-    ) -> Result<Option<TaskConfig>, Error> {
-        match self.tasks.get(&task_id.as_task_name()) {
-            Some(entry) => TaskConfig::from_raw(entry.value.clone(), &self.future_flags).map(Some),
-            None => self
-                .tasks
-                .get(task_name)
-                .map(|entry| TaskConfig::from_raw(entry.value.clone(), &self.future_flags))
-                .transpose(),
-        }
     }
 
     /// Check if this TurboJson has any root tasks (tasks prefixed with //#)
