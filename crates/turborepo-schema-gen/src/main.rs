@@ -244,6 +244,18 @@ fn generate_boundaries_config_interface() -> String {
    * These can include dependencies automatically injected by a framework or a testing library.
    */
   implicitDependencies?: Array<string>;
+  /**
+   * Rules for a package's dependencies.
+   *
+   * Restricts which packages this package can import.
+   */
+  dependencies?: Permissions;
+  /**
+   * Rules for a package's dependents.
+   *
+   * Restricts which packages can import this package.
+   */
+  dependents?: Permissions;
 }
 
 "#
@@ -1349,9 +1361,217 @@ fn verify_typescript(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>>
 
 #[cfg(test)]
 mod cli_tests {
-    use std::{ffi::OsStr, path::PathBuf};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        ffi::OsStr,
+        path::PathBuf,
+    };
 
     use super::{Cli, Commands};
+
+    struct TypeScriptInterface {
+        extends: Option<String>,
+        keys: BTreeSet<String>,
+    }
+
+    fn interface_property_name(line: &str) -> Option<String> {
+        let first = line.chars().next()?;
+        if !(first.is_ascii_alphabetic() || first == '_' || first == '$') {
+            return None;
+        }
+        for (index, character) in line.char_indices().skip(1) {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '$' {
+                continue;
+            }
+            return (character == '?' || character == ':').then(|| line[..index].to_string());
+        }
+        None
+    }
+
+    fn parse_typescript_interfaces(typescript: &str) -> BTreeMap<String, TypeScriptInterface> {
+        let mut interfaces = BTreeMap::new();
+        let mut lines = typescript.lines();
+        let mut in_block_comment = false;
+
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim();
+            if in_block_comment {
+                if trimmed.contains("*/") {
+                    in_block_comment = false;
+                }
+                continue;
+            }
+            if trimmed.starts_with("/*") {
+                if !trimmed.contains("*/") {
+                    in_block_comment = true;
+                }
+                continue;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+
+            let header = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+            let Some(rest) = header.strip_prefix("interface ") else {
+                continue;
+            };
+            let Some(header) = rest.strip_suffix('{') else {
+                continue;
+            };
+            let mut words = header.split_whitespace();
+            let name = words
+                .next()
+                .unwrap_or_else(|| panic!("interface without a name: {trimmed}"))
+                .to_string();
+            let extends = match (words.next(), words.next()) {
+                (None, _) => None,
+                (Some("extends"), Some(base)) => Some(base.to_string()),
+                (Some(word), _) => panic!("unexpected interface header: {word}"),
+            };
+
+            let mut keys = BTreeSet::new();
+            let mut depth = 1usize;
+            for body_line in lines.by_ref() {
+                let trimmed = body_line.trim();
+                if in_block_comment {
+                    if trimmed.contains("*/") {
+                        in_block_comment = false;
+                    }
+                    continue;
+                }
+                if trimmed.starts_with("/*") {
+                    if !trimmed.contains("*/") {
+                        in_block_comment = true;
+                    }
+                    continue;
+                }
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+
+                if depth == 1
+                    && let Some(key) = interface_property_name(trimmed)
+                {
+                    keys.insert(key);
+                }
+                depth += body_line.matches('{').count();
+                depth -= body_line.matches('}').count();
+                if depth == 0 {
+                    break;
+                }
+            }
+
+            interfaces.insert(name, TypeScriptInterface { extends, keys });
+        }
+
+        interfaces
+    }
+
+    fn typescript_keys(
+        name: &str,
+        interfaces: &BTreeMap<String, TypeScriptInterface>,
+    ) -> BTreeSet<String> {
+        fn collect(
+            name: &str,
+            interfaces: &BTreeMap<String, TypeScriptInterface>,
+            visiting: &mut BTreeSet<String>,
+        ) -> BTreeSet<String> {
+            assert!(
+                visiting.insert(name.to_string()),
+                "TypeScript interface inheritance cycles at {name}"
+            );
+            let interface = interfaces
+                .get(name)
+                .unwrap_or_else(|| panic!("missing TypeScript interface {name}"));
+            let mut keys = interface.keys.clone();
+            if let Some(base) = &interface.extends {
+                keys.extend(collect(base, interfaces, visiting));
+            }
+            visiting.remove(name);
+            keys
+        }
+
+        collect(name, interfaces, &mut BTreeSet::new())
+    }
+
+    #[test]
+    fn typescript_keys_match_schema_keys() {
+        let schema = serde_json::to_value(super::generate_schema()).unwrap();
+        let typescript = super::generate_typescript();
+        let interfaces = parse_typescript_interfaces(&typescript);
+
+        let mut root_keys = typescript_keys("RootSchema", &interfaces);
+        root_keys.extend(typescript_keys("WorkspaceSchema", &interfaces));
+        let schema_root_keys = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            root_keys, schema_root_keys,
+            "the root and workspace TypeScript interfaces must cover every top-level turbo.json \
+             key"
+        );
+
+        let mut object_definitions = BTreeSet::new();
+        for (name, definition) in schema["definitions"].as_object().unwrap() {
+            let Some(properties) = definition.get("properties").and_then(|p| p.as_object()) else {
+                continue;
+            };
+            object_definitions.insert(name.clone());
+            let schema_keys = properties.keys().cloned().collect::<BTreeSet<_>>();
+            let ts_keys = match name.as_str() {
+                // Boundary `tags` are root-only, so the workspace interface
+                // omits them while the root interface extends it with `tags`.
+                "BoundariesConfig" => {
+                    let workspace_keys = typescript_keys("BoundariesConfig", &interfaces);
+                    let expected_workspace_keys = schema_keys
+                        .iter()
+                        .filter(|key| key.as_str() != "tags")
+                        .cloned()
+                        .collect::<BTreeSet<_>>();
+                    assert_eq!(
+                        workspace_keys, expected_workspace_keys,
+                        "workspace BoundariesConfig keys do not match the schema minus root-only \
+                         tags"
+                    );
+                    typescript_keys("RootBoundariesConfig", &interfaces)
+                }
+                // TypeScript narrows the structured input by mode, while the
+                // schema keeps one shared object shape.
+                "StructuredInput" => ["StartupInput", "JitInput", "DependencyOutputsInput"]
+                    .into_iter()
+                    .flat_map(|interface| typescript_keys(interface, &interfaces))
+                    .collect(),
+                _ => typescript_keys(name, &interfaces),
+            };
+            assert_eq!(
+                ts_keys, schema_keys,
+                "TypeScript keys for {name} do not match the schema"
+            );
+        }
+
+        let mut expected_interfaces = object_definitions;
+        expected_interfaces.remove("StructuredInput");
+        expected_interfaces.extend(
+            [
+                "BaseSchema",
+                "RootSchema",
+                "WorkspaceSchema",
+                "RootBoundariesConfig",
+                "StartupInput",
+                "JitInput",
+                "DependencyOutputsInput",
+            ]
+            .map(str::to_string),
+        );
+        assert_eq!(
+            interfaces.keys().cloned().collect::<BTreeSet<_>>(),
+            expected_interfaces,
+            "TypeScript interfaces must match the schema object definitions"
+        );
+    }
 
     #[test]
     fn experimental_setup_is_an_optional_boolean_future_flag() {
