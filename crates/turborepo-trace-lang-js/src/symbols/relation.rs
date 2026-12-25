@@ -1175,15 +1175,25 @@ pub fn fact(path: &Path, src: &[u8]) -> Option<String> {
         if src.len() > MAX_PARSED {
             flags.reads_this = has_this();
             Err("a file too large to parse at every trace")
-        } else if !shape.mocked.is_empty() {
-            // A mock call names `jest` or `vi`: the parse would end with this answer.
+        } else if !crate::flow::shallow_enough(src, Dialect::from_path(path)) {
             flags.reads_this = has_this();
-            Err("test-runner mocks")
+            Err("syntax too deep to parse")
         } else {
-            match Module::read_with_record(&path.to_string_lossy(), text, false, |record| {
-                shape.add_declarations(text, record);
-                parsed = true;
-            }) {
+            match Module::read_with_record(
+                &path.to_string_lossy(),
+                text,
+                false,
+                |parsed_file, semantic| {
+                    shape.add_declarations(text, parsed_file, semantic);
+                    parsed = true;
+                },
+            ) {
+                // Retain the import names for unmocked modules, but do not use
+                // definition-level facts from a file that installs mocks.
+                _ if !shape.mocked.is_empty() => {
+                    flags.reads_this = has_this();
+                    Err("test-runner mocks")
+                }
                 Ok(m) => {
                     flags.es_module = true;
                     flags.reads_this = m.reads_this();
@@ -1200,7 +1210,9 @@ pub fn fact(path: &Path, src: &[u8]) -> Option<String> {
         flags.reads_this = has_this();
         Ok(Rows::default())
     };
+    shape.finish();
     shape.exports_open |= !parsed;
+    shape.uses_all |= shape.module_syntax && !parsed;
     Some(encode(&shape, rows.as_ref().map_err(|e| *e), flags))
 }
 

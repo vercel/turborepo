@@ -18,6 +18,7 @@ fn scan_shape(src: &[u8], dialect: Dialect) -> Shape<'_> {
         return shape;
     }
     let mut shape = scan_tokens(src, dialect);
+    shape.finish();
     shape.exports_open = true;
     shape
 }
@@ -98,11 +99,58 @@ fn namespace_with_static_members() {
 }
 
 #[test]
+fn literal_namespace_keys_use_the_same_names_as_dot_access() {
+    let s = ts("import * as ns from './x'; ns['a']; ns?.[`b`]; ns.a;");
+    assert_eq!(use_of(&s, "./x"), names(&["a", "b"]));
+}
+
+#[test]
+fn inherited_object_prototype_members_use_everything() {
+    for src in [
+        "import * as ns from './x'; ns.valueOf;",
+        "import * as ns from './x'; ns['valueOf'];",
+        "import * as ns from './x'; ns.valueOf();",
+        "import * as ns from './x'; ns['valueOf']();",
+        "import * as ns from './x'; ns.hasOwnProperty('a');",
+        "import * as ns from './x'; ns['hasOwnProperty']('a');",
+        "import * as ns from './x'; ns.valueOf?.();",
+        "import * as ns from './x'; ns?.['valueOf']();",
+    ] {
+        assert_eq!(use_of(&ts(src), "./x"), Names::All, "{src}");
+    }
+}
+
+#[test]
+fn namespace_members_belong_to_the_imported_binding() {
+    let s = ts("import d, * as ns from './x'; function local(ns: any) { return ns.b; } ns.a(d);");
+    assert_eq!(use_of(&s, "./x"), names(&["a", "default"]));
+    for src in [
+        r"import * as ns from './x'; ns.\u0062;",
+        "import * as ns from './x'; function f() { return eval('ns.b'); }",
+    ] {
+        assert_eq!(use_of(&ts(src), "./x"), Names::All, "{src}");
+    }
+}
+
+#[test]
+fn module_loads_keep_source_order_across_declaration_kinds() {
+    let src = "import './a'; export import m = require('./b'); export { type T, c } from './c'; \
+               export type * from './t'; import './d';";
+    let s = ts(src);
+    assert_eq!(s.executes, ["./a", "./b", "./c", "./d"]);
+    assert_eq!(use_of(&s, "./b"), Names::All);
+    assert_eq!(s.uses[1].start as usize, src.find("import m").unwrap());
+}
+
+#[test]
 fn namespace_used_as_value_uses_everything() {
     for src in [
         "import * as ns from './x';\nf(ns);\n",
         "import * as ns from './x';\nconst { a } = ns;\n",
-        "import * as ns from './x';\nns['a'];\n",
+        "import * as ns from './x';\nns[key];\n",
+        "import * as ns from './x';\nns[`a${key}`];\n",
+        "import * as ns from './x';\nns[/a/];\n",
+        r"import * as ns from './x'; ns['\u0061'];",
         "import * as ns from './x';\nexport { ns };\n",
         "import * as ns from './x';\ntype T = typeof ns;\n",
         "import d, * as ns from './x';\nconsole.log(ns);\n",
@@ -134,6 +182,16 @@ fn import_equals_require_uses_everything() {
 }
 
 #[test]
+fn escaped_require_members_do_not_narrow_to_the_raw_spelling() {
+    for src in [
+        r"require('./x').\u0062;",
+        r"const { \u0062: b } = require('./x');",
+    ] {
+        assert_eq!(use_of(&js(src), "./x"), Names::All);
+    }
+}
+
+#[test]
 fn require_shapes() {
     let s = js("const { a, b: c, 'd': e } = require('./x');\n");
     assert_eq!(use_of(&s, "./x"), names(&["a", "b", "d"]));
@@ -145,6 +203,13 @@ fn require_shapes() {
     assert_eq!(use_of(&s, "./x"), Names::All);
     let s = js("const f = require('./x').foo;\n");
     assert_eq!(use_of(&s, "./x"), names(&["foo"]));
+    for src in [
+        "const f = require('./x').valueOf;\n",
+        "const f = require('./x')['valueOf'];\n",
+        "const { valueOf } = require('./x');\n",
+    ] {
+        assert_eq!(use_of(&js(src), "./x"), Names::All, "{src}");
+    }
     let s = js("require('./x')['foo'];\n");
     assert_eq!(use_of(&s, "./x"), Names::All);
     let s = js("require('./x')();\n");
