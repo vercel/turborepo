@@ -8937,6 +8937,7 @@ dependencies = [
 name = "turborepo-run-cache"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "globwalk",
  "itertools 0.14.0",
  "serde_json",
@@ -8954,7 +8955,6 @@ dependencies = [
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-types",
- "turborepo-ui",
 ]
 
 [[package]]
@@ -9712,12 +9712,7 @@ dependencies = [
 name = "turborepo-ui"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "console 0.16.2",
- "tempfile",
- "thiserror 2.0.18",
- "tracing",
- "turbopath",
  "turborepo-log",
  "turborepo-stdio",
  "turborepo-style",
