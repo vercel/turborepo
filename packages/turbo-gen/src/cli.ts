@@ -52,7 +52,7 @@ turboGenCli
       "Arguments passed directly to generator"
     ).default([])
   )
-  .action(run);
+  .action((generatorName, opts) => run(generatorName, opts));
 
 turboGenCli
   .command("workspace")
@@ -108,7 +108,7 @@ In this case, you must specify the path to the example separately:
       "Do not filter available dependencies by the workspace type"
     ).default(false)
   )
-  .action(workspace);
+  .action((opts) => workspace(opts));
 
 turboGenCli
   .command("raw", { hidden: true })
