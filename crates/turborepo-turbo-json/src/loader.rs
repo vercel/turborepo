@@ -681,7 +681,11 @@ impl TurboJsonLoader {
                 } else {
                     workspace_turbo_json_from_scripts(script_names)
                 };
-                if let Some(updater) = updater {
+                if matches!(package, PackageName::Root) {
+                    // The root has no parent configuration; the workspace
+                    // updater could make the proxy owner extend itself.
+                    turbo_json
+                } else if let Some(updater) = updater {
                     updater.update_turbo_json(package, turbo_json)
                 } else {
                     turbo_json
