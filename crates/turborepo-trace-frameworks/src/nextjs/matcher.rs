@@ -237,8 +237,7 @@ pub struct Matcher<'a> {
     /// The middleware's `config.matcher` patterns, compiled once (`None`:
     /// unsupported, the middleware may run).
     mw_patterns: Option<Vec<Option<super::p2r::PathPattern>>>,
-    public_dir: Option<PathBuf>,
-    public_fs: Option<turborepo_trace_core::Fsx>,
+    public: Option<(turborepo_trace_core::Fsx, PathBuf)>,
     ctx: RequestContext,
 }
 
@@ -400,7 +399,6 @@ impl<'a> Matcher<'a> {
         config: &'a NextConfig,
         mfe: &'a Microfrontends,
         middleware: &'a Middleware,
-        public_dir: Option<PathBuf>,
     ) -> Self {
         let rw = &config.rewrites;
         let rules = [
@@ -421,8 +419,7 @@ impl<'a> Matcher<'a> {
             middleware,
             rules,
             mw_patterns,
-            public_dir,
-            public_fs: None,
+            public: None,
             ctx: RequestContext::default(),
         }
     }
@@ -502,10 +499,9 @@ impl<'a> Matcher<'a> {
             .collect()
     }
 
-    /// Serves `public/` files from `dir`.
+    /// Serves `public/` files from `dir` through `fs`.
     pub fn with_public(mut self, fs: &turborepo_trace_core::Fsx, dir: PathBuf) -> Self {
-        self.public_dir = Some(dir);
-        self.public_fs = Some(fs.clone());
+        self.public = Some((fs.clone(), dir));
         self
     }
 
@@ -685,12 +681,11 @@ impl<'a> Matcher<'a> {
         m.target = target.path_string();
         // Filesystem: public files and static routes.
         if target.is_concrete()
-            && let Some(pd) = &self.public_dir
+            && let Some((fs, pd)) = &self.public
         {
             let rel = target.path_string();
             let f = pd.join(rel.trim_start_matches('/'));
-            let exists = self.public_fs.as_ref().is_some_and(|fs| fs.is_file(&f));
-            if rel != "/" && exists {
+            if rel != "/" && fs.is_file(&f) {
                 m.outcome = Outcome::Public(rel);
                 return;
             }
@@ -1010,7 +1005,7 @@ mod tests {
     fn matched(config: &NextConfig, table: &RouteTable, url: &str) -> UrlMatch {
         let mfe = Microfrontends::default();
         let middleware = Middleware::default();
-        let m = Matcher::new(table, config, &mfe, &middleware, None);
+        let m = Matcher::new(table, config, &mfe, &middleware);
         m.match_str(url)
             .unwrap_or_else(|e| panic!("{url} is not a URL: {e:?}"))
     }
@@ -1022,6 +1017,25 @@ mod tests {
             page_exts: vec!["tsx".into()],
             ..RouteTable::default()
         }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn public_files_match_through_the_supplied_cache() {
+        let t = tempfile::tempdir().expect("tempdir");
+        let public = t.path().join("public");
+        std::fs::create_dir_all(&public).expect("created");
+        std::fs::write(public.join("logo.svg"), "<svg/>").expect("written");
+        let fs = turborepo_trace_core::Fsx::default();
+        let config = NextConfig::default();
+        let table = RouteTable::default();
+        let mfe = Microfrontends::default();
+        let middleware = Middleware::default();
+        let m = Matcher::new(&table, &config, &mfe, &middleware).with_public(&fs, public);
+        assert!(matches!(
+            m.match_str("/logo.svg").expect("url").outcome,
+            Outcome::Public(ref rel) if rel == "/logo.svg"
+        ));
     }
 
     /// Dozens of cookie-gated redirects that point back at the path they

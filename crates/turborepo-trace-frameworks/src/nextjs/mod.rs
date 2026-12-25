@@ -378,7 +378,7 @@ impl NextApp {
     /// A matcher over this app.
     pub fn matcher(&self) -> Matcher<'_> {
         let public = self.root.join("public");
-        Matcher::new(&self.table, &self.config, &self.mfe, &self.middleware, None)
+        Matcher::new(&self.table, &self.config, &self.mfe, &self.middleware)
             .with_public(&self.fs, public)
     }
 
