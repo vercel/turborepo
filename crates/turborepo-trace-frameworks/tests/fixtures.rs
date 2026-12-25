@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use turborepo_trace_frameworks::{
-    EdgeKind, Framework, FrameworkInputs, InputRole, SimpleResolver, Target, TestInputs, framework,
-    jest::Jest, vitest::Vitest,
+    EdgeKind, Framework, FrameworkInputs, Fsx, InputRole, SimpleResolver, Target, TestInputs,
+    framework, jest::Jest, vitest::Vitest,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -30,14 +30,14 @@ struct Run {
 
 fn run(fw: &dyn Framework, name: &str, config: &str) -> Run {
     let root = fixture(name);
-    let inputs = fw.load(&root.join(config));
+    let inputs = fw.load(&root.join(config), &Fsx);
     let mut tests = Vec::new();
     for p in &inputs.projects {
         for t in p.discovery.enumerate() {
             let src = std::fs::read(&t).unwrap();
             tests.push((
                 p.name.clone(),
-                fw.test_inputs(p, &t, &src, &SimpleResolver::default()),
+                fw.test_inputs(p, &t, &src, &SimpleResolver::default(), &Fsx),
             ));
         }
     }
@@ -170,10 +170,13 @@ fn jest_basic() {
     );
     // config_for / discover.
     assert_eq!(
-        Jest.config_for(&r.root.join("src/lib/db.ts")),
+        Jest.config_for(&r.root.join("src/lib/db.ts"), &Fsx),
         Some(r.root.join("jest.config.js"))
     );
-    assert_eq!(Jest.discover(&r.root), [r.root.join("jest.config.js")]);
+    assert_eq!(
+        Jest.discover(&r.root, &Fsx),
+        [r.root.join("jest.config.js")]
+    );
 }
 
 #[test]
@@ -381,9 +384,9 @@ fn registry() {
     assert!(framework("vitest").is_some());
     assert_eq!(framework("pytest").is_some(), cfg!(feature = "python"));
     let root = fixture("vitest-workspace");
-    let found = Vitest.discover(&root);
+    let found = Vitest.discover(&root, &Fsx);
     assert_eq!(found[0], root.join("vitest.workspace.ts"));
-    assert!(Vitest.is_config_file(&root.join("packages/web/vitest.config.mts")));
+    assert!(Vitest.is_config_file(&root.join("packages/web/vitest.config.mts"), &Fsx));
 }
 
 /// M1: `export default async () => ({ ...(await nextJest({ dir })(custom)())
@@ -780,7 +783,7 @@ fn jest_mapper_target_through_realpath() {
         std::fs::write(store.join("shared/dist/index.js"), "exports.chat = 1;\n").unwrap();
         turborepo_trace_core::os::symlink(store.join("x"), pkg.join("node_modules/@scope/x"))
             .unwrap();
-        let inputs = Jest.load(&pkg.join("jest.config.js"));
+        let inputs = Jest.load(&pkg.join("jest.config.js"), &Fsx);
         let want = store
             .join("shared/dist/index.js")
             .canonicalize()

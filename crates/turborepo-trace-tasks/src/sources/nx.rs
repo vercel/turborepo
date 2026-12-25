@@ -1251,6 +1251,8 @@ impl Recognizer for NxCli {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_trace_core::Fsx;
+
     use super::*;
 
     #[test]
@@ -1423,6 +1425,7 @@ mod tests {
         let cx = SourceCx {
             workspace: &workspace,
             package: &package,
+            fs: &Fsx,
         };
         let inputs: Vec<Value> = (0..MAX_NAMED_STEPS)
             .map(|i| Value::String(format!("{{projectRoot}}/a{i}.ts")))
@@ -1455,6 +1458,7 @@ mod tests {
         let cx = SourceCx {
             workspace: &ws,
             package: &ws.packages[0],
+            fs: &Fsx,
         };
         let found = Nx.discover(&cx);
         assert!(

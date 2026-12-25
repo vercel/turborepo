@@ -40,8 +40,8 @@ pub use boundaries::{BoundariesConfig, Permissions, Rule, RulesMap};
 pub use error::{Error, InvalidEnvPrefixError, ParseError, UnnecessaryPackageTaskSyntaxError};
 pub use future_flags::FutureFlags;
 pub use loader::{
-    CONFIG_FILE, CONFIG_FILE_JSONC, LoaderError, NoOpUpdater, TASK_ACCESS_CONFIG_PATH,
-    TurboJsonLoader, TurboJsonPath, TurboJsonReader, TurboJsonUpdater, load_from_path,
+    CONFIG_FILE, CONFIG_FILE_JSONC, LoaderError, TASK_ACCESS_CONFIG_PATH, TurboJsonLoader,
+    TurboJsonPath, TurboJsonReader, TurboJsonUpdater, load_from_path,
 };
 pub use parser::{BiomeParseError, parse_turbo_json};
 pub use processed::{Inheritable, ProcessedCommand, ProcessedInputs, duplicate_startup_error};
@@ -367,67 +367,6 @@ fn gather_env_vars(
     }
 
     Ok(())
-}
-
-// ============================================================================
-// Extension traits for creating TaskDefinition-related types from processed
-// types. These are defined here to allow the types to be defined in other
-// crates without circular dependencies.
-// ============================================================================
-
-/// Extension trait for creating TaskInputs from ProcessedInputs.
-/// This is defined here rather than on the type itself to allow TaskInputs
-/// to live in turborepo-types without depending on turbo_json types.
-pub trait TaskInputsFromProcessed {
-    /// Creates TaskInputs from ProcessedInputs with resolved paths
-    fn from_processed(
-        inputs: ProcessedInputs,
-        turbo_root_path: &RelativeUnixPath,
-    ) -> Result<turborepo_types::TaskInputs, Error>;
-}
-
-impl TaskInputsFromProcessed for turborepo_types::TaskInputs {
-    fn from_processed(
-        inputs: ProcessedInputs,
-        turbo_root_path: &RelativeUnixPath,
-    ) -> Result<turborepo_types::TaskInputs, Error> {
-        if inputs.legacy_startup && inputs.structured_startup {
-            return Err(duplicate_startup_error(None));
-        }
-
-        // Resolve all globs with the turbo_root path
-        // Absolute path validation was already done during glob parsing
-        let globs = inputs.resolve(turbo_root_path);
-        let default = inputs.default;
-        let jit_globs = inputs.resolve_jit(turbo_root_path);
-        let jit_default = inputs.jit_default;
-        let dependency_outputs =
-            inputs
-                .dependency_outputs
-                .map(|input| turborepo_types::DependencyOutputsInput {
-                    from: input.from.map(|from| {
-                        from.into_iter()
-                            .map(|entry| entry.into_inner().into())
-                            .collect()
-                    }),
-                    globs: input
-                        .globs
-                        .iter()
-                        .map(|glob| glob.resolve(turbo_root_path))
-                        .collect(),
-                });
-        let eager = default || !globs.is_empty() || (!jit_default && jit_globs.is_empty());
-
-        Ok(turborepo_types::TaskInputs {
-            globs,
-            derived_globs: Vec::new(),
-            default,
-            jit_globs,
-            jit_default,
-            dependency_outputs,
-            eager,
-        })
-    }
 }
 
 /// Creates TaskOutputs from parsed output globs with resolved paths
