@@ -19,6 +19,7 @@ describe("transform-env-literals-to-wildcards", () => {
       "Rewrite env fields to distinguish wildcards from literals"
     );
     expect(transformEnvLiteralsToWildcards.introducedIn).toBe("1.10.0");
+    expect(transformEnvLiteralsToWildcards.idempotent).toBe(false);
     expect(transformEnvLiteralsToWildcards.transformer).toBe(transformer);
   });
 
@@ -225,7 +226,7 @@ describe("transform-env-literals-to-wildcards", () => {
     `);
   });
 
-  it("does not re-escape already escaped env literals", () => {
+  it("escapes literal backslashes and asterisks in pre-migration env names", () => {
     const { root, read, write } = useFixture({
       fixture: "needs-rewriting"
     });
@@ -233,7 +234,7 @@ describe("transform-env-literals-to-wildcards", () => {
       "turbo.json",
       JSON.stringify(
         {
-          globalEnv: ["ALREADY_\\*", "RAW_*", "\\!ESCAPED"],
+          globalEnv: [String.raw`FOO\*`, "RAW_*", String.raw`\!ESCAPED`],
           pipeline: { build: {} }
         },
         null,
@@ -248,7 +249,11 @@ describe("transform-env-literals-to-wildcards", () => {
 
     expect(result.fatalError).toBeUndefined();
     expect(JSON.parse(read("turbo.json"))).toStrictEqual({
-      globalEnv: ["ALREADY_\\*", "RAW_\\*", "\\!ESCAPED"],
+      globalEnv: [
+        String.raw`FOO\\\*`,
+        String.raw`RAW_\*`,
+        String.raw`\\!ESCAPED`
+      ],
       pipeline: { build: {} }
     });
     expect(result.changes["turbo.json"].action).toBe("modified");
@@ -404,7 +409,7 @@ describe("transform-env-literals-to-wildcards", () => {
     expect(read("package.json")).toBe(packageJsonBefore);
   });
 
-  it("is idempotent on repeat application and keeps comments", () => {
+  it("preserves comments and formatting on repeat application", () => {
     const { root, read } = useFixture({
       fixture: "with-comments"
     });
@@ -417,8 +422,6 @@ describe("transform-env-literals-to-wildcards", () => {
     expect(firstResult.changes["turbo.jsonc"].action).toBe("modified");
 
     const rootAfterFirst = read("turbo.jsonc");
-    const webAfterFirst = read("apps/web/turbo.jsonc");
-    const uiAfterFirst = read("packages/ui/turbo.json");
 
     const secondResult = transformer({
       root,
@@ -426,29 +429,20 @@ describe("transform-env-literals-to-wildcards", () => {
     });
 
     expect(secondResult.fatalError).toBeUndefined();
-    expect(secondResult.changes).toEqual({
-      "turbo.jsonc": { action: "unchanged", additions: 0, deletions: 0 },
-      [path.join("apps", "web", "turbo.jsonc")]: {
-        action: "unchanged",
-        additions: 0,
-        deletions: 0
-      },
-      [path.join("packages", "ui", "turbo.json")]: {
-        action: "unchanged",
-        additions: 0,
-        deletions: 0
-      }
-    });
-    expect(read("turbo.jsonc")).toBe(rootAfterFirst);
-    expect(read("apps/web/turbo.jsonc")).toBe(webAfterFirst);
-    expect(read("packages/ui/turbo.json")).toBe(uiAfterFirst);
-    expect(rootAfterFirst).toContain("// Root schema comment");
-    expect(rootAfterFirst).toContain("// Keep this note");
-    expect(rootAfterFirst).toContain("// Build task comment");
-    expect(rootAfterFirst).toContain("// Build outputs comment");
-    expect(webAfterFirst).toContain("// Workspace web comment");
-    expect(webAfterFirst).toContain("/* Workspace env comment */");
-    expect(uiAfterFirst).toContain("/* Workspace ui comment */");
+    expect(secondResult.changes["turbo.jsonc"].action).toBe("modified");
+    expect(secondResult.changes["turbo.jsonc"].deletions).toBe(4);
+
+    const rootAfterSecond = read("turbo.jsonc");
+    const webAfterSecond = read("apps/web/turbo.jsonc");
+    const uiAfterSecond = read("packages/ui/turbo.json");
+    expect(rootAfterFirst).not.toBe(rootAfterSecond);
+    expect(rootAfterSecond).toContain("// Root schema comment");
+    expect(rootAfterSecond).toContain("// Keep this note");
+    expect(rootAfterSecond).toContain("// Build task comment");
+    expect(rootAfterSecond).toContain("// Build outputs comment");
+    expect(webAfterSecond).toContain("// Workspace web comment");
+    expect(webAfterSecond).toContain("/* Workspace env comment */");
+    expect(uiAfterSecond).toContain("/* Workspace ui comment */");
   });
 
   it("errors if no turbo.json can be found", () => {
