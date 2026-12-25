@@ -1112,6 +1112,12 @@ mod test {
 
     use super::{OutputWatcher, OutputWatcherError, RunCache, TaskCache, TaskCacheContext};
 
+    fn resolved_git_state() -> LazyGitState {
+        let state = LazyGitState::new();
+        state.resolve(None);
+        state
+    }
+
     fn local_cache_opts(repo_root: &AbsoluteSystemPathBuf) -> CacheOpts {
         CacheOpts {
             cache_dir: repo_root.as_path().join(".turbo/cache"),
@@ -1197,7 +1203,7 @@ mod test {
             None,
             ColorConfig::new(false),
             false,
-            LazyGitState::resolved(None),
+            resolved_git_state(),
         ))
     }
 
@@ -1452,7 +1458,7 @@ mod test {
             outputs,
             task_output_logs,
             errors_only_show_hash,
-            LazyGitState::resolved(None),
+            resolved_git_state(),
         )
     }
 

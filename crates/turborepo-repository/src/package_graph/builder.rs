@@ -1314,7 +1314,7 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
         } = package.into_parts();
         // Producer-resolved external identities are contributed to the
         // resolution generation separately.
-        let task_contract =
+        let mut task_contract =
             task_contract.unwrap_or_else(crate::task_contracts::ScopeTaskContract::empty);
         if let Some(contract_toolchain) = task_contract.toolchain()
             && contract_toolchain != &toolchain
@@ -1323,12 +1323,15 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
                 "scope task contract belongs to {contract_toolchain}, not {toolchain}"
             )));
         }
+        if matches!(scope_kind, DiscoveredScopeKind::Aggregate) {
+            task_contract = task_contract.without_package_json_scope();
+        }
         let native_task_observation =
             name.clone()
                 .map(|identity| crate::native_tasks::NativeTaskObservation {
                     scope: identity,
                     tasks: native_tasks.unwrap_or_default(),
-                    task_contract,
+                    task_contract: task_contract.clone(),
                 });
         let observation = PackageScopeObservation {
             identity: name.clone(),
@@ -1339,6 +1342,7 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
                 DiscoveredScopeKind::Package => ScopeKind::Package,
                 DiscoveredScopeKind::Aggregate => ScopeKind::Aggregate,
             },
+            task_contract,
         };
         let native_relationships = name.clone().map(|name| (name, native_relationships));
         if name.is_none() {
@@ -1437,15 +1441,25 @@ impl<'a> BuildState<'a, ResolvedPackageManager> {
                             self.unloaded_scopes
                                 .insert(PackageName::Other(name), id.clone());
                         }
+                        let scope_kind = scope.scope_kind();
+                        let task_contract = if matches!(scope_kind, DiscoveredScopeKind::Package)
+                            && scope.is_package_json_scope()
+                        {
+                            crate::task_contracts::ScopeTaskContract::empty()
+                                .with_package_json_scope()
+                        } else {
+                            crate::task_contracts::ScopeTaskContract::empty()
+                        };
                         let observation = PackageScopeObservation {
                             identity,
                             name_source: None,
                             definition_path: scope.manifest_path().to_owned(),
                             toolchain: id.clone(),
-                            scope_kind: match scope.scope_kind() {
+                            scope_kind: match scope_kind {
                                 DiscoveredScopeKind::Package => ScopeKind::Package,
                                 DiscoveredScopeKind::Aggregate => ScopeKind::Aggregate,
                             },
+                            task_contract,
                         };
                         inventory_scopes.push(observation);
                     }
@@ -2856,6 +2870,77 @@ mod test {
                 .package_task_context(&native)
                 .is_some_and(|context| context.native_tasks().registers("native-pkg-check"))
         );
+    }
+
+    #[tokio::test]
+    async fn lazy_inventory_preserves_package_json_contract_classification() {
+        for declares_package_json in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+            let root_json = PackageJson::from_value(serde_json::json!({
+                "name": "root",
+                "dependencies": { "bridge": "workspace:*" }
+            }))
+            .unwrap();
+            let manifest = root.join_components(&["packages", "bridge", "package.json"]);
+            let mut bridge = DiscoveredPackage::package(Some("bridge".to_string()), manifest);
+            if declares_package_json {
+                bridge = bridge.with_task_contract(
+                    crate::task_contracts::ScopeTaskContract::empty().with_package_json_scope(),
+                );
+            }
+            let contributor = Arc::new(PackageContributor {
+                id: ToolchainId::new("contract-inventory"),
+                root: root.clone(),
+                packages: vec![bridge],
+            });
+            let owner = ToolchainId::new("contract-inventory");
+            let builder = || {
+                PackageGraphBuilder::new(&root, root_json.clone())
+                    .with_package_discovery(MockDiscovery)
+                    .with_package_jsons(Some(HashMap::new()))
+                    .with_contributor(contributor.clone())
+                    .without_external_dependencies()
+            };
+            let snapshot = |graph: &PackageGraph| {
+                let members = graph
+                    .repository_knowledge()
+                    .package_json_packages()
+                    .map(|(identity, _)| identity.to_string())
+                    .collect::<Vec<_>>();
+                let mut root_closure = graph
+                    .transitive_closure(Some(&PackageNode::Workspace(PackageName::Root)))
+                    .into_iter()
+                    .map(|node| format!("{node:?}"))
+                    .collect::<Vec<_>>();
+                root_closure.sort();
+                (members, root_closure)
+            };
+
+            let eager = builder().build().await.unwrap();
+            let eager_snapshot = snapshot(&eager);
+            assert_eq!(
+                eager_snapshot.0.iter().any(|member| member == "bridge"),
+                declares_package_json
+            );
+            assert_eq!(
+                eager_snapshot.1.iter().any(|node| node.contains("bridge")),
+                declares_package_json
+            );
+
+            let (inventory, mut plan) = builder().build_lazy().await.unwrap().into_parts();
+            let inventory_snapshot = snapshot(&inventory);
+            assert_eq!(
+                inventory_snapshot, eager_snapshot,
+                "lazy inventory must agree with eager discovery"
+            );
+            let loaded = plan.load(&HashSet::from([owner])).await.unwrap();
+            assert_eq!(
+                snapshot(&loaded),
+                eager_snapshot,
+                "loading the owner must not change membership or dependency edges"
+            );
+        }
     }
 
     #[tokio::test]

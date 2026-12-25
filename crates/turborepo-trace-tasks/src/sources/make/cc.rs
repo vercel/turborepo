@@ -16,8 +16,7 @@ use std::{
 };
 
 use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded_bytes};
-use turborepo_trace_core::UncertaintyKind;
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::{UncertaintyKind, fsx};
 
 use crate::{
     registry::{Recognition, RecognizeCx, Recognizer},

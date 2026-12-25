@@ -24,13 +24,12 @@ use std::{
     sync::Arc,
 };
 
-use turborepo_trace_core::{UncertaintyKind, eval::Value};
+use turborepo_trace_core::{UncertaintyKind, eval::Value, fsx};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
 use crate::{
     Framework,
     common::{Item, ModuleResolver, Reader},
-    fsx,
     inputs::{
         FrameworkInputs, FrameworkUncertainty, GlobalInputs, InputRef, InputRole, MembershipSpec,
         Project, TestDiscovery, TestInputs, TestPattern,

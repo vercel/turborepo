@@ -1,12 +1,12 @@
-//! File system access for adapters: lexical path normalization, bounded walks,
-//! and every existence check, listing and read.
+//! File system access for adapters, task sources and recognizers: lexical path
+//! normalization, bounded walks, and every existence check, listing and read.
 //!
-//! All adapter file access goes through this module. Inside [`with_fs`] it uses
-//! the given shared [`DirCache`] (the tracer's), so directories are listed
-//! once, reads are cached, and with a recording cache the probes of config
-//! discovery (`jest.config.*` next to and above a test, `conftest.py`
-//! candidates, a missing `go.work`) and config reads are recorded into
-//! the caller's [`turborepo_trace_core::record`] frame like resolver probes.
+//! All adapter and task file access goes through this module. Inside
+//! [`with_fs`] it uses the given shared [`DirCache`] (the tracer's), so
+//! directories are listed once, reads are cached, and with a recording cache
+//! the probes of config discovery (`jest.config.*` next to and above a test,
+//! `conftest.py` candidates, a missing `go.work`) and config reads are recorded
+//! into the caller's [`crate::record`] frame like resolver probes.
 //! Outside [`with_fs`] the same helpers use `std::fs` directly. Adapters must
 //! not call `std::fs` themselves; [`PathFsx`] provides drop-in replacements for
 //! `Path::is_file`/`is_dir`/`exists`.
@@ -34,11 +34,11 @@
 //!   the entries of one directory ([`read_dir`]: `*`), everything below one
 //!   ([`walk_files`], [`walk_dirs`]: `**`), or, for a walk that says which
 //!   paths it wants ([`walk_files_matching`], [`expand_glob`]), exactly those.
-//!   The record is the listing a graph store keeps for the pair
-//!   (`turborepo_trace_graph::glob::Glob` over the paths relative to the
-//!   directory, real directories only), and the narrowed walks compute their
-//!   result from the entries that pattern matches and from nothing else, so the
-//!   result cannot change while the listing stays the same;
+//!   The record is the listing a graph store keeps for the pair (a path glob,
+//!   [`crate::path_glob::Glob`], over the paths relative to the directory, real
+//!   directories only), and the narrowed walks compute their result from the
+//!   entries that pattern matches and from nothing else, so the result cannot
+//!   change while the listing stays the same;
 //! - every symbolic link an entry is or a [`realpath`] crossed: where it leads
 //!   is asked about ([`Log::asked`]) or recorded ([`Log::links`]); a narrowed
 //!   walk enters a link to a directory where the runner's own glob library does
@@ -47,7 +47,7 @@
 //!   ([`direct`]).
 //!
 //! What a file read contains is recorded by the cache
-//! ([`turborepo_trace_core::record`]), as before. A computation whose result
+//! ([`crate::record`]), as before. A computation whose result
 //! depends on a part of what it accessed only for some of its consumers says so
 //! ([`part`]): the part's accesses are kept apart, under a name, for the caller
 //! to hand to those consumers alone.
@@ -60,8 +60,7 @@ use std::{
     sync::Arc,
 };
 
-use turborepo_trace_core::{DirCache, fs::EntryKind};
-use turborepo_trace_graph::glob::Glob;
+use crate::{DirCache, fs::EntryKind, path_glob::Glob};
 
 thread_local! {
     static ACTIVE: RefCell<Option<Arc<DirCache>>> = const { RefCell::new(None) };
@@ -131,7 +130,7 @@ pub fn local(p: &Path) -> &Path {
     if off == 0 {
         return p;
     }
-    use turborepo_trace_core::os::OsStrExt;
+    use crate::os::OsStrExt;
     let rest = &p.as_os_str().as_bytes()[off..];
     Path::new(std::ffi::OsStr::from_bytes(
         rest.strip_prefix(b"/").unwrap_or(rest),
@@ -180,14 +179,14 @@ pub fn direct<R>(f: impl FnOnce(&Arc<DirCache>) -> R) -> R {
     if LOGS.with(|l| l.borrow().is_empty()) {
         return f(&fs);
     }
-    let (r, answers) = turborepo_trace_core::fs::answers(|| f(&fs));
+    let (r, answers) = crate::fs::answers(|| f(&fs));
     answered(&answers);
     r
 }
 
 /// Logs what a cache was asked ([`direct`]). (A host path is never logged:
 /// [`active_for`].)
-fn answered(answers: &turborepo_trace_core::fs::Answers) {
+fn answered(answers: &crate::fs::Answers) {
     let inside = |p: &Path| active_for(p).is_ok();
     for p in answers.asked.iter().filter(|p| inside(p)) {
         asked(p);
@@ -260,17 +259,17 @@ pub fn read(p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
 }
 
 /// Reads the `package.json` at `p` as module resolution gets it: its
-/// [`turborepo_trace_core::manifest::view`], the manifest without the fields
+/// [`crate::manifest::view`], the manifest without the fields
 /// that describe the package to people and to the package manager (dependency
 /// lists, scripts). For a reader that takes a field of the view and nothing
 /// else (an embedded runner config, the entry points): with a recording cache
 /// the read is recorded as a read of the view
-/// ([`turborepo_trace_core::DirCache::read_manifest`]), so a dependency entry
+/// ([`crate::DirCache::read_manifest`]), so a dependency entry
 /// that changes in the file is no change for the reader. A manifest without a
 /// view (no JSON object) is returned as the file it is.
 pub fn read_manifest(p: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     let p = p.as_ref();
-    let view = |b: Vec<u8>| turborepo_trace_core::manifest::view(&b).unwrap_or(b);
+    let view = |b: Vec<u8>| crate::manifest::view(&b).unwrap_or(b);
     if let Some(b) = stand_in(p) {
         return Ok(view(b));
     }
@@ -301,8 +300,8 @@ pub struct Log {
     /// what is at the path: nothing, a file, a directory.
     pub asked: Vec<PathBuf>,
     /// `(directory, pattern)`: the paths below the directory that match the
-    /// pattern were enumerated (the pattern in the syntax of
-    /// `turborepo_trace_graph::glob::Glob`, over paths relative to the
+    /// pattern were enumerated. The pattern is stored as a string in the
+    /// syntax of [`crate::path_glob::Glob`], over paths relative to the
     /// directory: `*` its own entries, `**` everything below it).
     pub listed: Vec<(PathBuf, String)>,
     /// The symbolic links that a [`realpath`] crossed: where each one leads
@@ -574,9 +573,7 @@ fn entries(dir: &Path) -> Option<Vec<Entry>> {
                         // would leave a path that was not found in the records of a walk
                         // that never asked for it, and only while it leads nowhere. A walk
                         // asks about the links it depends on.)
-                        EntryKind::Symlink => {
-                            turborepo_trace_core::record::pause(|| fs.is_dir(&path))
-                        }
+                        EntryKind::Symlink => crate::record::pause(|| fs.is_dir(&path)),
                         _ => false,
                     };
                     Entry { path, dir, link }
@@ -779,7 +776,7 @@ pub fn join(base: &Path, rel: &str) -> PathBuf {
 /// [`join`] for a path that text of the repository writes (the argument of a
 /// command): a relative `rel` that climbs above the repository root and comes
 /// back down names, inside the repository, what follows the directories it goes
-/// through ([`turborepo_trace_core::fs::seen_from_elsewhere`]:
+/// through ([`crate::fs::seen_from_elsewhere`]:
 /// `../repo/data/x.json` from the root is `data/x.json` when the checkout's
 /// directory is called `repo`). Where it lands on this machine depends on what
 /// the checkout's directories are called, so it is not looked up there: the one
@@ -791,8 +788,7 @@ pub fn join_written(base: &Path, rel: &str) -> PathBuf {
         && let Some(fs) = active()
         && let Some(root) = fs.base()
         && let Ok(below) = base.strip_prefix(root)
-        && let seen =
-            turborepo_trace_core::fs::seen_from_elsewhere(Some(below.components().count()), rel)
+        && let seen = crate::fs::seen_from_elsewhere(Some(below.components().count()), rel)
         && let [reading] = seen.readings.as_slice()
     {
         return root.join(&reading.rel);
@@ -802,7 +798,7 @@ pub fn join_written(base: &Path, rel: &str) -> PathBuf {
 
 /// What an absolute path that text of the repository writes out (`spelled`,
 /// normalized) may name inside the repository: the repository seen from another
-/// place ([`turborepo_trace_core::fs::seen_from_elsewhere`]), as paths inside
+/// place ([`crate::fs::seen_from_elsewhere`]), as paths inside
 /// the root with the reading in one sentence. Empty outside [`with_fs`] with a
 /// confined cache.
 pub fn readings(spelled: &Path) -> Vec<(PathBuf, String)> {
@@ -812,7 +808,7 @@ pub fn readings(spelled: &Path) -> Vec<(PathBuf, String)> {
     let Some(root) = fs.base() else {
         return Vec::new();
     };
-    turborepo_trace_core::fs::seen_from_elsewhere(None, text)
+    crate::fs::seen_from_elsewhere(None, text)
         .readings
         .into_iter()
         .map(|e| (root.join(&e.rel), e.sentence(text, &e.rel)))
@@ -1073,7 +1069,7 @@ struct ReplayBudget {
 /// The real directory behind `path`, for the replay budget.
 fn real_dir(path: &Path) -> PathBuf {
     match active_for(path) {
-        Ok(Some(fs)) => turborepo_trace_core::record::pause(|| fs.canonicalize(path).path),
+        Ok(Some(fs)) => crate::record::pause(|| fs.canonicalize(path).path),
         _ => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
     }
 }
@@ -1704,7 +1700,7 @@ impl<'a> Wanted<'a> {
 }
 
 /// Calls `f` for every file below `root` whose path relative to `root` matches
-/// `pattern` (a `turborepo_trace_graph::glob::Glob`), sorted per directory,
+/// `pattern` (a [`crate::path_glob::Glob`]), sorted per directory,
 /// skipping [`skip_dir`]s. Logged as exactly that listing ([`Log::listed`]): a
 /// file that appears elsewhere below `root` is no change for the caller.
 /// Symbolic links to directories are not followed (jest's file map does not
@@ -1774,7 +1770,7 @@ pub fn expand_glob(pattern: &str, dirs: bool, links: Links) -> Vec<PathBuf> {
         Some(i) => (&pattern[..i.max(1)], &pattern[i + 1..]),
         None => (".", pattern),
     };
-    let Ok(re) = regex::Regex::new(&crate::pattern::glob_to_regex(pattern).0) else {
+    let Ok(re) = regex::Regex::new(&crate::glob_regex::glob_to_regex(pattern).0) else {
         return Vec::new();
     };
     let base = Path::new(base);
@@ -1890,7 +1886,7 @@ mod tests {
         std::fs::write(t.join("store/s.txt"), "x").unwrap();
         let fs = Arc::new(DirCache::with_recording());
         fs.confine(&repo, [t.join("store")]);
-        let frame = turborepo_trace_core::record::start();
+        let frame = crate::record::start();
         with_fs(&fs, || {
             // Inside the repository: as before.
             assert!(repo.join("a.txt").fx_is_file());
@@ -1934,7 +1930,7 @@ mod tests {
         std::fs::create_dir_all(t.join("d")).unwrap();
         std::fs::write(t.join("a.txt"), "x").unwrap();
         let fs = Arc::new(DirCache::with_recording());
-        let frame = turborepo_trace_core::record::start();
+        let frame = crate::record::start();
         let (a, missing, listed) = with_fs(&fs, || {
             (
                 read_to_string(t.join("a.txt")).unwrap(),
@@ -2022,7 +2018,7 @@ mod tests {
         ] {
             touch(&t, f);
         }
-        turborepo_trace_core::os::symlink(t.join("elsewhere"), t.join("packages/link")).unwrap();
+        crate::os::symlink(t.join("elsewhere"), t.join("packages/link")).unwrap();
         // (Through a cache, as in a graph build: it says what a link leads to.)
         let fs = Arc::new(DirCache::new());
         with_fs(&fs, || walks(&t));
@@ -2133,8 +2129,7 @@ mod tests {
         touch(&t, &format!("src/l{DEPTH}/a.css"));
         for i in 0..DEPTH {
             for alias in ["x", "y"] {
-                turborepo_trace_core::os::symlink(format!("../l{}", i + 1), level(i).join(alias))
-                    .unwrap();
+                crate::os::symlink(format!("../l{}", i + 1), level(i).join(alias)).unwrap();
             }
         }
         // (Through a cache, as in a graph build.)
@@ -2182,8 +2177,7 @@ mod tests {
             for branch in ["x", "y"] {
                 let d = level(i).join(branch);
                 std::fs::create_dir_all(&d).unwrap();
-                turborepo_trace_core::os::symlink(format!("../../l{}", i + 1), d.join("next"))
-                    .unwrap();
+                crate::os::symlink(format!("../../l{}", i + 1), d.join("next")).unwrap();
             }
         }
         let fs = Arc::new(DirCache::new());
@@ -2214,8 +2208,8 @@ mod tests {
         let t = t.path().canonicalize().unwrap();
         touch(&t, "shared/foo.test.ts");
         std::fs::create_dir_all(t.join("src/fixtures")).unwrap();
-        turborepo_trace_core::os::symlink("../../shared", t.join("src/fixtures/shared")).unwrap();
-        turborepo_trace_core::os::symlink("../shared", t.join("src/lib")).unwrap();
+        crate::os::symlink("../../shared", t.join("src/fixtures/shared")).unwrap();
+        crate::os::symlink("../shared", t.join("src/lib")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut files = Vec::new();
         with_fs(&fs, || {
@@ -2237,10 +2231,10 @@ mod tests {
         let t = t.path().canonicalize().unwrap();
         touch(&t, "actual/nested/package.json");
         touch(&t, "packages/_shared/ui/index.ts");
-        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        crate::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
         std::fs::create_dir_all(t.join("packages/y")).unwrap();
-        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
-        turborepo_trace_core::os::symlink(
+        crate::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        crate::os::symlink(
             "../../../actual/nested",
             t.join("packages/_shared/ui/nested"),
         )
@@ -2262,10 +2256,10 @@ mod tests {
         let t = t.path().canonicalize().unwrap();
         touch(&t, "actual/nested/foo.test.ts");
         touch(&t, "packages/_shared/ui/index.ts");
-        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        crate::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
         std::fs::create_dir_all(t.join("packages/y")).unwrap();
-        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
-        turborepo_trace_core::os::symlink(
+        crate::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        crate::os::symlink(
             "../../../actual/nested",
             t.join("packages/_shared/ui/nested"),
         )
@@ -2290,12 +2284,12 @@ mod tests {
         let t = t.path().canonicalize().unwrap();
         touch(&t, "actual/deep/foo.test.ts");
         std::fs::create_dir_all(t.join("actual/nested")).unwrap();
-        turborepo_trace_core::os::symlink("../deep", t.join("actual/nested/link")).unwrap();
+        crate::os::symlink("../deep", t.join("actual/nested/link")).unwrap();
         touch(&t, "packages/_shared/ui/index.ts");
-        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        crate::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
         std::fs::create_dir_all(t.join("packages/y")).unwrap();
-        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
-        turborepo_trace_core::os::symlink(
+        crate::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        crate::os::symlink(
             "../../../actual/nested",
             t.join("packages/_shared/ui/nested"),
         )
@@ -2319,8 +2313,8 @@ mod tests {
         let t = t.path().canonicalize().unwrap();
         touch(&t, "shared/file.ts");
         std::fs::create_dir_all(t.join("src")).unwrap();
-        turborepo_trace_core::os::symlink("../shared", t.join("src/a")).unwrap();
-        turborepo_trace_core::os::symlink("../shared", t.join("src/b")).unwrap();
+        crate::os::symlink("../shared", t.join("src/a")).unwrap();
+        crate::os::symlink("../shared", t.join("src/b")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
         with_fs(&fs, || {
@@ -2339,12 +2333,12 @@ mod tests {
         touch(&t, "packages/a/package.json");
         // (Sorts before `packages`, so the alias route gets there first.)
         std::fs::create_dir_all(t.join("attic")).unwrap();
-        turborepo_trace_core::os::symlink("../packages/a", t.join("attic/a")).unwrap();
+        crate::os::symlink("../packages/a", t.join("attic/a")).unwrap();
         // An alias inside the workspace glob's own directory, entered before the
         // package it leads to: `packages/app` sorts before `packages/shared`.
         touch(&t, "packages/app/package.json");
         touch(&t, "packages/shared/package.json");
-        turborepo_trace_core::os::symlink("../shared", t.join("packages/app/shared")).unwrap();
+        crate::os::symlink("../shared", t.join("packages/app/shared")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
         with_fs(&fs, || walk_dirs(&t, &mut |d| dirs.push(d.to_path_buf())));
@@ -2378,9 +2372,9 @@ mod tests {
             deep = deep.join(format!("d{i}"));
         }
         std::fs::create_dir_all(&deep).unwrap();
-        turborepo_trace_core::os::symlink(to_target(&deep), deep.join("x")).unwrap();
+        crate::os::symlink(to_target(&deep), deep.join("x")).unwrap();
         std::fs::create_dir_all(root.join("z")).unwrap();
-        turborepo_trace_core::os::symlink(to_target(&root.join("z")), root.join("z/y")).unwrap();
+        crate::os::symlink(to_target(&root.join("z")), root.join("z/y")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut css = Vec::new();
         with_fs(&fs, || {
@@ -2401,7 +2395,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let t = t.path().canonicalize().unwrap();
         touch(&t, "packages/_shared/ui/package.json");
-        turborepo_trace_core::os::symlink("_shared/ui", t.join("packages/ui")).unwrap();
+        crate::os::symlink("_shared/ui", t.join("packages/ui")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
         with_fs(&fs, || {
@@ -2429,8 +2423,8 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let t = t.path().canonicalize().unwrap();
         touch(&t, "packages/_shared/ui/package.json");
-        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
-        turborepo_trace_core::os::symlink("_shared/ui", t.join("packages/ui")).unwrap();
+        crate::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        crate::os::symlink("_shared/ui", t.join("packages/ui")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
         with_fs(&fs, || {
@@ -2466,9 +2460,9 @@ mod tests {
             deep = deep.join(format!("d{i}"));
             std::fs::create_dir_all(&deep).unwrap();
         }
-        turborepo_trace_core::os::symlink(&target, deep.join("to-target")).unwrap();
+        crate::os::symlink(&target, deep.join("to-target")).unwrap();
         std::fs::create_dir_all(&root).unwrap();
-        turborepo_trace_core::os::symlink(&target, root.join("shallow")).unwrap();
+        crate::os::symlink(&target, root.join("shallow")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut found = Vec::new();
         with_fs(&fs, || {
@@ -2496,11 +2490,7 @@ mod tests {
         touch(&t, "shared/foo.test.ts");
         for alias in ["a", "b"] {
             std::fs::create_dir_all(t.join(format!("src/{alias}"))).unwrap();
-            turborepo_trace_core::os::symlink(
-                "../../shared",
-                t.join(format!("src/{alias}/shared")),
-            )
-            .unwrap();
+            crate::os::symlink("../../shared", t.join(format!("src/{alias}/shared"))).unwrap();
         }
         let fs = Arc::new(DirCache::new());
         let mut files = Vec::new();
@@ -2531,8 +2521,8 @@ mod tests {
         touch(&t, "packages/_shared/ui/nested/package.json");
         std::fs::create_dir_all(t.join("packages/x")).unwrap();
         std::fs::create_dir_all(t.join("packages/y")).unwrap();
-        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/x/alt")).unwrap();
-        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        crate::os::symlink("../_shared/ui", t.join("packages/x/alt")).unwrap();
+        crate::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
         with_fs(&fs, || {
@@ -2571,9 +2561,9 @@ mod tests {
         std::fs::write(leaf.join("f.txt"), b"x").unwrap();
         let sub = root.join("sub");
         std::fs::create_dir(&sub).unwrap();
-        turborepo_trace_core::os::symlink(&leaf, sub.join("a")).unwrap();
-        turborepo_trace_core::os::symlink(&leaf, sub.join("b")).unwrap();
-        turborepo_trace_core::os::symlink(root, sub.join("up")).unwrap();
+        crate::os::symlink(&leaf, sub.join("a")).unwrap();
+        crate::os::symlink(&leaf, sub.join("b")).unwrap();
+        crate::os::symlink(root, sub.join("up")).unwrap();
         let mut files = Vec::new();
         let complete = walk_files(&sub, &mut |p| {
             if p.ends_with("f.txt") {

@@ -28,7 +28,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use turborepo_trace_frameworks::fsx;
+use turborepo_trace_core::fsx;
 
 use super::{Memo, link_cache};
 use crate::{

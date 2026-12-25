@@ -143,11 +143,14 @@ pub enum RootDependencyInputs {
 }
 
 impl RootDependencyInputs {
-    pub fn for_namespace(is_root_namespace: bool, toolchain: Option<&ToolchainId>) -> Self {
-        match toolchain {
+    pub fn for_namespace(
+        is_root_namespace: bool,
+        contract: Option<&crate::task_contracts::ScopeTaskContract>,
+    ) -> Self {
+        match contract {
             _ if is_root_namespace => Self::Inherited,
             None => Self::Inherited,
-            Some(id) if *id == ToolchainId::JAVASCRIPT => Self::Inherited,
+            Some(contract) if contract.is_package_json_scope() => Self::Inherited,
             Some(_) => Self::NotInherited,
         }
     }
@@ -544,16 +547,19 @@ pub type DiscoverPackageScopesFuture<'a> =
     Pin<Box<dyn Future<Output = Result<DiscoveredPackageScopes, Error>> + Send + 'a>>;
 
 /// One scope identity from a [`DiscoveredPackageScopes`] inventory: the
-/// user-facing name and the native manifest that defines it. Nothing else.
+/// user-facing name, the native manifest that defines it, and its declared
+/// package.json classification.
 ///
 /// An inventory never claims tasks, edges, or contracts; it is scope metadata
 /// for query narrowing and lazy loading, never a pretend executable task
-/// graph.
+/// graph. Its package.json classification is copied from the contributor's
+/// contract in full discovery, never inferred from the manifest name.
 #[derive(Debug, Clone)]
 pub struct DiscoveredPackageScope {
     name: Option<String>,
     manifest_path: AbsoluteSystemPathBuf,
     scope_kind: DiscoveredScopeKind,
+    package_json_scope: bool,
 }
 
 impl DiscoveredPackageScope {
@@ -564,7 +570,15 @@ impl DiscoveredPackageScope {
             name,
             manifest_path,
             scope_kind: DiscoveredScopeKind::Package,
+            package_json_scope: false,
         }
+    }
+
+    /// Declares this scope as a JavaScript package defined by a `package.json`
+    /// manifest, matching the contributor's full task contract.
+    pub fn with_package_json_scope(mut self) -> Self {
+        self.package_json_scope = true;
+        self
     }
 
     /// Converts this scope into an execution-only aggregate, matching a
@@ -587,6 +601,11 @@ impl DiscoveredPackageScope {
 
     pub(crate) fn scope_kind(&self) -> DiscoveredScopeKind {
         self.scope_kind
+    }
+
+    /// Whether the contributor classifies this scope as a JavaScript package.
+    pub fn is_package_json_scope(&self) -> bool {
+        self.package_json_scope
     }
 }
 
@@ -643,6 +662,12 @@ impl DiscoveredPackageScopes {
                 );
                 if matches!(package.scope_kind(), DiscoveredScopeKind::Aggregate) {
                     scope = scope.into_aggregate();
+                } else if package
+                    .task_contract
+                    .as_ref()
+                    .is_some_and(|contract| contract.is_package_json_scope())
+                {
+                    scope = scope.with_package_json_scope();
                 }
                 scope
             })
@@ -748,9 +773,10 @@ pub trait RepositoryContributor: Send + Sync {
     /// - Implementations MUST NOT invoke toolchain subprocesses. Manifest and
     ///   workspace-definition parsing happens in-process.
     /// - Implementations MUST report exactly the scope names, manifest paths,
-    ///   and workspace roots that [`RepositoryContributor::discover_packages`]
-    ///   would contribute. Identity may not diverge between the two methods;
-    ///   that invariant is what lets core narrow queries against an inventory
+    ///   workspace roots, and package.json scope classification that
+    ///   [`RepositoryContributor::discover_packages`] would contribute.
+    ///   Identity and membership may not diverge between the two methods; that
+    ///   invariant is what lets core narrow queries against an inventory
     ///   without loading the toolchain.
     /// - Implementations MUST NOT claim tasks, edges, relationships, task
     ///   contracts, external resolutions, change observations, or prune
@@ -1559,6 +1585,29 @@ mod tests {
         assert_eq!(custom.to_string(), "gleam");
         let dynamic = ToolchainId::new(String::from("python-uv"));
         assert_eq!(dynamic.as_str(), "python-uv");
+    }
+
+    #[test]
+    fn root_dependency_inputs_follow_package_json_scope_declaration() {
+        let package_json =
+            crate::task_contracts::ScopeTaskContract::empty().with_package_json_scope();
+        let native = crate::task_contracts::ScopeTaskContract::empty();
+        assert_eq!(
+            RootDependencyInputs::for_namespace(false, Some(&package_json)),
+            RootDependencyInputs::Inherited
+        );
+        assert_eq!(
+            RootDependencyInputs::for_namespace(false, Some(&native)),
+            RootDependencyInputs::NotInherited
+        );
+        assert_eq!(
+            RootDependencyInputs::for_namespace(true, Some(&native)),
+            RootDependencyInputs::Inherited
+        );
+        assert_eq!(
+            RootDependencyInputs::for_namespace(false, None),
+            RootDependencyInputs::Inherited
+        );
     }
 
     #[test]

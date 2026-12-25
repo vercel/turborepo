@@ -24,7 +24,7 @@
 //! All of it lives in one group per file, with
 //! [`crate::shard::FRAMEWORK_LEVEL`] as its reference index. Adapters read the
 //! filesystem through the tracer's recording dir cache
-//! ([`turborepo_trace_frameworks::fsx::with_fs`]), so config discovery probes
+//! ([`turborepo_trace_core::fsx::with_fs`]), so config discovery probes
 //! and config reads are recorded too.
 //!
 //! Invalidation: the test's group lists its config files as config inputs
@@ -46,14 +46,14 @@ use std::{
 
 use turborepo_trace_core::{
     AnalyzedEdge, Edge, FileAnalysis, FileId, Phase, RefFlags, RefKind, Span, Target, Tracer,
-    Uncertainty,
+    Uncertainty, fsx,
     record::{self, Observations},
 };
 use turborepo_trace_frameworks::{
     DiscoveryMatcher, EdgeKind, Framework, FrameworkInputs, InputRole, ModuleResolver, Project,
     Target as FwTarget, TestInputs,
     common::is_path_request,
-    fsx, location,
+    location,
     mocks::{MockScan, mock_inputs},
 };
 
@@ -811,7 +811,7 @@ impl<'a> Fw<'a> {
     /// load of a config, the walk that finds one). `obs`: what the cache
     /// recorded (the paths that were not there, the contents read); `log`:
     /// what the adapter asked of the file system
-    /// ([`turborepo_trace_frameworks::fsx::Log`]); `config_files` (sorted):
+    /// ([`turborepo_trace_core::fsx::Log`]); `config_files` (sorted):
     /// files whose contents the caller records itself.
     ///
     /// - A path that was asked about is in the set whatever the answer was, as

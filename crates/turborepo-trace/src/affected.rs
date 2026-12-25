@@ -488,11 +488,21 @@ pub(crate) fn collect_entries(
         }
     }
     for t in tests {
-        let fw = if t == "all" { None } else { Some(t.as_str()) };
-        if let Some(f) = fw
-            && !turborepo_trace_store::fw::GRAPH_FRAMEWORKS
+        if t == "all" {
+            for fw in crate::api::Framework::ALL
                 .iter()
-                .any(|(id, _)| *id == f)
+                .filter(|f| **f != crate::api::Framework::All)
+            {
+                for n in g.tests(Some(fw.as_str())) {
+                    set.insert(n);
+                }
+            }
+            continue;
+        }
+        let f = t.as_str();
+        if !turborepo_trace_store::fw::GRAPH_FRAMEWORKS
+            .iter()
+            .any(|(id, _)| *id == f)
         {
             bail!(
                 "unknown framework {f:?}: use one of {} or all",
@@ -503,7 +513,7 @@ pub(crate) fn collect_entries(
                     .join(", ")
             );
         }
-        for n in g.tests(fw) {
+        for n in g.tests(Some(f)) {
             set.insert(n);
         }
     }

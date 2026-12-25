@@ -2,7 +2,7 @@ import path from "node:path";
 import { setupTestFixtures } from "@turbo/test-utils";
 import { describe, it, expect, jest } from "@jest/globals";
 import fs from "fs-extra";
-import { transformer } from "../src/transforms/create-turbo-config";
+import { transformer } from "../src/transforms/v1/create-turbo-config";
 import { useScratchRoots } from "./test-utils";
 
 describe("create-turbo-config", () => {
