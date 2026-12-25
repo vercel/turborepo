@@ -3,29 +3,21 @@ import fs from "fs-extra";
 import { ConvertError } from "../errors";
 import { updateDependencies } from "../update-dependencies";
 import type {
-  DetectArgs,
-  ReadArgs,
   CreateArgs,
   RemoveArgs,
   ConvertArgs,
   CleanArgs,
-  Project,
   ManagerHandler,
   Manager
 } from "../types";
 import {
   getMainStep,
-  getWorkspaceInfo,
   getPackageJson,
-  expandPaths,
-  expandWorkspaces,
-  getWorkspacePackageManager,
   setPackageManagerDeclaration,
   removePackageManagerDeclaration,
   getVltJson,
   writeVltJsonSafe,
   removeVltJsonSafe,
-  getVltWorkspaces,
   removeLockFile
 } from "../utils";
 
@@ -35,56 +27,6 @@ const PACKAGE_MANAGER_DETAILS: Manager = {
 };
 
 const WORKSPACE_CONFIG = "vlt.json";
-
-/**
- * Check if a given project is using vlt workspaces
- * Verify by checking for the existence of:
- *  1. Package manager declaration in package.json
- *  2. vlt-lock.json, when package.json does not declare a package manager
- */
-// eslint-disable-next-line @typescript-eslint/require-await -- must match the detect type signature
-async function detect(args: DetectArgs): Promise<boolean> {
-  const lockFile = path.join(args.workspaceRoot, PACKAGE_MANAGER_DETAILS.lock);
-  const packageManager = getWorkspacePackageManager({
-    workspaceRoot: args.workspaceRoot
-  });
-  return (
-    packageManager === PACKAGE_MANAGER_DETAILS.name ||
-    (packageManager === undefined && fs.existsSync(lockFile))
-  );
-}
-
-/**
-  Read workspace data from vlt workspaces into generic format
-*/
-async function read(args: ReadArgs): Promise<Project> {
-  const isVlt = await detect(args);
-  if (!isVlt) {
-    throw new ConvertError("Not a vlt project", {
-      type: "package_manager-unexpected"
-    });
-  }
-
-  const { name, description } = getWorkspaceInfo(args);
-  const { globs: workspaceGlobs, workspaceConfig } = getVltWorkspaces(args);
-  return {
-    name,
-    description,
-    packageManager: PACKAGE_MANAGER_DETAILS.name,
-    paths: expandPaths({
-      root: args.workspaceRoot,
-      lockFile: PACKAGE_MANAGER_DETAILS.lock,
-      workspaceConfig
-    }),
-    workspaceData: {
-      globs: workspaceGlobs,
-      workspaces: expandWorkspaces({
-        workspaceGlobs,
-        ...args
-      })
-    }
-  };
-}
 
 /**
  * Create vlt workspaces from generic format
@@ -307,8 +249,6 @@ async function convertLock(args: ConvertArgs): Promise<void> {
 }
 
 export const vlt: ManagerHandler = {
-  detect,
-  read,
   create,
   remove,
   clean,

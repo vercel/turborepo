@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { existsSync } from "node:fs";
-import { getTurboRoot } from "@turbo/utils/get-turbo-root";
+import { describeRepo } from "@turbo/utils/describe-repo";
 import type { DryRun } from "@turbo/types";
 import { getComparison } from "./get-comparison";
 import { getTask } from "./get-task";
@@ -84,7 +84,15 @@ export function turboIgnore(
   }
 
   // find the monorepo root
-  const root = getTurboRoot(inputs.directory);
+  let root: string | undefined;
+  try {
+    root = describeRepo(inputs.directory, {
+      fallback: "detect-or-npm",
+      findRoot: true
+    }).root;
+  } catch {
+    root = undefined;
+  }
   if (!root) {
     error("Monorepo root not found. turbo-ignore inferencing failed");
     return continueBuild();

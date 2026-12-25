@@ -4,24 +4,16 @@ import execa from "execa";
 import { ConvertError } from "../errors";
 import { updateDependencies } from "../update-dependencies";
 import type {
-  DetectArgs,
-  ReadArgs,
   CreateArgs,
   RemoveArgs,
   ConvertArgs,
   CleanArgs,
-  Project,
   ManagerHandler,
   Manager
 } from "../types";
 import {
   getMainStep,
-  expandPaths,
-  getWorkspaceInfo,
-  expandWorkspaces,
-  getPnpmWorkspaces,
   getPackageJson,
-  getWorkspacePackageManager,
   setPackageManagerDeclaration,
   removePackageManagerDeclaration,
   removeLockFile,
@@ -32,57 +24,6 @@ const PACKAGE_MANAGER_DETAILS: Manager = {
   name: "pnpm",
   lock: "pnpm-lock.yaml"
 };
-
-/**
- * Check if a given project is using pnpm workspaces
- * Verify by checking for the existence of:
- *  1. pnpm-workspace.yaml
- *  2. pnpm-workspace.yaml
- */
-// eslint-disable-next-line @typescript-eslint/require-await -- must match the detect type signature
-async function detect(args: DetectArgs): Promise<boolean> {
-  const lockFile = path.join(args.workspaceRoot, PACKAGE_MANAGER_DETAILS.lock);
-  const workspaceFile = path.join(args.workspaceRoot, "pnpm-workspace.yaml");
-  const packageManager = getWorkspacePackageManager({
-    workspaceRoot: args.workspaceRoot
-  });
-  return (
-    fs.existsSync(lockFile) ||
-    fs.existsSync(workspaceFile) ||
-    packageManager === PACKAGE_MANAGER_DETAILS.name
-  );
-}
-
-/**
-  Read workspace data from pnpm workspaces into generic format
-*/
-async function read(args: ReadArgs): Promise<Project> {
-  const isPnpm = await detect(args);
-  if (!isPnpm) {
-    throw new ConvertError("Not a pnpm project", {
-      type: "package_manager-unexpected"
-    });
-  }
-
-  const { name, description } = getWorkspaceInfo(args);
-  return {
-    name,
-    description,
-    packageManager: PACKAGE_MANAGER_DETAILS.name,
-    paths: expandPaths({
-      root: args.workspaceRoot,
-      lockFile: PACKAGE_MANAGER_DETAILS.lock,
-      workspaceConfig: "pnpm-workspace.yaml"
-    }),
-    workspaceData: {
-      globs: getPnpmWorkspaces(args),
-      workspaces: expandWorkspaces({
-        workspaceGlobs: getPnpmWorkspaces(args),
-        ...args
-      })
-    }
-  };
-}
 
 /**
  * Create pnpm workspaces from generic format
@@ -304,8 +245,6 @@ async function convertLock(args: ConvertArgs): Promise<void> {
 }
 
 export const pnpm: ManagerHandler = {
-  detect,
-  read,
   create,
   remove,
   clean,

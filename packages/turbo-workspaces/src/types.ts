@@ -1,13 +1,7 @@
+import type { PackageManagerFamily } from "@turbo/utils/types";
 import type { Logger } from "./logger";
 
-export type PackageManager =
-  | "npm"
-  | "yarn"
-  | "pnpm"
-  | "bun"
-  | "vlt"
-  | "nub"
-  | "aube";
+export type PackageManager = PackageManagerFamily;
 
 export interface Manager {
   name: PackageManager;
@@ -53,14 +47,6 @@ export interface Workspace {
 }
 
 export type WorkspaceInfo = Pick<Workspace, "name" | "description">;
-
-export interface DetectArgs {
-  workspaceRoot: string;
-}
-
-export interface ReadArgs {
-  workspaceRoot: string;
-}
 
 export interface CreateArgs {
   project: Project;
@@ -114,16 +100,12 @@ export interface PackageManagerInstallDetails {
   default?: boolean;
 }
 
-export type ManagerDetect = (args: DetectArgs) => Promise<boolean>;
-export type ManagerRead = (args: ReadArgs) => Promise<Project>;
 export type ManagerCreate = (args: CreateArgs) => Promise<void>;
 export type ManagerRemove = (args: RemoveArgs) => Promise<void>;
 export type ManagerClean = (args: CleanArgs) => Promise<void>;
 export type ManagerConvert = (args: ConvertArgs) => Promise<void>;
 
 export interface ManagerHandler {
-  detect: ManagerDetect;
-  read: ManagerRead;
   create: ManagerCreate;
   remove: ManagerRemove;
   clean: ManagerClean;

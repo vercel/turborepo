@@ -1,7 +1,18 @@
-import { ConvertError } from "./errors";
-import { MANAGERS } from "./managers";
-import { directoryInfo, getWorkspacePackageManager } from "./utils";
+import { describeRepo } from "@turbo/utils/describe-repo";
+import { ConvertError, type ConvertErrorType } from "./errors";
+import { projectFromRepoDescription } from "./project-from-description";
+import { directoryInfo } from "./utils";
 import type { Project } from "./types";
+
+function errorTypeFor(message: string): ConvertErrorType {
+  if (message.startsWith('no "package.json" found')) {
+    return "package_json-missing";
+  }
+  if (message.startsWith('failed to parse "package.json"')) {
+    return "package_json-parse_error";
+  }
+  return "package_manager-unable_to_detect";
+}
 
 export async function getWorkspaceDetails({
   root
@@ -20,25 +31,18 @@ export async function getWorkspaceDetails({
     );
   }
 
-  // A declaration in package.json settles the manager on its own. Without
-  // this, a lockfile left behind by another package manager would win simply
-  // because its handler runs first.
-  const declared = getWorkspacePackageManager({ workspaceRoot });
-  if (declared) {
-    return MANAGERS[declared].read({ workspaceRoot });
+  let description;
+  try {
+    description = describeRepo(workspaceRoot, {
+      fallback: "invalid-declaration",
+      findRoot: false
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new ConvertError(message, {
+      type: errorTypeFor(message)
+    });
   }
 
-  for (const { detect, read } of Object.values(MANAGERS)) {
-    // eslint-disable-next-line no-await-in-loop -- we want to run serially and bail on the first success
-    if (await detect({ workspaceRoot })) {
-      return read({ workspaceRoot });
-    }
-  }
-
-  throw new ConvertError(
-    "Could not determine package manager. Add `devEngines.packageManager` or legacy `packageManager` to `package.json`, or ensure a lockfile is present.",
-    {
-      type: "package_manager-unable_to_detect"
-    }
-  );
+  return projectFromRepoDescription(description);
 }

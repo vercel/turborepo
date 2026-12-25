@@ -5,7 +5,6 @@ import { describe, it, expect } from "@jest/globals";
 import { Logger } from "../src/logger";
 import { getWorkspaceDetails } from "../src/get-workspace-details";
 import { getPackageManagerMeta } from "../src/install";
-import { getWorkspacePackageManager } from "../src/utils";
 import { MANAGERS } from "../src/managers";
 
 function makeWorkspace(files: Record<string, unknown>): string {
@@ -27,16 +26,20 @@ function makeWorkspace(files: Record<string, unknown>): string {
 }
 
 describe("vlt", () => {
-  describe("getWorkspacePackageManager", () => {
-    it("reads vlt from packageManager field", () => {
+  describe("package manager resolution", () => {
+    it("reads vlt from packageManager field", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "vlt@1.9.0" }
       });
 
-      expect(getWorkspacePackageManager({ workspaceRoot })).toEqual("vlt");
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).resolves.toMatchObject({
+        packageManager: "vlt"
+      });
     });
 
-    it("reads vlt from devEngines.packageManager", () => {
+    it("reads vlt from devEngines.packageManager", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": {
           devEngines: {
@@ -48,10 +51,14 @@ describe("vlt", () => {
         }
       });
 
-      expect(getWorkspacePackageManager({ workspaceRoot })).toEqual("vlt");
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).resolves.toMatchObject({
+        packageManager: "vlt"
+      });
     });
 
-    it("lists vlt in the unsupported devEngines.packageManager.name error", () => {
+    it("lists vlt in the unsupported devEngines.packageManager.name error", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": {
           devEngines: {
@@ -63,53 +70,63 @@ describe("vlt", () => {
         }
       });
 
-      expect(() => getWorkspacePackageManager({ workspaceRoot })).toThrow(
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).rejects.toThrow(
         "`devEngines.packageManager.name` must be one of `npm`, `pnpm`, `yarn`, `bun`, `vlt`, `nub`, or `aube`"
       );
     });
   });
 
   describe("detection", () => {
-    it("detects vlt via vlt-lock.json when no package manager is declared", async () => {
+    it("requires a declaration even when vlt-lock.json is present", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": {},
         "vlt-lock.json": "{}"
       });
 
-      await expect(MANAGERS.vlt.detect({ workspaceRoot })).resolves.toEqual(
-        true
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).rejects.toThrow(
+        "Missing `devEngines.packageManager` or legacy `packageManager` field in package.json"
       );
     });
 
-    it("detects vlt when packageManager field is set", async () => {
+    it("resolves vlt when packageManager field is set", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "vlt@1.9.0" }
       });
 
-      await expect(MANAGERS.vlt.detect({ workspaceRoot })).resolves.toEqual(
-        true
-      );
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).resolves.toMatchObject({
+        packageManager: "vlt"
+      });
     });
 
-    it("does not detect vlt via vlt-lock.json when another package manager is declared", async () => {
+    it("keeps a declared package manager over a vlt lockfile", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "pnpm@9.0.0" },
         "vlt-lock.json": "{}"
       });
 
-      await expect(MANAGERS.vlt.detect({ workspaceRoot })).resolves.toEqual(
-        false
-      );
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).resolves.toMatchObject({
+        packageManager: "pnpm"
+      });
     });
 
-    it("does not detect vlt via vlt.json", async () => {
+    it("does not infer vlt from vlt.json", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": {},
         "vlt.json": { workspaces: ["packages/*"] }
       });
 
-      await expect(MANAGERS.vlt.detect({ workspaceRoot })).resolves.toEqual(
-        false
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).rejects.toThrow(
+        "Missing `devEngines.packageManager` or legacy `packageManager` field in package.json"
       );
     });
   });
@@ -194,8 +211,7 @@ describe("vlt", () => {
         workspaces: { apps: "apps/*", packages: ["packages/*", "tools/*"] },
         globs: ["apps/*", "packages/*", "tools/*"]
       },
-      { format: "an empty list", workspaces: [], globs: [] },
-      { format: "an unsupported value", workspaces: null, globs: [] }
+      { format: "an empty list", workspaces: [], globs: [] }
     ])(
       "reads workspaces declared in vlt.json as $format",
       async ({ workspaces, globs }) => {
@@ -208,7 +224,7 @@ describe("vlt", () => {
           "pnpm-workspace.yaml": "packages:\n  - ignored/*\n"
         });
 
-        const project = await MANAGERS.vlt.read({ workspaceRoot });
+        const project = await getWorkspaceDetails({ root: workspaceRoot });
 
         expect(project.workspaceData.globs).toEqual(globs);
         expect(project.paths.workspaceConfig).toEqual(
@@ -238,12 +254,25 @@ describe("vlt", () => {
           "pnpm-workspace.yaml": "packages:\n  - ignored/*\n"
         });
 
-        const project = await MANAGERS.vlt.read({ workspaceRoot });
+        const project = await getWorkspaceDetails({ root: workspaceRoot });
 
         expect(project.workspaceData.globs).toEqual(globs);
         expect(project.paths.workspaceConfig).toBeUndefined();
       }
     );
+
+    it("rejects an unsupported vlt.json workspaces value", async () => {
+      const workspaceRoot = makeWorkspace({
+        "package.json": { packageManager: "vlt@1.9.0" },
+        "vlt.json": { workspaces: null }
+      });
+
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).rejects.toThrow(
+        "vlt.json: `workspaces` must be a glob, a list of globs, or named groups of them"
+      );
+    });
 
     it("reads workspaces declared in pnpm-workspace.yaml when vlt.json and package.json have none", async () => {
       const workspaceRoot = makeWorkspace({
@@ -251,7 +280,7 @@ describe("vlt", () => {
         "pnpm-workspace.yaml": "packages:\n  - packages/*\n"
       });
 
-      const project = await MANAGERS.vlt.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       expect(project.workspaceData.globs).toEqual(["packages/*"]);
       expect(project.paths.workspaceConfig).toEqual(
@@ -262,10 +291,10 @@ describe("vlt", () => {
     it("reads no workspaces when none are declared", async () => {
       const workspaceRoot = makeWorkspace({
         "package.json": { packageManager: "vlt@1.9.0" },
-        "vlt.json": "[]"
+        "vlt.json": {}
       });
 
-      const project = await MANAGERS.vlt.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       expect(project.workspaceData.globs).toEqual([]);
       expect(project.workspaceData.workspaces).toEqual([]);
@@ -278,20 +307,9 @@ describe("vlt", () => {
         "vlt.json": "{ workspaces"
       });
 
-      await expect(MANAGERS.vlt.read({ workspaceRoot })).rejects.toThrow(
-        `failed to parse ${path.join(workspaceRoot, "vlt.json")}`
-      );
-    });
-
-    it("throws when read is called on a non-vlt project", async () => {
-      const workspaceRoot = makeWorkspace({
-        "package.json": { packageManager: "npm@10.0.0" },
-        "package-lock.json": "{}"
-      });
-
-      await expect(MANAGERS.vlt.read({ workspaceRoot })).rejects.toThrow(
-        "Not a vlt project"
-      );
+      await expect(
+        getWorkspaceDetails({ root: workspaceRoot })
+      ).rejects.toThrow(/vlt\.json:/);
     });
   });
 
@@ -311,7 +329,7 @@ describe("vlt", () => {
         },
         "packages/ui/package.json": { name: "ui" }
       });
-      const project = await MANAGERS.npm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.create({
         project,
@@ -350,7 +368,7 @@ describe("vlt", () => {
           workspaces: ["stale/*"]
         }
       });
-      const project = await MANAGERS.npm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.create({
         project,
@@ -371,7 +389,7 @@ describe("vlt", () => {
         "vlt.json": { workspaces },
         "vlt-lock.json": "{}"
       });
-      const project = await MANAGERS.vlt.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.create({
         project,
@@ -397,7 +415,7 @@ describe("vlt", () => {
         },
         "vlt-lock.json": "{}"
       });
-      const project = await MANAGERS.vlt.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.create({
         project,
@@ -418,7 +436,7 @@ describe("vlt", () => {
         },
         "package-lock.json": "{}"
       });
-      const project = await MANAGERS.npm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.create({
         project,
@@ -447,7 +465,7 @@ describe("vlt", () => {
         },
         "package-lock.json": "{}"
       });
-      const project = await MANAGERS.npm.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.create({
         project,
@@ -481,7 +499,7 @@ describe("vlt", () => {
         "packages/app/package.json": { name: "app" },
         "packages/app/node_modules/.keep": ""
       });
-      const project = await MANAGERS.vlt.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.remove({
         project,
@@ -510,7 +528,7 @@ describe("vlt", () => {
           workspaces: ["packages/*"]
         }
       });
-      const project = await MANAGERS.vlt.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.remove({
         project,
@@ -528,7 +546,7 @@ describe("vlt", () => {
         "package.json": { name: "vlt-project", packageManager: "vlt@1.9.0" },
         "pnpm-workspace.yaml": "packages:\n  - packages/*\n"
       });
-      const project = await MANAGERS.vlt.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.remove({
         project,
@@ -567,7 +585,7 @@ describe("vlt", () => {
         });
         const workspaceConfigPath = path.join(workspaceRoot, workspaceConfig);
         const original = fs.readFileSync(workspaceConfigPath, "utf8");
-        const project = await MANAGERS.vlt.read({ workspaceRoot });
+        const project = await getWorkspaceDetails({ root: workspaceRoot });
 
         await MANAGERS.vlt.remove({
           project,
@@ -595,7 +613,7 @@ describe("vlt", () => {
         },
         "vlt-lock.json": "{}"
       });
-      const project = await MANAGERS.vlt.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.clean({
         project,
@@ -615,7 +633,7 @@ describe("vlt", () => {
         },
         "vlt-lock.json": "{}"
       });
-      const project = await MANAGERS.vlt.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.clean({
         project,
@@ -653,7 +671,7 @@ describe("vlt", () => {
           },
           [lockfile]: ""
         });
-        const project = await MANAGERS[manager].read({ workspaceRoot });
+        const project = await getWorkspaceDetails({ root: workspaceRoot });
 
         await MANAGERS.vlt.convertLock({
           project,
@@ -680,7 +698,7 @@ describe("vlt", () => {
           },
           "vlt-lock.json": "{}"
         });
-        const project = await MANAGERS.vlt.read({ workspaceRoot });
+        const project = await getWorkspaceDetails({ root: workspaceRoot });
 
         await MANAGERS[manager].convertLock({
           project,
@@ -702,7 +720,7 @@ describe("vlt", () => {
         },
         "vlt-lock.json": "{}"
       });
-      const project = await MANAGERS.vlt.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.vlt.convertLock({
         project,
@@ -725,7 +743,7 @@ describe("vlt", () => {
         },
         "packages/ui/package.json": { name: "ui" }
       });
-      const project = await MANAGERS.vlt.read({ workspaceRoot });
+      const project = await getWorkspaceDetails({ root: workspaceRoot });
 
       await MANAGERS.npm.create({
         project,
@@ -781,7 +799,7 @@ describe("vlt", () => {
         });
         fs.symlinkSync(externalFile, path.join(workspaceRoot, "vlt.json"));
 
-        const project = await MANAGERS.npm.read({ workspaceRoot });
+        const project = await getWorkspaceDetails({ root: workspaceRoot });
         await expect(
           MANAGERS.vlt.create({
             project,
@@ -812,7 +830,7 @@ describe("vlt", () => {
           "vlt.json": { workspaces: ["packages/*"] },
           "packages/ui/package.json": { name: "ui" }
         });
-        const project = await MANAGERS.vlt.read({ workspaceRoot });
+        const project = await getWorkspaceDetails({ root: workspaceRoot });
 
         // Replace vlt.json with a symlink before remove runs
         fs.rmSync(path.join(workspaceRoot, "vlt.json"));
@@ -851,7 +869,7 @@ describe("vlt", () => {
       const vltJsonPath = path.join(workspaceRoot, "vlt.json");
       fs.chmodSync(vltJsonPath, 0o600);
 
-      const npmProject = await MANAGERS.npm.read({ workspaceRoot });
+      const npmProject = await getWorkspaceDetails({ root: workspaceRoot });
       await MANAGERS.vlt.create({
         project: npmProject,
         to: { name: "vlt", version: "1.9.0" },
@@ -862,7 +880,7 @@ describe("vlt", () => {
       expect(fs.lstatSync(vltJsonPath).mode & 0o777).toEqual(0o600);
       /* eslint-enable no-bitwise */
 
-      const vltProject = await MANAGERS.vlt.read({ workspaceRoot });
+      const vltProject = await getWorkspaceDetails({ root: workspaceRoot });
       await MANAGERS.vlt.remove({
         project: vltProject,
         to: { name: "npm", version: "10.0.0" },

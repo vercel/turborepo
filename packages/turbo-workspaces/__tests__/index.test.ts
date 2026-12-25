@@ -17,7 +17,7 @@ describe("Node entrypoint", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     jest.mocked(execa).mockResolvedValue({
-      stdout: "",
+      stdout: "# yarn lockfile v1\n",
       stderr: "",
       exitCode: 0,
       command: "",
