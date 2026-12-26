@@ -1,4 +1,4 @@
-# turborepo-wax
+# wax
 
 ## Purpose
 
@@ -7,7 +7,7 @@ Vendored fork of the [wax](https://github.com/olson-sean-k/wax) glob library. Pr
 ## Architecture
 
 ```
-turborepo-wax
+wax
     ├── Glob parsing and compilation
     ├── Pattern matching against paths
     └── Directory tree walking with glob filters
