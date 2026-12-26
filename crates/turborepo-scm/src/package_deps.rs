@@ -25,12 +25,6 @@ pub(crate) fn exclusion_matcher<'a>(
     Ok(Some(matcher))
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum InputSelection {
-    Package { include_default_files: bool },
-    Exact,
-}
-
 impl SCM {
     pub fn get_hashes_for_files(
         &self,
@@ -55,16 +49,13 @@ impl SCM {
         on_method: Option<&mut dyn FnMut(FileHashMethod)>,
         repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
-        self.get_input_file_hashes(
+        let spec = crate::input_selection::InputSpec::for_package(
             turbo_root,
             package_path,
             inputs,
-            InputSelection::Package {
-                include_default_files,
-            },
-            on_method,
-            repo_index,
-        )
+            include_default_files,
+        )?;
+        self.get_input_file_hashes(&spec, on_method, repo_index)
     }
 
     /// Hash only the selected inputs, without package defaults or mandatory
@@ -76,22 +67,13 @@ impl SCM {
         inputs: &[S],
         repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
-        self.get_input_file_hashes(
-            turbo_root,
-            package_path,
-            inputs,
-            InputSelection::Exact,
-            None,
-            repo_index,
-        )
+        let spec = crate::input_selection::InputSpec::exact(turbo_root, package_path, inputs)?;
+        self.get_input_file_hashes(&spec, None, repo_index)
     }
 
-    fn get_input_file_hashes<S: AsRef<str>>(
+    fn get_input_file_hashes(
         &self,
-        turbo_root: &AbsoluteSystemPath,
-        package_path: &AnchoredSystemPath,
-        inputs: &[S],
-        selection: InputSelection,
+        spec: &crate::input_selection::InputSpec,
         on_method: Option<&mut dyn FnMut(FileHashMethod)>,
         repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
@@ -100,34 +82,10 @@ impl SCM {
                 if let Some(on_method) = on_method {
                     on_method(FileHashMethod::Manual);
                 }
-                crate::manual::get_input_file_hashes_without_git(
-                    turbo_root,
-                    package_path,
-                    inputs,
-                    selection,
-                    None,
-                    None,
-                )
+                crate::manual::get_input_file_hashes_without_git(spec, None, None)
             }
             SCM::Git(git) => {
-                let result = match selection {
-                    InputSelection::Package {
-                        include_default_files,
-                    } => git.get_package_file_hashes(
-                        turbo_root,
-                        package_path,
-                        inputs,
-                        include_default_files,
-                        repo_index,
-                    ),
-                    InputSelection::Exact => git.get_package_file_hashes_from_inputs(
-                        turbo_root,
-                        package_path,
-                        inputs,
-                        false,
-                        repo_index,
-                    ),
-                };
+                let result = git.get_package_file_hashes_for_spec(spec, repo_index);
                 match result {
                     Ok(hashes) => {
                         if let Some(on_method) = on_method {
@@ -142,7 +100,8 @@ impl SCM {
                         if err.is_resource_exhaustion() {
                             warn!(
                                 "git hashing failed for {:?} with resource error: {}",
-                                package_path, err,
+                                spec.package_path(),
+                                err,
                             );
                             return Err(err);
                         }
@@ -153,16 +112,14 @@ impl SCM {
 
                         debug!(
                             "git hashing failed for {:?}: {}. Falling back to manual",
-                            package_path, err,
+                            spec.package_path(),
+                            err,
                         );
                         if let Some(on_method) = on_method {
                             on_method(FileHashMethod::Manual);
                         }
                         crate::manual::get_input_file_hashes_without_git(
-                            turbo_root,
-                            package_path,
-                            inputs,
-                            selection,
+                            spec,
                             Some(git.root()),
                             git.git_attrs(),
                         )
@@ -170,8 +127,11 @@ impl SCM {
                 }
             }
         }?;
-        self.file_hash_mode()
-            .apply(&turbo_root.resolve(package_path), hashes, true)
+        self.file_hash_mode().apply(
+            &spec.turbo_root().resolve(spec.package_path()),
+            hashes,
+            true,
+        )
     }
 
     /// Hash tracked files selected by task outputs, without feeding generated
@@ -334,6 +294,7 @@ impl GitRepo {
         })
     }
 
+    #[cfg(test)]
     fn get_package_file_hashes<S: AsRef<str>>(
         &self,
         turbo_root: &AbsoluteSystemPath,
@@ -342,40 +303,28 @@ impl GitRepo {
         include_default_files: bool,
         repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
-        if inputs.is_empty() {
-            return self.get_package_file_hashes_from_defaults(
-                turbo_root,
-                package_path,
-                repo_index,
-            );
-        }
-
-        if !include_default_files {
-            return self.get_package_file_hashes_from_inputs(
-                turbo_root,
-                package_path,
-                inputs,
-                true,
-                repo_index,
-            );
-        }
-
-        self.get_package_file_hashes_from_inputs_and_default_files(
+        let spec = crate::input_selection::InputSpec::for_package(
             turbo_root,
             package_path,
             inputs,
-            repo_index,
-        )
+            include_default_files,
+        )?;
+        self.get_package_file_hashes_for_spec(&spec, repo_index)
     }
 
-    #[tracing::instrument(skip(self, turbo_root, repo_index))]
-    fn get_package_file_hashes_from_defaults(
+    #[tracing::instrument(skip(self, spec, repo_index))]
+    fn get_package_file_hashes_for_spec(
         &self,
-        turbo_root: &AbsoluteSystemPath,
-        package_path: &AnchoredSystemPath,
+        spec: &crate::input_selection::InputSpec,
         repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
-        let spec = crate::input_selection::InputSpec::default_files(turbo_root, package_path);
+        let turbo_root = spec.turbo_root();
+        let package_path = spec.package_path();
+        let full_pkg_path = turbo_root.resolve(package_path);
+        // Keep the git root anchoring check that moves a package whose Git
+        // root cannot address it onto the manual path.
+        self.root().anchor(&full_pkg_path)?;
+
         let policy = crate::input_selection::HashPolicy::with_attrs(
             turbo_root,
             self.root(),
@@ -384,13 +333,19 @@ impl GitRepo {
         );
         match repo_index {
             Some(index) => {
-                let files = crate::input_selection::select(&spec, index)?;
+                let files = crate::input_selection::select(spec, index)?;
                 crate::input_selection::hash(&files, index, &policy)
+            }
+            None if spec.uses_default_files() => {
+                let view =
+                    crate::source_view::GitPackageView::load(self, turbo_root, package_path)?;
+                let files = crate::input_selection::select(spec, &view)?;
+                crate::input_selection::hash(&files, &view, &policy)
             }
             None => {
                 let view =
-                    crate::source_view::GitPackageView::load(self, turbo_root, package_path)?;
-                let files = crate::input_selection::select(&spec, &view)?;
+                    crate::source_view::DirectoryWalkView::new(turbo_root, Some(self.root()));
+                let files = crate::input_selection::select(spec, &view)?;
                 crate::input_selection::hash(&files, &view, &policy)
             }
         }
@@ -515,83 +470,6 @@ impl GitRepo {
         }
 
         Ok(())
-    }
-
-    #[tracing::instrument(skip(self, turbo_root, inputs, repo_index))]
-    fn get_package_file_hashes_from_inputs<S: AsRef<str>>(
-        &self,
-        turbo_root: &AbsoluteSystemPath,
-        package_path: &AnchoredSystemPath,
-        inputs: &[S],
-        include_configs: bool,
-        repo_index: Option<&RepoGitIndex>,
-    ) -> Result<GitHashes, Error> {
-        let full_pkg_path = turbo_root.resolve(package_path);
-        // Keep the git root anchoring check that moves a package whose Git
-        // root cannot address it onto the manual path.
-        self.root().anchor(&full_pkg_path)?;
-
-        let spec = if include_configs {
-            crate::input_selection::InputSpec::inputs_only(turbo_root, package_path, inputs)?
-        } else {
-            crate::input_selection::InputSpec::exact(turbo_root, package_path, inputs)?
-        };
-        let policy = crate::input_selection::HashPolicy::with_attrs(
-            turbo_root,
-            self.root(),
-            self.git_attrs(),
-            self.slowest_files.as_ref(),
-        );
-        match repo_index {
-            Some(index) => {
-                let files = crate::input_selection::select(&spec, index)?;
-                crate::input_selection::hash(&files, index, &policy)
-            }
-            None => {
-                let view =
-                    crate::source_view::DirectoryWalkView::new(turbo_root, Some(self.root()));
-                let files = crate::input_selection::select(&spec, &view)?;
-                crate::input_selection::hash(&files, &view, &policy)
-            }
-        }
-    }
-
-    #[tracing::instrument(skip(self, turbo_root, inputs, repo_index))]
-    fn get_package_file_hashes_from_inputs_and_default_files<S: AsRef<str>>(
-        &self,
-        turbo_root: &AbsoluteSystemPath,
-        package_path: &AnchoredSystemPath,
-        inputs: &[S],
-        repo_index: Option<&RepoGitIndex>,
-    ) -> Result<GitHashes, Error> {
-        let full_pkg_path = turbo_root.resolve(package_path);
-        // Keep the git root anchoring check that moves a package whose Git
-        // root cannot address it onto the manual path.
-        self.root().anchor(&full_pkg_path)?;
-
-        let spec = crate::input_selection::InputSpec::inputs_and_default_files(
-            turbo_root,
-            package_path,
-            inputs,
-        )?;
-        let policy = crate::input_selection::HashPolicy::with_attrs(
-            turbo_root,
-            self.root(),
-            self.git_attrs(),
-            self.slowest_files.as_ref(),
-        );
-        match repo_index {
-            Some(index) => {
-                let files = crate::input_selection::select(&spec, index)?;
-                crate::input_selection::hash(&files, index, &policy)
-            }
-            None => {
-                let view =
-                    crate::source_view::GitPackageView::load(self, turbo_root, package_path)?;
-                let files = crate::input_selection::select(&spec, &view)?;
-                crate::input_selection::hash(&files, &view, &policy)
-            }
-        }
     }
 }
 

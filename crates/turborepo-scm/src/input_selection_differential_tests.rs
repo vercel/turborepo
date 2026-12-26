@@ -1,9 +1,10 @@
-//! Differential test for the four functions that decide a task's input files.
+//! Differential test for the views that decide a task's input files.
 //!
-//! `SCM::get_input_file_hashes` sends a request to one of four functions. Three
-//! ask Git, picked by whether the task lists `inputs` and whether it keeps the
-//! package's default files. The fourth walks the filesystem, and runs when
-//! there is no Git at all and again when a Git path fails.
+//! `SCM::get_input_file_hashes` resolves a task's request into one `InputSpec`
+//! and asks a `SourceView` for the files it selects. Three of the five backends
+//! below read Git: the repository index, per-package Git commands, and the
+//! production choice between them. The other two use the filesystem walk, when
+//! there is no Git at all and when a Git path fails.
 //!
 //! The walk knows what ignore rules hide, not what Git tracks. A `SourceView`
 //! therefore needs a third answer beside a package's default files and a
@@ -349,8 +350,8 @@ impl Fixture {
             if !selection.selects_default_files() {
                 // Explicit-only selections hash matched files in-process
                 // without spawning `git.bin`. Moving `git.root` outside the
-                // package forces `get_package_file_hashes_from_inputs` to fail
-                // on `self.root.anchor(&full_pkg_path)` and fall back to manual
+                // package forces `get_package_file_hashes_for_spec` to fail on
+                // `self.root.anchor(&full_pkg_path)` and fall back to manual
                 // hashing mid-run.
                 git.set_root(self.root.join_component("not-a-parent"));
             }

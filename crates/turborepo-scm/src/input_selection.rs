@@ -42,6 +42,24 @@ enum InputSpecKind {
 }
 
 impl InputSpec {
+    /// Resolve a package hashing request into its input specification.
+    ///
+    /// An empty input list selects the package's default files.
+    pub(crate) fn for_package<S: AsRef<str>>(
+        turbo_root: &AbsoluteSystemPath,
+        package_path: &AnchoredSystemPath,
+        inputs: &[S],
+        include_default_files: bool,
+    ) -> Result<Self, Error> {
+        if inputs.is_empty() {
+            Ok(Self::default_files(turbo_root, package_path))
+        } else if include_default_files {
+            Self::inputs_and_default_files(turbo_root, package_path, inputs)
+        } else {
+            Self::inputs_only(turbo_root, package_path, inputs)
+        }
+    }
+
     /// Select the package's default files from the view.
     pub fn default_files(
         turbo_root: &AbsoluteSystemPath,
@@ -52,6 +70,19 @@ impl InputSpec {
             package_path: package_path.to_owned(),
             kind: InputSpecKind::DefaultFiles,
         }
+    }
+
+    pub(crate) fn turbo_root(&self) -> &AbsoluteSystemPath {
+        &self.turbo_root
+    }
+
+    pub(crate) fn package_path(&self) -> &AnchoredSystemPath {
+        &self.package_path
+    }
+
+    /// Whether selection asks the view for the package's default files.
+    pub(crate) fn uses_default_files(&self) -> bool {
+        !matches!(self.kind, InputSpecKind::Listed { .. })
     }
 
     /// Parse the inputs listed without the package's default files.

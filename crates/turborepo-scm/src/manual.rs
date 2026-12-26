@@ -3,7 +3,7 @@ use std::{collections::HashSet, io::ErrorKind, path::PathBuf, sync::Mutex};
 use tracing::info;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
 
-use crate::{Error, GitHashes, OidHash, package_deps::InputSelection};
+use crate::{Error, GitHashes, OidHash};
 
 /// Hash a set of files as git blob objects, applying CRLF→LF normalization
 /// when `.gitattributes` requires it.
@@ -206,49 +206,22 @@ pub(crate) fn get_package_file_hashes_without_git<S: AsRef<str>>(
     git_root: Option<&AbsoluteSystemPath>,
     cached_attrs: Option<&crate::crlf::GitAttrs>,
 ) -> Result<GitHashes, Error> {
-    get_input_file_hashes_without_git(
+    let spec = crate::input_selection::InputSpec::for_package(
         turbo_root,
         package_path,
         inputs,
-        InputSelection::Package {
-            include_default_files,
-        },
-        git_root,
-        cached_attrs,
-    )
+        include_default_files,
+    )?;
+    get_input_file_hashes_without_git(&spec, git_root, cached_attrs)
 }
 
-pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
-    turbo_root: &AbsoluteSystemPath,
-    package_path: &AnchoredSystemPath,
-    inputs: &[S],
-    selection: InputSelection,
+pub(crate) fn get_input_file_hashes_without_git(
+    spec: &crate::input_selection::InputSpec,
     git_root: Option<&AbsoluteSystemPath>,
     cached_attrs: Option<&crate::crlf::GitAttrs>,
 ) -> Result<GitHashes, Error> {
-    let include_configs = matches!(selection, InputSelection::Package { .. });
-    let include_default_files = match selection {
-        InputSelection::Package {
-            include_default_files,
-        } => include_default_files,
-        InputSelection::Exact => false,
-    };
+    let turbo_root = spec.turbo_root();
     let effective_attrs_root = git_root.unwrap_or(turbo_root);
-    let spec = if include_configs && inputs.is_empty() {
-        crate::input_selection::InputSpec::default_files(turbo_root, package_path)
-    } else if !include_default_files {
-        if include_configs {
-            crate::input_selection::InputSpec::inputs_only(turbo_root, package_path, inputs)?
-        } else {
-            crate::input_selection::InputSpec::exact(turbo_root, package_path, inputs)?
-        }
-    } else {
-        crate::input_selection::InputSpec::inputs_and_default_files(
-            turbo_root,
-            package_path,
-            inputs,
-        )?
-    };
     let view = crate::source_view::DirectoryWalkView::new(turbo_root, git_root);
     let policy = crate::input_selection::HashPolicy::with_attrs(
         turbo_root,
@@ -256,7 +229,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         cached_attrs,
         None,
     );
-    let files = crate::input_selection::select(&spec, &view)?;
+    let files = crate::input_selection::select(spec, &view)?;
     crate::input_selection::hash(&files, &view, &policy)
 }
 
