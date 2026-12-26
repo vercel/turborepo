@@ -5,8 +5,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{debug, info};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_analytics::AnalyticsSender;
-use turborepo_api_client::{analytics, analytics::AnalyticsEvent};
+use turborepo_log::{CacheOutcome, RunEvent, RunEventSender};
 
 use crate::{
     ArchivePathRemap, CacheError, CacheHitMetadata, CacheSource,
@@ -45,7 +44,7 @@ pub enum Error {
 #[derive(Clone)]
 pub struct FSCache {
     cache_directory: Arc<AbsoluteSystemPathBuf>,
-    analytics_recorder: Option<AnalyticsSender>,
+    run_events: Option<RunEventSender>,
 }
 
 /// Outcome of [`FSCache::lookup`].
@@ -102,7 +101,7 @@ impl FSCache {
     pub fn new(
         cache_dir: &Utf8Path,
         repo_root: &AbsoluteSystemPath,
-        analytics_recorder: Option<AnalyticsSender>,
+        run_events: Option<RunEventSender>,
     ) -> Result<Self, Error> {
         debug!(
             "FSCache::new called with cache_dir={}, repo_root={}",
@@ -120,7 +119,7 @@ impl FSCache {
 
         Ok(FSCache {
             cache_directory: Arc::new(cache_directory),
-            analytics_recorder,
+            run_events,
         })
     }
 
@@ -128,18 +127,14 @@ impl FSCache {
         self.cache_directory.as_ref()
     }
 
-    fn log_fetch(&self, event: analytics::CacheEvent, hash: &str, duration: u64) {
-        // If analytics fails to record, it's not worth failing the cache
-        if let Some(analytics_recorder) = &self.analytics_recorder {
-            let analytics_event = AnalyticsEvent {
-                session_id: None,
-                source: analytics::CacheSource::Local,
-                event,
+    fn emit_lookup(&self, outcome: CacheOutcome, hash: &str, duration: u64) {
+        if let Some(run_events) = &self.run_events {
+            run_events.emit(RunEvent::CacheLookup {
                 hash: hash.to_string(),
+                source: CacheSource::Local,
+                outcome,
                 duration,
-            };
-
-            let _ = analytics_recorder.send(analytics_event);
+            });
         }
     }
 
@@ -191,7 +186,7 @@ impl FSCache {
 
         // Check if the archive exists before doing any work.
         if !paths.archive().as_path().exists() {
-            self.log_fetch(analytics::CacheEvent::Miss, hash, 0);
+            self.emit_lookup(CacheOutcome::Miss, hash, 0);
             return Ok(LocalLookup::Miss);
         }
 
@@ -209,7 +204,7 @@ impl FSCache {
             && let Some(file_list) = manifest.validate_all(anchor, remap)
         {
             let meta = CacheMetadata::read(&paths.meta())?;
-            self.log_fetch(analytics::CacheEvent::Hit, hash, meta.duration);
+            self.emit_lookup(CacheOutcome::Hit, hash, meta.duration);
             return Ok(LocalLookup::Unchanged(
                 CacheHitMetadata {
                     time_saved: meta.duration,
@@ -243,7 +238,7 @@ impl FSCache {
             Err(crate::cache_archive::Error::IO { source: ref e, .. })
                 if e.kind() == std::io::ErrorKind::NotFound =>
             {
-                self.log_fetch(analytics::CacheEvent::Miss, hash, 0);
+                self.emit_lookup(CacheOutcome::Miss, hash, 0);
                 return Ok(None);
             }
             Err(e) => return Err(e.into()),
@@ -258,7 +253,7 @@ impl FSCache {
 
         let meta = CacheMetadata::read(&paths.meta())?;
 
-        self.log_fetch(analytics::CacheEvent::Hit, hash, meta.duration);
+        self.emit_lookup(CacheOutcome::Hit, hash, meta.duration);
 
         Ok(Some((
             CacheHitMetadata {
@@ -500,7 +495,7 @@ impl ArtifactStore for FSCache {
                 let file = match paths.archive().open() {
                     Ok(file) => file,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        self.log_fetch(analytics::CacheEvent::Miss, key, 0);
+                        self.emit_lookup(CacheOutcome::Miss, key, 0);
                         return Box::pin(std::future::ready(Ok(None)));
                     }
                     Err(err) => {
@@ -550,7 +545,7 @@ impl ArtifactStore for FSCache {
     fn on_archive_restored(&self, key: &str, artifact: &Artifact, metadata: &CacheHitMetadata) {
         let paths = EntryPaths::new(self.cache_directory.as_ref(), key);
         let _ = artifact.manifest().write_atomic(&paths.manifest());
-        self.log_fetch(analytics::CacheEvent::Hit, key, metadata.time_saved);
+        self.emit_lookup(CacheOutcome::Hit, key, metadata.time_saved);
     }
 
     fn put<'a>(
@@ -771,8 +766,9 @@ mod test {
     use futures::future::try_join_all;
     use tempfile::tempdir;
     use turbopath::AnchoredSystemPath;
-    use turborepo_analytics::start_analytics;
-    use turborepo_api_client::{APIAuth, APIClient};
+    use turborepo_analytics::{AnalyticsSink, start_analytics};
+    use turborepo_api_client::{APIAuth, APIClient, analytics};
+    use turborepo_log::{Logger, RunEventSender};
     use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
@@ -822,12 +818,12 @@ mod test {
         };
         let (analytics_sender, analytics_handle) =
             start_analytics(api_auth.clone(), api_client.clone());
+        let logger = Arc::new(Logger::new(vec![Box::new(AnalyticsSink::new(
+            analytics_sender,
+        ))]));
+        let run_events = RunEventSender::new(logger);
 
-        let cache = FSCache::new(
-            Utf8Path::new(""),
-            repo_root_path,
-            Some(analytics_sender.clone()),
-        )?;
+        let cache = FSCache::new(Utf8Path::new(""), repo_root_path, Some(run_events))?;
 
         let expected_miss = cache.fetch(repo_root_path, test_case.hash)?;
         assert!(expected_miss.is_none());

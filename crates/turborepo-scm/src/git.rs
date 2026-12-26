@@ -140,12 +140,7 @@ impl SCM {
         let Self::Git(git) = self else {
             return Ok(HashSet::new());
         };
-        let pathspec = git.root().anchor(turbo_root)?;
-        let pathspec = if pathspec.as_str().is_empty() {
-            String::new()
-        } else {
-            format!(":(literal){}", pathspec.to_unix())
-        };
+        let pathspec = git.literal_pathspec(turbo_root)?;
         let output = git.execute_git_command(
             &["ls-files", "--cached", "--with-tree=HEAD", "-z"],
             &pathspec,
@@ -1040,6 +1035,18 @@ impl GitRepo {
         default_base_ref(|branch| self.execute_git_command(&["rev-parse", branch], "").is_ok())
     }
 
+    /// A pathspec that selects `turbo_root` literally, so a directory name
+    /// containing pathspec magic characters (`:(app)`) is not interpreted as
+    /// magic.
+    fn literal_pathspec(&self, turbo_root: &AbsoluteSystemPath) -> Result<String, Error> {
+        let pathspec = self.root().anchor(turbo_root)?;
+        if pathspec.as_str().is_empty() {
+            Ok(String::new())
+        } else {
+            Ok(format!(":(literal){}", pathspec.to_unix()))
+        }
+    }
+
     /// `on_committed` runs with the committed (`diff-tree`) changes as soon
     /// as they are known, while the uncommitted-change scans may still be
     /// running. It is not called if the committed diff fails.
@@ -1052,8 +1059,8 @@ impl GitRepo {
         merge_base: bool,
         on_committed: impl FnOnce(&HashSet<AnchoredSystemPathBuf>),
     ) -> Result<HashSet<AnchoredSystemPathBuf>, Error> {
-        let turbo_root_relative_to_git_root = self.root().anchor(turbo_root)?;
-        let pathspec = turbo_root_relative_to_git_root.as_str();
+        let pathspec = self.literal_pathspec(turbo_root)?;
+        let pathspec = pathspec.as_str();
 
         let mut files = HashSet::new();
 
@@ -1134,8 +1141,8 @@ impl GitRepo {
         let to_commit = to_commit.unwrap_or("HEAD");
         Self::validate_git_ref(to_commit)?;
         let bases = self.resolve_range_bases(&valid_from, to_commit, merge_base)?;
-        let turbo_root_relative_to_git_root = self.root().anchor(turbo_root)?;
-        let pathspec = turbo_root_relative_to_git_root.as_str();
+        let pathspec = self.literal_pathspec(turbo_root)?;
+        let pathspec = pathspec.as_str();
 
         let untracked: BTreeSet<AnchoredSystemPathBuf> = if include_uncommitted {
             let output = self.execute_git_command(
@@ -1149,20 +1156,12 @@ impl GitRepo {
 
         let mut files = Vec::new();
         for base in &bases {
-            let mut args = vec![
-                "diff",
-                "--raw",
-                "--no-renames",
-                "-z",
-                "--end-of-options",
-                base.as_str(),
-            ];
-            if !include_uncommitted {
-                args.push(to_commit);
-            }
-            let output = self.execute_git_command(&args, pathspec)?;
             let mut by_path: BTreeMap<AnchoredSystemPathBuf, ChangedFile> = self
-                .changed_files_from_raw_diff(turbo_root, output)?
+                .changed_files_against_base(
+                    base,
+                    (!include_uncommitted).then_some(to_commit),
+                    turbo_root,
+                )?
                 .into_iter()
                 .map(|file| (file.path.clone(), file))
                 .collect();
@@ -1238,6 +1237,30 @@ impl GitRepo {
             ));
         }
         Ok(bases)
+    }
+
+    /// The tracked files changed between `base` and `to_commit` (`None`: the
+    /// working tree), relative to `turbo_root`.
+    pub(crate) fn changed_files_against_base(
+        &self,
+        base: &str,
+        to_commit: Option<&str>,
+        turbo_root: &AbsoluteSystemPath,
+    ) -> Result<Vec<ChangedFile>, Error> {
+        let pathspec = self.literal_pathspec(turbo_root)?;
+        let mut args = vec![
+            "diff",
+            "--raw",
+            "--no-renames",
+            "-z",
+            "--end-of-options",
+            base,
+        ];
+        if let Some(to) = to_commit {
+            args.push(to);
+        }
+        let output = self.execute_git_command(&args, &pathspec)?;
+        self.changed_files_from_raw_diff(turbo_root, output)
     }
 
     fn changed_files_from_raw_diff(
@@ -1333,6 +1356,11 @@ impl GitRepo {
         Ok(anchored_to_turbo_root_file_path)
     }
 
+    pub(crate) fn show_file_at(&self, revision: &str, path: &str) -> Result<Vec<u8>, Error> {
+        let arg = format!("{revision}:{path}");
+        self.execute_git_command(&["show", "--end-of-options", &arg], "")
+    }
+
     fn previous_content_at(
         &self,
         base: &RangeBase,
@@ -1340,9 +1368,8 @@ impl GitRepo {
     ) -> Result<Vec<u8>, Error> {
         let anchored_file_path = self.root().anchor(file_path)?;
         let revision = self.resolve_range_base(base)?;
-        let arg = format!("{}:{}", revision, anchored_file_path.to_unix());
-
-        self.execute_git_command(&["show", "--end-of-options", &arg], "")
+        let path = anchored_file_path.to_unix();
+        self.show_file_at(&revision, path.as_str())
     }
 
     /// Resolves the revision `diff-tree` compares against for this range.

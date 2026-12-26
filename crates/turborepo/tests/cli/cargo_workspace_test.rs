@@ -3061,6 +3061,83 @@ fn test_inferred_workspace_test_distinguishes_fixture_crates_from_member_targets
     );
 }
 
+/// The trace graph travels through turbo's cache from `turbo run` too: the
+/// inferred workspace test task uses the same session as `turbo trace`, so CI
+/// saves the graph and a checkout without it restores it.
+#[cfg(not(windows))]
+#[test]
+fn test_inferred_workspace_test_transports_the_trace_graph_through_the_run_cache() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    commit_changes(dir);
+    fs::write(
+        dir.join("crates/lib-a/src/lib.rs"),
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    )
+    .unwrap();
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let toolchain = active_rustup_toolchain().expect("test toolchain is managed by rustup");
+    let cache = tempfile::tempdir().unwrap();
+    let cache_dir = cache.path().join("cache");
+    let args = [
+        "run",
+        "acme#test",
+        "--dry-run=json",
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+    ];
+    let env = [
+        ("TURBO_SCM_BASE", "HEAD"),
+        ("RUSTUP_TOOLCHAIN", &toolchain),
+        ("CI", "1"),
+    ];
+
+    let first = run_turbo_with_env(&dir, &args, &env);
+    assert!(first.status.success(), "dry run failed: {first:?}");
+    let first_err = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        first_err.contains("put the graph of"),
+        "turbo run did not save the trace graph through its cache: {first_err}"
+    );
+    let artifacts = |dir: &Path| -> Vec<String> {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.ends_with(".tar.zst"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(artifacts(&cache_dir).len(), 1);
+    let task_command = |output: &std::process::Output| -> String {
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|task| task["taskId"] == "acme#test")
+            .unwrap()["command"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first_command = task_command(&first);
+
+    // Without its graph directory, the second run restores the graph from the
+    // cache and selects the same command.
+    fs::remove_dir_all(dir.join(".turbo/trace")).unwrap();
+    let second = run_turbo_with_env(&dir, &args, &env);
+    assert!(second.status.success(), "dry run failed: {second:?}");
+    let second_err = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        second_err.contains("restored the graph of"),
+        "turbo run did not restore the trace graph through its cache: {second_err}"
+    );
+    assert_eq!(task_command(&second), first_command);
+}
+
 /// The inferred task that tests the whole workspace runs the crates whose
 /// tests the change can affect, and does not run when there is none. Without
 /// a change it runs every test.

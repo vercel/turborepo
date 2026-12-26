@@ -25,6 +25,7 @@ mod cargo_workspace_test;
 mod closed_pipe_test;
 mod colocated_task_logs_test;
 mod command_bin_test;
+mod command_config_test;
 mod command_devtools_test;
 mod command_docs_test;
 mod command_generate_test;

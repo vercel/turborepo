@@ -260,7 +260,10 @@ fn run_args_summarize_parses_optional_boolean(args: Vec<&str>, expected: Option<
         panic!("expected run command");
     };
 
-    assert_eq!(run_args.summarize(), expected);
+    assert_eq!(
+        run_args.summarize.map(|value| value.unwrap_or(true)),
+        expected
+    );
 }
 
 #[test_case::test_case(&["-F", "api-proxy", "test:integration"] ; "short filter")]

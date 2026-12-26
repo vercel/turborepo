@@ -181,9 +181,9 @@ where
     Ok(None)
 }
 
-struct CachedRelations<'a, 'b> {
-    dependencies: &'a [&'b PackageNode],
-    ancestors: &'a [&'b PackageNode],
+struct CachedRelations<'a> {
+    dependencies: &'a [PackageName],
+    ancestors: &'a [PackageName],
 }
 
 /// Check tag rules against precomputed dependency/ancestor sets.
@@ -199,7 +199,7 @@ fn check_tag_with_cache<G, T>(
     dependents: Option<&ProcessedPermissions>,
     pkg: &PackageNode,
     package_name_source: Option<&Spanned<()>>,
-    cached: &CachedRelations<'_, '_>,
+    cached: &CachedRelations<'_>,
 ) -> Result<(), Error>
 where
     G: PackageGraphProvider,
@@ -207,19 +207,13 @@ where
 {
     if let Some(dependency_permissions) = dependencies {
         for dependency in cached.dependencies {
-            if matches!(dependency, PackageNode::Root) {
-                continue;
-            }
-
-            let dependency_tags = ctx
-                .turbo_json_provider
-                .package_tags(dependency.as_package_name());
+            let dependency_tags = ctx.turbo_json_provider.package_tags(dependency);
 
             diagnostics.extend(validate_relation(
                 ctx,
                 pkg.as_package_name(),
                 package_name_source,
-                dependency.as_package_name(),
+                dependency,
                 dependency_tags,
                 dependency_permissions.allow.as_ref(),
                 dependency_permissions.deny.as_ref(),
@@ -229,17 +223,12 @@ where
 
     if let Some(dependent_permissions) = dependents {
         for dependent in cached.ancestors {
-            if matches!(dependent, PackageNode::Root) {
-                continue;
-            }
-            let dependent_tags = ctx
-                .turbo_json_provider
-                .package_tags(dependent.as_package_name());
+            let dependent_tags = ctx.turbo_json_provider.package_tags(dependent);
             diagnostics.extend(validate_relation(
                 ctx,
                 pkg.as_package_name(),
                 package_name_source,
-                dependent.as_package_name(),
+                dependent,
                 dependent_tags,
                 dependent_permissions.allow.as_ref(),
                 dependent_permissions.deny.as_ref(),
@@ -377,19 +366,21 @@ where
     // all tag rules for this package. Each call to `dependencies()` /
     // `ancestors()` does a full DFS — caching them here avoids O(tags * (V+E))
     // redundant traversals.
-    let cached_deps: Vec<&PackageNode> =
+    let cached_deps: Vec<PackageName> =
         if needs_dependencies(ctx, &pkg, current_package_tags, tags_rules) {
             let _span =
                 info_span!("compute_dependencies", package = %pkg.as_package_name()).entered();
-            ctx.pkg_dep_graph.dependencies(&pkg).collect()
+            ctx.pkg_dep_graph
+                .dependencies(pkg.as_package_name())
+                .collect()
         } else {
             Vec::new()
         };
 
-    let cached_ancestors: Vec<&PackageNode> =
+    let cached_ancestors: Vec<PackageName> =
         if needs_ancestors(ctx, &pkg, current_package_tags, tags_rules) {
             let _span = info_span!("compute_ancestors", package = %pkg.as_package_name()).entered();
-            ctx.pkg_dep_graph.ancestors(&pkg).collect()
+            ctx.pkg_dep_graph.ancestors(pkg.as_package_name()).collect()
         } else {
             Vec::new()
         };
@@ -528,22 +519,51 @@ mod tests {
             )
         }
 
-        fn immediate_dependencies(&self, node: &PackageNode) -> Option<HashSet<&PackageNode>> {
-            self.deps.get(node).map(|deps| deps.iter().collect())
+        fn immediate_dependencies(&self, package: &PackageName) -> Option<HashSet<PackageName>> {
+            let node = PackageNode::Workspace(package.clone());
+            self.deps.get(&node).map(|deps| {
+                deps.iter()
+                    .filter_map(|node| match node {
+                        PackageNode::Workspace(name) => Some(name.clone()),
+                        PackageNode::Root => None,
+                    })
+                    .collect()
+            })
         }
 
-        fn dependencies(&self, node: &PackageNode) -> Box<dyn Iterator<Item = &PackageNode> + '_> {
-            match self.deps.get(node) {
-                Some(deps) => Box::new(deps.iter()),
-                None => Box::new(std::iter::empty()),
-            }
+        fn dependencies(
+            &self,
+            package: &PackageName,
+        ) -> Box<dyn Iterator<Item = PackageName> + '_> {
+            let node = PackageNode::Workspace(package.clone());
+            Box::new(
+                self.deps
+                    .get(&node)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|node| match node {
+                        PackageNode::Workspace(name) => Some(name.clone()),
+                        PackageNode::Root => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
         }
 
-        fn ancestors(&self, node: &PackageNode) -> Box<dyn Iterator<Item = &PackageNode> + '_> {
-            match self.ancestors.get(node) {
-                Some(anc) => Box::new(anc.iter()),
-                None => Box::new(std::iter::empty()),
-            }
+        fn ancestors(&self, package: &PackageName) -> Box<dyn Iterator<Item = PackageName> + '_> {
+            let node = PackageNode::Workspace(package.clone());
+            Box::new(
+                self.ancestors
+                    .get(&node)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|node| match node {
+                        PackageNode::Workspace(name) => Some(name.clone()),
+                        PackageNode::Root => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter(),
+            )
         }
 
         fn find_cycles(&self) -> Vec<Vec<PackageName>> {
@@ -1012,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn check_tag_with_cache_skips_root_nodes() {
+    fn check_tag_with_cache_validates_shared_root_namespace_dependency() {
         let graph = MockGraph::new();
         let turbo_json = MockTurboJson::new();
         let repo_root = make_repo_root();
@@ -1031,9 +1051,9 @@ mod tests {
             deny: None,
         };
 
-        // Include Root in the cached deps — it should be skipped
-        let root = PackageNode::Root;
-        let cached_deps = vec![&root];
+        // Shared relationship views omit the structural root sentinel but still
+        // expose the root Turbo namespace as a package relationship.
+        let cached_deps = vec![PackageName::Root];
         let mut diagnostics = Vec::new();
 
         check_tag_with_cache(
@@ -1050,9 +1070,11 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            diagnostics.is_empty(),
-            "Root node should be skipped, producing no diagnostics"
-        );
+        assert_eq!(diagnostics.len(), 1);
+        assert!(matches!(
+            &diagnostics[0],
+            crate::BoundariesDiagnostic::NoTagInAllowlist { package_name, .. }
+                if package_name == &PackageName::Root
+        ));
     }
 }

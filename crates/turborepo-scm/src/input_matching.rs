@@ -1,27 +1,25 @@
-//! Glob matching for task `inputs` patterns against changed files.
+//! Matching task `inputs` patterns against changed files.
 //!
-//! Shared between `turbo run --affected` (via `turborepo-run`) and
-//! `turbo query { affectedTasks }` (via `turborepo-query`).
-//!
-//! Matching is separate from the task hashing glob infrastructure in
-//! `turborepo-scm`. That system walks the filesystem for cache hashing; here
-//! we check a pre-computed set of changed file paths from SCM, which only
-//! needs to know whether *any* changed file matches. Both resolve inputs
-//! against the package directory with [`globwalk::PackageInput`], so they
-//! agree on which files an input refers to.
+//! Shared by `turbo run --affected` and `turbo query { affectedTasks }`.
+//! Every input mode is compiled from the same
+//! [`InputSpec`](crate::input_selection::InputSpec) the file hashers select
+//! from, so both readings of a task's inputs resolve package-relative patterns,
+//! package configuration files, default files and exclusions through one
+//! implementation.
 //!
 //! # Glob precedence
 //!
-//! Each input mode mirrors how the git file hasher resolves it, so pattern
-//! order never matters:
+//! Each input mode mirrors how the file hasher resolves it, so pattern order
+//! never matters:
 //!
-//! - With `$TURBO_DEFAULT$`, package files are matched unless an exclusion
-//!   matches them as written. Files outside the package also need an inclusion,
-//!   as below.
+//! - Package configuration files join inputs listed without `$TURBO_DEFAULT$`;
+//!   they are read with a single `stat`, so exclusions do not remove them.
 //! - Otherwise, a file matches when it is a literal inclusion (the walker reads
 //!   those with a single `stat`, and exclusions never remove them), or when it
 //!   matches a glob inclusion or is inside a literal directory inclusion and no
 //!   exclusion matches it or one of its parent directories.
+//! - With `$TURBO_DEFAULT$`, every package file matches unless an exclusion
+//!   matches it, and files outside the package also need an inclusion.
 //! - Authored inputs that can override a derived exclusion
 //!   ([`TaskInputs::explicit_override_globs`]) are also matched the way the
 //!   exact input hasher selects them: any matching exclusion, or one matching a
@@ -31,10 +29,13 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use globwalk::{Matcher, PackageInput, PatternSet};
-use turbopath::{AnchoredSystemPathBuf, RelativeUnixPathBuf};
+use globwalk::{Matcher, PatternSet};
+use turbopath::{
+    AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf,
+};
+use turborepo_types::{EffectiveTaskInputs, TaskInputs, TaskOutputs};
 
-use crate::{EffectiveTaskInputs, TaskInputs, TaskOutputs};
+use crate::input_selection::{InputGlobError, InputSpec, InputSpecKind, ResolvedInput};
 
 type CompiledGlob = Arc<Matcher>;
 
@@ -72,12 +73,17 @@ impl CompiledEffectiveInputs {
     /// `cache` for other tasks.
     pub fn compile(
         inputs: EffectiveTaskInputs<'_>,
-        package_unix_path: &str,
+        turbo_root: &AbsoluteSystemPath,
+        package_path: &AnchoredSystemPath,
         cache: &mut GlobCache,
     ) -> Result<Self, InvalidTaskInputGlob> {
         Ok(Self {
-            declared: compile_globs_with_cache(inputs.declared, package_unix_path, cache)?,
-            tracked_outputs: ModeGlobs::outputs(inputs.tracked_outputs, package_unix_path, cache)?,
+            declared: compile_globs_with_cache(inputs.declared, turbo_root, package_path, cache)?,
+            tracked_outputs: ModeGlobs::outputs(
+                inputs.tracked_outputs,
+                package_path.to_unix().as_str(),
+                cache,
+            )?,
         })
     }
 
@@ -97,26 +103,20 @@ impl CompiledEffectiveInputs {
 /// Pre-compiled glob patterns for efficient matching against many files.
 ///
 /// Created via [`compile_globs`] for a specific package. Globs are resolved
-/// against the package directory into repo-root-relative patterns, so they are
-/// only valid for matching files on behalf of that package. Each input mode
-/// applies exclusions the way the git file hasher does (see the module docs
-/// for precedence rules). When a mode's default is true, all in-package files
-/// match unless excluded.
+/// from the package's [`InputSpec`], so they are only valid for matching files
+/// on behalf of that package. Each input mode applies exclusions the way the
+/// file hasher does (see the module docs for precedence rules). When a mode's
+/// default is true, all in-package files match unless excluded.
 pub struct CompiledGlobs {
     startup: ModeGlobs,
     jit: ModeGlobs,
     authored_overrides: Option<ExactGlobs>,
-    /// The package's [`globwalk::PACKAGE_CONFIG_INPUTS`] when either input
-    /// mode lists globs without its default files. The hashers add these files
-    /// to such inputs, and exclusions do not remove them.
-    config_inputs: Vec<CompiledGlob>,
 }
 
 #[derive(Default)]
 struct ModeGlobs {
     stat_inclusions: Vec<CompiledGlob>,
     walked: Vec<CompiledGlob>,
-    written_exclusions: Vec<CompiledGlob>,
     walk_exclusions: Vec<CompiledGlob>,
     package_files: PackageFiles,
     /// True when any resolved inclusion can reach outside the package
@@ -129,8 +129,8 @@ struct ModeGlobs {
 enum PackageFiles {
     #[default]
     Selected,
-    /// Every package file, minus files matching an exclusion as written. Set
-    /// by `$TURBO_DEFAULT$`, and by eager inputs that compile to no patterns.
+    /// Every package file, minus files matching an exclusion. Set by
+    /// `$TURBO_DEFAULT$`, and by eager inputs that compile to no patterns.
     AllUnlessExcluded,
 }
 
@@ -167,57 +167,71 @@ impl std::error::Error for InvalidTaskInputGlob {
 
 /// Pre-compiles a task's input globs for efficient matching against many files.
 ///
-/// `package_unix_path` is the repo-root-relative, Unix-style path of the
-/// task's package (empty for the root package). Every glob is resolved
-/// against it into a repo-root-relative pattern with
-/// [`globwalk::PackageInput`], the same resolution the task hashers use. This
-/// keeps package-relative globs like `**/*.ts` scoped to the package even when
-/// the task also references files outside it via `$TURBO_ROOT$`.
+/// `package_path` is the repo-root-relative path of the task's package (empty
+/// for the root package). Every input is resolved into an [`InputSpec`]
+/// against `turbo_root` and `package_path`, the same specification the task
+/// hashers select from. This keeps package-relative globs like `**/*.ts`
+/// scoped to the package even when the task also references files outside it
+/// via `$TURBO_ROOT$`.
 ///
 /// When `inputs` has no globs and `default` is false (representing either
-/// `inputs: []` or a missing `inputs` key), the compiled result will match
-/// all files in the package.
+/// `inputs: []` or a missing `inputs` key), the compiled result matches all
+/// files in the package unless the task is JIT-only.
 pub fn compile_globs(
     inputs: &TaskInputs,
-    package_unix_path: &str,
+    turbo_root: &AbsoluteSystemPath,
+    package_path: &AnchoredSystemPath,
 ) -> Result<CompiledGlobs, InvalidTaskInputGlob> {
-    compile_globs_with_cache(inputs, package_unix_path, &mut GlobCache::default())
+    compile_globs_with_cache(inputs, turbo_root, package_path, &mut GlobCache::default())
 }
 
 fn compile_globs_with_cache(
     inputs: &TaskInputs,
-    package_unix_path: &str,
+    turbo_root: &AbsoluteSystemPath,
+    package_path: &AnchoredSystemPath,
     cache: &mut GlobCache,
 ) -> Result<CompiledGlobs, InvalidTaskInputGlob> {
-    let startup = ModeGlobs::startup(inputs, package_unix_path, cache)?;
-    let jit = ModeGlobs::compile(
-        inputs.jit_globs.iter().map(String::as_str),
-        inputs.jit_default,
-        package_unix_path,
-        cache,
-    )?;
+    let startup = if inputs.eager {
+        let globs: Vec<&str> = inputs.all_globs().collect();
+        let spec = InputSpec::for_package_checked(turbo_root, package_path, &globs, inputs.default)
+            .map_err(invalid_task_input_glob)?;
+        ModeGlobs::from_spec(&spec, cache)?
+    } else {
+        ModeGlobs::default()
+    };
+    let jit = if inputs.has_jit_inputs() {
+        let spec = InputSpec::for_package_checked(
+            turbo_root,
+            package_path,
+            &inputs.jit_globs,
+            inputs.jit_default,
+        )
+        .map_err(invalid_task_input_glob)?;
+        ModeGlobs::from_spec(&spec, cache)?
+    } else {
+        ModeGlobs::default()
+    };
     let authored_overrides = inputs
         .explicit_override_globs()
-        .map(|globs| ExactGlobs::compile(globs, package_unix_path, cache))
+        .map(|globs| {
+            let spec = InputSpec::exact_checked(turbo_root, package_path, globs)
+                .map_err(invalid_task_input_glob)?;
+            ExactGlobs::from_spec(&spec, cache)
+        })
         .transpose()?;
-
-    let startup_lists_files = inputs.all_globs().next().is_some() && !inputs.default;
-    let jit_lists_files = !inputs.jit_globs.is_empty() && !inputs.jit_default;
-    let config_inputs = if startup_lists_files || jit_lists_files {
-        globwalk::PACKAGE_CONFIG_INPUTS
-            .iter()
-            .map(|file| cache.compile(file, resolve_input(package_unix_path, file)?.as_str()))
-            .collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
 
     Ok(CompiledGlobs {
         startup,
         jit,
         authored_overrides,
-        config_inputs,
     })
+}
+
+fn invalid_task_input_glob(error: InputGlobError) -> InvalidTaskInputGlob {
+    InvalidTaskInputGlob {
+        glob: error.glob,
+        error: Box::new(error.source),
+    }
 }
 
 fn compile_glob(raw: &str, resolved: &str) -> Result<Matcher, InvalidTaskInputGlob> {
@@ -229,14 +243,74 @@ fn compile_glob(raw: &str, resolved: &str) -> Result<Matcher, InvalidTaskInputGl
         })
 }
 
-fn resolve_input(package_unix_path: &str, raw: &str) -> Result<PackageInput, InvalidTaskInputGlob> {
-    PackageInput::resolve(package_unix_path, raw).map_err(|error| InvalidTaskInputGlob {
-        glob: raw.to_string(),
-        error: Box::new(error),
-    })
-}
-
 impl ModeGlobs {
+    fn from_spec(spec: &InputSpec, cache: &mut GlobCache) -> Result<Self, InvalidTaskInputGlob> {
+        match spec.kind() {
+            InputSpecKind::DefaultFiles => Ok(Self {
+                package_files: PackageFiles::AllUnlessExcluded,
+                ..Default::default()
+            }),
+            InputSpecKind::InputsAndDefaults {
+                inclusions,
+                exclusions,
+            } => {
+                let mut mode = Self {
+                    package_files: PackageFiles::AllUnlessExcluded,
+                    ..Default::default()
+                };
+                for exclusion in exclusions {
+                    add_walk_exclusions(&mut mode, exclusion, cache)?;
+                }
+                for inclusion in inclusions {
+                    if inclusion.escapes_repo_root() {
+                        continue;
+                    }
+                    mode.reaches_outside_package |= inclusion.reaches_outside_package();
+                    if let Some(directory) = globwalk::directory_inclusion_tree(inclusion.as_str())
+                    {
+                        mode.walked
+                            .push(cache.compile(inclusion.raw(), &directory)?);
+                    }
+                    mode.walked
+                        .push(cache.compile(inclusion.raw(), inclusion.as_str())?);
+                }
+                Ok(mode)
+            }
+            InputSpecKind::Listed {
+                inclusions,
+                exclusions,
+            } => {
+                let mut mode = Self::default();
+                for exclusion in exclusions {
+                    add_walk_exclusions(&mut mode, exclusion, cache)?;
+                }
+                for inclusion in inclusions {
+                    if inclusion.escapes_repo_root() {
+                        continue;
+                    }
+                    mode.reaches_outside_package |= inclusion.reaches_outside_package();
+                    // The walker expands a literal inclusion that names a
+                    // directory to everything inside it. Match both forms,
+                    // since the path may be a directory in only one of the
+                    // compared revisions.
+                    if let Some(directory) = globwalk::directory_inclusion_tree(inclusion.as_str())
+                    {
+                        mode.walked
+                            .push(cache.compile(inclusion.raw(), &directory)?);
+                    }
+                    let glob = cache.compile(inclusion.raw(), inclusion.as_str())?;
+                    if glob.is_invariant() {
+                        mode.stat_inclusions.push(glob);
+                    } else {
+                        mode.walked.push(glob);
+                    }
+                }
+                Ok(mode)
+            }
+            InputSpecKind::Exact { .. } => Ok(Self::default()),
+        }
+    }
+
     fn outputs(
         outputs: &TaskOutputs,
         package_unix_path: &str,
@@ -280,83 +354,14 @@ impl ModeGlobs {
         Ok(mode)
     }
 
-    fn startup(
-        inputs: &TaskInputs,
-        package_unix_path: &str,
-        cache: &mut GlobCache,
-    ) -> Result<Self, InvalidTaskInputGlob> {
-        let mut mode = Self::compile(inputs.all_globs(), inputs.default, package_unix_path, cache)?;
-        if inputs.eager
-            && mode.stat_inclusions.is_empty()
-            && mode.walked.is_empty()
-            && mode.written_exclusions.is_empty()
-        {
-            mode.package_files = PackageFiles::AllUnlessExcluded;
-        }
-        Ok(mode)
-    }
-
-    fn compile<'a>(
-        globs: impl IntoIterator<Item = &'a str>,
-        default: bool,
-        package_unix_path: &str,
-        cache: &mut GlobCache,
-    ) -> Result<Self, InvalidTaskInputGlob> {
-        let mut mode = ModeGlobs {
-            package_files: if default {
-                PackageFiles::AllUnlessExcluded
-            } else {
-                PackageFiles::Selected
-            },
-            ..Default::default()
-        };
-
-        for glob_str in globs {
-            let input = resolve_input(package_unix_path, glob_str)?;
-            let glob = cache.compile(glob_str, input.as_str())?;
-
-            // Changed files are always repo-root-relative, so globs that escape
-            // the repository root can never match.
-            if input.escapes_repo_root() {
-                continue;
-            }
-
-            let resolved = input.as_str();
-            if input.is_exclusion() {
-                for walk_exclusion in globwalk::walk_exclusion_patterns(resolved) {
-                    mode.walk_exclusions
-                        .push(cache.compile(glob_str, &walk_exclusion)?);
-                }
-                mode.written_exclusions.push(glob);
-                continue;
-            }
-
-            mode.reaches_outside_package |= input.reaches_outside_package();
-            // The walker expands a literal inclusion that names a directory to
-            // everything inside it. Match both forms, since the path may be a
-            // directory in only one of the compared revisions.
-            if let Some(directory) = globwalk::directory_inclusion_tree(resolved) {
-                mode.walked.push(cache.compile(glob_str, &directory)?);
-            }
-            let read_with_stat = glob.is_invariant() || (default && input.is_literal());
-            if read_with_stat {
-                mode.stat_inclusions.push(glob);
-            } else {
-                mode.walked.push(glob);
-            }
-        }
-
-        Ok(mode)
-    }
-
     fn matches(&self, file_path: &str, location: Location) -> bool {
         if location == Location::OutsidePackage && !self.reaches_outside_package {
             return false;
         }
         match self.package_files {
             PackageFiles::AllUnlessExcluded => {
-                !any_match(&self.written_exclusions, file_path)
-                    && (location == Location::InPackage || self.walk_matches(file_path))
+                !any_match(&self.walk_exclusions, file_path)
+                    && (location == Location::InPackage || any_match(&self.walked, file_path))
             }
             PackageFiles::Selected => self.walk_matches(file_path),
         }
@@ -368,43 +373,58 @@ impl ModeGlobs {
     }
 }
 
+fn add_walk_exclusions(
+    mode: &mut ModeGlobs,
+    exclusion: &ResolvedInput,
+    cache: &mut GlobCache,
+) -> Result<(), InvalidTaskInputGlob> {
+    if exclusion.escapes_repo_root() {
+        return Ok(());
+    }
+    for pattern in globwalk::walk_exclusion_patterns(exclusion.as_str()) {
+        mode.walk_exclusions
+            .push(cache.compile(exclusion.raw(), &pattern)?);
+    }
+    Ok(())
+}
+
 impl ExactGlobs {
-    fn compile(
-        globs: &[String],
-        package_unix_path: &str,
-        cache: &mut GlobCache,
-    ) -> Result<Self, InvalidTaskInputGlob> {
-        let mut exact = ExactGlobs::default();
-
-        for glob_str in globs {
-            let input = resolve_input(package_unix_path, glob_str)?;
-            let glob = cache.compile(glob_str, input.as_str())?;
-
-            // Changed files are always repo-root-relative, so globs that escape
-            // the repository root can never match.
-            if input.escapes_repo_root() {
+    fn from_spec(spec: &InputSpec, cache: &mut GlobCache) -> Result<Self, InvalidTaskInputGlob> {
+        let InputSpecKind::Exact {
+            inclusions,
+            exclusions,
+        } = spec.kind()
+        else {
+            return Ok(Self::default());
+        };
+        let mut exact = Self::default();
+        for inclusion in inclusions {
+            if inclusion.escapes_repo_root() {
                 continue;
             }
-
-            let covers_subtree = input.is_exclusion() || input.is_literal();
-            let tree = if covers_subtree {
-                globwalk::exact_input_tree(input.as_str())
-            } else {
-                None
-            };
-            let tree = tree
-                .map(|tree| cache.compile(glob_str, &tree))
-                .transpose()?;
-            if input.is_exclusion() {
-                exact.exclusions.push(glob);
-                exact.exclusions.extend(tree);
-            } else {
-                exact.reaches_outside_package |= input.reaches_outside_package();
-                exact.inclusions.push(glob);
-                exact.inclusions.extend(tree);
+            let glob = cache.compile(inclusion.raw(), inclusion.as_str())?;
+            exact.reaches_outside_package |= inclusion.reaches_outside_package();
+            exact.inclusions.push(glob);
+            if inclusion.is_literal()
+                && let Some(tree) = globwalk::exact_input_tree(inclusion.as_str())
+            {
+                exact
+                    .inclusions
+                    .push(cache.compile(inclusion.raw(), &tree)?);
             }
         }
-
+        for exclusion in exclusions {
+            if exclusion.escapes_repo_root() {
+                continue;
+            }
+            let glob = cache.compile(exclusion.raw(), exclusion.as_str())?;
+            exact.exclusions.push(glob);
+            if let Some(tree) = globwalk::exact_input_tree(exclusion.as_str()) {
+                exact
+                    .exclusions
+                    .push(cache.compile(exclusion.raw(), &tree)?);
+            }
+        }
         Ok(exact)
     }
 
@@ -459,8 +479,7 @@ pub fn file_matches_compiled_inputs(
     };
 
     // Keep each mode separate so exclusions in one do not affect the others.
-    (location == Location::InPackage && any_match(&compiled.config_inputs, file_unix))
-        || compiled.startup.matches(file_unix, location)
+    compiled.startup.matches(file_unix, location)
         || compiled.jit.matches(file_unix, location)
         || compiled
             .authored_overrides
@@ -474,13 +493,30 @@ fn any_match(globs: &[CompiledGlob], file_path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use turbopath::{AnchoredSystemPathBuf, RelativeUnixPathBuf};
+    use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPathBuf};
+    use turborepo_types::{DependencyOutputsInput, TaskInputs};
 
     use super::*;
-    use crate::{DependencyOutputsInput, TaskInputs};
+    use crate::{
+        input_selection::{InputSpec, select},
+        source_view::DirectoryWalkView,
+        test_utils,
+    };
+
+    fn test_root() -> AbsoluteSystemPathBuf {
+        AbsoluteSystemPathBuf::try_from(std::env::temp_dir().as_path()).unwrap()
+    }
+
+    fn compile_for_package(
+        inputs: &TaskInputs,
+        pkg: &str,
+    ) -> Result<CompiledGlobs, InvalidTaskInputGlob> {
+        let package = AnchoredSystemPathBuf::try_from(pkg).unwrap();
+        compile_globs(inputs, &test_root(), &package)
+    }
 
     fn assert_match(file: &str, pkg: &str, inputs: &TaskInputs, expected: bool) {
-        let compiled = compile_globs(inputs, pkg).unwrap();
+        let compiled = compile_for_package(inputs, pkg).unwrap();
         let f = AnchoredSystemPathBuf::try_from(file).unwrap();
         let p = RelativeUnixPathBuf::new(pkg.to_string()).unwrap();
         assert_eq!(
@@ -502,12 +538,14 @@ mod tests {
                 inclusions: vec![output.into()],
                 exclusions: vec!["dist/excluded".into()],
             };
+            let package = AnchoredSystemPathBuf::try_from("packages/app").unwrap();
             let compiled = CompiledEffectiveInputs::compile(
                 EffectiveTaskInputs {
                     declared: &inputs,
                     tracked_outputs: &outputs,
                 },
-                "packages/app",
+                &test_root(),
+                &package,
                 &mut GlobCache::default(),
             )
             .unwrap();
@@ -610,12 +648,15 @@ mod tests {
             ..Default::default()
         };
         let mut cache = GlobCache::default();
-        let a = compile_globs_with_cache(&inputs, "packages/a", &mut cache).unwrap();
-        let b = compile_globs_with_cache(&inputs, "packages/b", &mut cache).unwrap();
+        let root = test_root();
+        let a_package = AnchoredSystemPathBuf::try_from("packages/a").unwrap();
+        let b_package = AnchoredSystemPathBuf::try_from("packages/b").unwrap();
+        let a = compile_globs_with_cache(&inputs, &root, &a_package, &mut cache).unwrap();
+        let b = compile_globs_with_cache(&inputs, &root, &b_package, &mut cache).unwrap();
 
         assert!(Arc::ptr_eq(
-            &a.startup.written_exclusions[0],
-            &b.startup.written_exclusions[0]
+            &a.startup.walk_exclusions[0],
+            &b.startup.walk_exclusions[0]
         ));
         for (compiled, own, other) in [
             (&a, "packages/a", "packages/b"),
@@ -952,7 +993,7 @@ mod tests {
             false,
         );
         assert!(
-            compile_globs(
+            compile_for_package(
                 &TaskInputs {
                     globs: vec!["**/**".to_string()],
                     ..Default::default()
@@ -966,7 +1007,7 @@ mod tests {
     #[test]
     fn literal_inputs_follow_the_platform_case_rules() {
         let inputs = explicit(&["src/Index.ts"]);
-        let compiled = compile_globs(&inputs, "packages/lib-a").unwrap();
+        let compiled = compile_for_package(&inputs, "packages/lib-a").unwrap();
         let lowercase_matches = file_matches_compiled_inputs(
             "packages/lib-a/src/index.ts",
             "packages/lib-a",
@@ -987,7 +1028,7 @@ mod tests {
             default: false,
             ..Default::default()
         };
-        let error = match compile_globs(&inputs, "packages/lib-a") {
+        let error = match compile_for_package(&inputs, "packages/lib-a") {
             Ok(_) => panic!("invalid glob compiled successfully"),
             Err(error) => error,
         };
@@ -1298,10 +1339,10 @@ mod tests {
         );
     }
 
-    /// With `$TURBO_DEFAULT$`, the hasher removes package files that match an
-    /// exclusion as written, so excluding a directory keeps its contents.
+    /// With `$TURBO_DEFAULT$`, an exclusion removes the directory's contents
+    /// from the selection, matching the hasher.
     #[test]
-    fn default_inputs_do_not_expand_exclusions() {
+    fn default_inputs_expand_exclusions() {
         let inputs = TaskInputs {
             globs: vec!["!src".to_string()],
             default: true,
@@ -1311,8 +1352,9 @@ mod tests {
             "packages/lib-a/src/index.ts",
             "packages/lib-a",
             &inputs,
-            true,
+            false,
         );
+        assert_match("packages/lib-a/README.md", "packages/lib-a", &inputs, true);
     }
 
     /// Without `$TURBO_DEFAULT$`, the walker excludes `X` and `X/**`.
@@ -1394,7 +1436,7 @@ mod tests {
             "shared/a.txt",
             "packages/lib-a",
             &default("!../../shared"),
-            true,
+            false,
         );
         assert_match(
             "shared/a.txt",
@@ -1433,12 +1475,10 @@ mod tests {
         }
     }
 
-    /// With `$TURBO_DEFAULT$`, the hasher stats an inclusion without glob
-    /// metacharacters itself, even outside the package and when `wax` reads
-    /// a character in it (`$`) as a wildcard, so walk exclusions do not
-    /// remove it.
+    /// With `$TURBO_DEFAULT$`, a literal inclusion outside the package still
+    /// matches its path, and an exclusion removes the tree it names.
     #[test]
-    fn default_inputs_stat_literal_inclusions_with_wax_syntax() {
+    fn default_inputs_apply_exclusions_to_literal_inclusions_with_wax_syntax() {
         let inputs = TaskInputs {
             globs: vec![
                 "../../shared/$a.txt".to_string(),
@@ -1447,8 +1487,15 @@ mod tests {
             default: true,
             ..Default::default()
         };
-        assert_match("shared/$a.txt", "packages/lib-a", &inputs, true);
+        assert_match("shared/$a.txt", "packages/lib-a", &inputs, false);
         assert_match("shared/b.txt", "packages/lib-a", &inputs, false);
+
+        let included = TaskInputs {
+            globs: vec!["../../shared/$a.txt".to_string()],
+            default: true,
+            ..Default::default()
+        };
+        assert_match("shared/$a.txt", "packages/lib-a", &included, true);
     }
 
     /// The walker never expands an inclusion containing a character `wax`
@@ -1524,5 +1571,169 @@ mod tests {
             &inputs,
             false,
         );
+    }
+
+    const PACKAGE: &str = "packages/a";
+
+    fn write(root: &AbsoluteSystemPathBuf, path: &str, body: &str) {
+        let path = root.join_unix_path(RelativeUnixPathBuf::new(path).unwrap());
+        path.ensure_dir().unwrap();
+        path.create_with_contents(body).unwrap();
+    }
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        root: AbsoluteSystemPathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let (tmp, root) = test_utils::tmp_dir();
+        test_utils::init_repo(&root);
+        write(
+            &root,
+            ".gitignore",
+            "packages/a/ignored.log\npackages/a/tracked-ignored.txt\n",
+        );
+        for (path, body) in [
+            ("packages/a/package.json", "{}"),
+            ("packages/a/tracked-ignored.txt", "tracked ignored"),
+            ("packages/a/src/index.ts", "index"),
+            ("packages/a/src/skip.ts", "skip"),
+            ("packages/a/README.md", "readme"),
+            ("packages/b/other.ts", "other"),
+            ("shared/a.txt", "shared"),
+        ] {
+            write(&root, path, body);
+        }
+        test_utils::require_git_cmd(&root, &["add", "-f", "packages/a/tracked-ignored.txt"]);
+        test_utils::commit_all(&root);
+        write(&root, "packages/a/ignored.log", "ignored");
+        Fixture { _tmp: tmp, root }
+    }
+
+    const FIXTURE_FILES: [(&str, bool); 8] = [
+        ("packages/a/package.json", false),
+        ("packages/a/tracked-ignored.txt", true),
+        ("packages/a/src/index.ts", false),
+        ("packages/a/src/skip.ts", false),
+        ("packages/a/README.md", false),
+        ("packages/a/ignored.log", true),
+        ("packages/b/other.ts", false),
+        ("shared/a.txt", false),
+    ];
+
+    fn selected_repo_paths(spec: &InputSpec, root: &AbsoluteSystemPathBuf) -> Vec<String> {
+        let view = DirectoryWalkView::new(root, Some(root));
+        let selected = select(spec, &view).unwrap();
+        let mut paths: Vec<String> = selected
+            .iter()
+            .map(|file| root.anchor(file.absolute()).unwrap().to_unix().to_string())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn matches(compiled: &CompiledGlobs, file: &str) -> bool {
+        file_matches_compiled_inputs(file, PACKAGE, "packages/a/", compiled)
+    }
+
+    #[test]
+    fn explicit_inputs_match_the_selected_files_on_disk() {
+        let fixture = fixture();
+        let package = AnchoredSystemPathBuf::try_from(PACKAGE).unwrap();
+        let inputs = ["src/**", "ignored.log", "!src/skip.ts"];
+        let spec = InputSpec::inputs_only(&fixture.root, &package, &inputs).unwrap();
+        let selected = selected_repo_paths(&spec, &fixture.root);
+        assert_eq!(
+            selected,
+            vec![
+                "packages/a/ignored.log",
+                "packages/a/package.json",
+                "packages/a/src/index.ts",
+            ]
+        );
+
+        let task_inputs = TaskInputs {
+            globs: inputs.iter().map(|glob| glob.to_string()).collect(),
+            ..Default::default()
+        };
+        let compiled = compile_globs(&task_inputs, &fixture.root, &package).unwrap();
+        for (path, _) in FIXTURE_FILES {
+            assert_eq!(
+                matches(&compiled, path),
+                selected.iter().any(|selected| selected == path),
+                "{path}"
+            );
+        }
+        assert!(!matches(&compiled, "packages/a/src/skip.ts"));
+        assert!(!matches(&compiled, "packages/a/README.md"));
+        assert!(!matches(&compiled, "packages/b/other.ts"));
+        assert!(!matches(&compiled, "shared/a.txt"));
+    }
+
+    #[test]
+    fn inputs_and_defaults_match_the_selected_files_on_disk() {
+        let fixture = fixture();
+        let package = AnchoredSystemPathBuf::try_from(PACKAGE).unwrap();
+        let inputs = ["src/**", "!src/skip.ts"];
+        let spec = InputSpec::inputs_and_default_files(&fixture.root, &package, &inputs).unwrap();
+        let selected = selected_repo_paths(&spec, &fixture.root);
+
+        let task_inputs = TaskInputs {
+            globs: inputs.iter().map(|glob| glob.to_string()).collect(),
+            default: true,
+            ..Default::default()
+        };
+        let compiled = compile_globs(&task_inputs, &fixture.root, &package).unwrap();
+        for (path, ignored) in FIXTURE_FILES {
+            if ignored {
+                continue;
+            }
+            assert_eq!(
+                matches(&compiled, path),
+                selected.iter().any(|selected| selected == path),
+                "{path}"
+            );
+        }
+        assert!(!matches(&compiled, "packages/a/src/skip.ts"));
+        assert!(!matches(&compiled, "packages/b/other.ts"));
+        assert!(!matches(&compiled, "shared/a.txt"));
+    }
+
+    /// `$TURBO_DEFAULT$` exclusions remove directory contents and literal
+    /// inclusions the same way input selection does.
+    #[test]
+    fn default_inputs_follow_the_selected_exclusions_on_disk() {
+        let fixture = fixture();
+        let package = AnchoredSystemPathBuf::try_from(PACKAGE).unwrap();
+
+        let inputs = ["!src"];
+        let spec = InputSpec::inputs_and_default_files(&fixture.root, &package, &inputs).unwrap();
+        let selected = selected_repo_paths(&spec, &fixture.root);
+        let task_inputs = TaskInputs {
+            globs: inputs.iter().map(|glob| glob.to_string()).collect(),
+            default: true,
+            ..Default::default()
+        };
+        let compiled = compile_globs(&task_inputs, &fixture.root, &package).unwrap();
+        assert!(
+            !selected
+                .iter()
+                .any(|path| path == "packages/a/src/index.ts")
+        );
+        assert!(!matches(&compiled, "packages/a/src/index.ts"));
+        assert!(matches(&compiled, "packages/a/README.md"));
+
+        let inputs = ["../../shared/a.txt", "!../../shared"];
+        let spec = InputSpec::inputs_and_default_files(&fixture.root, &package, &inputs).unwrap();
+        let selected = selected_repo_paths(&spec, &fixture.root);
+        let task_inputs = TaskInputs {
+            globs: inputs.iter().map(|glob| glob.to_string()).collect(),
+            default: true,
+            ..Default::default()
+        };
+        let compiled = compile_globs(&task_inputs, &fixture.root, &package).unwrap();
+        assert!(!selected.iter().any(|path| path == "shared/a.txt"));
+        assert!(!matches(&compiled, "shared/a.txt"));
     }
 }

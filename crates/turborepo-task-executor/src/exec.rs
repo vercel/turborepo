@@ -733,13 +733,16 @@ impl DryRunExecutor {
     #[tracing::instrument(skip_all, fields(task = %self.task_id))]
     pub async fn execute_dry_run(
         &self,
-        tracker: TaskTracker<()>,
+        run_events: &turborepo_log::RunEventSender,
     ) -> Result<CacheRecord, InternalError> {
         let mut record = CacheRecord::default();
         if let Ok(Some(status)) = self.task_cache.exists().await {
             record.hit = Some(status);
         }
-        tracker.dry_run().await;
+        run_events.emit(turborepo_log::RunEvent::TaskFinished {
+            task: self.task_id.to_string(),
+            outcome: turborepo_log::TaskOutcome::DryRun,
+        });
         Ok(record)
     }
 }
@@ -1301,7 +1304,7 @@ mod tests {
                         c,
                         RecordedCall::TaskEvent(turborepo_log::TaskEvent::CacheStatus {
                             task,
-                            result: turborepo_log::CacheResult::Miss,
+                            result: turborepo_log::CacheOutcome::Miss,
                             output_logs: turborepo_log::OutputLogs::Full,
                             ..
                         }) if task == "//#build"
@@ -1462,7 +1465,7 @@ mod tests {
                     c,
                     RecordedCall::TaskEvent(turborepo_log::TaskEvent::CacheStatus {
                         task,
-                        result: turborepo_log::CacheResult::Hit,
+                        result: turborepo_log::CacheOutcome::Hit,
                         ..
                     }) if task == "//#build"
                 )

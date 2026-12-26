@@ -128,7 +128,7 @@ mod tests {
         let config = TurborepoConfigBuilder::new(&repo_root).build().unwrap();
 
         RunCtx::from_config(
-            &crate::Args::default(),
+            &crate::cli::Args::default(),
             repo_root,
             "test-version",
             ColorConfig::new(false),

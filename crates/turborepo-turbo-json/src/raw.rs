@@ -8,7 +8,6 @@ use std::{collections::BTreeMap, sync::Arc};
 use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
-use ts_rs::TS;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
 use turborepo_spanned::{Spanned, WithMetadata};
@@ -46,44 +45,6 @@ struct EnvWildcardSchema(String);
 #[derive(Serialize, Default, Debug, PartialEq, Clone, JsonSchema)]
 #[serde(transparent)]
 pub struct Pipeline(pub BTreeMap<TaskName<'static>, Spanned<RawTaskDefinition>>);
-
-/// Custom TS implementation for Pipeline to generate Record<string, Pipeline>
-/// where "Pipeline" here refers to RawTaskDefinition (the task config).
-/// This is needed because Pipeline is a transparent wrapper around BTreeMap,
-/// and we need to produce a TypeScript indexed object type.
-impl TS for Pipeline {
-    type WithoutGenerics = Self;
-    type OptionInnerType = Self;
-
-    fn name() -> String {
-        // Don't emit a named type - inline it instead
-        String::new()
-    }
-
-    fn inline() -> String {
-        // Inline as an indexed object type: { [script: string]: Pipeline }
-        // Note: "Pipeline" in TS refers to RawTaskDefinition due to the rename
-        "{ [script: string]: Pipeline }".to_string()
-    }
-
-    fn inline_flattened() -> String {
-        Self::inline()
-    }
-
-    fn decl() -> String {
-        // No separate declaration needed - it's inlined
-        String::new()
-    }
-
-    fn decl_concrete() -> String {
-        String::new()
-    }
-
-    fn dependencies() -> Vec<ts_rs::Dependency> {
-        // Depends on RawTaskDefinition (exported as "Pipeline")
-        vec![]
-    }
-}
 
 impl Pipeline {
     pub fn insert(&mut self, key: TaskName<'static>, value: Spanned<RawTaskDefinition>) {
@@ -127,10 +88,9 @@ pub trait HasConfigBeyondExtends {
 /// cache.
 ///
 /// Documentation: https://turborepo.dev/docs/core-concepts/remote-caching
-#[derive(Clone, Debug, Default, Serialize, Deserializable, JsonSchema, TS)]
+#[derive(Clone, Debug, Default, Serialize, Deserializable, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "RemoteCache", rename_all = "camelCase")]
-#[ts(export, rename = "RemoteCache")]
 pub struct RawRemoteCacheOptions {
     /// Set endpoint for API calls to the remote cache.
     ///
@@ -138,7 +98,6 @@ pub struct RawRemoteCacheOptions {
     ///
     /// @defaultValue `"https://vercel.com/api"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub api_url: Option<Spanned<String>>,
 
     /// Set endpoint for requesting tokens during `turbo login`.
@@ -147,7 +106,6 @@ pub struct RawRemoteCacheOptions {
     ///
     /// @defaultValue `"https://vercel.com"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub login_url: Option<Spanned<String>>,
 
     /// The slug of the Remote Cache team.
@@ -155,7 +113,6 @@ pub struct RawRemoteCacheOptions {
     /// Value will be passed as `slug` in the querystring for all Remote
     /// Cache HTTP calls.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub team_slug: Option<Spanned<String>>,
 
     /// The ID of the Remote Cache team.
@@ -163,7 +120,6 @@ pub struct RawRemoteCacheOptions {
     /// Value will be passed as `teamId` in the querystring for all Remote
     /// Cache HTTP calls. Must start with `team_` or it will not be used.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub team_id: Option<Spanned<String>>,
 
     /// Indicates if signature verification is enabled for requests to the
@@ -176,7 +132,6 @@ pub struct RawRemoteCacheOptions {
     ///
     /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub signature: Option<Spanned<bool>>,
 
     /// When enabled, any HTTP request will be preceded by an OPTIONS request
@@ -186,7 +141,6 @@ pub struct RawRemoteCacheOptions {
     ///
     /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub preflight: Option<Spanned<bool>>,
 
     /// Sets a timeout for remote cache operations.
@@ -196,7 +150,6 @@ pub struct RawRemoteCacheOptions {
     ///
     /// @defaultValue `30`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number | null")]
     pub timeout: Option<Spanned<u64>>,
 
     /// Indicates if the remote cache is enabled.
@@ -210,7 +163,6 @@ pub struct RawRemoteCacheOptions {
     ///
     /// @defaultValue `true`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub enabled: Option<Spanned<bool>>,
 
     /// Sets a timeout for remote cache uploads.
@@ -220,7 +172,6 @@ pub struct RawRemoteCacheOptions {
     ///
     /// @defaultValue `60`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "number | null")]
     pub upload_timeout: Option<Spanned<u64>>,
 }
 
@@ -300,10 +251,9 @@ pub struct RawObservabilityOtelTaskAttributes {
 /// When `futureFlags.globalConfiguration` is enabled, these fields live
 /// under the top-level `"global"` key instead of being scattered across
 /// the root of turbo.json.
-#[derive(Serialize, Default, Debug, Clone, Deserializable, JsonSchema, TS)]
+#[derive(Serialize, Default, Debug, Clone, Deserializable, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "GlobalConfig", rename_all = "camelCase")]
-#[ts(export, rename = "GlobalConfig")]
 #[deserializable(unknown_fields = "deny")]
 pub struct RawGlobalConfig {
     /// A list of globs for files that implicitly affect all tasks.
@@ -318,7 +268,6 @@ pub struct RawGlobalConfig {
     ///
     /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub inputs: Option<Vec<Spanned<UnescapedString>>>,
 
     /// A list of environment variables for implicit global hash dependencies.
@@ -331,7 +280,6 @@ pub struct RawGlobalConfig {
     /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
-    #[ts(optional)]
     pub env: Option<Vec<Spanned<UnescapedString>>>,
 
     /// An allowlist of environment variables that should be made available to
@@ -343,7 +291,6 @@ pub struct RawGlobalConfig {
     /// @defaultValue `null`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
-    #[ts(optional)]
     pub pass_through_env: Option<Vec<Spanned<UnescapedString>>>,
 
     /// Enable use of the UI for `turbo`.
@@ -352,7 +299,6 @@ pub struct RawGlobalConfig {
     ///
     /// @defaultValue `"stream"`
     #[serde(skip_serializing_if = "Option::is_none", rename = "ui")]
-    #[ts(optional)]
     pub ui: Option<Spanned<UIMode>>,
 
     /// Disable package manager declaration checks in root `package.json`.
@@ -363,14 +309,12 @@ pub struct RawGlobalConfig {
         rename = "dangerouslyDisablePackageManagerCheck"
     )]
     #[deserializable(rename = "dangerouslyDisablePackageManagerCheck")]
-    #[ts(optional, rename = "dangerouslyDisablePackageManagerCheck")]
     pub allow_no_package_manager: Option<Spanned<bool>>,
 
     /// Deprecated: The daemon is no longer used for `turbo run`.
     ///
     /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub daemon: Option<Spanned<bool>>,
 
     /// Turborepo's Environment Modes allow you to control which environment
@@ -380,7 +324,6 @@ pub struct RawGlobalConfig {
     ///
     /// @defaultValue `"strict"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub env_mode: Option<Spanned<EnvMode>>,
 
     /// Specify the filesystem cache directory.
@@ -390,7 +333,6 @@ pub struct RawGlobalConfig {
     /// @defaultValue `".turbo/cache"`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<RelativeUnixPathSchema>")]
-    #[ts(optional)]
     pub cache_dir: Option<Spanned<UnescapedString>>,
 
     /// When set to `true`, disables the update notification that appears when
@@ -398,7 +340,6 @@ pub struct RawGlobalConfig {
     ///
     /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub no_update_notifier: Option<Spanned<bool>>,
 
     /// Set/limit the maximum concurrency for task execution.
@@ -407,7 +348,6 @@ pub struct RawGlobalConfig {
     ///
     /// @defaultValue `"10"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub concurrency: Option<Spanned<String>>,
 
     /// Configuration options that control how turbo interfaces with the remote
@@ -417,7 +357,6 @@ pub struct RawGlobalConfig {
     ///
     /// @defaultValue `{}`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub remote_cache: Option<RawRemoteCacheOptions>,
 
     /// Maximum age of local cache entries before automatic eviction.
@@ -428,7 +367,6 @@ pub struct RawGlobalConfig {
     ///
     /// @defaultValue `"0"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub cache_max_age: Option<Spanned<UnescapedString>>,
 
     /// Maximum total size of the local filesystem cache.
@@ -439,18 +377,16 @@ pub struct RawGlobalConfig {
     ///
     /// @defaultValue `"0"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub cache_max_size: Option<Spanned<UnescapedString>>,
 
     /// Experimental observability configuration for OpenTelemetry export.
-    /// Excluded from JSON Schema and TypeScript types (`#[ts(skip)]`)
+    /// Excluded from JSON Schema and TypeScript types (`#[schemars(skip)]`)
     /// because this is gated behind a separate `experimentalObservability`
     /// future flag.
     #[serde(rename = "experimentalObservability")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[deserializable(rename = "experimentalObservability")]
     #[schemars(skip)]
-    #[ts(skip)]
     pub experimental_observability: Option<RawExperimentalObservability>,
 }
 
@@ -522,22 +458,19 @@ pub struct RawPackageTurboJson {
 /// the outputs of tasks in your project.
 ///
 /// Documentation: https://turborepo.dev/docs/reference/configuration
-#[derive(Serialize, Default, Debug, Clone, Deserializable, JsonSchema, TS)]
+#[derive(Serialize, Default, Debug, Clone, Deserializable, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename_all = "camelCase")]
-#[ts(export)]
 pub struct RawTurboJson {
     // Internal field - excluded from schema
     #[serde(skip)]
     #[schemars(skip)]
-    #[ts(skip)]
     pub span: Spanned<()>,
 
     /// JSON Schema URL for validation.
     ///
     /// @defaultValue `https://turborepo.dev/schema.v2.json`
     #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
-    #[ts(optional, rename = "$schema")]
     pub schema: Option<UnescapedString>,
 
     /// Controls whether turbo maintains a root `AGENTS.md` block for AI agents.
@@ -547,7 +480,6 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub agent_guidance: Option<Spanned<bool>>,
 
     /// This key is only available in Workspace Configs and cannot be used in
@@ -559,7 +491,6 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `["//"]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub extends: Option<Spanned<Vec<UnescapedString>>>,
 
     /// A list of globs to include in the set of implicit global hash
@@ -578,7 +509,6 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub global_dependencies: Option<Vec<Spanned<UnescapedString>>>,
 
     /// A list of environment variables for implicit global hash dependencies.
@@ -590,7 +520,6 @@ pub struct RawTurboJson {
     /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
-    #[ts(optional)]
     pub global_env: Option<Vec<Spanned<UnescapedString>>>,
 
     /// An allowlist of environment variables that should be made available to
@@ -602,7 +531,6 @@ pub struct RawTurboJson {
     /// @defaultValue `null`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
-    #[ts(optional)]
     pub global_pass_through_env: Option<Vec<Spanned<UnescapedString>>>,
 
     /// An object representing the task dependency graph of your project.
@@ -614,13 +542,11 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `{}`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub tasks: Option<Pipeline>,
 
     // Deprecated field - excluded from schema
     #[serde(skip_serializing)]
     #[schemars(skip)]
-    #[ts(skip)]
     pub pipeline: Option<Spanned<Pipeline>>,
 
     /// Configuration options that control how turbo interfaces with the remote
@@ -630,7 +556,6 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `{}`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub remote_cache: Option<RawRemoteCacheOptions>,
 
     /// Enable use of the UI for `turbo`.
@@ -639,7 +564,6 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `"stream"`
     #[serde(skip_serializing_if = "Option::is_none", rename = "ui")]
-    #[ts(optional)]
     pub ui: Option<Spanned<UIMode>>,
 
     /// Disable package manager declaration checks in root `package.json`.
@@ -653,7 +577,6 @@ pub struct RawTurboJson {
         skip_serializing_if = "Option::is_none",
         rename = "dangerouslyDisablePackageManagerCheck"
     )]
-    #[ts(optional, rename = "dangerouslyDisablePackageManagerCheck")]
     pub allow_no_package_manager: Option<Spanned<bool>>,
 
     /// Deprecated: The daemon is no longer used for `turbo run` and this
@@ -663,7 +586,6 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub daemon: Option<Spanned<bool>>,
 
     /// Turborepo's Environment Modes allow you to control which environment
@@ -678,7 +600,6 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `"strict"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub env_mode: Option<Spanned<EnvMode>>,
 
     /// Specify the filesystem cache directory.
@@ -688,7 +609,6 @@ pub struct RawTurboJson {
     /// @defaultValue `".turbo/cache"`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<RelativeUnixPathSchema>")]
-    #[ts(optional)]
     pub cache_dir: Option<Spanned<UnescapedString>>,
 
     /// Maximum age of local cache entries before automatic eviction.
@@ -699,7 +619,6 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `"0"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub cache_max_age: Option<Spanned<UnescapedString>>,
 
     /// Maximum total size of the local filesystem cache.
@@ -710,7 +629,6 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `"0"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub cache_max_size: Option<Spanned<UnescapedString>>,
 
     /// When set to `true`, disables the update notification that appears when
@@ -720,19 +638,16 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub no_update_notifier: Option<Spanned<bool>>,
 
     /// Arbitrary string labels for this package. In the root configuration,
     /// these labels apply to the root package.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub tags: Option<Spanned<Vec<Spanned<String>>>>,
 
     /// Configuration for `turbo boundaries`. Allows users to restrict a
     /// package's dependencies and dependents.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub boundaries: Option<Spanned<BoundariesConfig>>,
 
     /// Set/limit the maximum concurrency for task execution. Must be an
@@ -745,7 +660,6 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `"10"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub concurrency: Option<Spanned<String>>,
 
     /// Opt into breaking changes prior to major releases, experimental
@@ -753,14 +667,12 @@ pub struct RawTurboJson {
     ///
     /// @defaultValue `{}`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub future_flags: Option<Spanned<FutureFlags>>,
 
     /// Experimental observability configuration for OpenTelemetry export.
     #[serde(rename = "experimentalObservability")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
-    #[ts(skip)]
     pub experimental_observability: Option<RawExperimentalObservability>,
 
     /// Global configuration block.
@@ -769,50 +681,41 @@ pub struct RawTurboJson {
     /// like `inputs`, `env`, `ui`, etc. are placed here instead of at the
     /// top level.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub global: Option<Spanned<RawGlobalConfig>>,
 
     /// Repository policy for `turbo setup`. Only allowed in the root
     /// turbo.json and requires `futureFlags.experimentalSetup`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "SetupPolicy")]
     pub setup: Option<Spanned<RawSetupPolicy>>,
 
     // Internal field - excluded from schema
     #[deserializable(rename = "//")]
     #[serde(skip)]
     #[schemars(skip)]
-    #[ts(skip)]
     pub _comment: Option<String>,
 }
 
-#[derive(Serialize, Default, Debug, PartialEq, Clone, Deserializable, JsonSchema, TS)]
+#[derive(Serialize, Default, Debug, PartialEq, Clone, Deserializable, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "StructuredInput", rename_all = "camelCase")]
-#[ts(export, rename = "StructuredInput")]
 #[deserializable(unknown_fields = "deny")]
 pub struct RawStructuredInput {
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub mode: Option<Spanned<UnescapedString>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub globs: Option<Vec<Spanned<UnescapedString>>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub with_defaults: Option<Spanned<bool>>,
 
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     pub from: Option<Vec<Spanned<UnescapedString>>>,
 }
 
-#[derive(Serialize, Debug, PartialEq, Clone, JsonSchema, TS)]
+#[derive(Serialize, Debug, PartialEq, Clone, JsonSchema)]
 #[serde(untagged)]
 #[schemars(rename = "TaskInput")]
-#[ts(export, rename = "TaskInput")]
 pub enum RawTaskInput {
     String(UnescapedString),
     Structured(RawStructuredInput),
@@ -874,10 +777,9 @@ macro_rules! task_definition {
         /// workspace package with a `package.json` scripts object with a matching
         /// key, it will apply the pipeline task configuration to that npm script
         /// during execution.
-        #[derive(Serialize, Default, Debug, PartialEq, Clone, Deserializable, JsonSchema, TS)]
+        #[derive(Serialize, Default, Debug, PartialEq, Clone, Deserializable, JsonSchema)]
         #[serde(rename_all = "camelCase")]
         #[schemars(rename = "Pipeline", rename_all = "camelCase")]
-        #[ts(export, rename = "Pipeline")]
         #[deserializable(unknown_fields = "deny")]
         pub struct RawTaskDefinition {
             $(#[$extends_attr])*
@@ -945,7 +847,6 @@ task_definition! {
     // Internal field - excluded from schema
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
-    #[ts(skip)]
     extends: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// A human-readable description of what this task does.
@@ -953,7 +854,6 @@ task_definition! {
     /// This field is for documentation purposes only and does not affect
     /// task execution or caching behavior.
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     description: Option<Spanned<UnescapedString>> => Option<Spanned<UnescapedString>>,
 
     /// Arbitrary string labels for this task. Package configurations replace
@@ -962,7 +862,6 @@ task_definition! {
     ///
     /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     tags: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<String>>>,
 
     /// Whether or not to cache the outputs of the task.
@@ -974,7 +873,6 @@ task_definition! {
     ///
     /// @defaultValue `true`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     cache: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// The list of tasks that this task depends on.
@@ -993,7 +891,6 @@ task_definition! {
     ///
     /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     depends_on: Option<Spanned<Vec<Spanned<UnescapedString>>>> => Option<Inheritable<Vec<Spanned<DependsOnEntry>>>>,
 
     /// A list of environment variables that this task depends on.
@@ -1007,7 +904,6 @@ task_definition! {
     /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
-    #[ts(optional)]
     env: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<EnvPattern>>>,
 
     /// The set of glob patterns to consider as inputs to this task.
@@ -1021,7 +917,6 @@ task_definition! {
     ///
     /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     inputs: Option<Vec<Spanned<RawTaskInput>>> => Option<Inheritable<ProcessedInputs>>,
 
     /// An allowlist of environment variables that should be made available
@@ -1033,7 +928,6 @@ task_definition! {
     /// @defaultValue `null`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Vec<EnvWildcardSchema>>")]
-    #[ts(optional)]
     pass_through_env: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<EnvPattern>>>,
 
     /// Indicates whether the task exits or not.
@@ -1045,7 +939,6 @@ task_definition! {
     ///
     /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     persistent: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// Label a persistent task as interruptible to allow it to be restarted
@@ -1060,7 +953,6 @@ task_definition! {
     ///
     /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     interruptible: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     /// The set of glob patterns indicating a task's cacheable filesystem
@@ -1075,7 +967,6 @@ task_definition! {
     ///
     /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     outputs: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<Glob>>>,
 
     /// Output mode for the task.
@@ -1094,7 +985,6 @@ task_definition! {
     ///
     /// @defaultValue `"full"`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     output_logs: Option<Spanned<OutputLogsMode>> => Option<Spanned<OutputLogsMode>>,
 
     /// Mark a task as interactive allowing it to receive input from stdin.
@@ -1106,13 +996,11 @@ task_definition! {
     ///
     /// @defaultValue `false`
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
     interactive: Option<Spanned<bool>> => Option<Spanned<bool>>,
 
     // Internal field - excluded from schema
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
-    #[ts(skip)]
     env_mode: Option<Spanned<EnvMode>> => Option<Spanned<EnvMode>>,
 
     /// A list of tasks that will run alongside this task.
@@ -1125,14 +1013,12 @@ task_definition! {
     /// @defaultValue `[]`
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(rename = "with")]
-    #[ts(optional)]
     with: Option<Vec<Spanned<UnescapedString>>> => Option<Inheritable<Vec<Spanned<TaskName<'static>>>>>,
 
     #[serde(rename = "experimentalCI")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[deserializable(rename = "experimentalCI")]
     #[schemars(skip)]
-    #[ts(skip)]
     experimental_ci: Option<Spanned<ExperimentalCIConfig>> => Option<Spanned<ExperimentalCIConfig>>,
 
     /// The command this task runs, replacing the toolchain's own resolution
@@ -1141,7 +1027,6 @@ task_definition! {
     /// Experimental, gated behind `futureFlags.experimentalTaskCommand`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
-    #[ts(skip)]
     command: Option<Spanned<RawCommand>> => Option<ProcessedCommand>,
 }
 

@@ -5,6 +5,8 @@
 //! `CARGO_MANIFEST_DIR` goes, the working directory for a file with tests and
 //! for `std::env::current_dir`).
 
+#[cfg(feature = "rust")]
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{Engine, GraphView, NodeId, NodeSet, RefKind};
 use turborepo_trace_store::Graph;
 
@@ -15,7 +17,7 @@ use turborepo_trace_store::Graph;
 pub(crate) fn scope_test_edits<V: GraphView>(
     root: &std::path::Path,
     engine: &Engine<'_, V>,
-    base: &crate::lockdiff::Git,
+    base: &GitBase,
     changes: &mut turborepo_trace_graph::ChangeSet,
 ) {
     use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};

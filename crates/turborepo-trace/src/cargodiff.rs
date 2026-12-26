@@ -8,11 +8,10 @@ use std::{
 };
 
 use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{Change, ChangeKind, GraphView, NodeId, Patch, RefKind};
 use turborepo_trace_lang_rust::manifest::{Manifest, local_dependency_changes};
 use turborepo_trace_store::Graph;
-
-use crate::lockdiff::Git;
 
 /// `Patch::cut` removes every base edge between the two files. An explicit
 /// read, including `include_str!`, must survive alongside the Cargo links.
@@ -38,7 +37,7 @@ pub(crate) fn spare(
     root: &Path,
     g: &Graph,
     changes: &[Change],
-    git: Option<&Git>,
+    git: Option<&GitBase>,
     compared_features: bool,
     patch: &mut Patch,
 ) -> Vec<(String, Vec<NodeId>)> {

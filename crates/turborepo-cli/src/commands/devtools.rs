@@ -7,8 +7,7 @@ use turborepo_devtools::{DevtoolsServer, find_available_port};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{
-    Args,
-    cli::{CliCommand, Error as CliError},
+    cli::{Args, CliCommand, Error as CliError},
     commands::ConfigCtx,
     devtools::ProperTaskGraphBuilder,
 };

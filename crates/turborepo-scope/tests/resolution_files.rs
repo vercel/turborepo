@@ -17,7 +17,7 @@ use turborepo_repository::{
         ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
         PackageResolution, ResolutionCompleteness,
     },
-    package_graph::{PackageGraph, PackageName, PackageNode},
+    package_graph::{PackageGraph, PackageName},
     package_json::PackageJson,
     relationships::{DependencyKind, Relationship},
     repo_files::RepoFiles,
@@ -463,14 +463,11 @@ checksum = "reg-b-1.0.0"
 
     let deps_of = |name: &str| -> BTreeSet<String> {
         graph
-            .immediate_dependencies(&PackageNode::Workspace(PackageName::from(name)))
-            .unwrap()
-            .into_iter()
-            .filter_map(|node| match node {
-                PackageNode::Workspace(pkg) => Some(pkg.as_str().to_string()),
-                PackageNode::Root => None,
-            })
-            .collect()
+            .relationships()
+            .ordering()
+            .direct_dependencies(&PackageName::from(name))
+            .map(|dependencies| dependencies.map(|pkg| pkg.as_str().to_string()).collect())
+            .unwrap_or_default()
     };
     assert_eq!(deps_of("web"), BTreeSet::from(["shared".to_string()]));
     assert!(deps_of("shared").is_empty());
@@ -753,14 +750,11 @@ async fn uncompared_go_resolution_file_selects_every_go_package_and_not_javascri
     );
     let deps_of = |name: &str| -> BTreeSet<String> {
         graph
-            .immediate_dependencies(&PackageNode::Workspace(PackageName::from(name)))
-            .unwrap()
-            .into_iter()
-            .filter_map(|node| match node {
-                PackageNode::Workspace(pkg) => Some(pkg.as_str().to_string()),
-                PackageNode::Root => None,
-            })
-            .collect()
+            .relationships()
+            .ordering()
+            .direct_dependencies(&PackageName::from(name))
+            .map(|dependencies| dependencies.map(|pkg| pkg.as_str().to_string()).collect())
+            .unwrap_or_default()
     };
     assert_eq!(deps_of("web"), BTreeSet::from(["shared".to_string()]));
     assert_eq!(deps_of("api"), BTreeSet::from(["consumer".to_string()]));

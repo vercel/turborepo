@@ -13,7 +13,6 @@
 //! - [`HashTrackerInfo`]: Provides access to task hash information
 
 pub mod output_plan;
-pub mod task_input_matching;
 
 use std::{fmt, str::FromStr, sync::Arc};
 
@@ -23,7 +22,6 @@ pub use output_plan::{OutputPlan, OutputRequest, StructuredOutput};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use ts_rs::TS;
 use turbopath::{
     AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPath,
     RelativeUnixPathBuf,
@@ -52,21 +50,10 @@ fn config_files_preserve_names_and_order() {
 ///
 /// Documentation: https://turborepo.dev/docs/reference/configuration#envmode
 #[derive(
-    Copy,
-    Clone,
-    Debug,
-    Default,
-    PartialEq,
-    Serialize,
-    Deserialize,
-    Eq,
-    Deserializable,
-    JsonSchema,
-    TS,
+    Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize, Eq, Deserializable, JsonSchema,
 )]
 #[serde(rename_all = "lowercase")]
 #[schemars(rename_all = "lowercase")]
-#[ts(export)]
 pub enum EnvMode {
     /// Allow all environment variables for the process to be available.
     Loose,
@@ -119,9 +106,8 @@ pub enum StopExecution {
 /// - `none`: Hides all task output
 ///
 /// Documentation: https://turborepo.dev/docs/reference/run#--output-logs-option
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserializable, Serialize, JsonSchema, TS)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Deserializable, Serialize, JsonSchema)]
 #[schemars(rename = "OutputLogs")]
-#[ts(export, rename = "OutputLogs")]
 pub enum OutputLogsMode {
     /// Displays all output.
     #[serde(rename = "full")]
@@ -204,21 +190,10 @@ impl FromStr for DryRunMode {
 ///
 /// Documentation: https://turborepo.dev/docs/reference/configuration#ui
 #[derive(
-    Serialize,
-    Deserialize,
-    Debug,
-    Default,
-    Copy,
-    Clone,
-    Deserializable,
-    PartialEq,
-    Eq,
-    JsonSchema,
-    TS,
+    Serialize, Deserialize, Debug, Default, Copy, Clone, Deserializable, PartialEq, Eq, JsonSchema,
 )]
 #[serde(rename_all = "camelCase")]
 #[schemars(rename = "UI", rename_all = "camelCase")]
-#[ts(export, rename = "UI")]
 pub enum UIMode {
     /// Use the terminal user interface.
     #[default]
@@ -259,6 +234,11 @@ impl FromStr for UIMode {
 impl UIMode {
     pub fn use_tui(&self) -> bool {
         matches!(self, Self::Tui)
+    }
+
+    /// Whether this mode prefixes rendered output lines with timestamps.
+    pub fn should_include_timestamps(&self) -> bool {
+        matches!(self, Self::StreamWithTimestamps)
     }
 }
 
@@ -820,6 +800,9 @@ mod tests {
             "stream-with-experimental-timestamps".parse(),
             Ok(UIMode::StreamWithTimestamps)
         );
+        assert!(!UIMode::Tui.should_include_timestamps());
+        assert!(!UIMode::Stream.should_include_timestamps());
+        assert!(UIMode::StreamWithTimestamps.should_include_timestamps());
         assert_eq!(
             "fancy".parse::<UIMode>(),
             Err("invalid UI mode: fancy".into())

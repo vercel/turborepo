@@ -18,6 +18,7 @@ use tabwriter::TabWriter;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
 use turborepo_env::EnvironmentVariableMap;
+use turborepo_log::RunEventSender;
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_scm::SCM;
 use turborepo_style::{BOLD, BOLD_CYAN, ColorConfig, GREY, color, cwriteln};
@@ -232,6 +233,7 @@ pub struct RunTracker {
     version: &'static str,
     started_at: DateTime<Local>,
     execution_tracker: ExecutionTracker,
+    run_events: Option<RunEventSender>,
     user: Option<String>,
     synthesized_command: String,
     observability_handle: Option<ObservabilityHandle>,
@@ -271,6 +273,7 @@ impl RunTracker {
             version,
             started_at,
             execution_tracker: ExecutionTracker::new(),
+            run_events: None,
             user,
             synthesized_command,
             observability_handle,
@@ -289,6 +292,13 @@ impl RunTracker {
     /// the summary is built.
     pub fn with_scm_state_prefetch(mut self, prefetch: Option<ScmStatePrefetch>) -> Self {
         self.scm_state = prefetch;
+        self
+    }
+
+    /// Consume task start and finish events from the run's event stream.
+    pub fn with_run_events(mut self, events: &RunEventSender) -> Self {
+        self.execution_tracker.attach(events);
+        self.run_events = Some(events.clone());
         self
     }
 
@@ -495,7 +505,7 @@ impl RunTracker {
     }
 
     pub fn track_task(&self, task_id: TaskId<'static>) -> TaskTracker<()> {
-        self.execution_tracker.task_tracker(task_id)
+        TaskTracker::new(self.run_events.clone(), task_id)
     }
 }
 

@@ -175,11 +175,12 @@ mod test {
 
     use tempfile::tempdir;
     use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_log::CacheOutcome;
 
     use super::*;
     use crate::{
         app::App,
-        event::{CacheResult, Event, OutputLogs, TaskResult},
+        event::{Event, OutputLogs, TaskResult},
         preferences::PreferenceLoader,
         task::TaskState,
     };
@@ -309,7 +310,7 @@ mod test {
             Event::Status {
                 task: "missing".into(),
                 status: "building".into(),
-                result: CacheResult::Miss,
+                result: CacheOutcome::Miss,
                 output_logs: OutputLogs::Full,
             },
             None,

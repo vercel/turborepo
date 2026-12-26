@@ -1,5 +1,6 @@
 ---
 source: crates/turborepo/tests/cli/query.rs
+assertion_line: 9
 expression: query_output
 ---
 {
@@ -8,11 +9,7 @@ expression: query_output
       "items": [
         {
           "indirectDependencies": {
-            "items": [
-              {
-                "name": "//"
-              }
-            ]
+            "items": []
           }
         }
       ]

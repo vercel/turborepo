@@ -8,8 +8,7 @@ use turborepo_turbo_json::{FutureFlags, RootConfig};
 use turborepo_types::{APIClientOpts, RepoOpts, UIMode};
 
 use crate::{
-    Args,
-    cli::{self, resolve_configuration_from_args_and_root},
+    cli::{self, Args, resolve_configuration_from_args_and_root},
     config::{Error as ConfigError, ResolvedConfig, resolve_turbo_config_path},
     env::Env,
 };
@@ -44,6 +43,13 @@ pub(crate) mod unlink;
 #[derive(Debug, Clone)]
 pub struct RepoCtx {
     pub repo_root: AbsoluteSystemPathBuf,
+}
+
+/// The repository and resolved configuration read by `turbo config`.
+#[derive(Debug, Clone)]
+pub struct ResolvedConfigCtx {
+    pub repo_root: AbsoluteSystemPathBuf,
+    pub config: ResolvedConfig,
 }
 
 /// The repository and resolved configuration shared by commands that do not
@@ -283,7 +289,7 @@ mod tests {
     use turborepo_types::{ResolvedLogOrder, ResolvedLogPrefix};
 
     use super::{ConfigCtx, RunCtx};
-    use crate::{Args, Env};
+    use crate::{Env, cli::Args};
 
     fn run_args() -> Args {
         Args::parse_args(

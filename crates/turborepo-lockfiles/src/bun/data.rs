@@ -96,17 +96,6 @@ impl<'de> Deserialize<'de> for Negatable {
 }
 
 impl Negatable {
-    /// Returns true if this constraint allows the given platform
-    #[allow(dead_code)]
-    pub fn allows(&self, platform: &str) -> bool {
-        match self {
-            Negatable::None => true,
-            Negatable::Single(p) => p == platform,
-            Negatable::Multiple(platforms) => platforms.contains(&platform.to_string()),
-            Negatable::Negated(platforms) => !platforms.contains(&platform.to_string()),
-        }
-    }
-
     /// Returns true if this is an empty/none constraint
     pub fn is_none(&self) -> bool {
         matches!(self, Negatable::None)

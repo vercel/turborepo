@@ -14,13 +14,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use turbopath::AbsoluteSystemPath;
 use turborepo_repository::package_graph::{PackageGraph, PackageGraphNodeKind, PackageName};
 use turborepo_scm::{
-    GitRepo, SCM,
+    GitBase, GitRepo, SCM,
     git::{ChangedFile, ChangedFileStatus, ChangedFilesRequest},
 };
 use turborepo_trace_graph::{Change, ChangeKind, ChangeList, ChangeSource};
 use turborepo_trace_store::workspace::{ListedMembers, Members};
-
-use crate::lockdiff::Git;
 
 /// The JavaScript workspace members of turbo's package graph: the directories
 /// of its `package.json` packages, relative to the repository root,
@@ -138,7 +136,7 @@ impl ScmChanges {
         // The debug variable of the engine's tooling (`EXACT_BASE`): the base as
         // given, for clones without history.
         let exact = crate::lockdiff::exact_base(false);
-        let git = match Git::new(root.as_std_path(), &resolved, exact) {
+        let git = match GitBase::new(root.as_std_path(), &resolved, exact) {
             Ok(g) => g,
             Err(e) => {
                 return ScmChanges {
@@ -393,6 +391,7 @@ mod tests {
 
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{package_graph::PackageGraph, package_json::PackageJson};
+    use turborepo_scm::GitBase;
     use turborepo_trace_core::repo::RepoModel;
     use turborepo_trace_store::workspace::{ListedMembers, Members};
 
@@ -686,9 +685,11 @@ mod tests {
     /// The crate's own changes for `--since <base>`: the diff against the
     /// merge base and the untracked files.
     fn ours(root: &Path, base: &str) -> (BTreeSet<(String, String)>, Vec<String>) {
-        let g = crate::lockdiff::Git::new(root, base, false).unwrap();
-        let mut c = g.tracked_changes().unwrap();
-        c.extend(g.untracked_with(root, None, None, None).unwrap());
+        let g = GitBase::new(root, base, false).unwrap();
+        let mut c = crate::lockdiff::scm_changes(g.tracked_changes().unwrap());
+        c.extend(crate::lockdiff::scm_changes(
+            g.untracked_with(root, None, None, None).unwrap(),
+        ));
         let set = c
             .into_iter()
             .map(|c| (c.kind.as_str().to_owned(), c.path))
@@ -826,9 +827,9 @@ mod tests {
         .unwrap()
         .report
         .unwrap();
-        let g = crate::lockdiff::Git::new(root, base, false).unwrap();
-        let mut c = g.tracked_changes().unwrap();
-        c.extend(
+        let g = GitBase::new(root, base, false).unwrap();
+        let mut c = crate::lockdiff::scm_changes(g.tracked_changes().unwrap());
+        c.extend(crate::lockdiff::scm_changes(
             g.untracked_with(
                 root,
                 Some((&report.walked, &report.walked_links)),
@@ -836,7 +837,7 @@ mod tests {
                 None,
             )
             .unwrap(),
-        );
+        ));
         let graph_dir = format!("{}/", turborepo_trace_store::DEFAULT_GRAPH_PATH);
         c.into_iter()
             .filter(|c| !c.path.starts_with(&graph_dir))
@@ -1128,10 +1129,10 @@ mod tests {
 
     /// The base a change source names is the commit the changes
     /// and their statuses were computed against. `affected` takes it as it is
-    /// (`Git::new(root, base, exact = true)`) and reads the base's files from
-    /// it. `ScmChanges::base` gives the ref (`main`), not the merge base: once
-    /// `main` has moved on, the statuses are those of the merge base and the
-    /// contents those of `main`'s tip.
+    /// (`GitBase::new(root, base, exact = true)`) and reads the base's files
+    /// from it. `ScmChanges::base` gives the ref (`main`), not the merge
+    /// base: once `main` has moved on, the statuses are those of the merge
+    /// base and the contents those of `main`'s tip.
     #[test]
     fn the_source_base_is_the_merge_base() {
         let d = change_repo(&[("src/x.js", "module.exports = 1;\n")]);
@@ -1148,8 +1149,8 @@ mod tests {
         let src = super::ScmChanges::new(&abs, &scm, Some("main"), None);
         let base = turborepo_trace_graph::ChangeSource::base(&src).unwrap();
         // What `affected` does with it.
-        let read_from = crate::lockdiff::Git::new(&r, &base, true).unwrap().rev;
-        let merge_base = crate::lockdiff::Git::new(&r, "main", false).unwrap().rev;
+        let read_from = GitBase::new(&r, &base, true).unwrap().rev;
+        let merge_base = GitBase::new(&r, "main", false).unwrap().rev;
         assert_eq!(
             read_from, merge_base,
             "the base's files are read from {read_from} (main's tip), the changes are against \

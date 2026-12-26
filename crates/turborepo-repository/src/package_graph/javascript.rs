@@ -1321,10 +1321,7 @@ impl PackageGraph {
             )
         })
         .map_err(ChangedPackagesError::Resolution)?;
-        let current_resolution = self
-            .external_resolution
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current_resolution = &self.external_resolution;
         let current_resolution = current_resolution
             .generation
             .as_deref()

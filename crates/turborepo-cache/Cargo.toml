@@ -22,6 +22,7 @@ http = { workspace = true }
 httpmock = { workspace = true }
 insta = { workspace = true }
 test-case = { workspace = true }
+turborepo-analytics = { workspace = true }
 turborepo-vercel-api-mock = { workspace = true }
 
 [lints]
@@ -50,7 +51,6 @@ tokio-stream = { workspace = true }
 tokio-util = { workspace = true, features = ["codec"] }
 tracing = { workspace = true }
 turbopath = { workspace = true }
-turborepo-analytics = { workspace = true }
 turborepo-api-client = { workspace = true }
 turborepo-auth = { workspace = true }
 turborepo-log = { path = "../turborepo-log" }

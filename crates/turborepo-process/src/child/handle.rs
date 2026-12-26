@@ -1,7 +1,10 @@
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
-use portable_pty::{Child as PtyChild, MasterPty as PtyController, native_pty_system};
-use tokio::{process::Child as TokioChild, sync::mpsc};
+use portable_pty::{Child as PtyChild, ChildKiller, MasterPty as PtyController, native_pty_system};
+use tokio::{
+    process::Child as TokioChild,
+    sync::{mpsc, watch},
+};
 use tracing::debug;
 
 #[cfg(unix)]
@@ -16,7 +19,6 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
-const CHILD_POLL_INTERVAL: Duration = Duration::from_micros(50);
 const PROCESS_TREE_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub(super) struct ChildHandle {
@@ -27,7 +29,100 @@ pub(super) struct ChildHandle {
 
 enum ChildHandleImpl {
     Tokio(Option<tokio::process::Child>),
-    Pty(Box<dyn PtyChild + Send + Sync>),
+    Pty(PtyHandle),
+}
+
+struct PtyHandle {
+    killer: Box<dyn ChildKiller + Send + Sync>,
+    // Shared across wait futures so a cancelled wait can observe the exit
+    // status that the blocking wait thread reported.
+    exit_rx: watch::Receiver<PtyExit>,
+}
+
+#[derive(Debug, Clone)]
+enum PtyExit {
+    Waiting,
+    Exited(Option<i32>),
+    Failed(Arc<io::Error>),
+}
+
+impl PtyHandle {
+    fn new(mut child: Box<dyn PtyChild + Send + Sync>) -> io::Result<Self> {
+        let killer = child.clone_killer();
+        let (exit_tx, exit_rx) = watch::channel(PtyExit::Waiting);
+        let (child_tx, child_rx) =
+            std::sync::mpsc::sync_channel::<Box<dyn PtyChild + Send + Sync>>(1);
+        let spawned = std::thread::Builder::new()
+            .name("turbo-pty-wait".to_string())
+            .spawn(move || {
+                let Ok(mut child) = child_rx.recv() else {
+                    return;
+                };
+                let exit = match child.wait() {
+                    Ok(status) => PtyExit::Exited(pty_exit_code(status)),
+                    Err(err) => PtyExit::Failed(Arc::new(err)),
+                };
+                let _ = exit_tx.send(exit);
+            });
+
+        match spawned {
+            Ok(_) => {
+                if let Err(std::sync::mpsc::SendError(mut child)) = child_tx.send(child) {
+                    stop_child(&mut child);
+                    return Err(io::Error::other(
+                        "PTY wait thread stopped before receiving the child",
+                    ));
+                }
+            }
+            Err(err) => {
+                stop_child(&mut child);
+                return Err(err);
+            }
+        }
+
+        Ok(Self { killer, exit_rx })
+    }
+
+    async fn wait(&mut self) -> io::Result<Option<i32>> {
+        loop {
+            {
+                let exit = self.exit_rx.borrow_and_update();
+                match &*exit {
+                    PtyExit::Waiting => {}
+                    PtyExit::Exited(code) => return Ok(*code),
+                    PtyExit::Failed(err) => {
+                        return Err(io::Error::new(err.kind(), err.to_string()));
+                    }
+                }
+            }
+
+            if self.exit_rx.changed().await.is_err() {
+                return Err(io::Error::other(
+                    "PTY wait thread stopped before reporting an exit",
+                ));
+            }
+        }
+    }
+}
+
+/// Stop and reap a child whose wait thread could not be started.
+fn stop_child(child: &mut Box<dyn PtyChild + Send + Sync>) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn pty_exit_code(status: portable_pty::ExitStatus) -> Option<i32> {
+    // portable_pty maps the status of being killed by a signal to a 1 exit
+    // code. The only way to tell whether the task exited normally with exit
+    // code 1 or got killed by a signal is the status text, which includes the
+    // signal name.
+    if status.exit_code() == 1 && status.to_string().contains("Terminated by") {
+        None
+    } else {
+        // This is safe as the portable_pty::ExitStatus's exit code is just
+        // converted from a i32 to an u32 before we get it
+        Some(status.exit_code() as i32)
+    }
 }
 
 /// What a graceful wait is stopping once a `Kill` command or the deadline ends
@@ -165,36 +260,7 @@ impl ChildHandle {
 
                 result
             }
-            ChildHandleImpl::Pty(child) => {
-                // TODO: we currently poll the child to see if it has finished yet which is less
-                // than ideal
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            // portable_pty maps the status of being killed by a signal to a 1 exit
-                            // code. The only way to tell if the task
-                            // exited normally with exit code 1 or got killed by a signal is to
-                            // display it as the signal will be included
-                            // in the message.
-                            let exit_code = if status.exit_code() == 1
-                                && status.to_string().contains("Terminated by")
-                            {
-                                None
-                            } else {
-                                // This is safe as the portable_pty::ExitStatus's exit code is just
-                                // converted from a i32 to an u32 before we get it
-                                Some(status.exit_code() as i32)
-                            };
-                            return Ok(exit_code);
-                        }
-                        Ok(None) => {
-                            // child hasn't finished, we sleep for a short time
-                            tokio::time::sleep(CHILD_POLL_INTERVAL).await;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
+            ChildHandleImpl::Pty(pty) => pty.wait().await,
         }
     }
 
@@ -204,11 +270,14 @@ impl ChildHandle {
         match &mut self.imp {
             ChildHandleImpl::Tokio(Some(child)) => child.kill().await,
             ChildHandleImpl::Tokio(None) => Ok(()),
-            ChildHandleImpl::Pty(child) => {
-                let mut killer = child.clone_killer();
-                tokio::task::spawn_blocking(move || killer.kill())
-                    .await
-                    .map_err(|err| io::Error::other(format!("pty kill task failed: {err}")))?
+            ChildHandleImpl::Pty(pty) => {
+                let mut killer = pty.killer.clone_killer();
+                match tokio::task::spawn_blocking(move || killer.kill()).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(err)) if process_already_exited(&err) => Ok(()),
+                    Ok(Err(err)) => Err(err),
+                    Err(err) => Err(io::Error::other(format!("pty kill task failed: {err}"))),
+                }
             }
         }
     }
@@ -298,5 +367,19 @@ async fn deadline_elapsed(deadline: Option<tokio::time::Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
+    }
+}
+
+/// The blocking wait reaps the PTY child as soon as it exits, so a kill that
+/// races an exit can find no process left to signal.
+fn process_already_exited(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
     }
 }

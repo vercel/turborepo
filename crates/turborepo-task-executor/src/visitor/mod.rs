@@ -21,7 +21,10 @@ use tokio::{sync::mpsc, task::JoinError};
 use tracing::{Instrument, Span, debug};
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
-use turborepo_log::grouping::{GroupingLayer, GroupingMode};
+use turborepo_log::{
+    RunEventSender,
+    grouping::{GroupingLayer, GroupingMode},
+};
 use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_process::ProcessManager;
 use turborepo_repository::package_graph::{PackageName, PackageTaskContext, ROOT_PKG_NAME};
@@ -234,6 +237,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         repo: &'a Workspace,
         run_cache: Arc<RunCache>,
         run_tracker: RunTracker,
+        run_events: RunEventSender,
         task_access: &'a A,
         exec: ExecConfig<'a>,
         summary: SummaryConfig,
@@ -274,12 +278,11 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
                 ResolvedLogOrder::Stream => GroupingMode::Passthrough,
                 ResolvedLogOrder::Grouped => GroupingMode::Grouped,
             };
-            let logger = turborepo_log::global_logger()
-                .unwrap_or_else(|| Arc::new(turborepo_log::Logger::new(vec![])));
-            let grouping_layer = GroupingLayer::new(logger, grouping_mode);
+            let grouping_layer = GroupingLayer::new(run_events.logger(), grouping_mode);
 
             (task_hasher, grouping_layer)
         };
+        let run_tracker = run_tracker.with_run_events(&run_events);
 
         Ok(Self {
             dry: false,
@@ -490,10 +493,10 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
                 let dry_run_exec_context = factory.dry_run_exec_context(info.clone(), task_cache);
                 let task_hash_tracker = self.hash_plan.hasher().task_hash_tracker();
                 let tracker_task_id = info.clone();
-                let tracker = self.run_tracker.track_task(info.into_owned());
+                let run_events = self.grouping_layer.run_event_sender();
                 tasks.push(tokio::spawn(async move {
                     dry_run_exec_context
-                        .execute_dry_run(tracker)
+                        .execute_dry_run(&run_events)
                         .await
                         .map(|record| {
                             task_hash_tracker.record_cache(
@@ -1087,6 +1090,7 @@ mod visitor_tests {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_cache::{AsyncCache, CacheActions, CacheConfig, CacheOpts};
     use turborepo_env::EnvironmentVariableMap;
+    use turborepo_log::{Logger, RunEventSender};
     use turborepo_process::ProcessManager;
     use turborepo_repository::{
         package_graph::{PackageGraph, PackageName},
@@ -1327,10 +1331,12 @@ mod visitor_tests {
             is_github_actions: false,
             ui_mode: UIMode::Stream,
         };
+        let run_events = RunEventSender::new(Arc::new(Logger::new(vec![])));
         let visitor = Visitor::new(
             &workspace,
             run_cache,
             run_tracker,
+            run_events,
             &task_access,
             exec,
             SummaryConfig::default(),

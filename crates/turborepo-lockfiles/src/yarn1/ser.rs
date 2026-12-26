@@ -142,11 +142,8 @@ impl fmt::Display for Entry {
     }
 }
 
-#[allow(dead_code)]
 struct Pattern {
     name: String,
-    range: String,
-    has_version: bool,
 }
 
 impl Pattern {
@@ -154,8 +151,6 @@ impl Pattern {
     // patching easier in the future https://github.com/yarnpkg/yarn/blob/3c3ef8278121c0598c61caf8023d9bb2af888152/src/util/normalize-pattern.js
     fn new(pattern: &str) -> Self {
         let mut name = pattern;
-        let mut range = "latest".to_owned();
-        let mut has_version = false;
         let mut is_scoped = false;
         if name.starts_with('@') {
             is_scoped = true;
@@ -165,13 +160,6 @@ impl Pattern {
         let mut parts: Vec<_> = name.split('@').collect();
         if parts.len() > 1 {
             name = parts.remove(0);
-            range = parts.join("@");
-
-            if !range.is_empty() {
-                has_version = true;
-            } else {
-                range = "*".to_owned();
-            }
         }
 
         let name = if is_scoped {
@@ -180,11 +168,7 @@ impl Pattern {
             name.to_owned()
         };
 
-        Self {
-            name,
-            range,
-            has_version,
-        }
+        Self { name }
     }
 }
 

@@ -12,8 +12,9 @@ use crate::Error;
 /// Single gateway for building `git` subprocesses in a repository.
 ///
 /// Holds the located `git` binary and the repository root. Every command drops
-/// inherited `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` redirections and
-/// sets `GIT_OPTIONAL_LOCKS=0` so queries answer for the directory they run in.
+/// inherited `GIT_DIR`, `GIT_WORK_TREE`, and `GIT_INDEX_FILE` redirections,
+/// drops pathspec-environment overrides, and sets `GIT_OPTIONAL_LOCKS=0` so
+/// queries answer for the directory they run in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitCli {
     bin: PathBuf,
@@ -85,7 +86,11 @@ impl GitCli {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_LITERAL_PATHSPECS")
+            .env_remove("GIT_GLOB_PATHSPECS")
+            .env_remove("GIT_NOGLOB_PATHSPECS")
+            .env_remove("GIT_ICASE_PATHSPECS");
         command
     }
 
@@ -284,6 +289,10 @@ mod tests {
         assert_eq!(envs.get(OsStr::new("GIT_DIR")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_WORK_TREE")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_INDEX_FILE")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_LITERAL_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_GLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_NOGLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_ICASE_PATHSPECS")), Some(&None));
 
         let other = root.join_component("sub");
         let sub_cmd = cli.command_in(&other);
@@ -450,5 +459,9 @@ mod tests {
         assert_eq!(envs.get(OsStr::new("GIT_DIR")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_WORK_TREE")), Some(&None));
         assert_eq!(envs.get(OsStr::new("GIT_INDEX_FILE")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_LITERAL_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_GLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_NOGLOB_PATHSPECS")), Some(&None));
+        assert_eq!(envs.get(OsStr::new("GIT_ICASE_PATHSPECS")), Some(&None));
     }
 }

@@ -69,6 +69,147 @@ fn test_log_prefix_modes() {
     assert!(!stdout.contains("app-a:build:"));
 }
 
+fn strip_timestamp_prefix(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('[')?;
+    let (clock, message) = rest.split_once("] ")?;
+    let (hours, rest) = clock.split_once(':')?;
+    let (minutes, rest) = rest.split_once(':')?;
+    let (seconds, millis) = rest.split_once('.')?;
+    let digits = |part: &str, width: usize| {
+        part.len() == width && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    (digits(hours, 2) && digits(minutes, 2) && digits(seconds, 2) && digits(millis, 3))
+        .then_some(message)
+}
+
+#[test]
+fn timestamps_mode_prefixes_noninteractive_stream_output() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "run_logging", "npm@10.5.0", false).unwrap();
+
+    let output = run_turbo(
+        tempdir.path(),
+        &[
+            "run",
+            "build",
+            "--force",
+            "--filter=app-a",
+            "--ui=stream-with-experimental-timestamps",
+        ],
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(!lines.is_empty(), "run should produce streamed output");
+    for line in &lines {
+        assert!(
+            strip_timestamp_prefix(line).is_some(),
+            "expected a timestamp on {line:?}\n{stdout}"
+        );
+    }
+
+    let status = lines
+        .iter()
+        .position(|line| line.contains("force executing"))
+        .unwrap_or_else(|| panic!("missing cache status in {stdout}"));
+    let task_output = lines
+        .iter()
+        .position(|line| strip_timestamp_prefix(line) == Some("app-a:build: build-app-a"))
+        .unwrap_or_else(|| panic!("missing task output in {stdout}"));
+    assert!(
+        status < task_output,
+        "cache status should precede task output in {stdout}"
+    );
+}
+
+fn clock_millis(line: &str) -> u64 {
+    let clock = line.split_once("] ").unwrap().0.trim_start_matches('[');
+    let (hours, rest) = clock.split_once(':').unwrap();
+    let (minutes, rest) = rest.split_once(':').unwrap();
+    let (seconds, millis) = rest.split_once('.').unwrap();
+    let field = |value: &str| value.parse::<u64>().unwrap();
+    field(hours) * 3_600_000 + field(minutes) * 60_000 + field(seconds) * 1_000 + field(millis)
+}
+
+#[test]
+fn timestamps_mode_grouped_output_keeps_emission_times() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup::setup_integration_test(dir, "run_logging", "npm@10.5.0", false).unwrap();
+    let build = "node -e \"console.log('first'); setTimeout(() => console.log('second'), 200)\"";
+    std::fs::write(
+        dir.join("app-a/package.json"),
+        serde_json::json!({ "name": "app-a", "scripts": { "build": build } }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("turbo.json"), r#"{ "tasks": { "build": {} } }"#).unwrap();
+    git(dir, &["add", "."]);
+    git_commit_staged_if_changed(dir, "add grouped timestamp task");
+
+    let output = run_turbo(
+        dir,
+        &[
+            "run",
+            "build",
+            "--force",
+            "--filter=app-a",
+            "--log-order=grouped",
+            "--ui=stream-with-experimental-timestamps",
+        ],
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first = stdout
+        .lines()
+        .find(|line| strip_timestamp_prefix(line) == Some("app-a:build: first"))
+        .unwrap_or_else(|| panic!("missing first line in {stdout}"));
+    let second = stdout
+        .lines()
+        .find(|line| strip_timestamp_prefix(line) == Some("app-a:build: second"))
+        .unwrap_or_else(|| panic!("missing second line in {stdout}"));
+    let gap = clock_millis(second)
+        .wrapping_sub(clock_millis(first))
+        .wrapping_rem(86_400_000);
+    assert!(
+        gap >= 100,
+        "grouped lines should keep their emission gap, got {gap}ms in {stdout}"
+    );
+}
+
+#[test]
+fn timestamps_mode_keeps_existing_turbo_json_spelling() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "run_logging", "npm@10.5.0", false).unwrap();
+
+    let turbo_json_path = tempdir.path().join("turbo.json");
+    let mut turbo_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&turbo_json_path).unwrap()).unwrap();
+    turbo_json["ui"] = "stream-with-experimental-timestamps".into();
+    std::fs::write(
+        &turbo_json_path,
+        serde_json::to_string_pretty(&turbo_json).unwrap(),
+    )
+    .unwrap();
+
+    let config_dir = tempfile::tempdir().unwrap();
+    let mut cmd = turbo_command(tempdir.path());
+    cmd.env("TURBO_CONFIG_DIR_PATH", config_dir.path())
+        .env_remove("NO_COLOR")
+        .args(["run", "build", "--force", "--filter=app-a"]);
+    let output = cmd.output().unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout
+            .lines()
+            .any(|line| strip_timestamp_prefix(line) == Some("app-a:build: build-app-a")),
+        "turbo.json ui spelling should enable timestamps, got: {stdout}"
+    );
+}
+
 // --- https://github.com/vercel/turborepo/issues/15033 ---
 
 #[test]

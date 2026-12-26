@@ -16,7 +16,7 @@ use turborepo_env::EnvironmentVariableMap;
 use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_query_api::TaskHashError;
 use turborepo_repository::{
-    package_graph::{PackageGraph, PackageName, PackageNode},
+    package_graph::{PackageGraph, PackageName},
     repo_files::RepoFiles,
 };
 use turborepo_run_context::Workspace;
@@ -107,18 +107,13 @@ impl TaskPlan {
     }
 
     pub fn get_relevant_packages(&self) -> HashSet<PackageName> {
-        let packages: Vec<_> = self
-            .filtered_pkgs
-            .iter()
-            .map(|pkg| PackageNode::Workspace(pkg.clone()))
-            .collect();
+        let packages: Vec<_> = self.filtered_pkgs.iter().cloned().collect();
         self.pkg_dep_graph()
-            .transitive_closure(&packages)
+            .relationships()
+            .filtering()
+            .dependency_closure(&packages)
+            .unwrap_or_default()
             .into_iter()
-            .filter_map(|node| match node {
-                PackageNode::Root => None,
-                PackageNode::Workspace(pkg) => Some(pkg.clone()),
-            })
             .collect()
     }
 

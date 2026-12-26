@@ -21,7 +21,6 @@ use miette::{Diagnostic, NamedSource, SourceSpan};
 use schemars::{JsonSchema, r#gen::SchemaGenerator, schema::Schema};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use ts_rs::TS;
 
 /// Base URL for links supplied in error messages. You can use the TURBO_SITE
 /// environment variable at compile time to set a base URL for easier debugging.
@@ -237,37 +236,6 @@ impl<T: JsonSchema> JsonSchema for Spanned<T> {
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         T::json_schema(generator)
-    }
-}
-
-/// `Spanned<T>` is transparent for TypeScript - it generates the same type as
-/// `T`.
-impl<T: TS + 'static> TS for Spanned<T> {
-    type WithoutGenerics = T::WithoutGenerics;
-    type OptionInnerType = Self;
-
-    fn name() -> String {
-        T::name()
-    }
-
-    fn decl() -> String {
-        T::decl()
-    }
-
-    fn decl_concrete() -> String {
-        T::decl_concrete()
-    }
-
-    fn inline() -> String {
-        T::inline()
-    }
-
-    fn inline_flattened() -> String {
-        T::inline_flattened()
-    }
-
-    fn dependencies() -> Vec<ts_rs::Dependency> {
-        T::dependencies()
     }
 }
 

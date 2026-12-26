@@ -1768,11 +1768,6 @@ impl Default for RunArgs {
 }
 
 impl RunArgs {
-    pub fn remote_only(&self) -> Option<bool> {
-        let remote_only = self.remote_only?;
-        Some(remote_only.unwrap_or(true))
-    }
-
     /// Some(true) means force the daemon
     /// Some(false) means force no daemon
     /// None means use the default detection
@@ -1783,16 +1778,6 @@ impl RunArgs {
             (false, false) => None,
             (true, true) => unreachable!(), // guaranteed by mutually exclusive `ArgGroup`
         }
-    }
-
-    pub fn remote_cache_read_only(&self) -> Option<bool> {
-        let remote_cache_read_only = self.remote_cache_read_only?;
-        Some(remote_cache_read_only.unwrap_or(true))
-    }
-
-    pub fn summarize(&self) -> Option<bool> {
-        let summarize = self.summarize?;
-        Some(summarize.unwrap_or(true))
     }
 
     pub fn track(&self, telemetry: &CommandEventBuilder) {

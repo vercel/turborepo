@@ -23,8 +23,7 @@ use turborepo_task_id::TaskName;
 use turborepo_turbo_json::{RootConfig, TurboJsonLoader, TurboJsonReader};
 
 use crate::{
-    Args,
-    cli::resolve_configuration_from_args_and_root,
+    cli::{Args, resolve_configuration_from_args_and_root},
     commands::{ConfigCtx, managed},
     env::Env,
 };
@@ -307,7 +306,7 @@ mod tests {
     use turborepo_devtools::RepositoryGraphBuilder;
 
     use super::ProperTaskGraphBuilder;
-    use crate::{Args, Env};
+    use crate::{Env, cli::Args};
 
     fn setup_cargo(root: &AbsoluteSystemPathBuf) {
         root.join_components(&["crates", "rust-app", "src"])

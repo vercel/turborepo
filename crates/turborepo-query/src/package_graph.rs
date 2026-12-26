@@ -1,14 +1,14 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use async_graphql::{Object, SimpleObject};
 use itertools::Itertools;
-use turborepo_repository::package_graph::{DependencyKind, PackageName, PackageNode};
+use turborepo_repository::package_graph::{DependencyKind, PackageName};
 
 use crate::{Array, Error, PackagePredicate, QueryRun, package::Package};
 
 pub struct PackageGraph {
     run: Arc<dyn QueryRun>,
-    center: Option<PackageNode>,
+    center: Option<PackageName>,
     filter: Option<PackagePredicate>,
 }
 
@@ -18,7 +18,7 @@ impl PackageGraph {
         center: Option<String>,
         filter: Option<PackagePredicate>,
     ) -> Self {
-        let center = center.map(|center| PackageNode::Workspace(PackageName::from(center)));
+        let center = center.map(PackageName::from);
 
         Self {
             run,
@@ -61,51 +61,46 @@ impl From<DependencyKind> for DependencyKindGraphQL {
 #[Object]
 impl PackageGraph {
     async fn nodes(&self) -> Result<Array<Package>, Error> {
+        let graph = self.run.workspace().pkg_dep_graph();
         let direct_dependencies = self.center.as_ref().and_then(|center| {
-            self.run
-                .workspace()
-                .pkg_dep_graph()
-                .immediate_dependencies(center)
+            graph
+                .relationships()
+                .ordering()
+                .direct_dependencies(center)
+                .ok()
+                .map(|dependencies| dependencies.cloned().collect::<HashSet<_>>())
         });
 
-        let mut nodes = self
-            .run
-            .workspace()
-            .pkg_dep_graph()
-            .node_indices()
-            .filter_map(|idx| {
-                let package_node = self
-                    .run
-                    .workspace()
-                    .pkg_dep_graph()
-                    .get_package_by_index(idx)?;
-                if let Some(center) = &self.center
-                    && center == package_node
-                {
-                    return Some(Package::new(
-                        self.run.clone(),
-                        package_node.as_package_name().clone(),
-                    ));
-                }
+        let mut names: Vec<_> = graph
+            .scopes()
+            .package_scope_directories()
+            .map(|(name, _)| name)
+            .filter(|name| {
+                name != &PackageName::Root || self.center.as_ref() == Some(&PackageName::Root)
+            })
+            .collect();
+        if self.center.as_ref() == Some(&PackageName::Root) && !names.contains(&PackageName::Root) {
+            names.push(PackageName::Root);
+        }
 
-                if matches!(package_node, PackageNode::Root)
-                    || matches!(package_node, PackageNode::Workspace(PackageName::Root))
-                {
-                    return None;
+        let mut nodes = names
+            .into_iter()
+            .filter_map(|name| {
+                if self.center.as_ref() == Some(&name) {
+                    return Some(Package::new(self.run.clone(), name));
                 }
                 if let Some(dependencies) = direct_dependencies.as_ref()
-                    && !dependencies.contains(package_node)
+                    && !dependencies.contains(&name)
                 {
                     return None;
                 }
 
-                let package =
-                    match Package::new(self.run.clone(), package_node.as_package_name().clone()) {
-                        Ok(package) => package,
-                        Err(err) => {
-                            return Some(Err(err));
-                        }
-                    };
+                let package = match Package::new(self.run.clone(), name) {
+                    Ok(package) => package,
+                    Err(err) => {
+                        return Some(Err(err));
+                    }
+                };
 
                 if let Some(filter) = &self.filter
                     && !filter.check(&package)
@@ -123,61 +118,45 @@ impl PackageGraph {
     }
 
     async fn edges(&self) -> Array<Edge> {
+        let graph = self.run.workspace().pkg_dep_graph();
         let direct_dependencies = self.center.as_ref().and_then(|center| {
-            self.run
-                .workspace()
-                .pkg_dep_graph()
-                .immediate_dependencies(center)
+            graph
+                .relationships()
+                .ordering()
+                .direct_dependencies(center)
+                .ok()
+                .map(|dependencies| dependencies.cloned().collect::<HashSet<_>>())
         });
-        self.run
-            .workspace()
-            .pkg_dep_graph()
-            .edges()
-            .iter()
-            .filter_map(|edge| {
-                if edge.source() == edge.target() {
+        graph
+            .relationships()
+            .ordering()
+            .dependency_edges()
+            .filter_map(|(source, target, kind)| {
+                if source == target {
                     return None;
                 }
-                let source_node = self
-                    .run
-                    .workspace()
-                    .pkg_dep_graph()
-                    .get_package_by_index(edge.source())?;
-                let target_node = self
-                    .run
-                    .workspace()
-                    .pkg_dep_graph()
-                    .get_package_by_index(edge.target())?;
-
-                if matches!(
-                    source_node,
-                    PackageNode::Root | PackageNode::Workspace(PackageName::Root)
-                ) || matches!(
-                    target_node,
-                    PackageNode::Root | PackageNode::Workspace(PackageName::Root)
-                ) {
+                if source == &PackageName::Root || target == &PackageName::Root {
                     return None;
                 }
-
                 if let Some(center) = &self.center
-                    && (center == source_node || center == target_node)
+                    && (center == source || center == target)
                 {
                     return Some(Edge {
-                        source: source_node.as_package_name().to_string(),
-                        target: target_node.as_package_name().to_string(),
-                        kind: edge.weight.into(),
+                        source: source.to_string(),
+                        target: target.to_string(),
+                        kind: kind.into(),
                     });
                 }
                 if let Some(dependencies) = direct_dependencies.as_ref()
-                    && (!dependencies.contains(source_node) || !dependencies.contains(target_node))
+                    && (!dependencies.contains(source) || !dependencies.contains(target))
                 {
                     return None;
                 }
 
                 Some(Edge {
-                    source: source_node.as_package_name().to_string(),
-                    target: target_node.as_package_name().to_string(),
-                    kind: edge.weight.into(),
+                    source: source.to_string(),
+                    target: target.to_string(),
+                    kind: kind.into(),
                 })
             })
             .dedup()

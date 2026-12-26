@@ -17,6 +17,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full", "time"] }
 tracing = { workspace = true }
 turborepo-api-client = { workspace = true }
+turborepo-log = { path = "../turborepo-log" }
 turborepo-vercel-api = { workspace = true }
 uuid = { workspace = true }
 

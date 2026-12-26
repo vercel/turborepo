@@ -1750,15 +1750,6 @@ fn parse_override_selector(selector: &str) -> crate::ChangedOverride {
     }
 }
 
-pub fn pnpm_global_change(
-    prev_contents: &[u8],
-    curr_contents: &[u8],
-) -> Result<bool, crate::Error> {
-    let prev_data = PnpmLockfile::from_bytes(prev_contents)?;
-    let curr_data = PnpmLockfile::from_bytes(curr_contents)?;
-    Ok(prev_data.global_fields() != curr_data.global_fields())
-}
-
 impl PnpmLockfile {
     pub(crate) fn diff_view(&self) -> crate::diff::LockfileView {
         use crate::diff::{
@@ -2854,8 +2845,10 @@ snapshots:
     fn test_pnpm_global_change_detects_leading_document_changes() {
         let prev_yaml = pnpm_v11_lockfile("11.0.0-rc.0");
         let curr_yaml = pnpm_v11_lockfile("11.0.0-rc.1");
+        let prev = PnpmLockfile::from_bytes(prev_yaml.as_bytes()).unwrap();
+        let curr = PnpmLockfile::from_bytes(curr_yaml.as_bytes()).unwrap();
 
-        assert!(pnpm_global_change(prev_yaml.as_bytes(), curr_yaml.as_bytes()).unwrap());
+        assert!(prev.global_change(&curr));
     }
 
     #[test]
@@ -2865,23 +2858,21 @@ snapshots:
         };
         let patches = "patchedDependencies:\n  is-odd@3.0.1: abcd\n\n";
 
+        let global_change = |prev: &str, curr: &str| {
+            let prev = PnpmLockfile::from_bytes(prev.as_bytes()).unwrap();
+            let curr = PnpmLockfile::from_bytes(curr.as_bytes()).unwrap();
+            prev.global_change(&curr)
+        };
         for version in ["7.0", "9.0"] {
             assert!(
-                !pnpm_global_change(
-                    lockfile(version, "").as_bytes(),
-                    lockfile(version, patches).as_bytes(),
-                )
-                .unwrap(),
+                !global_change(&lockfile(version, ""), &lockfile(version, patches)),
                 "{version}"
             );
         }
-        assert!(
-            pnpm_global_change(
-                lockfile("6.0", "").as_bytes(),
-                lockfile("6.0", patches).as_bytes(),
-            )
-            .unwrap()
-        );
+        assert!(global_change(
+            &lockfile("6.0", ""),
+            &lockfile("6.0", patches)
+        ));
     }
 
     #[test]
@@ -2935,13 +2926,14 @@ snapshots:
         };
         let overrides = "overrides:\n  a>is-odd: 3.0.1\n  is-even: 1.0.0\n\n";
 
+        let global_change = |prev: &str, curr: &str| {
+            let prev = PnpmLockfile::from_bytes(prev.as_bytes()).unwrap();
+            let curr = PnpmLockfile::from_bytes(curr.as_bytes()).unwrap();
+            prev.global_change(&curr)
+        };
         for version in ["5.4", "6.0", "7.0", "9.0"] {
             assert!(
-                !pnpm_global_change(
-                    lockfile(version, "").as_bytes(),
-                    lockfile(version, overrides).as_bytes(),
-                )
-                .unwrap(),
+                !global_change(&lockfile(version, ""), &lockfile(version, overrides)),
                 "{version}"
             );
         }

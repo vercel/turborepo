@@ -1,7 +1,7 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::SystemTime};
 
 use crate::{
-    LogEvent, TaskEvent,
+    LogEvent, RunEvent, TaskEvent,
     event::{Level, OutputChannel},
 };
 
@@ -44,6 +44,24 @@ pub trait LogSink: Send + Sync + 'static {
     /// ignore this.
     fn task_output(&self, _task: &str, _channel: OutputChannel, _bytes: &[u8]) {}
 
+    /// Process raw bytes from a task's child process with the time they were
+    /// emitted.
+    ///
+    /// Grouped output is buffered until task completion, so `emitted_at` keeps
+    /// the original write time across the flush. Sinks that timestamp output
+    /// should prefer this method over [`task_output`](Self::task_output).
+    ///
+    /// Default: delegate to [`task_output`](Self::task_output).
+    fn task_output_at(
+        &self,
+        task: &str,
+        channel: OutputChannel,
+        bytes: &[u8],
+        _emitted_at: SystemTime,
+    ) {
+        self.task_output(task, channel, bytes);
+    }
+
     /// Process one event in a task's lifecycle: its start, cache status,
     /// finish, and changes to the run's task list.
     ///
@@ -54,6 +72,12 @@ pub trait LogSink: Send + Sync + 'static {
     /// Default: no-op. Sinks that don't present task lifecycle can ignore
     /// this.
     fn task_event(&self, _event: &TaskEvent) {}
+
+    /// Process one typed run-domain event, such as a cache lookup or a task
+    /// starting or finishing.
+    ///
+    /// Default: no-op. Sinks that don't observe run events can ignore this.
+    fn run_event(&self, _event: &RunEvent) {}
 
     /// Take a task's stdin handle if this sink can deliver input to the task.
     ///
@@ -130,8 +154,22 @@ impl<T: LogSink> LogSink for Arc<T> {
         (**self).task_output(task, channel, bytes)
     }
 
+    fn task_output_at(
+        &self,
+        task: &str,
+        channel: OutputChannel,
+        bytes: &[u8],
+        emitted_at: SystemTime,
+    ) {
+        (**self).task_output_at(task, channel, bytes, emitted_at)
+    }
+
     fn task_event(&self, event: &TaskEvent) {
         (**self).task_event(event)
+    }
+
+    fn run_event(&self, event: &RunEvent) {
+        (**self).run_event(event)
     }
 
     fn offer_stdin(

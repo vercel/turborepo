@@ -22,7 +22,6 @@ use schemars::{
     schema::{InstanceType, ObjectValidation, Schema, SchemaObject},
 };
 use serde::Serialize;
-use ts_rs::TS;
 use turborepo_spanned::{Spanned, WithMetadata};
 
 use super::registries::{SetupRegistry, registry_package};
@@ -39,7 +38,7 @@ const MAX_EXECUTABLES: usize = 64; // The lock's per-artifact bound.
 
 /// The OS, architecture, and Linux C library that an artifact runs on.
 #[derive(
-    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserializable, JsonSchema, TS,
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserializable, JsonSchema,
 )]
 pub enum ArtifactPlatform {
     #[serde(rename = "macos-x64")]
@@ -61,7 +60,7 @@ pub enum ArtifactPlatform {
 }
 
 /// How an artifact is packaged. `binary` is a single executable file.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserializable, JsonSchema, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserializable, JsonSchema)]
 pub enum ArtifactFormat {
     #[default]
     #[serde(rename = "binary")]

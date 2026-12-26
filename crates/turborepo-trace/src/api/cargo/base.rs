@@ -9,10 +9,10 @@ use std::{
     process::Command,
 };
 
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{Change, GraphView, Patch};
 
 use super::{TestPlan, UnitGraph, cargo_relative};
-use crate::lockdiff::Git;
 
 /// Compare the features of each test's complete compilation graph, including
 /// build dependencies and third-party crates. The same source can appear in
@@ -59,7 +59,7 @@ impl UnitGraph {
 }
 
 impl TestPlan {
-    fn feature_changes(&self, root: &Path, git: &Git) -> Option<BTreeSet<String>> {
+    fn feature_changes(&self, root: &Path, git: &GitBase) -> Option<BTreeSet<String>> {
         let tmp = base_manifests(root, git)?;
         let dir = tmp.path().canonicalize().ok()?;
         let old = UnitGraph::load(root, &dir.join("Cargo.toml"), &self.probe_env).ok()?;
@@ -79,7 +79,7 @@ impl TestPlan {
     pub(crate) fn feature_inputs(
         &self,
         root: &Path,
-        git: Option<&Git>,
+        git: Option<&GitBase>,
         g: &impl GraphView,
         changes: &[Change],
         patch: &mut Patch,
@@ -105,7 +105,7 @@ impl TestPlan {
     }
 }
 
-fn base_manifests(root: &Path, git: &Git) -> Option<tempfile::TempDir> {
+fn base_manifests(root: &Path, git: &GitBase) -> Option<tempfile::TempDir> {
     let read = git.reader()?;
     let tree = Command::new("git")
         .current_dir(root)

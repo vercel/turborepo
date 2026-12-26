@@ -42,7 +42,7 @@ fn test_global_change_version_mismatch() {
 }
 
 #[test]
-fn test_bun_global_change_function() {
+fn test_bun_global_change_parses_contents() {
     let v0_contents = serde_json::to_string(&json!({
         "lockfileVersion": 0,
         "workspaces": {
@@ -65,10 +65,11 @@ fn test_bun_global_change_function() {
     }))
     .unwrap();
 
-    // Test the standalone function
-    assert!(bun_global_change(v0_contents.as_bytes(), v1_contents.as_bytes()).unwrap());
-    assert!(!bun_global_change(v0_contents.as_bytes(), v0_contents.as_bytes()).unwrap());
-    assert!(!bun_global_change(v1_contents.as_bytes(), v1_contents.as_bytes()).unwrap());
+    let v0 = BunLockfile::from_bytes(v0_contents.as_bytes()).unwrap();
+    let v1 = BunLockfile::from_bytes(v1_contents.as_bytes()).unwrap();
+    assert!(v0.global_change(&v1));
+    assert!(!v0.global_change(&v0));
+    assert!(!v1.global_change(&v1));
 }
 
 #[test]

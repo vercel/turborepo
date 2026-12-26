@@ -68,11 +68,10 @@ use std::{
 };
 
 use rayon::prelude::*;
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{Cause, Change, ChangeKind, Engine, GraphView, NodeId};
 use turborepo_trace_lang_js::resolve::governance::{Compare, Moved, Overlay, governing_fields};
 use turborepo_trace_store::Graph;
-
-use crate::lockdiff::Git;
 
 /// The graph the CLI's engine runs on (node ids are the store graph's).
 type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
@@ -159,7 +158,7 @@ pub fn effects(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],
-    base: Option<&Git>,
+    base: Option<&GitBase>,
     packages: &[ChangedPackage<'_>],
 ) -> Effects {
     let mut fx = Effects::default();
@@ -225,7 +224,7 @@ pub fn effects(
             .collect();
         git.preload(&modified);
     }
-    let reader = base.and_then(Git::reader);
+    let reader = base.and_then(GitBase::reader);
     turborepo_trace_core::timing::mark("affected: tsconfig base contents");
     // 1. Changes that cannot move a project.
     let mut moved: Vec<u32> = Vec::new();
@@ -269,7 +268,7 @@ pub fn effects(
         )
         // The links of the base among the changed paths lead where they led then.
         .with_links(
-            base.map(Git::links_at_base)
+            base.map(GitBase::links_at_base)
                 .unwrap_or_default()
                 .iter()
                 .map(|l| root.join(l)),

@@ -1,8 +1,12 @@
-use std::{collections::BTreeSet, fmt, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fmt,
+    sync::Arc,
+};
 
 use async_graphql::Object;
 use itertools::Itertools;
-use turborepo_repository::package_graph::{PackageName, PackageNode};
+use turborepo_repository::package_graph::PackageName;
 use turborepo_spanned::Spanned;
 
 use crate::{
@@ -53,30 +57,26 @@ impl Package {
         self.run.package_tags(&self.name)
     }
 
-    fn package_from_node(&self, node: &PackageNode) -> Option<Self> {
-        let name = match node {
-            PackageNode::Root => PackageName::Root,
-            PackageNode::Workspace(name) => name.clone(),
-        };
-        Self::new(self.run.clone(), name).ok()
+    fn is_queryable_name(&self, name: &PackageName) -> bool {
+        self.run
+            .workspace()
+            .pkg_dep_graph()
+            .package_view(name)
+            .is_some()
     }
 
-    fn is_queryable_node(&self, node: &PackageNode) -> bool {
-        self.package_from_node(node).is_some()
-    }
-
-    fn collect_nodes<'a>(&self, nodes: impl IntoIterator<Item = &'a PackageNode>) -> Array<Self> {
+    fn collect_nodes(&self, nodes: impl IntoIterator<Item = PackageName>) -> Array<Self> {
         nodes
             .into_iter()
-            .filter_map(|node| self.package_from_node(node))
+            .filter_map(|name| Self::new(self.run.clone(), name).ok())
             .sorted_by(|a, b| a.name.cmp(&b.name))
             .collect()
     }
 
-    fn count_nodes<'a>(&self, nodes: impl IntoIterator<Item = &'a PackageNode>) -> usize {
+    fn count_nodes(&self, nodes: impl IntoIterator<Item = PackageName>) -> usize {
         nodes
             .into_iter()
-            .filter(|node| self.is_queryable_node(node))
+            .filter(|name| self.is_queryable_name(name))
             .count()
     }
 
@@ -113,58 +113,84 @@ impl Package {
     }
 
     pub fn direct_dependents_count(&self) -> usize {
-        self.run
-            .workspace()
-            .pkg_dep_graph()
-            .immediate_ancestors(&PackageNode::Workspace(self.name.clone()))
-            .map_or(0, |packages| self.count_nodes(packages))
+        let graph = self.run.workspace().pkg_dep_graph();
+        let Ok(dependents) = graph
+            .relationships()
+            .ordering()
+            .direct_dependents(&self.name)
+        else {
+            return 0;
+        };
+        self.count_nodes(dependents.cloned())
     }
 
     pub fn direct_dependencies_count(&self) -> usize {
-        self.run
-            .workspace()
-            .pkg_dep_graph()
-            .immediate_dependencies(&PackageNode::Workspace(self.name.clone()))
-            .map_or(0, |packages| self.count_nodes(packages))
+        let graph = self.run.workspace().pkg_dep_graph();
+        let Ok(dependencies) = graph
+            .relationships()
+            .ordering()
+            .direct_dependencies(&self.name)
+        else {
+            return 0;
+        };
+        self.count_nodes(dependencies.cloned())
     }
 
     pub fn indirect_dependents_count(&self) -> usize {
-        let node: PackageNode = PackageNode::Workspace(self.name.clone());
         let graph = self.run.workspace().pkg_dep_graph();
-        let immediate = graph.immediate_ancestors(&node);
-        self.count_nodes(graph.ancestors(&node).into_iter().filter(|package| {
-            immediate
-                .as_ref()
-                .is_none_or(|nodes| !nodes.contains(*package))
-        }))
+        let Ok(all) = graph
+            .relationships()
+            .filtering()
+            .transitive_dependents(&self.name)
+        else {
+            return 0;
+        };
+        let direct: HashSet<_> = graph
+            .relationships()
+            .ordering()
+            .direct_dependents(&self.name)
+            .map(|dependents| dependents.cloned().collect())
+            .unwrap_or_default();
+        self.count_nodes(all.into_iter().filter(|name| !direct.contains(name)))
     }
 
     pub fn indirect_dependencies_count(&self) -> usize {
-        let node: PackageNode = PackageNode::Workspace(self.name.clone());
         let graph = self.run.workspace().pkg_dep_graph();
-        let immediate = graph.immediate_dependencies(&node);
-        self.count_nodes(graph.dependencies(&node).into_iter().filter(|package| {
-            immediate
-                .as_ref()
-                .is_none_or(|nodes| !nodes.contains(*package))
-        }))
+        let Ok(all) = graph
+            .relationships()
+            .filtering()
+            .transitive_dependencies(&self.name)
+        else {
+            return 0;
+        };
+        let direct: HashSet<_> = graph
+            .relationships()
+            .ordering()
+            .direct_dependencies(&self.name)
+            .map(|dependencies| dependencies.cloned().collect())
+            .unwrap_or_default();
+        self.count_nodes(all.into_iter().filter(|name| !direct.contains(name)))
     }
 
     pub fn all_dependents_count(&self) -> usize {
+        let graph = self.run.workspace().pkg_dep_graph();
         self.count_nodes(
-            self.run
-                .workspace()
-                .pkg_dep_graph()
-                .ancestors(&PackageNode::Workspace(self.name.clone())),
+            graph
+                .relationships()
+                .filtering()
+                .transitive_dependents(&self.name)
+                .unwrap_or_default(),
         )
     }
 
     pub fn all_dependencies_count(&self) -> usize {
+        let graph = self.run.workspace().pkg_dep_graph();
         self.count_nodes(
-            self.run
-                .workspace()
-                .pkg_dep_graph()
-                .dependencies(&PackageNode::Workspace(self.name.clone())),
+            graph
+                .relationships()
+                .filtering()
+                .transitive_dependencies(&self.name)
+                .unwrap_or_default(),
         )
     }
 }
@@ -196,77 +222,97 @@ impl Package {
 
     /// The upstream packages that have this package as a direct dependency
     async fn direct_dependents(&self) -> Result<Array<Package>, Error> {
-        let node: PackageNode = PackageNode::Workspace(self.name.clone());
-        Ok(self.collect_nodes(
-            self.run
-                .workspace()
-                .pkg_dep_graph()
-                .immediate_ancestors(&node)
-                .into_iter()
-                .flatten(),
-        ))
+        let graph = self.run.workspace().pkg_dep_graph();
+        let dependents = match graph
+            .relationships()
+            .ordering()
+            .direct_dependents(&self.name)
+        {
+            Ok(dependents) => self.collect_nodes(dependents.cloned()),
+            Err(_) => Array::from(Vec::new()),
+        };
+        Ok(dependents)
     }
 
     /// The downstream packages that directly depend on this package
     async fn direct_dependencies(&self) -> Result<Array<Package>, Error> {
-        let node: PackageNode = PackageNode::Workspace(self.name.clone());
-        Ok(self.collect_nodes(
-            self.run
-                .workspace()
-                .pkg_dep_graph()
-                .immediate_dependencies(&node)
-                .into_iter()
-                .flatten(),
-        ))
+        let graph = self.run.workspace().pkg_dep_graph();
+        let dependencies = match graph
+            .relationships()
+            .ordering()
+            .direct_dependencies(&self.name)
+        {
+            Ok(dependencies) => self.collect_nodes(dependencies.cloned()),
+            Err(_) => Array::from(Vec::new()),
+        };
+        Ok(dependencies)
     }
 
     async fn all_dependents(&self) -> Result<Array<Package>, Error> {
-        let node: PackageNode = PackageNode::Workspace(self.name.clone());
-        Ok(self.collect_nodes(self.run.workspace().pkg_dep_graph().ancestors(&node)))
+        let graph = self.run.workspace().pkg_dep_graph();
+        Ok(self.collect_nodes(
+            graph
+                .relationships()
+                .filtering()
+                .transitive_dependents(&self.name)
+                .unwrap_or_default(),
+        ))
     }
 
     async fn all_dependencies(&self) -> Result<Array<Package>, Error> {
-        let node: PackageNode = PackageNode::Workspace(self.name.clone());
-        Ok(self.collect_nodes(self.run.workspace().pkg_dep_graph().dependencies(&node)))
+        let graph = self.run.workspace().pkg_dep_graph();
+        Ok(self.collect_nodes(
+            graph
+                .relationships()
+                .filtering()
+                .transitive_dependencies(&self.name)
+                .unwrap_or_default(),
+        ))
     }
 
     /// The downstream packages that depend on this package, indirectly
     async fn indirect_dependents(&self) -> Result<Array<Package>, Error> {
-        let node: PackageNode = PackageNode::Workspace(self.name.clone());
-        let immediate_dependents = self
-            .run
-            .workspace()
-            .pkg_dep_graph()
-            .immediate_ancestors(&node)
-            .ok_or_else(|| Error::PackageNotFound(self.name.clone()))?;
+        let graph = self.run.workspace().pkg_dep_graph();
+        let immediate_dependents: HashSet<_> = graph
+            .relationships()
+            .ordering()
+            .direct_dependents(&self.name)
+            .map_err(|_| Error::PackageNotFound(self.name.clone()))?
+            .cloned()
+            .collect();
+        let dependents = graph
+            .relationships()
+            .filtering()
+            .transitive_dependents(&self.name)
+            .map_err(|_| Error::PackageNotFound(self.name.clone()))?;
 
         Ok(self.collect_nodes(
-            self.run
-                .workspace()
-                .pkg_dep_graph()
-                .ancestors(&node)
+            dependents
                 .into_iter()
-                .filter(|package| !immediate_dependents.contains(*package)),
+                .filter(|package| !immediate_dependents.contains(package)),
         ))
     }
 
     /// The upstream packages that this package depends on, indirectly
     async fn indirect_dependencies(&self) -> Result<Array<Package>, Error> {
-        let node: PackageNode = PackageNode::Workspace(self.name.clone());
-        let immediate_dependencies = self
-            .run
-            .workspace()
-            .pkg_dep_graph()
-            .immediate_dependencies(&node)
-            .ok_or_else(|| Error::PackageNotFound(self.name.clone()))?;
+        let graph = self.run.workspace().pkg_dep_graph();
+        let immediate_dependencies: HashSet<_> = graph
+            .relationships()
+            .ordering()
+            .direct_dependencies(&self.name)
+            .map_err(|_| Error::PackageNotFound(self.name.clone()))?
+            .cloned()
+            .collect();
+        let dependencies = graph
+            .relationships()
+            .filtering()
+            .transitive_dependencies(&self.name)
+            .map_err(|_| Error::PackageNotFound(self.name.clone()))?;
 
         Ok(self.collect_nodes(
-            self.run
-                .workspace()
-                .pkg_dep_graph()
-                .dependencies(&node)
+            dependencies
                 .into_iter()
-                .filter(|package| !immediate_dependencies.contains(*package)),
+                .filter(|package| !immediate_dependencies.contains(package)),
         ))
     }
 

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use turborepo_log::{Logger, StructuredLogSink, sinks::collector::CollectorSink};
 use turborepo_style::ColorConfig;
 use turborepo_tui::TuiSink;
+use turborepo_types::OutputPlan;
 use turborepo_ui::TerminalSink;
 
 /// Owns the shared sink handles and coordinates their lifecycle.
@@ -13,9 +14,10 @@ use turborepo_ui::TerminalSink;
 ///
 /// # Lifecycle
 ///
-/// 1. `LogSinks::new()` or `LogSinks::with_stdout_reserved()` fixes whether
-///    stdout is permanently reserved for machine-readable output (`--graph`,
-///    `--dry=json`).
+/// 1. `LogSinks::new()`, `LogSinks::with_stdout_reserved()`, or
+///    `LogSinks::with_output_plan()` fixes whether stdout is permanently
+///    reserved for machine-readable output (`--graph`, `--dry=json`) and
+///    whether the terminal presenter stamps timestamps.
 /// 2. Optionally call `with_structured_sink()` or `without_terminal()` (for
 ///    `--json` mode).
 /// 3. `init_logger()` registers sinks with the global `turborepo_log` logger.
@@ -42,6 +44,16 @@ impl LogSinks {
     /// or `--dry=json`) while still emitting warnings and errors to stderr.
     pub fn with_stdout_reserved(color_config: ColorConfig, stdout_reserved: bool) -> Self {
         Self::with_terminal(Arc::new(TerminalSink::stdio(color_config, stdout_reserved)))
+    }
+
+    /// Create sinks from one run's resolved output plan.
+    ///
+    /// The plan decides whether stdout is reserved and whether the terminal
+    /// presenter stamps rendered lines with timestamps.
+    pub fn with_output_plan(color_config: ColorConfig, output: &OutputPlan) -> Self {
+        let terminal = TerminalSink::stdio(color_config, output.stdout_reserved)
+            .with_timestamps(output.presenter.should_include_timestamps());
+        Self::with_terminal(Arc::new(terminal))
     }
 
     #[cfg(test)]

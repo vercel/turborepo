@@ -50,6 +50,7 @@ pub use http::UploadMap;
 pub use path_remap::ArchivePathRemap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+pub use turborepo_log::CacheSource;
 
 /// A cache failure, kept to the place it came from: the local store, the remote
 /// store, the archive format, the cache configuration, or the cache's own
@@ -69,12 +70,6 @@ pub enum CacheError {
     CacheShuttingDown,
     #[error("blocking cache archive task failed to complete: {0}")]
     BlockingTask(#[from] tokio::task::JoinError),
-}
-
-#[derive(Debug, Clone, PartialEq, Copy)]
-pub enum CacheSource {
-    Local,
-    Remote,
 }
 
 #[derive(Debug, Clone, PartialEq)]

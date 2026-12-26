@@ -32,7 +32,7 @@ impl RunFrontend {
         global_warning: Option<String>,
     ) -> Self {
         let output = input.opts.run_opts.output.clone();
-        let mut sinks = LogSinks::with_stdout_reserved(input.color_config, output.stdout_reserved);
+        let mut sinks = LogSinks::with_output_plan(input.color_config, &output);
 
         // Set up structured logging before initializing the global logger so
         // turbo messages during build() are also captured.

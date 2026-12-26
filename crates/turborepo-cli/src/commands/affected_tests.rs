@@ -2,89 +2,115 @@
 //! nightly unit graph supplies targets and compilation dependencies. Trace
 //! supplies file inputs. Without either, keep the original command.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
+    pin::Pin,
+};
 
 use turborepo_repository::{cargo::CargoTaskContract, package_graph::PackageName};
 use turborepo_run::affected_tests::{
     AffectedTests, AffectedTestsContext, InferredCommand, Narrowed,
 };
 use turborepo_task_id::TaskId;
-use turborepo_trace::{CargoSelection, CargoTests, Packages, Repo};
+use turborepo_trace::{CargoSelection, CargoTests, Changes, Packages, Repo, Session};
 
 pub(crate) struct CargoAffectedTests;
 
 impl AffectedTests for CargoAffectedTests {
-    fn narrow(
-        &self,
-        cx: &AffectedTestsContext<'_>,
-        tasks: &[InferredCommand<'_>],
-    ) -> HashMap<TaskId<'static>, Narrowed> {
-        let mut narrowed = HashMap::new();
-        let cargo: Vec<&InferredCommand<'_>> = tasks
-            .iter()
-            .filter(|task| is_cargo_workspace_test(&task.argv))
-            .collect();
-        if cargo.is_empty() {
-            return narrowed;
-        }
-
-        let packages = Packages::new(cx.package_graph);
-        let repo = Repo {
-            root: cx.repo_root,
-            cwd: cx.repo_root,
-            packages: &packages,
-            scm: cx.scm,
-            root_turbo_json: cx.root_turbo_json,
-            cache_dir: cx.cache_dir,
-        };
-        for task in cargo {
-            let Some(context) = cx
-                .package_graph
-                .package_task_context(&PackageName::from(task.id.package()))
-            else {
-                continue;
-            };
-            let Some(members) = context
-                .task_contract()
-                .contract::<CargoTaskContract>()
-                .and_then(CargoTaskContract::workspace_members)
-            else {
-                continue;
-            };
-            let selection = turborepo_rayon_compat::block_in_place(|| {
-                turborepo_trace::affected_cargo_packages(
-                    &repo,
-                    members,
-                    cx.scm_base.map(str::to_owned),
-                    cx.scm_head.map(str::to_owned),
-                    cx.probe_env,
-                )
-            });
-            let selected = match selection {
-                Ok(Some(selected)) => selected,
-                Ok(None) => continue,
-                Err(error) => {
-                    note(format!("affected tests: {error}; every test runs"));
-                    continue;
-                }
-            };
-            let crates = members.values().cloned().collect();
-            let result = narrow_cargo_test(&crates, &selected);
-            match &result {
-                Narrowed::Args(_) | Narrowed::Cargo { .. } => note(format!(
-                    "affected tests: {} runs the tests of {} of {} crates",
-                    task.id,
-                    selected.packages.len(),
-                    crates.len()
-                )),
-                Narrowed::Skip => note(format!(
-                    "affected tests: no test of {} is selected; it does not run",
-                    task.id
-                )),
+    fn narrow<'a>(
+        &'a self,
+        cx: &'a AffectedTestsContext<'a>,
+        tasks: &'a [InferredCommand<'a>],
+    ) -> Pin<Box<dyn Future<Output = HashMap<TaskId<'static>, Narrowed>> + Send + 'a>> {
+        Box::pin(async move {
+            let cargo: Vec<&InferredCommand<'_>> = tasks
+                .iter()
+                .filter(|task| is_cargo_workspace_test(&task.argv))
+                .collect();
+            if cargo.is_empty() {
+                return HashMap::new();
             }
-            narrowed.insert(task.id.clone(), result);
-        }
-        narrowed
+
+            let packages = Packages::new(cx.package_graph);
+            let repo = Repo {
+                root: cx.repo_root,
+                cwd: cx.repo_root,
+                packages: &packages,
+                scm: cx.scm,
+                root_turbo_json: cx.root_turbo_json,
+                cache_dir: cx.cache_dir,
+            };
+            let session = match cx.cache {
+                Some(cache) => Session::new(repo).with_cache(cache, cx.cache_opts),
+                None => Session::new(repo),
+            };
+            let changes = Changes::Scm {
+                base: cx.scm_base.map(str::to_owned),
+                head: cx.scm_head.map(str::to_owned),
+            };
+            session
+                .select_if(
+                    Some(&changes),
+                    |session| -> Result<_, turborepo_trace::Error> {
+                        let mut narrowed = HashMap::new();
+                        let mut selected_any = false;
+                        for task in cargo {
+                            let Some(context) = cx
+                                .package_graph
+                                .package_task_context(&PackageName::from(task.id.package()))
+                            else {
+                                continue;
+                            };
+                            let Some(members) = context
+                                .task_contract()
+                                .contract::<CargoTaskContract>()
+                                .and_then(CargoTaskContract::workspace_members)
+                            else {
+                                continue;
+                            };
+                            let selection = session.affected_cargo_packages(
+                                members,
+                                cx.scm_base.map(str::to_owned),
+                                cx.scm_head.map(str::to_owned),
+                                cx.probe_env,
+                            );
+                            let selected = match selection {
+                                Ok(Some(selected)) => {
+                                    selected_any = true;
+                                    selected
+                                }
+                                Ok(None) => continue,
+                                Err(error) => {
+                                    note(format!("affected tests: {error}; every test runs"));
+                                    continue;
+                                }
+                            };
+                            let crates = members.values().cloned().collect();
+                            let result = narrow_cargo_test(&crates, &selected);
+                            match &result {
+                                Narrowed::Args(_) | Narrowed::Cargo { .. } => note(format!(
+                                    "affected tests: {} runs the tests of {} of {} crates",
+                                    task.id,
+                                    selected.packages.len(),
+                                    crates.len()
+                                )),
+                                Narrowed::Skip => note(format!(
+                                    "affected tests: no test of {} is selected; it does not run",
+                                    task.id
+                                )),
+                            }
+                            narrowed.insert(task.id.clone(), result);
+                        }
+                        Ok((narrowed, selected_any))
+                    },
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    note(format!("affected tests: {error}; every test runs"));
+                    HashMap::new()
+                })
+        })
     }
 }
 

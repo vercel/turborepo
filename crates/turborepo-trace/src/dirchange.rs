@@ -28,7 +28,7 @@
 //!
 //! | The change | A directory above a path of it was there before when |
 //! |---|---|
-//! | `--since`, one base | the diff states a path below it as modified or deleted, or the base's tree has it ([`Git::dirs_at_base`]: one `git` process, and none for a change whose new files all lie in directories that have other changes or that no lookup asked for) |
+//! | `--since`, one base | the diff states a path below it as modified or deleted, or the base's tree has it ([`GitBase::dirs_at_base`]: one `git` process, and none for a change whose new files all lie in directories that have other changes or that no lookup asked for) |
 //! | `--since`, several merge bases | every base's tree has it. The diff is the union of the diffs against each base: "modified" says that some base has the path, and a directory that one base lacks was made since that base |
 //! | paths without a status (`--changed`, a plain line of `--changed-from`), with `--since` | the base's tree has it. The kind of such a path says whether it is there now ([`Origin::bare`]): a new source file is a node of the refreshed graph like an old one |
 //! | paths without a status, no base | something in it is no path of the change: the change is what was given, so the rest was there. A directory in which everything is a changed path may be new |
@@ -40,9 +40,8 @@ use std::{
     path::Path,
 };
 
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{Change, ChangeKind};
-
-use crate::lockdiff::Git;
 
 /// The directories above `path`, nearest first (`a/b/c.ts`: `a/b`, `a`).
 fn ancestors(path: &str) -> impl Iterator<Item = &str> {
@@ -81,7 +80,7 @@ impl Origin<'_> {
 pub(crate) fn dirs(
     root: &Path,
     changes: &[Change],
-    git: Option<&Git>,
+    git: Option<&GitBase>,
     origin: &Origin<'_>,
     asked: &dyn Fn(&str) -> bool,
 ) -> Vec<Change> {

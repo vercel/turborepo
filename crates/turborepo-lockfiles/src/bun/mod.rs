@@ -107,7 +107,6 @@
 mod data;
 mod de;
 mod emit;
-mod global_change;
 mod id;
 mod index;
 mod lockfile;
@@ -120,7 +119,6 @@ mod test;
 mod types;
 
 pub use data::{BunLockfile, Error};
-pub use global_change::bun_global_change;
 use id::PossibleKeyIter;
 use index::PackageIndex;
 pub use types::{PackageIdent, PackageKey, VersionSpec};

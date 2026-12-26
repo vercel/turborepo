@@ -3,9 +3,7 @@
 //! Converts the internal PackageGraph (petgraph-based) to our
 //! serializable PackageGraphData format for sending over WebSocket.
 
-use turborepo_repository::package_graph::{
-    PackageGraph, PackageName, PackageNode as RepoPackageNode,
-};
+use turborepo_repository::package_graph::{PackageGraph, PackageName};
 
 use crate::types::{GraphEdge, PackageGraphData, PackageNode};
 
@@ -40,25 +38,15 @@ pub fn package_graph_to_data(pkg_graph: &PackageGraph) -> PackageGraphData {
             is_root,
         });
 
-        // Get dependencies for this package and create edges
-        // Note: All packages (including root) are stored as Workspace nodes in the
-        // graph. PackageNode::Root is a separate synthetic node that all
-        // workspace packages depend on.
-        let pkg_node = RepoPackageNode::Workspace(name);
-
-        if let Some(deps) = pkg_graph.immediate_dependencies(&pkg_node) {
-            for dep in deps {
-                // Skip the synthetic Root node - it's not a real package, just a graph anchor
-                if matches!(dep, RepoPackageNode::Root) {
-                    continue;
-                }
-
-                let dep_id = match dep {
-                    RepoPackageNode::Root => unreachable!("filtered above"),
-                    RepoPackageNode::Workspace(dep_name) => match dep_name {
-                        PackageName::Root => ROOT_PACKAGE_ID.to_string(),
-                        PackageName::Other(n) => n.clone(),
-                    },
+        if let Ok(dependencies) = pkg_graph
+            .relationships()
+            .ordering()
+            .direct_dependencies(&name)
+        {
+            for dependency in dependencies.cloned() {
+                let dep_id = match dependency {
+                    PackageName::Root => ROOT_PACKAGE_ID.to_string(),
+                    PackageName::Other(n) => n,
                 };
                 edges.push(GraphEdge {
                     source: id.clone(),

@@ -90,15 +90,14 @@ for (const total of [2, 3]) {
   });
 }
 
-test("CI pauses experimental trace suites before partitioning, not query or boundaries", () => {
-  const crates = [...CRATES, "turbo-trace"];
-  const all = cargoShardArgs({ crates });
+test("CI pauses experimental trace suites before partitioning", () => {
+  const all = cargoShardArgs({ crates: CRATES });
   assert.equal(
     all,
-    `-p turbo -p turbo-trace -p turbopath -p turborepo-cache -p wax ${CLI_FILTER}`
+    `-p turbo -p turbopath -p turborepo-cache -p wax ${CLI_FILTER}`
   );
   const shards = [1, 2, 3].map((shard) =>
-    cargoShardArgs({ crates, shard, total: 3 })
+    cargoShardArgs({ crates: CRATES, shard, total: 3 })
   );
   assert.equal(shards[0], `-p turbo ${CLI_FILTER}`);
   assert.deepEqual(
@@ -111,7 +110,7 @@ test("CI pauses experimental trace suites before partitioning, not query or boun
           .map((name) => name.trim())
       )
       .sort(),
-    ["turbo-trace", "turbopath", "turborepo-cache", "wax"]
+    ["turbopath", "turborepo-cache", "wax"]
   );
   assert.equal(
     cargoShardArgs({ crates: ["turborepo-trace", "turborepo-trace-lang-js"] }),

@@ -705,16 +705,11 @@ impl ResolvedConfig {
     }
 
     pub fn ui(&self) -> UIMode {
-        // If we aren't hooked up to a TTY, then do not use TUI
-        if !turborepo_stdio::stdout().is_terminal() {
-            return UIMode::Stream;
-        }
-
-        self.log_order()
-            .compatible_with_tui()
-            .then(|| self.configured_ui())
-            .flatten()
-            .unwrap_or(UIMode::Stream)
+        resolve_ui(
+            self.configured_ui(),
+            self.log_order(),
+            turborepo_stdio::stdout().is_terminal(),
+        )
     }
 
     pub fn scm_base(&self) -> Option<&str> {
@@ -1205,19 +1200,32 @@ pub fn resolve_turbo_config_path(
     })
 }
 
+/// Choose this run's presenter.
+///
+/// The terminal UI needs a terminal and an automatic log order. The stream
+/// modes are explicit choices and stay as configured, including when stdout
+/// is redirected or logs are grouped.
+fn resolve_ui(configured: Option<UIMode>, log_order: LogOrder, is_terminal: bool) -> UIMode {
+    match configured {
+        Some(mode @ (UIMode::Stream | UIMode::StreamWithTimestamps)) => mode,
+        Some(UIMode::Tui) if is_terminal && log_order.compatible_with_tui() => UIMode::Tui,
+        _ => UIMode::Stream,
+    }
+}
+
 #[cfg(test)]
 mod test {
     use std::{collections::HashMap, ffi::OsString, time::Duration};
 
     use tempfile::TempDir;
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-    use turborepo_types::{ConfigurationSource, LogOrder};
+    use turborepo_types::{ConfigurationSource, LogOrder, UIMode};
 
     use crate::{
         CONFIG_FILE, CONFIG_FILE_JSONC, ConfigLayer, DEFAULT_API_URL, DEFAULT_LOGIN_URL,
         DEFAULT_TIMEOUT, ExperimentalObservabilityOptions, ExperimentalOtelMetricsOptions,
         ExperimentalOtelOptions, ExperimentalOtelProtocol, Merge, ResolvedConfig,
-        TurborepoConfigBuilder,
+        TurborepoConfigBuilder, resolve_ui,
     };
 
     #[test]
@@ -2411,6 +2419,39 @@ mod test {
         cache_max_size: Option<&str>,
     ) -> ResolvedConfig {
         configured_layer(concurrency, cache_max_age, cache_max_size).into()
+    }
+
+    #[test]
+    fn stream_with_timestamps_survives_noninteractive_and_grouped_runs() {
+        assert_eq!(
+            resolve_ui(Some(UIMode::StreamWithTimestamps), LogOrder::Auto, false),
+            UIMode::StreamWithTimestamps,
+            "redirected output keeps the requested stream mode"
+        );
+        assert_eq!(
+            resolve_ui(Some(UIMode::StreamWithTimestamps), LogOrder::Grouped, true),
+            UIMode::StreamWithTimestamps,
+            "grouped log order does not drop timestamps"
+        );
+        assert_eq!(
+            resolve_ui(Some(UIMode::Tui), LogOrder::Auto, false),
+            UIMode::Stream,
+            "the terminal UI needs a terminal"
+        );
+        assert_eq!(
+            resolve_ui(Some(UIMode::Tui), LogOrder::Grouped, true),
+            UIMode::Stream,
+            "an explicit log order disables the terminal UI"
+        );
+        assert_eq!(
+            resolve_ui(Some(UIMode::Tui), LogOrder::Auto, true),
+            UIMode::Tui
+        );
+        assert_eq!(
+            resolve_ui(Some(UIMode::Stream), LogOrder::Grouped, false),
+            UIMode::Stream
+        );
+        assert_eq!(resolve_ui(None, LogOrder::Auto, true), UIMode::Stream);
     }
 
     #[test]

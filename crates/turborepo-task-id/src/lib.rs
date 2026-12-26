@@ -21,7 +21,6 @@ use std::{
 
 use schemars::{JsonSchema, r#gen::SchemaGenerator, schema::Schema};
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 mod package_name;
 
@@ -55,36 +54,6 @@ impl JsonSchema for TaskName<'static> {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         // TaskName is serialized as a string via `into = "String"`
         String::json_schema(generator)
-    }
-}
-
-/// `TaskName` is represented as a `string` in TypeScript.
-impl TS for TaskName<'static> {
-    type WithoutGenerics = Self;
-    type OptionInnerType = Self;
-
-    fn name() -> String {
-        "string".to_string()
-    }
-
-    fn inline() -> String {
-        "string".to_string()
-    }
-
-    fn inline_flattened() -> String {
-        "string".to_string()
-    }
-
-    fn decl() -> String {
-        String::new()
-    }
-
-    fn decl_concrete() -> String {
-        String::new()
-    }
-
-    fn dependencies() -> Vec<ts_rs::Dependency> {
-        vec![]
     }
 }
 

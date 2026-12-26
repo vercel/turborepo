@@ -111,6 +111,7 @@ use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
 use thiserror::Error;
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
 use tracing::debug;
+use turborepo_log::CacheOutcome;
 
 const DURATION_HISTOGRAM_BOUNDARIES_MS: &[f64] = &[
     100.0,
@@ -254,25 +255,9 @@ pub struct TaskMetricsPayload {
     pub external_inputs_hash: String,
     pub command: String,
     pub duration_ms: Option<f64>,
-    pub cache_status: TaskCacheStatus,
+    pub cache_status: CacheOutcome,
     pub cache_source: Option<String>,
     pub exit_code: Option<i32>,
-}
-
-/// Cache status for a task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TaskCacheStatus {
-    Hit,
-    Miss,
-}
-
-impl TaskCacheStatus {
-    fn as_str(&self) -> &'static str {
-        match self {
-            TaskCacheStatus::Hit => "hit",
-            TaskCacheStatus::Miss => "miss",
-        }
-    }
 }
 
 /// Errors that can occur while configuring or using the exporter.
@@ -460,10 +445,11 @@ impl Instruments {
                     task.external_inputs_hash.clone(),
                 ));
             }
-            attrs.push(KeyValue::new(
-                "turbo.task.cache_status",
-                task.cache_status.as_str(),
-            ));
+            let cache_status = match task.cache_status {
+                CacheOutcome::Hit => "hit",
+                CacheOutcome::Miss => "miss",
+            };
+            attrs.push(KeyValue::new("turbo.task.cache_status", cache_status));
             if let Some(source) = &task.cache_source {
                 attrs.push(KeyValue::new("turbo.task.cache_source", source.clone()));
             }
