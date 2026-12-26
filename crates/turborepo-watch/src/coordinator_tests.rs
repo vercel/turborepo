@@ -186,6 +186,7 @@ fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
             version: "test",
             managed_environment: None,
             root_config: None,
+            credential_provider: None,
         },
         Box::new(counted_none(dispatches.clone())),
         false,

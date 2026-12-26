@@ -5,8 +5,8 @@ use std::{sync::Arc, time::Duration};
 
 use tracing::Instrument;
 use turborepo_analytics::{AnalyticsHandle, AnalyticsSink, start_analytics};
-use turborepo_api_client::{APIAuth, APIClient, CacheClient, SharedHttpClient};
-use turborepo_cache::AsyncCache;
+use turborepo_api_client::{APIAuth, APIClient, CacheClient, CredentialProvider, SharedHttpClient};
+use turborepo_cache::{AsyncCache, RemoteCache};
 use turborepo_log::{Logger, RunEventSender, SinkRegistration};
 use turborepo_run_cache::{OutputWatcher, RunCache};
 use turborepo_run_context::Workspace;
@@ -288,11 +288,19 @@ impl CacheHandle {
         workspace: &Workspace,
         opts: &Opts,
         api_auth: Option<APIAuth>,
+        credential_provider: Arc<dyn CredentialProvider>,
         http_client: &SharedHttpClient,
     ) -> Result<Self, Error> {
         let api_client =
             resolve_api_client(opts, &api_auth, http_client, workspace.version, false).await?;
-        open_cache_with_client(workspace, opts, api_client, api_auth, None)
+        open_cache_with_client(
+            workspace,
+            opts,
+            api_client,
+            api_auth,
+            credential_provider,
+            None,
+        )
     }
 
     /// The cache underneath, for artifacts that are not task outputs.
@@ -321,6 +329,7 @@ fn open_cache_with_client(
     opts: &Opts,
     api_client: Option<APIClient>,
     api_auth: Option<APIAuth>,
+    credential_provider: Arc<dyn CredentialProvider>,
     run_events: Option<RunEventSender>,
 ) -> Result<CacheHandle, Error> {
     let (read_only_tx, read_only_rx) = tokio::sync::oneshot::channel();
@@ -340,15 +349,14 @@ fn open_cache_with_client(
         None
     };
 
+    let remote = api_client.zip(api_auth).map(|(client, auth)| RemoteCache {
+        client,
+        auth,
+        credential_provider,
+    });
     let async_cache = {
         let _span = tracing::info_span!("async_cache_new").entered();
-        AsyncCache::new(
-            &opts.cache_opts,
-            &workspace.repo_root,
-            api_client,
-            api_auth,
-            run_events,
-        )?
+        AsyncCache::new(&opts.cache_opts, &workspace.repo_root, remote, run_events)?
     };
     // Apply a read-only status whenever the preflight resolves, without
     // delaying the run on it. Uploads that start afterwards are skipped.
@@ -375,6 +383,7 @@ pub(crate) struct RunSessionInput<'a> {
     pub run_telemetry: &'a GenericEventBuilder,
     pub opts: &'a Opts,
     pub api_auth: Option<APIAuth>,
+    pub credential_provider: Arc<dyn CredentialProvider>,
     pub http_client: &'a SharedHttpClient,
     pub scm: &'a SCM,
     pub repo_index: &'a PendingRepoIndex,
@@ -406,6 +415,7 @@ impl RunSession {
             run_telemetry,
             opts,
             api_auth,
+            credential_provider,
             http_client,
             scm,
             repo_index,
@@ -437,6 +447,7 @@ impl RunSession {
             opts,
             api_client,
             api_auth.clone(),
+            credential_provider,
             Some(run_events.clone()),
         )?;
         let scm_state = cache.scm_state().clone();

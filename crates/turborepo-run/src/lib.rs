@@ -34,6 +34,7 @@ use std::{
 use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, instrument};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_api_client::CredentialProvider;
 
 #[derive(Clone)]
 pub struct RunBuilderInput {
@@ -46,6 +47,9 @@ pub struct RunBuilderInput {
     /// The parsed root `turbo.json` carried down from configuration resolution
     /// so the task loader reuses it instead of re-reading the file.
     pub root_config: Option<turborepo_turbo_json::RootConfig>,
+    /// Supplies replacement credentials when the remote cache rejects the
+    /// current token. Absent for runs that use static credentials only.
+    pub credential_provider: Option<Arc<dyn CredentialProvider>>,
 }
 
 use turborepo_ci::Vendor;
