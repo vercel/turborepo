@@ -1,8 +1,28 @@
 use turborepo_style::{BOLD, BOLD_GREEN, BOLD_RED, color};
-use turborepo_telemetry::{config::TelemetryConfig, events::command::CommandEventBuilder};
+use turborepo_telemetry::{
+    config::TelemetryConfig,
+    events::{EventBuilder, command::CommandEventBuilder},
+};
 
 use super::ConfigCtx;
-use crate::cli::TelemetryCommand;
+use crate::cli::{CliCommand, Error as CliError, TelemetryCommand};
+
+/// Enables, disables, or reports anonymous telemetry.
+pub(crate) struct Telemetry {
+    pub command: Option<TelemetryCommand>,
+}
+
+impl CliCommand for Telemetry {
+    type Context = ConfigCtx;
+    const NAME: &'static str = "telemetry";
+
+    async fn run(self, base: ConfigCtx, event: CommandEventBuilder) -> Result<i32, CliError> {
+        event.track_ui_mode(base.ui_mode());
+        let child_event = event.child();
+        configure(&self.command, &base, child_event);
+        Ok(0)
+    }
+}
 
 fn log_status(config: TelemetryConfig, base: &ConfigCtx) {
     let status = config.is_enabled();
@@ -38,11 +58,7 @@ fn log_error(message: &str, error: &str, base: &ConfigCtx) {
     );
 }
 
-pub fn configure(
-    command: &Option<TelemetryCommand>,
-    base: &ConfigCtx,
-    telemetry: CommandEventBuilder,
-) {
+fn configure(command: &Option<TelemetryCommand>, base: &ConfigCtx, telemetry: CommandEventBuilder) {
     let config = TelemetryConfig::with_default_config_path();
     let mut config = match config {
         Ok(config) => config,
