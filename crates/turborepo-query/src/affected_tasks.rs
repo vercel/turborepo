@@ -1991,6 +1991,38 @@ mod tests {
         > {
             Box::pin(async { unreachable!("recording fake never starts a network server") })
         }
+
+        fn affected_packages(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _request: turborepo_query_api::AffectedQueryRequest,
+        ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn affected_tasks(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _request: turborepo_query_api::AffectedQueryRequest,
+        ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn list_packages(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+        ) -> Result<Vec<turborepo_query_api::QueryPackage>, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn package_details(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _packages: Vec<String>,
+        ) -> Result<Vec<turborepo_query_api::QueryPackageDetail>, turborepo_query_api::Error>
+        {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
     }
 
     #[tokio::test]

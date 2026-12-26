@@ -1,11 +1,10 @@
 //! A command for outputting info about packages and tasks in a turborepo.
 //!
 //! Both `turbo ls` and `turbo query ls` are backed by this module. Data
-//! retrieval is done through the query server (GraphQL execution), keeping
-//! the ls command in sync with `turbo query` semantics.
+//! retrieval goes through the query server's typed package functions, which
+//! share the resolvers `turbo query` exposes.
 
 use std::{
-    fmt::Write as _,
     io::{self, Write},
     sync::Arc,
 };
@@ -13,8 +12,7 @@ use std::{
 use miette::Diagnostic;
 use serde::Serialize;
 use thiserror::Error;
-use turborepo_query::affected_query::escape_graphql_string;
-use turborepo_query_api::{QueryRun, QueryServer};
+use turborepo_query_api::{QueryPackageDetail, QueryRun, QueryServer};
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_run::builder::RunBuilder;
 use turborepo_style::{BOLD, BOLD_GREEN, ColorConfig, GREY, color, cwrite, cwriteln};
@@ -31,26 +29,6 @@ pub enum Error {
     PackageNotFound { package: String },
     #[error("Query returned errors")]
     QueryError,
-}
-
-// GraphQL query: list all packages with name and path
-const PACKAGES_QUERY: &str = "{ packages { items { name path } length } }";
-
-const PACKAGE_DETAIL_FIELDS: &str = "name path tasks { items { name command } length } \
-                                     allDependencies { items { name } length } allDependents { \
-                                     items { name } length }";
-
-fn package_details_query(packages: &[String]) -> String {
-    let mut query = String::from("{");
-    for (index, package) in packages.iter().enumerate() {
-        let escaped = escape_graphql_string(package);
-        let _ = write!(
-            query,
-            r#" package{index}: package(name: "{escaped}") {{ {PACKAGE_DETAIL_FIELDS} }}"#
-        );
-    }
-    query.push_str(" }");
-    query
 }
 
 /// Map a user argument to graph identities. A bare name expands to every
@@ -182,7 +160,7 @@ pub(crate) async fn run(
     let run: Arc<dyn QueryRun> = Arc::new(run);
 
     if packages.is_empty() {
-        let repo = query_packages(run, query_server, &filtered_pkgs, &package_manager_name).await?;
+        let repo = query_packages(run, query_server, &filtered_pkgs, &package_manager_name)?;
         print_repo_details(
             &mut turborepo_stdio::stdout().lock(),
             &repo,
@@ -192,8 +170,7 @@ pub(crate) async fn run(
     } else {
         match output {
             Some(OutputFormat::Json) => {
-                let details_list =
-                    query_package_details(run.clone(), query_server, &packages).await?;
+                let details_list = query_package_details(run.clone(), query_server, &packages)?;
                 let list = PackageDetailsList {
                     packages: details_list,
                 };
@@ -219,8 +196,7 @@ pub(crate) async fn run(
                     .unwrap_or(packages.len());
                 if valid_count > 0 {
                     let details =
-                        query_package_details(run.clone(), query_server, &packages[..valid_count])
-                            .await?;
+                        query_package_details(run.clone(), query_server, &packages[..valid_count])?;
                     print_package_details(
                         &mut turborepo_stdio::stdout().lock(),
                         &details,
@@ -240,40 +216,30 @@ pub(crate) async fn run(
     Ok(())
 }
 
-async fn query_packages(
+fn query_packages(
     run: Arc<dyn QueryRun>,
     query_server: &dyn QueryServer,
     filtered_pkgs: &std::collections::HashSet<PackageName>,
     package_manager_name: &str,
 ) -> Result<RepositoryDetailsDisplay, cli::Error> {
-    let result = query_server
-        .execute_query(run, PACKAGES_QUERY, None)
-        .await?;
+    let packages = query_server
+        .list_packages(run)
+        .map_err(|_| Error::QueryError)?;
 
-    if !result.errors.is_empty() {
-        return Err(Error::QueryError.into());
-    }
-
-    let value: serde_json::Value = serde_json::from_str(&result.result_json)?;
-    let items = value
-        .pointer("/data/packages/items")
-        .and_then(|v| v.as_array())
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-
-    let mut packages: Vec<PackageDetailDisplay> = items
-        .iter()
-        .filter_map(|item| {
-            let name = item.get("name")?.as_str()?.to_string();
-            let path = item.get("path")?.as_str()?.to_string();
-            let package_name = PackageName::from(name.as_str());
+    let mut packages: Vec<PackageDetailDisplay> = packages
+        .into_iter()
+        .filter_map(|package| {
+            let package_name = PackageName::from(package.name.as_str());
             if package_name == PackageName::Root {
                 return None;
             }
             if !filtered_pkgs.contains(&package_name) {
                 return None;
             }
-            Some(PackageDetailDisplay { name, path })
+            Some(PackageDetailDisplay {
+                name: package.name,
+                path: package.path,
+            })
         })
         .collect();
     packages.sort_by(|a, b| a.name.cmp(&b.name));
@@ -287,7 +253,7 @@ async fn query_packages(
     })
 }
 
-async fn query_package_details(
+fn query_package_details(
     run: Arc<dyn QueryRun>,
     query_server: &dyn QueryServer,
     packages: &[String],
@@ -306,100 +272,52 @@ async fn query_package_details(
         }
     }
 
-    let query = package_details_query(packages);
-    let result = query_server.execute_query(run, &query, None).await?;
-    if !result.errors.is_empty() {
-        return Err(Error::QueryError.into());
-    }
+    let details = query_server
+        .package_details(run, packages.to_vec())
+        .map_err(|_| Error::QueryError)?;
 
-    let value: serde_json::Value = serde_json::from_str(&result.result_json)?;
     packages
         .iter()
         .enumerate()
         .map(|(index, package)| {
-            let pointer = format!("/data/package{index}");
-            let pkg = value
-                .pointer(&pointer)
-                .ok_or_else(|| Error::PackageNotFound {
-                    package: package.clone(),
-                })?;
-            parse_package_detail(pkg, package)
+            let detail = details.get(index).ok_or_else(|| Error::PackageNotFound {
+                package: package.clone(),
+            })?;
+            Ok(parse_package_detail(detail))
         })
         .collect()
 }
 
-fn parse_package_detail(
-    pkg: &serde_json::Value,
-    package: &str,
-) -> Result<PackageDetailsDisplay, cli::Error> {
-    let name = pkg
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or(package)
-        .to_string();
-    let path = pkg
-        .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
+fn parse_package_detail(detail: &QueryPackageDetail) -> PackageDetailsDisplay {
+    let name = detail.name.clone();
+    let path = detail.path.clone();
 
-    let tasks: Vec<PackageTask> = pkg
-        .pointer("/tasks/items")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| {
-                    let name = t.get("name")?.as_str()?.to_string();
-                    let command = t
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    Some(PackageTask { name, command })
-                })
-                .collect()
+    let tasks: Vec<PackageTask> = detail
+        .tasks
+        .iter()
+        .map(|task| PackageTask {
+            name: task.name.clone(),
+            command: task.command.clone().unwrap_or_default(),
         })
-        .unwrap_or_default();
+        .collect();
 
-    let dependencies: Vec<String> = pkg
-        .pointer("/allDependencies/items")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            let mut deps: Vec<String> = arr
-                .iter()
-                .filter_map(|d| {
-                    let dep_name = d.get("name")?.as_str()?;
-                    if dep_name == "//" || dep_name == name {
-                        return None;
-                    }
-                    Some(dep_name.to_string())
-                })
-                .collect();
-            deps.sort();
-            deps
-        })
-        .unwrap_or_default();
+    let mut dependencies: Vec<String> = detail
+        .all_dependencies
+        .iter()
+        .filter(|dep_name| dep_name.as_str() != "//" && dep_name.as_str() != name)
+        .cloned()
+        .collect();
+    dependencies.sort();
 
-    let dependents: Vec<String> = pkg
-        .pointer("/allDependents/items")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            let mut deps: Vec<String> = arr
-                .iter()
-                .filter_map(|d| {
-                    let dep_name = d.get("name")?.as_str()?;
-                    if dep_name == "//" || dep_name == name {
-                        return None;
-                    }
-                    Some(dep_name.to_string())
-                })
-                .collect();
-            deps.sort();
-            deps
-        })
-        .unwrap_or_default();
+    let mut dependents: Vec<String> = detail
+        .all_dependents
+        .iter()
+        .filter(|dep_name| dep_name.as_str() != "//" && dep_name.as_str() != name)
+        .cloned()
+        .collect();
+    dependents.sort();
 
-    Ok(PackageDetailsDisplay {
+    PackageDetailsDisplay {
         name,
         path,
         tasks: ItemsWithCount {
@@ -408,7 +326,7 @@ fn parse_package_detail(
         },
         dependencies,
         dependents,
-    })
+    }
 }
 
 fn print_repo_details(

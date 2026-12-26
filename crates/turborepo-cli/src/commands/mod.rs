@@ -13,6 +13,7 @@ use crate::{
     env::Env,
 };
 
+pub(crate) mod affected_query;
 pub(crate) mod affected_tests;
 pub(crate) mod bin;
 pub(crate) mod boundaries;
