@@ -5,14 +5,6 @@
 //! declared once. Rows are in detection order; the first whose rule matches is
 //! the inferred vendor.
 
-<<<<<<< HEAD
-use crate::vendor_behavior::VendorBehavior;
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct VendorEnvs {
-    pub(crate) any: Vec<&'static str>,
-    pub(crate) all: Vec<&'static str>,
-=======
 /// How a vendor's environment is recognized.
 #[derive(Clone, Copy)]
 enum EnvMatch {
@@ -22,7 +14,6 @@ enum EnvMatch {
     All(&'static [&'static str]),
     /// This variable equals this value.
     Equals(&'static str, &'static str),
->>>>>>> origin/main
 }
 
 const fn any(vars: &'static [&'static str]) -> EnvMatch {
