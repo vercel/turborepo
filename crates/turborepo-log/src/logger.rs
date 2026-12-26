@@ -1,6 +1,7 @@
 use std::{
     fmt,
     sync::{Arc, OnceLock},
+    time::SystemTime,
 };
 
 use crate::{
@@ -60,8 +61,19 @@ impl Logger {
 
     /// Dispatch raw task output bytes to all registered sinks.
     pub fn task_output(&self, task: &str, channel: OutputChannel, bytes: &[u8]) {
+        self.task_output_at(task, channel, bytes, SystemTime::now());
+    }
+
+    /// Dispatch raw task output bytes with the time they were emitted.
+    pub fn task_output_at(
+        &self,
+        task: &str,
+        channel: OutputChannel,
+        bytes: &[u8],
+        emitted_at: SystemTime,
+    ) {
         for sink in &self.sinks {
-            sink.task_output(task, channel, bytes);
+            sink.task_output_at(task, channel, bytes, emitted_at);
         }
     }
 

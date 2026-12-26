@@ -123,6 +123,61 @@ fn timestamps_mode_prefixes_noninteractive_stream_output() {
     );
 }
 
+fn clock_millis(line: &str) -> u64 {
+    let clock = line.split_once("] ").unwrap().0.trim_start_matches('[');
+    let (hours, rest) = clock.split_once(':').unwrap();
+    let (minutes, rest) = rest.split_once(':').unwrap();
+    let (seconds, millis) = rest.split_once('.').unwrap();
+    let field = |value: &str| value.parse::<u64>().unwrap();
+    field(hours) * 3_600_000 + field(minutes) * 60_000 + field(seconds) * 1_000 + field(millis)
+}
+
+#[test]
+fn timestamps_mode_grouped_output_keeps_emission_times() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup::setup_integration_test(dir, "run_logging", "npm@10.5.0", false).unwrap();
+    let build = "node -e \"console.log('first'); setTimeout(() => console.log('second'), 200)\"";
+    std::fs::write(
+        dir.join("app-a/package.json"),
+        serde_json::json!({ "name": "app-a", "scripts": { "build": build } }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("turbo.json"), r#"{ "tasks": { "build": {} } }"#).unwrap();
+    git(dir, &["add", "."]);
+    git_commit_staged_if_changed(dir, "add grouped timestamp task");
+
+    let output = run_turbo(
+        dir,
+        &[
+            "run",
+            "build",
+            "--force",
+            "--filter=app-a",
+            "--log-order=grouped",
+            "--ui=stream-with-experimental-timestamps",
+        ],
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let first = stdout
+        .lines()
+        .find(|line| strip_timestamp_prefix(line) == Some("app-a:build: first"))
+        .unwrap_or_else(|| panic!("missing first line in {stdout}"));
+    let second = stdout
+        .lines()
+        .find(|line| strip_timestamp_prefix(line) == Some("app-a:build: second"))
+        .unwrap_or_else(|| panic!("missing second line in {stdout}"));
+    let gap = clock_millis(second)
+        .wrapping_sub(clock_millis(first))
+        .wrapping_rem(86_400_000);
+    assert!(
+        gap >= 100,
+        "grouped lines should keep their emission gap, got {gap}ms in {stdout}"
+    );
+}
+
 #[test]
 fn timestamps_mode_keeps_existing_turbo_json_spelling() {
     let tempdir = tempfile::tempdir().unwrap();

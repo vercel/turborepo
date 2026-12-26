@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     io::Write,
     sync::{Arc, Mutex, MutexGuard},
+    time::SystemTime,
 };
 
 use turborepo_log::{Level, LogEvent, LogSink, OutputChannel, Source};
@@ -261,7 +262,7 @@ pub struct TerminalSink {
     stdout_reserved: bool,
     ci_annotations: bool,
     timestamps: bool,
-    clock: fn() -> String,
+    clock: fn(SystemTime) -> String,
     color_selector: ColorSelector,
     tasks: Mutex<HashMap<String, TaskRenderState>>,
     screen: Mutex<ScreenOwner>,
@@ -269,8 +270,10 @@ pub struct TerminalSink {
     stderr: LockedWriter,
 }
 
-fn local_timestamp() -> String {
-    chrono::Local::now().format("%H:%M:%S%.3f").to_string()
+fn local_timestamp(time: SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(time)
+        .format("%H:%M:%S%.3f")
+        .to_string()
 }
 
 impl TerminalSink {
@@ -315,7 +318,7 @@ impl TerminalSink {
     }
 
     #[cfg(test)]
-    fn with_clock(mut self, clock: fn() -> String) -> Self {
+    fn with_clock(mut self, clock: fn(SystemTime) -> String) -> Self {
         self.clock = clock;
         self
     }
@@ -371,42 +374,47 @@ impl TerminalSink {
         }
     }
 
-    /// The `[HH:MM:SS.mmm] ` prefix for a rendered line, or empty when
-    /// timestamps are off.
-    fn timestamp_prefix(&self) -> String {
+    /// The `[HH:MM:SS.mmm] ` prefix for output emitted at `emitted_at`, or
+    /// empty when timestamps are off.
+    fn timestamp_prefix(&self, emitted_at: SystemTime) -> String {
         if !self.timestamps {
             return String::new();
         }
-        let timestamp = (self.clock)();
+        let timestamp = (self.clock)(emitted_at);
         let grey_timestamp = self
             .color_config
             .apply(GREY.apply_to(format!("[{timestamp}]")));
         format!("{grey_timestamp} ")
     }
 
-    /// Prefix every line in `text` with the current timestamp.
-    fn prefix_lines(&self, text: &str) -> String {
+    /// Prefix every line in `text` with `prefix`.
+    fn prefix_lines(&self, prefix: &str, text: &str) -> String {
         if !self.timestamps {
             return text.to_owned();
         }
-        let prefix = self.timestamp_prefix();
         let mut prefixed = String::with_capacity(text.len() + prefix.len());
         for line in text.split_inclusive('\n') {
-            prefixed.push_str(&prefix);
+            prefixed.push_str(prefix);
             prefixed.push_str(line);
         }
         prefixed
     }
 
-    fn render_task_prefix(&self, base: &str) -> String {
+    fn render_task_prefix(&self, base: &str, emitted_at: SystemTime) -> String {
         if self.timestamps {
-            format!("{}{base}", self.timestamp_prefix())
+            format!("{}{base}", self.timestamp_prefix(emitted_at))
         } else {
             base.to_owned()
         }
     }
 
-    fn write_task_output(&self, task: &str, bytes: &[u8], raw: bool) {
+    fn write_task_output(
+        &self,
+        task: &str,
+        bytes: &[u8],
+        raw: bool,
+        emitted_at: Option<SystemTime>,
+    ) {
         let mut tasks = self
             .tasks
             .lock()
@@ -422,7 +430,8 @@ impl TerminalSink {
         // Split on newlines. For each complete line, render prefix + line.
         for line in split_inclusive_byte(bytes, b'\n') {
             if line.ends_with(b"\n") {
-                let prefix = self.render_task_prefix(&state.prefix);
+                let prefix = self
+                    .render_task_prefix(&state.prefix, emitted_at.unwrap_or_else(SystemTime::now));
                 if state.line_buffer.is_empty() {
                     render_prefixed_line(&mut rendered, &prefix, line, raw);
                 } else {
@@ -526,7 +535,8 @@ impl LogSink for TerminalSink {
                 }
                 // Print the raw message — it may carry its own ANSI
                 // formatting (e.g., summary colors). Don't wrap in GREY.
-                let message = self.prefix_lines(&format!("{}\n", event.message()));
+                let prefix = self.timestamp_prefix(event.timestamp());
+                let message = self.prefix_lines(&prefix, &format!("{}\n", event.message()));
                 self.stdout.write(message.as_bytes(), policy.raw_terminal);
             }
             Level::Warn | Level::Error => {
@@ -538,20 +548,18 @@ impl LogSink for TerminalSink {
         }
     }
 
-    fn task_output(&self, task: &str, _channel: OutputChannel, bytes: &[u8]) {
-        if self.stdout_reserved {
-            return;
-        }
-        let Some(policy) = self.render_policy() else {
-            return;
-        };
-        match stream_disposition(policy.filter.as_deref(), task) {
-            StreamDisposition::Suppress => {}
-            StreamDisposition::Verbatim => self.stdout.write(bytes, policy.raw_terminal),
-            StreamDisposition::Prefixed => {
-                self.write_task_output(task, bytes, policy.raw_terminal);
-            }
-        }
+    fn task_output(&self, task: &str, channel: OutputChannel, bytes: &[u8]) {
+        self.emit_task_output(task, channel, bytes, None);
+    }
+
+    fn task_output_at(
+        &self,
+        task: &str,
+        channel: OutputChannel,
+        bytes: &[u8],
+        emitted_at: SystemTime,
+    ) {
+        self.emit_task_output(task, channel, bytes, Some(emitted_at));
     }
 
     fn register_task(&self, task: &str, prefix: &str) {
@@ -593,6 +601,28 @@ impl LogSink for TerminalSink {
 }
 
 impl TerminalSink {
+    fn emit_task_output(
+        &self,
+        task: &str,
+        _channel: OutputChannel,
+        bytes: &[u8],
+        emitted_at: Option<SystemTime>,
+    ) {
+        if self.stdout_reserved {
+            return;
+        }
+        let Some(policy) = self.render_policy() else {
+            return;
+        };
+        match stream_disposition(policy.filter.as_deref(), task) {
+            StreamDisposition::Suppress => {}
+            StreamDisposition::Verbatim => self.stdout.write(bytes, policy.raw_terminal),
+            StreamDisposition::Prefixed => {
+                self.write_task_output(task, bytes, policy.raw_terminal, emitted_at);
+            }
+        }
+    }
+
     fn format_stderr(&self, event: &LogEvent) -> Option<String> {
         let badge = match event.level() {
             Level::Error => self.color_config.apply(BOLD_RED.apply_to(" ERROR ")),
@@ -645,7 +675,8 @@ impl TerminalSink {
         if self.ci_annotations && event.level() == Level::Error {
             line.push_str(&format!("::error::{}\n", event.message()));
         }
-        line.push_str(&self.prefix_lines(&human));
+        let prefix = self.timestamp_prefix(event.timestamp());
+        line.push_str(&self.prefix_lines(&prefix, &human));
         Some(line)
     }
 }
@@ -732,13 +763,28 @@ mod tests {
         (sink, stdout, stderr)
     }
 
-    fn fixed_clock() -> String {
+    fn fixed_clock(_: SystemTime) -> String {
         "14:32:15.123".to_owned()
+    }
+
+    fn epoch_millis_clock(time: SystemTime) -> String {
+        time.duration_since(SystemTime::UNIX_EPOCH)
+            .expect("test time is after the epoch")
+            .as_millis()
+            .to_string()
     }
 
     fn timestamped_sink(
         color_config: ColorConfig,
         ci_annotations: bool,
+    ) -> (Arc<TerminalSink>, Recorder, Recorder) {
+        timestamped_sink_with_clock(color_config, ci_annotations, fixed_clock)
+    }
+
+    fn timestamped_sink_with_clock(
+        color_config: ColorConfig,
+        ci_annotations: bool,
+        clock: fn(SystemTime) -> String,
     ) -> (Arc<TerminalSink>, Recorder, Recorder) {
         let stdout = Recorder::default();
         let stderr = Recorder::default();
@@ -751,7 +797,7 @@ mod tests {
                 stderr.clone(),
             )
             .with_timestamps(true)
-            .with_clock(fixed_clock),
+            .with_clock(clock),
         );
         (sink, stdout, stderr)
     }
@@ -1202,6 +1248,40 @@ mod tests {
             stderr.text(),
             "[14:32:15.123] a:  WARNING  slow\n[14:32:15.123]  ERROR  boom\n",
             "stderr keeps its order and stamps every line"
+        );
+    }
+
+    #[test]
+    fn timestamps_mode_uses_emission_time_for_events_and_grouped_output() {
+        use std::time::Duration;
+
+        let (sink, stdout, _) =
+            timestamped_sink_with_clock(ColorConfig::new(true), false, epoch_millis_clock);
+        sink.register_task("a", "a");
+
+        sink.emit(&LogEvent::with_timestamp(
+            Level::Info,
+            Source::turbo(Subsystem::Run),
+            "event",
+            SystemTime::UNIX_EPOCH + Duration::from_millis(400),
+        ));
+        sink.task_output_at(
+            "a",
+            OutputChannel::Stdout,
+            b"first\n",
+            SystemTime::UNIX_EPOCH + Duration::from_millis(500),
+        );
+        sink.task_output_at(
+            "a",
+            OutputChannel::Stdout,
+            b"second\n",
+            SystemTime::UNIX_EPOCH + Duration::from_millis(900),
+        );
+
+        assert_eq!(
+            stdout.text(),
+            "[400] event\n[500] a: first\n[900] a: second\n",
+            "events and buffered output keep the time they were emitted"
         );
     }
 

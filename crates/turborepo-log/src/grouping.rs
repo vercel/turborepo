@@ -9,7 +9,10 @@
 //! TaskExecutor ──► TaskHandle ──► GroupingLayer ──► Logger ──► Sinks
 //! ```
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 
 use crate::{CacheResult, LogEvent, Logger, OutputChannel, OutputLogs, TaskEvent, TaskResult};
 
@@ -101,6 +104,7 @@ enum BufferedItem {
     Output {
         channel: OutputChannel,
         bytes: Vec<u8>,
+        emitted_at: SystemTime,
     },
 }
 
@@ -137,6 +141,7 @@ impl TaskHandle {
                 buf.push(BufferedItem::Output {
                     channel,
                     bytes: bytes.to_vec(),
+                    emitted_at: SystemTime::now(),
                 });
             }
         }
@@ -210,10 +215,17 @@ impl TaskHandle {
             for event in buffer {
                 match event {
                     BufferedItem::Log(e) => self.layer.logger.emit(&e),
-                    BufferedItem::Output { channel, bytes } => {
-                        self.layer
-                            .logger
-                            .task_output(&self.task_id, channel, &bytes);
+                    BufferedItem::Output {
+                        channel,
+                        bytes,
+                        emitted_at,
+                    } => {
+                        self.layer.logger.task_output_at(
+                            &self.task_id,
+                            channel,
+                            &bytes,
+                            emitted_at,
+                        );
                     }
                 }
             }
@@ -270,11 +282,14 @@ mod tests {
     use super::*;
     use crate::{Level, LogEvent, LogSink, Source, Subsystem};
 
+    type TimedOutput = (String, OutputChannel, Vec<u8>, SystemTime);
+
     /// Test sink that records all calls for assertions.
     struct RecordingSink {
         events: Mutex<Vec<LogEvent>>,
         task_events: Mutex<Vec<TaskEvent>>,
         output_chunks: Mutex<Vec<(String, OutputChannel, Vec<u8>)>>,
+        timed_output_chunks: Mutex<Vec<TimedOutput>>,
         group_begins: Mutex<Vec<(String, bool)>>,
         group_ends: Mutex<Vec<(String, bool)>>,
     }
@@ -285,6 +300,7 @@ mod tests {
                 events: Mutex::new(Vec::new()),
                 task_events: Mutex::new(Vec::new()),
                 output_chunks: Mutex::new(Vec::new()),
+                timed_output_chunks: Mutex::new(Vec::new()),
                 group_begins: Mutex::new(Vec::new()),
                 group_ends: Mutex::new(Vec::new()),
             }
@@ -301,6 +317,25 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((task.to_string(), channel, bytes.to_vec()));
+        }
+
+        fn task_output_at(
+            &self,
+            task: &str,
+            channel: OutputChannel,
+            bytes: &[u8],
+            emitted_at: SystemTime,
+        ) {
+            self.output_chunks
+                .lock()
+                .unwrap()
+                .push((task.to_string(), channel, bytes.to_vec()));
+            self.timed_output_chunks.lock().unwrap().push((
+                task.to_string(),
+                channel,
+                bytes.to_vec(),
+                emitted_at,
+            ));
         }
 
         fn task_event(&self, event: &TaskEvent) {
@@ -385,6 +420,26 @@ mod tests {
         let ends = sink.group_ends.lock().unwrap();
         assert_eq!(ends.len(), 1);
         assert_eq!(ends[0], ("web#build".to_string(), false));
+    }
+
+    #[test]
+    fn grouped_output_keeps_its_emission_time_across_the_flush() {
+        let (sink, layer) = setup(GroupingMode::Grouped);
+        let mut handle = layer.task("web#build");
+
+        let before_write = SystemTime::now();
+        handle.task_output(OutputChannel::Stdout, b"first\n");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let before_finish = SystemTime::now();
+        handle.finish(TaskResult::Success);
+
+        let chunks = sink.timed_output_chunks.lock().unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].3 >= before_write);
+        assert!(
+            chunks[0].3 < before_finish,
+            "buffered output keeps its write time instead of using the flush time"
+        );
     }
 
     #[test]
