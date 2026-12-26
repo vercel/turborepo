@@ -721,7 +721,9 @@ mod tests {
             &fake_git,
             format!(
                 "#!/bin/sh\nif [ -n \"$GIT_DIR\" ] || [ -n \"$GIT_WORK_TREE\" ] || [ -n \
-                 \"$GIT_INDEX_FILE\" ]; then\necho 'inherited git redirection' >&2\nexit \
+                 \"$GIT_INDEX_FILE\" ] || [ -n \"$GIT_LITERAL_PATHSPECS\" ] || [ -n \
+                 \"$GIT_GLOB_PATHSPECS\" ] || [ -n \"$GIT_NOGLOB_PATHSPECS\" ] || [ -n \
+                 \"$GIT_ICASE_PATHSPECS\" ]; then\necho 'inherited git environment' >&2\nexit \
                  97\nfi\nif [ \"$GIT_OPTIONAL_LOCKS\" != \"0\" ]; then\necho 'optional locks not \
                  disabled' >&2\nexit 98\nfi\nexec '{real_git}' \"$@\"\n"
             ),
@@ -755,7 +757,57 @@ mod tests {
                 root.join_component("bogus-index").as_std_path(),
             )
             .env("GIT_OPTIONAL_LOCKS", "1")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .env("TEST_GIT_BASE_ROOT", root.as_std_path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "child test failed: {status:?}");
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn git_base_literal_pathspec_env_child() {
+        let Some(root) = std::env::var_os("TEST_GIT_BASE_LITERAL_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let base = GitBase::new(&root, "HEAD", false).unwrap();
+        let tracked = base.tracked_changes().unwrap();
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].path.to_unix().as_str(), "src/lib.rs");
+
+        let abs = turbopath::AbsoluteSystemPathBuf::try_from(root.as_path()).unwrap();
+        let scm = crate::SCM::new(&abs);
+        let changed = scm
+            .changed_files_with_status(&abs, Some("HEAD"), None, true, false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].path.to_unix().as_str(), "src/lib.rs");
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn nested_subdirectory_keeps_changes_under_literal_pathspec_env() {
+        let (_tmp, root) = crate::test_utils::tmp_dir();
+        let src = root.join_components(&["sub", "src"]);
+        src.create_dir_all().unwrap();
+        let file = src.join_component("lib.rs");
+        file.create_with_contents("base\n").unwrap();
+        crate::test_utils::init_repo(&root);
+        crate::test_utils::commit_all(&root);
+        file.create_with_contents("changed\n").unwrap();
+        let sub = root.join_component("sub");
+
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "git_base::tests::git_base_literal_pathspec_env_child",
+                "--nocapture",
+            ])
+            .current_dir(root.as_std_path())
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .env("TEST_GIT_BASE_LITERAL_ROOT", sub.as_std_path())
             .status()
             .unwrap();
         assert!(status.success(), "child test failed: {status:?}");
