@@ -11,20 +11,16 @@ use turborepo_repository::inference::{RepoMode, RepoState};
 use turborepo_shim::Handoff;
 use turborepo_style::{ColorConfig, GREY};
 use turborepo_telemetry::{
-    Telemetry, TelemetryHandle,
-    events::{EventBuilder, command::CommandEventBuilder, generic::GenericEventBuilder},
-    init_telemetry,
+    Telemetry, TelemetryHandle, events::generic::GenericEventBuilder, init_telemetry,
 };
 use turborepo_tracing::TurboSubscriber;
 use turborepo_turbo_json::RootConfig;
-use turborepo_watch::WatchClient;
 
 use crate::{
-    cli::error::print_potential_tasks,
     commands::{
-        ConfigCtx, RepoCtx, ResolvedConfigCtx, RunCtx, bin, boundaries, config, daemon, devtools,
-        docs, exec, generate, get_mfe_port, hook, info, link, login, logout, ls, managed, prune,
-        query, run, scan, setup, telemetry, trace, unlink,
+        ConfigCtx, RepoCtx, ResolvedConfigCtx, RunCtx, bin, boundaries, completion, config, daemon,
+        devtools, docs, exec, generate, get_mfe_port, hook, info, link, login, logout, ls, managed,
+        prune, query, run, scan, setup, telemetry, trace, unlink, watch,
     },
     env::Env,
     get_version,
@@ -45,10 +41,10 @@ mod test;
 pub(crate) use args::ParseError;
 #[allow(unused_imports)]
 pub(crate) use args::{
-    AffectedArgs, Args, BoundariesIgnore, Command, DaemonCommand, ExecutionArgs, GenerateCommand,
-    GenerateWorkspaceArgs, GeneratorCustomArgs, GraphOutput, HookShell, NonEmptyPath, OutputFormat,
-    PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand, TraceAffectedArgs,
-    TraceCommand, TraceWhyArgs, Verbosity,
+    AffectedArgs, Args, BoundariesIgnore, Command, CompletionShell, DaemonCommand, ExecutionArgs,
+    GenerateCommand, GenerateWorkspaceArgs, GeneratorCustomArgs, GraphOutput, HookShell,
+    NonEmptyPath, OutputFormat, PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand,
+    TraceAffectedArgs, TraceCommand, TraceWhyArgs, Verbosity,
 };
 pub(crate) use command::{CliCommand, dispatch};
 pub(crate) use configuration::resolve_configuration_from_args_and_root;
@@ -944,51 +940,19 @@ async fn dispatch_command(
             execution_args,
             experimental_write_cache,
         } => {
-            let event = CommandEventBuilder::new("watch", root_telemetry.telemetry())
-                .with_parent(root_telemetry);
-            event.track_call();
-            let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            event.track_ui_mode(base.ui_mode());
-            cli_args.track_execution_config_flags(&event);
-
-            if execution_args.tasks.is_empty() {
-                print_potential_tasks(error::potential_tasks(&base, event).await?, color_config);
-                return Ok(1);
-            }
-
-            // Like `turbo run`: activate managed tools before any discovery,
-            // and reselect them for every rerun so drift fails with guidance.
-            let input = base.managed_builder_input()?;
-            let select_managed: turborepo_watch::ManagedSelector = {
-                // Drop the startup RootConfig so watch reruns reload root
-                // configuration edits from disk.
-                let base = base.clone().with_root_config(None);
-                Box::new(move || managed::select(&base))
-            };
-            let verbosity: u8 = cli_args.verbosity.into();
-            let mut client = WatchClient::new(
-                input,
-                select_managed,
-                *experimental_write_cache,
-                event,
-                query_server.clone(),
-                logger,
-                verbosity,
-                handoff.global_warning().map(str::to_owned),
+            dispatch(
+                watch::Watch {
+                    execution_args: execution_args.clone(),
+                    experimental_write_cache: *experimental_write_cache,
+                    args: cli_args,
+                    query_server: query_server.clone(),
+                    logger,
+                    handoff,
+                },
+                root_telemetry,
+                || run_ctx(cli_args, repo_root, version, color_config, env, resolved),
             )
-            .await?;
-            match client.start().await {
-                Ok(()) => {}
-                Err(turborepo_watch::Error::SignalInterrupt) => {
-                    // Normal shutdown via Ctrl+C — not an error.
-                }
-                Err(e) => {
-                    client.shutdown().await;
-                    return Err(e.into());
-                }
-            }
-            client.shutdown().await;
-            Ok(0)
+            .await
         }
         Command::Prune {
             scope,
@@ -998,39 +962,30 @@ async fn dispatch_command(
             output_dir,
             use_gitignore,
         } => {
-            let event = CommandEventBuilder::new("prune", root_telemetry.telemetry())
-                .with_parent(root_telemetry);
-            event.track_call();
-            let scope = scope_arg
-                .as_ref()
-                .or(scope.as_ref())
-                .cloned()
-                .unwrap_or_default();
-            let docker = *docker;
-            let production = *production;
-            let output_dir = output_dir.clone();
-            let use_gitignore = use_gitignore.unwrap_or(true);
-            let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            event.track_ui_mode(base.ui_mode());
-            let event_child = event.child();
-            prune::prune(
-                &base,
-                &scope,
-                docker,
-                production,
-                &output_dir,
-                use_gitignore,
-                event_child,
+            dispatch(
+                prune::Prune {
+                    scope: scope_arg
+                        .as_ref()
+                        .or(scope.as_ref())
+                        .cloned()
+                        .unwrap_or_default(),
+                    docker: *docker,
+                    production: *production,
+                    output_dir: output_dir.clone(),
+                    use_gitignore: use_gitignore.unwrap_or(true),
+                },
+                root_telemetry,
+                || run_ctx(cli_args, repo_root, version, color_config, env, resolved),
             )
-            .await?;
-            Ok(0)
+            .await
         }
         Command::Completion { shell } => {
-            CommandEventBuilder::new("completion", root_telemetry.telemetry())
-                .with_parent(root_telemetry)
-                .track_call();
-            turborepo_stdio::stdout!("{}", Args::completion_script((*shell).into()));
-            Ok(0)
+            dispatch(
+                completion::Completion { shell: *shell },
+                root_telemetry,
+                || Ok(()),
+            )
+            .await
         }
     }
 }

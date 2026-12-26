@@ -16,6 +16,7 @@ use crate::{
 pub(crate) mod affected_tests;
 pub(crate) mod bin;
 pub(crate) mod boundaries;
+pub(crate) mod completion;
 pub(crate) mod config;
 pub(crate) mod daemon;
 pub(crate) mod devtools;
@@ -38,6 +39,7 @@ pub(crate) mod setup;
 pub(crate) mod telemetry;
 pub(crate) mod trace;
 pub(crate) mod unlink;
+pub(crate) mod watch;
 
 /// The repository root shared by commands that do not resolve configuration.
 #[derive(Debug, Clone)]
