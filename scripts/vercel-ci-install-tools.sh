@@ -19,6 +19,16 @@ npm install --prefix "$runtime" --no-audit --no-fund turbo@canary bun yarn corep
 turbo="$runtime/node_modules/.bin/turbo"
 "$turbo" setup --frozen
 
+# Match the Go toolchain used by the Rust fixtures in GitHub Actions. Use
+# the same PATH entry as bun and yarn so this works from any crate.
+go_archive=go1.22.12.linux-amd64.tar.gz
+curl -fsSL --retry 3 "https://dl.google.com/go/$go_archive" -o "$runtime/$go_archive"
+echo "4fa4f869b0f7fc6bb1eb2660e74657fbf04cdd290b5aef905585c86051b34d43  $runtime/$go_archive" | sha256sum -c -
+tar -xzf "$runtime/$go_archive" -C "$runtime"
+rm "$runtime/$go_archive"
+ln -sfn ../../go/bin/go "$runtime/node_modules/.bin/go"
+ln -sfn ../../go/bin/gofmt "$runtime/node_modules/.bin/gofmt"
+
 # Bun's installer needs unzip. The Amazon Linux bootstrap image has it, but
 # the Ubuntu task image does not. pnpm exec adds this directory to PATH.
 install -Dm755 "$(command -v unzip)" lockfile-tests/node_modules/.bin/unzip
