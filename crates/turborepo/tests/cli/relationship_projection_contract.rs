@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 use serde_json::Value;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::{
-    package_graph::{PackageGraph, PackageName, PackageNode, PruneDependencyMode},
+    package_graph::{PackageGraph, PackageName, PruneDependencyMode},
     package_json::PackageJson,
 };
 
@@ -304,7 +304,7 @@ fn pruned_packages(out_dir: &Path) -> Vec<String> {
 }
 
 #[test]
-fn query_exposes_exact_package_edges_including_the_root_workspace_dependency() {
+fn query_exposes_shared_package_dependencies_and_dependents() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_fixture(tempdir.path());
 
@@ -333,23 +333,17 @@ fn query_exposes_exact_package_edges_including_the_root_workspace_dependency() {
     edges.sort();
     reverse_edges.sort();
 
-    // The public dependency view includes the structural root fallback for
-    // leaf packages. The dependent view reports only manifest relationships.
+    // Dependency and dependent views share the same manifest relationship
+    // policy: the structural root sentinel is never a package relationship,
+    // while the root workspace's own dependency remains visible.
     assert_eq!(
         edges,
         [
-            "// -> //",
             "// -> root-lib",
             "app -> dev-lib",
             "app -> optional-lib",
             "app -> prod-lib",
-            "dev-lib -> //",
-            "optional-lib -> //",
-            "optional-peer -> //",
             "prod-lib -> transitive-lib",
-            "required-peer -> //",
-            "root-lib -> //",
-            "transitive-lib -> //",
         ]
     );
     assert_eq!(
@@ -361,6 +355,18 @@ fn query_exposes_exact_package_edges_including_the_root_workspace_dependency() {
             "root-lib <- //",
             "transitive-lib <- prod-lib",
         ]
+    );
+    let mut reverse_to_edges: Vec<_> = reverse_edges
+        .iter()
+        .map(|edge| {
+            let (dependent, source) = edge.split_once(" <- ").unwrap();
+            format!("{source} -> {dependent}")
+        })
+        .collect();
+    reverse_to_edges.sort();
+    assert_eq!(
+        edges, reverse_to_edges,
+        "direct dependencies and direct dependents must be exact inverses"
     );
 
     let app = turbo_json(
@@ -399,99 +405,85 @@ async fn typed_projections_match_the_contract_fixture_graph_and_prune_closures()
         .await
         .unwrap();
     let app = PackageName::from("app");
-    let app_node = PackageNode::Workspace(app.clone());
+    let relationships = graph.relationships();
 
-    let mut graph_direct: Vec<_> = graph
-        .immediate_dependencies(&app_node)
-        .unwrap()
-        .into_iter()
-        .filter_map(|node| match node {
-            PackageNode::Workspace(name) => Some(name.clone()),
-            PackageNode::Root => None,
-        })
-        .collect();
-    graph_direct.sort();
-    assert_eq!(
-        graph
-            .ordering_relationships()
-            .direct_dependencies(&app)
-            .unwrap()
-            .cloned()
-            .collect::<Vec<_>>(),
-        graph_direct
-    );
+    let package_names = |values: Vec<PackageName>| -> Vec<String> {
+        values.into_iter().map(|name| name.to_string()).collect()
+    };
+    let names = |values: &[&str]| -> Vec<PackageName> {
+        let mut values: Vec<_> = values
+            .iter()
+            .map(|value| PackageName::from(*value))
+            .collect();
+        values.sort();
+        values
+    };
 
-    let mut graph_dependencies: Vec<_> = graph
-        .dependencies(&app_node)
-        .into_iter()
-        .filter_map(|node| match node {
-            PackageNode::Workspace(name) if name != &app => Some(name.clone()),
-            PackageNode::Root | PackageNode::Workspace(_) => None,
-        })
-        .collect();
-    graph_dependencies.sort();
     assert_eq!(
-        graph
-            .filtering_relationships()
-            .transitive_dependencies(&app),
-        Ok(graph_dependencies.clone())
+        package_names(
+            relationships
+                .ordering()
+                .direct_dependencies(&app)
+                .unwrap()
+                .cloned()
+                .collect()
+        ),
+        ["dev-lib", "optional-lib", "prod-lib"]
     );
+    let transitive = names(&[
+        "dev-lib",
+        "optional-lib",
+        "prod-lib",
+        "root-lib",
+        "transitive-lib",
+    ]);
     assert_eq!(
-        graph.hash_relationships().dependency_inputs(&app),
-        Ok(graph_dependencies)
+        relationships.filtering().transitive_dependencies(&app),
+        Ok(transitive.clone())
     );
+    assert_eq!(relationships.hash().dependency_inputs(&app), Ok(transitive));
 
     let changed = PackageName::from("transitive-lib");
-    let mut graph_affected: Vec<_> = graph
-        .ancestors(&PackageNode::Workspace(changed.clone()))
-        .into_iter()
-        .filter_map(|node| match node {
-            PackageNode::Workspace(name) if name != &changed => Some(name.clone()),
-            PackageNode::Root | PackageNode::Workspace(_) => None,
-        })
-        .collect();
-    graph_affected.push(changed.clone());
-    graph_affected.sort();
     assert_eq!(
-        graph
-            .affected_relationships()
+        relationships
+            .affected()
             .affected_by(std::slice::from_ref(&changed)),
-        Ok(graph_affected)
+        Ok(names(&["app", "prod-lib", "transitive-lib"]))
     );
 
     let root_input = PackageName::from("root-lib");
-    let graph_root_ancestors = graph.ancestors(&PackageNode::Workspace(root_input.clone()));
-    let mut graph_root_dependents: Vec<_> = graph_root_ancestors
-        .iter()
-        .filter_map(|node| match node {
-            PackageNode::Workspace(name) if name != &root_input => Some(name.clone()),
-            PackageNode::Root | PackageNode::Workspace(_) => None,
-        })
-        .collect();
-    graph_root_dependents.sort();
     assert_eq!(
-        graph
-            .filtering_relationships()
-            .transitive_dependents(&root_input),
-        Ok(graph_root_dependents)
+        relationships.filtering().transitive_dependents(&root_input),
+        Ok(names(&[
+            "//",
+            "app",
+            "dev-lib",
+            "optional-lib",
+            "optional-peer",
+            "prod-lib",
+            "required-peer",
+            "transitive-lib",
+        ]))
     );
-    let mut graph_root_affected: Vec<_> = graph_root_ancestors
-        .into_iter()
-        .filter_map(|node| match node {
-            PackageNode::Workspace(name) => Some(name.clone()),
-            PackageNode::Root => None,
-        })
-        .collect();
-    graph_root_affected.sort();
     assert_eq!(
-        graph
-            .affected_relationships()
+        relationships
+            .affected()
             .affected_by(std::slice::from_ref(&root_input)),
-        Ok(graph_root_affected)
+        Ok(names(&[
+            "//",
+            "app",
+            "dev-lib",
+            "optional-lib",
+            "optional-peer",
+            "prod-lib",
+            "required-peer",
+            "root-lib",
+            "transitive-lib",
+        ]))
     );
 
     assert_eq!(
-        graph.prune_relationships().package_closure(
+        relationships.prune().package_closure(
             std::slice::from_ref(&app),
             PruneDependencyMode::IncludeDevDependencies,
         ),
@@ -510,8 +502,8 @@ async fn typed_projections_match_the_contract_fixture_graph_and_prune_closures()
         .collect())
     );
     assert_eq!(
-        graph
-            .prune_relationships()
+        relationships
+            .prune()
             .package_closure(&[app], PruneDependencyMode::ProductionOnly,),
         Ok([
             "//",

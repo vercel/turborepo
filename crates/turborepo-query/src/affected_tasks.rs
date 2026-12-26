@@ -2368,8 +2368,9 @@ mod tests {
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         let run =
             affected_packages_query_run(root, true, false, &["packages/lib-a/src/index.ts"]).await;
-        // The existing dependency-count predicate counts the queryable root
-        // node, even though app-a has no manifest dependencies on either lib.
+        // Dependency counts follow the shared manifest relationship policy and
+        // exclude the structural root sentinel, so app-a has no direct
+        // dependencies on either lib.
         let data = query_data(
             run,
             r#"{
@@ -2386,7 +2387,7 @@ mod tests {
                 }
                 filtered: affectedPackages(filter: {and: [
                     {equal: {field: NAME, value: "app-a"}},
-                    {equal: {field: DIRECT_DEPENDENCY_COUNT, value: 1}}
+                    {equal: {field: DIRECT_DEPENDENCY_COUNT, value: 0}}
                 ]}) { length items { name } }
                 prerequisite: affectedPackages(filter: {equal: {field: NAME, value: "lib-b"}}) {
                     length items { name }

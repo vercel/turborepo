@@ -96,9 +96,9 @@ pub trait PackageGraphProvider: Send + Sync {
     ) -> PackageExternalDeclarations<'a> {
         PackageExternalDeclarations::new(&[], name.as_str())
     }
-    fn immediate_dependencies(&self, node: &PackageNode) -> Option<HashSet<&PackageNode>>;
-    fn dependencies(&self, node: &PackageNode) -> Box<dyn Iterator<Item = &PackageNode> + '_>;
-    fn ancestors(&self, node: &PackageNode) -> Box<dyn Iterator<Item = &PackageNode> + '_>;
+    fn immediate_dependencies(&self, package: &PackageName) -> Option<HashSet<PackageName>>;
+    fn dependencies(&self, package: &PackageName) -> Box<dyn Iterator<Item = PackageName> + '_>;
+    fn ancestors(&self, package: &PackageName) -> Box<dyn Iterator<Item = PackageName> + '_>;
     /// Returns strongly connected components with more than one member,
     /// representing circular dependency chains in the package graph.
     /// Each inner Vec is ordered to form a cycle path.
@@ -138,16 +138,32 @@ impl PackageGraphProvider for PackageGraph {
         PackageGraph::external_declarations(self, name)
     }
 
-    fn immediate_dependencies(&self, node: &PackageNode) -> Option<HashSet<&PackageNode>> {
-        self.immediate_dependencies(node)
+    fn immediate_dependencies(&self, package: &PackageName) -> Option<HashSet<PackageName>> {
+        self.relationships()
+            .ordering()
+            .direct_dependencies(package)
+            .ok()
+            .map(|dependencies| dependencies.cloned().collect())
     }
 
-    fn dependencies(&self, node: &PackageNode) -> Box<dyn Iterator<Item = &PackageNode> + '_> {
-        Box::new(self.dependencies(node).into_iter())
+    fn dependencies(&self, package: &PackageName) -> Box<dyn Iterator<Item = PackageName> + '_> {
+        Box::new(
+            self.relationships()
+                .filtering()
+                .transitive_dependencies(package)
+                .unwrap_or_default()
+                .into_iter(),
+        )
     }
 
-    fn ancestors(&self, node: &PackageNode) -> Box<dyn Iterator<Item = &PackageNode> + '_> {
-        Box::new(self.ancestors(node).into_iter())
+    fn ancestors(&self, package: &PackageName) -> Box<dyn Iterator<Item = PackageName> + '_> {
+        Box::new(
+            self.relationships()
+                .filtering()
+                .transitive_dependents(package)
+                .unwrap_or_default()
+                .into_iter(),
+        )
     }
 
     fn find_cycles(&self) -> Vec<Vec<PackageName>> {
@@ -917,12 +933,15 @@ impl BoundariesChecker {
     {
         let _span = info_span!("check_package_files", package = %package_name).entered();
         let package_root = ctx.repo_root.resolve(package_directory);
-        let internal_dependencies = ctx
+        let internal_dependency_names: Vec<_> = ctx
             .pkg_dep_graph
-            .immediate_dependencies(&PackageNode::Workspace(package_name.to_owned()))
+            .immediate_dependencies(package_name)
             .unwrap_or_default()
             .into_iter()
-            .map(|node| ctx.pkg_dep_graph.javascript_name(node.as_package_name()))
+            .collect();
+        let internal_dependencies: HashSet<&str> = internal_dependency_names
+            .iter()
+            .map(|name| ctx.pkg_dep_graph.javascript_name(name))
             .collect();
 
         let mut files = {
@@ -1556,15 +1575,15 @@ mod tests {
             }))
         }
 
-        fn immediate_dependencies(&self, _: &PackageNode) -> Option<HashSet<&PackageNode>> {
+        fn immediate_dependencies(&self, _: &PackageName) -> Option<HashSet<PackageName>> {
             Some(HashSet::new())
         }
 
-        fn dependencies(&self, _: &PackageNode) -> Box<dyn Iterator<Item = &PackageNode> + '_> {
+        fn dependencies(&self, _: &PackageName) -> Box<dyn Iterator<Item = PackageName> + '_> {
             Box::new(std::iter::empty())
         }
 
-        fn ancestors(&self, _: &PackageNode) -> Box<dyn Iterator<Item = &PackageNode> + '_> {
+        fn ancestors(&self, _: &PackageName) -> Box<dyn Iterator<Item = PackageName> + '_> {
             Box::new(std::iter::empty())
         }
 

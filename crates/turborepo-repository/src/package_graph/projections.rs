@@ -44,6 +44,7 @@ struct RelationshipIndex {
     names: Box<[PackageName]>,
     non_root_lookup: HashMap<Box<str>, ScopeId>,
     ordering: Adjacency,
+    ordering_kinds: Box<[Box<[DependencyKind]>]>,
     reverse_ordering: Adjacency,
     inputs: Adjacency,
     reverse_inputs: Adjacency,
@@ -78,6 +79,7 @@ impl RelationshipIndex {
             .collect();
         let root = ScopeId(0);
         let mut ordering = vec![Vec::new(); names.len()];
+        let mut ordering_kinds = vec![Vec::new(); names.len()];
         let mut inputs = vec![Vec::new(); names.len()];
         let mut prune_all = vec![Vec::new(); names.len()];
         let mut prune_production = vec![Vec::new(); names.len()];
@@ -148,6 +150,12 @@ impl RelationshipIndex {
             }
 
             ordering[source.index()].extend(effective_ordering.iter().map(|(target, _)| *target));
+            ordering_kinds[source.index()].extend(effective_ordering.iter().map(|(_, kind)| {
+                match kind {
+                    DependencyKind::Optional => DependencyKind::Production,
+                    kind => *kind,
+                }
+            }));
             inputs[source.index()].extend(effective_inputs.iter().map(|(target, _)| *target));
             prune_all[source.index()].extend(effective_ordering.iter().map(|(target, _)| *target));
             prune_all[source.index()].extend(required_peers.iter().copied());
@@ -162,7 +170,7 @@ impl RelationshipIndex {
             prune_production[source.index()].extend(required_peers);
         }
 
-        let ordering = normalize_adjacency(ordering);
+        let (ordering, ordering_kinds) = normalize_adjacency_with_kinds(ordering, ordering_kinds);
         let inputs = normalize_adjacency(inputs);
         let prune_all = normalize_adjacency(prune_all);
         let prune_production = normalize_adjacency(prune_production);
@@ -194,6 +202,7 @@ impl RelationshipIndex {
             names,
             non_root_lookup,
             ordering,
+            ordering_kinds,
             reverse_ordering,
             inputs,
             reverse_inputs,
@@ -309,6 +318,44 @@ fn normalize_adjacency(mut adjacency: Vec<Vec<ScopeId>>) -> Adjacency {
         .into_boxed_slice()
 }
 
+fn normalize_adjacency_with_kinds(
+    adjacency: Vec<Vec<ScopeId>>,
+    kinds: Vec<Vec<DependencyKind>>,
+) -> (Adjacency, Box<[Box<[DependencyKind]>]>) {
+    let mut pairs: Vec<Vec<(ScopeId, DependencyKind)>> = adjacency
+        .into_iter()
+        .zip(kinds)
+        .map(|(targets, kinds)| targets.into_iter().zip(kinds).collect())
+        .collect();
+    for targets in &mut pairs {
+        targets.sort_unstable_by_key(|(target, _)| target.index());
+        targets.dedup_by_key(|(target, _)| *target);
+    }
+    let adjacency = pairs
+        .iter()
+        .map(|targets| {
+            targets
+                .iter()
+                .map(|(target, _)| *target)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let kinds = pairs
+        .into_iter()
+        .map(|targets| {
+            targets
+                .into_iter()
+                .map(|(_, kind)| kind)
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    (adjacency, kinds)
+}
+
 fn reverse_adjacency(scope_count: usize, adjacency: &Adjacency) -> Adjacency {
     let mut reverse = vec![Vec::new(); scope_count];
     for (source, targets) in adjacency.iter().enumerate() {
@@ -383,6 +430,55 @@ impl OrderingRelationships {
         Ok(self.0.ordering[id.index()]
             .iter()
             .map(|dependency| &self.0.names[dependency.index()]))
+    }
+
+    /// Returns direct internal dependents in the same ordering graph as
+    /// [`Self::direct_dependencies`], or an explicit unknown-package error.
+    pub fn direct_dependents(
+        &self,
+        package: &PackageName,
+    ) -> Result<
+        impl ExactSizeIterator<Item = &PackageName> + DoubleEndedIterator + Clone + '_,
+        RelationshipProjectionError,
+    > {
+        let id = self.0.id(package)?;
+        Ok(self.0.reverse_ordering[id.index()]
+            .iter()
+            .map(|dependent| &self.0.names[dependent.index()]))
+    }
+
+    /// Returns direct internal dependencies paired with their graph-forming
+    /// dependency kind.
+    pub fn direct_dependencies_with_kind(
+        &self,
+        package: &PackageName,
+    ) -> Result<
+        impl ExactSizeIterator<Item = (&PackageName, DependencyKind)> + DoubleEndedIterator + Clone + '_,
+        RelationshipProjectionError,
+    > {
+        let id = self.0.id(package)?;
+        Ok(self.0.ordering[id.index()]
+            .iter()
+            .zip(self.0.ordering_kinds[id.index()].iter().copied())
+            .map(|(dependency, kind)| (&self.0.names[dependency.index()], kind)))
+    }
+
+    /// Iterates every ordering edge in this relationship generation.
+    pub fn dependency_edges(
+        &self,
+    ) -> impl Iterator<Item = (&PackageName, &PackageName, DependencyKind)> + '_ {
+        self.0
+            .ordering
+            .iter()
+            .enumerate()
+            .flat_map(move |(source, dependencies)| {
+                dependencies
+                    .iter()
+                    .zip(self.0.ordering_kinds[source].iter().copied())
+                    .map(move |(target, kind)| {
+                        (&self.0.names[source], &self.0.names[target.index()], kind)
+                    })
+            })
     }
 }
 

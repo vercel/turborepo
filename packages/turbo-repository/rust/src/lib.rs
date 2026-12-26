@@ -18,9 +18,7 @@ use turborepo_repository::{
         ChangeMapper, DefaultPackageChangeMapper, DefaultPackageChangeMapperWithLockfile,
         LockfileContents, PackageChangeMapper, PackageChanges,
     },
-    package_graph::{
-        JavascriptExternalResolution, PackageGraph, PackageName, PackageNode, WorkspacePackage,
-    },
+    package_graph::{JavascriptExternalResolution, PackageGraph, PackageName, WorkspacePackage},
 };
 use turborepo_scm::SCM;
 use turborepo_scope::{ChangedFilesDetector, GitRange};
@@ -279,16 +277,14 @@ impl Package {
         graph: &PackageGraph,
         workspace_path: &AbsoluteSystemPath,
     ) -> Vec<Package> {
-        let node = PackageNode::Workspace(PackageName::Other(self.name.clone()));
-        let pkgs = match graph.immediate_ancestors(&node) {
-            Some(pkgs) => pkgs,
-            None => return vec![],
+        let package = PackageName::Other(self.name.clone());
+        let Ok(pkgs) = graph.relationships().ordering().direct_dependents(&package) else {
+            return vec![];
         };
 
-        pkgs.iter()
-            .filter(|node| graph.is_real_package(node.as_package_name()))
-            .filter_map(|node| {
-                let context = graph.package_task_context(node.as_package_name())?;
+        pkgs.filter(|package| graph.is_real_package(package))
+            .filter_map(|package| {
+                let context = graph.package_task_context(package)?;
                 let package_path = workspace_path.resolve(context.directory());
                 Package::new(context.package().to_string(), workspace_path, &package_path).ok()
             })
@@ -300,17 +296,18 @@ impl Package {
         graph: &PackageGraph,
         workspace_path: &AbsoluteSystemPath,
     ) -> Vec<Package> {
-        let node = PackageNode::Workspace(PackageName::Other(self.name.clone()));
-        let pkgs = match graph.immediate_dependencies(&node) {
-            Some(pkgs) => pkgs,
-            None => return vec![],
+        let package = PackageName::Other(self.name.clone());
+        let Ok(pkgs) = graph
+            .relationships()
+            .ordering()
+            .direct_dependencies(&package)
+        else {
+            return vec![];
         };
 
-        pkgs.iter()
-            .filter(|node| !matches!(node, PackageNode::Root))
-            .filter(|node| graph.is_real_package(node.as_package_name()))
-            .filter_map(|node| {
-                let context = graph.package_task_context(node.as_package_name())?;
+        pkgs.filter(|package| graph.is_real_package(package))
+            .filter_map(|package| {
+                let context = graph.package_task_context(package)?;
                 let package_path = workspace_path.resolve(context.directory());
                 Package::new(context.package().to_string(), workspace_path, &package_path).ok()
             })
