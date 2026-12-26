@@ -147,28 +147,22 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          # Reduce queueing and duplicate builds on the shared macOS pool.
-          - &macos
-            name: macos
+          # Vercel CI runs the Linux Rust suite via turborepo-crates#test:ci.
+          - name: macos
             runner: macos-15-xlarge
             target: aarch64-apple-darwin
             shards: 2
-          - name: ubuntu
-            runner: ubuntu-latest-8-core-oss
-            target: x86_64-unknown-linux-gnu
-            shards: 3
           - &windows
             name: windows
             runner: windows-latest-8-core-oss
             target: x86_64-pc-windows-msvc
             shards: 4
-        shard: [1, 2, 3]
+        shard: [1, 2]
         include:
           - os: *windows
-            shard: 4
-        exclude:
-          - os: *macos
             shard: 3
+          - os: *windows
+            shard: 4
     permissions:
       contents: read
       # For the OIDC token exchanged for a Remote Cache access token.
