@@ -1022,7 +1022,7 @@ impl ConfigCache {
         // empty inputs to get all files
         let inputs: Vec<String> = vec![];
         let hash_object = scm
-            .get_package_file_hashes(repo_root, anchored_root, &inputs, false, None, None)
+            .get_package_file_hashes(repo_root, anchored_root, &inputs, false, None)
             .map_err(|_| ConfigHashError::HashFailed)?;
 
         let mut file_hashes: Vec<_> = hash_object.into_iter().collect();

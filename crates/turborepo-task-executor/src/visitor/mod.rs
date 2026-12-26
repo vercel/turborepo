@@ -353,6 +353,8 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
                 )
                 .collect::<Vec<_>>();
 
+            // The producer has already run, so hash its outputs from disk rather than
+            // consulting the run-start repo index.
             let output_hashes = if dependency_outputs.globs.is_empty() {
                 turborepo_task_hash::file_hashes_for_inputs(
                     &self.repo.scm,
@@ -360,9 +362,6 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
                     producer_directory,
                     &declared_output_globs,
                     false,
-                    // The producer has already run, so the repo index captured at startup may
-                    // contain stale hashes for outputs it changed.
-                    None,
                 )?
             } else {
                 let requested_hashes = turborepo_task_hash::file_hashes_for_inputs(
@@ -371,9 +370,6 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
                     producer_directory,
                     &dependency_outputs.globs,
                     false,
-                    // The producer has already run, so the repo index captured at startup may
-                    // contain stale hashes for outputs it changed.
-                    None,
                 )?;
                 filter_hashes_to_declared_outputs(&requested_hashes, &declared_output_globs)
             };
@@ -1239,7 +1235,6 @@ mod visitor_tests {
             &package_graph,
             &definitions,
             &repo_root,
-            None,
             false,
         )
         .unwrap();

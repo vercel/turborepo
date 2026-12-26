@@ -12,7 +12,7 @@ use std::{
     io::Read,
     path::PathBuf,
     process::Child,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use thiserror::Error;
@@ -289,6 +289,9 @@ pub struct GitRepo {
     /// Shared by clones so the handle that consumes a result need not be the
     /// one that started it.
     change_prefetch: std::sync::Arc<git::ChangePrefetch>,
+    /// The pre-built repository index this handle hashes package inputs
+    /// through, when a caller chose that view with [`SCM::with_repo_index`].
+    repo_index: Option<Arc<RepoGitIndex>>,
 }
 
 impl GitRepo {
@@ -302,6 +305,7 @@ impl GitRepo {
             file_hash_mode: FileHashMode::ContentOnly,
             slowest_files: None,
             change_prefetch: Default::default(),
+            repo_index: None,
         }
     }
 
@@ -341,6 +345,7 @@ impl Clone for GitRepo {
             file_hash_mode: self.file_hash_mode,
             slowest_files: self.slowest_files.clone(),
             change_prefetch: self.change_prefetch.clone(),
+            repo_index: self.repo_index.clone(),
         }
     }
 }
@@ -507,6 +512,26 @@ impl SCM {
         matches!(self, SCM::Manual(_))
     }
 
+    /// Choose the repository index view for package input hashing.
+    ///
+    /// A Git handle without an index hashes defaults through per-package Git
+    /// commands and explicit inputs through a directory walk. The chosen view
+    /// is shared by every package input and tracked output query on the
+    /// returned handle. Has no effect on a manual handle.
+    pub fn with_repo_index(mut self, repo_index: Arc<RepoGitIndex>) -> Self {
+        if let SCM::Git(git) = &mut self {
+            git.repo_index = Some(repo_index);
+        }
+        self
+    }
+
+    pub(crate) fn repo_index(&self) -> Option<&RepoGitIndex> {
+        match self {
+            SCM::Git(git) => git.repo_index.as_deref(),
+            SCM::Manual(_) => None,
+        }
+    }
+
     pub fn git_root(&self) -> Option<&AbsoluteSystemPath> {
         match self {
             SCM::Git(git) => Some(git.root()),
@@ -558,8 +583,8 @@ impl SCM {
 
     /// Build a repo-wide git index that caches `git ls-tree` and `git status`
     /// results. Returns `None` for manual SCM mode or when the package count
-    /// is too small to benefit. Callers should build this once before parallel
-    /// file hashing and pass it through to `get_package_file_hashes`.
+    /// is too small to benefit. Callers choose this view for hashing with
+    /// [`SCM::with_repo_index`].
     pub fn build_repo_index(&self, package_count: usize) -> Option<RepoGitIndex> {
         // The repo index trades 2N subprocess spawns for 2 repo-wide git
         // commands + a BTreeMap build. For small repos, the overhead of

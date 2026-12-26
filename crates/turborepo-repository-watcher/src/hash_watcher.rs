@@ -923,6 +923,12 @@ impl Subscriber {
             let blocking_handle = tokio::task::spawn_blocking(move || {
                 let batch_packages: Vec<_> = specs.iter().map(|s| s.package_path.clone()).collect();
                 let index = scm_instance.build_repo_index_for_packages(&repo_root, &batch_packages);
+                // The batch's index is the view for every hash it produces; a
+                // failed index build keeps the per-package fallback view.
+                let scm_instance = match index {
+                    Some(index) => scm_instance.with_repo_index(Arc::new(index)),
+                    None => scm_instance,
+                };
                 for (spec, version) in specs.into_iter().zip(task_versions) {
                     if is_flushed() {
                         break;
@@ -934,7 +940,6 @@ impl Subscriber {
                         &inputs,
                         spec.inputs.include_default_files(),
                         None,
-                        index.as_ref(),
                     );
                     trace!("hashing complete for {:?}", spec);
                     if tx
