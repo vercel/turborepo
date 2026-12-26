@@ -19,9 +19,9 @@ napi = { version = "3.12.2", features = ["compat-mode", "tokio_rt"] }
 napi-derive = "3.6.3"
 thiserror = { workspace = true }
 turbopath = { workspace = true }
+turborepo-ecosystems = { workspace = true }
 turborepo-json-rewrite = { workspace = true }
 turborepo-lockfiles = { workspace = true }
-turborepo-ecosystems = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-scope = { workspace = true }
@@ -30,8 +30,8 @@ turborepo-turbo-json = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true }
-turborepo-spanned = { workspace = true }
 turborepo-javascript = { workspace = true }
+turborepo-spanned = { workspace = true }
 
 [build-dependencies]
 napi-build = "2.0.1"

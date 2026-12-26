@@ -13,11 +13,11 @@ workspace = true
 [dependencies]
 dunce = { workspace = true }
 miette = { workspace = true }
+rayon = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-rayon = { workspace = true }
 turbopath = { workspace = true }
 turborepo-lockfiles = { workspace = true }
 turborepo-rayon-compat = { workspace = true }

@@ -41,6 +41,7 @@ webbrowser = { workspace = true }
 tempfile = { workspace = true }
 turborepo-cargo = { workspace = true }
 turborepo-go = { workspace = true }
+turborepo-javascript = { workspace = true }
 turborepo-microfrontends-config = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository", features = [
   "test-support",
@@ -51,7 +52,6 @@ turborepo-style = { workspace = true }
 turborepo-task-graph = { workspace = true }
 turborepo-task-id = { workspace = true }
 turborepo-turbo-json = { workspace = true }
-turborepo-javascript = { workspace = true }
 
 [lints]
 workspace = true

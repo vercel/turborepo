@@ -40,9 +40,9 @@ tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 turborepo-ecosystems = { workspace = true }
+turborepo-javascript = { workspace = true }
 turborepo-lockfiles = { path = "../turborepo-lockfiles" }
 turborepo-repository = { path = "../turborepo-repository", features = [
   "test-support",
 ] }
 turborepo-turbo-json = { path = "../turborepo-turbo-json" }
-turborepo-javascript = { workspace = true }

@@ -38,11 +38,11 @@ dunce = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 turborepo-cargo = { workspace = true }
+turborepo-javascript = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository", features = [
   "test-support",
 ] }
 turborepo-uv = { workspace = true }
-turborepo-javascript = { workspace = true }
 
 [features]
 default = []
