@@ -1549,8 +1549,7 @@ fn emit_discovery_error(
     run_telemetry: &turborepo_telemetry::events::generic::GenericEventBuilder,
     error: TrackedErrors,
 ) {
-    let logger = turborepo_log::global_logger()
-        .unwrap_or_else(|| std::sync::Arc::new(turborepo_log::Logger::new(Vec::new())));
+    let logger = std::sync::Arc::new(turborepo_log::Logger::new(Vec::new()));
     let run_events = turborepo_log::RunEventSender::new(logger);
     let _registration = run_events.add_sink(std::sync::Arc::new(
         turborepo_telemetry::sink::TelemetrySink::new(run_telemetry.clone()),
