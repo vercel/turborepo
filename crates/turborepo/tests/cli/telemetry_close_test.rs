@@ -709,3 +709,81 @@ fn telemetry_closes_after_docs_succeeds() {
     assert!(has_command_call(&run, "docs"), "{}", run.stdout);
     assert_eq!(upstream.requests(), 1);
 }
+
+#[test]
+fn telemetry_closes_after_info_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","private":true,"packageManager":"pnpm@12.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("turbo.json"), r#"{"tasks":{}}"#).unwrap();
+    let run = run_with_telemetry(dir.path(), &["--skip-infer", "info"], &[]);
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(run.stdout.contains("CLI:\n"), "{}", run.stdout);
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "info"), "{}", run.stdout);
+    assert!(
+        has_command_ui_mode(&run, "info", "stream"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_when_info_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","private":true,"packageManager":"pnpm@12.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("turbo.json"), "{").unwrap();
+    let run = run_with_telemetry(dir.path(), &["--skip-infer", "info"], &[]);
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("turbo_json_parse_error"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stdout.contains("CLI:"), "{}", run.stdout);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "info"), "{}", run.stdout);
+    assert!(
+        !has_command_ui_mode(&run, "info", "stream"),
+        "ui mode recorded after context failed: {}",
+        run.stdout
+    );
+}

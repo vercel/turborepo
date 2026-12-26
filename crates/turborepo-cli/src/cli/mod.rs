@@ -787,14 +787,10 @@ async fn dispatch_command(
             .await
         }
         Command::Info => {
-            let event = CommandEventBuilder::new("info").with_parent(root_telemetry);
-
-            event.track_call();
-            let base = config_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            event.track_ui_mode(base.ui_mode());
-
-            info::run(base).await;
-            Ok(0)
+            dispatch(info::Info, root_telemetry, || {
+                config_ctx(cli_args, repo_root, version, color_config, env, resolved)
+            })
+            .await
         }
         Command::Telemetry { command } => {
             let event = CommandEventBuilder::new("telemetry").with_parent(root_telemetry);

@@ -10,16 +10,34 @@ use turborepo_repository::{
     package_json::PackageJson,
     repo_files::RepoFiles,
 };
+use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use super::ConfigCtx;
-use crate::{DaemonConnector, DaemonConnectorError};
+use crate::{
+    DaemonConnector, DaemonConnectorError,
+    cli::{CliCommand, Error as CliError},
+};
 
 // https://superuser.com/questions/1749781/how-can-i-check-if-the-environment-is-wsl-from-a-shell-script/1749811#1749811
 fn is_wsl() -> bool {
     Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
 }
 
-pub async fn run(base: ConfigCtx) {
+/// Prints debugging information about the current environment.
+pub(crate) struct Info;
+
+impl CliCommand for Info {
+    type Context = ConfigCtx;
+    const NAME: &'static str = "info";
+
+    async fn run(self, base: ConfigCtx, event: CommandEventBuilder) -> Result<i32, CliError> {
+        event.track_ui_mode(base.ui_mode());
+        run(base).await;
+        Ok(0)
+    }
+}
+
+async fn run(base: ConfigCtx) {
     // Only available memory is reported. Refreshing everything would also
     // enumerate every process, disk, network interface, and sensor.
     let system = System::new_with_specifics(RefreshKind::new().with_memory());
