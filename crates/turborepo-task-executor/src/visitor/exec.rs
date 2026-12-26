@@ -14,23 +14,21 @@ use super::{
     Visitor,
     command::{CommandFactory, MicroFrontendProxyProvider, ToolchainCommandProvider},
 };
-use crate::{DryRunExecutor, TaskAccessProvider, TaskErrorCollector, TaskExecutor, TaskGraph};
+use crate::{DryRunExecutor, TaskExecutor, TaskGraph, TaskHook};
 
 /// Factory for creating task execution contexts.
 ///
 /// This struct wraps the visitor and provides methods to create TaskExecutor
 /// and DryRunExecutor instances.
-pub(crate) struct ExecContextFactory<'a, A> {
-    visitor: &'a Visitor<'a, A>,
-    errors: TaskErrorCollector,
+pub(crate) struct ExecContextFactory<'a> {
+    visitor: &'a Visitor<'a>,
     manager: ProcessManager,
     command_factory: CommandFactory<'a>,
 }
 
-impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
+impl<'a> ExecContextFactory<'a> {
     pub(crate) fn new(
-        visitor: &'a Visitor<'a, A>,
-        errors: TaskErrorCollector,
+        visitor: &'a Visitor<'a>,
         manager: ProcessManager,
         engine: &'a Arc<TaskGraph>,
     ) -> Result<Self, super::Error> {
@@ -81,7 +79,6 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
 
         Ok(Self {
             visitor,
-            errors,
             manager,
             command_factory,
         })
@@ -102,10 +99,10 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
         task_cache: TaskCache,
         mut execution_env: EnvironmentVariableMap,
         takes_input: bool,
-        task_access: A,
-    ) -> Result<Option<TaskExecutor<A>>, super::Error> {
+        task_hook: Arc<dyn TaskHook>,
+    ) -> Result<Option<TaskExecutor>, super::Error> {
         let task_id_for_display = self.visitor.display_task_id(&task_id);
-        self.populate_env(&mut execution_env, &task_hash, &task_access);
+        self.populate_env(&mut execution_env, &task_hash, &*task_hook);
         // Overlay only managed values AFTER normal strict/loose filtering.
         // Lookup sees the same freshly validated PATH as the task process.
         if let Some(tools) = &self.visitor.managed_environment {
@@ -127,9 +124,7 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
             takes_input,
             continue_on_error: self.visitor.exec.continue_on_error,
             task_cache,
-            errors: self.errors.clone(),
-            warnings: self.visitor.warnings.clone(),
-            task_access,
+            task_hook,
             platform_env: PlatformEnv::new(),
             run_events: self.visitor.grouping_layer.run_event_sender(),
         }))
@@ -151,7 +146,7 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
         &self,
         execution_env: &mut EnvironmentVariableMap,
         task_hash: &str,
-        task_access: &A,
+        task_hook: &dyn TaskHook,
     ) {
         // Always last to make sure it overwrites any user configured env var.
         execution_env.insert("TURBO_HASH".to_owned(), task_hash.to_owned());
@@ -164,8 +159,8 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
         // enable task access tracing
         // set the trace file env var - frameworks that support this can use it to
         // write out a trace file that we will use to automatically cache the task
-        if task_access.is_enabled() {
-            let (task_access_trace_key, trace_file) = task_access.get_env_var(task_hash);
+        if task_hook.is_enabled() {
+            let (task_access_trace_key, trace_file) = task_hook.get_env_var(task_hash);
             execution_env.insert(task_access_trace_key, trace_file.to_string());
         }
     }

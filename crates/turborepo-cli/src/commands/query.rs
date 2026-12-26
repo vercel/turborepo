@@ -4,17 +4,21 @@ use camino::{Utf8Path, Utf8PathBuf};
 use miette::{Diagnostic, Report, SourceSpan};
 use thiserror::Error;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_query::affected_query::{
-    AffectedQueryInput, AffectedQuerySelector, affected_query_exit_code, build_affected_query,
-};
-use turborepo_query_api::{QueryRun, QueryServer};
+use turborepo_query_api::{AffectedQueryRequest, QueryRun, QueryServer};
 use turborepo_run::builder::RunBuilder;
 use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{
     cli::{self, AffectedArgs, CliCommand, QuerySubcommand},
-    commands::{RunCtx, ls},
+    commands::{
+        RunCtx,
+        affected_query::{
+            AffectedQueryInput, AffectedQuerySelector, affected_query_exit_code,
+            build_affected_query,
+        },
+        ls,
+    },
 };
 
 #[derive(Debug, Diagnostic, Error)]
@@ -126,7 +130,33 @@ async fn execute_query_and_write(
     let result = query_server
         .execute_query(run, query, variables_json)
         .await?;
+    write_query_result(result, query, version, stdout, stderr)
+}
 
+/// Write an already-executed query response to the process streams.
+fn write_query_result_and_print(
+    result: turborepo_query_api::QueryResult,
+    query: &str,
+    version: &str,
+) -> Result<(i32, String), cli::Error> {
+    write_query_result(
+        result,
+        query,
+        version,
+        &mut turborepo_stdio::stdout(),
+        &mut turborepo_stdio::stderr(),
+    )
+}
+
+/// Write a query response and its diagnostics, returning the exit code and
+/// response JSON.
+fn write_query_result(
+    result: turborepo_query_api::QueryResult,
+    query: &str,
+    version: &str,
+    stdout: &mut (impl IoWrite + Send),
+    stderr: &mut (impl IoWrite + Send),
+) -> Result<(i32, String), cli::Error> {
     writeln!(stdout, "{}", with_version_key(&result.result_json, version)).map_err(|source| {
         crate::cli::Error::QueryOutput {
             operation: "execute_query_and_write",
@@ -167,6 +197,16 @@ fn affected_query_input(
         scm_head: scm_head.map(str::to_owned),
         package_filters: args.packages.clone().unwrap_or_default(),
         task_filters: args.tasks.clone().unwrap_or_default(),
+    }
+}
+
+fn affected_query_request(input: &AffectedQueryInput) -> AffectedQueryRequest {
+    let (base, head) = input.resolved_refs();
+    AffectedQueryRequest {
+        base,
+        head,
+        packages: input.package_filters.clone(),
+        tasks: input.task_filters.clone(),
     }
 }
 
@@ -250,9 +290,19 @@ pub(crate) async fn run(
         match &subcommand {
             QuerySubcommand::Affected(args) => {
                 let input = affected_query_input(args, base.opts.scm_base(), base.opts.scm_head());
+                // Diagnostics report typed errors against the equivalent GraphQL document.
                 let query = build_affected_query(&input);
+                let request = affected_query_request(&input);
+                let result = match input.selector {
+                    AffectedQuerySelector::Packages => {
+                        query_server.affected_packages(query_run, request)?
+                    }
+                    AffectedQuerySelector::Tasks => {
+                        query_server.affected_tasks(query_run, request)?
+                    }
+                };
                 let (exit_code, result_json) =
-                    execute_query_and_print(query_run, query_server, &query, None, version).await?;
+                    write_query_result_and_print(result, &query, version)?;
 
                 if exit_code != 0 {
                     return Ok(exit_code);
@@ -567,6 +617,38 @@ mod tests {
             >,
         > {
             Box::pin(async { unreachable!("no network server is started by this test") })
+        }
+
+        fn affected_packages(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _request: turborepo_query_api::AffectedQueryRequest,
+        ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn affected_tasks(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _request: turborepo_query_api::AffectedQueryRequest,
+        ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn list_packages(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+        ) -> Result<Vec<turborepo_query_api::QueryPackage>, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn package_details(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _packages: Vec<String>,
+        ) -> Result<Vec<turborepo_query_api::QueryPackageDetail>, turborepo_query_api::Error>
+        {
+            unreachable!("recording fake only serves GraphQL documents")
         }
     }
 
