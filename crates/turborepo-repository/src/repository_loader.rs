@@ -1,9 +1,8 @@
+use std::collections::HashMap;
 #[cfg(test)]
 use std::io::ErrorKind;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+#[cfg(test)]
+use std::sync::Arc;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_lockfiles::Lockfile;
@@ -84,18 +83,9 @@ impl LoadOptions {
     }
 }
 
-#[derive(Clone)]
-struct LoadedRoot {
-    plan: ContributorPlan,
-    javascript: Option<ResolvedJavaScript>,
-}
-
 #[derive(Clone, Default)]
 pub struct RepositoryLoader {
     registry: Registry,
-    // Compatibility for load_root_package_json -> configure callers. Explicit
-    // run/watch paths move the observation directly instead. Each load revalidates.
-    loaded_plans: Arc<Mutex<HashMap<AbsoluteSystemPathBuf, LoadedRoot>>>,
     probe_env: ProbeEnv,
 }
 
@@ -114,7 +104,6 @@ impl RepositoryLoader {
     pub fn new(future_flags: &impl serde::Serialize) -> Self {
         Self {
             registry: Registry::from_flags(future_flags),
-            loaded_plans: Default::default(),
             probe_env: ProbeEnv::default(),
         }
     }
@@ -139,33 +128,6 @@ impl RepositoryLoader {
         self.registry.is_enabled(id)
     }
 
-    /// Load the JavaScript root, validating every enabled native root as well.
-    /// A missing package.json is valid only for a recognized native workspace;
-    /// merely having a native manifest (or enabling its flag) is insufficient.
-    #[allow(
-        clippy::result_large_err,
-        reason = "preserve the repository's typed package graph diagnostics"
-    )]
-    pub fn load_root_package_json(
-        &self,
-        repo_root: &AbsoluteSystemPath,
-    ) -> Result<Option<PackageJson>, package_graph::Error> {
-        // Invalidate before observing so failed revalidation cannot leave a
-        // stale successful plan available to configure.
-        self.loaded_plans
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(repo_root);
-        let (package_json, javascript, plan) = self
-            .observe_root(repo_root)?
-            .into_graph_parts_with_javascript()?;
-        self.loaded_plans
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(repo_root.to_owned(), LoadedRoot { plan, javascript });
-        Ok(package_json)
-    }
-
     /// Explicit generation boundary: revalidate roots using this feature set.
     /// Recreate the feature set when configuration flags change. The caller
     /// must use the returned plan, not independently probe again.
@@ -183,30 +145,6 @@ impl RepositoryLoader {
                 RootObservationError::Bootstrap(error) => error.into(),
                 RootObservationError::PackageJson(error) => error.into(),
             })
-    }
-
-    pub fn configure_with_plan<'a>(
-        &self,
-        builder: PackageGraphBuilder<'a>,
-        plan: &ContributorPlan,
-    ) -> PackageGraphBuilder<'a> {
-        builder
-            .with_probe_env(self.probe_env.clone())
-            .with_bootstrap_plan(plan)
-    }
-
-    pub fn configure<'a>(&self, builder: PackageGraphBuilder<'a>) -> PackageGraphBuilder<'a> {
-        let builder = builder.with_probe_env(self.probe_env.clone());
-        let plans = self
-            .loaded_plans
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match plans.get(builder.repository_root()) {
-            Some(loaded) => builder
-                .with_bootstrap_plan(&loaded.plan)
-                .with_resolved_javascript(loaded.javascript.clone()),
-            None => builder.with_bootstrap_registry(&self.registry),
-        }
     }
 
     /// Build a full package graph from a previously observed root.
@@ -276,7 +214,9 @@ impl RepositoryLoader {
         if skip_external_dependencies {
             builder = builder.without_external_dependencies();
         }
-        self.configure_with_plan(builder, plan)
+        builder
+            .with_probe_env(self.probe_env.clone())
+            .with_bootstrap_plan(plan)
             .with_contributor_prefetch(prefetch_contributors)
     }
 }
@@ -294,6 +234,17 @@ mod tests {
             experimental_go_workspaces: true,
             ..FutureFlags::default()
         })
+    }
+
+    fn observed_root_manifest(
+        loader: &RepositoryLoader,
+        root: &AbsoluteSystemPath,
+    ) -> Result<Option<PackageJson>, package_graph::Error> {
+        loader
+            .observe_root(root)?
+            .into_graph_parts_with_javascript()
+            .map(|(package_json, _, _)| package_json)
+            .map_err(package_graph::Error::from)
     }
 
     struct CountingBootstrap {
@@ -346,7 +297,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn optional_root_loading_and_configuration_share_one_recognition() {
+    async fn optional_root_observation_shares_one_recognition() {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -358,17 +309,15 @@ mod tests {
             ..RepositoryLoader::default()
         };
         // Neither a package.json nor a real native manifest is a prerequisite.
-        let javascript = features.load_root_package_json(root).unwrap();
-        assert!(javascript.is_none());
+        let observation = features.observe_root(root).unwrap();
+        assert!(observation.root_package_json().is_none());
         features
-            .clone()
-            .configure(PackageGraphBuilder::new_optional(root, javascript))
-            .build_lazy()
+            .load_lazy(observation, LoadOptions::new())
             .await
             .unwrap();
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
-        // Loading again is an explicit generation boundary, not a stale cache hit.
-        features.load_root_package_json(root).unwrap();
+        // Observing again is an explicit generation boundary, not a stale cache hit.
+        features.observe_root(root).unwrap();
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
@@ -427,16 +376,16 @@ mod tests {
             let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
             let enabled = all_native_features();
             assert!(matches!(
-                enabled.load_root_package_json(root),
+                observed_root_manifest(&enabled, root),
                 Err(package_graph::Error::PackageJson(crate::package_json::Error::Io { source: io, .. }))
                     if io.kind() == ErrorKind::NotFound
             ));
             root.join_component(manifest)
                 .create_with_contents(contents)
                 .unwrap();
-            assert!(enabled.load_root_package_json(root).unwrap().is_none());
+            assert!(observed_root_manifest(&enabled, root).unwrap().is_none());
             assert!(matches!(
-                RepositoryLoader::default().load_root_package_json(root),
+                observed_root_manifest(&RepositoryLoader::default(), root),
                 Err(package_graph::Error::PackageJson(_))
             ));
         }
@@ -461,7 +410,7 @@ mod tests {
                 .create_with_contents(contents)
                 .unwrap();
             assert!(matches!(
-                all_native_features().load_root_package_json(root),
+                observed_root_manifest(&all_native_features(), root),
                 Err(package_graph::Error::PackageJson(_))
             ));
         }
@@ -629,13 +578,11 @@ mod tests {
             .create_with_contents("[package]\nname = \"native-lib\"\nversion = \"0.1.0\"\n")
             .unwrap();
         let features = all_native_features();
-        let root_package_json = features.load_root_package_json(root).unwrap();
         let graph = features
-            .configure(
-                PackageGraphBuilder::new_optional(root, root_package_json)
-                    .with_single_package_mode(true),
+            .load_lazy(
+                features.observe_root(root).unwrap(),
+                LoadOptions::new().with_single_package_mode(true),
             )
-            .build_lazy()
             .await
             .unwrap();
         for name in ["native-workspace", "native-lib"] {
@@ -664,9 +611,7 @@ mod tests {
                         .create_with_contents("{}")
                         .unwrap();
                 }
-                let error = all_native_features()
-                    .load_root_package_json(root)
-                    .unwrap_err();
+                let error = observed_root_manifest(&all_native_features(), root).unwrap_err();
                 let package_graph::Error::Bootstrap(error) = error else {
                     panic!("expected bootstrap error, got {error}");
                 };
@@ -675,8 +620,7 @@ mod tests {
                 assert!(std::error::Error::source(&error).is_some());
             }
             assert!(
-                RepositoryLoader::default()
-                    .load_root_package_json(root)
+                observed_root_manifest(&RepositoryLoader::default(), root)
                     .unwrap()
                     .is_some()
             );
@@ -684,7 +628,7 @@ mod tests {
                 .create_with_contents("{")
                 .unwrap();
             assert!(matches!(
-                all_native_features().load_root_package_json(root),
+                observed_root_manifest(&all_native_features(), root),
                 Err(package_graph::Error::PackageJson(_))
             ));
         }
@@ -710,9 +654,8 @@ mod tests {
             .unwrap();
 
         let features = RepositoryLoader::new(&FutureFlags::default());
-        let package_json = features.load_root_package_json(root).unwrap();
-        assert!(package_json.is_some());
         let observation = features.observe_root(root).unwrap();
+        assert!(observation.root_package_json().is_some());
         let graph = features
             .load(observation, LoadOptions::new())
             .await

@@ -8831,6 +8831,7 @@ dependencies = [
  "turborepo-task-hash",
  "turborepo-task-id",
  "turborepo-telemetry",
+ "turborepo-testkit",
  "turborepo-tracing",
  "turborepo-tui",
  "turborepo-turbo-json",
@@ -9311,8 +9312,17 @@ name = "turborepo-testkit"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
  "serde_json",
+ "temp-env",
  "tempfile",
+ "tokio",
+ "turborepo-cli",
+ "turborepo-run",
+ "turborepo-run-summary",
+ "turborepo-signals",
+ "turborepo-task-id",
+ "turborepo-telemetry",
  "which",
 ]
 

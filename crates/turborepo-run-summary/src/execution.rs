@@ -78,7 +78,7 @@ impl<'a> ExecutionSummary<'a> {
         path: AbsoluteSystemPathBuf,
         failed_tasks: Vec<&T>,
     ) {
-        let maybe_full_turbo = if self.cached == self.attempted && self.attempted > 0 {
+        let maybe_full_turbo = if self.is_full_turbo() {
             ui.rainbow(">>> FULL TURBO").to_string()
         } else {
             String::new()
@@ -172,6 +172,15 @@ impl<'a> ExecutionSummary<'a> {
 
     fn successful(&self) -> usize {
         self.success + self.cached
+    }
+
+    /// Every attempted task came from the cache, and at least one task ran.
+    pub(crate) fn is_full_turbo(&self) -> bool {
+        self.cached == self.attempted && self.attempted > 0
+    }
+
+    pub(crate) fn success(&self) -> usize {
+        self.success
     }
 
     // Used in observability/otel.rs to populate RunMetricsPayload.attempted_tasks

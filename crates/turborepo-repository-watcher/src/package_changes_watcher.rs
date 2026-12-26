@@ -1730,7 +1730,7 @@ mod test {
                 experimental_cargo_workspaces: true,
                 ..FutureFlags::default()
             })
-            .load_root_package_json(&repo_root)
+            .observe_root(&repo_root)
             .is_err()
         );
         assert!(initialize_test_state(&repo_root, true).await.is_none());

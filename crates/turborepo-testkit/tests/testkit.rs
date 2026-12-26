@@ -371,3 +371,66 @@ fn spawned_child_observes_isolated_env_and_working_directory() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn in_process_run_executes_tasks_with_the_isolated_env_policy() -> Result<()> {
+    let repo = TestRepo::builder()
+        .file(
+            "package.json",
+            r#"{"name":"synthetic","private":true,"packageManager":"npm@10.5.0","workspaces":["apps/*"]}"#,
+        )
+        .file(
+            "apps/web/package.json",
+            r#"{"name":"web","scripts":{"build":"node -e \"require('fs').writeFileSync('env.json', JSON.stringify({ci: process.env.CI ?? null, token: process.env.TURBO_TOKEN ?? null, some: process.env.SOME_ENV_VAR ?? null}))\""}}"#,
+        )
+        .file(
+            "turbo.json",
+            r#"{"globalEnv":["SOME_ENV_VAR"],"tasks":{"build":{"cache":false}}}"#,
+        )
+        .build()?;
+
+    let outcome = temp_env::with_var("TURBO_TOKEN", Some("leak"), || {
+        repo.run_with_env(
+            &["run", "build", "--output-logs=none", "--filter=web"],
+            &[("SOME_ENV_VAR", "hi")],
+        )
+    })?;
+
+    assert_eq!(outcome.exit_code(), 0);
+    assert_eq!((outcome.cached(), outcome.attempted()), (0, 1));
+    assert_eq!(outcome.success(), 1);
+
+    let env: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(repo.root().join("apps/web/env.json"))?)?;
+    assert_eq!(env["ci"], serde_json::Value::Null);
+    assert_eq!(env["token"], serde_json::Value::Null);
+    assert_eq!(env["some"], "hi");
+
+    Ok(())
+}
+
+#[test]
+fn in_process_run_selects_managed_tools_for_a_locked_repository() -> Result<()> {
+    let repo = TestRepo::builder()
+        .file(
+            "package.json",
+            r#"{"name":"synthetic","private":true,"packageManager":"npm@10.5.0","workspaces":["apps/*"]}"#,
+        )
+        .file(
+            "apps/web/package.json",
+            r#"{"name":"web","scripts":{"build":"exit 0"}}"#,
+        )
+        .file(
+            "turbo.json",
+            r#"{"futureFlags":{"experimentalSetup":true},"tasks":{"build":{"cache":false}}}"#,
+        )
+        .file("turbo.lock", "{not a lock}")
+        .build()?;
+
+    let error = repo
+        .run(&["run", "build"])
+        .expect_err("a malformed turbo.lock must fail managed selection");
+    let error = format!("{error:#}");
+    assert!(error.contains("turbo setup"), "{error}");
+    Ok(())
+}
