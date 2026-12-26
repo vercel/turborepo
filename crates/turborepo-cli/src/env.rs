@@ -106,7 +106,7 @@ impl Env {
     }
 
     /// The detected CI vendor, when running under a recognized CI provider.
-    pub fn ci_vendor(&self) -> Option<&'static Vendor> {
+    pub fn ci_vendor(&self) -> Option<Vendor> {
         Vendor::infer_in(|name| self.var(name).map(str::to_owned))
     }
 
@@ -120,7 +120,7 @@ impl Env {
     pub fn ambient(&self) -> Ambient {
         Ambient {
             has_turbo_token: self.has_turbo_token(),
-            ci_vendor_constant: self.ci_vendor().map(|vendor| vendor.constant),
+            ci_vendor_constant: self.ci_vendor().map(Vendor::constant),
         }
     }
 
