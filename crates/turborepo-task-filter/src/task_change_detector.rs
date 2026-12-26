@@ -399,7 +399,7 @@ mod tests {
             package_manager: JsPackageManager::npm(),
         };
 
-        let builder = PackageGraph::builder(repo_root, root_package_json)
+        let builder = turborepo_javascript::graph_builder(repo_root, root_package_json)
             .with_package_discovery(move || {
                 let response = response.clone();
                 async move { Ok(response) }
@@ -1042,7 +1042,7 @@ mod tests {
             workspaces: vec![WorkspaceData::new(manifest.clone(), None).unwrap()],
             package_manager: JsPackageManager::npm(),
         };
-        let pkg_graph = PackageGraph::builder(root, PackageJson::default())
+        let pkg_graph = turborepo_javascript::graph_builder(root, PackageJson::default())
             .with_package_discovery(move || {
                 let response = response.clone();
                 async move { Ok(response) }

@@ -107,9 +107,7 @@ impl Relationship {
 /// The internal targets that task ordering follows from a package's
 /// relationships. The first declaration of each name wins, peers do not order
 /// tasks, and duplicate targets keep the first dependency kind.
-pub(crate) fn internal_task_dependencies(
-    relationships: &[Relationship],
-) -> Vec<(&str, DependencyKind)> {
+pub fn internal_task_dependencies(relationships: &[Relationship]) -> Vec<(&str, DependencyKind)> {
     let mut seen = std::collections::HashSet::new();
     let mut internal = std::collections::HashMap::new();
     for relationship in relationships {

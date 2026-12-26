@@ -105,7 +105,7 @@ fn graph(root: &AbsoluteSystemPath) -> PackageGraph {
         .build()
         .unwrap()
         .block_on(
-            PackageGraph::builder_optional(root, None)
+            turborepo_javascript::graph_builder_optional(root, None)
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(ObservedCargoWorkspace(root.to_owned())))
                 .build(),

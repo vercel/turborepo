@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
+use turborepo_javascript::JavaScriptLockfileSnapshots;
 use turborepo_repository::{
     change_mapper::{
         AllPackageChangeReason, ChangeMapper, ChangedResolutionFile, Error,

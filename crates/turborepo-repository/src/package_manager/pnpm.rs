@@ -358,7 +358,7 @@ enum LinkWorkspacePackages {
 /// workspace globs, `linkWorkspacePackages`, and catalogs all come from the
 /// same read.
 #[derive(Debug, Clone)]
-pub(crate) struct PnpmWorkspaceFile {
+pub struct PnpmWorkspaceFile {
     path: &'static str,
     workspace: Arc<PnpmWorkspace>,
 }

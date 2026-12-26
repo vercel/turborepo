@@ -1186,7 +1186,7 @@ mod tests {
             &repo_root.join_component("package.json"),
         )
         .unwrap();
-        let graph = turborepo_repository::package_graph::PackageGraph::builder(repo_root, pkg_json)
+        let graph = turborepo_javascript::graph_builder(repo_root, pkg_json)
             .build()
             .await
             .unwrap();

@@ -1219,7 +1219,7 @@ mod test {
             .create_with_contents(serde_json::to_string(&json!({ "name": "other" })).unwrap())
             .unwrap();
 
-        PackageGraph::builder(repo_root, PackageJson::from_value(root_json).unwrap())
+        turborepo_javascript::graph_builder(repo_root, PackageJson::from_value(root_json).unwrap())
             .build()
             .await
             .unwrap()
@@ -1231,7 +1231,7 @@ mod test {
             package_manager::JsPackageManager, test_support::StaticPackageDiscovery,
         };
 
-        PackageGraph::builder(
+        turborepo_javascript::graph_builder(
             repo_root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
@@ -1662,7 +1662,7 @@ mod test {
     }
 
     async fn cargo_graph(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
-        PackageGraph::builder_optional(repo_root, None)
+        turborepo_javascript::graph_builder_optional(repo_root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(CargoFixtureContributor {
                 repo_root: repo_root.clone(),
@@ -1792,7 +1792,7 @@ mod test {
     async fn uv_virtual_environment_hashes_but_python_selector_is_projected() {
         let tmp = tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
-        let graph = PackageGraph::builder_optional(&root, None)
+        let graph = turborepo_javascript::graph_builder_optional(&root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(UvFixtureContributor {
                 repo_root: root.clone(),

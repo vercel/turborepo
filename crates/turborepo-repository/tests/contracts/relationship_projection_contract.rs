@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 use serde_json::Value;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::{
-    package_graph::{PackageGraph, PackageName, PruneDependencyMode},
+    package_graph::{PackageName, PruneDependencyMode},
     package_json::PackageJson,
 };
 use turborepo_testkit::{combined_output, run_turbo, setup};
@@ -403,7 +403,7 @@ async fn typed_projections_match_the_contract_fixture_graph_and_prune_closures()
     setup_fixture(tempdir.path());
     let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
     let root_package_json = PackageJson::load(&root.join_component("package.json")).unwrap();
-    let graph = PackageGraph::builder(&root, root_package_json)
+    let graph = turborepo_javascript::graph_builder(&root, root_package_json)
         .build()
         .await
         .unwrap();

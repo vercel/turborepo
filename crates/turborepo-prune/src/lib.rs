@@ -29,11 +29,11 @@ use turbopath::{
     RelativeUnixPath, RelativeUnixPathBuf,
 };
 use turborepo_config::{CONFIG_FILE, CONFIG_FILE_JSONC};
+use turborepo_javascript::{
+    PatchPathError, resolve_patch_source_path as resolve_prune_patch_source_path,
+};
 use turborepo_repository::{
-    package_graph::{
-        self, PackageGraph, PackageName, PackageTaskContext, PackageTaskContextKind,
-        PatchPathError, resolve_prune_patch_source_path,
-    },
+    package_graph::{self, PackageGraph, PackageName, PackageTaskContext, PackageTaskContextKind},
     package_json::PackageJson,
     prune_knowledge::{
         PruneCopy, PruneDomainId, PruneFile, PruneFileTarget, PruneOptions, PrunePlan,
@@ -1774,7 +1774,7 @@ mod tests {
             })
         };
         if include_javascript {
-            PackageGraph::builder(
+            turborepo_javascript::graph_builder(
                 root,
                 PackageJson::from_value(json!({
                     "name": "repo",
@@ -1792,7 +1792,7 @@ mod tests {
             .await
             .unwrap()
         } else {
-            PackageGraph::builder_optional(root, None)
+            turborepo_javascript::graph_builder_optional(root, None)
                 .with_contributor(native())
                 .build()
                 .await
@@ -1998,7 +1998,7 @@ mod tests {
         let domain = cargo::PRUNE_DOMAIN.clone();
         let go_domain = go::PRUNE_DOMAIN.clone();
         let python_domain = uv::PRUNE_DOMAIN.clone();
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo", "packageManager": "npm@10.5.0"
@@ -2161,7 +2161,7 @@ mod tests {
             )
         })
         .collect();
-        let graph = PackageGraph::builder(
+        let graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo", "packageManager": "npm@10.5.0",
@@ -2328,7 +2328,7 @@ mod tests {
     async fn internal_dependencies_includes_all_cycle_members() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let package_graph = PackageGraph::builder(
+        let package_graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo",
@@ -2399,7 +2399,7 @@ mod tests {
             .unwrap();
 
         let web = PackageName::from("web");
-        let package_graph = PackageGraph::builder(
+        let package_graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo",
@@ -2504,7 +2504,7 @@ mod tests {
     async fn internal_dependencies_excludes_dev_dependencies_with_production() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let package_graph = PackageGraph::builder(
+        let package_graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo",
@@ -2586,7 +2586,7 @@ mod tests {
     async fn internal_dependencies_includes_non_optional_peer_workspaces() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let package_graph = PackageGraph::builder(
+        let package_graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo",
@@ -2666,7 +2666,7 @@ mod tests {
     async fn internal_dependencies_includes_non_optional_peer_workspaces_with_production() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
-        let package_graph = PackageGraph::builder(
+        let package_graph = turborepo_javascript::graph_builder(
             &root,
             PackageJson::from_value(json!({
                 "name": "repo",

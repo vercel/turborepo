@@ -311,10 +311,7 @@ mod tests {
         assert_eq!(cargo_domain.as_str(), "cargo");
         assert_eq!(go_domain.as_str(), "go");
         assert_eq!(uv_domain.as_str(), "python");
-        assert_eq!(
-            crate::package_graph::javascript_prune::PRUNE_DOMAIN.as_str(),
-            "javascript"
-        );
+        assert_eq!(crate::package_graph::PRUNE_DOMAIN.as_str(), "javascript");
         assert_ne!(cargo_domain, go_domain);
         assert_ne!(cargo_domain, uv_domain);
         assert_ne!(go_domain, uv_domain);

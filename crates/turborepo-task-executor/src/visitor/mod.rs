@@ -985,7 +985,7 @@ mod recursive_script_tests {
 
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_repository::{
-        package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME},
+        package_graph::{PackageName, ROOT_PKG_NAME},
         package_json::PackageJson,
         package_manager::JsPackageManager,
     };
@@ -1022,7 +1022,7 @@ mod recursive_script_tests {
             scripts: BTreeMap::from([("something".into(), Spanned::new("turbo run build".into()))]),
             ..Default::default()
         };
-        let graph = PackageGraph::builder(&root, root_manifest)
+        let graph = turborepo_javascript::graph_builder(&root, root_manifest)
             .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::from([(
                 root.join_components(&["packages", "util", "package.json"]),
@@ -1229,7 +1229,7 @@ mod visitor_tests {
                 .unwrap();
         }
         let root_package = PackageJson::load(&repo_root.join_component("package.json")).unwrap();
-        PackageGraph::builder(repo_root, root_package)
+        turborepo_javascript::graph_builder(repo_root, root_package)
             .build()
             .await
             .unwrap()

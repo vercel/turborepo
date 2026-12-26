@@ -108,7 +108,7 @@ fn go_build_definition_is_invariant_across_task_entrypoints() {
         .unwrap();
     let graph = runtime
         .block_on(
-            PackageGraph::builder_optional(&root, None)
+            turborepo_javascript::graph_builder_optional(&root, None)
                 .with_package_jsons(Some(HashMap::new()))
                 .with_contributor(Arc::new(GoObservation { root: root.clone() }))
                 .build(),
@@ -180,7 +180,7 @@ fn shared_api_graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
         .unwrap();
     runtime
         .block_on(
-            PackageGraph::builder(root, PackageJson::default())
+            turborepo_javascript::graph_builder(root, PackageJson::default())
                 .with_package_discovery(StaticPackageDiscovery::empty(JsPackageManager::npm()))
                 .with_lockfile(Some(Box::new(super::MockLockfile)))
                 .with_package_jsons(Some(package_jsons! { root, "api" => [] }))

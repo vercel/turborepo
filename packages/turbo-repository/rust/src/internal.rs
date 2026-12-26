@@ -516,13 +516,10 @@ fn packages_from_graph(graph: &PackageGraph) -> Result<Vec<Package>, Error> {
 mod tests {
     use std::{collections::HashMap, sync::Arc};
 
-    use turborepo_repository::{
-        package_graph::PackageGraphBuilder,
-        toolchain::{
-            DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-            DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-            WorkspaceRoot,
-        },
+    use turborepo_repository::toolchain::{
+        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
+        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
+        WorkspaceRoot,
     };
     use turborepo_spanned::Spanned;
 
@@ -589,7 +586,7 @@ mod tests {
                 },
             ),
         ]);
-        let graph = PackageGraphBuilder::new(&root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(package_jsons))
             .with_allow_no_package_manager(true)
@@ -611,7 +608,7 @@ mod tests {
     async fn package_listing_uses_scope_kind_not_provenance() {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::new(temp.path().to_string_lossy().to_string()).unwrap();
-        let graph = PackageGraphBuilder::new(&root, PackageJson::default())
+        let graph = turborepo_javascript::graph_builder(&root, PackageJson::default())
             .with_package_manager(JsPackageManager::npm())
             .with_package_jsons(Some(HashMap::new()))
             .with_allow_no_package_manager(true)
