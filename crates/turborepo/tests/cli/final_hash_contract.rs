@@ -131,7 +131,7 @@ fn setup_lockfile_fixture(dir: &Path, pm_name: &str) {
     let base_fixture =
         repo_root.join("turborepo-tests/integration/fixtures/lockfile_aware_caching");
     let pm_overlay = repo_root.join(format!(
-        "turborepo-tests/integration/tests/lockfile-aware-caching/{pm_name}"
+        "turborepo-tests/integration/fixtures/lockfile_aware_caching_overlays/{pm_name}"
     ));
 
     setup::copy_dir_all(&base_fixture, dir).unwrap();
