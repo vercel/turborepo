@@ -15,7 +15,6 @@ native-tls = ["turborepo-api-client/native-tls"]
 rustls-tls = ["turborepo-http/rustls-tls"]
 
 [dependencies]
-chrono.workspace = true
 hostname = "0.3.1"
 rand = "0.9.3"
 reqwest.workspace = true
@@ -39,6 +38,7 @@ url = { workspace = true }
 webbrowser = { workspace = true }
 
 [dev-dependencies]
+chrono = { workspace = true }
 http = { workspace = true }
 httpmock = { workspace = true }
 insta = { workspace = true }

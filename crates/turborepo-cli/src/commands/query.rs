@@ -1,6 +1,6 @@
 use std::{fs, io::Write as IoWrite, sync::Arc};
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use miette::{Diagnostic, Report, SourceSpan};
 use thiserror::Error;
 use turbopath::AbsoluteSystemPathBuf;
@@ -13,7 +13,7 @@ use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{
-    cli::{self, AffectedArgs, QuerySubcommand},
+    cli::{self, AffectedArgs, CliCommand, QuerySubcommand},
     commands::{RunCtx, ls},
 };
 
@@ -167,6 +167,49 @@ fn affected_query_input(
         scm_head: scm_head.map(str::to_owned),
         package_filters: args.packages.clone().unwrap_or_default(),
         task_filters: args.tasks.clone().unwrap_or_default(),
+    }
+}
+
+/// Runs a GraphQL query against the repository graph.
+pub(crate) struct Query {
+    pub subcommand: Option<QuerySubcommand>,
+    pub query: Option<String>,
+    pub variables: Option<Utf8PathBuf>,
+    pub schema: bool,
+}
+
+/// The run context and query server the query command reads.
+pub(crate) struct QueryContext {
+    pub base: RunCtx,
+    pub query_server: Arc<dyn QueryServer>,
+}
+
+impl CliCommand for Query {
+    type Context = QueryContext;
+    const NAME: &'static str = "query";
+
+    async fn run(
+        self,
+        context: QueryContext,
+        event: CommandEventBuilder,
+    ) -> Result<i32, cli::Error> {
+        event.track_ui_mode(context.base.ui_mode());
+        let Query {
+            subcommand,
+            query,
+            variables,
+            schema,
+        } = self;
+        run(
+            context.base,
+            event,
+            subcommand,
+            query,
+            variables.as_deref(),
+            schema,
+            context.query_server.as_ref(),
+        )
+        .await
     }
 }
 

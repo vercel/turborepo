@@ -303,7 +303,7 @@ impl<'a> ToolchainCommandProvider<'a> {
 impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandProvider<'a> {
     fn has_command(&self, task_id: &TaskId) -> bool {
         match self.command_overrides.get(task_id) {
-            Some(TaskCommandOverride::OptOut) => false,
+            Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => false,
             Some(TaskCommandOverride::Argv(argv)) => !argv.is_empty(),
             None => self
                 .package_graph
@@ -326,7 +326,7 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
         // while retaining ecosystem framing.
         let command_override = self.command_overrides.get(task_id);
         let override_command = match command_override {
-            Some(TaskCommandOverride::OptOut) => return Ok(None),
+            Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => return Ok(None),
             Some(TaskCommandOverride::Argv(argv)) => Some(argv.as_slice()),
             None => None,
         };

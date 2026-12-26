@@ -259,6 +259,7 @@ fn summary_command(
     match &task_definition.command {
         Some(turborepo_types::TaskCommandOverride::Argv(argv)) => argv.join(" "),
         Some(turborepo_types::TaskCommandOverride::OptOut) => "<OPT OUT>".to_string(),
+        Some(turborepo_types::TaskCommandOverride::Aggregate) => "<AGGREGATE>".to_string(),
         None => package_context
             .native_tasks()
             .get(task)

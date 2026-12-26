@@ -297,6 +297,14 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 .into_iter()
                 .map(|(definition, _)| definition),
         );
+        // An expanded command is an alternative to executing the original,
+        // not extra work. Keep that command if its configuration or arguments
+        // would be lost by moving execution to independently resolved tasks.
+        let task_args = TaskArgs::new(&self.pass_through_args, &self.requested_tasks);
+        let pass_through = task_args.args_for_task(task_id.as_inner());
+        let can_expand = !self.tasks_only
+            && pass_through.is_none()
+            && processed_task_definition == TaskConfig::default();
         let had_explicit_cache = processed_task_definition.cache.is_some();
         if let Some(context) = package_context.as_ref() {
             let defaults = native_contract
@@ -320,11 +328,16 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             command_override
         };
 
-        if task_def.command.is_none()
-            && let NativeTaskExecution::Aggregate(dependencies) = &native_execution
-        {
-            let task_args = TaskArgs::new(&self.pass_through_args, &self.requested_tasks);
-            if task_args.args_for_task(task_id.as_inner()).is_some() {
+        let dependencies = match (&task_def.command, &native_execution) {
+            (None, NativeTaskExecution::Aggregate(dependencies)) => Some(dependencies.as_ref()),
+            (None, NativeTaskExecution::Command(command)) if can_expand => command.expansion(),
+            _ => None,
+        };
+        if let Some(dependencies) = dependencies {
+            if defines_task {
+                task_def.command = Some(TaskCommandOverride::Aggregate);
+            }
+            if pass_through.is_some() {
                 let alternatives = dependencies
                     .iter()
                     .map(|dependency| format!("{}#{dependency}", task_id.package()))
@@ -364,7 +377,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // where it does.
         let executes = match &task_def.command {
             Some(turborepo_types::TaskCommandOverride::Argv(_)) => true,
-            Some(turborepo_types::TaskCommandOverride::OptOut) => false,
+            Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => false,
             None => defines_task,
         };
 
@@ -415,10 +428,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                         })
                 })
                 .collect::<Result<_, _>>()?;
-            let task_args = TaskArgs::new(&self.pass_through_args, &self.requested_tasks);
             let empty_environment = turborepo_repository::toolchain::TaskIOEnvironment::default();
             let context = turborepo_repository::toolchain::TaskIOContext {
-                task_args: task_args.args_for_task(task_id.as_inner()),
+                task_args: pass_through,
                 environment: package_context
                     .task_contract()
                     .environment_domain()

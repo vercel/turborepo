@@ -38,6 +38,11 @@ expression: "json[\"data\"][\"package\"][\"tasks\"]"
       "name": "test",
       "script": null,
       "command": "cargo test --package=app --locked"
+    },
+    {
+      "name": "test:bin:app",
+      "script": null,
+      "command": "cargo test --package=app --locked --bin app"
     }
   ]
 }

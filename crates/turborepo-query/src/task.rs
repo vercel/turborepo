@@ -163,7 +163,7 @@ impl RepositoryTask {
             .and_then(|definition| definition.command.as_ref())
         {
             Some(TaskCommandOverride::Argv(_)) => true,
-            Some(TaskCommandOverride::OptOut) => false,
+            Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => false,
             None => self
                 .package
                 .run()
@@ -182,7 +182,7 @@ impl RepositoryTask {
             .and_then(|definition| definition.command.as_ref())
         {
             Some(TaskCommandOverride::Argv(argv)) => Some(argv.join(" ")),
-            Some(TaskCommandOverride::OptOut) => None,
+            Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => None,
             None => self
                 .package
                 .run()

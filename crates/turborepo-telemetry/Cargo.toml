@@ -13,12 +13,12 @@ concept = "Anonymous product telemetry: events, opt-out, and upload."
 workspace = true
 
 [dev-dependencies]
+futures = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [dependencies]
 config = { version = "0.13.4", default-features = false, features = ["json"] }
-futures = { workspace = true }
 hex = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 serde = { workspace = true, features = ["derive"] }

@@ -391,6 +391,74 @@ fn test_self_hosted_sso_login_reports_a_configured_team_as_connected() {
 }
 
 #[test]
+fn test_login_reports_configuration_error() {
+    let tempdir = tempfile::tempdir().unwrap();
+    fs::write(
+        tempdir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    fs::write(tempdir.path().join("turbo.json"), "{").unwrap();
+    let output = run_turbo(tempdir.path(), &["login", "--sso-team", "my-team"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+    assert!(
+        stderr.contains("Unable to read repository configuration"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("invalid JSON"), "{stderr}");
+}
+
+#[test]
+fn test_unlink_succeeds_without_remote_cache_config() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let output = run_turbo(tempdir.path(), &["unlink"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("No Remote Caching config found"),
+        "{stdout}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
+}
+
+#[test]
+fn test_unlink_reports_configuration_error() {
+    let tempdir = tempfile::tempdir().unwrap();
+    fs::write(
+        tempdir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    fs::write(tempdir.path().join("turbo.json"), "{").unwrap();
+    let output = run_turbo(tempdir.path(), &["unlink"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+    assert!(
+        stderr.contains("Unable to read repository configuration"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("invalid JSON"), "{stderr}");
+}
+
+#[test]
 fn test_unlink_test_run() {
     let tempdir = tempfile::tempdir().unwrap();
     let output = run_turbo(tempdir.path(), &["unlink", "--__test-run"]);
