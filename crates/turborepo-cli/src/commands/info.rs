@@ -5,6 +5,7 @@ use std::{
 };
 
 use sysinfo::{RefreshKind, System, SystemExt};
+use turborepo_daemon::{DaemonConnector, DaemonConnectorError};
 use turborepo_repository::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
     package_json::PackageJson,
@@ -13,10 +14,7 @@ use turborepo_repository::{
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use super::ConfigCtx;
-use crate::{
-    DaemonConnector, DaemonConnectorError,
-    cli::{CliCommand, Error as CliError},
-};
+use crate::cli::{CliCommand, Error as CliError};
 
 // https://superuser.com/questions/1749781/how-can-i-check-if-the-environment-is-wsl-from-a-shell-script/1749811#1749811
 fn is_wsl() -> bool {

@@ -14,7 +14,7 @@ mod capabilities;
 mod cli;
 mod commands;
 mod config;
-pub mod devtools;
+mod devtools;
 mod env;
 #[cfg(feature = "heap-dhat")]
 mod heap_profile;
@@ -60,10 +60,6 @@ pub mod test_support {
     }
 }
 
-// Re-export daemon types from the new crate location
-pub use turborepo_daemon::{
-    DaemonClient, DaemonConnector, DaemonConnectorError, DaemonError, Paths as DaemonPaths,
-};
 pub use turborepo_query_api::QueryServer;
 
 pub use crate::{cli::Args, env::Env, invocation::Invocation, panic_handler::panic_handler};

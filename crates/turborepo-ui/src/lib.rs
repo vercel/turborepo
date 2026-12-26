@@ -5,7 +5,4 @@
 mod color_selector;
 mod terminal_sink;
 
-pub use crate::{
-    color_selector::ColorSelector,
-    terminal_sink::{ScreenGuard, TerminalSink, has_bare_lf, normalize_newlines},
-};
+pub use crate::terminal_sink::{ScreenGuard, TerminalSink, has_bare_lf, normalize_newlines};

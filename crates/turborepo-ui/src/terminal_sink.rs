@@ -9,7 +9,7 @@ use std::{
 use turborepo_log::{Level, LogEvent, LogSink, OutputChannel, Source};
 use turborepo_style::{BOLD, BOLD_RED, BOLD_YELLOW_REVERSE, ColorConfig, GREY, YELLOW};
 
-use crate::ColorSelector;
+use crate::color_selector::ColorSelector;
 
 /// Normalize lone `\n` to `\r\n`.
 ///
