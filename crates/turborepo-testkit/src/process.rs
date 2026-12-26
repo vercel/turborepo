@@ -3,30 +3,25 @@
 
 use std::{
     process::{Child, ExitStatus},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub fn wait_for_process_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
-    let start = Instant::now();
-    loop {
+    crate::wait_until(timeout, Duration::from_millis(100), || {
         match child.try_wait() {
-            Ok(Some(status)) => return status,
-            Ok(None) if start.elapsed() <= timeout => thread::sleep(Duration::from_millis(100)),
-            Ok(None) => panic!("timed out waiting for child exit"),
+            Ok(Some(status)) => Some(status),
+            Ok(None) => None,
             Err(err) => panic!("failed waiting for child exit: {err}"),
         }
-    }
+    })
+    .unwrap_or_else(|| panic!("timed out waiting for child exit"))
 }
 
 #[cfg(unix)]
 pub mod unix {
     #[cfg(target_os = "linux")]
     use std::fs;
-    use std::{
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::time::Duration;
 
     use nix::{
         errno::Errno,
@@ -87,12 +82,9 @@ pub mod unix {
     }
 
     pub fn wait_for_process_gone(pid: i32, timeout: Duration) {
-        let start = Instant::now();
-        while process_exists(pid) {
-            if start.elapsed() > timeout {
-                panic!("timed out waiting for process {pid} to exit");
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
+        crate::wait_until(timeout, Duration::from_millis(100), || {
+            (!process_exists(pid)).then_some(())
+        })
+        .unwrap_or_else(|| panic!("timed out waiting for process {pid} to exit"));
     }
 }

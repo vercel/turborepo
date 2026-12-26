@@ -172,7 +172,7 @@ fn test_excluded_inputs() {
 
     let src = workspace_root()
         .unwrap()
-        .join("turborepo-tests/integration/tests/run-caching/excluded-inputs/turbo.json");
+        .join("turborepo-tests/integration/fixtures/run_caching/excluded_inputs/turbo.json");
     fs::copy(&src, repo.root().join("turbo.json")).unwrap();
     repo.git(&[
         "commit",

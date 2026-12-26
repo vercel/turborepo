@@ -14,6 +14,7 @@ use radix_trie::{Trie, TrieCommon};
 use tokio::sync::{Mutex, Notify, broadcast, oneshot, watch};
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_config::{CONFIG_FILE, CONFIG_FILE_JSONC, resolve_turbo_config_path};
+use turborepo_ecosystems::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_filewatch::{WatchScope, WatchSource};
 use turborepo_repository::{
     change_mapper::{
@@ -22,7 +23,6 @@ use turborepo_repository::{
     discovery::DiscoveryResponse,
     global_deps::GlobalDepsMatcher,
     package_graph::{PackageGraph, PackageName, RepositoryDiscoverySnapshot, WorkspacePackage},
-    repository_loader::{LoadOptions, RepositoryLoader},
     toolchain::WatchSpec,
 };
 use turborepo_scm::GitHashes;
@@ -1326,12 +1326,12 @@ mod test {
     use radix_trie::{Trie, TrieCommon};
     use tokio::sync::{broadcast, watch};
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+    use turborepo_ecosystems::repository_loader::RepositoryLoader;
     use turborepo_filewatch::{NotifyError, OptionalWatch, WatchEventSender, WatchSource};
     use turborepo_repository::{
         change_mapper::{ChangeMapper, GlobalDepsPackageChangeMapper, PackageChanges},
         package_graph::{PackageGraph, PackageGraphBuilder, PackageName, PackageTaskContextKind},
         package_json::PackageJson,
-        repository_loader::RepositoryLoader,
         toolchain::{ProbeEnv, WatchSpec},
     };
     use turborepo_scm::{GitHashes, SCM};

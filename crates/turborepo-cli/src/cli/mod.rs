@@ -7,7 +7,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::SharedHttpClient;
 use turborepo_build_info::TurboState;
 use turborepo_config::{ConfigurationFileInputs, ResolvedConfig};
-use turborepo_repository::inference::{RepoMode, RepoState};
+use turborepo_ecosystems::inference::{RepoMode, RepoState};
 use turborepo_shim::Handoff;
 use turborepo_style::{ColorConfig, GREY};
 use turborepo_telemetry::{

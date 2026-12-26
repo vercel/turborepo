@@ -39,6 +39,7 @@ webbrowser = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+turborepo-cargo = { workspace = true }
 turborepo-microfrontends-config = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository", features = [
   "test-support",

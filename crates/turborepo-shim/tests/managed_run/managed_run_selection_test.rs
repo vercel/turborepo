@@ -237,26 +237,20 @@ fn probe_suppression_does_not_change_the_callers_environment() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn assert_gone(pid: i32) {
-    let start = Instant::now();
-    loop {
-        if nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
-            == Err(nix::errno::Errno::ESRCH)
-        {
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        if fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
-            s.rsplit_once(") ")
-                .is_some_and(|(_, fields)| fields.starts_with('Z'))
-        }) {
-            return;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(3),
-            "fixture process {pid} survived cleanup"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let gone =
+        turborepo_testkit::wait_until(Duration::from_secs(3), Duration::from_millis(10), || {
+            let signaled = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None)
+                == Err(nix::errno::Errno::ESRCH);
+            #[cfg(target_os = "linux")]
+            let zombie = fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
+                s.rsplit_once(") ")
+                    .is_some_and(|(_, fields)| fields.starts_with('Z'))
+            });
+            #[cfg(not(target_os = "linux"))]
+            let zombie = false;
+            (signaled || zombie).then_some(())
+        });
+    assert!(gone.is_some(), "fixture process {pid} survived cleanup");
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]

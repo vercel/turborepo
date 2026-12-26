@@ -295,6 +295,9 @@ impl ChangeKnowledge {
 mod tests {
     use turbopath::AbsoluteSystemPathBuf;
 
+    static CARGO_RESOLUTION_DOMAIN: crate::external_resolution::ExternalResolutionDomainId =
+        crate::external_resolution::ExternalResolutionDomainId::from_static("cargo");
+
     use super::*;
     use crate::{
         knowledge::{PackageScopeObservation, ScopeKind, WorkspaceRootObservation},
@@ -446,17 +449,14 @@ mod tests {
     fn native_observations_do_not_require_matching_scope_provenance() {
         let observation = ChangeObservation::new()
             .with_rediscovery_file_name("Cargo.toml")
-            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone())
+            .with_resolution_file("Cargo.lock", CARGO_RESOLUTION_DOMAIN.clone())
             .with_ignore_prefix("target");
         let change = ChangeKnowledge::build(&empty_repository(), None, vec![observation]).unwrap();
 
         assert_eq!(change.membership_file_names(), ["Cargo.toml"]);
         assert_eq!(
             change.resolution_files(),
-            [resolution_file(
-                "Cargo.lock",
-                &crate::cargo::RESOLUTION_DOMAIN
-            )]
+            [resolution_file("Cargo.lock", &CARGO_RESOLUTION_DOMAIN)]
         );
         assert_eq!(change.ignore_prefixes(), ["target"]);
     }
@@ -465,9 +465,9 @@ mod tests {
     fn change_facts_preserve_core_resolution_priority_and_deduplicate() {
         let cargo = ChangeObservation::new()
             .with_rediscovery_file_name("Cargo.toml")
-            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone());
+            .with_resolution_file("Cargo.lock", CARGO_RESOLUTION_DOMAIN.clone());
         let duplicate = ChangeObservation::new()
-            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone())
+            .with_resolution_file("Cargo.lock", CARGO_RESOLUTION_DOMAIN.clone())
             .with_rediscovery_file_name("Cargo.toml");
 
         let change = ChangeKnowledge::build(
@@ -488,7 +488,7 @@ mod tests {
                     "package-lock.json",
                     &crate::package_graph::javascript::RESOLUTION_DOMAIN
                 ),
-                resolution_file("Cargo.lock", &crate::cargo::RESOLUTION_DOMAIN),
+                resolution_file("Cargo.lock", &CARGO_RESOLUTION_DOMAIN),
             ]
         );
     }
@@ -496,7 +496,7 @@ mod tests {
     #[test]
     fn conflicting_resolution_file_owners_are_rejected() {
         let first = ChangeObservation::new()
-            .with_resolution_file("Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone());
+            .with_resolution_file("Cargo.lock", CARGO_RESOLUTION_DOMAIN.clone());
         let second = ChangeObservation::new()
             .with_resolution_file("Cargo.lock", ExternalResolutionDomainId::new("other"));
 
@@ -510,7 +510,7 @@ mod tests {
         for observation in [
             ChangeObservation::new().with_rediscovery_file_name("../Cargo.toml"),
             ChangeObservation::new()
-                .with_resolution_file("../Cargo.lock", crate::cargo::RESOLUTION_DOMAIN.clone()),
+                .with_resolution_file("../Cargo.lock", CARGO_RESOLUTION_DOMAIN.clone()),
             ChangeObservation::new()
                 .with_resolution_file("Cargo.lock", ExternalResolutionDomainId::new("")),
             ChangeObservation::new().with_ignore_prefix(""),

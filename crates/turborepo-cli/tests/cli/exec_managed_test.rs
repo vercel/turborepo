@@ -352,18 +352,15 @@ esac
 
     /// The managed command's PID, once it is running.
     fn wait_for(ready: &Path) -> i32 {
-        let started = Instant::now();
-        loop {
-            if let Some(pid) = fs::read_to_string(ready)
+        turborepo_testkit::wait_until(TIMEOUT, Duration::from_millis(10), || {
+            fs::read_to_string(ready)
                 .ok()
                 .and_then(|text| text.trim().parse().ok())
-            {
-                let _ = fs::remove_file(ready);
-                return pid;
-            }
-            assert!(started.elapsed() < TIMEOUT, "command never started");
-            thread::sleep(Duration::from_millis(10));
-        }
+                .inspect(|_| {
+                    let _ = fs::remove_file(ready);
+                })
+        })
+        .expect("command never started")
     }
 
     /// Hosts where `turbo` qualifies managed handoff to a repository-local CLI.

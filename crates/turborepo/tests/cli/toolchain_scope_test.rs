@@ -957,8 +957,7 @@ fn external_npm_dependency_matching_go_name_stays_external() {
 #[cfg(unix)]
 #[test]
 fn real_js_execution_never_invokes_native_toolchains() {
-    if which::which("node").is_err() {
-        eprintln!("skipping: node is not on PATH");
+    if !crate::common::require_tool("node") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -985,8 +984,7 @@ fn real_js_execution_never_invokes_native_toolchains() {
 #[cfg(unix)]
 #[test]
 fn js_only_filter_succeeds_with_remote_sensitive_go_replacements() {
-    if which::which("node").is_err() {
-        eprintln!("skipping: node is not on PATH");
+    if !crate::common::require_tool("node") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1113,8 +1111,7 @@ fn cross_language_task_dependency_loads_the_native_owner() {
 #[cfg(unix)]
 #[test]
 fn cross_language_task_dependency_appears_in_the_selected_graph() {
-    if which::which("go").is_err() {
-        eprintln!("skipping: go is not on PATH");
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1156,8 +1153,7 @@ fn cross_language_task_dependency_appears_in_the_selected_graph() {
 #[cfg(unix)]
 #[test]
 fn constrained_go_module_build_selection_retains_the_real_command() {
-    if which::which("go").is_err() {
-        eprintln!("skipping: go is not on PATH");
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1199,8 +1195,7 @@ fn constrained_go_module_build_selection_retains_the_real_command() {
 #[cfg(unix)]
 #[test]
 fn constrained_go_module_dev_selection_resolves_build_tags_with_go() {
-    if which::which("go").is_err() {
-        eprintln!("skipping: go is not on PATH");
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1404,8 +1399,7 @@ fn affected_query_loads_the_go_owner() {
 #[cfg(unix)]
 #[test]
 fn unqualified_missing_task_fails_after_loading_real_native_metadata() {
-    if which::which("go").is_err() {
-        eprintln!("skipping: go is not on PATH");
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1477,8 +1471,7 @@ fn unchanged_js_task_hash_is_stable_with_a_selected_rust_owner() {
 #[cfg(unix)]
 #[test]
 fn unchanged_js_task_hash_is_stable_with_a_selected_go_owner() {
-    if which::which("go").is_err() {
-        eprintln!("skipping: go is not on PATH");
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1605,8 +1598,7 @@ version = "0.2.0"
 /// requires a usable Cargo.
 #[test]
 fn non_run_command_discovers_native_packages() {
-    if which::which("cargo").is_err() {
-        eprintln!("skipping: cargo is not on PATH");
+    if !crate::common::require_tool("cargo") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();

@@ -21,6 +21,7 @@ mod repo;
 mod run;
 /// Repository, Git, Corepack, and tool-store fixtures.
 pub mod setup;
+mod wait;
 
 pub use command::{
     ambient_turbo_env_keys, combined_output, echo_args_binary, run_turbo, run_turbo_with_env,
@@ -31,11 +32,12 @@ pub use run::RunOutcome;
 pub use setup::{
     copy_dir_all, copy_fixture, corepack_dir_for_test_dir, corepack_home, git,
     git_commit_if_changed, git_commit_staged_if_changed, install_tools, installed,
-    prepare_corepack_from_package_json, prepend_to_path, setup_git, setup_integration_test,
-    setup_package_manager, windows_arm64_host, workspace_root,
+    prepare_corepack_from_package_json, prepend_to_path, require_tool, setup_git,
+    setup_integration_test, setup_package_manager, windows_arm64_host, workspace_root,
 };
 /// A setup record and the tools it binds, as fixture inspection reads them.
 pub use turborepo_cli::test_support::RecordedInstallation;
+pub use wait::wait_until;
 
 /// Executes a `turbo` command against a fixture repository and snapshots the
 /// JSON output.

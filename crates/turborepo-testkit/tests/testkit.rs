@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -46,6 +46,74 @@ fn from_fixture_copies_files_initializes_git_and_isolates_config_dir() -> Result
     assert_eq!(commit_subjects(&repo)?, vec!["Initial"]);
     assert!(repo.git(&["status", "--porcelain"])?.stdout.is_empty());
 
+    Ok(())
+}
+
+fn collect_source_text(dir: &Path, out: &mut String) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let path = entry.path();
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if matches!(
+                name.as_ref(),
+                ".git" | "node_modules" | "target" | "fixtures"
+            ) {
+                continue;
+            }
+            collect_source_text(&path, out)?;
+            continue;
+        }
+        if matches!(
+            path.extension().and_then(|ext| ext.to_str()),
+            Some("rs" | "mjs" | "js" | "cjs" | "ts" | "tsx" | "json" | "toml" | "yml" | "yaml")
+        ) {
+            out.push_str(&fs::read_to_string(&path).unwrap_or_default());
+            out.push('\n');
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_integration_fixture_is_referenced() -> Result<()> {
+    let root = turborepo_testkit::workspace_root()?;
+    let fixtures = root.join("turborepo-tests/integration/fixtures");
+    let mut source = String::new();
+    for entry in ["crates", "scripts", "packages"] {
+        let dir = root.join(entry);
+        if dir.is_dir() {
+            collect_source_text(&dir, &mut source)?;
+        }
+    }
+    for file in ["turbo.json", "package.json"] {
+        if let Ok(text) = fs::read_to_string(root.join(file)) {
+            source.push_str(&text);
+            source.push('\n');
+        }
+    }
+
+    let mut unreferenced = BTreeSet::new();
+    for entry in fs::read_dir(&fixtures)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !source.contains(&name) {
+            unreferenced.insert(name);
+        }
+    }
+    assert!(
+        unreferenced.is_empty(),
+        "fixtures in turborepo-tests/integration/fixtures are not referenced anywhere: \
+         {unreferenced:?}"
+    );
     Ok(())
 }
 

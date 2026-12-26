@@ -30,8 +30,9 @@ use std::collections::HashMap;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 
 use super::{
-    Error, GO_MOD, GO_WORK, GO_WORKSPACE_NAME, package_name, resolve_member_dir,
-    validate_single_workspace,
+    Error, GO_MOD, GO_WORK, GO_WORKSPACE_NAME,
+    discovery::{resolve_member_dir, validate_single_workspace},
+    package_name,
 };
 use crate::toolchain::{DiscoveredPackageScope, DiscoveredPackageScopes, WorkspaceRoot};
 
@@ -209,7 +210,7 @@ fn read_manifest(path: &AbsoluteSystemPath) -> Result<String, Error> {
 /// This neither reads member manifests nor validates their paths. An empty
 /// member list is a valid root definition here; inventory remains responsible
 /// for rejecting an empty workspace when membership is actually requested.
-pub(crate) fn validate_workspace_root(
+pub fn validate_workspace_root(
     contents: &str,
     work_path: &AbsoluteSystemPath,
 ) -> Result<(), Error> {

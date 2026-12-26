@@ -14,6 +14,22 @@ use anyhow::{Context, Result};
 
 use crate::repo::GitSetup;
 
+/// Whether `tool` is on `PATH`. Returns `false` locally so a test can skip
+/// with its usual message; in CI a missing tool panics instead of silently
+/// reducing coverage.
+#[allow(clippy::print_stderr)]
+pub fn require_tool(tool: &str) -> bool {
+    if which::which(tool).is_ok() {
+        return true;
+    }
+    assert!(
+        !turborepo_ci::is_ci(),
+        "required tool `{tool}` is not on PATH in CI"
+    );
+    eprintln!("skipping: {tool} is not on PATH");
+    false
+}
+
 /// The canonical path to the Cargo workspace this testkit is built in.
 pub fn workspace_root() -> Result<PathBuf> {
     let root = match std::env::var_os("CARGO_WORKSPACE_DIR").filter(|v| !v.is_empty()) {

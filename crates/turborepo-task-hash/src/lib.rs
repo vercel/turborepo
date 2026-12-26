@@ -1155,8 +1155,8 @@ mod test {
     use serde_json::json;
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+    use turborepo_cargo as cargo;
     use turborepo_repository::{
-        cargo,
         external_resolution::{
             ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
             PackageResolution, ResolutionCompleteness,
@@ -1873,7 +1873,7 @@ mod test {
             .package_task_context(&PackageName::from("cargo-app"))
             .unwrap();
         let definition = TaskDefinition {
-            env: turborepo_repository::cargo::HASHED_ENV_VARS
+            env: turborepo_cargo::HASHED_ENV_VARS
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),

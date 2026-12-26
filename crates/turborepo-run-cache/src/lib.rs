@@ -1113,7 +1113,6 @@ mod test {
         TaskEvent, TaskResult, grouping::GroupingLayer,
     };
     use turborepo_repository::{
-        bootstrap::Registry,
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
         toolchain::ToolchainId,
@@ -1199,7 +1198,7 @@ mod test {
             )
             .unwrap();
         PackageGraph::builder_optional(repo_root, None)
-            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
+            .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build()
             .await
             .unwrap()
