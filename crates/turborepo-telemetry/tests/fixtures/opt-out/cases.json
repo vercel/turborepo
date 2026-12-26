@@ -111,6 +111,42 @@
         "TURBO_TELEMETRY_DISABLED": "0"
       },
       "disabled": true
+    },
+    {
+      "name": "telemetry config file disables telemetry",
+      "env": {},
+      "disabled": true,
+      "config": {
+        "telemetry_enabled": false
+      }
+    },
+    {
+      "name": "an enabled config file keeps telemetry enabled",
+      "env": {},
+      "disabled": false,
+      "config": {
+        "telemetry_enabled": true
+      }
+    },
+    {
+      "name": "DO_NOT_TRACK wins over an enabled config file",
+      "env": {
+        "DO_NOT_TRACK": "1"
+      },
+      "disabled": true,
+      "config": {
+        "telemetry_enabled": true
+      }
+    },
+    {
+      "name": "TURBO_TELEMETRY_DISABLED wins over an enabled config file",
+      "env": {
+        "TURBO_TELEMETRY_DISABLED": "true"
+      },
+      "disabled": true,
+      "config": {
+        "telemetry_enabled": true
+      }
     }
   ]
 }

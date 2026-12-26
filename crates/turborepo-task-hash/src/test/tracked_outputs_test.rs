@@ -347,7 +347,11 @@ fn deferred_hash(
                     .package_task_context(&PackageName::from("app"))
                     .unwrap(),
                 dependency_set: &[],
-                telemetry: PackageTaskEventBuilder::new("app", "build"),
+                telemetry: PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             },
             DeferredHashInputs {
                 scm: &SCM::new(root),

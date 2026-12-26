@@ -131,6 +131,7 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
             warnings: self.visitor.warnings.clone(),
             task_access,
             platform_env: PlatformEnv::new(),
+            run_events: self.visitor.grouping_layer.run_event_sender(),
         }))
     }
 

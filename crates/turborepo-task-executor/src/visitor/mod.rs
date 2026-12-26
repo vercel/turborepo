@@ -22,7 +22,7 @@ use tracing::{Instrument, Span, debug};
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_log::{
-    RunEventSender,
+    RunErrorScope, RunEvent, RunEventSender, TrackedErrors,
     grouping::{GroupingLayer, GroupingMode},
 };
 use turborepo_microfrontends_config::MicrofrontendsConfigs;
@@ -41,9 +41,7 @@ use turborepo_task_hash::{
     HashPlan, PackageInputsHashes, PrecomputedTask, TaskHasher,
 };
 use turborepo_task_id::TaskId;
-use turborepo_telemetry::events::{
-    EventBuilder, TrackedErrors, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
-};
+use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix, StopExecution};
 
 use crate::{
@@ -430,9 +428,14 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
             });
         };
         if let Some(error) = recursive_root_script(&info, &package_context) {
-            let package_task_event =
-                PackageTaskEventBuilder::new(info.package(), info.task()).with_parent(telemetry);
-            package_task_event.track_error(TrackedErrors::RecursiveError);
+            self.grouping_layer
+                .run_event_sender()
+                .emit(RunEvent::Error {
+                    scope: RunErrorScope::TaskDefinition {
+                        task: info.to_string(),
+                    },
+                    error: TrackedErrors::RecursiveError,
+                });
             return Err(Error::RecursiveTurbo(Box::new(error)));
         }
 
@@ -506,10 +509,6 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
             false => {
                 let takes_input = task_definition.interactive || task_definition.persistent;
 
-                let package_task_event = PackageTaskEventBuilder::new(info.package(), info.task())
-                    .with_parent(telemetry);
-                let execution_telemetry = package_task_event.child();
-
                 let exec_context = {
                     let _span = tracing::info_span!("exec_context_new").entered();
                     factory.exec_context(
@@ -573,13 +572,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
                     let (bg_callback, _) = tokio::sync::oneshot::channel();
                     tokio::spawn(async move {
                         let result = exec_context
-                            .execute(
-                                parent_span.id(),
-                                bg_tracker,
-                                task_handle,
-                                bg_callback,
-                                &execution_telemetry,
-                            )
+                            .execute(parent_span.id(), bg_tracker, task_handle, bg_callback)
                             .await;
                         manager.stop_tasks(&with_tasks).await;
                         result.map(|record| {
@@ -594,13 +587,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
                     let tracker = self.run_tracker.track_task(info.into_owned());
                     tasks.push(tokio::spawn(async move {
                         let result = exec_context
-                            .execute(
-                                parent_span.id(),
-                                tracker,
-                                task_handle,
-                                callback,
-                                &execution_telemetry,
-                            )
+                            .execute(parent_span.id(), tracker, task_handle, callback)
                             .await;
                         manager.stop_tasks(&with_tasks).await;
                         result.map(|record| {
@@ -1267,6 +1254,7 @@ mod visitor_tests {
             ColorConfig::new(false),
             false,
             git_state,
+            RunEventSender::new(Arc::new(Logger::new(vec![]))),
         ));
 
         let workspace = Workspace {
@@ -1354,7 +1342,7 @@ mod visitor_tests {
         .await
         .unwrap();
 
-        let telemetry = GenericEventBuilder::new();
+        let telemetry = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
         let errors = visitor.visit(engine.clone(), &telemetry).await.unwrap();
         assert!(errors.is_empty(), "unexpected task errors: {errors:?}");
         assert_eq!(

@@ -189,7 +189,7 @@ fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
         },
         Box::new(counted_none(dispatches.clone())),
         false,
-        CommandEventBuilder::new("watch"),
+        CommandEventBuilder::new("watch", turborepo_telemetry::Telemetry::default()),
         None,
         &TurboSubscriber::new_with_verbosity(0, &color),
         0,

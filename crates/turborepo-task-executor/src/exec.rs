@@ -20,12 +20,12 @@ use tracing::Instrument;
 use turbopath::AnchoredSystemPathBuf;
 use turborepo_cache::CacheHitMetadata;
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
+use turborepo_log::{RunErrorScope, RunEvent, RunEventSender, TrackedErrors};
 use turborepo_process::{ChildExit, ChildStdin, Command, ProcessManager};
 use turborepo_run_cache::TaskCache;
 use turborepo_run_summary::TaskTracker;
 use turborepo_task_graph::{TaskError, TaskWarning};
 use turborepo_task_id::TaskId;
-use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
 use turborepo_types::{ContinueMode, StopExecution};
 
 use crate::TaskAccessProvider;
@@ -298,6 +298,9 @@ pub struct TaskExecutor<A> {
 
     // Platform env validation
     pub platform_env: PlatformEnv,
+
+    // Run-event handle; task failures are reported on it.
+    pub run_events: RunEventSender,
 }
 
 impl<A: TaskAccessProvider> TaskExecutor<A> {
@@ -315,7 +318,6 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
         tracker: TaskTracker<()>,
         mut task_handle: turborepo_log::grouping::TaskHandle,
         callback: oneshot::Sender<Result<(), StopExecution>>,
-        telemetry: &PackageTaskEventBuilder,
     ) -> Result<CacheRecord, InternalError> {
         let tracker: TaskTracker<chrono::DateTime<chrono::Local>> = tracker.start().await;
         let task_start = Instant::now();
@@ -324,7 +326,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
 
         let mut record = CacheRecord::default();
         let result = self
-            .execute_inner(&mut task_handle, telemetry, &mut record)
+            .execute_inner(&mut task_handle, &mut record)
             .instrument(span)
             .await;
         let task_duration = task_start.elapsed();
@@ -400,7 +402,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
         {
             if let Err(e) = self
                 .task_cache
-                .save_outputs(task_duration, telemetry)
+                .save_outputs(task_duration)
                 .instrument(tracing::info_span!("cache_save", task = %self.task_id))
                 .await
             {
@@ -420,7 +422,6 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
     async fn execute_inner(
         &mut self,
         task_handle: &mut turborepo_log::grouping::TaskHandle,
-        telemetry: &PackageTaskEventBuilder,
         record: &mut CacheRecord,
     ) -> Result<ExecOutcome, InternalError> {
         if let Some(tools) = &self.managed_environment {
@@ -436,7 +437,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
 
         let cache_result = validated_restore(
             self.task_cache
-                .restore_outputs(task_handle, telemetry)
+                .restore_outputs(task_handle)
                 .instrument(tracing::info_span!("cache_restore", task = %self.task_id)),
             self.managed_environment.as_deref(),
         )
@@ -449,7 +450,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             }
             Ok(None) => (),
             Err(e) => {
-                telemetry.track_error(TrackedErrors::ErrorFetchingFromCache);
+                self.record_error(TrackedErrors::ErrorFetchingFromCache);
                 task_handle.emit(turborepo_log::LogEvent::new(
                     turborepo_log::Level::Error,
                     turborepo_log::Source::task(&self.task_id_for_display),
@@ -545,7 +546,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
         let exit_status = {
             let writer = task_handle.writer(turborepo_log::OutputChannel::Stdout);
             let mut stdout_writer = self.task_cache.output_writer(writer).inspect_err(|_| {
-                telemetry.track_error(TrackedErrors::FailedToCaptureOutputs);
+                self.record_error(TrackedErrors::FailedToCaptureOutputs);
             })?;
 
             let mut exit_observer = process.clone();
@@ -562,11 +563,11 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             let status = match result {
                 Ok(Some(exit_status)) => exit_status,
                 Err(e) => {
-                    telemetry.track_error(TrackedErrors::FailedToPipeOutputs);
+                    self.record_error(TrackedErrors::FailedToPipeOutputs);
                     return Err(InternalError::Io(turbopath::IoError::new("run", e)));
                 }
                 Ok(None) => {
-                    telemetry.track_error(TrackedErrors::UnknownChildExit);
+                    self.record_error(TrackedErrors::UnknownChildExit);
                     tracing::debug!("unable to determine why child exited");
                     return Err(InternalError::UnknownChildExit);
                 }
@@ -669,6 +670,15 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                 }
             }
         }
+    }
+
+    fn record_error(&self, error: TrackedErrors) {
+        self.run_events.emit(RunEvent::Error {
+            scope: RunErrorScope::TaskExecution {
+                task: self.task_id.to_string(),
+            },
+            error,
+        });
     }
 
     fn emit_task_error(
@@ -949,6 +959,52 @@ mod tests {
         ));
         assert_eq!(collected[1].exit_code(), Some(2));
         assert!(errors.take().is_empty(), "taking drains the list");
+    }
+
+    #[tokio::test]
+    async fn task_errors_emit_one_run_event_per_handle() {
+        struct Capture(std::sync::Mutex<Vec<turborepo_log::RunEvent>>);
+        impl turborepo_log::LogSink for Capture {
+            fn emit(&self, _event: &turborepo_log::LogEvent) {}
+            fn run_event(&self, event: &turborepo_log::RunEvent) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let (_cache, task_cache) = build_task_cache(
+            &repo_root,
+            "build",
+            "hash-errors",
+            turborepo_types::OutputLogsMode::Full,
+        )
+        .await;
+        let capture = Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let run_events = RunEventSender::new(Arc::new(turborepo_log::Logger::new(vec![Box::new(
+            capture.clone(),
+        )])));
+        let mut executor = make_executor(
+            "build",
+            "hash-errors",
+            node_command(&repo_root, "process.exit(0)"),
+            ProcessManager::new(false, false),
+            false,
+            task_cache,
+        );
+        executor.run_events = run_events;
+        executor.record_error(TrackedErrors::FailedToPipeOutputs);
+
+        let events = capture.0.lock().unwrap().clone();
+        let [RunEvent::Error { scope, error }] = events.as_slice() else {
+            panic!("expected one error event, got {events:?}");
+        };
+        assert_eq!(*error, TrackedErrors::FailedToPipeOutputs);
+        assert_eq!(
+            scope,
+            &RunErrorScope::TaskExecution {
+                task: "//#build".to_string()
+            }
+        );
     }
 
     #[test]
@@ -1232,6 +1288,7 @@ mod tests {
             turborepo_style::ColorConfig::new(false),
             false,
             scm_state,
+            RunEventSender::new(Arc::new(turborepo_log::Logger::new(vec![]))),
         ));
         let task_cache = run_cache
             .task_cache(turborepo_run_cache::TaskCacheContext {
@@ -1277,6 +1334,7 @@ mod tests {
             warnings: TaskWarningCollector::default(),
             task_access: TestTaskAccess,
             platform_env: PlatformEnv::default(),
+            run_events: RunEventSender::new(Arc::new(turborepo_log::Logger::new(vec![]))),
         }
     }
 
@@ -1314,7 +1372,6 @@ mod tests {
                 task_cache,
             );
             let (cb_tx, cb_rx) = oneshot::channel();
-            let telemetry = PackageTaskEventBuilder::new("//", "build");
 
             executor
                 .execute(
@@ -1322,7 +1379,6 @@ mod tests {
                     TaskTracker::noop(TaskId::new("//", "build").into_owned()),
                     handle,
                     cb_tx,
-                    &telemetry,
                 )
                 .await
                 .unwrap();
@@ -1435,7 +1491,6 @@ mod tests {
             task_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let telemetry = PackageTaskEventBuilder::new("//", "build");
 
         executor
             .execute(
@@ -1443,7 +1498,6 @@ mod tests {
                 TaskTracker::noop(TaskId::new("//", "build").into_owned()),
                 grouping.task("//#build"),
                 cb_tx,
-                &telemetry,
             )
             .await
             .unwrap();
@@ -1469,7 +1523,6 @@ mod tests {
             .unwrap()
             .to_realpath()
             .unwrap();
-        let telemetry = PackageTaskEventBuilder::new("//", "build");
 
         // First run populates the local cache.
         let (first_async_cache, first_cache) = build_task_cache(
@@ -1500,7 +1553,6 @@ mod tests {
                 TaskTracker::noop(TaskId::new("//", "build").into_owned()),
                 first_grouping.task("//#build"),
                 cb_tx,
-                &telemetry,
             )
             .await
             .unwrap();
@@ -1538,7 +1590,6 @@ mod tests {
                 TaskTracker::noop(TaskId::new("//", "build").into_owned()),
                 second_grouping.task_with_label("//#build", "build"),
                 cb_tx,
-                &telemetry,
             )
             .await
             .unwrap();
@@ -1621,7 +1672,6 @@ mod tests {
             task_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let telemetry = PackageTaskEventBuilder::new("//", "test");
 
         executor
             .execute(
@@ -1629,7 +1679,6 @@ mod tests {
                 TaskTracker::noop(TaskId::new("//", "test").into_owned()),
                 grouping.task_with_label("//#test", "test"),
                 cb_tx,
-                &telemetry,
             )
             .await
             .unwrap();
@@ -1706,7 +1755,6 @@ mod tests {
             task_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let telemetry = PackageTaskEventBuilder::new("//", "dev");
 
         let stopper = {
             let manager = manager.clone();
@@ -1723,7 +1771,6 @@ mod tests {
                 TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
                 grouping.task("//#dev"),
                 cb_tx,
-                &telemetry,
             ),
         )
         .await
@@ -1789,7 +1836,6 @@ mod tests {
             task_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let telemetry = PackageTaskEventBuilder::new("//", "lint");
 
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -1798,7 +1844,6 @@ mod tests {
                 TaskTracker::noop(TaskId::new("//", "lint").into_owned()),
                 grouping.task("//#lint"),
                 cb_tx,
-                &telemetry,
             ),
         )
         .await
@@ -1856,7 +1901,6 @@ mod tests {
             task_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let telemetry = PackageTaskEventBuilder::new("//", "dev");
 
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -1865,7 +1909,6 @@ mod tests {
                 TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
                 grouping.task_with_label("//#dev", "dev"),
                 cb_tx,
-                &telemetry,
             ),
         )
         .await
@@ -1941,7 +1984,6 @@ mod tests {
             task_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let telemetry = PackageTaskEventBuilder::new("//", "dev");
 
         tokio::time::timeout(
             Duration::from_secs(10),
@@ -1950,7 +1992,6 @@ mod tests {
                 TaskTracker::noop(TaskId::new("//", "dev").into_owned()),
                 grouping.task("//#dev"),
                 cb_tx,
-                &telemetry,
             ),
         )
         .await

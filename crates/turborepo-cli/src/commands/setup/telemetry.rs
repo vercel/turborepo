@@ -206,20 +206,21 @@ pub(super) fn record(
         }
     };
     runtime.block_on(async {
-        let Some(handle) = crate::cli::initialize_deferred_telemetry_client(
+        let (handle, telemetry) = crate::cli::initialize_deferred_telemetry_client(
             turborepo_api_client::SharedHttpClient::new(),
             color_config,
             crate::get_version(),
-        ) else {
+        );
+        let Some(handle) = handle else {
             return;
         };
         // The standard root event, without argument tracking.
-        let root = GenericEventBuilder::new();
+        let root = GenericEventBuilder::new(telemetry);
         root.track_start();
         root.track_platform(turborepo_build_info::TurboState::platform_name());
         root.track_version(turborepo_build_info::TurboState::version());
         root.track_ai_agent(turborepo_ai_agents::get_agent());
-        let event = CommandEventBuilder::new("setup").with_parent(&root);
+        let event = CommandEventBuilder::new("setup", root.telemetry()).with_parent(&root);
         event.track_call();
         if let Some((mode, lock, dependencies)) = report.request {
             event.track_setup_request(mode, lock, dependencies);

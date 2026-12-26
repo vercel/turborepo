@@ -126,7 +126,11 @@ async fn locked_js_sources_survive_pruned_manifests_in_all_layouts() -> TestResu
         write(temp.path(), ".gitignore", ".nvmrc\n.node-version\n")?;
         let before = fs::read(temp.path().join("turbo.lock"))?;
         let sources = lock::probe_native(temp.path())?;
-        prune(input, CommandEventBuilder::new("prune")).await?;
+        prune(
+            input,
+            CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+        )
+        .await?;
         for layout in if docker {
             vec!["out/full", "out/json"]
         } else {
@@ -161,7 +165,11 @@ async fn docker_install_layer_retains_jsonc_setup_opt_in() -> TestResult {
         temp.path().join("turbo.jsonc"),
     )?;
     input.root_turbo_json_path = input.repo_root.join_component("turbo.jsonc");
-    prune(input, CommandEventBuilder::new("prune")).await?;
+    prune(
+        input,
+        CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+    )
+    .await?;
     for layout in ["out/full", "out/json"] {
         let output = temp.path().join(layout);
         let config: serde_json::Value =
@@ -231,7 +239,11 @@ async fn native_and_additional_provenance_is_copied_without_adapter_allowlists()
         };
         let bytes = Lock::new(document)?.canonical_bytes()?;
         write(temp.path(), "turbo.lock", &bytes)?;
-        prune(input, CommandEventBuilder::new("prune")).await?;
+        prune(
+            input,
+            CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+        )
+        .await?;
         for layout in if docker {
             vec!["out/full", "out/json"]
         } else {
@@ -264,7 +276,11 @@ async fn unconfigured_prune_ignores_locks_and_undeclared_version_files() -> Test
         } else {
             fs::remove_file(temp.path().join("turbo.lock"))?;
         }
-        prune(input, CommandEventBuilder::new("prune")).await?;
+        prune(
+            input,
+            CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+        )
+        .await?;
         for layout in if docker {
             vec!["out/full", "out/json"]
         } else {
@@ -299,9 +315,12 @@ async fn unsafe_missing_and_malformed_sources_fail_before_output() -> TestResult
         }
         write(temp.path(), "turbo.lock", serde_json::to_vec(&document)?)?;
         assert!(
-            prune(input, CommandEventBuilder::new("prune"))
-                .await
-                .is_err(),
+            prune(
+                input,
+                CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default())
+            )
+            .await
+            .is_err(),
             "{file}"
         );
         assert!(!temp.path().join("out").exists());
@@ -342,9 +361,12 @@ async fn removed_locks_fail_before_prune_creates_output() -> TestResult {
                 "declarations":[{"file":".nvmrc"}],"installation":{"kind":"verify-system","executables":["node"]}});
             let bytes = value.to_string();
             write(temp.path(), "turbo.lock", &bytes)?;
-            let error = prune(input, CommandEventBuilder::new("prune"))
-                .await
-                .unwrap_err();
+            let error = prune(
+                input,
+                CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+            )
+            .await
+            .unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -365,9 +387,12 @@ async fn destination_collisions_are_rejected_before_any_copy() -> TestResult {
     fs::create_dir_all(temp.path().join("out/full/.nvmrc"))?;
     fs::create_dir_all(temp.path().join("out/json"))?;
     assert!(
-        prune(input, CommandEventBuilder::new("prune"))
-            .await
-            .is_err()
+        prune(
+            input,
+            CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default())
+        )
+        .await
+        .is_err()
     );
     assert!(!temp.path().join("out/full/turbo.lock").exists());
     assert!(fs::read_dir(temp.path().join("out/json"))?.next().is_none());
@@ -382,9 +407,12 @@ async fn non_regular_sources_are_rejected_without_opening_them() -> TestResult {
     fs::remove_file(temp.path().join(".nvmrc"))?;
     let _socket = std::os::unix::net::UnixListener::bind(temp.path().join(".nvmrc"))?;
     assert!(
-        prune(input, CommandEventBuilder::new("prune"))
-            .await
-            .is_err()
+        prune(
+            input,
+            CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default())
+        )
+        .await
+        .is_err()
     );
     assert!(!temp.path().join("out").exists());
     Ok(())
@@ -409,7 +437,11 @@ async fn outside_repo_symlink_parents_are_rejected_without_writes() -> TestResul
             } else {
                 "../output-link/nested".into()
             };
-            let result = prune(input, CommandEventBuilder::new("prune")).await;
+            let result = prune(
+                input,
+                CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+            )
+            .await;
             assert!(result.is_err(), "docker={docker}, absolute={absolute}");
             assert_eq!(fs::read(destination.join("sentinel"))?, b"untouched");
             assert_eq!(fs::read_dir(&destination)?.count(), 1);
@@ -427,7 +459,11 @@ async fn macos_tmp_alias_remains_a_valid_output_parent() -> TestResult {
         let temp = tempfile::tempdir_in("/tmp")?;
         let mut input = fixture(&temp.path().join("repo"), docker)?;
         input.output_dir = temp.path().join("output").to_string_lossy().into_owned();
-        prune(input, CommandEventBuilder::new("prune")).await?;
+        prune(
+            input,
+            CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+        )
+        .await?;
         for layout in if docker {
             vec!["output/full", "output/json"]
         } else {
@@ -467,9 +503,12 @@ async fn symlink_sources_and_destinations_are_rejected_before_output() -> TestRe
             symlink("real-source", temp.path().join(file))?;
         }
         assert!(
-            prune(input, CommandEventBuilder::new("prune"))
-                .await
-                .is_err()
+            prune(
+                input,
+                CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default())
+            )
+            .await
+            .is_err()
         );
         assert!(!temp.path().join("out").exists());
     }
