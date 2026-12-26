@@ -224,7 +224,7 @@ impl CachedDirTree {
     }
 
     #[cfg(windows)]
-    pub fn symlink_target_is_dir(&self, target: &AnchoredSystemPath) -> bool {
+    pub(crate) fn symlink_target_is_dir(&self, target: &AnchoredSystemPath) -> bool {
         self.root_path.resolve(target).as_path().is_dir()
     }
 
@@ -756,7 +756,7 @@ pub(crate) struct RestoreDestination {
 #[cfg(windows)]
 impl RestoreDestination {
     /// Returns `None` for the metadata: callers stat the final path instead.
-    pub fn write_regular(
+    pub(crate) fn write_regular(
         &self,
         reader: &mut impl io::Read,
         _mode: u32,
@@ -780,7 +780,7 @@ impl RestoreDestination {
         Ok(None)
     }
 
-    pub fn write_symlink(&self, target: &str, target_is_dir: bool) -> Result<(), Error> {
+    pub(crate) fn write_symlink(&self, target: &str, target_is_dir: bool) -> Result<(), Error> {
         let destination = self.parent_path.join_component(&self.file_name);
         for _ in 0..16 {
             let result = if target_is_dir {
