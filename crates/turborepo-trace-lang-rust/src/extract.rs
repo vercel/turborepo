@@ -195,10 +195,10 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
         // of the crate has, and those of the code only its own tests have.
         let (always, tests) = crate::names::names_by_build_of(src, toks, in_test_dir);
         if !always.is_empty() {
-            out.fact(always.encode());
+            out.fact(&always);
         }
         if !tests.is_empty() {
-            out.fact(tests.encode_as(turborepo_trace_core::names::TEST_TAG));
+            out.fact(&turborepo_trace_core::names::TestNames(tests));
         }
     });
 }

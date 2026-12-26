@@ -39,7 +39,13 @@ use std::path::Path;
 pub use extract::{Binding, BindingSource, Extraction, Imported, ScanOptions, scan, scan_named};
 pub use imports::{Comment, CommentKind, Import, Imports, imports};
 pub use lexer::{Dialect, Jsx};
-use turborepo_trace_core::{ExtractCx, LangId, Language, ProjectCx, RefSink, Resolver};
+use turborepo_trace_core::{
+    ExtractCx, LangId, Language, ModuleRef, ProjectCx, RawRef, RefKind, RefSink, Resolver, Span,
+    Specifier,
+};
+
+/// The synthetic file a framework adapter's module request is written as.
+const MODULE_REF_FILE: &str = "__turbotrace_framework__.js";
 
 /// `TURBO_TRACE_DEBUG_ANCHORS=0` turns following anchors off (for A/B
 /// measurements; graphs built either way are not interchangeable): a file that
@@ -59,18 +65,15 @@ fn escape_use(src: &[u8], e: &flow::anchors::EnvEscape, out: &mut RefSink<'_>) {
     let kind = RefKind::FsRead;
     let line = 1 + memchr::memchr_iter(b'\n', &src[..(e.span.start as usize).min(src.len())])
         .count() as u32;
-    out.fact(
-        turborepo_trace_core::env::EnvFact::Use {
-            span: [e.span.start, e.span.end],
-            line,
-            kind: RefKind::ALL.iter().position(|k| *k == kind).unwrap_or(0) as u8,
-            origin: Origin::ALL.iter().position(|o| *o == e.origin).unwrap_or(0) as u8,
-            value: e.value.clone(),
-            from: turborepo_trace_core::env::EnvFrom::File,
-            shared: false,
-        }
-        .encode(),
-    );
+    out.fact(&turborepo_trace_core::env::EnvFact::Use {
+        span: [e.span.start, e.span.end],
+        line,
+        kind: RefKind::ALL.iter().position(|k| *k == kind).unwrap_or(0) as u8,
+        origin: Origin::ALL.iter().position(|o| *o == e.origin).unwrap_or(0) as u8,
+        value: e.value.clone(),
+        from: turborepo_trace_core::env::EnvFrom::File,
+        shared: false,
+    });
     let record = if e.origin == Origin::Env {
         UncertaintyKind::EnvDependent
     } else {
@@ -175,7 +178,7 @@ impl Language for JsLanguage {
             file_name,
         );
         for f in &ex.facts {
-            out.fact(f.encode());
+            out.fact(f);
         }
         // The file's path names, for reads of other files whose path cannot be
         // evaluated (`turborepo_trace_core::names`), and where its own location
@@ -200,7 +203,7 @@ impl Language for JsLanguage {
         if first_party && mocks::may_mock(src) {
             let m = mocks::scan(src, Dialect::from_path(cx.path));
             if !m.is_empty() {
-                out.fact(m.encode());
+                out.fact(&m);
             }
         }
         // A `@jsxImportSource <module>` pragma makes the transpiler import a JSX
@@ -222,8 +225,23 @@ impl Language for JsLanguage {
         }
         let names = parts.finish(anchors.as_ref().map(|a| &a.followed));
         if !names.is_empty() {
-            out.fact(names.encode());
+            out.fact(&names);
         }
+    }
+
+    /// `require(<request>)`, the way the extractor reads it: the reference
+    /// spans the call.
+    fn module_ref(&self, request: &str) -> Option<ModuleRef> {
+        let quoted = serde_json::to_string(request).ok()?;
+        let call = format!("require({quoted})");
+        Some(ModuleRef {
+            file: MODULE_REF_FILE,
+            raw: RawRef::new(
+                RefKind::Require,
+                Specifier::Literal(request.to_owned().into()),
+                Span::new(0, call.len() as u32),
+            ),
+        })
     }
 
     fn resolver(&self, project: &ProjectCx<'_>) -> Box<dyn Resolver> {
@@ -240,7 +258,7 @@ mod tests {
 
     use turborepo_trace_core::{ExtractCx, Language, PathInterner, RefSink, TraceOptions};
 
-    use super::JsLanguage;
+    use super::{JsLanguage, MODULE_REF_FILE};
 
     fn import_specs(src: &str, name: &str) -> Vec<String> {
         let path = Path::new(name);
@@ -269,5 +287,34 @@ mod tests {
         );
         assert!(import_specs("export const n = 1;\n", "plain.ts").is_empty());
         assert!(import_specs("/** @jsxImportSource */\n", "bare.tsx").is_empty());
+    }
+
+    /// A framework adapter's module request is the reference the extractor
+    /// writes for `require(<request>)` in a synthetic file.
+    #[test]
+    fn a_module_request_is_the_reference_require_writes() {
+        let path = Path::new(MODULE_REF_FILE);
+        let file = PathInterner::new().intern(path);
+        let options = TraceOptions::default();
+        let cx = ExtractCx {
+            file,
+            path,
+            options: &options,
+        };
+        for request in ["./setup", "jest-mock", "@scope/pkg/x", "./a.json"] {
+            let quoted = serde_json::to_string(request).unwrap_or_default();
+            let src = format!("require({quoted});\n");
+            let mut sink = RefSink::new();
+            JsLanguage.extract(src.as_bytes(), &cx, &mut sink);
+            let extracted = &sink.refs()[0];
+            let m = JsLanguage.module_ref(request).expect("a request");
+            assert_eq!(m.file, MODULE_REF_FILE);
+            assert_eq!(m.raw.spec.to_string(), request);
+            assert_eq!(m.raw.kind, extracted.kind);
+            assert_eq!(m.raw.base, extracted.base);
+            assert_eq!(m.raw.span, extracted.span);
+            assert_eq!(m.raw.flags, extracted.flags);
+            assert_eq!(m.raw.phase, extracted.phase);
+        }
     }
 }

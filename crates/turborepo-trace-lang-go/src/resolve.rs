@@ -27,7 +27,6 @@
 //! ([`Resolver::environment_roots`]), and files below the module cache or a
 //! `vendor/` directory have a module identity ([`Resolver::package_identity`],
 //! [`crate::identity`]).
-#![allow(clippy::disallowed_methods)]
 
 use std::{
     path::{Path, PathBuf},
@@ -56,7 +55,7 @@ const MAX_PACKAGE_MEMBERS: usize = 4_096;
 const DIRECT_PACKAGE_MEMBERS: usize = 64;
 
 use crate::{
-    ASSET_RULES, GoOptions, GoRoot,
+    ASSET_RULES, EffectiveOptions,
     constraint::BuildContext,
     embed,
     extract::{CGO_SYSTEM_BASE, IMPORT_BASE},
@@ -85,60 +84,28 @@ pub struct GoResolver {
 }
 
 impl GoResolver {
-    /// Creates the resolver from the tracer configuration and the language
-    /// options.
-    pub fn new(project: &ProjectCx<'_>, opts: &GoOptions) -> Self {
+    /// Creates the resolver from the tracer configuration and the language's
+    /// effective options ([`crate::EffectiveOptions`]).
+    pub fn new(project: &ProjectCx<'_>, opts: &EffectiveOptions) -> Self {
         let platform = project.options.platform();
         let host = turborepo_trace_core::Platform::host();
-        let env_cgo = std::env::var("CGO_ENABLED").ok();
-        let cgo = opts.cgo.unwrap_or_else(|| match env_cgo.as_deref() {
-            Some("0") => false,
-            Some("1") => true,
-            // Go enables cgo for native builds and disables it when cross-compiling.
-            _ => platform.go_os() == host.go_os() && platform.go_arch() == host.go_arch(),
+        // Go enables cgo for native builds and disables it when cross-compiling.
+        let cgo = opts.cgo().unwrap_or_else(|| {
+            platform.go_os() == host.go_os() && platform.go_arch() == host.go_arch()
         });
-        let mut tags = opts.tags.clone();
-        let mut vendor = opts.vendor;
-        if let Ok(flags) = std::env::var("GOFLAGS") {
-            for f in flags.split_ascii_whitespace() {
-                if let Some(t) = f.strip_prefix("-tags=") {
-                    tags.extend(t.split(',').filter(|t| !t.is_empty()).map(String::from));
-                }
-                if opts.vendor == VendorMode::Auto {
-                    match f {
-                        "-mod=vendor" => vendor = VendorMode::On,
-                        "-mod=mod" | "-mod=readonly" => vendor = VendorMode::Off,
-                        _ => {}
-                    }
-                }
-            }
-        }
         let bcx = BuildContext {
             platform,
-            tags,
+            tags: opts.tags().to_vec(),
             cgo,
-            go_minor: opts.go_minor.unwrap_or(crate::constraint::LATEST_GO_MINOR),
+            go_minor: opts.go_minor(),
             all_targets: project.options.all_targets,
         };
-        let goroot = match &opts.goroot {
-            GoRoot::Auto => modules::default_goroot(),
-            GoRoot::Path(p) => Some(normalize(p)),
-            GoRoot::None => None,
-        };
-        let workspace = opts
-            .workspace
-            .unwrap_or_else(|| std::env::var("GOWORK").map_or(true, |v| v != "off"));
         GoResolver {
             bcx,
-            modcache: normalize(
-                &opts
-                    .modcache
-                    .clone()
-                    .unwrap_or_else(modules::default_modcache),
-            ),
-            goroot,
-            vendor,
-            workspace,
+            modcache: opts.modcache().clone(),
+            goroot: opts.goroot().cloned(),
+            vendor: opts.vendor(),
+            workspace: opts.workspace(),
             base: project.options.base.clone(),
             externals: project.options.externals,
             module_roots: Memo::new(),

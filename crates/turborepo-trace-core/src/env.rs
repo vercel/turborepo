@@ -26,7 +26,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Prefix of a serialized [`EnvFact`].
+use crate::Fact;
+
+/// Prefix of a serialized [`EnvFact`] (its [`Fact::TAG`]).
 pub const ENV_FACT_TAG: &str = "env:";
 
 /// Where the text of an [`EnvTerm`] is anchored.
@@ -236,17 +238,18 @@ pub enum EnvFact {
     },
 }
 
-impl EnvFact {
-    /// The fact as a tagged string.
-    pub fn encode(&self) -> String {
+impl Fact for EnvFact {
+    const TAG: &'static str = ENV_FACT_TAG;
+
+    type Decoded<'a> = EnvFact;
+
+    fn encode(&self) -> String {
         let mut s = String::from(ENV_FACT_TAG);
         s.push_str(&serde_json::to_string(self).unwrap_or_default());
         s
     }
 
-    /// Parses a tagged string. `None` for facts of other kinds and for
-    /// malformed input.
-    pub fn decode(s: &str) -> Option<EnvFact> {
+    fn decode(s: &str) -> Option<EnvFact> {
         serde_json::from_str(s.strip_prefix(ENV_FACT_TAG)?).ok()
     }
 }
