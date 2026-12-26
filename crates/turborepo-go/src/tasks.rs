@@ -4,12 +4,14 @@ pub(super) fn go_command_task(
     name: &'static str,
     subcommand: &'static str,
     targets: Vec<String>,
-    pass_through_placement: crate::native_tasks::PassThroughPlacement,
+    pass_through_placement: turborepo_repository::native_tasks::PassThroughPlacement,
     cache: Option<bool>,
-    entrypoint: crate::native_tasks::TaskEntrypoint,
-    cwd_policy: crate::native_tasks::WorkingDirectoryPolicy,
-) -> crate::native_tasks::NativeTask {
-    use crate::native_tasks::{NativeCommandArguments, NativeCommandProgram, NativeTask};
+    entrypoint: turborepo_repository::native_tasks::TaskEntrypoint,
+    cwd_policy: turborepo_repository::native_tasks::WorkingDirectoryPolicy,
+) -> turborepo_repository::native_tasks::NativeTask {
+    use turborepo_repository::native_tasks::{
+        NativeCommandArguments, NativeCommandProgram, NativeTask,
+    };
 
     let display = format!("go {subcommand} {}", targets.join(" "));
     NativeTask::command_task(
@@ -54,7 +56,9 @@ pub(super) fn runnable_output_name(module: &GoModule) -> Option<String> {
 }
 
 /// Build the conservative built-in task table for one Go module.
-pub fn native_tasks_for_module(module: &GoModule) -> Vec<crate::native_tasks::NativeTask> {
+pub fn native_tasks_for_module(
+    module: &GoModule,
+) -> Vec<turborepo_repository::native_tasks::NativeTask> {
     let build_entrypoint = if module.runnable_target.is_some() {
         TaskEntrypoint::Preferred
     } else {
@@ -121,8 +125,8 @@ pub fn native_tasks_for_module(module: &GoModule) -> Vec<crate::native_tasks::Na
 }
 
 /// Build the workspace's non-executing build contract.
-pub fn native_tasks_for_workspace() -> Vec<crate::native_tasks::NativeTask> {
-    use crate::native_tasks::NativeTask;
+pub fn native_tasks_for_workspace() -> Vec<turborepo_repository::native_tasks::NativeTask> {
+    use turborepo_repository::native_tasks::NativeTask;
 
     // Verification runs per module so filtered and unfiltered invocations select
     // the same tasks and share cache entries. Formatting is also module-scoped:
@@ -307,10 +311,10 @@ impl TaskContract for GoTaskContract {
 
     fn derived_task_io(
         &self,
-        _package: &crate::package_graph::PackageTaskContext<'_>,
+        _package: &turborepo_repository::package_graph::PackageTaskContext<'_>,
         task: &str,
         path_to_root: &str,
-        dependencies: &[crate::package_graph::PackageTaskContext<'_>],
+        dependencies: &[turborepo_repository::package_graph::PackageTaskContext<'_>],
         wants_automatic_inputs: bool,
         context: &toolchain::TaskIOContext<'_>,
     ) -> Option<toolchain::DerivedTaskIO> {

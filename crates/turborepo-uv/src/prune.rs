@@ -74,7 +74,7 @@ pub(super) fn normalize_dir(dir: &str) -> String {
 
 #[derive(Debug)]
 pub(super) struct UvPruneKnowledge {
-    domain: crate::prune_knowledge::PruneDomainId,
+    domain: turborepo_repository::prune_knowledge::PruneDomainId,
     lockfile: Result<String, String>,
     root_manifest: String,
     package_directories: HashMap<String, String>,
@@ -109,7 +109,7 @@ impl UvPruneKnowledge {
 }
 
 impl PruneDomain for UvPruneKnowledge {
-    fn id(&self) -> &crate::prune_knowledge::PruneDomainId {
+    fn id(&self) -> &turborepo_repository::prune_knowledge::PruneDomainId {
         &self.domain
     }
 
@@ -117,11 +117,12 @@ impl PruneDomain for UvPruneKnowledge {
         &self,
         kept_packages: &[String],
         _options: &PruneOptions,
-    ) -> Result<Option<PrunePlan>, crate::prune_knowledge::Error> {
+    ) -> Result<Option<PrunePlan>, turborepo_repository::prune_knowledge::Error> {
         if kept_packages.is_empty() {
             return Ok(None);
         }
-        let failed = |error: Error| crate::prune_knowledge::Error::Failed(Box::new(error));
+        let failed =
+            |error: Error| turborepo_repository::prune_knowledge::Error::Failed(Box::new(error));
         let lockfile = self
             .lockfile
             .as_ref()
@@ -210,7 +211,12 @@ impl PruneDomain for UvPruneKnowledge {
             ],
             copies: PRUNE_COPY_PATHS
                 .into_iter()
-                .map(|path| crate::prune_knowledge::PruneCopy::new(path, PruneFileTarget::Project))
+                .map(|path| {
+                    turborepo_repository::prune_knowledge::PruneCopy::new(
+                        path,
+                        PruneFileTarget::Project,
+                    )
+                })
                 .collect(),
             patches: Vec::new(),
         }))

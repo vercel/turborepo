@@ -11,6 +11,10 @@
 //! Support is experimental and gated behind
 //! `futureFlags.experimentalGoWorkspaces`.
 
+#![allow(clippy::disallowed_macros)]
+// Go resolution and contributor APIs return shared structured errors.
+#![allow(clippy::result_large_err)]
+
 mod prelude {
     pub(super) use std::{
         collections::{BTreeMap, HashMap, HashSet},
@@ -22,8 +26,7 @@ mod prelude {
 
     pub(super) use serde::Deserialize;
     pub(super) use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-
-    pub(super) use crate::{
+    pub(super) use turborepo_repository::{
         change_knowledge::ChangeObservation,
         external_resolution::{
             ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,

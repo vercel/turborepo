@@ -11,7 +11,7 @@ pub(super) struct GoPruneReplacement {
 
 #[derive(Debug)]
 pub(super) struct GoPruneKnowledge {
-    pub(super) domain: crate::prune_knowledge::PruneDomainId,
+    pub(super) domain: turborepo_repository::prune_knowledge::PruneDomainId,
     pub(super) go: String,
     pub(super) toolchain: Option<String>,
     pub(super) package_directories: HashMap<String, String>,
@@ -71,7 +71,7 @@ pub(super) fn render_go_work(
 }
 
 impl PruneDomain for GoPruneKnowledge {
-    fn id(&self) -> &crate::prune_knowledge::PruneDomainId {
+    fn id(&self) -> &turborepo_repository::prune_knowledge::PruneDomainId {
         &self.domain
     }
 
@@ -79,11 +79,12 @@ impl PruneDomain for GoPruneKnowledge {
         &self,
         kept_packages: &[String],
         _options: &PruneOptions,
-    ) -> Result<Option<PrunePlan>, crate::prune_knowledge::Error> {
+    ) -> Result<Option<PrunePlan>, turborepo_repository::prune_knowledge::Error> {
         if kept_packages.is_empty() {
             return Ok(None);
         }
-        let failed = |error: Error| crate::prune_knowledge::Error::Failed(Box::new(error));
+        let failed =
+            |error: Error| turborepo_repository::prune_knowledge::Error::Failed(Box::new(error));
         let requested: HashSet<&str> = kept_packages.iter().map(String::as_str).collect();
         let mut retained: HashSet<String> = kept_packages.iter().cloned().collect();
         let mut pending = kept_packages.to_vec();
@@ -126,12 +127,12 @@ impl PruneDomain for GoPruneKnowledge {
             .filter(|name| !requested.contains(name.as_str()))
             .cloned()
             .collect();
-        let mut copies = vec![crate::prune_knowledge::PruneCopy::new(
+        let mut copies = vec![turborepo_repository::prune_knowledge::PruneCopy::new(
             GO_WORK_SUM,
             PruneFileTarget::Project,
         )];
         copies.extend(directories.iter().map(|directory| {
-            crate::prune_knowledge::PruneCopy::new(
+            turborepo_repository::prune_knowledge::PruneCopy::new(
                 format!("{directory}/{GO_SUM}"),
                 PruneFileTarget::Project,
             )

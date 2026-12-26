@@ -19,7 +19,6 @@ pub mod change_mapper;
 pub mod discovery;
 pub mod external_resolution;
 pub mod global_deps;
-pub mod go;
 mod knowledge;
 mod manifest_parser;
 pub mod native_tasks;
@@ -36,5 +35,4 @@ pub mod task_contracts;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod toolchain;
-pub mod uv;
 pub mod workspaces;
