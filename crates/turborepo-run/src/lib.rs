@@ -771,6 +771,7 @@ impl Run {
             self.plan.workspace.as_ref(),
             self.session.run_cache().clone(),
             run_tracker,
+            self.session.run_events().clone(),
             task_access,
             exec,
             summary_config(run_opts),

@@ -1,25 +1,30 @@
-use std::fmt;
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use chrono::{DateTime, Local};
 use serde::Serialize;
 use tokio::sync::mpsc;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
+use turborepo_log::{LogEvent, LogSink, RunEvent, RunEventSender, SinkRegistration, TaskOutcome};
 use turborepo_style::{BOLD, BOLD_GREEN, BOLD_RED, ColorConfig, color};
 use turborepo_task_id::TaskId;
 
 use crate::{TurboDuration, task::TaskExecutionSummary};
 
-// Just used to make changing the type that gets passed to the state management
-// thread easy
-type Message = TrackerMessage;
-
 // Should *not* be exposed outside of run summary module
 /// Spawns task trackers and records the final state of all tasks
-#[derive(Debug)]
 pub struct ExecutionTracker {
     // this thread handles the state management
     state_thread: tokio::task::JoinHandle<SummaryState>,
-    sender: mpsc::Sender<Message>,
+    sender: mpsc::UnboundedSender<TrackerMessage>,
+    registration: Option<SinkRegistration>,
+}
+
+impl fmt::Debug for ExecutionTracker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecutionTracker")
+            .field("attached", &self.registration.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -226,41 +231,57 @@ impl TaskSummaryInfo for TaskState {
     }
 }
 
-impl SummaryState {
-    fn handle_event(&mut self, event: Event) {
-        match event {
-            Event::Building => self.attempted += 1,
-            Event::BuildFailed => self.failed += 1,
-            Event::Cached => self.cached += 1,
-            Event::Built => self.success += 1,
-            Event::Canceled => (),
-        }
-    }
-}
-
 /// A tracker constructed for each task and used to communicate task events back
 /// to the execution summary.
 pub struct TaskTracker<T> {
-    sender: mpsc::Sender<Message>,
+    events: Option<RunEventSender>,
     started_at: T,
     task_id: TaskId<'static>,
 }
 
-#[derive(Debug, Clone)]
-struct TrackerMessage {
-    event: Event,
-    // Only present if task is finished
-    state: Option<TaskState>,
+enum TrackerMessage {
+    Started {
+        task_id: TaskId<'static>,
+        at: i64,
+    },
+    Finished {
+        task_id: TaskId<'static>,
+        outcome: TaskOutcome,
+        at: i64,
+    },
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
-enum Event {
-    Building,
-    BuildFailed,
-    Cached,
-    Built,
-    // Canceled due to external signal or internal failure
-    Canceled,
+struct ExecutionSink {
+    sender: mpsc::UnboundedSender<TrackerMessage>,
+}
+
+impl LogSink for ExecutionSink {
+    fn emit(&self, _event: &LogEvent) {}
+
+    fn run_event(&self, event: &RunEvent) {
+        match event {
+            RunEvent::TaskStarted { task } => {
+                let Ok(task_id) = TaskId::try_from(task.as_str()) else {
+                    return;
+                };
+                let _ = self.sender.send(TrackerMessage::Started {
+                    task_id: task_id.into_owned(),
+                    at: Local::now().timestamp_millis(),
+                });
+            }
+            RunEvent::TaskFinished { task, outcome } => {
+                let Ok(task_id) = TaskId::try_from(task.as_str()) else {
+                    return;
+                };
+                let _ = self.sender.send(TrackerMessage::Finished {
+                    task_id: task_id.into_owned(),
+                    outcome: outcome.clone(),
+                    at: Local::now().timestamp_millis(),
+                });
+            }
+            RunEvent::CacheLookup { .. } => {}
+        }
+    }
 }
 
 impl Default for ExecutionTracker {
@@ -271,19 +292,70 @@ impl Default for ExecutionTracker {
 
 impl ExecutionTracker {
     pub fn new() -> Self {
-        // This buffer size is probably overkill, but since messages are only a byte
-        // it's worth the extra memory to avoid the channel filling up.
-        let (sender, mut receiver) = mpsc::channel::<Message>(128);
+        let (sender, mut receiver) = mpsc::unbounded_channel::<TrackerMessage>();
         let state_thread = tokio::spawn(async move {
             let mut state = SummaryState::default();
-            while let Some(TrackerMessage {
-                event,
-                state: task_state,
-            }) = receiver.recv().await
-            {
-                state.handle_event(event);
-                if let Some(task_state) = task_state {
-                    state.tasks.push(task_state);
+            let mut started = HashMap::new();
+            while let Some(message) = receiver.recv().await {
+                match message {
+                    TrackerMessage::Started { task_id, at } => {
+                        state.attempted += 1;
+                        started.insert(task_id, at);
+                    }
+                    TrackerMessage::Finished {
+                        task_id,
+                        outcome,
+                        at,
+                    } => match outcome {
+                        TaskOutcome::Success { exit_code } => {
+                            state.success += 1;
+                            let start_time = started.remove(&task_id).unwrap_or(at);
+                            state.tasks.push(TaskState {
+                                task_id,
+                                execution: Some(TaskExecutionSummary {
+                                    start_time,
+                                    end_time: at,
+                                    exit_code: Some(exit_code),
+                                    error: None,
+                                }),
+                            });
+                        }
+                        TaskOutcome::CacheHit => {
+                            state.cached += 1;
+                            let start_time = started.remove(&task_id).unwrap_or(at);
+                            state.tasks.push(TaskState {
+                                task_id,
+                                execution: Some(TaskExecutionSummary {
+                                    start_time,
+                                    end_time: at,
+                                    exit_code: Some(0),
+                                    error: None,
+                                }),
+                            });
+                        }
+                        TaskOutcome::Failed { exit_code, error } => {
+                            state.failed += 1;
+                            let start_time = started.remove(&task_id).unwrap_or(at);
+                            state.tasks.push(TaskState {
+                                task_id,
+                                execution: Some(TaskExecutionSummary {
+                                    start_time,
+                                    end_time: at,
+                                    exit_code,
+                                    error: Some(error),
+                                }),
+                            });
+                        }
+                        TaskOutcome::Canceled => {
+                            started.remove(&task_id);
+                        }
+                        TaskOutcome::DryRun => {
+                            state.tasks.push(TaskState {
+                                task_id,
+                                execution: None,
+                            });
+                        }
+                    },
                 }
             }
             state
@@ -292,27 +364,28 @@ impl ExecutionTracker {
         Self {
             state_thread,
             sender,
+            registration: None,
         }
     }
 
-    // Produce a tracker for the task
-    pub fn task_tracker(&self, task_id: TaskId<'static>) -> TaskTracker<()> {
-        TaskTracker {
-            sender: self.sender.clone(),
-            task_id,
-            started_at: (),
+    pub(crate) fn attach(&mut self, events: &RunEventSender) {
+        if self.registration.is_some() {
+            return;
         }
+        let sink = Arc::new(ExecutionSink {
+            sender: self.sender.clone(),
+        });
+        self.registration = Some(events.add_sink(sink));
     }
 
     pub async fn finish(self) -> Result<SummaryState, tokio::task::JoinError> {
         let Self {
             state_thread,
             sender,
-            ..
+            registration,
         } = self;
-        // We drop the sender so the channel closes once all trackers have finished.
-        // We don't explicitly close as that would cause running trackers to be unable
-        // to send their execution summary.
+        drop(registration);
+        // Drop our sender so the channel closes once the sink is gone.
         drop(sender);
 
         let summary_state = state_thread.await?;
@@ -322,14 +395,20 @@ impl ExecutionTracker {
 }
 
 impl TaskTracker<()> {
+    pub(crate) fn new(events: Option<RunEventSender>, task_id: TaskId<'static>) -> Self {
+        TaskTracker {
+            events,
+            started_at: (),
+            task_id,
+        }
+    }
+
     /// Create a tracker whose events are silently discarded.
     /// Used for fire-and-forget persistent tasks in watch mode where the
     /// real tracker must be dropped to unblock `ExecutionTracker::finish()`.
     pub fn noop(task_id: TaskId<'static>) -> Self {
-        // The receiver is dropped immediately; sends will silently fail.
-        let (sender, _) = mpsc::channel(1);
         Self {
-            sender,
+            events: None,
             task_id,
             started_at: (),
         }
@@ -338,18 +417,16 @@ impl TaskTracker<()> {
     // Start the tracker
     pub async fn start(self) -> TaskTracker<DateTime<Local>> {
         let TaskTracker {
-            sender, task_id, ..
+            events, task_id, ..
         } = self;
         let started_at = Local::now();
-        sender
-            .send(TrackerMessage {
-                event: Event::Building,
-                state: None,
-            })
-            .await
-            .ok();
+        if let Some(events) = &events {
+            events.emit(RunEvent::TaskStarted {
+                task: task_id.to_string(),
+            });
+        }
         TaskTracker {
-            sender,
+            events,
             started_at,
             task_id,
         }
@@ -357,31 +434,30 @@ impl TaskTracker<()> {
 
     // Track that the task would be executed
     pub async fn dry_run(self) {
-        let Self {
-            sender, task_id, ..
-        } = self;
-
-        sender
-            .send(TrackerMessage {
-                event: Event::Canceled,
-                state: Some(TaskState {
-                    task_id,
-                    execution: None,
-                }),
-            })
-            .await
-            .ok();
+        if let Some(events) = &self.events {
+            events.emit(RunEvent::TaskFinished {
+                task: self.task_id.to_string(),
+                outcome: TaskOutcome::DryRun,
+            });
+        }
     }
 }
 
 impl TaskTracker<chrono::DateTime<Local>> {
     // In the case of a task getting canceled we send no information as there was an
     // internal turbo error
-    pub fn cancel(self) {}
+    pub fn cancel(self) {
+        if let Some(events) = &self.events {
+            events.emit(RunEvent::TaskFinished {
+                task: self.task_id.to_string(),
+                outcome: TaskOutcome::Canceled,
+            });
+        }
+    }
 
     pub async fn cached(self) -> TaskExecutionSummary {
-        let Self {
-            sender,
+        let TaskTracker {
+            events,
             started_at,
             task_id,
         } = self;
@@ -395,23 +471,18 @@ impl TaskTracker<chrono::DateTime<Local>> {
             error: None,
         };
 
-        let state = TaskState {
-            task_id,
-            execution: Some(execution.clone()),
-        };
-        sender
-            .send(TrackerMessage {
-                event: Event::Cached,
-                state: Some(state),
-            })
-            .await
-            .ok();
+        if let Some(events) = &events {
+            events.emit(RunEvent::TaskFinished {
+                task: task_id.to_string(),
+                outcome: TaskOutcome::CacheHit,
+            });
+        }
         execution
     }
 
     pub async fn build_succeeded(self, exit_code: i32) -> TaskExecutionSummary {
-        let Self {
-            sender,
+        let TaskTracker {
+            events,
             started_at,
             task_id,
         } = self;
@@ -424,17 +495,12 @@ impl TaskTracker<chrono::DateTime<Local>> {
             error: None,
         };
 
-        let state = TaskState {
-            task_id,
-            execution: Some(execution.clone()),
-        };
-        sender
-            .send(TrackerMessage {
-                event: Event::Built,
-                state: Some(state),
-            })
-            .await
-            .ok();
+        if let Some(events) = &events {
+            events.emit(RunEvent::TaskFinished {
+                task: task_id.to_string(),
+                outcome: TaskOutcome::Success { exit_code },
+            });
+        }
         execution
     }
 
@@ -443,31 +509,27 @@ impl TaskTracker<chrono::DateTime<Local>> {
         exit_code: Option<i32>,
         error: impl fmt::Display,
     ) -> TaskExecutionSummary {
-        let Self {
-            sender,
+        let TaskTracker {
+            events,
             started_at,
             task_id,
         } = self;
 
         let ended_at = Local::now();
+        let error = error.to_string();
         let execution = TaskExecutionSummary {
             start_time: started_at.timestamp_millis(),
             end_time: ended_at.timestamp_millis(),
             exit_code,
-            error: Some(error.to_string()),
+            error: Some(error.clone()),
         };
 
-        let state = TaskState {
-            task_id,
-            execution: Some(execution.clone()),
-        };
-        sender
-            .send(TrackerMessage {
-                event: Event::BuildFailed,
-                state: Some(state),
-            })
-            .await
-            .ok();
+        if let Some(events) = &events {
+            events.emit(RunEvent::TaskFinished {
+                task: task_id.to_string(),
+                outcome: TaskOutcome::Failed { exit_code, error },
+            });
+        }
         execution
     }
 }
@@ -477,40 +539,48 @@ mod test {
     use chrono::Duration;
     use serde_json::json;
     use test_case::test_case;
+    use turborepo_log::Logger;
 
     use super::*;
 
+    fn attached() -> (ExecutionTracker, RunEventSender) {
+        let mut summary = ExecutionTracker::new();
+        let events = RunEventSender::new(Arc::new(Logger::new(vec![])));
+        summary.attach(&events);
+        (summary, events)
+    }
+
     #[tokio::test]
     async fn test_multiple_tasks() -> Result<(), Box<dyn std::error::Error>> {
-        let summary = ExecutionTracker::new();
+        let (summary, events) = attached();
         let foo = TaskId::new("foo", "build");
         let bar = TaskId::new("bar", "build");
         let baz = TaskId::new("baz", "build");
         let boo = TaskId::new("boo", "build");
         let mut tasks = Vec::new();
         {
-            let tracker = summary.task_tracker(foo.clone());
+            let tracker = TaskTracker::new(Some(events.clone()), foo.clone());
             tasks.push(tokio::spawn(async move {
                 let tracker = tracker.start().await;
                 tracker.build_succeeded(0).await;
             }));
         }
         {
-            let tracker = summary.task_tracker(bar.clone());
+            let tracker = TaskTracker::new(Some(events.clone()), bar.clone());
             tasks.push(tokio::spawn(async move {
                 let tracker = tracker.start().await;
                 tracker.cached().await;
             }));
         }
         {
-            let tracker = summary.task_tracker(baz.clone());
+            let tracker = TaskTracker::new(Some(events.clone()), baz.clone());
             tasks.push(tokio::spawn(async move {
                 let tracker = tracker.start().await;
                 tracker.build_failed(Some(1), "big bad error").await;
             }));
         }
         {
-            let tracker = summary.task_tracker(boo.clone());
+            let tracker = TaskTracker::new(Some(events.clone()), boo.clone());
             tasks.push(tokio::spawn(async move {
                 let tracker = tracker.start().await;
                 tracker.cancel();
@@ -565,8 +635,8 @@ mod test {
 
     #[tokio::test]
     async fn test_timing() -> Result<(), Box<dyn std::error::Error>> {
-        let summary = ExecutionTracker::new();
-        let tracker = summary.task_tracker(TaskId::new("foo", "build"));
+        let (summary, events) = attached();
+        let tracker = TaskTracker::new(Some(events), TaskId::new("foo", "build"));
         let post_construction_time = Local::now().timestamp_millis();
         let sleep_duration = Duration::milliseconds(5);
         tokio::time::sleep(sleep_duration.to_std()?).await;
@@ -628,26 +698,26 @@ mod test {
     #[tokio::test]
     async fn test_failed_tasks_identifiable_from_task_state()
     -> Result<(), Box<dyn std::error::Error>> {
-        let summary = ExecutionTracker::new();
+        let (summary, events) = attached();
         let success_task = TaskId::new("app", "build");
         let fail_task = TaskId::new("lib", "build");
         let cached_task = TaskId::new("utils", "build");
 
         let mut handles = Vec::new();
         {
-            let tracker = summary.task_tracker(success_task.clone());
+            let tracker = TaskTracker::new(Some(events.clone()), success_task.clone());
             handles.push(tokio::spawn(async move {
                 tracker.start().await.build_succeeded(0).await;
             }));
         }
         {
-            let tracker = summary.task_tracker(fail_task.clone());
+            let tracker = TaskTracker::new(Some(events.clone()), fail_task.clone());
             handles.push(tokio::spawn(async move {
                 tracker.start().await.build_failed(Some(1), "uh oh").await;
             }));
         }
         {
-            let tracker = summary.task_tracker(cached_task.clone());
+            let tracker = TaskTracker::new(Some(events.clone()), cached_task.clone());
             handles.push(tokio::spawn(async move {
                 tracker.start().await.cached().await;
             }));
@@ -673,6 +743,44 @@ mod test {
         assert_eq!(state.success, 1);
         assert_eq!(state.cached, 1);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn attaching_twice_does_not_double_count_events() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut summary = ExecutionTracker::new();
+        let events = RunEventSender::new(Arc::new(Logger::new(vec![])));
+        summary.attach(&events);
+        summary.attach(&events);
+        let task = TaskId::new("pkg", "build");
+        let tracker = TaskTracker::new(Some(events), task);
+        tracker.start().await.build_succeeded(0).await;
+        let state = summary.finish().await?;
+        assert_eq!(state.attempted, 1);
+        assert_eq!(state.success, 1);
+        assert_eq!(state.tasks.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dry_run_records_task_without_execution_or_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (summary, events) = attached();
+        let task = TaskId::new("pkg", "build");
+        let tracker = TaskTracker::new(Some(events), task.clone());
+        tracker.dry_run().await;
+        let state = summary.finish().await?;
+        assert_eq!(state.attempted, 0);
+        assert_eq!(state.tasks.len(), 1);
+        assert_eq_task(&state, &task);
+        Ok(())
+    }
+
+    fn assert_eq_task(state: &SummaryState, task: &TaskId<'static>) {
+        let Some(task_state) = state.tasks.iter().find(|state| &state.task_id == task) else {
+            panic!("task state should exist");
+        };
+        assert!(task_state.execution.is_none());
     }
 
     // Verifies ExecutionSummary computes successful() correctly from SummaryState
@@ -709,74 +817,54 @@ mod test {
 
     // Regression tests for https://github.com/vercel/turborepo/issues/11527
     //
-    // The crash occurs when a TaskTracker tries to send to the state thread
+    // The crash occurs when a tracker tries to send to the state thread
     // after its receiver has been dropped (e.g. during tokio runtime shutdown).
     // These tests verify that every send site handles a dead receiver
     // gracefully instead of panicking.
-    //
-    // We construct trackers with an already-closed channel to guarantee the
-    // send path hits Err(SendError) — the exact condition from the bug.
-
-    fn tracker_with_dead_channel() -> TaskTracker<()> {
-        let (sender, receiver) = mpsc::channel::<Message>(1);
+    fn sink_with_dead_channel() -> ExecutionSink {
+        let (sender, receiver) = mpsc::unbounded_channel::<TrackerMessage>();
         drop(receiver);
-        TaskTracker {
-            sender,
-            started_at: (),
-            task_id: TaskId::new("pkg", "build"),
+        ExecutionSink { sender }
+    }
+
+    #[test]
+    fn run_events_with_dead_receiver_do_not_panic() {
+        let sink = sink_with_dead_channel();
+        for event in [
+            RunEvent::TaskStarted {
+                task: "pkg#build".to_string(),
+            },
+            RunEvent::TaskFinished {
+                task: "pkg#build".to_string(),
+                outcome: TaskOutcome::Success { exit_code: 0 },
+            },
+            RunEvent::TaskFinished {
+                task: "pkg#build".to_string(),
+                outcome: TaskOutcome::CacheHit,
+            },
+            RunEvent::TaskFinished {
+                task: "pkg#build".to_string(),
+                outcome: TaskOutcome::Failed {
+                    exit_code: Some(1),
+                    error: "error".to_string(),
+                },
+            },
+            RunEvent::TaskFinished {
+                task: "pkg#build".to_string(),
+                outcome: TaskOutcome::Canceled,
+            },
+            RunEvent::TaskFinished {
+                task: "pkg#build".to_string(),
+                outcome: TaskOutcome::DryRun,
+            },
+            RunEvent::CacheLookup {
+                hash: "hash".to_string(),
+                source: turborepo_log::CacheSource::Local,
+                outcome: turborepo_log::CacheOutcome::Hit,
+                duration: 1,
+            },
+        ] {
+            sink.run_event(&event);
         }
-    }
-
-    #[tokio::test]
-    async fn test_start_with_dead_receiver() {
-        let tracker = tracker_with_dead_channel();
-        // start() sends Event::Building — must not panic
-        tracker.start().await;
-    }
-
-    #[tokio::test]
-    async fn test_dry_run_with_dead_receiver() {
-        let tracker = tracker_with_dead_channel();
-        // dry_run() sends Event::Canceled — must not panic
-        tracker.dry_run().await;
-    }
-
-    #[tokio::test]
-    async fn test_cached_with_dead_receiver() {
-        let (sender, receiver) = mpsc::channel::<Message>(1);
-        drop(receiver);
-        let tracker: TaskTracker<DateTime<Local>> = TaskTracker {
-            sender,
-            started_at: Local::now(),
-            task_id: TaskId::new("pkg", "build"),
-        };
-        // cached() sends Event::Cached — must not panic
-        tracker.cached().await;
-    }
-
-    #[tokio::test]
-    async fn test_build_succeeded_with_dead_receiver() {
-        let (sender, receiver) = mpsc::channel::<Message>(1);
-        drop(receiver);
-        let tracker: TaskTracker<DateTime<Local>> = TaskTracker {
-            sender,
-            started_at: Local::now(),
-            task_id: TaskId::new("pkg", "build"),
-        };
-        // build_succeeded() sends Event::Built — must not panic
-        tracker.build_succeeded(0).await;
-    }
-
-    #[tokio::test]
-    async fn test_build_failed_with_dead_receiver() {
-        let (sender, receiver) = mpsc::channel::<Message>(1);
-        drop(receiver);
-        let tracker: TaskTracker<DateTime<Local>> = TaskTracker {
-            sender,
-            started_at: Local::now(),
-            task_id: TaskId::new("pkg", "build"),
-        };
-        // build_failed() sends Event::BuildFailed — must not panic
-        tracker.build_failed(Some(1), "error").await;
     }
 }

@@ -5,14 +5,12 @@ use std::{
 };
 
 use turborepo_config::{ExperimentalOtelMetricsOptions, ExperimentalOtelOptions};
-use turborepo_otel::{RunMetricsPayload, TaskCacheStatus, TaskMetricsPayload};
+use turborepo_log::CacheOutcome;
+use turborepo_otel::{RunMetricsPayload, TaskMetricsPayload};
 use url::{Host, Url};
 
 use super::{Handle, RunObserver};
-use crate::{
-    RunSummary,
-    task::{CacheStatus, TaskSummary},
-};
+use crate::{RunSummary, task::TaskSummary};
 
 /// OpenTelemetry-based observer implementation.
 struct OtelObserver {
@@ -260,10 +258,7 @@ fn build_task_payload(task: &TaskSummary) -> TaskMetricsPayload {
         .execution
         .as_ref()
         .and_then(|exec| exec.exit_code);
-    let cache_status = match task.shared.cache.status() {
-        CacheStatus::Hit => TaskCacheStatus::Hit,
-        CacheStatus::Miss => TaskCacheStatus::Miss,
-    };
+    let cache_status: CacheOutcome = task.shared.cache.status();
     let cache_source = task
         .shared
         .cache

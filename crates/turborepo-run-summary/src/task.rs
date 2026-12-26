@@ -4,6 +4,7 @@ use serde::Serialize;
 use turbopath::{AnchoredSystemPathBuf, RelativeUnixPathBuf};
 use turborepo_cache::CacheHitMetadata;
 use turborepo_env::EnvironmentVariableMap;
+use turborepo_log::{CacheOutcome, CacheSource};
 use turborepo_task_id::TaskId;
 use turborepo_types::{
     EnvMode, HashTrackerCacheHitMetadata, HashTrackerDetailedMap, OutputLogsMode, TaskDefinition,
@@ -37,7 +38,7 @@ pub struct TaskCacheSummary {
     pub local: bool,
     // Deprecated, but keeping around for --dry=json
     pub remote: bool,
-    status: CacheStatus,
+    status: CacheOutcome,
     // Present unless a cache miss
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<CacheSource>,
@@ -49,20 +50,6 @@ pub struct TaskCacheSummary {
     /// A hash of uncommitted changes when the cache entry was produced.
     #[serde(skip_serializing_if = "Option::is_none")]
     dirty_hash: Option<String>,
-}
-
-#[derive(Debug, Serialize, Copy, Clone, PartialEq, Eq)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum CacheStatus {
-    Hit,
-    Miss,
-}
-
-#[derive(Debug, Serialize, Copy, Clone, PartialEq, Eq)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum CacheSource {
-    Local,
-    Remote,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -161,7 +148,7 @@ pub struct TaskEnvVarSummary {
 
 impl TaskCacheSummary {
     /// Whether the task's result came from a cache.
-    pub fn status(&self) -> CacheStatus {
+    pub fn status(&self) -> CacheOutcome {
         self.status
     }
 
@@ -182,7 +169,7 @@ impl TaskCacheSummary {
         Self {
             local: false,
             remote: false,
-            status: CacheStatus::Miss,
+            status: CacheOutcome::Miss,
             time_saved: 0,
             source: None,
             sha: None,
@@ -195,7 +182,7 @@ impl From<Option<CacheHitMetadata>> for TaskCacheSummary {
     fn from(response: Option<CacheHitMetadata>) -> Self {
         match response {
             Some(cache_hit) => {
-                let source = CacheSource::from(cache_hit.source);
+                let source = cache_hit.source;
                 // Assign these deprecated fields Local and Remote based on the information
                 // available in the itemStatus. Note that these fields are
                 // problematic, because an ItemStatus isn't always the composite
@@ -211,7 +198,7 @@ impl From<Option<CacheHitMetadata>> for TaskCacheSummary {
                 Self {
                     local,
                     remote,
-                    status: CacheStatus::Hit,
+                    status: CacheOutcome::Hit,
                     source: Some(source),
                     time_saved: cache_hit.time_saved,
                     sha: cache_hit.sha,
@@ -235,7 +222,7 @@ impl From<Option<HashTrackerCacheHitMetadata>> for TaskCacheSummary {
                 Self {
                     local: metadata.local,
                     remote: metadata.remote,
-                    status: CacheStatus::Hit,
+                    status: CacheOutcome::Hit,
                     source: Some(source),
                     time_saved: metadata.time_saved,
                     sha: metadata.sha,
@@ -243,15 +230,6 @@ impl From<Option<HashTrackerCacheHitMetadata>> for TaskCacheSummary {
                 }
             }
             None => Self::cache_miss(),
-        }
-    }
-}
-
-impl From<turborepo_cache::CacheSource> for CacheSource {
-    fn from(value: turborepo_cache::CacheSource) -> Self {
-        match value {
-            turborepo_cache::CacheSource::Local => Self::Local,
-            turborepo_cache::CacheSource::Remote => Self::Remote,
         }
     }
 }
@@ -459,8 +437,8 @@ mod test {
         );
     }
 
-    #[test_case(CacheStatus::Hit, json!("HIT") ; "hit")]
-    #[test_case(CacheStatus::Miss, json!("MISS") ; "miss")]
+    #[test_case(CacheOutcome::Hit, json!("HIT") ; "hit")]
+    #[test_case(CacheOutcome::Miss, json!("MISS") ; "miss")]
     #[test_case(CacheSource::Local, json!("LOCAL") ; "local")]
     #[test_case(CacheSource::Remote, json!("REMOTE") ; "remote")]
     #[test_case(
@@ -477,7 +455,7 @@ mod test {
         TaskCacheSummary {
             local: true,
             remote: false,
-            status: CacheStatus::Hit,
+            status: CacheOutcome::Hit,
             source: Some(CacheSource::Local),
             time_saved: 6,
             sha: None,
@@ -496,7 +474,7 @@ mod test {
         TaskCacheSummary {
             local: true,
             remote: false,
-            status: CacheStatus::Hit,
+            status: CacheOutcome::Hit,
             source: Some(CacheSource::Local),
             time_saved: 6,
             sha: Some("abc123".to_string()),
@@ -633,7 +611,7 @@ mod test {
                 )]),
                 hash_of_external_dependencies: "external".to_string(),
                 cache: TaskCacheSummary::from(Some(CacheHitMetadata {
-                    source: turborepo_cache::CacheSource::Local,
+                    source: CacheSource::Local,
                     time_saved: 10,
                     sha: None,
                     dirty_hash: None,

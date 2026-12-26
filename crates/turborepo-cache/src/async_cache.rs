@@ -4,8 +4,8 @@ use futures::{StreamExt, stream::FuturesUnordered};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{Instrument, Level};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{APIAuth, APIClient};
+use turborepo_log::RunEventSender;
 
 use crate::{
     ArchivePathRemap, CacheError, CacheHitMetadata, CacheOpts, http::UploadMap,
@@ -46,15 +46,11 @@ impl AsyncCache {
         repo_root: &AbsoluteSystemPath,
         api_client: Option<APIClient>,
         api_auth: Option<APIAuth>,
-        analytics_recorder: Option<AnalyticsSender>,
+        run_events: Option<RunEventSender>,
     ) -> Result<AsyncCache, CacheError> {
         let max_workers = usize::try_from(opts.workers).unwrap_or(usize::MAX);
         let real_cache = Arc::new(CacheMultiplexer::new(
-            opts,
-            repo_root,
-            api_client,
-            api_auth,
-            analytics_recorder,
+            opts, repo_root, api_client, api_auth, run_events,
         )?);
         // Buffer up to max_workers requests so that callers don't block
         // waiting for a semaphore permit inside the worker loop. The

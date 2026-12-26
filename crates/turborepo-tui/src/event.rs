@@ -1,6 +1,7 @@
 use async_graphql::Enum;
 use serde::Serialize;
 use tokio::sync::oneshot;
+pub use turborepo_log::CacheOutcome;
 
 pub enum Event {
     LogEvent(turborepo_log::LogEvent),
@@ -20,7 +21,7 @@ pub enum Event {
     Status {
         task: String,
         status: String,
-        result: CacheResult,
+        result: CacheOutcome,
         /// The task's configured output verbosity. Carried here (in
         /// addition to `StartTask`) because cache hits finish without ever
         /// starting, and log persistence must still respect the setting.
@@ -104,12 +105,6 @@ pub enum TaskResult {
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Serialize, Enum)]
-pub enum CacheResult {
-    Hit,
-    Miss,
-}
-
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Serialize, Enum)]
 pub enum OutputLogs {
     // Entire task output is persisted after run
     Full,
@@ -131,15 +126,6 @@ impl From<turborepo_log::OutputLogs> for OutputLogs {
             turborepo_log::OutputLogs::HashOnly => OutputLogs::HashOnly,
             turborepo_log::OutputLogs::NewOnly => OutputLogs::NewOnly,
             turborepo_log::OutputLogs::ErrorsOnly => OutputLogs::ErrorsOnly,
-        }
-    }
-}
-
-impl From<turborepo_log::CacheResult> for CacheResult {
-    fn from(value: turborepo_log::CacheResult) -> Self {
-        match value {
-            turborepo_log::CacheResult::Hit => CacheResult::Hit,
-            turborepo_log::CacheResult::Miss => CacheResult::Miss,
         }
     }
 }

@@ -1,8 +1,9 @@
 use tokio::sync::{mpsc, oneshot, watch};
+use turborepo_log::CacheOutcome;
 
 use super::{
     Error, Event, TaskResult,
-    event::{CacheResult, OutputLogs, PaneSize},
+    event::{OutputLogs, PaneSize},
 };
 
 /// Struct for sending app events to TUI rendering
@@ -68,7 +69,7 @@ impl TuiSender {
         &self,
         task: String,
         status: String,
-        result: CacheResult,
+        result: CacheOutcome,
         output_logs: OutputLogs,
     ) {
         // Ratatui does not render ANSI escape codes in the status, so strip

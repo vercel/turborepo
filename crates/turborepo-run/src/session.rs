@@ -4,9 +4,10 @@
 use std::{sync::Arc, time::Duration};
 
 use tracing::Instrument;
-use turborepo_analytics::{AnalyticsHandle, AnalyticsSender, start_analytics};
+use turborepo_analytics::{AnalyticsHandle, AnalyticsSink, start_analytics};
 use turborepo_api_client::{APIAuth, APIClient, CacheClient, SharedHttpClient};
 use turborepo_cache::AsyncCache;
+use turborepo_log::{Logger, RunEventSender, SinkRegistration};
 use turborepo_run_cache::{OutputWatcher, RunCache};
 use turborepo_run_context::Workspace;
 use turborepo_run_summary::ObservabilityHandle;
@@ -319,7 +320,7 @@ fn open_cache_with_client(
     opts: &Opts,
     api_client: Option<APIClient>,
     api_auth: Option<APIAuth>,
-    analytics_sender: Option<AnalyticsSender>,
+    run_events: Option<RunEventSender>,
 ) -> Result<CacheHandle, Error> {
     let (read_only_tx, read_only_rx) = tokio::sync::oneshot::channel();
     let preflight_handle = if opts.remote_cache_disabled_reason.is_none() {
@@ -345,7 +346,7 @@ fn open_cache_with_client(
             &workspace.repo_root,
             api_client,
             api_auth,
-            analytics_sender,
+            run_events,
         )?
     };
     // Apply a read-only status whenever the preflight resolves, without
@@ -385,6 +386,8 @@ pub struct RunSession {
     cache: CacheHandle,
     run_cache: Arc<RunCache>,
     observability_handle: Option<ObservabilityHandle>,
+    run_events: RunEventSender,
+    _analytics_registration: Option<Arc<SinkRegistration>>,
     #[allow(dead_code)]
     api_auth: Option<APIAuth>,
 }
@@ -406,13 +409,18 @@ impl RunSession {
 
         let api_client =
             resolve_api_client(opts, &api_auth, http_client, workspace.version, true).await?;
-        let (analytics_sender, analytics_handle) = api_auth
+        let logger =
+            turborepo_log::global_logger().unwrap_or_else(|| Arc::new(Logger::new(Vec::new())));
+        let run_events = RunEventSender::new(logger);
+        let (analytics_handle, analytics_registration) = api_auth
             .as_ref()
             .filter(|auth| auth.is_linked())
             .and_then(|auth| {
-                api_client
-                    .clone()
-                    .map(|api_client| start_analytics(auth.clone(), api_client))
+                api_client.clone().map(|api_client| {
+                    let (sender, handle) = start_analytics(auth.clone(), api_client);
+                    let registration = run_events.add_sink(Arc::new(AnalyticsSink::new(sender)));
+                    (handle, Arc::new(registration))
+                })
             })
             .unzip();
 
@@ -421,7 +429,7 @@ impl RunSession {
             opts,
             api_client,
             api_auth.clone(),
-            analytics_sender,
+            Some(run_events.clone()),
         )?;
         let scm_state = cache.scm_state().clone();
         let scm_state_task = capture_scm_state.then(|| {
@@ -512,6 +520,8 @@ impl RunSession {
                 cache,
                 run_cache,
                 observability_handle,
+                run_events,
+                _analytics_registration: analytics_registration,
                 api_auth,
             },
             analytics_handle,
@@ -528,6 +538,10 @@ impl RunSession {
 
     pub(crate) fn observability_handle(&self) -> Option<&ObservabilityHandle> {
         self.observability_handle.as_ref()
+    }
+
+    pub(crate) fn run_events(&self) -> &RunEventSender {
+        &self.run_events
     }
 
     pub(crate) async fn resolve_remote_cache_status(&mut self) -> RemoteCacheStatus {

@@ -15,11 +15,8 @@ use tracing::{debug, warn};
 use turbopath::AbsoluteSystemPath;
 #[cfg(test)]
 use turbopath::AnchoredSystemPathBuf;
-use turborepo_analytics::AnalyticsSender;
-use turborepo_api_client::{
-    APIAuth, APIClient, CacheClient, Response,
-    analytics::{self, AnalyticsEvent},
-};
+use turborepo_api_client::{APIAuth, APIClient, CacheClient, Response};
+use turborepo_log::{CacheOutcome, RunEvent, RunEventSender};
 use turborepo_secret::Credential;
 use turborepo_vercel_api::ArtifactHeaders;
 
@@ -230,7 +227,7 @@ pub struct HTTPCache {
     recovery_lock: tokio::sync::Mutex<()>,
     availability: RemoteAvailability,
     outage_breaker: crate::outage_breaker::OutageBreaker,
-    analytics_recorder: Option<AnalyticsSender>,
+    run_events: Option<RunEventSender>,
     uploads: Arc<Mutex<UploadMap>>,
     prefetched: Mutex<HashMap<String, PrefetchSlot>>,
 }
@@ -241,7 +238,7 @@ impl HTTPCache {
         client: APIClient,
         opts: &CacheOpts,
         api_auth: APIAuth,
-        analytics_recorder: Option<AnalyticsSender>,
+        run_events: Option<RunEventSender>,
     ) -> Result<HTTPCache, Error> {
         let remote_cache_opts = opts.remote_cache_opts.as_ref();
         let wants_signature = remote_cache_opts.is_some_and(|o| o.signature);
@@ -283,7 +280,7 @@ impl HTTPCache {
             recovery_lock: tokio::sync::Mutex::new(()),
             availability: RemoteAvailability::new(),
             outage_breaker: Default::default(),
-            analytics_recorder,
+            run_events,
             prefetched: Mutex::new(HashMap::new()),
         })
     }
@@ -747,18 +744,14 @@ impl HTTPCache {
         }
     }
 
-    fn log_fetch(&self, event: analytics::CacheEvent, hash: &str, duration: u64) {
-        // If analytics fails to record, it's not worth failing the cache
-        if let Some(analytics_recorder) = &self.analytics_recorder {
-            let analytics_event = AnalyticsEvent {
-                session_id: None,
-                source: analytics::CacheSource::Remote,
-                event,
+    fn emit_lookup(&self, outcome: CacheOutcome, hash: &str, duration: u64) {
+        if let Some(run_events) = &self.run_events {
+            run_events.emit(RunEvent::CacheLookup {
                 hash: hash.to_string(),
+                source: CacheSource::Remote,
+                outcome,
                 duration,
-            };
-            debug!("logging fetch: {analytics_event:?}");
-            let _ = analytics_recorder.send(analytics_event);
+            });
         }
     }
 
@@ -777,7 +770,7 @@ impl HTTPCache {
             body,
         }) = self.take_or_download(hash).await?
         else {
-            self.log_fetch(analytics::CacheEvent::Miss, hash, 0);
+            self.emit_lookup(CacheOutcome::Miss, hash, 0);
             return Ok(None);
         };
 
@@ -786,7 +779,7 @@ impl HTTPCache {
         let (files, _artifact) =
             tokio::task::spawn_blocking(move || body.restore(&anchor)).await??;
 
-        self.log_fetch(analytics::CacheEvent::Hit, hash, duration);
+        self.emit_lookup(CacheOutcome::Hit, hash, duration);
         Ok(Some((
             CacheHitMetadata {
                 source: CacheSource::Remote,
@@ -1097,7 +1090,7 @@ impl ArtifactStore for HTTPCache {
                 body,
             }) = self.take_or_download(key).await?
             else {
-                self.log_fetch(analytics::CacheEvent::Miss, key, 0);
+                self.emit_lookup(CacheOutcome::Miss, key, 0);
                 return Ok(None);
             };
             Ok(Some(StoreGet::Archive {
@@ -1114,7 +1107,7 @@ impl ArtifactStore for HTTPCache {
     }
 
     fn on_archive_restored(&self, key: &str, _artifact: &Artifact, metadata: &CacheHitMetadata) {
-        self.log_fetch(analytics::CacheEvent::Hit, key, metadata.time_saved);
+        self.emit_lookup(CacheOutcome::Hit, key, metadata.time_saved);
     }
 
     fn put<'a>(
@@ -1154,15 +1147,16 @@ impl ArtifactStore for HTTPCache {
 
 #[cfg(test)]
 mod test {
-    use std::{backtrace::Backtrace, time::Duration};
+    use std::{backtrace::Backtrace, sync::Arc, time::Duration};
 
     use anyhow::Result;
     use futures::future::try_join_all;
     use insta::assert_snapshot;
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-    use turborepo_analytics::start_analytics;
+    use turborepo_analytics::{AnalyticsSink, start_analytics};
     use turborepo_api_client::{APIClient, CacheClient, analytics};
+    use turborepo_log::{Logger, RunEventSender};
     use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
@@ -1582,10 +1576,14 @@ mod test {
             token: Credential::from("my-token".to_string()),
             team_slug: None,
         };
-        let (analytics_recorder, analytics_handle) =
+        let (analytics_sender, analytics_handle) =
             start_analytics(api_auth.clone(), api_client.clone());
+        let logger = Arc::new(Logger::new(vec![Box::new(AnalyticsSink::new(
+            analytics_sender,
+        ))]));
+        let run_events = RunEventSender::new(logger);
 
-        let cache = HTTPCache::new(api_client, &opts, api_auth, Some(analytics_recorder)).unwrap();
+        let cache = HTTPCache::new(api_client, &opts, api_auth, Some(run_events)).unwrap();
 
         // Should be a cache miss at first
         let miss = cache.fetch(&repo_root_path, hash).await?;

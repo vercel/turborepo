@@ -28,7 +28,7 @@ use turborepo_cache::{
     ArchivePathRemap, AsyncCache, CacheError, CacheHitMetadata, CacheOpts, CacheSource, UploadMap,
 };
 use turborepo_hash::{FileHashes, TurboHash};
-use turborepo_log::{CacheResult, OutputChannel, OutputLogs, grouping::TaskHandle};
+use turborepo_log::{CacheOutcome, OutputChannel, OutputLogs, grouping::TaskHandle};
 use turborepo_repository::package_graph::PackageTaskContext;
 use turborepo_scm::{LazyGitState, SCM};
 use turborepo_style::{ColorConfig, ColorStripWriter, GREY, color};
@@ -487,7 +487,7 @@ impl TaskCache {
                         "cache miss, executing {}",
                         color!(self.ui, GREY, "{}", self.hash)
                     ),
-                    CacheResult::Miss,
+                    CacheOutcome::Miss,
                 );
             }
             self.replay_log_file(task_handle)?;
@@ -502,7 +502,7 @@ impl TaskCache {
     /// The line renders as plain text with the task's prefix — matching the
     /// old `PrefixedUI::output()` behavior. An empty message still reports
     /// the cache result, which log persistence needs, but writes no line.
-    fn write_status(&self, task_handle: &mut TaskHandle, message: &str, result: CacheResult) {
+    fn write_status(&self, task_handle: &mut TaskHandle, message: &str, result: CacheOutcome) {
         task_handle.cache_status(message, result, log_output_logs(self.task_output_logs));
         if !message.is_empty() {
             let line = format!("{message}\n");
@@ -618,7 +618,7 @@ impl TaskCache {
                     color!(self.ui, GREY, "{}", self.hash)
                 )
             };
-            self.write_status(task_handle, &message, CacheResult::Miss);
+            self.write_status(task_handle, &message, CacheOutcome::Miss);
 
             return Ok(None);
         }
@@ -703,7 +703,7 @@ impl TaskCache {
                         color!(self.ui, GREY, "{}", self.hash)
                     )
                 };
-                self.write_status(task_handle, &message, CacheResult::Miss);
+                self.write_status(task_handle, &message, CacheOutcome::Miss);
 
                 return Ok(None);
             };
@@ -754,7 +754,7 @@ impl TaskCache {
                         more_context,
                         color!(self.ui, GREY, "{}", self.hash)
                     ),
-                    CacheResult::Hit,
+                    CacheOutcome::Hit,
                 );
             }
             OutputLogsMode::Full => {
@@ -766,7 +766,7 @@ impl TaskCache {
                         more_context,
                         color!(self.ui, GREY, "{}", self.hash)
                     ),
-                    CacheResult::Hit,
+                    CacheOutcome::Hit,
                 );
                 self.replay_log_file(task_handle)?;
             }
@@ -779,7 +779,7 @@ impl TaskCache {
                         more_context,
                         color!(self.ui, GREY, "{}", self.hash)
                     ),
-                    CacheResult::Hit,
+                    CacheOutcome::Hit,
                 );
             }
             OutputLogsMode::ErrorsOnly | OutputLogsMode::None => {}
@@ -1095,7 +1095,7 @@ mod test {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
     use turborepo_cache::{ArchivePathRemap, AsyncCache, CacheActions, CacheConfig, CacheOpts};
     use turborepo_log::{
-        CacheResult, LogSink, Logger, OutputChannel, OutputLogs, TaskEvent, TaskResult,
+        CacheOutcome, LogSink, Logger, OutputChannel, OutputLogs, TaskEvent, TaskResult,
         grouping::GroupingLayer,
     };
     use turborepo_repository::{
@@ -1533,7 +1533,7 @@ mod test {
             String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned()
         }
 
-        fn cache_statuses(&self) -> Vec<(String, String, CacheResult, OutputLogs)> {
+        fn cache_statuses(&self) -> Vec<(String, String, CacheOutcome, OutputLogs)> {
             self.task_events
                 .lock()
                 .unwrap()
@@ -2068,7 +2068,7 @@ mod test {
         let (task, status, result, output_logs) = &statuses[0];
         assert_eq!(task, &task_cache.task_id.to_string());
         assert_eq!(status, "cache miss, executing test-hash");
-        assert_eq!(*result, CacheResult::Miss);
+        assert_eq!(*result, CacheOutcome::Miss);
         assert_eq!(*output_logs, OutputLogs::Full);
         assert_eq!(sink.output_string(), format!("{status}\n"));
     }

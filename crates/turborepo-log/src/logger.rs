@@ -1,11 +1,14 @@
 use std::{
     fmt,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock, RwLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     time::SystemTime,
 };
 
 use crate::{
-    TaskEvent,
+    RunEvent, TaskEvent,
     event::{Level, LogEvent, OutputChannel, Source, Value},
     sink::LogSink,
 };
@@ -27,13 +30,34 @@ const _: () = {
 /// Create via [`Logger::new`], then either register globally with [`init`]
 /// or use directly via [`Logger::handle`] for testing.
 pub struct Logger {
-    sinks: Vec<Box<dyn LogSink>>,
+    sinks: RwLock<Vec<RegisteredSink>>,
+    next_sink_id: AtomicU64,
+}
+
+struct RegisteredSink {
+    id: u64,
+    sink: Arc<dyn LogSink>,
+}
+
+/// A sink attached to a logger. Dropping it removes that sink.
+#[derive(Debug)]
+pub struct SinkRegistration {
+    logger: Weak<Logger>,
+    id: u64,
+}
+
+impl Drop for SinkRegistration {
+    fn drop(&mut self) {
+        if let Some(logger) = self.logger.upgrade() {
+            logger.remove_sink(self.id);
+        }
+    }
 }
 
 impl fmt::Debug for Logger {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Logger")
-            .field("sinks", &self.sinks.len())
+            .field("sinks", &self.read_sinks().len())
             .finish()
     }
 }
@@ -45,16 +69,53 @@ impl Logger {
     /// Sinks are called sequentially in registration order.
     #[must_use]
     pub fn new(sinks: Vec<Box<dyn LogSink>>) -> Self {
-        Self { sinks }
+        let mut registered = Vec::with_capacity(sinks.len());
+        for (id, sink) in (0u64..).zip(sinks) {
+            registered.push(RegisteredSink {
+                id,
+                sink: Arc::from(sink),
+            });
+        }
+        let next_sink_id = registered.len() as u64;
+        Self {
+            sinks: RwLock::new(registered),
+            next_sink_id: AtomicU64::new(next_sink_id),
+        }
+    }
+
+    fn read_sinks(&self) -> std::sync::RwLockReadGuard<'_, Vec<RegisteredSink>> {
+        self.sinks
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn remove_sink(&self, id: u64) {
+        self.sinks
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|registered| registered.id != id);
+    }
+
+    /// Attach a sink and return a registration that removes it when dropped.
+    pub fn add_sink(self: &Arc<Self>, sink: Arc<dyn LogSink>) -> SinkRegistration {
+        let id = self.next_sink_id.fetch_add(1, Ordering::Relaxed);
+        self.sinks
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(RegisteredSink { id, sink });
+        SinkRegistration {
+            logger: Arc::downgrade(self),
+            id,
+        }
     }
 
     /// Dispatch an event to all registered sinks.
     ///
     /// Each sink's [`LogSink::enabled`] method is checked before dispatch.
     pub fn emit(&self, event: &LogEvent) {
-        for sink in &self.sinks {
-            if sink.enabled(event.level) {
-                sink.emit(event);
+        for registered in self.read_sinks().iter() {
+            if registered.sink.enabled(event.level) {
+                registered.sink.emit(event);
             }
         }
     }
@@ -72,15 +133,24 @@ impl Logger {
         bytes: &[u8],
         emitted_at: SystemTime,
     ) {
-        for sink in &self.sinks {
-            sink.task_output_at(task, channel, bytes, emitted_at);
+        for registered in self.read_sinks().iter() {
+            registered
+                .sink
+                .task_output_at(task, channel, bytes, emitted_at);
         }
     }
 
     /// Dispatch a task lifecycle event to all registered sinks.
     pub fn task_event(&self, event: &TaskEvent) {
-        for sink in &self.sinks {
-            sink.task_event(event);
+        for registered in self.read_sinks().iter() {
+            registered.sink.task_event(event);
+        }
+    }
+
+    /// Dispatch a typed run-domain event to all registered sinks.
+    pub fn run_event(&self, event: &RunEvent) {
+        for registered in self.read_sinks().iter() {
+            registered.sink.run_event(event);
         }
     }
 
@@ -94,37 +164,37 @@ impl Logger {
         stdin: Box<dyn std::io::Write + Send>,
     ) -> Option<Box<dyn std::io::Write + Send>> {
         let mut stdin = stdin;
-        for sink in &self.sinks {
-            stdin = sink.offer_stdin(task, stdin)?;
+        for registered in self.read_sinks().iter() {
+            stdin = registered.sink.offer_stdin(task, stdin)?;
         }
         Some(stdin)
     }
 
     /// Notify all sinks that a grouped task flush is starting.
     pub fn begin_task_group(&self, task: &str, is_error: bool) {
-        for sink in &self.sinks {
-            sink.begin_task_group(task, is_error);
+        for registered in self.read_sinks().iter() {
+            registered.sink.begin_task_group(task, is_error);
         }
     }
 
     /// Notify all sinks that a grouped task flush has completed.
     pub fn end_task_group(&self, task: &str, is_error: bool) {
-        for sink in &self.sinks {
-            sink.end_task_group(task, is_error);
+        for registered in self.read_sinks().iter() {
+            registered.sink.end_task_group(task, is_error);
         }
     }
 
     /// Register a task with all sinks.
     pub fn register_task(&self, task: &str, prefix: &str) {
-        for sink in &self.sinks {
-            sink.register_task(task, prefix);
+        for registered in self.read_sinks().iter() {
+            registered.sink.register_task(task, prefix);
         }
     }
 
     /// Flush all sinks. Call during graceful shutdown.
     pub fn flush(&self) {
-        for sink in &self.sinks {
-            sink.flush();
+        for registered in self.read_sinks().iter() {
+            registered.sink.flush();
         }
     }
 
@@ -390,7 +460,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{CacheResult, OutputLogs, Subsystem, TaskResult, sinks::collector::CollectorSink};
+    use crate::{CacheOutcome, OutputLogs, Subsystem, TaskResult, sinks::collector::CollectorSink};
 
     #[test]
     fn logger_dispatches_to_sinks() {
@@ -403,6 +473,34 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].message, "test warning");
         assert_eq!(events[0].level, Level::Warn);
+    }
+
+    #[test]
+    fn added_sink_receives_run_events_until_registration_drops() {
+        struct RunEvents(Mutex<Vec<RunEvent>>);
+
+        impl LogSink for RunEvents {
+            fn emit(&self, _event: &LogEvent) {}
+
+            fn run_event(&self, event: &RunEvent) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+
+        let sink = Arc::new(RunEvents(Mutex::new(Vec::new())));
+        let logger = Arc::new(Logger::new(vec![]));
+        let registration = logger.add_sink(sink.clone());
+        logger.run_event(&RunEvent::TaskStarted {
+            task: "pkg#build".to_string(),
+        });
+        assert_eq!(sink.0.lock().unwrap().len(), 1);
+
+        drop(registration);
+        logger.run_event(&RunEvent::TaskFinished {
+            task: "pkg#build".to_string(),
+            outcome: crate::TaskOutcome::Success { exit_code: 0 },
+        });
+        assert_eq!(sink.0.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -655,7 +753,7 @@ mod tests {
             TaskEvent::CacheStatus {
                 task: "web#build".to_string(),
                 status: "cache miss, executing abc123".to_string(),
-                result: CacheResult::Miss,
+                result: CacheOutcome::Miss,
                 output_logs: OutputLogs::Full,
             },
             TaskEvent::Finished {

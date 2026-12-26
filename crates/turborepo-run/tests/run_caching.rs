@@ -3,7 +3,7 @@
 use std::fs;
 
 use turborepo_run::{RemoteCacheStatus, opts::RemoteCacheDisabledReason};
-use turborepo_run_summary::{CacheSource, CacheStatus};
+use turborepo_run_summary::{CacheOutcome, CacheSource};
 use turborepo_testkit::{RunOutcome, TestRepo, workspace_root};
 
 fn monorepo(fixture: &str) -> TestRepo {
@@ -30,7 +30,7 @@ fn task_hash(outcome: &RunOutcome, task_id: &str) -> String {
         .to_owned()
 }
 
-fn cache_status(outcome: &RunOutcome, task_id: &str) -> CacheStatus {
+fn cache_status(outcome: &RunOutcome, task_id: &str) -> CacheOutcome {
     outcome
         .task(task_id)
         .unwrap_or_else(|| panic!("task {task_id} is not in the run"))
@@ -75,7 +75,7 @@ fn test_basic_monorepo_cache_behaviors() {
     let cache = &my_app_task.shared.cache;
     assert!(cache.local);
     assert!(!cache.remote);
-    assert_eq!(cache.status(), CacheStatus::Hit);
+    assert_eq!(cache.status(), CacheOutcome::Hit);
     assert_eq!(cache.source(), Some(CacheSource::Local));
 
     let remote_requested = repo
@@ -104,7 +104,7 @@ fn test_root_deps_caching() {
     let miss = repo
         .run(&["build", "--filter=another", "--output-logs=hash-only"])
         .unwrap();
-    assert_eq!(cache_status(&miss, "another#build"), CacheStatus::Miss);
+    assert_eq!(cache_status(&miss, "another#build"), CacheOutcome::Miss);
     let initial_hash = task_hash(&miss, "another#build");
     insta::assert_snapshot!("root_deps_initial_hash", initial_hash);
 
@@ -112,7 +112,7 @@ fn test_root_deps_caching() {
     let hit = repo
         .run(&["build", "--filter=another", "--output-logs=hash-only"])
         .unwrap();
-    assert_eq!(cache_status(&hit, "another#build"), CacheStatus::Hit);
+    assert_eq!(cache_status(&hit, "another#build"), CacheOutcome::Hit);
     assert_eq!(task_hash(&hit, "another#build"), initial_hash);
     assert!(hit.full_turbo());
 
@@ -121,7 +121,7 @@ fn test_root_deps_caching() {
     let changed = repo
         .run(&["build", "--filter=another", "--output-logs=hash-only"])
         .unwrap();
-    assert_eq!(cache_status(&changed, "another#build"), CacheStatus::Miss);
+    assert_eq!(cache_status(&changed, "another#build"), CacheOutcome::Miss);
     let new_hash = task_hash(&changed, "another#build");
     assert_ne!(
         initial_hash, new_hash,
@@ -144,7 +144,7 @@ fn test_root_deps_caching() {
     let ignored = repo
         .run(&["build", "--filter=another", "--output-logs=hash-only"])
         .unwrap();
-    assert_eq!(cache_status(&ignored, "another#build"), CacheStatus::Hit);
+    assert_eq!(cache_status(&ignored, "another#build"), CacheOutcome::Hit);
     assert_eq!(task_hash(&ignored, "another#build"), new_hash);
 
     // Dependants of root dep
@@ -184,7 +184,7 @@ fn test_excluded_inputs() {
 
     // Run 1: cache miss -> capture the hash
     let miss = repo.run(&["run", "build", "--filter=my-app"]).unwrap();
-    assert_eq!(cache_status(&miss, "my-app#build"), CacheStatus::Miss);
+    assert_eq!(cache_status(&miss, "my-app#build"), CacheOutcome::Miss);
     let hash = task_hash(&miss, "my-app#build");
     insta::assert_snapshot!("excluded_inputs_hash", hash);
     assert_eq!((miss.cached(), miss.attempted()), (0, 1));
@@ -198,7 +198,7 @@ fn test_excluded_inputs() {
 
     // Run 2: still a cache hit with the same hash
     let hit = repo.run(&["run", "build", "--filter=my-app"]).unwrap();
-    assert_eq!(cache_status(&hit, "my-app#build"), CacheStatus::Hit);
+    assert_eq!(cache_status(&hit, "my-app#build"), CacheOutcome::Hit);
     assert_eq!(task_hash(&hit, "my-app#build"), hash);
     assert_eq!((hit.cached(), hit.attempted()), (1, 1));
     assert!(hit.full_turbo());
@@ -251,7 +251,7 @@ fn test_tracked_outputs_invalidate_cache_and_preserve_committed_edits() {
     fs::remove_file(app.join("dist/out.txt")).unwrap();
     let third = repo.run(&args).unwrap();
     assert_eq!(third.exit_code(), 0);
-    assert_eq!(cache_status(&third, "my-app#build"), CacheStatus::Hit);
+    assert_eq!(cache_status(&third, "my-app#build"), CacheOutcome::Hit);
     assert_eq!(task_hash(&third, "my-app#build"), second_hash);
     assert_eq!(
         fs::read_to_string(app.join("dist/out.txt")).unwrap(),
@@ -387,7 +387,7 @@ fn test_gitignored_output_deletion_restores_from_cache() {
 
     let args = ["run", "build", "--filter=my-app", "--output-logs=hash-only"];
     let first = repo.run(&args).unwrap();
-    assert_eq!(cache_status(&first, "my-app#build"), CacheStatus::Miss);
+    assert_eq!(cache_status(&first, "my-app#build"), CacheOutcome::Miss);
 
     let second = repo.run(&args).unwrap();
     assert!(second.full_turbo());

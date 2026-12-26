@@ -22,11 +22,11 @@ pub use observability::Handle as ObservabilityHandle;
 pub use scm::SCMState;
 pub use summary_config::SummaryConfig;
 pub use task::{
-    CacheSource, CacheStatus, SharedTaskSummary, SinglePackageTaskSummary, TaskCacheSummary,
-    TaskEnvConfiguration, TaskEnvVarSummary, TaskExecutionSummary, TaskSummary,
-    TaskSummaryTaskDefinition,
+    SharedTaskSummary, SinglePackageTaskSummary, TaskCacheSummary, TaskEnvConfiguration,
+    TaskEnvVarSummary, TaskExecutionSummary, TaskSummary, TaskSummaryTaskDefinition,
 };
 pub use task_factory::{Error as TaskFactoryError, TaskSummaryFactory};
 pub use tracker::{
     Error, RunReport, RunSummary, RunTracker, ScmStatePrefetch, SinglePackageRunSummary,
 };
+pub use turborepo_log::{CacheOutcome, CacheSource};

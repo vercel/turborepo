@@ -181,12 +181,7 @@ fn forward_task_event(sender: &TuiSender, event: &TaskEvent) {
             result,
             output_logs,
         } => {
-            sender.status(
-                task.clone(),
-                status.clone(),
-                (*result).into(),
-                (*output_logs).into(),
-            );
+            sender.status(task.clone(), status.clone(), *result, (*output_logs).into());
         }
         TaskEvent::Finished { task, result } => {
             sender.end_task(task.clone(), (*result).into());
@@ -202,11 +197,11 @@ mod tests {
     };
 
     use tokio::sync::mpsc;
-    use turborepo_log::{CacheResult, Level, LogEvent, OutputLogs, Source, TaskResult};
+    use turborepo_log::{CacheOutcome, Level, LogEvent, OutputLogs, Source, TaskResult};
 
     use super::*;
     use crate::event::{
-        CacheResult as TuiCacheResult, Event, OutputLogs as TuiOutputLogs,
+        CacheOutcome as TuiCacheOutcome, Event, OutputLogs as TuiOutputLogs,
         TaskResult as TuiTaskResult,
     };
 
@@ -412,7 +407,7 @@ mod tests {
         sink.task_event(&TaskEvent::CacheStatus {
             task: "api#build".to_string(),
             status: "cache hit, replaying logs".to_string(),
-            result: CacheResult::Hit,
+            result: CacheOutcome::Hit,
             output_logs: OutputLogs::HashOnly,
         });
         sink.task_event(&TaskEvent::Finished {
@@ -437,7 +432,7 @@ mod tests {
             Event::Status { task, status, result, .. }
                 if task == "api#build"
                     && status == "cache hit, replaying logs"
-                    && result == TuiCacheResult::Hit
+                    && result == TuiCacheOutcome::Hit
         ));
         assert!(matches!(
             rx.try_recv().expect("finished"),
@@ -517,7 +512,7 @@ mod tests {
         sink.task_event(&TaskEvent::CacheStatus {
             task: "api#build".to_string(),
             status: "cache miss, executing \u{1b}[90mabc123\u{1b}[0m".to_string(),
-            result: CacheResult::Miss,
+            result: CacheOutcome::Miss,
             output_logs: OutputLogs::Full,
         });
 

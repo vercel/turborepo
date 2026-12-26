@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::SystemTime};
 
 use crate::{
-    LogEvent, TaskEvent,
+    LogEvent, RunEvent, TaskEvent,
     event::{Level, OutputChannel},
 };
 
@@ -72,6 +72,12 @@ pub trait LogSink: Send + Sync + 'static {
     /// Default: no-op. Sinks that don't present task lifecycle can ignore
     /// this.
     fn task_event(&self, _event: &TaskEvent) {}
+
+    /// Process one typed run-domain event, such as a cache lookup or a task
+    /// starting or finishing.
+    ///
+    /// Default: no-op. Sinks that don't observe run events can ignore this.
+    fn run_event(&self, _event: &RunEvent) {}
 
     /// Take a task's stdin handle if this sink can deliver input to the task.
     ///
@@ -160,6 +166,10 @@ impl<T: LogSink> LogSink for Arc<T> {
 
     fn task_event(&self, event: &TaskEvent) {
         (**self).task_event(event)
+    }
+
+    fn run_event(&self, event: &RunEvent) {
+        (**self).run_event(event)
     }
 
     fn offer_stdin(

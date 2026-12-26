@@ -15,6 +15,7 @@ async-trait = "0.1.91"
 opentelemetry-http = { version = "0.31", default-features = false }
 reqwest = { workspace = true }
 turborepo-api-client = { workspace = true }
+turborepo-log = { path = "../turborepo-log" }
 turborepo-secret = { workspace = true }
 # Clients, and therefore TLS, come from the factory; the profile is this
 # crate's, the trust configuration is not.

@@ -15,6 +15,7 @@ use tokio::{
 };
 use tracing::debug;
 use turborepo_api_client::{APIAuth, analytics::AnalyticsClient};
+use turborepo_log::{CacheOutcome, CacheSource, LogEvent, LogSink, RunEvent};
 pub use turborepo_vercel_api::AnalyticsEvent;
 use uuid::Uuid;
 
@@ -73,6 +74,50 @@ pub fn start_analytics(
     };
 
     (tx, analytics_handle)
+}
+
+/// A sink that turns cache lookup run events into analytics uploads.
+///
+/// The worker still uploads only to the Remote Cache server.
+pub struct AnalyticsSink {
+    sender: AnalyticsSender,
+}
+
+impl AnalyticsSink {
+    pub fn new(sender: AnalyticsSender) -> Self {
+        Self { sender }
+    }
+}
+
+impl LogSink for AnalyticsSink {
+    fn emit(&self, _event: &LogEvent) {}
+
+    fn run_event(&self, event: &RunEvent) {
+        let RunEvent::CacheLookup {
+            hash,
+            source,
+            outcome,
+            duration,
+        } = event
+        else {
+            return;
+        };
+        let event = AnalyticsEvent {
+            session_id: None,
+            source: match source {
+                CacheSource::Local => turborepo_vercel_api::CacheSource::Local,
+                CacheSource::Remote => turborepo_vercel_api::CacheSource::Remote,
+            },
+            event: match outcome {
+                CacheOutcome::Hit => turborepo_vercel_api::CacheEvent::Hit,
+                CacheOutcome::Miss => turborepo_vercel_api::CacheEvent::Miss,
+            },
+            hash: hash.clone(),
+            duration: *duration,
+        };
+        debug!("logging fetch: {event:?}");
+        let _ = self.sender.send(event);
+    }
 }
 
 impl AnalyticsHandle {
@@ -203,7 +248,7 @@ mod tests {
     use turborepo_vercel_api::{AnalyticsEvent, CacheEvent, CacheSource};
     use uuid::Uuid;
 
-    use crate::{BUFFER_THRESHOLD, add_session_id, start_analytics};
+    use crate::{AnalyticsSink, BUFFER_THRESHOLD, add_session_id, start_analytics};
 
     #[derive(Clone)]
     struct DummyClient {
@@ -560,6 +605,53 @@ mod tests {
 
         // Should not panic when closing
         analytics_handle.close_with_timeout().await;
+    }
+
+    #[test]
+    fn analytics_sink_uploads_each_cache_lookup_once() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let sink = AnalyticsSink::new(sender);
+        let logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(sink)]));
+
+        logger.emit(&turborepo_log::LogEvent::new(
+            turborepo_log::Level::Info,
+            turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
+            "not analytics",
+        ));
+        logger.run_event(&turborepo_log::RunEvent::TaskStarted {
+            task: "pkg#build".to_string(),
+        });
+        logger.run_event(&turborepo_log::RunEvent::TaskFinished {
+            task: "pkg#build".to_string(),
+            outcome: turborepo_log::TaskOutcome::Success { exit_code: 0 },
+        });
+        logger.run_event(&turborepo_log::RunEvent::CacheLookup {
+            hash: "local-hit".to_string(),
+            source: turborepo_log::CacheSource::Local,
+            outcome: turborepo_log::CacheOutcome::Hit,
+            duration: 12,
+        });
+        logger.run_event(&turborepo_log::RunEvent::CacheLookup {
+            hash: "remote-miss".to_string(),
+            source: turborepo_log::CacheSource::Remote,
+            outcome: turborepo_log::CacheOutcome::Miss,
+            duration: 0,
+        });
+
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].source, CacheSource::Local);
+        assert_eq!(events[0].event, CacheEvent::Hit);
+        assert_eq!(events[0].hash, "local-hit");
+        assert_eq!(events[0].duration, 12);
+        assert_eq!(events[1].source, CacheSource::Remote);
+        assert_eq!(events[1].event, CacheEvent::Miss);
+        assert_eq!(events[1].hash, "remote-miss");
+        assert_eq!(events[1].duration, 0);
+        assert!(receiver.try_recv().is_err(), "each lookup is sent once");
     }
 
     #[test]

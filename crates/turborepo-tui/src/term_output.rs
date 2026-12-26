@@ -4,11 +4,12 @@ use std::{
 };
 
 use turborepo_ghostty as ghostty;
+use turborepo_log::CacheOutcome;
 use turborepo_ui::has_bare_lf;
 
 use super::{
     Error,
-    event::{CacheResult, Direction, OutputLogs, TaskResult},
+    event::{Direction, OutputLogs, TaskResult},
 };
 
 /// Per-task raw output is kept in memory up to this size, then rolls over to
@@ -40,7 +41,7 @@ pub struct TerminalOutput<W> {
     pub status: Option<String>,
     pub output_logs: Option<OutputLogs>,
     pub task_result: Option<TaskResult>,
-    pub cache_result: Option<CacheResult>,
+    pub cache_result: Option<CacheOutcome>,
     pub scrollback_len: u64,
     /// Pending selection start position (row, col) - set on mouse down, used on
     /// first drag
@@ -154,7 +155,7 @@ impl<W> TerminalOutput<W> {
             OutputLogs::None => LogBehavior::Nothing,
             OutputLogs::HashOnly => LogBehavior::Status,
             OutputLogs::NewOnly => {
-                if matches!(self.cache_result, Some(super::event::CacheResult::Miss),) {
+                if matches!(self.cache_result, Some(super::event::CacheOutcome::Miss),) {
                     LogBehavior::Full
                 } else {
                     LogBehavior::Status

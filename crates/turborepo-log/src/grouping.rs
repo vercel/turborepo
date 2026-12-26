@@ -14,7 +14,10 @@ use std::{
     time::SystemTime,
 };
 
-use crate::{CacheResult, LogEvent, Logger, OutputChannel, OutputLogs, TaskEvent, TaskResult};
+use crate::{
+    CacheOutcome, LogEvent, Logger, OutputChannel, OutputLogs, RunEvent, RunEventSender, TaskEvent,
+    TaskResult,
+};
 
 /// Whether task output is streamed immediately or buffered for atomic flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +56,11 @@ impl GroupingLayer {
     /// Get a reference to the underlying logger.
     pub fn logger(&self) -> &Logger {
         &self.logger
+    }
+
+    /// A handle for emitting typed run events to the underlying logger.
+    pub fn run_event_sender(&self) -> RunEventSender {
+        RunEventSender::new(Arc::clone(&self.logger))
     }
 
     /// Create a [`TaskHandle`] for a task.
@@ -159,6 +167,16 @@ impl TaskHandle {
         });
     }
 
+    /// A handle for emitting typed run events to the sinks.
+    pub fn run_event_sender(&self) -> RunEventSender {
+        self.layer.run_event_sender()
+    }
+
+    /// Emit one typed run event to the sinks.
+    pub fn run_event(&self, event: &RunEvent) {
+        self.layer.logger.run_event(event);
+    }
+
     /// Offer this task's stdin handle to the sinks.
     ///
     /// Returns `None` when a sink kept the handle, or `Some(stdin)` when no
@@ -179,7 +197,7 @@ impl TaskHandle {
     pub fn cache_status(
         &self,
         status: impl Into<String>,
-        result: CacheResult,
+        result: CacheOutcome,
         output_logs: OutputLogs,
     ) {
         self.layer.logger.task_event(&TaskEvent::CacheStatus {
@@ -450,7 +468,7 @@ mod tests {
         handle.task_output(OutputChannel::Stdout, b"building...\n");
         handle.cache_status(
             "cache hit, replaying logs",
-            CacheResult::Hit,
+            CacheOutcome::Hit,
             OutputLogs::Full,
         );
 
@@ -464,7 +482,7 @@ mod tests {
                 TaskEvent::CacheStatus {
                     task: "web#build".to_string(),
                     status: "cache hit, replaying logs".to_string(),
-                    result: CacheResult::Hit,
+                    result: CacheOutcome::Hit,
                     output_logs: OutputLogs::Full,
                 }
             );
@@ -482,7 +500,7 @@ mod tests {
 
         handle.cache_status(
             "cache miss, executing abc123",
-            CacheResult::Miss,
+            CacheOutcome::Miss,
             OutputLogs::HashOnly,
         );
 
@@ -491,7 +509,7 @@ mod tests {
             &task_events[0],
             TaskEvent::CacheStatus { task, result, output_logs, .. }
                 if task == "web#build"
-                    && *result == CacheResult::Miss
+                    && *result == CacheOutcome::Miss
                     && *output_logs == OutputLogs::HashOnly
         ));
     }

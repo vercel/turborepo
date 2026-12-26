@@ -11,18 +11,14 @@ use tokio::{
 };
 use tracing::debug;
 use turbopath::AbsoluteSystemPathBuf;
+use turborepo_log::CacheOutcome;
 use turborepo_stdio::Stdout;
 use turborepo_style::{ColorConfig, GREY};
 use turborepo_ui::{ScreenGuard, TerminalSink};
 
 use super::{
-    AppReceiver, Debouncer, Error, Event, InputOptions,
-    app::App,
-    event::{CacheResult, StreamScope},
-    input,
-    preferences::PreferenceLoader,
-    update::update,
-    view::view,
+    AppReceiver, Debouncer, Error, Event, InputOptions, app::App, event::StreamScope, input,
+    preferences::PreferenceLoader, update::update, view::view,
 };
 
 /// Maximum TUI render cadence. State changes still render on demand.
@@ -167,7 +163,7 @@ fn should_start_terminal(event: &Event) -> bool {
     matches!(
         event,
         Event::Status {
-            result: CacheResult::Miss,
+            result: CacheOutcome::Miss,
             ..
         } | Event::UpdateTasks { .. }
     )
@@ -730,7 +726,7 @@ mod test {
             task: "task-a".to_string(),
             status: "building".to_string(),
             // This includes cache bypasses via `--force`
-            result: CacheResult::Miss,
+            result: CacheOutcome::Miss,
         };
         assert!(
             should_start_terminal(&miss_event),
@@ -745,7 +741,7 @@ mod test {
             output_logs: OutputLogs::Full,
             task: "task-a".to_string(),
             status: "cached".to_string(),
-            result: CacheResult::Hit,
+            result: CacheOutcome::Hit,
         };
         assert!(
             !should_start_terminal(&hit_event),
@@ -920,7 +916,7 @@ mod test {
     /// Regression test for watch mode hanging when all tasks hit cache.
     ///
     /// Before the fix, `should_start_terminal` only matched
-    /// `CacheResult::Miss`. In watch mode the TUI is never stopped between
+    /// `CacheOutcome::Miss`. In watch mode the TUI is never stopped between
     /// runs, so when every task was a cache hit the terminal was never
     /// initialized and the user saw a blank screen with a cursor (appearing
     /// to hang). The fix makes `should_start_terminal` also match
@@ -968,7 +964,7 @@ mod test {
             app.set_status(
                 task.clone(),
                 "cached".to_string(),
-                CacheResult::Hit,
+                CacheOutcome::Hit,
                 OutputLogs::Full,
             )?;
             app.finish_task(task, TaskResult::CacheHit)?;

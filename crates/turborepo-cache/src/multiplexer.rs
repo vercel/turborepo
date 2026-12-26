@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex};
 use futures::{StreamExt, future::join_all, stream};
 use tracing::{debug, info};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
-use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{APIAuth, APIClient};
+use turborepo_log::RunEventSender;
 
 use crate::{
     ArchivePathRemap, CacheActions, CacheError, CacheHitMetadata, CacheOpts,
@@ -42,7 +42,7 @@ impl CacheMultiplexer {
         repo_root: &AbsoluteSystemPath,
         api_client: Option<APIClient>,
         api_auth: Option<APIAuth>,
-        analytics_recorder: Option<AnalyticsSender>,
+        run_events: Option<RunEventSender>,
     ) -> Result<Self, CacheError> {
         let use_fs_cache = opts.cache.local.should_use();
         let use_http_cache = opts.cache.remote.should_use();
@@ -63,9 +63,7 @@ impl CacheMultiplexer {
             opts.cache_dir, repo_root
         );
         let fs_cache = use_fs_cache
-            .then(|| {
-                FSCache::new(&opts.cache_dir, repo_root, analytics_recorder.clone()).map(Arc::new)
-            })
+            .then(|| FSCache::new(&opts.cache_dir, repo_root, run_events.clone()).map(Arc::new))
             .transpose()?;
 
         if (opts.cache_max_age.is_some() || opts.cache_max_size.is_some())
@@ -90,7 +88,7 @@ impl CacheMultiplexer {
                     api_client,
                     opts,
                     api_auth,
-                    analytics_recorder.clone(),
+                    run_events.clone(),
                 )?)),
                 _ => None,
             }
@@ -481,7 +479,9 @@ mod tests {
     use anyhow::Result;
     use tempfile::tempdir;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+    use turborepo_analytics::{AnalyticsSink, start_analytics};
     use turborepo_api_client::{APIAuth, APIClient};
+    use turborepo_log::{Logger, RunEventSender};
     use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
@@ -1649,14 +1649,18 @@ mod tests {
             team_slug: None,
         };
         let (analytics_sender, analytics_handle) =
-            turborepo_analytics::start_analytics(api_auth.clone(), api_client.clone());
+            start_analytics(api_auth.clone(), api_client.clone());
+        let logger = Arc::new(Logger::new(vec![Box::new(AnalyticsSink::new(
+            analytics_sender,
+        ))]));
+        let run_events = RunEventSender::new(logger);
 
         let cache = CacheMultiplexer::new(
             &both_write_opts(),
             &root,
             Some(api_client),
             Some(api_auth),
-            Some(analytics_sender),
+            Some(run_events),
         )?;
 
         assert!(cache.fetch(&root, "missing-key").await?.is_none());

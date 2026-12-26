@@ -3,12 +3,12 @@ use std::{io::Write, mem, time::Duration};
 use ratatui::widgets::TableState;
 use tokio::time::Instant;
 use tracing::{debug, trace};
-use turborepo_log::LogSink;
+use turborepo_log::{CacheOutcome, LogSink};
 use turborepo_ui::TerminalSink;
 
 use super::{
     Error, InputOptions, SizeInfo,
-    event::{CacheResult, Direction, OutputLogs, PaneSize, TaskResult},
+    event::{Direction, OutputLogs, PaneSize, TaskResult},
     preferences::PreferenceLoader,
     scroll::ScrollMomentum,
     search::SearchResults,
@@ -690,7 +690,7 @@ impl<W> App<W> {
         &mut self,
         task: String,
         status: String,
-        result: CacheResult,
+        result: CacheOutcome,
         output_logs: OutputLogs,
     ) -> Result<(), Error> {
         let entry = self
@@ -1069,7 +1069,7 @@ mod test {
     use turborepo_style::ColorConfig;
 
     use super::*;
-    use crate::{event::CacheResult, task::TaskState};
+    use crate::{event::CacheOutcome, task::TaskState};
 
     fn count<W>(app: &App<W>, matches: impl Fn(TaskState) -> bool) -> usize {
         app.tasks
@@ -1498,7 +1498,7 @@ mod test {
         app.set_status(
             "a".to_string(),
             "building".to_string(),
-            CacheResult::Hit,
+            CacheOutcome::Hit,
             OutputLogs::Full,
         )?;
 
@@ -1569,7 +1569,7 @@ mod test {
         app.set_status(
             "a".to_string(),
             "cache hit, replaying logs".to_string(),
-            CacheResult::Hit,
+            CacheOutcome::Hit,
             OutputLogs::HashOnly,
         )?;
         assert_eq!(
@@ -2367,13 +2367,13 @@ mod test {
         app.set_status(
             "a".to_string(),
             "cached".to_string(),
-            CacheResult::Hit,
+            CacheOutcome::Hit,
             OutputLogs::Full,
         )?;
         app.set_status(
             "b".to_string(),
             "cached".to_string(),
-            CacheResult::Hit,
+            CacheOutcome::Hit,
             OutputLogs::Full,
         )?;
 

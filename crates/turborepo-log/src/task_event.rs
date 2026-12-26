@@ -20,15 +20,6 @@ pub enum OutputLogs {
     ErrorsOnly,
 }
 
-/// Whether a task's result came from the cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CacheResult {
-    /// The task's result was restored from the cache.
-    Hit,
-    /// The task had to run.
-    Miss,
-}
-
 /// How a task ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskResult {
@@ -39,6 +30,8 @@ pub enum TaskResult {
     /// The task's result came from the cache.
     CacheHit,
 }
+
+use crate::CacheOutcome;
 
 /// One event in a task's lifecycle.
 ///
@@ -76,7 +69,7 @@ pub enum TaskEvent {
         /// logs"`.
         status: String,
         /// Whether the result came from the cache.
-        result: CacheResult,
+        result: CacheOutcome,
         /// How much of the task's output to keep.
         output_logs: OutputLogs,
     },
