@@ -11,8 +11,8 @@ concept = "Thread guard rails: the rayon pool cap and safe blocking inside tokio
 workspace = true
 
 [dependencies]
-rayon = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 
 [dev-dependencies]
+rayon = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros"] }

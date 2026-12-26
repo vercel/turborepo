@@ -13,16 +13,8 @@ concept = "The executable: process entry, allocator, internal helper commands, a
 # This is for the convenience of running daily dev workflows, i.e running
 # `cargo xxx` without explicitly specifying features.
 default = ["rustls-tls"]
-native-tls = [
-  "turborepo-cli/native-tls",
-  "turborepo-lsp/native-tls",
-  "turborepo-testkit/native-tls",
-]
-rustls-tls = [
-  "turborepo-cli/rustls-tls",
-  "turborepo-lsp/rustls-tls",
-  "turborepo-testkit/rustls-tls",
-]
+native-tls = ["turborepo-cli/native-tls", "turborepo-testkit/native-tls"]
+rustls-tls = ["turborepo-cli/rustls-tls", "turborepo-testkit/rustls-tls"]
 pprof = ["turborepo-cli/pprof", "turborepo-testkit/pprof"]
 heap-dhat = [
   "dep:dhat",

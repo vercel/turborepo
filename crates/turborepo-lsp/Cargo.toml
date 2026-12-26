@@ -7,15 +7,6 @@ license = "MIT"
 [package.metadata]
 concept = "The language server that gives editors completions and diagnostics for `turbo.json`."
 
-[features]
-default = ["rustls-tls"]
-# The language server itself performs no TLS I/O (it talks to the daemon over a
-# local socket). These features are retained as inert aliases so the workspace
-# and the `turborepo` crate's `turborepo-lsp/{native-tls,rustls-tls}` feature
-# references continue to resolve.
-native-tls = []
-rustls-tls = []
-
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lints]

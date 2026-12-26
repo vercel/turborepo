@@ -11,7 +11,6 @@ concept = "The notice that tells a user a newer `turbo` version exists."
 
 [features]
 # Allows configuring a specific tls backend for reqwest.
-# See top level Cargo.toml for more details.
 native-tls = ["reqwest/native-tls"]
 rustls-tls = ["turborepo-http/rustls-tls"]
 
