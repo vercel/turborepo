@@ -87,26 +87,28 @@ pub trait AffectedTests: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = HashMap<TaskId<'static>, Narrowed>> + Send + 'a>>;
 }
 
-/// Narrows the inferred commands of `engine`'s tasks with `selection`.
-pub(crate) async fn apply(
+/// Select before committing to an expansion. An inferred aggregate still has
+/// its original command; a user-supplied command must never be narrowed.
+pub(crate) async fn select(
     selection: &dyn AffectedTests,
     cx: &AffectedTestsContext<'_>,
-    engine: &mut RunEngine,
-) {
-    let narrowed = {
-        let tasks: Vec<InferredCommand<'_>> = engine
-            .task_definitions()
-            .iter()
-            .filter_map(|(id, definition)| {
-                let argv = inferred_argv(cx.package_graph, id, definition)?;
-                Some(InferredCommand { id, argv })
-            })
-            .collect();
-        if tasks.is_empty() {
-            return;
-        }
-        selection.narrow(cx, &tasks).await
-    };
+    engine: &RunEngine,
+) -> HashMap<TaskId<'static>, Narrowed> {
+    let tasks: Vec<InferredCommand<'_>> = engine
+        .task_definitions()
+        .iter()
+        .filter_map(|(id, definition)| {
+            let argv = inferred_argv(cx.package_graph, id, definition)?;
+            Some(InferredCommand { id, argv })
+        })
+        .collect();
+    if tasks.is_empty() {
+        return HashMap::new();
+    }
+    selection.narrow(cx, &tasks).await
+}
+
+pub(crate) fn apply(engine: &mut RunEngine, narrowed: HashMap<TaskId<'static>, Narrowed>) {
     for (id, narrowed) in narrowed {
         if let Some(definition) = engine.task_definition_mut(&id) {
             narrow_definition(definition, narrowed);
@@ -122,7 +124,10 @@ fn inferred_argv(
     id: &TaskId<'_>,
     definition: &TaskDefinition,
 ) -> Option<Vec<String>> {
-    if definition.command.is_some() {
+    if !matches!(
+        definition.command,
+        None | Some(TaskCommandOverride::Aggregate)
+    ) {
         return None;
     }
     let context = package_graph.package_task_context(&PackageName::from(id.package()))?;

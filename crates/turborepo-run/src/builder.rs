@@ -937,42 +937,37 @@ impl RunBuilder {
             None
         };
 
-        let planned = plan::plan_tasks(TaskPlanningInput {
-            repo_root: &self.repo_root,
-            opts: &self.opts,
-            filter_selectors: self.filter_selectors.as_ref(),
-            repo_files: &self.repo_files,
-            entrypoint_packages: self.entrypoint_packages.as_ref(),
-            changed_files_for_watch: self.changed_files_for_watch.as_ref(),
-            add_all_tasks: self.add_all_tasks,
-            should_validate_engine: self.should_validate_engine,
-            pkg_dep_graph,
-            lazy_plan,
-            turbo_json_loader,
-            root_turbo_json,
-            env_at_execution_start: &env_at_execution_start,
-            scm,
-        })
-        .await?;
-        self.finalize_engine(&planned, root_turbo_json, scm, untracked_scan_scope_tx)?;
-        let PlannedTasks {
-            pkg_dep_graph,
-            mut engine,
-            filtered_pkgs,
-            ..
-        } = planned;
-
+        let plan = |pkg_dep_graph, lazy_plan, unexpanded_tasks| {
+            plan::plan_tasks(TaskPlanningInput {
+                unexpanded_tasks,
+                repo_root: &self.repo_root,
+                opts: &self.opts,
+                filter_selectors: self.filter_selectors.as_ref(),
+                repo_files: &self.repo_files,
+                entrypoint_packages: self.entrypoint_packages.as_ref(),
+                changed_files_for_watch: self.changed_files_for_watch.as_ref(),
+                add_all_tasks: self.add_all_tasks,
+                should_validate_engine: self.should_validate_engine,
+                pkg_dep_graph,
+                lazy_plan,
+                turbo_json_loader,
+                root_turbo_json,
+                env_at_execution_start: &env_at_execution_start,
+                scm,
+            })
+        };
+        let mut planned = plan(pkg_dep_graph, lazy_plan, HashSet::new()).await?;
         if let Some(affected_tests) = &self.affected_tests {
             let _span = tracing::info_span!("affected_tests").entered();
             let cache_dir = AbsoluteSystemPathBuf::from_unknown(
                 &self.repo_root,
                 self.opts.cache_opts.cache_dir.clone(),
             );
-            crate::affected_tests::apply(
+            let narrowed = crate::affected_tests::select(
                 affected_tests.as_ref(),
                 &crate::affected_tests::AffectedTestsContext {
                     repo_root: &self.repo_root,
-                    package_graph: &pkg_dep_graph,
+                    package_graph: &planned.pkg_dep_graph,
                     scm,
                     root_turbo_json: &self.opts.repo_opts.root_turbo_json_path,
                     cache_dir: &cache_dir,
@@ -982,10 +977,37 @@ impl RunBuilder {
                     cache: cache.map(CacheHandle::async_cache),
                     cache_opts: &self.opts.cache_opts,
                 },
-                &mut engine,
+                &planned.engine,
             )
             .await;
+            // A narrowed command replaces its expansion. Rebuild from the
+            // settled inventory rather than dropping nodes that might also
+            // be explicitly requested or shared by another dependent.
+            let unexpanded: HashSet<_> = narrowed
+                .keys()
+                .filter(|id| {
+                    matches!(
+                        planned
+                            .engine
+                            .task_definition(id)
+                            .and_then(|d| d.command.as_ref()),
+                        Some(turborepo_types::TaskCommandOverride::Aggregate)
+                    )
+                })
+                .cloned()
+                .collect();
+            if !unexpanded.is_empty() {
+                planned = plan(planned.pkg_dep_graph.clone(), None, unexpanded).await?;
+            }
+            crate::affected_tests::apply(&mut planned.engine, narrowed);
         }
+        self.finalize_engine(&planned, root_turbo_json, scm, untracked_scan_scope_tx)?;
+        let PlannedTasks {
+            pkg_dep_graph,
+            engine,
+            filtered_pkgs,
+            ..
+        } = planned;
 
         Ok(BuiltExecutionContext {
             pkg_dep_graph,

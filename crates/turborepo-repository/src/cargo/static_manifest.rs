@@ -391,6 +391,7 @@ pub(super) fn discover_crates_from_manifests(
     if !root_manifest_path.exists() {
         return Ok(DiscoveredWorkspace {
             member_ids: HashMap::new(),
+            test_targets: Vec::new(),
             internal_relationships_resolved: false,
             name: None,
             crates: Vec::new(),

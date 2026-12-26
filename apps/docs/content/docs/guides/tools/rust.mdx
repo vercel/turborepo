@@ -113,7 +113,16 @@ Configure an inferred target like any other task. This example disables caching 
 }
 ```
 
-Turborepo keeps the original package command when you configure the parent `test` task, use `--only`, pass arguments to `test`, or Cargo reports targets it cannot safely split, such as examples or targets with required features. Workspace-wide tests still run through Cargo in one task so Cargo resolves features across the selected crates.
+### Workspace test targets
+
+`turbo run test` also expands the workspace's inferred `test` task. Each child keeps `--workspace` so Cargo resolves features across all workspace members. For example, if two crates have `tests/smoke.rs`, `acme-rust#test:integration:smoke` runs both targets in one Cargo invocation. The `test:lib` and `test:doc` tasks group library tests and doctests across crates.
+
+```bash title="Terminal"
+turbo run test --dry=json
+turbo run acme-rust#test:integration:smoke
+```
+
+Turborepo keeps a single command for an affected-test selection, a configured parent `test` task, `--only`, or arguments passed to `test`. It also keeps one command when explicit Cargo selectors could change coverage, for example with build-only examples, required features, or a shared target enabled in one crate but disabled in another.
 
 ### Affected tests
 
