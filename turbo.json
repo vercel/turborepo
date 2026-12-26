@@ -51,81 +51,15 @@
       // actually need to build before running tests.
       "dependsOn": ["^build"]
     },
-    // The Rust workspace tests use the inferred `cargo test --workspace --locked`
-    // task so `turbo run` narrows them to the crates a change can affect. Some
-    // tests read root-level config and integration fixtures outside the Cargo
-    // workspace, so declare them explicitly.
+    // Use Cargo's native test graph, not the JS defaults. The inferred
+    // targets inherit these inputs and runner requirements.
     "turborepo-crates#test": {
-      "dependsOn": [],
-      "inputs": [
-        "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
-        "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/turborepo-tests/integration/**"
-      ],
-      "tags": ["!ci"]
-    },
-    // Cargo keeps workspace features unified for the remaining crates. Run
-    // the CLI targets independently and keep experimental trace tests paused.
-    "turborepo-crates#test:ci": {
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
-      ],
-      "command": [
-        "cargo",
-        "test",
-        "--workspace",
-        "--locked",
-        "--no-fail-fast",
-        "--exclude",
-        "turbo",
-        "--exclude",
-        "turborepo-trace",
-        "--exclude",
-        "turborepo-trace-*"
-      ],
-      "tags": ["ci", "ci:cpus:16", "ci:os:ubuntu"]
-    },
-    "turbo#test:bin:turbo": {
-      "inputs": [
-        "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
-        "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
-      ],
-      "tags": ["ci", "ci:cpus:16", "ci:os:ubuntu"]
-    },
-    "turbo#test:bin:echo_args": {
-      "inputs": [
-        "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
-        "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
-      ],
-      "tags": ["ci", "ci:cpus:16", "ci:os:ubuntu"]
-    },
-    "turbo#test:integration:cli": {
-      "inputs": [
-        "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
-        "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json",
-        "$TURBO_ROOT$/turborepo-tests/integration/**"
-      ],
-      "command": [
-        "cargo",
-        "test",
-        "--package=turbo",
-        "--locked",
-        "--test",
-        "cli",
-        "--",
-        "--skip",
-        "experimental_trace_test::"
       ],
       "tags": ["ci", "ci:cpus:16", "ci:os:ubuntu"]
     },

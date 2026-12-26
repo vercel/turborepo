@@ -13,7 +13,7 @@
     },
     "tasks": [
       {
-        "name": "turborepo-crates#test:ci",
+        "name": "turborepo-crates#test:unit",
         "env": {
           "GHOSTTY_DIR": {
             "constant": {
@@ -23,7 +23,7 @@
         }
       },
       {
-        "name": "turbo#test:bin:turbo",
+        "name": "turborepo-crates#test:integration",
         "env": {
           "GHOSTTY_DIR": {
             "constant": {
@@ -33,7 +33,7 @@
         }
       },
       {
-        "name": "turbo#test:bin:echo_args",
+        "name": "turborepo-crates#test:doc",
         "env": {
           "GHOSTTY_DIR": {
             "constant": {
@@ -43,7 +43,7 @@
         }
       },
       {
-        "name": "turbo#test:integration:cli",
+        "name": "turborepo-crates#test:examples",
         "env": {
           "GHOSTTY_DIR": {
             "constant": {
