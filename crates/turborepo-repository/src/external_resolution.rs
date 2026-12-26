@@ -938,7 +938,7 @@ impl ExternalResolutionGeneration {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ExternalResolutionError {
+pub enum ExternalResolutionError {
     #[error("failed to fingerprint normalized package resolution")]
     Fingerprint(#[source] turborepo_lockfile_hash::Error),
     #[error("external resolution domain {id} was contributed more than once")]

@@ -131,7 +131,7 @@ impl ChangeObservation {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum Error {
+pub enum Error {
     #[error("invalid change observation file name {0:?}")]
     InvalidFileName(String),
     #[error("invalid change observation path {0:?}")]
