@@ -14,7 +14,7 @@ use super::{
     Visitor,
     command::{CommandFactory, MicroFrontendProxyProvider, ToolchainCommandProvider},
 };
-use crate::{DryRunExecutor, TaskAccessProvider, TaskErrorCollector, TaskExecutor, TaskGraph};
+use crate::{DryRunExecutor, TaskAccessProvider, TaskExecutor, TaskGraph};
 
 /// Factory for creating task execution contexts.
 ///
@@ -22,7 +22,6 @@ use crate::{DryRunExecutor, TaskAccessProvider, TaskErrorCollector, TaskExecutor
 /// and DryRunExecutor instances.
 pub(crate) struct ExecContextFactory<'a, A> {
     visitor: &'a Visitor<'a, A>,
-    errors: TaskErrorCollector,
     manager: ProcessManager,
     command_factory: CommandFactory<'a>,
 }
@@ -30,7 +29,6 @@ pub(crate) struct ExecContextFactory<'a, A> {
 impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
     pub(crate) fn new(
         visitor: &'a Visitor<'a, A>,
-        errors: TaskErrorCollector,
         manager: ProcessManager,
         engine: &'a Arc<TaskGraph>,
     ) -> Result<Self, super::Error> {
@@ -81,7 +79,6 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
 
         Ok(Self {
             visitor,
-            errors,
             manager,
             command_factory,
         })
@@ -127,8 +124,6 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
             takes_input,
             continue_on_error: self.visitor.exec.continue_on_error,
             task_cache,
-            errors: self.errors.clone(),
-            warnings: self.visitor.warnings.clone(),
             task_access,
             platform_env: PlatformEnv::new(),
             run_events: self.visitor.grouping_layer.run_event_sender(),

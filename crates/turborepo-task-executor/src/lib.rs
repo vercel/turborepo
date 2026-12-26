@@ -16,8 +16,9 @@
 //! - Cache saving on success
 //! - Error and warning collection
 //!
-//! A finished task's cache facts come back as a [`CacheRecord`], which the
-//! caller records; this crate names no hash tracker.
+//! A finished task's execution and cache facts come back as a [`TaskOutcome`],
+//! which the caller collects for the run summary; this crate names no hash
+//! tracker.
 
 mod command;
 mod exec;
@@ -30,8 +31,8 @@ pub use command::{
     ToolchainCommandProvider,
 };
 pub use exec::{
-    CacheRecord, DryRunExecutor, ExecOutcome, InternalError, SuccessOutcome, TaskErrorCollector,
-    TaskExecutor, TaskWarningCollector,
+    CacheRecord, DryRunExecutor, ExecOutcome, InternalError, SuccessOutcome, TaskExecutor,
+    TaskOutcome,
 };
 pub use exec_config::ExecConfig;
 pub use managed::ManagedEnvironment;

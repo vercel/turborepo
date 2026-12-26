@@ -3,9 +3,7 @@
 //! This module contains the core task execution infrastructure, including:
 //! - `TaskExecutor`: Executes a single task with caching, output handling, and
 //!   error collection
-//! - `TaskErrorCollector` and `TaskWarningCollector`: The run's error and
-//!   warning lists, shared with each executor
-//! - Result types (`ExecOutcome`, `SuccessOutcome`, `InternalError`)
+//! - Result types (`ExecOutcome`, `TaskOutcome`, `SuccessOutcome`, `InternalError`)
 
 use std::{
     collections::HashMap,
@@ -23,7 +21,7 @@ use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_log::{RunErrorScope, RunEvent, RunEventSender, TrackedErrors};
 use turborepo_process::{ChildExit, ChildStdin, Command, ProcessManager};
 use turborepo_run_cache::TaskCache;
-use turborepo_run_summary::TaskTracker;
+use turborepo_run_summary::{TaskExecutionSummary, TaskTracker};
 use turborepo_task_graph::{TaskError, TaskWarning};
 use turborepo_task_id::TaskId;
 use turborepo_types::{ContinueMode, StopExecution};
@@ -147,6 +145,25 @@ pub enum ExecOutcome {
     Shutdown,
     /// Task was stopped to be restarted
     Restarted,
+    /// The task was only checked for cache existence in a dry run.
+    DryRun,
+}
+
+/// Everything one task execution produced.
+#[derive(Debug)]
+pub struct TaskOutcome {
+    /// The task that produced this outcome.
+    pub task_id: TaskId<'static>,
+    /// What happened to the task.
+    pub result: ExecOutcome,
+    /// The cache facts this task produced.
+    pub cache: CacheRecord,
+    /// The run-summary execution record, when the task was tracked.
+    pub execution: Option<TaskExecutionSummary>,
+    /// The errors this task recorded for the run.
+    pub errors: Vec<TaskError>,
+    /// The warnings this task recorded for the run.
+    pub warnings: Vec<TaskWarning>,
 }
 
 /// The type of successful outcome.
@@ -188,77 +205,6 @@ pub struct CacheRecord {
 }
 
 // =============================================================================
-// Collectors
-// =============================================================================
-
-/// The task errors a run collected, shared with the executors it creates.
-///
-/// Clones share one list, so every task of a run reports into the same place.
-#[derive(Clone, Default)]
-pub struct TaskErrorCollector {
-    errors: Arc<Mutex<Vec<TaskError>>>,
-}
-
-impl TaskErrorCollector {
-    /// Push an error from a spawn failure.
-    pub fn push_spawn_error(&self, task_id: String, error: std::io::Error) {
-        self.push(TaskError::from_spawn(task_id, error));
-    }
-
-    /// Push an error from task execution.
-    pub fn push_execution_error(&self, task_id: String, command: String, exit_code: i32) {
-        self.push(TaskError::from_execution(task_id, command, exit_code));
-    }
-
-    fn push(&self, error: TaskError) {
-        self.errors
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(error);
-    }
-
-    /// Move the collected errors out, leaving the list empty.
-    ///
-    /// A watch-mode run spawns persistent tasks that outlive the visit and can
-    /// still hold a clone of the collector, so the list is drained rather than
-    /// reclaimed from the last reference.
-    pub fn take(&self) -> Vec<TaskError> {
-        std::mem::take(
-            &mut *self
-                .errors
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
-    }
-}
-
-/// The task warnings a run collected, shared with the executors it creates.
-#[derive(Clone, Default)]
-pub struct TaskWarningCollector {
-    warnings: Arc<Mutex<Vec<TaskWarning>>>,
-}
-
-impl TaskWarningCollector {
-    /// Create and push a warning for missing platform env vars, if applicable.
-    pub fn push_platform_env_warning(&self, task_id: &str, missing_vars: Vec<String>) {
-        if let Some(warning) = TaskWarning::new(task_id, missing_vars) {
-            self.warnings
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(warning);
-        }
-    }
-
-    /// The warnings collected so far.
-    pub fn warnings(&self) -> Vec<TaskWarning> {
-        self.warnings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-}
-
-// =============================================================================
 /// Executes a single task.
 ///
 /// This struct encapsulates all the logic for executing a task, including:
@@ -291,9 +237,6 @@ pub struct TaskExecutor<A> {
     // Cache
     pub task_cache: TaskCache,
 
-    // Collectors
-    pub errors: TaskErrorCollector,
-    pub warnings: TaskWarningCollector,
     pub task_access: A,
 
     // Platform env validation
@@ -318,15 +261,17 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
         tracker: TaskTracker<()>,
         mut task_handle: turborepo_log::grouping::TaskHandle,
         callback: oneshot::Sender<Result<(), StopExecution>>,
-    ) -> Result<CacheRecord, InternalError> {
+    ) -> Result<TaskOutcome, InternalError> {
         let tracker: TaskTracker<chrono::DateTime<chrono::Local>> = tracker.start().await;
         let task_start = Instant::now();
         let span = tracing::debug_span!("execute_task", task = %self.task_id.task());
         span.follows_from(parent_span_id);
 
         let mut record = CacheRecord::default();
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
         let result = self
-            .execute_inner(&mut task_handle, &mut record)
+            .execute_inner(&mut task_handle, &mut record, &mut errors, &mut warnings)
             .instrument(span)
             .await;
         let task_duration = task_start.elapsed();
@@ -347,7 +292,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                     .send(stop_execution_for_task_error(self.continue_on_error))
                     .ok();
             }
-            Ok(ExecOutcome::Shutdown) | Err(_) => {
+            Ok(ExecOutcome::Shutdown | ExecOutcome::DryRun) | Err(_) => {
                 callback.send(Err(StopExecution::AllTasks)).ok();
             }
             Ok(ExecOutcome::Restarted) => {
@@ -361,35 +306,43 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
         // start while we update summaries, and before cache saving so the
         // task's recorded end_time does not include waiting for Git state
         // capture or cache writes.
-        match result {
-            Ok(ExecOutcome::Success(outcome)) => {
-                match outcome {
-                    SuccessOutcome::CacheHit => tracker.cached().await,
-                    SuccessOutcome::Run | SuccessOutcome::RunOutputError => {
-                        tracker.build_succeeded(0).await
-                    }
-                };
-            }
+        let execution = match &result {
+            Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)) => Some(tracker.cached().await),
+            Ok(ExecOutcome::Success(
+                SuccessOutcome::Run | SuccessOutcome::RunOutputError,
+            )) => Some(tracker.build_succeeded(0).await),
             Ok(ExecOutcome::Task { exit_code, message }) => {
-                tracker.build_failed(exit_code, message).await;
+                let execution = tracker.build_failed(*exit_code, message).await;
                 match self.continue_on_error {
                     ContinueMode::Always | ContinueMode::DependenciesSuccessful => (),
                     ContinueMode::Never => self.manager.stop().await,
                 }
+                Some(execution)
             }
             Ok(ExecOutcome::Shutdown) => {
                 tracker.cancel();
                 self.manager.stop().await;
+                None
             }
             Ok(ExecOutcome::Restarted) => {
                 tracker.cancel();
+                None
             }
-            Err(e) => {
+            Ok(ExecOutcome::DryRun) => {
+                tracker.cancel();
+                None
+            }
+            Err(_) => {
                 tracker.cancel();
                 self.manager.stop().await;
-                return Err(e);
+                None
             }
-        }
+        };
+
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(e) => return Err(e),
+        };
 
         // Cache save runs after the callback and summary timestamp so
         // dependent tasks can start and recorded durations reflect task
@@ -416,22 +369,33 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             }
         }
 
-        Ok(record)
+        Ok(TaskOutcome {
+            task_id: self.task_id.clone(),
+            result: outcome,
+            cache: record,
+            execution,
+            errors,
+            warnings,
+        })
     }
 
     async fn execute_inner(
         &mut self,
         task_handle: &mut turborepo_log::grouping::TaskHandle,
         record: &mut CacheRecord,
+        errors: &mut Vec<TaskError>,
+        warnings: &mut Vec<TaskWarning>,
     ) -> Result<ExecOutcome, InternalError> {
         if let Some(tools) = &self.managed_environment {
             tools.revalidate().map_err(InternalError::ManagedTools)?;
         }
         if !self.task_cache.is_caching_disabled() {
             let missing_platform_env = self.platform_env.validate(&self.execution_env);
-            if !missing_platform_env.is_empty() {
-                self.warnings
-                    .push_platform_env_warning(&self.task_id_for_display, missing_platform_env);
+            if !missing_platform_env.is_empty()
+                && let Some(warning) =
+                    TaskWarning::new(&self.task_id_for_display, missing_platform_env)
+            {
+                warnings.push(warning);
             }
         }
 
@@ -494,8 +458,10 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                         format!("command finished with error: {e}"),
                     ));
                     let error_string = e.to_string();
-                    self.errors
-                        .push_spawn_error(self.task_id_for_display.clone(), e);
+                    errors.push(TaskError::from_spawn(
+                        self.task_id_for_display.clone(),
+                        e,
+                    ));
                     return Ok(ExecOutcome::Task {
                         exit_code: None,
                         message: error_string,
@@ -605,11 +571,11 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                     self.continue_on_error,
                     &message,
                 );
-                self.errors.push_execution_error(
+                errors.push(TaskError::from_execution(
                     self.task_id_for_display.clone(),
                     process.label().to_string(),
                     code,
-                );
+                ));
                 Ok(ExecOutcome::Task {
                     exit_code: Some(code),
                     message,
@@ -626,11 +592,11 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                     self.continue_on_error,
                     &message,
                 );
-                self.errors.push_execution_error(
+                errors.push(TaskError::from_execution(
                     self.task_id_for_display.clone(),
                     process.label().to_string(),
                     1,
-                );
+                ));
                 Ok(ExecOutcome::Task {
                     exit_code: Some(1),
                     message,
@@ -652,11 +618,11 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                     self.continue_on_error,
                     &message,
                 );
-                self.errors.push_execution_error(
+                errors.push(TaskError::from_execution(
                     self.task_id_for_display.clone(),
                     process.label().to_string(),
                     SIGKILL_EXIT_CODE,
-                );
+                ));
                 Ok(ExecOutcome::Task {
                     exit_code: Some(SIGKILL_EXIT_CODE),
                     message,
@@ -730,7 +696,7 @@ fn task_result_for_outcome(
         Ok(ExecOutcome::Task { .. }) => turborepo_log::TaskResult::Failure,
         Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)) => turborepo_log::TaskResult::CacheHit,
         Ok(ExecOutcome::Success(SuccessOutcome::Run | SuccessOutcome::RunOutputError))
-        | Ok(ExecOutcome::Shutdown | ExecOutcome::Restarted)
+        | Ok(ExecOutcome::Shutdown | ExecOutcome::Restarted | ExecOutcome::DryRun)
         | Err(_) => turborepo_log::TaskResult::Success,
     }
 }
@@ -752,7 +718,7 @@ impl DryRunExecutor {
     pub async fn execute_dry_run(
         &self,
         run_events: &turborepo_log::RunEventSender,
-    ) -> Result<CacheRecord, InternalError> {
+    ) -> TaskOutcome {
         let mut record = CacheRecord::default();
         if let Ok(Some(status)) = self.task_cache.exists().await {
             record.hit = Some(status);
@@ -761,7 +727,14 @@ impl DryRunExecutor {
             task: self.task_id.to_string(),
             outcome: turborepo_log::TaskOutcome::DryRun,
         });
-        Ok(record)
+        TaskOutcome {
+            task_id: self.task_id.clone(),
+            result: ExecOutcome::DryRun,
+            cache: record,
+            execution: None,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        }
     }
 }
 
@@ -937,28 +910,11 @@ mod tests {
             }),
             Ok(ExecOutcome::Shutdown),
             Ok(ExecOutcome::Restarted),
+            Ok(ExecOutcome::DryRun),
             Err(InternalError::UnknownChildExit),
         ] {
             assert!(!should_save_outputs_after_execute(&result));
         }
-    }
-
-    #[test]
-    fn task_errors_from_every_executor_reach_one_list() {
-        let errors = TaskErrorCollector::default();
-        let executor_errors = errors.clone();
-        executor_errors.push_spawn_error("web#build".to_owned(), std::io::Error::other("no shell"));
-        errors.push_execution_error("web#build".to_owned(), "next build".to_owned(), 2);
-
-        let collected = errors.take();
-        assert_eq!(collected.len(), 2);
-        assert_eq!(collected[0].task_id(), "web#build");
-        assert!(matches!(
-            collected[0].cause(),
-            turborepo_task_graph::TaskErrorCause::Spawn { .. }
-        ));
-        assert_eq!(collected[1].exit_code(), Some(2));
-        assert!(errors.take().is_empty(), "taking drains the list");
     }
 
     #[tokio::test]
@@ -1004,26 +960,6 @@ mod tests {
             &RunErrorScope::TaskExecution {
                 task: "//#build".to_string()
             }
-        );
-    }
-
-    #[test]
-    fn platform_env_warnings_are_shared_and_read_back() {
-        let warnings = TaskWarningCollector::default();
-        let executor_warnings = warnings.clone();
-        executor_warnings.push_platform_env_warning("web#build", Vec::new());
-        assert!(
-            warnings.warnings().is_empty(),
-            "a task with no missing variables has no warning"
-        );
-
-        executor_warnings.push_platform_env_warning("web#build", vec!["TURBO_TOKEN".to_owned()]);
-        let collected = warnings.warnings();
-        assert_eq!(collected.len(), 1);
-        assert_eq!(collected[0].task_id(), "web#build");
-        assert_eq!(
-            collected[0].missing_platform_env(),
-            &["TURBO_TOKEN".to_owned()]
         );
     }
 
@@ -1330,8 +1266,6 @@ mod tests {
             takes_input,
             continue_on_error: ContinueMode::Never,
             task_cache,
-            errors: TaskErrorCollector::default(),
-            warnings: TaskWarningCollector::default(),
             task_access: TestTaskAccess,
             platform_env: PlatformEnv::default(),
             run_events: RunEventSender::new(Arc::new(turborepo_log::Logger::new(vec![]))),
@@ -1584,7 +1518,7 @@ mod tests {
             second_cache,
         );
         let (cb_tx, cb_rx) = oneshot::channel();
-        let record = second_exec
+        let outcome = second_exec
             .execute(
                 None,
                 TaskTracker::noop(TaskId::new("//", "build").into_owned()),
@@ -1593,7 +1527,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(record.hit.is_some());
+        assert!(outcome.cache.hit.is_some());
         assert_eq!(cb_rx.await.unwrap(), Ok(()));
 
         let calls = second_sink.snapshot();
@@ -1673,7 +1607,7 @@ mod tests {
         );
         let (cb_tx, cb_rx) = oneshot::channel();
 
-        executor
+        let outcome = executor
             .execute(
                 None,
                 TaskTracker::noop(TaskId::new("//", "test").into_owned()),
@@ -1683,10 +1617,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cb_rx.await.unwrap(), Err(StopExecution::AllTasks));
-        let collected = executor.errors.take();
-        assert_eq!(collected.len(), 1);
-        assert_eq!(collected[0].task_id(), "test");
-        assert_eq!(collected[0].exit_code(), Some(2));
+        assert_eq!(outcome.errors.len(), 1);
+        assert_eq!(outcome.errors[0].task_id(), "test");
+        assert_eq!(outcome.errors[0].exit_code(), Some(2));
 
         let calls = sink.snapshot();
         let begin_pos = calls
