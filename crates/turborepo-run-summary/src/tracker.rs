@@ -27,7 +27,7 @@ use turborepo_types::{DryRunMode, EngineInfo, EnvMode, HashTrackerInfo};
 
 use crate::{
     GlobalHashSummary, SCMState, SummaryConfig, TaskTracker,
-    execution::{ExecutionSummary, ExecutionTracker, TaskState},
+    execution::{ExecutionSummary, SummaryState, TaskState},
     observability::Handle as ObservabilityHandle,
     task::{SinglePackageTaskSummary, TaskSummary},
     task_factory::TaskSummaryFactory,
@@ -233,7 +233,7 @@ impl RunReport {
 pub struct RunTracker {
     version: &'static str,
     started_at: DateTime<Local>,
-    execution_tracker: ExecutionTracker,
+    summary_state: Option<SummaryState>,
     run_events: Option<RunEventSender>,
     user: Option<String>,
     synthesized_command: String,
@@ -273,7 +273,7 @@ impl RunTracker {
         RunTracker {
             version,
             started_at,
-            execution_tracker: ExecutionTracker::new(),
+            summary_state: None,
             run_events: None,
             user,
             synthesized_command,
@@ -296,10 +296,15 @@ impl RunTracker {
         self
     }
 
-    /// Consume task start and finish events from the run's event stream.
+    /// Announce the finished run on the run's event stream.
     pub fn with_run_events(mut self, events: &RunEventSender) -> Self {
-        self.execution_tracker.attach(events);
         self.run_events = Some(events.clone());
+        self
+    }
+
+    /// Use the task outcomes collected by the run to build this run's summary.
+    pub fn with_summary_state(mut self, state: SummaryState) -> Self {
+        self.summary_state = Some(state);
         self
     }
 
@@ -349,7 +354,7 @@ impl RunTracker {
             None => SCMState::get(env_at_execution_start, scm, repo_root),
         };
 
-        let summary_state = self.execution_tracker.finish().await?;
+        let summary_state = self.summary_state.unwrap_or_default();
         let run_events = self.run_events.clone();
 
         // Build task summaries in parallel — each task_summary call is read-only
@@ -444,7 +449,7 @@ impl RunTracker {
             && !summary.should_save
             && self.observability_handle.is_none()
         {
-            let summary_state = self.execution_tracker.finish().await?;
+            let summary_state = self.summary_state.clone().unwrap_or_default();
 
             if !is_watch {
                 // Extract failed tasks before moving summary_state into

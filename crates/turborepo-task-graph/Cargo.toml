@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 convert_case = { workspace = true }
-futures = { workspace = true }
 globwalk = { version = "0.1.0", path = "../globwalk" }
 itertools = { workspace = true }
 layout-rs = { workspace = true }
@@ -21,7 +20,6 @@ petgraph = { workspace = true }
 rand = { workspace = true, features = ["small_rng"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-env = { workspace = true }
@@ -40,6 +38,7 @@ insta = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
 turborepo-ecosystems = { workspace = true }
 turborepo-lockfiles = { path = "../turborepo-lockfiles" }
 turborepo-repository = { path = "../turborepo-repository", features = [

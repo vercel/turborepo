@@ -66,7 +66,7 @@ use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_scope::Selection;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
-use turborepo_task_executor::{ExecConfig, Visitor};
+use turborepo_task_executor::{ExecConfig, Scheduler, TaskHook, TaskRunner};
 use turborepo_task_graph::{Built, TaskGraph};
 use turborepo_task_hash::{
     GlobalHashes, GlobalInputs, HashPlan, PackageInputsHashes, PrecomputedTask, TaskHasher,
@@ -181,8 +181,8 @@ type TaskHashes = HashMap<QueryTaskId, QueryTaskHash>;
 /// These are the expensive parts of hashing that do not depend on which tasks
 /// run or on their order: package file hashes, global file inputs, internal
 /// and external dependency hashes, and the global hash. Execution hands them
-/// to the visitor; a query hashes tasks from them. Computing them once per run
-/// keeps both paths in agreement.
+/// to the scheduler; a query hashes tasks from them. Computing them once per
+/// run keeps both paths in agreement.
 pub(crate) struct RunHashInputs {
     package_inputs_hashes: PackageInputsHashes,
     external_deps_hashes: Option<HashMap<String, String>>,
@@ -703,7 +703,7 @@ impl Run {
     }
 
     #[instrument(skip_all)]
-    async fn execute_visitor(
+    async fn execute_scheduler(
         &self,
         ui_sender: Option<TuiSender>,
         is_watch: bool,
@@ -711,7 +711,7 @@ impl Run {
     ) -> Result<i32, Error> {
         // Dry runs start resolving the summary's SCM state (a git subprocess)
         // during repo discovery. Hand it to the tracker so the summary
-        // doesn't spawn git after the visitor finishes.
+        // doesn't spawn git after the scheduler finishes.
         let scm_state_prefetch = self
             .plan
             .scm_state_prefetch
@@ -766,12 +766,14 @@ impl Run {
         let Some(task_access) = self.plan.task_access.as_ref() else {
             unreachable!("runs are built with a session cache");
         };
-        let mut visitor = Visitor::new(
+        let task_hook: Arc<dyn TaskHook> = Arc::new(task_access.clone());
+        let dry_run = run_opts.dry_run.is_some();
+        let mut scheduler = Scheduler::new(
             self.plan.workspace.as_ref(),
             self.session.run_cache().clone(),
             run_tracker,
             self.session.run_events().clone(),
-            task_access,
+            task_hook,
             exec,
             summary_config(run_opts),
             hash_config(run_opts),
@@ -781,25 +783,23 @@ impl Run {
             self.services.processes.clone(),
             hash_inputs.task_env.clone(),
             &hash_inputs.global.env,
-            is_watch,
+            TaskRunner::new(is_watch, dry_run),
             self.plan.micro_frontend_configs.as_ref(),
             hash_inputs.external_deps_hashes.clone(),
         )
         .await?;
 
         if let Some(tools) = &self.plan.managed_environment {
-            visitor = visitor.with_managed_environment(tools.clone());
+            scheduler = scheduler.with_managed_environment(tools.clone());
         }
-        if self.plan.opts.run_opts.dry_run.is_some() {
-            visitor.dry_run();
-        } else if let Some(pane_size_rx) = pane_size_rx {
+        if !dry_run && let Some(pane_size_rx) = pane_size_rx {
             spawn_pty_resize_listener(self.services.processes.clone(), pane_size_rx);
         }
 
         debug!("running visitor");
 
-        let errors = visitor
-            .visit(self.plan.engine.clone(), &self.plan.run_telemetry)
+        let errors = scheduler
+            .schedule(self.plan.engine.clone(), &self.plan.run_telemetry)
             .await?;
 
         debug!("visitor completed, calculating exit code");
@@ -833,7 +833,7 @@ impl Run {
             self.services.processes.stop().await;
         }
 
-        let report = visitor
+        let report = scheduler
             .finish(
                 exit_code,
                 &self.plan.filtered_pkgs,
@@ -862,7 +862,7 @@ impl Run {
             self.setup_shutdown_handler(proxy_interrupt);
         }
 
-        self.execute_visitor(ui_sender, is_watch, proxy_shutdown)
+        self.execute_scheduler(ui_sender, is_watch, proxy_shutdown)
             .await
     }
 }

@@ -20,8 +20,8 @@ use crate::{
     bootstrap::javascript::ResolvedJavaScript,
     repo_files::RepoFiles,
     toolchain::{
-        self, DiscoveredPackageScopes, DiscoveredScopeKind, ProbeEnv, RepositoryContributor,
-        ToolchainId,
+        self, DiscoveredPackageScopes, DiscoveredScopeKind, PackageManifest, ProbeEnv,
+        RepositoryContributor, ToolchainId,
     },
 };
 
@@ -439,6 +439,7 @@ impl Registry {
                 id,
                 built_in: None,
                 adapter,
+                package_manifests: &[],
             }),
         }
         self
@@ -528,7 +529,8 @@ impl Registry {
 ///
 /// A descriptor carries the `futureFlags` key that switches the ecosystem on,
 /// the root manifest that defines its workspace, the wording of its opt-in
-/// diagnostic, and the adapter that recognizes that root. Callers iterate
+/// diagnostic, the adapter that recognizes that root, and the manifests that
+/// define package boundaries in file-oriented models. Callers iterate
 /// declarations instead of matching toolchain ids, so a new ecosystem needs no
 /// edit here or in them.
 #[derive(Clone)]
@@ -536,6 +538,7 @@ pub struct EcosystemDescriptor {
     id: ToolchainId,
     built_in: Option<EcosystemDeclaration>,
     adapter: Arc<dyn ToolchainBootstrap>,
+    package_manifests: &'static [PackageManifest],
 }
 
 /// The declarative half of a built-in ecosystem.
@@ -561,7 +564,20 @@ impl EcosystemDescriptor {
             id,
             built_in: declaration,
             adapter,
+            package_manifests: &[],
         }
+    }
+
+    /// Declares the manifests that define package boundaries in file-oriented
+    /// repository models.
+    pub fn with_package_manifests(mut self, manifests: &'static [PackageManifest]) -> Self {
+        self.package_manifests = manifests;
+        self
+    }
+
+    /// The manifests that define package boundaries for this ecosystem.
+    pub fn package_manifests(&self) -> &'static [PackageManifest] {
+        self.package_manifests
     }
 
     pub fn id(&self) -> ToolchainId {

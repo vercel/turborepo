@@ -3,7 +3,9 @@
 use std::{
     collections::HashMap,
     fs::File,
+    future::Future,
     io::Write,
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 
@@ -16,7 +18,7 @@ use turborepo_repository::native_tasks::ScopeNativeTasks;
 use turborepo_run_cache::ConfigCache;
 use turborepo_scm::{LazyGitState, SCM};
 use turborepo_spanned::Spanned;
-use turborepo_task_executor::TaskAccessProvider;
+use turborepo_task_executor::TaskHook;
 use turborepo_task_id::TaskName;
 use turborepo_turbo_json::{Pipeline, RawTaskDefinition, RawTurboJson, TASK_ACCESS_CONFIG_PATH};
 use turborepo_unescape::UnescapedString;
@@ -395,7 +397,7 @@ impl TaskAccess {
     }
 }
 
-impl TaskAccessProvider for TaskAccess {
+impl TaskHook for TaskAccess {
     fn is_enabled(&self) -> bool {
         TaskAccess::is_enabled(self)
     }
@@ -408,8 +410,8 @@ impl TaskAccessProvider for TaskAccess {
         TaskAccess::can_cache(self, task_hash, task_id)
     }
 
-    async fn save(&self) {
-        TaskAccess::save(self).await
+    fn save(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(TaskAccess::save(self))
     }
 }
 

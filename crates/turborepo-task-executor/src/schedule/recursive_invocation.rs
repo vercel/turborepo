@@ -1,7 +1,7 @@
 //! Guard against scripts that start another `turbo` run.
 //!
 //! A root task whose script invokes `turbo` starts a run inside the run that
-//! dispatched it. The visitor reads the command string before it spawns the
+//! dispatched it. The scheduler reads the command string before it spawns the
 //! task and stops the run if the script would loop.
 
 /// Check for Turbo invocations that can execute tasks recursively.

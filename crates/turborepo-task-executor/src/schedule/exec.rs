@@ -1,6 +1,6 @@
 //! Task execution context creation for Turborepo.
 //!
-//! The visitor dispatches the tasks of a graph. This module builds the
+//! The scheduler dispatches the tasks of a graph. This module builds the
 //! executor that runs one of them.
 
 use std::sync::Arc;
@@ -11,26 +11,24 @@ use turborepo_run_cache::TaskCache;
 use turborepo_task_id::TaskId;
 
 use super::{
-    Visitor,
+    Scheduler,
     command::{CommandFactory, MicroFrontendProxyProvider, ToolchainCommandProvider},
 };
-use crate::{DryRunExecutor, TaskAccessProvider, TaskErrorCollector, TaskExecutor, TaskGraph};
+use crate::{DryRunExecutor, TaskExecutor, TaskGraph, TaskHook};
 
 /// Factory for creating task execution contexts.
 ///
-/// This struct wraps the visitor and provides methods to create TaskExecutor
+/// This struct wraps the scheduler and provides methods to create TaskExecutor
 /// and DryRunExecutor instances.
-pub(crate) struct ExecContextFactory<'a, A> {
-    visitor: &'a Visitor<'a, A>,
-    errors: TaskErrorCollector,
+pub(crate) struct ExecContextFactory<'a> {
+    scheduler: &'a Scheduler<'a>,
     manager: ProcessManager,
     command_factory: CommandFactory<'a>,
 }
 
-impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
+impl<'a> ExecContextFactory<'a> {
     pub(crate) fn new(
-        visitor: &'a Visitor<'a, A>,
-        errors: TaskErrorCollector,
+        scheduler: &'a Scheduler<'a>,
         manager: ProcessManager,
         engine: &'a Arc<TaskGraph>,
     ) -> Result<Self, super::Error> {
@@ -53,25 +51,25 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
             })
             .collect();
         let pkg_graph_provider = ToolchainCommandProvider::new(
-            &visitor.repo.pkg_dep_graph,
-            visitor.exec.task_args(),
-            visitor.micro_frontends_configs,
+            &scheduler.repo.pkg_dep_graph,
+            scheduler.exec.task_args(),
+            scheduler.micro_frontends_configs,
             command_overrides,
         )
         .with_added_args(added_args);
-        let pkg_graph_provider = if visitor.managed_environment.is_some() {
+        let pkg_graph_provider = if scheduler.managed_environment.is_some() {
             pkg_graph_provider.with_managed_path()
         } else {
             pkg_graph_provider
         };
         let mut command_factory = CommandFactory::new();
-        if let Some(micro_frontends_configs) = visitor.micro_frontends_configs {
+        if let Some(micro_frontends_configs) = scheduler.micro_frontends_configs {
             let provider = MicroFrontendProxyProvider::new(
-                visitor.repo.pkg_dep_graph.as_ref(),
+                scheduler.repo.pkg_dep_graph.as_ref(),
                 engine.task_ids(),
                 micro_frontends_configs,
             );
-            command_factory.add_provider(if visitor.managed_environment.is_some() {
+            command_factory.add_provider(if scheduler.managed_environment.is_some() {
                 provider.with_managed_path()
             } else {
                 provider
@@ -80,8 +78,7 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
         command_factory.add_provider(pkg_graph_provider);
 
         Ok(Self {
-            visitor,
-            errors,
+            scheduler,
             manager,
             command_factory,
         })
@@ -102,13 +99,13 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
         task_cache: TaskCache,
         mut execution_env: EnvironmentVariableMap,
         takes_input: bool,
-        task_access: A,
-    ) -> Result<Option<TaskExecutor<A>>, super::Error> {
-        let task_id_for_display = self.visitor.display_task_id(&task_id);
-        self.populate_env(&mut execution_env, &task_hash, &task_access);
+        task_hook: Arc<dyn TaskHook>,
+    ) -> Result<Option<TaskExecutor>, super::Error> {
+        let task_id_for_display = self.scheduler.display_task_id(&task_id);
+        self.populate_env(&mut execution_env, &task_hash, &*task_hook);
         // Overlay only managed values AFTER normal strict/loose filtering.
         // Lookup sees the same freshly validated PATH as the task process.
-        if let Some(tools) = &self.visitor.managed_environment {
+        if let Some(tools) = &self.scheduler.managed_environment {
             execution_env.union(&tools.revalidate().map_err(super::Error::ManagedTools)?);
         }
 
@@ -123,15 +120,13 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
             cmd,
             execution_env,
             manager: self.manager.clone(),
-            managed_environment: self.visitor.managed_environment.clone(),
+            managed_environment: self.scheduler.managed_environment.clone(),
             takes_input,
-            continue_on_error: self.visitor.exec.continue_on_error,
+            continue_on_error: self.scheduler.exec.continue_on_error,
             task_cache,
-            errors: self.errors.clone(),
-            warnings: self.visitor.warnings.clone(),
-            task_access,
+            task_hook,
             platform_env: PlatformEnv::new(),
-            run_events: self.visitor.grouping_layer.run_event_sender(),
+            run_events: self.scheduler.grouping_layer.run_event_sender(),
         }))
     }
 
@@ -151,21 +146,21 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
         &self,
         execution_env: &mut EnvironmentVariableMap,
         task_hash: &str,
-        task_access: &A,
+        task_hook: &dyn TaskHook,
     ) {
         // Always last to make sure it overwrites any user configured env var.
         execution_env.insert("TURBO_HASH".to_owned(), task_hash.to_owned());
 
         // Allow downstream tools to detect if the task is being ran with TUI
-        if self.visitor.exec.ui_mode.use_tui() {
+        if self.scheduler.exec.ui_mode.use_tui() {
             execution_env.insert("TURBO_IS_TUI".to_owned(), "true".to_owned());
         }
 
         // enable task access tracing
         // set the trace file env var - frameworks that support this can use it to
         // write out a trace file that we will use to automatically cache the task
-        if task_access.is_enabled() {
-            let (task_access_trace_key, trace_file) = task_access.get_env_var(task_hash);
+        if task_hook.is_enabled() {
+            let (task_access_trace_key, trace_file) = task_hook.get_env_var(task_hash);
             execution_env.insert(task_access_trace_key, trace_file.to_string());
         }
     }

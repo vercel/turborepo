@@ -1540,6 +1540,55 @@ fn test_query_affected_exit_code_error_returns_2() {
 }
 
 #[test]
+fn test_query_affected_error_response_matches_graphql_shape() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_affected(tempdir.path());
+
+    for (args, field) in [
+        (
+            &["query", "affected", "--base", "nonexistent-ref-00000"][..],
+            "affectedTasks",
+        ),
+        (
+            &[
+                "query",
+                "affected",
+                "--packages",
+                "--base",
+                "nonexistent-ref-00000",
+                "--exit-code",
+            ][..],
+            "affectedPackages",
+        ),
+    ] {
+        let output = run_turbo(tempdir.path(), args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(json["data"].is_null(), "{json}");
+        let errors = json["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{json}");
+        assert_eq!(errors[0]["path"], serde_json::json!([field]), "{json}");
+        assert_eq!(
+            errors[0]["locations"],
+            serde_json::json!([{ "line": 1, "column": 3 }]),
+            "{json}"
+        );
+        assert!(
+            errors[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Failed to calculate affected packages"),
+            "{json}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!(r#"{{ {field}(base: "nonexistent-ref-00000""#)),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn test_affected_with_filter_ls() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_affected(tempdir.path());
