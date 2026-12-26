@@ -279,15 +279,15 @@ impl MicrofrontendsConfigs {
     pub fn update_turbo_json(
         &self,
         package_name: &PackageName,
-        mut turbo_json: Result<TurboJson, LoaderError>,
-    ) -> Result<TurboJson, LoaderError> {
+        mut turbo_json: Result<Option<TurboJson>, LoaderError>,
+    ) -> Result<Option<TurboJson>, LoaderError> {
         // We add all of the microfrontend configurations as global dependencies so any
         // changes will invalidate all tasks.
         // TODO: Move this to only apply to packages that are part of the
         // microfrontends. This will require us operating on task definitions
         // instead of `turbo.json`s which currently isn't feasible.
         if matches!(package_name, PackageName::Root)
-            && let Ok(turbo_json) = &mut turbo_json
+            && let Ok(Some(turbo_json)) = &mut turbo_json
         {
             turbo_json
                 .global_deps
@@ -310,13 +310,7 @@ impl MicrofrontendsConfigs {
             }
 
             // We need to modify turbo.json, use default one if there isn't one present
-            let mut turbo_json = turbo_json.or_else(|err| {
-                if err.is_no_turbo_json() {
-                    Ok(TurboJson::default())
-                } else {
-                    Err(err)
-                }
-            })?;
+            let mut turbo_json = turbo_json?.unwrap_or_default();
 
             // If the current package contains the proxy task, then add that definition
             if proxy.package() == package_name.as_str() {
@@ -338,7 +332,7 @@ impl MicrofrontendsConfigs {
                 );
             }
 
-            Ok(turbo_json)
+            Ok(Some(turbo_json))
         } else {
             turbo_json
         }
@@ -449,8 +443,8 @@ impl TurboJsonUpdater for MicrofrontendsConfigs {
     fn update_turbo_json(
         &self,
         package_name: &PackageName,
-        turbo_json: Result<TurboJson, LoaderError>,
-    ) -> Result<TurboJson, LoaderError> {
+        turbo_json: Result<Option<TurboJson>, LoaderError>,
+    ) -> Result<Option<TurboJson>, LoaderError> {
         MicrofrontendsConfigs::update_turbo_json(self, package_name, turbo_json)
     }
 }
@@ -1740,7 +1734,7 @@ mod test {
         );
 
         {
-            let web_json = loader.load(&PackageName::from("web")).unwrap();
+            let web_json = loader.load(&PackageName::from("web")).unwrap().unwrap();
             for task_name in ["dev", "build", "proxy"] {
                 if let Some(def) = web_json.tasks.get(&TaskName::from(task_name)) {
                     assert_eq!(
@@ -1763,7 +1757,7 @@ mod test {
         }
 
         {
-            let docs_json = loader.load(&PackageName::from("docs")).unwrap();
+            let docs_json = loader.load(&PackageName::from("docs")).unwrap().unwrap();
             for task_name in ["dev"] {
                 if let Some(def) = docs_json.tasks.get(&TaskName::from(task_name)) {
                     assert_eq!(

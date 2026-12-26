@@ -1375,6 +1375,7 @@ impl<'a> TaskPlanner<'a> {
                 turbo_json_loader
                     .load(package)
                     .ok()
+                    .flatten()
                     .and_then(|json| json.tags.as_ref())
                     .is_some_and(|tags| {
                         tags.iter().any(|tag| {

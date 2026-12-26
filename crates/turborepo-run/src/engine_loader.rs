@@ -17,15 +17,13 @@ impl<'a> EngineTurboJsonLoader<'a> {
         clippy::result_large_err,
         reason = "engine loader returns turborepo-task-graph's builder error"
     )]
-    pub fn load(&self, package: &PackageName) -> Result<&'a TurboJson, BuilderError> {
-        self.0
-            .load(package)
-            .map_err(|error| BuilderError::from(turborepo_config::Error::from(error)))
+    pub fn load(&self, package: &PackageName) -> Result<Option<&'a TurboJson>, BuilderError> {
+        self.0.load(package).map_err(BuilderError::from)
     }
 }
 
 impl turborepo_task_graph::TurboJsonLoader for EngineTurboJsonLoader<'_> {
-    fn load(&self, package: &PackageName) -> Result<&TurboJson, BuilderError> {
+    fn load(&self, package: &PackageName) -> Result<Option<&TurboJson>, BuilderError> {
         EngineTurboJsonLoader::load(self, package)
     }
 }

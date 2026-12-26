@@ -432,16 +432,6 @@ pub enum Error {
     TurboJsonError(#[from] turborepo_turbo_json::Error),
 }
 
-impl Error {
-    /// Returns true if this error indicates that no turbo.json file was found.
-    pub fn is_no_turbo_json(&self) -> bool {
-        matches!(
-            self,
-            Error::TurboJsonError(turborepo_turbo_json::Error::NoTurboJSON)
-        )
-    }
-}
-
 fn origin_context(source: Option<ConfigurationSource>) -> String {
     match source {
         None => String::new(),

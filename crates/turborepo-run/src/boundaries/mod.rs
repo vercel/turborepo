@@ -23,13 +23,14 @@ impl<'a> RunTurboJsonProvider<'a> {
 
 impl<'a> TurboJsonProvider for RunTurboJsonProvider<'a> {
     fn has_turbo_json(&self, pkg: &PackageName) -> bool {
-        self.turbo_json_loader.load(pkg).is_ok()
+        matches!(self.turbo_json_loader.load(pkg), Ok(Some(_)))
     }
 
     fn boundaries_config(&self, pkg: &PackageName) -> Option<&BoundariesConfig> {
         self.turbo_json_loader
             .load(pkg)
             .ok()
+            .flatten()
             .and_then(|turbo_json| turbo_json.boundaries.as_ref())
             .map(|spanned| spanned.as_inner())
     }
@@ -38,6 +39,7 @@ impl<'a> TurboJsonProvider for RunTurboJsonProvider<'a> {
         self.turbo_json_loader
             .load(pkg)
             .ok()
+            .flatten()
             .and_then(|turbo_json| turbo_json.tags.as_ref())
     }
 
@@ -45,6 +47,7 @@ impl<'a> TurboJsonProvider for RunTurboJsonProvider<'a> {
         self.turbo_json_loader
             .load(pkg)
             .ok()
+            .flatten()
             .and_then(|turbo_json| turbo_json.boundaries.as_ref())
             .map(|spanned| spanned.as_inner())
             .and_then(|boundaries| boundaries.implicit_dependencies.as_ref())

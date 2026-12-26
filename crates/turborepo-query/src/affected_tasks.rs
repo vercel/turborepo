@@ -500,6 +500,7 @@ mod tests {
                 .turbo_json_loader
                 .load(package)
                 .ok()
+                .flatten()
                 .and_then(|config| config.tags.as_ref())
                 .map(|tags| tags.iter().map(|tag| tag.as_inner().clone()).collect())
                 .unwrap_or_default()

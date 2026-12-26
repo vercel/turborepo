@@ -52,14 +52,14 @@ pub enum Error {
     CyclicExtends(Box<CyclicExtends>),
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Config(#[from] turborepo_config::Error),
+    Loader(#[from] turborepo_turbo_json::LoaderError),
     #[error(transparent)]
     #[diagnostic(transparent)]
     TurboJson(#[from] turborepo_turbo_json::Error),
     #[error("Invalid turbo.json configuration")]
     Validation {
         #[related]
-        errors: Vec<turborepo_config::Error>,
+        errors: Vec<turborepo_turbo_json::Error>,
     },
     #[error(transparent)]
     Graph(#[from] turborepo_graph_utils::Error),
@@ -119,37 +119,15 @@ impl From<turborepo_turbo_json::ChainError<Error>> for Error {
                 Error::TurboJson(turborepo_turbo_json::Error::NoTurboJSON)
             }
             ChainError::AmbiguousExtends(err) => (*err).into(),
-            ChainError::Validation { errors } => Error::Validation {
-                errors: errors
-                    .into_iter()
-                    .map(turborepo_config::Error::from)
-                    .collect(),
-            },
+            ChainError::Validation { errors } => Error::Validation { errors },
             ChainError::TaskNotInExtendsChain(err) => Error::TurboJson(*err),
         }
     }
 }
 
 impl Error {
-    /// Checks if the error is a missing turbo.json configuration error
-    pub fn is_missing_turbo_json(&self) -> bool {
-        matches!(
-            self,
-            Self::Config(err) if err.is_no_turbo_json()
-        ) || matches!(
-            self,
-            Self::TurboJson(turborepo_turbo_json::Error::NoTurboJSON)
-        )
-    }
-
-    /// Alias for `is_missing_turbo_json` to match the naming in
-    /// turborepo-config
-    pub fn is_no_turbo_json(&self) -> bool {
-        self.is_missing_turbo_json()
-    }
-
     /// Creates an Error from validation errors, or returns Ok(()) if no errors
-    pub fn from_validation(errors: Vec<turborepo_config::Error>) -> Result<(), Self> {
+    pub fn from_validation(errors: Vec<turborepo_turbo_json::Error>) -> Result<(), Self> {
         if errors.is_empty() {
             Ok(())
         } else {

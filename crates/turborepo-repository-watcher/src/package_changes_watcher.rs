@@ -725,9 +725,14 @@ impl Subscriber {
             )
         }
         .load(&PackageName::Root)
-        .cloned();
+        .map(|config| config.cloned());
         let root_turbo_json = match root_turbo_json {
-            Ok(config) => Some(config),
+            Ok(Some(config)) => Some(config),
+            Ok(None) if has_selected_config => {
+                tracing::debug!("selected turbo config unavailable to package watcher");
+                return None;
+            }
+            Ok(None) => None,
             Err(error) if has_selected_config => {
                 tracing::debug!(
                     ?error,

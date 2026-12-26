@@ -178,6 +178,8 @@ impl ProperTaskGraphBuilder {
         // For devtools, we want to show all tasks including root tasks
         let mut root_tasks: Vec<TaskName<'static>> = loader
             .load(&PackageName::Root)
+            .ok()
+            .flatten()
             .map(|turbo_json| {
                 turbo_json
                     .tasks

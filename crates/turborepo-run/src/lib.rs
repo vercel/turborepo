@@ -1050,6 +1050,7 @@ impl turborepo_query_api::QueryRun for TaskPlan {
         self.turbo_json_loader()
             .load(package)
             .ok()
+            .flatten()
             .and_then(|config| config.tags.as_ref())
             .map(|tags| {
                 tags.iter()

@@ -18,12 +18,11 @@ struct PruneLoader {
 }
 
 impl EngineTurboJsonLoader for PruneLoader {
-    fn load(&self, package: &PackageName) -> Result<&TurboJson, BuilderError> {
-        let config = self
-            .loader
-            .load(package)
-            .map_err(|error| BuilderError::from(turborepo_config::Error::from(error)))?;
-        self.config_owners.borrow_mut().insert(package.clone());
+    fn load(&self, package: &PackageName) -> Result<Option<&TurboJson>, BuilderError> {
+        let config = self.loader.load(package).map_err(BuilderError::from)?;
+        if config.is_some() {
+            self.config_owners.borrow_mut().insert(package.clone());
+        }
         Ok(config)
     }
 }

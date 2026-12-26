@@ -50,10 +50,8 @@ impl TestTurboJsonLoader {
 }
 
 impl crate::TurboJsonLoader for TestTurboJsonLoader {
-    fn load(&self, package: &PackageName) -> Result<&TurboJson, BuilderError> {
-        self.turbo_jsons
-            .get(package)
-            .ok_or_else(|| BuilderError::TurboJson(turborepo_turbo_json::Error::NoTurboJSON))
+    fn load(&self, package: &PackageName) -> Result<Option<&TurboJson>, BuilderError> {
+        Ok(self.turbo_jsons.get(package))
     }
 }
 

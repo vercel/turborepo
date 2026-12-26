@@ -82,7 +82,7 @@ impl LoaderState {
             .map(|s| s.identity.clone())
             .unwrap_or_else(|| package.clone());
         match self.loader.load(package) {
-            Ok(config) => {
+            Ok(Some(config)) => {
                 let mut config = config.clone();
                 for selector in config.extends.as_inner_mut().iter_mut() {
                     match self.selectors.resolve_extends(&workspace, selector) {
@@ -92,7 +92,7 @@ impl LoaderState {
                 }
                 LoadedConfig::Present(Box::new(config))
             }
-            Err(error) if error.is_no_turbo_json() => LoadedConfig::Missing,
+            Ok(None) => LoadedConfig::Missing,
             Err(error) => LoadedConfig::Error(error.to_string()),
         }
     }
@@ -424,7 +424,7 @@ impl DiskModel {
         state: &'a LoaderState,
     ) -> (Option<&'a TurboJson>, Vec<PathBuf>, Option<String>) {
         match state.loader.load(&PackageName::Root) {
-            Ok(tj) => {
+            Ok(Some(tj)) => {
                 let files = tj
                     .path()
                     .map(|p| absolute_config_path(root, p))
@@ -432,7 +432,7 @@ impl DiskModel {
                     .collect();
                 (Some(tj), files, None)
             }
-            Err(e) if e.is_no_turbo_json() => (None, Vec::new(), None),
+            Ok(None) => (None, Vec::new(), None),
             Err(e) => (None, root_config_candidates(root), Some(e.to_string())),
         }
     }
@@ -570,8 +570,7 @@ impl<'a> ChainLoader<'a> for LoaderChain<'a> {
             };
         }
         match self.state.loader.load(package) {
-            Ok(tj) => Ok(Some(tj)),
-            Err(e) if e.is_no_turbo_json() => Ok(None),
+            Ok(tj) => Ok(tj),
             Err(e) => Err(TraceLoaderError(e.to_string())),
         }
     }

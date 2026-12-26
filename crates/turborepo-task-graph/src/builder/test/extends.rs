@@ -616,7 +616,13 @@ fn test_missing_root_turbo_json_reports_missing_config() {
         .with_workspaces(vec![PackageName::from("app")])
         .build()
         .expect_err("missing root turbo.json must fail task listing");
-    assert!(err.is_no_turbo_json(), "got {err:?}");
+    assert!(
+        matches!(
+            err,
+            BuilderError::TurboJson(turborepo_turbo_json::Error::NoTurboJSON)
+        ),
+        "got {err:?}"
+    );
 
     let task_name = TaskName::from("build");
     let task_id = TaskId::try_from("app#build").unwrap();
@@ -627,5 +633,11 @@ fn test_missing_root_turbo_json_reports_missing_config() {
         &task_id,
     )
     .expect_err("missing root turbo.json must fail existence check");
-    assert!(err.is_no_turbo_json(), "got {err:?}");
+    assert!(
+        matches!(
+            err,
+            BuilderError::TurboJson(turborepo_turbo_json::Error::NoTurboJSON)
+        ),
+        "got {err:?}"
+    );
 }

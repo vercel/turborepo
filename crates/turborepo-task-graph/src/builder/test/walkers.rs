@@ -88,14 +88,10 @@ fn classify_error(err: &BuilderError) -> ErrorKind {
             ErrorKind::NoExtends
         }
         BuilderError::Validation { errors } => {
-            if errors.iter().any(|error| {
-                matches!(
-                    error,
-                    turborepo_config::Error::TurboJsonError(
-                        turborepo_turbo_json::Error::NoExtends { .. }
-                    )
-                )
-            }) {
+            if errors
+                .iter()
+                .any(|error| matches!(error, turborepo_turbo_json::Error::NoExtends { .. }))
+            {
                 ErrorKind::NoExtends
             } else {
                 ErrorKind::Other
