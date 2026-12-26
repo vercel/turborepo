@@ -247,7 +247,7 @@ impl RunHashInputs {
 
         // Query reports the hashes a dry-run summary reports: a task whose
         // hash waits for a dependency is deferred with its reason.
-        let mut computed = turborepo_rayon_compat::block_in_place(|| {
+        let mut computed = turborepo_blocking::block_in_place(|| {
             let _span = tracing::info_span!("precompute_task_hashes").entered();
             hash_plan.compute(engine, &plan.run_telemetry, true)
         })?;
