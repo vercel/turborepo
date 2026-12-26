@@ -15,11 +15,36 @@
       {
         "name": "turborepo-crates#test:ci",
         "env": {
-          "TURBO_SCM_BASE": {
+          "GHOSTTY_DIR": {
             "constant": {
-              "value": "origin/main"
+              "value": "/vercel/jobs/repo/target/ghostty/ci"
             }
-          },
+          }
+        }
+      },
+      {
+        "name": "turbo#test:bin:turbo",
+        "env": {
+          "GHOSTTY_DIR": {
+            "constant": {
+              "value": "/vercel/jobs/repo/target/ghostty/ci"
+            }
+          }
+        }
+      },
+      {
+        "name": "turbo#test:bin:echo_args",
+        "env": {
+          "GHOSTTY_DIR": {
+            "constant": {
+              "value": "/vercel/jobs/repo/target/ghostty/ci"
+            }
+          }
+        }
+      },
+      {
+        "name": "turbo#test:integration:cli",
+        "env": {
           "GHOSTTY_DIR": {
             "constant": {
               "value": "/vercel/jobs/repo/target/ghostty/ci"

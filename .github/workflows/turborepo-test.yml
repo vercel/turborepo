@@ -147,7 +147,7 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          # Vercel CI runs the Linux Rust suite via turborepo-crates#test:ci.
+          # Vercel CI runs the Linux Rust suite.
           - name: macos
             runner: macos-15-xlarge
             target: aarch64-apple-darwin

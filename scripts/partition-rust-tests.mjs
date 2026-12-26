@@ -6,12 +6,12 @@
 //   node scripts/partition-rust-tests.mjs --shard 1/3
 //
 // Ask the inferred Cargo workspace test task which crates the change can
-// affect. GitHub Actions prints shard arguments; Vercel CI uses --run.
+// affect, then print shard arguments for GitHub Actions.
 //
 // Prints one argument list per Cargo invocation for `turborepo-crates#test:shard`,
 // or `skip` when the shard has no selected crate.
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 export const SKIP = "skip";
@@ -337,19 +337,7 @@ function main() {
     `Selected ${selected.crates.length} of ${allCrates.length} crates; shard ${shard ?? 1}/${total} runs ${count}.` +
       (tests ? ` Filtered by ${tests} integration target names.` : "")
   );
-  if (!process.argv.includes("--run")) {
-    console.log(formatArgs(invocations));
-    return;
-  }
-  for (const args of invocations) {
-    const result = spawnSync(
-      "turbo",
-      ["run", "turborepo-crates#test:shard", "--", ...args],
-      { stdio: "inherit" }
-    );
-    if (result.error) throw result.error;
-    if (result.status !== 0) process.exitCode = result.status ?? 1;
-  }
+  console.log(formatArgs(invocations));
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
