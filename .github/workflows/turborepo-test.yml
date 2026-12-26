@@ -157,11 +157,15 @@ jobs:
             runner: ubuntu-latest-8-core-oss
             target: x86_64-unknown-linux-gnu
             shards: 3
-          - name: windows
+          - &windows
+            name: windows
             runner: windows-latest-8-core-oss
             target: x86_64-pc-windows-msvc
-            shards: 3
+            shards: 4
         shard: [1, 2, 3]
+        include:
+          - os: *windows
+            shard: 4
         exclude:
           - os: *macos
             shard: 3

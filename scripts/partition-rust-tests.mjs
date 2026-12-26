@@ -131,13 +131,16 @@ export function workspaceFeatures(packages, graph) {
   return features;
 }
 
-// On Windows the CLI alone took 255s versus ~30s of tests on each other
-// runner. Move expensive suites to those runners. Libtest matches substrings;
-// shard 1 keeps the complement, including newly added suites.
-const WINDOWS_CLI_GROUPS = [
-  [], // Shard 1 runs everything not explicitly assigned below.
-  ["cargo_workspace_test::", "affected_test::", "query_test::"],
-  ["go_workspace_test::", "watch_test::", "uv_workspace_test::", "prune_test::"]
+// These suites took about half the Windows CLI runtime. Keep the complement
+// on shard 1 so new tests run without changing this list.
+const WINDOWS_CLI_FILTERS = [
+  "cargo_workspace_test::",
+  "affected_test::",
+  "query_test::",
+  "go_workspace_test::",
+  "watch_test::",
+  "uv_workspace_test::",
+  "prune_test::"
 ];
 
 function targetNames(names) {
@@ -156,40 +159,40 @@ function cargoInvocations({
   platform
 }) {
   const runnable = crates.filter((name) => !TRACE_CRATE.test(name));
-  const assigned =
-    shard === undefined
-      ? [...runnable].sort()
-      : partitionCrates(runnable, shard, total);
+  // Keep the CLI builds off the crate runners: building a second Cargo
+  // dependency graph there added 79–96s before the CLI tests even started.
+  const splitCli =
+    platform === "win32" &&
+    shard !== undefined &&
+    total === 4 &&
+    runnable.includes("turbo") &&
+    libraries?.turbo === undefined &&
+    (targetNames(binaries?.turbo)?.includes("cli") ?? true);
+  let assigned;
+  if (splitCli) {
+    assigned =
+      shard <= 2
+        ? ["turbo"]
+        : partitionCrates(
+            runnable.filter((name) => name !== "turbo"),
+            shard - 2,
+            total - 2
+          );
+  } else {
+    assigned =
+      shard === undefined
+        ? [...runnable].sort()
+        : partitionCrates(runnable, shard, total);
+  }
   // Cargo applies --test to every package in an invocation. Keep full crates
   // separate so they still run unit tests, examples, and doctests.
   const full = [];
   const filtered = [];
   const lib = [];
   const doc = [];
-  const splitCli =
-    platform === "win32" &&
-    total === WINDOWS_CLI_GROUPS.length &&
-    shard !== undefined &&
-    runnable.includes("turbo") &&
-    libraries?.turbo === undefined &&
-    (targetNames(binaries?.turbo)?.includes("cli") ?? true);
-  if (splitCli && !assigned.includes("turbo")) assigned.push("turbo");
   for (const crate of assigned) {
     const args = ["-p", crate, ...(features?.get(crate) ?? [])];
-    const names = binaries?.[crate];
-    if (splitCli && crate === "turbo") {
-      // Only the original owner runs unit tests and other integration targets.
-      const targets = shard === 1 ? targetNames(names) : ["cli"];
-      for (const target of targets ?? []) args.push("--test", target);
-      const group = shard - 1;
-      args.push("--", ...WINDOWS_CLI_GROUPS[group]);
-      // If filters overlap, the first matching group owns the test.
-      const exclude =
-        shard === 1 ? WINDOWS_CLI_GROUPS : WINDOWS_CLI_GROUPS.slice(0, group);
-      for (const pattern of exclude.flat()) args.push("--skip", pattern);
-      filtered.push(args);
-      continue;
-    }
+    const names = splitCli && shard === 2 ? ["cli"] : binaries?.[crate];
     const library = libraries?.[crate];
     if (library !== undefined) {
       if (names !== undefined || typeof library?.doctests !== "boolean") {
@@ -220,13 +223,19 @@ function cargoInvocations({
       args.some((arg, i) => arg === "-p" && args[i + 1] === "turbo") &&
       (!args.includes("--test") || args.includes("cli"))
     ) {
-      if (!args.includes("--")) args.push("--");
       args.push(
+        "--",
         "--skip",
         "experimental_trace_test::",
         "--skip",
         "trace_task_definitions_test::"
       );
+      if (splitCli) {
+        for (const filter of WINDOWS_CLI_FILTERS) {
+          if (shard === 1) args.push("--skip");
+          args.push(filter);
+        }
+      }
     }
   }
   return invocations;
