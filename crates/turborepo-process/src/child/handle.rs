@@ -50,15 +50,35 @@ impl PtyHandle {
     fn new(mut child: Box<dyn PtyChild + Send + Sync>) -> io::Result<Self> {
         let killer = child.clone_killer();
         let (exit_tx, exit_rx) = watch::channel(PtyExit::Waiting);
-        std::thread::Builder::new()
+        let (child_tx, child_rx) =
+            std::sync::mpsc::sync_channel::<Box<dyn PtyChild + Send + Sync>>(1);
+        let spawned = std::thread::Builder::new()
             .name("turbo-pty-wait".to_string())
             .spawn(move || {
+                let Ok(mut child) = child_rx.recv() else {
+                    return;
+                };
                 let exit = match child.wait() {
                     Ok(status) => PtyExit::Exited(pty_exit_code(status)),
                     Err(err) => PtyExit::Failed(Arc::new(err)),
                 };
                 let _ = exit_tx.send(exit);
-            })?;
+            });
+
+        match spawned {
+            Ok(_) => {
+                if let Err(std::sync::mpsc::SendError(mut child)) = child_tx.send(child) {
+                    stop_child(&mut child);
+                    return Err(io::Error::other(
+                        "PTY wait thread stopped before receiving the child",
+                    ));
+                }
+            }
+            Err(err) => {
+                stop_child(&mut child);
+                return Err(err);
+            }
+        }
 
         Ok(Self { killer, exit_rx })
     }
@@ -83,6 +103,12 @@ impl PtyHandle {
             }
         }
     }
+}
+
+/// Stop and reap a child whose wait thread could not be started.
+fn stop_child(child: &mut Box<dyn PtyChild + Send + Sync>) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn pty_exit_code(status: portable_pty::ExitStatus) -> Option<i32> {

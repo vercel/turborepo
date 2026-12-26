@@ -87,10 +87,19 @@ impl ChildHandle {
             pty_controller_fd,
         ));
 
+        let pty = match PtyHandle::new(child) {
+            Ok(pty) => pty,
+            Err(err) => {
+                // The handle is not constructed, so clean up the process scope here.
+                scope.kill();
+                return Err(err);
+            }
+        };
+
         Ok(SpawnResult {
             handle: ChildHandle {
                 pid,
-                imp: ChildHandleImpl::Pty(PtyHandle::new(child)?),
+                imp: ChildHandleImpl::Pty(pty),
                 scope,
             },
             io: ChildIO { stdin, output },
