@@ -1260,3 +1260,290 @@ fn telemetry_closes_when_logout_context_fails() {
         run.stdout
     );
 }
+
+fn write_run_workspace(dir: &Path) {
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0","workspaces":["packages/*"],"scripts":{"build":"echo ok"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root","workspaces":["packages/*"]},"packages/web":{"name":"web"},"node_modules/web":{"resolved":"packages/web","link":true}}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("turbo.json"), r#"{"tasks":{"build":{}}}"#).unwrap();
+    fs::create_dir_all(dir.join("packages/web")).unwrap();
+    fs::write(
+        dir.join("packages/web/package.json"),
+        r#"{"name":"web","version":"1.0.0","scripts":{"build":"echo ok"}}"#,
+    )
+    .unwrap();
+    setup::setup_git(dir).unwrap();
+}
+
+#[test]
+fn telemetry_closes_when_login_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("turbo.json"), "{").unwrap();
+    let run = run_with_telemetry(
+        dir.path(),
+        &["--skip-infer", "login", "--sso-team", "my-team"],
+        &[],
+    );
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("turbo_json_parse_error"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        !run.stdout.contains("Login test run successful"),
+        "{}",
+        run.stdout
+    );
+    assert_eq_execution_telemetry(&run, "login");
+    assert!(
+        !has_command_ui_mode(&run, "login", "stream"),
+        "ui mode recorded after context failed: {}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_after_unlink_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_with_telemetry(dir.path(), &["--skip-infer", "unlink"], &[]);
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("No Remote Caching config found"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq_execution_telemetry(&run, "unlink");
+    assert!(
+        has_command_ui_mode(&run, "unlink", "stream"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_when_unlink_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("turbo.json"), "{").unwrap();
+    let run = run_with_telemetry(dir.path(), &["--skip-infer", "unlink"], &[]);
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("turbo_json_parse_error"),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        !run.stdout.contains("No Remote Caching config found"),
+        "{}",
+        run.stdout
+    );
+    assert_eq_execution_telemetry(&run, "unlink");
+    assert!(
+        !has_command_ui_mode(&run, "unlink", "stream"),
+        "ui mode recorded after context failed: {}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_when_unlink_test_run_returns_early() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("turbo.json"), "{").unwrap();
+    let run = run_with_telemetry(
+        dir.path(),
+        &["--skip-infer", "unlink"],
+        &[("TURBO_TEST_RUN", "1")],
+    );
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert_eq!(
+        run.stdout.lines().next(),
+        Some("Unlink test run successful"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq_execution_telemetry(&run, "unlink");
+    assert!(
+        !has_command_ui_mode(&run, "unlink", "stream"),
+        "test run does not track a ui mode: {}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_after_run_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    write_run_workspace(dir.path());
+    let run = run_with_telemetry(
+        dir.path(),
+        &["--skip-infer", "run", "build", "--output-logs=none"],
+        &[],
+    );
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("1 successful, 1 total"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq_execution_telemetry(&run, "run");
+    assert!(has_command_ui_mode(&run, "run", "stream"), "{}", run.stdout);
+}
+
+#[test]
+fn telemetry_closes_when_run_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("turbo.json"), r#"{"tasks":{}}"#).unwrap();
+    let run = run_with_telemetry(
+        dir.path(),
+        &["--skip-infer", "run", "build"],
+        &[("TURBO_CONCURRENCY", "invalid")],
+    );
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("Invalid value for"),
+        "expected run option error, got: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stdout.contains("Packages in scope"),
+        "command ran after context failed: {}",
+        run.stdout
+    );
+    assert_eq_execution_telemetry(&run, "run");
+    assert!(
+        !has_command_ui_mode(&run, "run", "stream"),
+        "ui mode recorded after context failed: {}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_after_run_returns_early() {
+    let dir = tempfile::tempdir().unwrap();
+    write_run_workspace(dir.path());
+    let run = run_with_telemetry(dir.path(), &["--skip-infer", "run"], &[]);
+
+    assert_eq!(run.status, Some(1), "{}", run.stderr);
+    assert!(
+        run.stdout
+            .contains("No tasks provided, here are some potential ones"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq_execution_telemetry(&run, "run");
+    assert!(has_command_ui_mode(&run, "run", "stream"), "{}", run.stdout);
+}
+
+#[test]
+fn telemetry_closes_after_query_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    write_run_workspace(dir.path());
+    let run = run_with_telemetry(dir.path(), &["--skip-infer", "query", "{ version }"], &[]);
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(run.stdout.contains("\"version\""), "{}", run.stdout);
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq_execution_telemetry(&run, "query");
+    assert!(
+        has_command_ui_mode(&run, "query", "stream"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_when_query_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("turbo.json"), "{").unwrap();
+    let run = run_with_telemetry(dir.path(), &["--skip-infer", "query", "{ version }"], &[]);
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("turbo_json_parse_error"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stdout.contains("\"version\""), "{}", run.stdout);
+    assert_eq_execution_telemetry(&run, "query");
+    assert!(
+        !has_command_ui_mode(&run, "query", "stream"),
+        "ui mode recorded after context failed: {}",
+        run.stdout
+    );
+}
+
+fn assert_eq_execution_telemetry(run: &TelemetryRun, command: &str) {
+    assert_eq!(
+        root_event_count(run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(run, command), "{}", run.stdout);
+}
