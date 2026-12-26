@@ -74,6 +74,11 @@ enum Selection {
     InputsOnly,
     /// `inputs` with `$TURBO_DEFAULT$`.
     InputsAndDefaults,
+    /// `$TURBO_DEFAULT$` with a directory exclusion, which covers its contents.
+    InputsAndDefaultsExcludedDirectory,
+    /// `$TURBO_DEFAULT$` with a literal sibling inclusion that its exclusion
+    /// matches.
+    InputsAndDefaultsExcludedSiblingLiteral,
     /// The exact selection an authored input overriding a derived exclusion
     /// uses, through `get_explicit_input_file_hashes`.
     Exact,
@@ -82,10 +87,12 @@ enum Selection {
     NamedUntracked,
 }
 
-const SELECTIONS: [Selection; 7] = [
+const SELECTIONS: [Selection; 9] = [
     Selection::Default,
     Selection::InputsOnly,
     Selection::InputsAndDefaults,
+    Selection::InputsAndDefaultsExcludedDirectory,
+    Selection::InputsAndDefaultsExcludedSiblingLiteral,
     Selection::Exact,
     Selection::NamedTrackedIgnored,
     Selection::NamedIgnored,
@@ -97,6 +104,10 @@ impl Selection {
         match self {
             Selection::Default => &[],
             Selection::InputsOnly | Selection::InputsAndDefaults => &["src/**"],
+            Selection::InputsAndDefaultsExcludedDirectory => &["src/**", "!src"],
+            Selection::InputsAndDefaultsExcludedSiblingLiteral => {
+                &["../p1/src/index.ts", "!../p1/src/index.ts"]
+            }
             Selection::Exact => &["src/tracked.ts"],
             Selection::NamedTrackedIgnored => &["tracked-ignored.txt"],
             Selection::NamedIgnored => &["ignored.log"],
@@ -105,14 +116,25 @@ impl Selection {
     }
 
     fn include_default_files(self) -> bool {
-        matches!(self, Selection::InputsAndDefaults)
+        matches!(
+            self,
+            Selection::InputsAndDefaults
+                | Selection::InputsAndDefaultsExcludedDirectory
+                | Selection::InputsAndDefaultsExcludedSiblingLiteral
+        )
     }
 
     /// The package's default files are selected, so the file set covers paths
     /// the task never names. Those are the selections whose result depends on
     /// whether a path is tracked.
     fn selects_default_files(self) -> bool {
-        matches!(self, Selection::Default | Selection::InputsAndDefaults)
+        matches!(
+            self,
+            Selection::Default
+                | Selection::InputsAndDefaults
+                | Selection::InputsAndDefaultsExcludedDirectory
+                | Selection::InputsAndDefaultsExcludedSiblingLiteral
+        )
     }
 
     /// The package-relative files each backend must hash, written out rather
@@ -120,6 +142,18 @@ impl Selection {
     fn expected(self) -> &'static [&'static str] {
         match self {
             Selection::Default | Selection::InputsAndDefaults => &[
+                "linked.txt",
+                "package.json",
+                "src/dirty.ts",
+                "src/tracked.ts",
+                "src/untracked-link.ts",
+                "src/untracked.ts",
+                GIT_ONLY,
+            ],
+            Selection::InputsAndDefaultsExcludedDirectory => {
+                &["linked.txt", "package.json", GIT_ONLY]
+            }
+            Selection::InputsAndDefaultsExcludedSiblingLiteral => &[
                 "linked.txt",
                 "package.json",
                 "src/dirty.ts",

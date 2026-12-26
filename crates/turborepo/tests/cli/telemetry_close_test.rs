@@ -787,3 +787,75 @@ fn telemetry_closes_when_info_context_fails() {
         run.stdout
     );
 }
+
+#[test]
+fn telemetry_closes_after_telemetry_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_with_telemetry(dir.path(), &["telemetry", "status"], &[]);
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(run.stdout.contains("Status: Enabled"), "{}", run.stdout);
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "telemetry"), "{}", run.stdout);
+    assert!(
+        has_command_ui_mode(&run, "telemetry", "stream"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_when_telemetry_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"root","private":true,"packageManager":"pnpm@12.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("turbo.json"), "{").unwrap();
+    let run = run_with_telemetry(dir.path(), &["--skip-infer", "telemetry", "status"], &[]);
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("turbo_json_parse_error"),
+        "{}",
+        run.stderr
+    );
+    assert!(!run.stdout.contains("Status:"), "{}", run.stdout);
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "telemetry"), "{}", run.stdout);
+    assert!(
+        !has_command_ui_mode(&run, "telemetry", "stream"),
+        "ui mode recorded after context failed: {}",
+        run.stdout
+    );
+}
