@@ -65,14 +65,13 @@ use std::{
 };
 
 use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{
     AffectedReport, Cause, Change, ChangeKind, Engine, EntryResult, GraphView, NodeId, NodeSet,
     PackageId, PackageVersion, RefKind, Verdict,
 };
 use turborepo_trace_store::Graph;
 use turborepo_trace_tasks::sources::gha::def::{self, Defs, JobDef};
-
-use crate::lockdiff::Git;
 
 /// The graph the engine runs on: the store's graph with its derived layer. Node
 /// ids are those of the base graph.
@@ -542,7 +541,7 @@ pub fn effects(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],
-    git: Option<&Git>,
+    git: Option<&GitBase>,
 ) -> Effects {
     let mut fx = Effects::default();
     // Workflow jobs in the graph.
@@ -904,7 +903,7 @@ pub fn script_effects(
     g: &Graph,
     root: &Path,
     changes: &[Change],
-    git: Option<&Git>,
+    git: Option<&GitBase>,
     skip: &dyn Fn(&str) -> bool,
     fx: &mut Effects,
 ) {

@@ -43,6 +43,7 @@ use std::{
     },
 };
 
+use turborepo_scm::GitBase;
 // Where the time of export-level tracking goes (`TURBO_TRACE_DEBUG_TIMING=1`).
 use turborepo_trace_core::timing::Span;
 use turborepo_trace_graph::{
@@ -59,8 +60,6 @@ use turborepo_trace_lang_js::{
         relation::{Fact, Forward, Used},
     },
 };
-
-use crate::lockdiff::Git;
 static T_SHAPE: Span = Span::new("exports: shape (decoded from the file's relation)");
 static T_FACT_MISS: Span = Span::new("exports: definitions behind a call, read from the tree");
 static T_READING: Span = Span::new("exports: reading of one edge (the import's line)");
@@ -1402,7 +1401,7 @@ enum Checked {
 fn check_file(
     root: &Path,
     path: &str,
-    git: &Git,
+    git: &GitBase,
     erase: bool,
     barrels: bool,
     source: Option<&DiskSource<'_>>,
@@ -1517,7 +1516,7 @@ fn barrel_candidate(
     path: &str,
     head: &str,
     base: Option<Option<String>>,
-    git: &Git,
+    git: &GitBase,
     source: Option<&DiskSource<'_>>,
     cyclic: bool,
 ) -> Result<Candidate, Rejected> {
@@ -1676,7 +1675,7 @@ pub fn candidates<G: GraphView>(
     g: &G,
     root: &Path,
     changes: &[Change],
-    git: &Git,
+    git: &GitBase,
     erase: bool,
     barrels: bool,
     source: Option<&DiskSource<'_>>,
@@ -1987,7 +1986,7 @@ pub fn evaluate<'a, G: GraphView + Sync>(
     changes: &turborepo_trace_graph::ChangeSet,
     entries: &turborepo_trace_graph::NodeSet,
     opts: &turborepo_trace_graph::AffectedOptions,
-    git: Option<&Git>,
+    git: Option<&GitBase>,
     isolated: Option<&turborepo_trace_graph::NodeSet>,
     source: Option<&DiskSource<'a>>,
 ) -> Outcome {

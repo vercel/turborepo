@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+use turborepo_scm::GitBase;
 use turborepo_trace_core::glob::{Glob, is_glob};
 use turborepo_trace_graph::{
     AffectedOptions, Change, ChangeKind, ChangeSet, EdgeFilter, Engine, EngineOptions, GraphView,
@@ -19,7 +20,7 @@ use turborepo_trace_store::Graph;
 use crate::{
     ExitCode,
     graph::{GraphLoc, OpenGraph, OpenedGraph, open_graph},
-    lockdiff::{self, Git},
+    lockdiff,
 };
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -772,18 +773,21 @@ fn cmd_affected_for<H: HarnessOptions + ?Sized>(
 struct TrackedDiff {
     changes: Result<Vec<Change>>,
     pre: lockdiff::PreParsed,
-    tracked_files: Option<Result<std::collections::HashSet<String>>>,
+    tracked_files: Option<Result<std::collections::HashSet<String>, turborepo_scm::Error>>,
 }
 
 /// The tracked diff of the changes stage: git's diff against the base, the
 /// parsed old and new sides of changed lockfiles, and git's tracked list for
 /// the untracked scan.
-fn tracked_diff(root: &Path, git: &Git, prefetch_files: bool, stats: bool) -> TrackedDiff {
+fn tracked_diff(root: &Path, git: &GitBase, prefetch_files: bool, stats: bool) -> TrackedDiff {
     let t0 = Instant::now();
     // The tracked list for the untracked scan, alongside the diff.
     let (changes, tracked_files) = std::thread::scope(|s| {
-        let ls = prefetch_files.then(|| s.spawn(|| lockdiff::Git::tracked_files(root)));
-        let t = git.tracked_changes();
+        let ls = prefetch_files.then(|| s.spawn(|| GitBase::tracked_files(root)));
+        let t = git
+            .tracked_changes()
+            .map(lockdiff::scm_changes)
+            .map_err(anyhow::Error::from);
         (
             t,
             ls.map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))),
@@ -815,7 +819,7 @@ struct ChangesInput<'a> {
     loc: &'a GraphLoc,
     graph: &'a Graph,
     report: Option<&'a turborepo_trace_store::BuildReport>,
-    git: Option<&'a Git>,
+    git: Option<&'a GitBase>,
     tracked: Option<TrackedDiff>,
     changed: &'a [String],
     changed_from: &'a [String],
@@ -930,7 +934,10 @@ fn changes(input: ChangesInput<'_>) -> Result<ChangesOutput> {
             .ok()
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .filter(|p| !p.is_empty());
-        changes.extend(gitx.untracked_with(root, walked, out_rel.as_deref(), ls)?);
+        changes.extend(lockdiff::scm_changes(
+            gitx.untracked_with(root, walked, out_rel.as_deref(), ls)
+                .map_err(anyhow::Error::from)?,
+        ));
         if let Some(p) = &out_rel {
             let o = format!("{p}/");
             changes.retain(|c| !c.path.starts_with(&o));
@@ -1006,7 +1013,7 @@ struct EvaluateInput<'a, 'e, 'g> {
     graph: &'a Graph,
     view: &'a View<'g>,
     engine: &'a Engine<'e, View<'g>>,
-    git: &'a Option<Git>,
+    git: &'a Option<GitBase>,
     changes: &'a [Change],
     bare: &'a std::collections::HashSet<String>,
     pre: lockdiff::PreParsed,
@@ -1876,7 +1883,7 @@ struct ReportInput<'a, 'e, 'g> {
     steering_only: bool,
     fx: &'a lockdiff::Effects,
     cs: &'a ChangeSet,
-    git: &'a Option<Git>,
+    git: &'a Option<GitBase>,
     barrel_candidates: &'a [turborepo_trace_graph::barrel::Candidate],
     barrel_rejected: &'a [(String, String)],
     pruning_json: &'a serde_json::Value,
@@ -2270,7 +2277,7 @@ struct EngineSetup {
 fn prepare_engine(
     root: &Path,
     g: &mut Graph,
-    git: Option<&Git>,
+    git: Option<&GitBase>,
     changes: &[Change],
     policy: Policy,
     runtime_only: bool,
@@ -2355,12 +2362,12 @@ fn affected<H: HarnessOptions + ?Sized>(
     } else {
         harness.since().filter(|s| !s.is_empty())
     };
-    // The base: the merge base of the revision and HEAD (lockdiff::Git). Everything
+    // The base: the merge base of the revision and HEAD (GitBase). Everything
     // below that reads the base reads it through `git`.
     let git = match since {
         Some(rev) => Some(
-            Git::new(&root, rev, lockdiff::exact_base(harness.exact_base()))
-                .map_err(|e| e.context(DiffUnreadable))?,
+            GitBase::new(&root, rev, lockdiff::exact_base(harness.exact_base()))
+                .map_err(|e| anyhow::anyhow!("{e}").context(DiffUnreadable))?,
         ),
         None => None,
     };
@@ -2767,8 +2774,8 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
     };
     let git = match since {
         Some(rev) => Some(
-            Git::new(&root, rev, lockdiff::exact_base(false))
-                .map_err(|e| e.context(DiffUnreadable))?,
+            GitBase::new(&root, rev, lockdiff::exact_base(false))
+                .map_err(|e| anyhow::anyhow!("{e}").context(DiffUnreadable))?,
         ),
         None => None,
     };
@@ -2977,11 +2984,7 @@ pub(crate) fn product(input: ProductInput<'_>, out: &mut dyn Write) -> Result<Pr
 /// only the task entries that differ; without them, or when the config was
 /// added, deleted or does not parse, the global section, which every
 /// task the config governs depends on.
-fn turbo_section_changes(
-    root: &Path,
-    changes: &[Change],
-    git: Option<&lockdiff::Git>,
-) -> Vec<Change> {
+fn turbo_section_changes(root: &Path, changes: &[Change], git: Option<&GitBase>) -> Vec<Change> {
     use turborepo_trace_tasks::sources::turbo;
     let mut out = Vec::new();
     for c in changes.iter().filter(|c| turbo::is_config(&c.path)) {

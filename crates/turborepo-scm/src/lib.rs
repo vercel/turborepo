@@ -29,6 +29,7 @@ mod file_hash_mode;
 #[cfg(test)]
 mod file_hash_mode_tests;
 pub mod git;
+mod git_base;
 mod git_cli;
 mod git_state;
 mod hash_object;
@@ -56,6 +57,7 @@ mod test_utils;
 
 pub use anchored_path::{GitPath, PackagePath, RepoPath};
 pub use file_hash_mode::FileHashMode;
+pub use git_base::GitBase;
 pub use git_cli::GitCli;
 pub use git_state::{GitState, LazyGitState};
 pub use ignore_snapshot::{IgnoreSnapshot, IgnoreWalk};
@@ -95,6 +97,8 @@ pub enum Error {
     },
     #[error("Path error: {0}")]
     Path(#[from] PathError, #[backtrace] backtrace::Backtrace),
+    #[error("{0}")]
+    BaseUnknown(String, #[backtrace] backtrace::Backtrace),
     #[error("Could not find git binary")]
     GitBinaryNotFound(#[from] which::Error),
     #[error("encoding error: {0}")]

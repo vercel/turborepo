@@ -83,12 +83,11 @@ use std::{
 
 use serde_json::Value;
 use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{
     Cause, Change, ChangeKind, Engine, GraphView, NodeId, NodeSet, RefKind,
 };
 use turborepo_trace_store::Graph;
-
-use crate::lockdiff::Git;
 
 /// The graph the CLI's engine runs on (node ids are the store graph's).
 type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
@@ -177,7 +176,7 @@ type Projects = turborepo_trace_lang_js::resolve::governance::Projects;
 
 /// The loader for the two revisions of `changes` (the base: the working tree
 /// with the diff's files as they were).
-fn projects(root: &Path, changes: &[Change], base: &Git) -> Projects {
+fn projects(root: &Path, changes: &[Change], base: &GitBase) -> Projects {
     use turborepo_trace_lang_js::resolve::governance::Overlay;
     let overlay = base.reader().map(|read| {
         let root_buf = root.to_path_buf();
@@ -212,7 +211,7 @@ fn projects(root: &Path, changes: &[Change], base: &Git) -> Projects {
 /// readings.
 fn reference_is_inert(
     root: &Path,
-    base: &Git,
+    base: &GitBase,
     projects: &Projects,
     at_base: bool,
     target: &str,
@@ -475,7 +474,7 @@ pub fn effects(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],
-    base: Option<&Git>,
+    base: Option<&GitBase>,
     skip: &dyn Fn(&str) -> bool,
 ) -> Effects {
     let mut fx = Effects::default();

@@ -52,13 +52,12 @@ use std::{
     path::Path,
 };
 
+use turborepo_scm::GitBase;
 use turborepo_trace_core::{DirCache, Fsx};
 use turborepo_trace_frameworks::inputs::{Alias, FrameworkInputs, ResolutionOverrides};
 use turborepo_trace_graph::{Cause, Change, ChangeKind, Engine, GraphView, NodeId, NodeSet};
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 use turborepo_trace_store::Graph;
-
-use crate::lockdiff::Git;
 
 /// The graph the CLI's engine runs on (node ids are the store graph's).
 type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
@@ -435,7 +434,7 @@ pub fn effects(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],
-    base: Option<&Git>,
+    base: Option<&GitBase>,
     skip: &dyn Fn(&str) -> bool,
 ) -> Effects {
     let mut fx = Effects::default();

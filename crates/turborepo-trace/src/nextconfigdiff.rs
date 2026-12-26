@@ -130,14 +130,13 @@ use std::{
     path::Path,
 };
 
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{
     AffectedOptions, AffectedReport, Cause, Change, ChangeKind, ChangeSet, Engine, EntryResult,
     GraphView, NodeId, NodeSet, RefFlags, RefKind, UncertainSite, UncertaintyKind, Verdict,
 };
 use turborepo_trace_lang_js::extract::exports::Shape;
 use turborepo_trace_store::Graph;
-
-use crate::lockdiff::Git;
 
 /// The graph the CLI's engine runs on (node ids are the store graph's).
 type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
@@ -233,7 +232,7 @@ pub fn effects(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],
-    base: Option<&Git>,
+    base: Option<&GitBase>,
     strict: bool,
     skip: &dyn Fn(&str) -> bool,
 ) -> Effects {
@@ -626,7 +625,7 @@ fn closure_links(
     root: &Path,
     files: &[NodeId],
     changes: &[Change],
-    base: Option<&Git>,
+    base: Option<&GitBase>,
 ) -> bool {
     let view = engine.graph();
     let g = view.base();
@@ -726,7 +725,7 @@ fn load_changed(
     cs: &ChangeSet,
     changes: &[Change],
     direct: &Direct,
-    base: Option<&Git>,
+    base: Option<&GitBase>,
 ) -> Option<(NodeId, String)> {
     let view = engine.graph();
     let g = view.base();
@@ -990,7 +989,7 @@ pub fn prepare(
     root: &Path,
     cs: &ChangeSet,
     opts: &AffectedOptions,
-    git: Option<&Git>,
+    git: Option<&GitBase>,
     entries: &NodeSet,
     strict: bool,
 ) -> Option<Pending> {

@@ -1149,20 +1149,12 @@ impl GitRepo {
 
         let mut files = Vec::new();
         for base in &bases {
-            let mut args = vec![
-                "diff",
-                "--raw",
-                "--no-renames",
-                "-z",
-                "--end-of-options",
-                base.as_str(),
-            ];
-            if !include_uncommitted {
-                args.push(to_commit);
-            }
-            let output = self.execute_git_command(&args, pathspec)?;
             let mut by_path: BTreeMap<AnchoredSystemPathBuf, ChangedFile> = self
-                .changed_files_from_raw_diff(turbo_root, output)?
+                .changed_files_against_base(
+                    base,
+                    (!include_uncommitted).then_some(to_commit),
+                    turbo_root,
+                )?
                 .into_iter()
                 .map(|file| (file.path.clone(), file))
                 .collect();
@@ -1238,6 +1230,30 @@ impl GitRepo {
             ));
         }
         Ok(bases)
+    }
+
+    /// The tracked files changed between `base` and `to_commit` (`None`: the
+    /// working tree), relative to `turbo_root`.
+    pub(crate) fn changed_files_against_base(
+        &self,
+        base: &str,
+        to_commit: Option<&str>,
+        turbo_root: &AbsoluteSystemPath,
+    ) -> Result<Vec<ChangedFile>, Error> {
+        let pathspec = self.root().anchor(turbo_root)?.to_unix();
+        let mut args = vec![
+            "diff",
+            "--raw",
+            "--no-renames",
+            "-z",
+            "--end-of-options",
+            base,
+        ];
+        if let Some(to) = to_commit {
+            args.push(to);
+        }
+        let output = self.execute_git_command(&args, pathspec.as_str())?;
+        self.changed_files_from_raw_diff(turbo_root, output)
     }
 
     fn changed_files_from_raw_diff(
@@ -1333,6 +1349,11 @@ impl GitRepo {
         Ok(anchored_to_turbo_root_file_path)
     }
 
+    pub(crate) fn show_file_at(&self, revision: &str, path: &str) -> Result<Vec<u8>, Error> {
+        let arg = format!("{revision}:{path}");
+        self.execute_git_command(&["show", "--end-of-options", &arg], "")
+    }
+
     fn previous_content_at(
         &self,
         base: &RangeBase,
@@ -1340,9 +1361,8 @@ impl GitRepo {
     ) -> Result<Vec<u8>, Error> {
         let anchored_file_path = self.root().anchor(file_path)?;
         let revision = self.resolve_range_base(base)?;
-        let arg = format!("{}:{}", revision, anchored_file_path.to_unix());
-
-        self.execute_git_command(&["show", "--end-of-options", &arg], "")
+        let path = anchored_file_path.to_unix();
+        self.show_file_at(&revision, path.as_str())
     }
 
     /// Resolves the revision `diff-tree` compares against for this range.

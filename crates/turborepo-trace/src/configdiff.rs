@@ -71,12 +71,13 @@
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::Value;
+use turborepo_scm::GitBase;
 use turborepo_trace_graph::{
     Cause, Change, ChangeKind, Engine, GraphView, NodeId, PackageId, PackageVersion,
 };
 use turborepo_trace_store::Graph;
 
-use crate::{exportsdiff::Json, lockdiff::Git};
+use crate::exportsdiff::Json;
 
 /// The graph the CLI's engine runs on: the store graph with the derived layer
 /// (references resolved per test). Node ids are the store graph's; edges are
@@ -1439,7 +1440,7 @@ fn uses_of(
 pub fn effects(
     engine: &Engine<'_, View<'_>>,
     changes: &[Change],
-    base: Option<&Git>,
+    base: Option<&GitBase>,
     importer_deps: &[crate::lockdiff::ImporterDep],
     lockfile_diffed: bool,
     strict: bool,
