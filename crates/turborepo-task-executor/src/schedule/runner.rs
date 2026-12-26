@@ -1,24 +1,23 @@
 //! Running one dispatched task: its execution mode, executor, and outcome.
 
-use futures::stream::FuturesUnordered;
 use tracing::{Span, debug};
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_log::{RunErrorScope, RunEvent, TrackedErrors};
 use turborepo_repository::package_graph::PackageName;
 use turborepo_run_cache::TaskCacheContext;
 use turborepo_run_summary::TaskTracker;
-use turborepo_task_graph::Message;
 use turborepo_task_hash::{ComputedHashes, Error as TaskHashError, HashPlan, PrecomputedTask};
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::generic::GenericEventBuilder;
-use turborepo_types::StopExecution;
 
-use super::{Error, ExecContextFactory, TaskJoinHandle, Visitor, recursive_root_script};
+use super::{
+    Error, ExecContextFactory, Scheduler, TaskJoinHandle, TaskSignal, recursive_root_script,
+};
 use crate::TaskGraph;
 
-/// Executes the tasks a visitor dispatches and returns their outcomes.
+/// Executes the tasks a scheduler dispatches and returns their outcomes.
 ///
-/// The runner owns the run's execution mode so the visitor only schedules
+/// The runner owns the run's execution mode so the scheduler only schedules
 /// tasks: dry runs check cache existence, while real runs execute each task
 /// and report what it produced.
 pub struct TaskRunner {
@@ -54,35 +53,36 @@ impl TaskRunner {
         })
     }
 
+    /// Starts one task once its dependencies are satisfied and returns the
+    /// handle that yields its outcome, if this task has a tracked outcome.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn dispatch_task(
+    pub(crate) fn start(
         &self,
-        visitor: &Visitor<'_>,
-        message: Message<TaskId<'static>, Result<(), StopExecution>>,
+        scheduler: &Scheduler<'_>,
+        info: TaskId<'static>,
         engine: &TaskGraph,
         task_hashes: &mut ComputedHashes,
         factory: &ExecContextFactory<'_>,
         telemetry: &GenericEventBuilder,
-        tasks: &mut FuturesUnordered<TaskJoinHandle>,
-    ) -> Result<(), Error> {
+        mut signal: TaskSignal,
+    ) -> Result<Option<TaskJoinHandle>, Error> {
         let parent = Span::current();
-        let span = tracing::debug_span!(parent: &parent, "queue_task", task = %message.info);
+        let span = tracing::debug_span!(parent: &parent, "queue_task", task = %info);
         let _enter = span.enter();
-        let Message { info, callback } = message;
         let package_name = PackageName::from(info.package());
 
-        let Some(package_context) = visitor
+        let Some(package_context) = scheduler
             .repo
             .pkg_dep_graph
             .package_task_context(&package_name)
         else {
             return Err(Error::MissingPackage {
                 package_name: package_name.clone(),
-                task_id: info.clone(),
+                task_id: info,
             });
         };
         if let Some(error) = recursive_root_script(&info, &package_context) {
-            visitor
+            scheduler
                 .grouping_layer
                 .run_event_sender()
                 .emit(RunEvent::Error {
@@ -113,8 +113,8 @@ impl TaskRunner {
                     )
                 } else {
                     let dependency_output_hashes =
-                        visitor.dependency_output_hashes(engine, &info)?;
-                    let facts = visitor.hash_plan.resolve(
+                        scheduler.dependency_output_hashes(engine, &info)?;
+                    let facts = scheduler.hash_plan.resolve(
                         task_hashes,
                         engine,
                         &info,
@@ -130,7 +130,7 @@ impl TaskRunner {
 
         let task_cache = {
             let _span = tracing::info_span!("task_cache_new").entered();
-            visitor.run_cache.task_cache(TaskCacheContext {
+            scheduler.run_cache.task_cache(TaskCacheContext {
                 task_definition,
                 package_context: &package_context,
                 task_id: info.clone(),
@@ -145,10 +145,15 @@ impl TaskRunner {
         // here is where we do the logic split
         if self.dry {
             let dry_run_exec_context = factory.dry_run_exec_context(info.clone(), task_cache);
-            let run_events = visitor.grouping_layer.run_event_sender();
-            tasks.push(tokio::spawn(async move {
-                Ok(dry_run_exec_context.execute_dry_run(&run_events).await)
-            }));
+            let run_events = scheduler.grouping_layer.run_event_sender();
+            let handle =
+                tokio::spawn(
+                    async move { Ok(dry_run_exec_context.execute_dry_run(&run_events).await) },
+                );
+            // Dry runs check cache existence without producing outputs, so
+            // dependents do not wait for them.
+            signal.finish(Ok(()));
+            Ok(Some(handle))
         } else {
             let takes_input = task_definition.interactive || task_definition.persistent;
 
@@ -160,26 +165,27 @@ impl TaskRunner {
                     task_cache,
                     execution_env,
                     takes_input,
-                    visitor.task_hook.clone(),
+                    scheduler.task_hook.clone(),
                 )?
             };
             let Some(mut exec_context) = exec_context else {
-                return Ok(());
+                signal.finish(Ok(()));
+                return Ok(None);
             };
 
             let task_id_str = info.to_string();
-            let task_prefix = visitor.prefix(&info);
+            let task_prefix = scheduler.prefix(&info);
             // The display label always includes the task name for
             // CI group markers, even when log_prefix is None.
-            let display_label = if visitor.exec.single_package {
+            let display_label = if scheduler.exec.single_package {
                 info.task().to_string()
             } else {
                 format!("{}:{}", info.package(), info.task())
             };
-            let task_handle = visitor
+            let task_handle = scheduler
                 .grouping_layer
                 .task_with_label(&task_id_str, display_label);
-            visitor
+            scheduler
                 .grouping_layer
                 .logger()
                 .register_task(&task_id_str, &task_prefix);
@@ -194,38 +200,41 @@ impl TaskRunner {
                         .into_owned()
                 })
                 .collect::<Vec<_>>();
-            let manager = visitor.manager.clone();
+            let manager = scheduler.manager.clone();
 
             if self.is_watch && task_definition.persistent {
                 // In watch mode, persistent tasks are "fire-and-forget":
-                // signal success to the engine immediately so dependent
+                // signal success to the scheduler immediately so dependent
                 // tasks can proceed, then run the executor in a detached
                 // background task. The child process stays tracked by
                 // the ProcessManager for later stop_tasks() calls.
-                let _ = callback.send(Ok(()));
+                signal.finish(Ok(()));
                 // Use a no-op tracker for the detached task: its outcome is
                 // not part of this run's summary, and the persistent process
                 // never exits while the watch run is still building its
                 // summary.
-                let bg_tracker = TaskTracker::noop(info.into_owned());
-                let (bg_callback, _) = tokio::sync::oneshot::channel();
+                let bg_tracker = TaskTracker::noop(info);
                 tokio::spawn(async move {
                     let _outcome = exec_context
-                        .execute(parent_span.id(), bg_tracker, task_handle, bg_callback)
+                        .execute(parent_span.id(), bg_tracker, task_handle, |_| {})
                         .await;
                     manager.stop_tasks(&with_tasks).await;
                 });
+                Ok(None)
             } else {
-                let tracker = visitor.run_tracker.track_task(info.into_owned());
-                tasks.push(tokio::spawn(async move {
+                let tracker = scheduler.run_tracker.track_task(info);
+                let handle = tokio::spawn(async move {
+                    let mut signal = signal;
                     let outcome = exec_context
-                        .execute(parent_span.id(), tracker, task_handle, callback)
+                        .execute(parent_span.id(), tracker, task_handle, move |result| {
+                            signal.finish(result)
+                        })
                         .await;
                     manager.stop_tasks(&with_tasks).await;
                     outcome
-                }));
+                });
+                Ok(Some(handle))
             }
         }
-        Ok(())
     }
 }

@@ -703,7 +703,7 @@ impl RunBuilder {
                 // A dry run executes no tasks, so nothing can move `HEAD`
                 // before its summary is built. Resolve the summary's SCM state
                 // (a git subprocess outside CI) now, overlapping graph
-                // construction, instead of after the visitor finishes.
+                // construction, instead of after the scheduler finishes.
                 let scm_state_prefetch = prefetch_summary_scm_state.then(|| {
                     ScmStatePrefetch::spawn(&EnvironmentVariableMap::infer(), &scm, &repo_root)
                 });
