@@ -95,57 +95,61 @@ pub(crate) fn run_in_process(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> Result<RunOutcome> {
-    let mut edits = test_env_edits(repo.root(), ambient_turbo_env_keys());
-    edits.push((
-        OsString::from("TURBO_CONFIG_DIR_PATH"),
-        Some(repo.config_dir().as_os_str().to_owned()),
-    ));
-    for (key, value) in env {
-        edits.push((OsString::from(key), Some(OsString::from(value))));
-    }
+    // Hold temp_env's lock while snapshotting ambient variables and applying
+    // the edits; nested with_vars is reentrant on this thread.
+    temp_env::with_vars(&[] as &[(OsString, Option<OsString>)], || {
+        let mut edits = test_env_edits(repo.root(), ambient_turbo_env_keys());
+        edits.push((
+            OsString::from("TURBO_CONFIG_DIR_PATH"),
+            Some(repo.config_dir().as_os_str().to_owned()),
+        ));
+        for (key, value) in env {
+            edits.push((OsString::from(key), Some(OsString::from(value))));
+        }
 
-    temp_env::with_vars(&edits, || {
-        // Acquire after `temp_env` so parallel callers always take the
-        // environment lock before the run lock.
-        let _serialized = IN_PROCESS_RUN
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut words = vec![
-            OsString::from("turbo"),
-            OsString::from("--cwd"),
-            repo.root().as_os_str().to_owned(),
-        ];
-        words.extend(args.iter().map(OsString::from));
-        let captured = turborepo_cli::Env::capture();
-        let input = run_builder_input_for_tests(&words, repo.root(), false, &captured)
-            .map_err(anyhow::Error::msg)
-            .context("resolve run invocation")?;
+        temp_env::with_vars(&edits, || {
+            // Acquire after `temp_env` so parallel callers always take the
+            // environment lock before the run lock.
+            let _serialized = IN_PROCESS_RUN
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut words = vec![
+                OsString::from("turbo"),
+                OsString::from("--cwd"),
+                repo.root().as_os_str().to_owned(),
+            ];
+            words.extend(args.iter().map(OsString::from));
+            let captured = turborepo_cli::Env::capture();
+            let input = run_builder_input_for_tests(&words, repo.root(), false, &captured)
+                .map_err(anyhow::Error::msg)
+                .context("resolve run invocation")?;
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .context("create run runtime")?;
-        runtime.block_on(async move {
-            let handler = SignalHandler::new(futures::stream::pending());
-            let (run, analytics) = RunBuilder::new(input, None)
-                .context("create run builder")?
-                .with_report()
-                .build(&handler, CommandEventBuilder::new("run"))
-                .await
-                .map_err(anyhow::Error::from)
-                .context("build run")?;
-            let remote_cache_status = run.remote_cache_status();
-            let result = run.run(None, false).await;
-            handler.close().await;
-            if let Some(analytics) = analytics {
-                analytics.close_with_timeout().await;
-            }
-            let exit_code = result.map_err(anyhow::Error::from).context("run tasks")?;
-            let report = run.report().context("run finished without a report")?;
-            Ok(RunOutcome {
-                exit_code,
-                report,
-                remote_cache_status,
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("create run runtime")?;
+            runtime.block_on(async move {
+                let handler = SignalHandler::new(futures::stream::pending());
+                let (run, analytics) = RunBuilder::new(input, None)
+                    .context("create run builder")?
+                    .with_report()
+                    .build(&handler, CommandEventBuilder::new("run"))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .context("build run")?;
+                let remote_cache_status = run.remote_cache_status();
+                let result = run.run(None, false).await;
+                handler.close().await;
+                if let Some(analytics) = analytics {
+                    analytics.close_with_timeout().await;
+                }
+                let exit_code = result.map_err(anyhow::Error::from).context("run tasks")?;
+                let report = run.report().context("run finished without a report")?;
+                Ok(RunOutcome {
+                    exit_code,
+                    report,
+                    remote_cache_status,
+                })
             })
         })
     })
