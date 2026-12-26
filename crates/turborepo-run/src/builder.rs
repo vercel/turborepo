@@ -154,13 +154,10 @@ pub struct RunBuilder {
     // Change-detection queries a command makes through `Run::scm` itself after the build
     // (`turbo trace`), started with the scope's own queries. They do not narrow the scope.
     change_prefetch: Vec<turborepo_scm::git::ChangedFilesRequest>,
-    // In watch mode, partial reruns may reuse the package graph built by the
-    // previous full run instead of rediscovering the workspace, re-reading
-    // every manifest, and re-parsing the lockfile. Only sound when the caller
-    // has proven that no graph-defining file (workspace manifests, lockfile,
-    // workspace configuration) changed since the graph was built; the watch
-    // client checks the changed-file set before sharing it.
-    shared_pkg_graph: Option<Arc<PackageGraph>>,
+    // The repository shape is kept across watch reruns, so graph-dependent
+    // planning must see every owner's authoritative discovery rather than an
+    // inventory snapshot the retained workspace can no longer complete.
+    complete_graph: bool,
     managed_environment: Option<Arc<crate::ManagedRun>>,
     // Narrows the inferred test tasks of the run to the tests a change can
     // affect.
@@ -222,7 +219,7 @@ impl RunBuilder {
             skip_repo_index_and_scm_state: false,
             skip_external_dependencies: false,
             change_prefetch: Vec::new(),
-            shared_pkg_graph: None,
+            complete_graph: false,
             managed_environment,
             affected_tests: None,
             repo_files: RepoFiles::new(),
@@ -293,12 +290,10 @@ impl RunBuilder {
         self
     }
 
-    /// Reuse a package graph from an earlier run instead of building a fresh
-    /// one from disk. Only sound when workspace manifests, the lockfile, and
-    /// workspace configuration are unchanged; used by watch-mode partial
-    /// reruns where the watcher proves that from the changed-file set.
-    pub fn with_shared_package_graph(mut self, graph: Arc<PackageGraph>) -> Self {
-        self.shared_pkg_graph = Some(graph);
+    /// Load every graph owner during discovery so the resulting `Workspace`
+    /// is complete on its own and repeated planning needs no lazy plan.
+    pub fn with_complete_graph(mut self) -> Self {
+        self.complete_graph = true;
         self
     }
 
@@ -485,7 +480,8 @@ impl RunBuilder {
         selectors: &[TargetSelector],
         micro_frontend_configs: Option<&MicrofrontendsConfigs>,
     ) -> bool {
-        self.opts.scope_opts.affected_range.is_some()
+        self.complete_graph
+            || self.opts.scope_opts.affected_range.is_some()
             || self.changed_files_for_watch.is_some()
             || self.add_all_tasks
             || self.selection_strategy().strict_entrypoints()
@@ -539,6 +535,106 @@ impl RunBuilder {
             )
             .chain(requested)
             .collect()
+    }
+
+    fn run_telemetry(&self, telemetry: &CommandEventBuilder) -> GenericEventBuilder {
+        let run_telemetry = GenericEventBuilder::new().with_parent(telemetry);
+        // Pulled from initAnalyticsClient in run.go
+        let is_linked = turborepo_api_client::is_linked(&self.api_auth);
+        run_telemetry.track_is_linked(is_linked);
+        run_telemetry.track_arg_usage(
+            "dangerously_allow_missing_package_manager",
+            self.opts.repo_opts.allow_no_package_manager,
+        );
+        // we only track the remote cache if we're linked because this defaults to
+        // Vercel
+        if is_linked {
+            run_telemetry.track_remote_cache(&self.opts.api_client_opts.api_url);
+        }
+        run_telemetry.track_ci(turborepo_ci::Vendor::get_name());
+        run_telemetry.track_ai_agent(turborepo_ai_agents::get_agent());
+
+        // The daemon is no longer used for `turbo run`. It provided no measurable
+        // performance benefit and added IPC overhead. `turbo watch` does not use it
+        // either, because it watches files in process. The daemon remains for the
+        // language server and the `turbo daemon` commands.
+        run_telemetry.track_daemon_init(DaemonInitStatus::Disabled);
+        run_telemetry.track_run_type(self.opts.run_opts.dry_run.is_some());
+        run_telemetry
+    }
+
+    fn populate_repo_index_untracked(
+        scm: &SCM,
+        repo_root: &AbsoluteSystemPath,
+        mut index: turborepo_scm::RepoGitIndex,
+        untracked_scan_scope_rx: Option<
+            tokio::sync::oneshot::Receiver<Option<Vec<RelativeUnixPathBuf>>>,
+        >,
+    ) -> turborepo_scm::RepoGitIndex {
+        // Candidate runs wait here for the scope decision:
+        // `Some(prefixes)` walks only those subtrees (relative to the git root),
+        // while `None` is today's whole-repo scan. A dropped sender means the
+        // run failed before deciding; the whole-repo fallback matches
+        // non-scoped runs.
+        let scoped_prefixes = match untracked_scan_scope_rx {
+            Some(rx) => rx.blocking_recv().ok().flatten(),
+            None => None,
+        };
+        let prefixes = scoped_prefixes.unwrap_or_else(|| {
+            let index_root = scm.git_root().unwrap_or(repo_root);
+            match Self::repo_prefix_for_repo_index(repo_root, index_root) {
+                Ok(repo_prefix) => vec![repo_prefix],
+                Err(e) => {
+                    tracing::debug!("failed to compute repo prefix for untracked files: {e}");
+                    // Leave untracked entries unpopulated, as before.
+                    Vec::new()
+                }
+            }
+        });
+        // The span covers the walk itself; how long the run had to wait for the
+        // population is visible in the `repo_index_untracked_await` barrier span.
+        let _span = tracing::info_span!("populate_repo_index_untracked").entered();
+        if let Err(e) = scm.populate_repo_index_untracked(&mut index, &prefixes) {
+            tracing::debug!("failed to populate untracked files: {e}");
+        }
+        index
+    }
+
+    fn spawn_repo_index_task(
+        &self,
+        scm: SCM,
+        repo_root: AbsoluteSystemPathBuf,
+        untracked_scan_scope_rx: Option<
+            tokio::sync::oneshot::Receiver<Option<Vec<RelativeUnixPathBuf>>>,
+        >,
+    ) -> PendingRepoIndex {
+        let change_prefetch_requests = self.change_prefetch_requests();
+        let skip_repo_index = self.skip_repo_index_and_scm_state;
+        let task = tokio::task::spawn_blocking(move || {
+            if !change_prefetch_requests.is_empty() {
+                let lockfile_candidates = CHANGE_PREFETCH_LOCKFILES
+                    .iter()
+                    .map(|name| repo_root.join_component(name))
+                    .collect();
+                scm.prefetch_changes(change_prefetch_requests, lockfile_candidates);
+            }
+            if skip_repo_index {
+                return None;
+            }
+            // The tracked half of the repo index only needs `.git/index`.
+            let tracked_index = {
+                let _span = tracing::info_span!("build_tracked_repo_index_gix").entered();
+                scm.build_tracked_repo_index_eager()
+            };
+            let index = tracked_index?;
+            Some(Self::populate_repo_index_untracked(
+                &scm,
+                &repo_root,
+                index,
+                untracked_scan_scope_rx,
+            ))
+        });
+        PendingRepoIndex::new(task)
     }
 
     async fn discover_repo(
@@ -612,37 +708,13 @@ impl RunBuilder {
                     scm.build_tracked_repo_index_eager()
                 };
                 let _ = scm_tx.send((scm.clone(), scm_state_prefetch));
-                let mut index = tracked_index?;
-                // Candidate runs wait here for the scope decision:
-                // `Some(prefixes)` walks only those subtrees (relative to
-                // the git root), while `None` is today's whole-repo scan.
-                // A dropped sender means the run failed before deciding;
-                // the whole-repo fallback matches non-scoped runs.
-                let scoped_prefixes = match untracked_scan_scope_rx {
-                    Some(rx) => rx.blocking_recv().ok().flatten(),
-                    None => None,
-                };
-                let prefixes = scoped_prefixes.unwrap_or_else(|| {
-                    let index_root = scm.git_root().unwrap_or(&repo_root);
-                    match Self::repo_prefix_for_repo_index(&repo_root, index_root) {
-                        Ok(repo_prefix) => vec![repo_prefix],
-                        Err(e) => {
-                            tracing::debug!(
-                                "failed to compute repo prefix for untracked files: {e}"
-                            );
-                            // Leave untracked entries unpopulated, as before.
-                            Vec::new()
-                        }
-                    }
-                });
-                // The span covers the walk itself; how long the run had to
-                // wait for the population is visible in the
-                // `repo_index_untracked_await` barrier span.
-                let _span = tracing::info_span!("populate_repo_index_untracked").entered();
-                if let Err(e) = scm.populate_repo_index_untracked(&mut index, &prefixes) {
-                    tracing::debug!("failed to populate untracked files: {e}");
-                }
-                Some(index)
+                let index = tracked_index?;
+                Some(Self::populate_repo_index_untracked(
+                    &scm,
+                    &repo_root,
+                    index,
+                    untracked_scan_scope_rx,
+                ))
             })
         };
         // A pure native workspace (experimentalCargoWorkspaces,
@@ -656,104 +728,56 @@ impl RunBuilder {
         // process-scoped observation. Reuse this decision for graph construction.
         let root_observation = graph_features.observe_root(&self.repo_root)?;
         let root_package_json = root_observation.root_package_json().cloned();
-        let run_telemetry = GenericEventBuilder::new().with_parent(telemetry);
+        let run_telemetry = self.run_telemetry(telemetry);
         let repo_telemetry =
             RepoEventBuilder::new(&self.repo_root.to_string()).with_parent(telemetry);
 
-        // Pulled from initAnalyticsClient in run.go
-        let is_linked = turborepo_api_client::is_linked(&self.api_auth);
-        run_telemetry.track_is_linked(is_linked);
-        run_telemetry.track_arg_usage(
-            "dangerously_allow_missing_package_manager",
-            self.opts.repo_opts.allow_no_package_manager,
-        );
-        // we only track the remote cache if we're linked because this defaults to
-        // Vercel
-        if is_linked {
-            run_telemetry.track_remote_cache(&self.opts.api_client_opts.api_url);
-        }
-        run_telemetry.track_ci(turborepo_ci::Vendor::get_name());
-        run_telemetry.track_ai_agent(turborepo_ai_agents::get_agent());
-
-        // The daemon is no longer used for `turbo run`. It provided no measurable
-        // performance benefit and added IPC overhead. `turbo watch` does not use it
-        // either, because it watches files in process. The daemon remains for the
-        // language server and the `turbo daemon` commands.
-        run_telemetry.track_daemon_init(DaemonInitStatus::Disabled);
-
         session::warm_http_client(&self.opts, &self.api_auth, &self.http_client, true);
 
-        // A shared graph that still carries inventory-only scopes has no
-        // construction plan attached (snapshots never retain live toolchains),
-        // so this run re-inventories instead of reusing it; only complete
-        // snapshots are reusable — a generic property of the graph, with no
-        // per-toolchain knowledge here.
-        let shared_is_reusable = self
-            .shared_pkg_graph
-            .as_ref()
-            .is_some_and(|graph| !graph.has_unloaded_scopes());
-        let shared_pkg_graph = if self.shared_pkg_graph.is_some() && !shared_is_reusable {
-            tracing::debug!(
-                "bypassing shared package graph: inventory-only scopes require re-inventorying"
-            );
-            None
-        } else {
-            self.shared_pkg_graph.clone()
-        };
-        let mut lazy_plan = None;
-        let mut pkg_dep_graph: Arc<PackageGraph> = match shared_pkg_graph {
-            Some(graph) => {
-                tracing::debug!("reusing package graph from previous run");
-                graph
-            }
-            None => {
-                // A task run at the repository root with no package selection
-                // selects every package, so its first settlement pass loads
-                // every native owner: start their toolchain subprocesses now
-                // so they overlap inventory construction.
-                let loads_every_owner = !self.opts.run_opts.tasks.is_empty()
-                    && self.filter_selectors.is_empty()
-                    && self.opts.scope_opts.affected_range.is_none()
-                    && self.opts.scope_opts.pkg_inference_root.is_none();
-                let mut options = LoadOptions::new()
-                    .with_repo_files(self.repo_files.clone())
-                    .with_single_package_mode(self.opts.run_opts.single_package)
-                    .with_allow_no_package_manager(self.opts.repo_opts.allow_no_package_manager)
-                    .with_contributor_prefetch(loads_every_owner);
-                if self.skip_external_dependencies {
-                    options = options.without_external_dependencies();
-                }
+        // A task run at the repository root with no package selection
+        // selects every package, so its first settlement pass loads
+        // every native owner: start their toolchain subprocesses now
+        // so they overlap inventory construction.
+        let loads_every_owner = !self.opts.run_opts.tasks.is_empty()
+            && self.filter_selectors.is_empty()
+            && self.opts.scope_opts.affected_range.is_none()
+            && self.opts.scope_opts.pkg_inference_root.is_none();
+        let mut options = LoadOptions::new()
+            .with_repo_files(self.repo_files.clone())
+            .with_single_package_mode(self.opts.run_opts.single_package)
+            .with_allow_no_package_manager(self.opts.repo_opts.allow_no_package_manager)
+            .with_contributor_prefetch(loads_every_owner);
+        if self.skip_external_dependencies {
+            options = options.without_external_dependencies();
+        }
 
-                let graph = graph_features
-                    .load_lazy(root_observation, options)
-                    .instrument(tracing::info_span!("pkg_dep_graph_build"))
-                    .await;
+        let graph = graph_features
+            .load_lazy(root_observation, options)
+            .instrument(tracing::info_span!("pkg_dep_graph_build"))
+            .await;
 
-                match graph {
-                    Ok(graph) => {
-                        let (graph, plan) = graph.into_parts();
-                        lazy_plan = Some(plan);
-                        graph
-                    }
-                    // if we can't find the package.json, it is a bug, and we should report it.
-                    // likely cause is that package discovery watching is not up to date.
-                    // note: there _is_ a false positive from a race condition that can occur
-                    //       from toctou if the package.json is deleted, but we'd like to know
-                    Err(turborepo_repository::package_graph::Error::PackageJson(
-                        package_json::Error::Io { source: io, .. },
-                    )) if io.kind() == ErrorKind::NotFound => {
-                        run_telemetry.track_error(TrackedErrors::InvalidPackageDiscovery);
-                        return Err(turborepo_repository::package_graph::Error::PackageJson(
-                            package_json::Error::Io {
-                                operation: "load_package_json",
-                                source: io,
-                            },
-                        )
-                        .into());
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+        let (mut pkg_dep_graph, mut lazy_plan) = match graph {
+            Ok(graph) => {
+                let (graph, plan) = graph.into_parts();
+                (graph, Some(plan))
             }
+            // if we can't find the package.json, it is a bug, and we should report it.
+            // likely cause is that package discovery watching is not up to date.
+            // note: there _is_ a false positive from a race condition that can occur
+            //       from toctou if the package.json is deleted, but we'd like to know
+            Err(turborepo_repository::package_graph::Error::PackageJson(
+                package_json::Error::Io { source: io, .. },
+            )) if io.kind() == ErrorKind::NotFound => {
+                run_telemetry.track_error(TrackedErrors::InvalidPackageDiscovery);
+                return Err(turborepo_repository::package_graph::Error::PackageJson(
+                    package_json::Error::Io {
+                        operation: "load_package_json",
+                        source: io,
+                    },
+                )
+                .into());
+            }
+            Err(e) => return Err(e.into()),
         };
 
         let is_single_package =
@@ -767,7 +791,6 @@ impl RunBuilder {
             repo_telemetry.track_package_manager(package_manager.name().to_string());
         }
         repo_telemetry.track_size(pkg_dep_graph.len());
-        run_telemetry.track_run_type(self.opts.run_opts.dry_run.is_some());
 
         // The SCM handle arrives as soon as detection and the tracked index
         // build finish; the untracked scan continues in the background and
@@ -1249,6 +1272,138 @@ impl RunBuilder {
             plan.held_cache = Some(cache.async_cache().clone());
         }
         Ok(plan)
+    }
+
+    /// Discover the repository as a complete `Workspace`, for a caller that
+    /// keeps it across task plans instead of opening a session.
+    pub async fn discover_workspace(
+        mut self,
+        telemetry: CommandEventBuilder,
+    ) -> Result<Workspace, Error> {
+        self.skip_repo_index_and_scm_state = true;
+        let (_builder, discovery, _probe_env) = self.discover_resolved(&telemetry).await?;
+        Ok(*discovery.workspace)
+    }
+
+    /// Resolve a fresh `TaskPlan` against a retained `Workspace` and
+    /// `RunSession`, then assemble the `Run` that executes it.
+    ///
+    /// The retained workspace supplies the repository graph and root task
+    /// configuration; package task configuration is reloaded so edits to a
+    /// package `turbo.json` take effect on the next plan.
+    pub async fn build_on_workspace(
+        mut self,
+        workspace: &Workspace,
+        session: &RunSession,
+        remote_cache_status: crate::RemoteCacheStatus,
+        signal_handler: &SignalHandler,
+        telemetry: CommandEventBuilder,
+    ) -> Result<Run, Error> {
+        let start_at = Local::now();
+        let probe_env = match &self.managed_environment {
+            Some(tools) => tools.probe_env().map_err(Error::ManagedTools)?,
+            None => turborepo_repository::toolchain::ProbeEnv::default(),
+        };
+        session::validate_observability_config(&self.opts)?;
+        let is_single_package =
+            resolved_single_package(self.opts.run_opts.single_package, &workspace.pkg_dep_graph);
+        self.opts = self.opts.with_single_package(is_single_package);
+
+        let run_telemetry = self.run_telemetry(&telemetry);
+        let repo_telemetry =
+            RepoEventBuilder::new(&self.repo_root.to_string()).with_parent(&telemetry);
+        repo_telemetry.track_type(if is_single_package {
+            RepoType::SinglePackage
+        } else {
+            RepoType::Monorepo
+        });
+        if let Some(package_manager) = workspace.pkg_dep_graph.javascript().package_manager() {
+            repo_telemetry.track_package_manager(package_manager.name().to_string());
+        }
+        repo_telemetry.track_size(workspace.pkg_dep_graph.len());
+
+        let micro_frontend_configs = {
+            let _span = tracing::info_span!("micro_frontends_from_disk").entered();
+            MicrofrontendsConfigs::from_disk(&self.repo_root, &workspace.pkg_dep_graph)?
+        };
+        let has_root_package_json = workspace
+            .pkg_dep_graph
+            .javascript()
+            .root_package_json()
+            .is_some();
+        let (turbo_json_loader, task_access_enabled) = self.build_turbo_json_loader(
+            &workspace.pkg_dep_graph,
+            has_root_package_json,
+            is_single_package,
+            &micro_frontend_configs,
+        )?;
+
+        let untracked_scoping_candidate = self.untracked_scoping_candidate();
+        if !untracked_scoping_candidate {
+            tracing::debug!("untracked-file scan scope: whole repo (not a scoping candidate)");
+        }
+        let (untracked_scan_scope_tx, untracked_scan_scope_rx) = if untracked_scoping_candidate {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let repo_index = self.spawn_repo_index_task(
+            workspace.scm.clone(),
+            self.repo_root.clone(),
+            untracked_scan_scope_rx,
+        );
+        let scm_state_prefetch = self.opts.run_opts.dry_run.is_some().then(|| {
+            ScmStatePrefetch::spawn(
+                &EnvironmentVariableMap::infer(),
+                &workspace.scm,
+                &self.repo_root,
+            )
+        });
+
+        let plan_workspace = Workspace {
+            repo_root: workspace.repo_root.clone(),
+            color_config: workspace.color_config,
+            version: workspace.version,
+            scm: workspace.scm.clone(),
+            pkg_dep_graph: workspace.pkg_dep_graph.clone(),
+            turbo_json_loader,
+            root_turbo_json: workspace.root_turbo_json.clone(),
+        };
+        let discovery = RepoDiscovery {
+            run_telemetry,
+            opts: Box::new(self.opts.clone()),
+            workspace: Box::new(plan_workspace),
+            task_access_enabled,
+            lazy_plan: None,
+            scm_state_prefetch,
+            micro_frontend_configs,
+            repo_index,
+            untracked_scan_scope_tx,
+        };
+        let processes = self.processes.clone();
+        let query_server = self.query_server.clone();
+        let plan = self
+            .finish_plan(
+                discovery,
+                start_at,
+                Some(session.cache()),
+                session.observability_handle().is_some(),
+                &probe_env,
+            )
+            .await?;
+
+        Ok(Run {
+            plan: Arc::new(plan),
+            session: session.clone(),
+            remote_cache_status,
+            services: RunServices {
+                processes,
+                signal_handler: signal_handler.clone(),
+                query_server,
+                shutdown_started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+        })
     }
 
     /// Plan a command's tasks and keep only the cache handle, as `turbo trace`
@@ -2658,6 +2813,133 @@ mod origins_match_tests {
     #[test]
     fn empty_url_returns_false() {
         assert!(!origins_match("", "https://vercel.com/api"));
+    }
+}
+
+#[cfg(test)]
+mod retained_workspace_tests {
+    use std::sync::Arc;
+
+    use futures::stream;
+    use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_signals::{SignalHandler, signals::Signal};
+    use turborepo_style::ColorConfig;
+    use turborepo_task_id::TaskId;
+    use turborepo_telemetry::events::command::CommandEventBuilder;
+
+    use super::*;
+    use crate::opts::{Ambient, RunInvocation};
+
+    fn write(repo_root: &AbsoluteSystemPathBuf, relative: &[&str], contents: &str) {
+        let path = repo_root.join_components(relative);
+        std::fs::create_dir_all(path.parent().unwrap().as_std_path()).unwrap();
+        std::fs::write(path.as_std_path(), contents).unwrap();
+    }
+
+    fn retained_input(repo_root: &AbsoluteSystemPathBuf) -> crate::RunBuilderInput {
+        let opts = Opts::new(
+            repo_root,
+            &RunInvocation {
+                tasks: vec!["build".into()],
+                ..Default::default()
+            },
+            turborepo_config::ResolvedConfig::default(),
+            Ambient::default(),
+        )
+        .unwrap();
+        crate::RunBuilderInput {
+            repo_root: repo_root.clone(),
+            color_config: ColorConfig::new(true),
+            opts,
+            version: "test",
+            managed_environment: None,
+            root_config: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_workspace_reloads_package_turbo_json_for_next_plan() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+        write(
+            &repo_root,
+            &["package.json"],
+            r#"{"name":"root","private":true,"packageManager":"npm@10.5.0","workspaces":["packages/*"]}"#,
+        );
+        write(
+            &repo_root,
+            &["package-lock.json"],
+            r#"{"name":"root","lockfileVersion":3,"requires":true,"packages":{"":{"name":"root","workspaces":["packages/*"]},"node_modules/a":{"resolved":"packages/a","link":true},"packages/a":{"name":"a","version":"1.0.0"}}}"#,
+        );
+        write(
+            &repo_root,
+            &["packages", "a", "package.json"],
+            r#"{"name":"a","version":"1.0.0","scripts":{"build":"echo build"}}"#,
+        );
+        write(&repo_root, &["turbo.json"], r#"{"tasks":{"build":{}}}"#);
+        write(
+            &repo_root,
+            &["packages", "a", "turbo.json"],
+            r#"{"extends":["//"],"tasks":{"build":{"inputs":["one.txt"]}}}"#,
+        );
+
+        let telemetry = CommandEventBuilder::new("watch");
+        let handler = SignalHandler::new(stream::pending::<Option<Signal>>());
+        let first = RunBuilder::new(retained_input(&repo_root), None)
+            .unwrap()
+            .skip_repo_index_and_scm_state()
+            .with_complete_graph()
+            .build(&handler, telemetry.clone())
+            .await
+            .unwrap()
+            .0;
+        let workspace = first.workspace().clone();
+        let session = first.session().clone();
+        let remote_cache_status = first.remote_cache_status();
+        let graph_before = workspace.pkg_dep_graph.clone();
+        let a_build = TaskId::new("a", "build").into_owned();
+        assert_eq!(
+            first
+                .engine()
+                .task_definition(&a_build)
+                .unwrap()
+                .inputs
+                .globs,
+            ["one.txt"]
+        );
+
+        write(
+            &repo_root,
+            &["packages", "a", "turbo.json"],
+            r#"{"extends":["//"],"tasks":{"build":{"inputs":["two.txt"]}}}"#,
+        );
+        let second = RunBuilder::new(retained_input(&repo_root), None)
+            .unwrap()
+            .skip_repo_index_and_scm_state()
+            .build_on_workspace(
+                &workspace,
+                &session,
+                remote_cache_status,
+                &handler,
+                telemetry,
+            )
+            .await
+            .unwrap();
+
+        assert!(Arc::ptr_eq(
+            &graph_before,
+            &second.workspace().pkg_dep_graph
+        ));
+        assert!(Arc::ptr_eq(first.run_cache(), second.run_cache()));
+        assert_eq!(
+            second
+                .engine()
+                .task_definition(&a_build)
+                .unwrap()
+                .inputs
+                .globs,
+            ["two.txt"]
+        );
     }
 }
 
