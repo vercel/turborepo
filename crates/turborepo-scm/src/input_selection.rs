@@ -258,7 +258,7 @@ pub fn select(spec: &InputSpec, view: &dyn SourceView) -> Result<SelectedFiles, 
             exclusions,
         )?,
         InputSpecKind::DefaultFiles => {
-            select_default_files(spec, view, view_root, &full_package_path)?
+            select_default_files(spec, view, view_root, &full_package_path, &[])?
         }
     };
     selected.sort_by(|left, right| left.package_relative.cmp(&right.package_relative));
@@ -293,7 +293,7 @@ fn select_inputs_and_default_files(
     inclusions: &[ValidatedGlob],
     exclusions: &[ValidatedGlob],
 ) -> Result<Vec<SelectedFile>, Error> {
-    let mut selected = select_default_files(spec, view, view_root, full_package_path)?;
+    let mut selected = select_default_files(spec, view, view_root, full_package_path, exclusions)?;
     if !inclusions.is_empty() {
         let files = globwalk::globwalk_with_settings(
             &spec.turbo_root,
@@ -330,6 +330,7 @@ fn select_default_files(
     view: &dyn SourceView,
     view_root: &AbsoluteSystemPath,
     full_package_path: &AbsoluteSystemPath,
+    exclusions: &[ValidatedGlob],
 ) -> Result<Vec<SelectedFile>, Error> {
     let view_package_path = view_root.anchor(full_package_path)?;
     let default_files = view.default_files(&view_package_path)?;
@@ -358,7 +359,7 @@ fn select_default_files(
         for entry in globwalk::globwalk_with_settings(
             &spec.turbo_root,
             &linked_directories,
-            &[] as &[ValidatedGlob],
+            exclusions,
             globwalk::WalkType::Files,
             globwalk::Settings::default().follow_links_within_base(),
         )? {
