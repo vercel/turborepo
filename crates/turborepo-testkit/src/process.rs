@@ -7,10 +7,12 @@ use std::{
 };
 
 pub fn wait_for_process_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
-    crate::wait_until(timeout, Duration::from_millis(100), || match child.try_wait() {
-        Ok(Some(status)) => Some(status),
-        Ok(None) => None,
-        Err(err) => panic!("failed waiting for child exit: {err}"),
+    crate::wait_until(timeout, Duration::from_millis(100), || {
+        match child.try_wait() {
+            Ok(Some(status)) => Some(status),
+            Ok(None) => None,
+            Err(err) => panic!("failed waiting for child exit: {err}"),
+        }
     })
     .unwrap_or_else(|| panic!("timed out waiting for child exit"))
 }

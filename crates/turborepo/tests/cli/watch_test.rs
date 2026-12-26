@@ -158,9 +158,11 @@ fn stop_watch(mut child: Child) {
 }
 
 fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
-    crate::common::wait_until(timeout, Duration::from_millis(100), || match child.try_wait() {
-        Ok(Some(_)) | Err(_) => Some(()),
-        Ok(None) => None,
+    crate::common::wait_until(timeout, Duration::from_millis(100), || {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => Some(()),
+            Ok(None) => None,
+        }
     })
     .is_some()
 }

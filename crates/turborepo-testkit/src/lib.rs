@@ -35,9 +35,9 @@ pub use setup::{
     prepare_corepack_from_package_json, prepend_to_path, require_tool, setup_git,
     setup_integration_test, setup_package_manager, windows_arm64_host, workspace_root,
 };
-pub use wait::wait_until;
 /// A setup record and the tools it binds, as fixture inspection reads them.
 pub use turborepo_cli::test_support::RecordedInstallation;
+pub use wait::wait_until;
 
 /// Executes a `turbo` command against a fixture repository and snapshots the
 /// JSON output.

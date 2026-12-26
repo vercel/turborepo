@@ -60,7 +60,10 @@ fn collect_source_text(dir: &Path, out: &mut String) -> Result<()> {
         if file_type.is_dir() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if matches!(name.as_ref(), ".git" | "node_modules" | "target" | "fixtures") {
+            if matches!(
+                name.as_ref(),
+                ".git" | "node_modules" | "target" | "fixtures"
+            ) {
                 continue;
             }
             collect_source_text(&path, out)?;
@@ -108,7 +111,8 @@ fn every_integration_fixture_is_referenced() -> Result<()> {
     }
     assert!(
         unreferenced.is_empty(),
-        "fixtures in turborepo-tests/integration/fixtures are not referenced anywhere: {unreferenced:?}"
+        "fixtures in turborepo-tests/integration/fixtures are not referenced anywhere: \
+         {unreferenced:?}"
     );
     Ok(())
 }

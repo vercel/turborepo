@@ -61,7 +61,6 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
       "tags": ["!ci"]
@@ -78,7 +77,6 @@
         "$TURBO_ROOT$/scripts/partition-rust-tests.mjs",
         "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
       "env": ["TURBO_SCM_BASE"],
@@ -95,7 +93,6 @@
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
-        "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
       "command": ["cargo", "test", "--locked", "--no-fail-fast"]

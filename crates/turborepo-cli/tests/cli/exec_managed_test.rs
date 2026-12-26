@@ -356,9 +356,8 @@ esac
             fs::read_to_string(ready)
                 .ok()
                 .and_then(|text| text.trim().parse().ok())
-                .map(|pid| {
+                .inspect(|_| {
                     let _ = fs::remove_file(ready);
-                    pid
                 })
         })
         .expect("command never started")

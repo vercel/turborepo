@@ -75,15 +75,22 @@ pub(crate) fn cargo_toolchain_build_dir() -> &'static Path {
         .path()
 }
 
-/// Insta filters that normalize non-deterministic parts of turbo's stdout:
+/// Insta filters that normalize non-deterministic parts of turbo's captured
+/// output:
 /// - Path separators (backslash → forward slash for Windows)
 /// - Timing lines (e.g. "Time:    1.234s" → "Time:    [TIME]")
 /// - Binary name (turbo.exe → turbo on Windows)
+/// - Task hashes in dry-run and cache-miss output ([HASH])
 pub(crate) fn turbo_output_filters() -> Vec<(&'static str, &'static str)> {
     vec![
         (r"\\", "/"),
         (r"Time:\s*[\.0-9]+m?s", "Time:    [TIME]"),
         (r"turbo\.exe", "turbo"),
+        (r"(?m)^(\s*Hash\s+= )[0-9a-f]{16}$", "${1}[HASH]"),
+        (
+            r"cache miss, executing [0-9a-f]{16}",
+            "cache miss, executing [HASH]",
+        ),
     ]
 }
 

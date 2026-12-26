@@ -543,15 +543,16 @@ done
 
     fn wait_for_pid_file(path: &Path, timeout: Duration) -> i32 {
         let mut last_error = None;
-        let pid = crate::common::wait_until(timeout, Duration::from_millis(100), || {
-            match read_pid_file(path) {
+        let pid =
+            crate::common::wait_until(timeout, Duration::from_millis(100), || match read_pid_file(
+                path,
+            ) {
                 Ok(pid) => Some(pid),
                 Err(err) => {
                     last_error = Some(err);
                     None
                 }
-            }
-        });
+            });
         pid.unwrap_or_else(|| {
             panic!(
                 "timed out waiting for pid file {}: {last_error:?}",
