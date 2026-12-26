@@ -276,7 +276,12 @@ describe("TelemetryConfig", () => {
   });
 
   describe("isEnabled", () => {
-    for (const { name, env, disabled, config: fixtureConfig } of OPT_OUT_CASES.cases) {
+    for (const {
+      name,
+      env,
+      disabled,
+      config: fixtureConfig
+    } of OPT_OUT_CASES.cases) {
       it(name, () => {
         const config = new TelemetryConfig({
           configPath: "/path/to/config.json",
