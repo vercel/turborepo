@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 
-members = ["crates/turborepo*", "crates/globwalk", "packages/turbo-repository/rust"]
+members = ["crates/turborepo*", "crates/globwalk", "crates/pidlock", "packages/turbo-repository/rust"]
 
 [workspace.package]
 edition = "2024"
@@ -14,7 +14,7 @@ name = "turborepo-crates"
 [workspace.metadata.groups]
 # Only the libraries, does not include the turborepo binary.
 # That way we don't have to build the Go code
-turborepo-libraries = ["path:crates/turborepo-*", "path:crates/globwalk"]
+turborepo-libraries = ["path:crates/turborepo-*", "path:crates/globwalk", "path:crates/pidlock"]
 turborepo = ["path:crates/turborepo*"]
 
 [workspace.lints.rust]

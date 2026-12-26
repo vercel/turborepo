@@ -1,4 +1,4 @@
-# turborepo-pidlock
+# pidlock
 
 ## Purpose
 
@@ -7,7 +7,7 @@ PID file lock management for the daemon. Ensures only one daemon instance runs p
 ## Architecture
 
 ```
-turborepo-pidlock
+pidlock
     └── Pidlock
         ├── acquire() - Create lock file with PID
         ├── release() - Remove lock file
