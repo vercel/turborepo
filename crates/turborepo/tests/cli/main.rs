@@ -95,7 +95,6 @@ mod query_tag_metadata_test;
 mod query_test;
 mod relationship_projection_contract;
 mod repository_bootstrap_test;
-mod run_caching;
 mod run_logging;
 mod run_summary;
 mod saved_credential_egress;

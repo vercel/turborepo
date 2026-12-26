@@ -126,7 +126,7 @@ turborepo-repository = { path = "crates/turborepo-repository" }
 turborepo-repository-watcher = { path = "crates/turborepo-repository-watcher" }
 turborepo-task-id = { path = "crates/turborepo-task-id" }
 turborepo-telemetry = { path = "crates/turborepo-telemetry" }
-turborepo-testkit = { path = "crates/turborepo-testkit" }
+turborepo-testkit = { path = "crates/turborepo-testkit", default-features = false }
 turborepo-tracing = { path = "crates/turborepo-tracing" }
 turborepo-types = { path = "crates/turborepo-types" }
 turborepo-http = { path = "crates/turborepo-http" }

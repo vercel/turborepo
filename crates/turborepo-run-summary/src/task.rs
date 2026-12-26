@@ -51,16 +51,16 @@ pub struct TaskCacheSummary {
     dirty_hash: Option<String>,
 }
 
-#[derive(Debug, Serialize, Copy, Clone)]
+#[derive(Debug, Serialize, Copy, Clone, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum CacheStatus {
     Hit,
     Miss,
 }
 
-#[derive(Debug, Serialize, Copy, Clone)]
+#[derive(Debug, Serialize, Copy, Clone, PartialEq, Eq)]
 #[serde(rename_all = "UPPERCASE")]
-enum CacheSource {
+pub enum CacheSource {
     Local,
     Remote,
 }
@@ -160,9 +160,14 @@ pub struct TaskEnvVarSummary {
 }
 
 impl TaskCacheSummary {
-    // Used in observability/otel.rs to populate TaskMetricsPayload.cache_status
-    pub(crate) fn status(&self) -> CacheStatus {
+    /// Whether the task's result came from a cache.
+    pub fn status(&self) -> CacheStatus {
         self.status
+    }
+
+    /// Which cache held the task's result, when it was a cache hit.
+    pub fn source(&self) -> Option<CacheSource> {
+        self.source
     }
 
     // Used in observability/otel.rs to populate TaskMetricsPayload.cache_source

@@ -1,8 +1,6 @@
-use globwalk::{Matcher, PackageInput, PatternSet, ValidatedGlob};
+use globwalk::{Matcher, PatternSet, ValidatedGlob};
 use tracing::{debug, warn};
-use turbopath::{
-    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, PathError,
-};
+use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf, PathError};
 
 use crate::{
     Error, GitHashes, GitRepo, RepoGitIndex, SCM,
@@ -14,23 +12,6 @@ use crate::{
 pub enum FileHashMethod {
     Git,
     Manual,
-}
-
-fn excluded_link(
-    root: &AbsoluteSystemPath,
-    path: &AbsoluteSystemPath,
-    exclude_matcher: Option<&Matcher>,
-) -> bool {
-    let Some(exclude_matcher) = exclude_matcher else {
-        return false;
-    };
-    if !crate::hash_object::has_symlink(root, path) {
-        return false;
-    }
-    let Ok(relative) = root.anchor(path) else {
-        return false;
-    };
-    exclude_matcher.is_excluded(&relative)
 }
 
 pub(crate) fn exclusion_matcher<'a>(
@@ -379,7 +360,7 @@ impl GitRepo {
             );
         }
 
-        self.get_package_file_hashes_from_inputs_and_index(
+        self.get_package_file_hashes_from_inputs_and_default_files(
             turbo_root,
             package_path,
             inputs,
@@ -413,113 +394,6 @@ impl GitRepo {
                 crate::input_selection::hash(&files, &view, &policy)
             }
         }
-    }
-
-    #[tracing::instrument(skip(self, turbo_root, repo_index))]
-    fn get_package_file_hashes_from_index(
-        &self,
-        turbo_root: &AbsoluteSystemPath,
-        package_path: &AnchoredSystemPath,
-        repo_index: Option<&RepoGitIndex>,
-        excludes: &[PackageInput],
-    ) -> Result<GitHashes, Error> {
-        let full_pkg_path = turbo_root.resolve(package_path);
-        let git_to_pkg_path = self.root().anchor(&full_pkg_path)?;
-        let pkg_prefix = git_to_pkg_path.to_unix();
-
-        let (mut hashes, mut to_hash) = if let Some(index) = repo_index {
-            index.get_package_hashes(&pkg_prefix)?
-        } else {
-            let mut hashes = self.git_ls_tree(&full_pkg_path)?;
-            let to_hash = self.append_git_status(&full_pkg_path, &pkg_prefix, &mut hashes)?;
-            (hashes, to_hash)
-        };
-
-        let linked = hashes
-            .keys()
-            .filter(|path| {
-                crate::hash_object::has_symlink(turbo_root, &full_pkg_path.join_unix_path(path))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        for path in linked {
-            hashes.remove(&path);
-            let repo_relative = self
-                .root()
-                .anchor(&full_pkg_path.join_unix_path(&path))?
-                .to_unix();
-            if !to_hash.contains(&repo_relative) {
-                to_hash.push(repo_relative);
-            }
-        }
-        let exclude_matcher = exclusion_matcher(excludes.iter().map(PackageInput::as_str))?;
-        to_hash.retain(|path| {
-            !excluded_link(
-                turbo_root,
-                &self.root().join_unix_path(path),
-                exclude_matcher.as_ref(),
-            )
-        });
-        let linked_directories = to_hash
-            .iter()
-            .filter(|path| {
-                std::fs::metadata(self.root().join_unix_path(path))
-                    .is_ok_and(|metadata| metadata.is_dir())
-            })
-            .map(|path| {
-                let absolute = self.root().join_unix_path(path);
-                let relative = turbo_root.anchor(&absolute)?.to_unix();
-                relative
-                    .as_str()
-                    .parse::<ValidatedGlob>()
-                    .map_err(Error::from)
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        if !linked_directories.is_empty() {
-            let exclusions = excludes
-                .iter()
-                .map(|input| input.glob().clone())
-                .collect::<Vec<_>>();
-            for file in globwalk::globwalk_with_settings(
-                turbo_root,
-                &linked_directories,
-                &exclusions,
-                globwalk::WalkType::Files,
-                globwalk::Settings::default().follow_links_within_base(),
-            )? {
-                to_hash.push(self.root().anchor(&file)?.to_unix());
-            }
-        }
-
-        // Git blob IDs cannot represent the cache-only OIDC normalization.
-        // Re-read matching tracked files, even when Git considers them clean.
-        let env_files = hashes
-            .keys()
-            .filter(|path| crate::crlf::is_env_local(path.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        for path in env_files {
-            hashes.remove(&path);
-            let repo_relative = self
-                .root()
-                .anchor(&full_pkg_path.join_unix_path(&path))?
-                .to_unix();
-            if !to_hash.contains(&repo_relative) {
-                to_hash.push(repo_relative);
-            }
-        }
-
-        // Note: to_hash is *git repo relative*
-        hash_discovered_objects(
-            turbo_root,
-            self.root(),
-            &full_pkg_path,
-            to_hash,
-            &mut hashes,
-            self.git_attrs(),
-            self.slowest_files.as_ref(),
-        )?;
-        Ok(hashes)
     }
 
     fn hash_files(
@@ -643,34 +517,6 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Hash input files outside the git root (e.g. `$TURBO_ROOT$/../file`).
-    /// Git can't address them, so read them from disk and key them relative
-    /// to the package, the same way manual hashing does, instead of failing
-    /// the whole package over to manual hashing.
-    fn hash_files_outside_root(
-        &self,
-        turbo_root: &AbsoluteSystemPath,
-        full_pkg_path: &AbsoluteSystemPath,
-        files: &[AbsoluteSystemPathBuf],
-        hashes: &mut GitHashes,
-    ) -> Result<(), Error> {
-        for file in files {
-            let attr_path =
-                AnchoredSystemPathBuf::relative_path_between(self.root(), file).to_unix();
-            if let Some(hash) = crate::manual::hash_discovered_file(
-                turbo_root,
-                file,
-                attr_path.as_str(),
-                self.git_attrs(),
-            )? {
-                let package_relative =
-                    AnchoredSystemPathBuf::relative_path_between(full_pkg_path, file).to_unix();
-                hashes.insert(package_relative, hash);
-            }
-        }
-        Ok(())
-    }
-
     #[tracing::instrument(skip(self, turbo_root, inputs, repo_index))]
     fn get_package_file_hashes_from_inputs<S: AsRef<str>>(
         &self,
@@ -711,190 +557,41 @@ impl GitRepo {
     }
 
     #[tracing::instrument(skip(self, turbo_root, inputs, repo_index))]
-    fn get_package_file_hashes_from_inputs_and_index<S: AsRef<str>>(
+    fn get_package_file_hashes_from_inputs_and_default_files<S: AsRef<str>>(
         &self,
         turbo_root: &AbsoluteSystemPath,
         package_path: &AnchoredSystemPath,
         inputs: &[S],
         repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
-        let package_unix_path_buf = package_path.to_unix();
-        let package_unix_path = package_unix_path_buf.as_str();
         let full_pkg_path = turbo_root.resolve(package_path);
-        let pkg_prefix = self.root().anchor(&full_pkg_path)?.to_unix();
+        // Keep the git root anchoring check that moves a package whose Git
+        // root cannot address it onto the manual path.
+        self.root().anchor(&full_pkg_path)?;
 
-        let mut includes = Vec::new();
-        let mut excludes = Vec::new();
-        for input in inputs {
-            let input_str = input.as_ref();
-            if input_str.starts_with('!') {
-                excludes.push(PackageInput::resolve(package_unix_path, input_str)?);
-            } else {
-                includes.push(input_str);
-            }
-        }
-
-        let mut hashes = self.get_package_file_hashes_from_index(
+        let spec = crate::input_selection::InputSpec::inputs_and_default_files(
             turbo_root,
             package_path,
-            repo_index,
-            &excludes,
+            inputs,
         )?;
-
-        // Include globs can find files not in the git index (e.g. gitignored files
-        // that a user explicitly wants to track). Walk the filesystem for these
-        // files but skip re-hashing any already known from the index.
-        //
-        // Optimization: separate literal file paths from actual glob patterns.
-        // Literal paths (e.g. "$TURBO_ROOT$/tsconfig.json") are resolved with a
-        // single stat syscall instead of compiling a glob regex and walking a
-        // directory tree.
-        if !includes.is_empty() {
-            let mut glob_inclusions = Vec::new();
-            let mut literal_to_hash = Vec::new();
-            let mut outside_root = Vec::new();
-
-            // Exclusions apply to the filesystem walk as well as to the
-            // in-memory filter below, so walked files outside the index are
-            // excluded too.
-            let glob_exclusions: Vec<ValidatedGlob> =
-                excludes.iter().map(|input| input.glob().clone()).collect();
-
-            let all = includes
-                .iter()
-                .copied()
-                .chain(globwalk::PACKAGE_CONFIG_INPUTS);
-            let link_exclusions = exclusion_matcher(excludes.iter().map(PackageInput::as_str))?;
-            for raw_glob in all {
-                if !globwalk::is_glob_pattern(raw_glob) {
-                    // Literal file path — resolve directly via stat instead of
-                    // compiling a glob and walking directories.
-                    let resolved =
-                        full_pkg_path.join_unix_path(turbopath::RelativeUnixPath::new(raw_glob)?);
-                    match std::fs::metadata(&resolved) {
-                        Ok(meta) if meta.is_dir() => {
-                            // Directory literal — fall through to the glob
-                            // walker which will expand it via
-                            // add_doublestar_to_dir (e.g. "src" -> "src/**").
-                            glob_inclusions.push(
-                                PackageInput::resolve(package_unix_path, raw_glob)?.into_glob(),
-                            );
-                        }
-                        Ok(_) => {
-                            let git_relative = match self.root().anchor(&resolved) {
-                                Ok(git_relative) => git_relative.to_unix(),
-                                Err(PathError::NotParent(..)) => {
-                                    // The in-memory exclusion filter below can't
-                                    // see files outside the repository, so let
-                                    // the walker apply exclusions, as manual
-                                    // hashing does.
-                                    glob_inclusions.push(
-                                        PackageInput::resolve(package_unix_path, raw_glob)?
-                                            .into_glob(),
-                                    );
-                                    continue;
-                                }
-                                Err(err) => return Err(err.into()),
-                            };
-                            let pkg_relative = turbopath::RelativeUnixPath::strip_prefix(
-                                &git_relative,
-                                &pkg_prefix,
-                            )
-                            .ok()
-                            .map(|s| s.to_owned());
-                            let already_known = pkg_relative
-                                .as_ref()
-                                .is_some_and(|rel| hashes.contains_key(rel));
-                            if !already_known
-                                && !excluded_link(turbo_root, &resolved, link_exclusions.as_ref())
-                            {
-                                literal_to_hash.push(git_relative);
-                            }
-                        }
-                        Err(_) => {}
-                    }
-                } else {
-                    glob_inclusions
-                        .push(PackageInput::resolve(package_unix_path, raw_glob)?.into_glob());
-                }
+        let policy = crate::input_selection::HashPolicy::with_attrs(
+            turbo_root,
+            self.root(),
+            self.git_attrs(),
+            self.slowest_files.as_ref(),
+        );
+        match repo_index {
+            Some(index) => {
+                let files = crate::input_selection::select(&spec, index)?;
+                crate::input_selection::hash(&files, index, &policy)
             }
-
-            // Hash any literal files discovered via direct stat.
-            if !literal_to_hash.is_empty() {
-                self.extend_hashes_from_candidates(
-                    turbo_root,
-                    &full_pkg_path,
-                    &pkg_prefix,
-                    repo_index,
-                    literal_to_hash,
-                    &mut hashes,
-                )?;
+            None => {
+                let view =
+                    crate::source_view::GitPackageView::load(self, turbo_root, package_path)?;
+                let files = crate::input_selection::select(&spec, &view)?;
+                crate::input_selection::hash(&files, &view, &policy)
             }
-
-            // Only do the expensive glob walk for patterns that are actual globs.
-            if !glob_inclusions.is_empty() {
-                let files = globwalk::globwalk_with_settings(
-                    turbo_root,
-                    &glob_inclusions,
-                    &glob_exclusions,
-                    globwalk::WalkType::Files,
-                    globwalk::Settings::default().follow_links_within_base(),
-                )?;
-
-                let mut to_hash = Vec::new();
-                for entry in files {
-                    let git_relative = match self.root().anchor(&entry) {
-                        Ok(git_relative) => git_relative.to_unix(),
-                        Err(PathError::NotParent(..)) => {
-                            outside_root.push(entry);
-                            continue;
-                        }
-                        Err(err) => return Err(err.into()),
-                    };
-                    let pkg_relative =
-                        turbopath::RelativeUnixPath::strip_prefix(&git_relative, &pkg_prefix)
-                            .ok()
-                            .map(|s| s.to_owned());
-                    let already_known = pkg_relative
-                        .as_ref()
-                        .is_some_and(|rel| hashes.contains_key(rel));
-                    if !already_known {
-                        to_hash.push(git_relative);
-                    }
-                }
-
-                if !to_hash.is_empty() {
-                    self.extend_hashes_from_candidates(
-                        turbo_root,
-                        &full_pkg_path,
-                        &pkg_prefix,
-                        repo_index,
-                        to_hash,
-                        &mut hashes,
-                    )?;
-                }
-            }
-
-            self.hash_files_outside_root(turbo_root, &full_pkg_path, &outside_root, &mut hashes)?;
         }
-
-        // Apply excludes via in-memory matching — no filesystem walk needed since
-        // we already know all the paths from the combined index + includes.
-        // Hash keys are package-relative, so resolve them into the same
-        // repo-root-relative space as the exclusion globs before matching.
-        if let Some(exclude_matcher) = exclusion_matcher(excludes.iter().map(PackageInput::as_str))?
-        {
-            hashes.retain(|key, _| {
-                let Some(repo_path) =
-                    globwalk::resolve_package_path(package_unix_path, key.as_str())
-                else {
-                    return true;
-                };
-                !exclude_matcher.is_excluded(&*repo_path)
-            });
-        }
-
-        Ok(hashes)
     }
 }
 
@@ -902,6 +599,7 @@ impl GitRepo {
 mod tests {
     use std::{assert_matches, collections::HashMap, process::Command};
 
+    use globwalk::PackageInput;
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPathBuf};
 
     use super::*;

@@ -131,19 +131,59 @@ export function workspaceFeatures(packages, graph) {
   return features;
 }
 
+// These suites took about half the Windows CLI runtime. Keep the complement
+// on shard 1 so new tests run without changing this list.
+const WINDOWS_CLI_FILTERS = [
+  "cargo_workspace_test::",
+  "affected_test::",
+  "query_test::",
+  "go_workspace_test::",
+  "watch_test::",
+  "uv_workspace_test::",
+  "prune_test::"
+];
+
+function targetNames(names) {
+  return Array.isArray(names) && names.length && names.every(isTargetName)
+    ? [...new Set(names)].sort()
+    : undefined;
+}
+
 function cargoInvocations({
   crates,
   shard,
   total,
   binaries,
   libraries,
-  features
+  features,
+  platform
 }) {
   const runnable = crates.filter((name) => !TRACE_CRATE.test(name));
-  const assigned =
-    shard === undefined
-      ? [...runnable].sort()
-      : partitionCrates(runnable, shard, total);
+  // Keep the CLI builds off the crate runners: building a second Cargo
+  // dependency graph there added 79–96s before the CLI tests even started.
+  const splitCli =
+    platform === "win32" &&
+    shard !== undefined &&
+    total === 4 &&
+    runnable.includes("turbo") &&
+    libraries?.turbo === undefined &&
+    (targetNames(binaries?.turbo)?.includes("cli") ?? true);
+  let assigned;
+  if (splitCli) {
+    assigned =
+      shard <= 2
+        ? ["turbo"]
+        : partitionCrates(
+            runnable.filter((name) => name !== "turbo"),
+            shard - 2,
+            total - 2
+          );
+  } else {
+    assigned =
+      shard === undefined
+        ? [...runnable].sort()
+        : partitionCrates(runnable, shard, total);
+  }
   // Cargo applies --test to every package in an invocation. Keep full crates
   // separate so they still run unit tests, examples, and doctests.
   const full = [];
@@ -152,7 +192,7 @@ function cargoInvocations({
   const doc = [];
   for (const crate of assigned) {
     const args = ["-p", crate, ...(features?.get(crate) ?? [])];
-    const names = binaries?.[crate];
+    const names = splitCli && shard === 2 ? ["cli"] : binaries?.[crate];
     const library = libraries?.[crate];
     if (library !== undefined) {
       if (names !== undefined || typeof library?.doctests !== "boolean") {
@@ -163,13 +203,14 @@ function cargoInvocations({
       }
       continue;
     }
-    if (!Array.isArray(names) || !names.length || !names.every(isTargetName)) {
+    const targets = targetNames(names);
+    if (!targets) {
       full.push(...args);
       continue;
     }
     // A target name in one package may also exist in another. Do not
     // select the other package's binary by combining their filters.
-    for (const name of [...new Set(names)].sort()) args.push("--test", name);
+    for (const name of targets) args.push("--test", name);
     filtered.push(args);
   }
   // Cargo forbids combining --doc with --lib. Batch each kind separately.
@@ -189,6 +230,12 @@ function cargoInvocations({
         "--skip",
         "trace_task_definitions_test::"
       );
+      if (splitCli) {
+        for (const filter of WINDOWS_CLI_FILTERS) {
+          if (shard === 1) args.push("--skip");
+          args.push(filter);
+        }
+      }
     }
   }
   return invocations;
@@ -277,7 +324,13 @@ function main() {
     console.error(`::warning::Falling back to all crates (${error.message})`);
   }
 
-  const invocations = cargoInvocations({ ...selected, shard, total, features });
+  const invocations = cargoInvocations({
+    ...selected,
+    shard,
+    total,
+    features,
+    platform: process.platform
+  });
   const flags = invocations.flat();
   const count = new Set(flags.filter((_, i) => flags[i - 1] === "-p")).size;
   const tests = flags.filter((arg) => arg === "--test").length;

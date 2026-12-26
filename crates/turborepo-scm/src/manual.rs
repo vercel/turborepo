@@ -1,12 +1,9 @@
 use std::{collections::HashSet, io::ErrorKind, path::PathBuf, sync::Mutex};
 
-use globwalk::{PackageInput, PatternSet};
 use tracing::info;
-use turbopath::{
-    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
-};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
 
-use crate::{Error, GitCli, GitHashes, IgnoreSnapshot, OidHash, package_deps::InputSelection};
+use crate::{Error, GitHashes, OidHash, package_deps::InputSelection};
 
 /// Hash a set of files as git blob objects, applying CRLF→LF normalization
 /// when `.gitattributes` requires it.
@@ -237,182 +234,30 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         InputSelection::Exact => false,
     };
     let effective_attrs_root = git_root.unwrap_or(turbo_root);
-    if include_configs && inputs.is_empty() {
-        let spec = crate::input_selection::InputSpec::default_files(turbo_root, package_path);
-        let view = crate::source_view::DirectoryWalkView::new(turbo_root, git_root);
-        let policy = crate::input_selection::HashPolicy::with_attrs(
-            turbo_root,
-            effective_attrs_root,
-            cached_attrs,
-            None,
-        );
-        let files = crate::input_selection::select(&spec, &view)?;
-        return crate::input_selection::hash(&files, &view, &policy);
-    }
-    if !include_default_files {
-        let spec = if include_configs {
+    let spec = if include_configs && inputs.is_empty() {
+        crate::input_selection::InputSpec::default_files(turbo_root, package_path)
+    } else if !include_default_files {
+        if include_configs {
             crate::input_selection::InputSpec::inputs_only(turbo_root, package_path, inputs)?
         } else {
             crate::input_selection::InputSpec::exact(turbo_root, package_path, inputs)?
-        };
-        let view = crate::source_view::DirectoryWalkView::new(turbo_root, git_root);
-        let policy = crate::input_selection::HashPolicy::with_attrs(
-            turbo_root,
-            effective_attrs_root,
-            cached_attrs,
-            None,
-        );
-        let files = crate::input_selection::select(&spec, &view)?;
-        return crate::input_selection::hash(&files, &view, &policy);
-    }
-    let full_package_path = turbo_root.resolve(package_path);
-    let package_unix_path = package_path.to_unix();
-    let mut hashes = GitHashes::new();
-
-    let git_metadata_path = effective_attrs_root.join_component(".git");
-    let mut owned_attrs = None;
-    let attrs = crate::crlf::resolve_or_load(cached_attrs, effective_attrs_root, &mut owned_attrs);
-
-    let mut local_inclusions: Vec<String> = Vec::new();
-    let mut local_exclusions: Vec<String> = Vec::new();
-    let mut external_inclusions = Vec::new();
-    let mut external_exclusions = Vec::new();
-    for pattern in inputs {
-        let input = PackageInput::resolve(package_unix_path.as_str(), pattern.as_ref())?;
-        match (input.package_relative(), input.is_exclusion()) {
-            (Some(relative), true) => local_exclusions.push(relative.to_owned()),
-            (Some(relative), false) => local_inclusions.push(relative.to_owned()),
-            (None, true) => external_exclusions.push(input.into_glob()),
-            (None, false) => external_inclusions.push(input.into_glob()),
         }
-    }
-    for inclusion in &local_inclusions {
-        external_inclusions
-            .push(PackageInput::resolve(package_unix_path.as_str(), inclusion)?.into_glob());
-    }
-    for exclusion in &local_exclusions {
-        external_exclusions.push(
-            PackageInput::resolve(package_unix_path.as_str(), &format!("!{exclusion}"))?
-                .into_glob(),
-        );
-    }
-    // Config files join an explicit input walk. Default files already include
-    // them on the ignore-aware walk below.
-    if !external_inclusions.is_empty() {
-        for name in globwalk::PACKAGE_CONFIG_INPUTS {
-            external_inclusions
-                .push(PackageInput::resolve(package_unix_path.as_str(), name)?.into_glob());
-        }
-    }
-    if !external_inclusions.is_empty() {
-        let files = globwalk::globwalk_with_settings(
-            turbo_root,
-            &external_inclusions,
-            &external_exclusions,
-            globwalk::WalkType::Files,
-            globwalk::Settings::default().follow_links_within_base(),
-        )?;
-        for file_path in &files {
-            let relative_path =
-                AnchoredSystemPathBuf::relative_path_between(&full_package_path, file_path)
-                    .to_unix();
-            // Use attrs-root-relative path for .gitattributes pattern matching.
-            let attr_path =
-                AnchoredSystemPathBuf::relative_path_between(effective_attrs_root, file_path)
-                    .to_unix();
-            if let Some(hash) =
-                hash_discovered_file(turbo_root, file_path, attr_path.as_str(), attrs)?
-            {
-                hashes.insert(relative_path, hash);
-            }
-        }
-    }
-
-    let exclude_matcher = if local_exclusions.is_empty() {
-        None
     } else {
-        Some(PatternSet::new(&[] as &[String], &local_exclusions).matcher()?)
-    };
-
-    // Exclusions apply to the union of default files and explicit inputs, the
-    // way the git hasher filters that union in memory: the glob walk never
-    // drops a literal include that an exclusion matches.
-    if let Some(exclude_matcher) = exclude_matcher.as_ref() {
-        hashes.retain(|key, _| !exclude_matcher.is_excluded(key));
-    }
-
-    // Default files are the package's files that `.gitignore` doesn't hide, so
-    // this walk honors ignore files even when the task has inputs of its own:
-    // an exclusion is still an input. Files an explicit inclusion pulled out
-    // of an ignored path are already in `hashes` from the glob walk above.
-    let git = GitCli::new(git_root.unwrap_or(turbo_root).as_std_path()).ok();
-    let ignore_snapshot = IgnoreSnapshot::load_for_walk(
-        git.as_ref(),
-        turbo_root.as_std_path(),
-        full_package_path.as_std_path(),
-    );
-    let walker = ignore_snapshot
-        .walk(&full_package_path)
-        .follow_links(true)
-        .sort_by_file_name()
-        .filter_entry(bounded_entry_filter(
-            &full_package_path,
+        crate::input_selection::InputSpec::inputs_and_default_files(
             turbo_root,
-            Some(git_metadata_path),
-        ))
-        .build();
-
-    for dirent in walker {
-        let dirent = match dirent {
-            Err(error) if is_link_cycle(&error) => continue,
-            Err(error) if is_missing_entry(&error) => {
-                info!(error = %error, "skipping missing hash candidate");
-                continue;
-            }
-            dirent => dirent?,
-        };
-        let metadata = match dirent.metadata() {
-            Ok(metadata) => metadata,
-            Err(error)
-                if error
-                    .io_error()
-                    .is_some_and(|error| error.kind() == ErrorKind::NotFound) =>
-            {
-                info!(path = %dirent.path().display(), "discovered hash candidate disappeared");
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        // Skip anything that isn't a regular file (directories, symlinks,
-        // sockets, FIFOs, device nodes). This must be here rather than as a
-        // walker filter because the root directory is always yielded.
-        if !metadata.is_file() {
-            continue;
-        }
-
-        let path = AbsoluteSystemPath::from_std_path(dirent.path())?;
-        let relative_path = full_package_path.anchor(path)?;
-        let relative_path = relative_path.to_unix();
-
-        // if we have excludes, and this path matches one of them, skip it
-        if let Some(exclude_matcher) = exclude_matcher.as_ref()
-            && exclude_matcher.is_excluded(&relative_path)
-        {
-            continue;
-        }
-
-        // Files the glob walk already hashed need no second read.
-        if hashes.contains_key(&relative_path) {
-            continue;
-        }
-
-        let attr_path = effective_attrs_root.anchor(path)?.to_unix();
-        if let Some(hash) = hash_discovered_file(turbo_root, path, attr_path.as_str(), attrs)? {
-            hashes.insert(relative_path, hash);
-        }
-    }
-
-    Ok(hashes)
+            package_path,
+            inputs,
+        )?
+    };
+    let view = crate::source_view::DirectoryWalkView::new(turbo_root, git_root);
+    let policy = crate::input_selection::HashPolicy::with_attrs(
+        turbo_root,
+        effective_attrs_root,
+        cached_attrs,
+        None,
+    );
+    let files = crate::input_selection::select(&spec, &view)?;
+    crate::input_selection::hash(&files, &view, &policy)
 }
 
 #[cfg(test)]

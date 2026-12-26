@@ -54,6 +54,8 @@ pub struct TaskPlan {
     pub(crate) hash_inputs: Arc<tokio::sync::OnceCell<RunHashInputs>>,
     pub(crate) start_at: DateTime<Local>,
     pub(crate) observability_enabled: bool,
+    /// Whether [crate::Run::report] keeps the finished run's typed report.
+    pub(crate) report_requested: bool,
     /// Kept alive for commands that keep a cache handle only for task access.
     #[allow(dead_code)]
     pub(crate) held_cache: Option<AsyncCache>,
@@ -258,7 +260,8 @@ impl TaskPlan {
                             let _span = tracing::info_span!("calculate_file_hashes_task").entered();
                             let needs_expanded = self.opts.run_opts.dry_run.is_some()
                                 || self.opts.run_opts.summarize
-                                || self.observability_enabled;
+                                || self.observability_enabled
+                                || self.report_requested;
                             file_hash_result = Some(PackageInputsHashes::calculate_file_hashes(
                                 self.scm(),
                                 self.engine.tasks(),
