@@ -105,7 +105,10 @@ mod tests {
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_turbo_json::RootConfig;
 
-    use crate::{Args, Env, cli::resolve_configuration_from_args_and_root};
+    use crate::{
+        Env,
+        cli::{Args, resolve_configuration_from_args_and_root},
+    };
 
     #[test]
     fn config_command_resolution_reuses_root_config_and_honors_custom_path_precedence() {

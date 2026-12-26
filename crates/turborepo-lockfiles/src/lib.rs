@@ -32,8 +32,8 @@ use std::{
     sync::Arc,
 };
 
-pub use berry::{Error as BerryError, *};
-pub use bun::{BunLockfile, bun_global_change};
+pub use berry::*;
+pub use bun::BunLockfile;
 pub use cargo::{
     CargoExternalClosures, Error as CargoLockError, PrunedCargoLock,
     cargo_external_closure_indices, cargo_external_closures, cargo_prune_lock,
@@ -46,7 +46,7 @@ pub use diff::{
 pub use error::Error;
 pub use js::{JsLockfileKind, detect_js, parse_js, parse_js_named};
 pub use npm::*;
-pub use pnpm::{PnpmLockfile, pnpm_global_change, pnpm_subgraph};
+pub use pnpm::PnpmLockfile;
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::Serialize;
@@ -56,7 +56,7 @@ pub use uv::{
     uv_package_keys, uv_prune_lock,
 };
 pub use vlt::VltLockfile;
-pub use yarn1::{Yarn1Lockfile, yarn_subgraph};
+pub use yarn1::Yarn1Lockfile;
 
 // The closure walk visits every edge of every workspace's dependency closure,
 // so these caches are probed millions of times on large repos. They use
@@ -137,7 +137,7 @@ pub enum PackageSource {
     Patch,
 }
 
-pub fn package_source_from_identifier(identifier: &str) -> PackageSource {
+pub(crate) fn package_source_from_identifier(identifier: &str) -> PackageSource {
     if identifier.starts_with("patch:") || identifier.contains("patch_hash=") {
         PackageSource::Patch
     } else if identifier.contains("@workspace:") || identifier.starts_with("workspace:") {
@@ -292,8 +292,7 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
     /// Usually of the form `package@version`, but version might include
     /// additional information to convey difference from other packages in
     /// the lockfile e.g. differing peer dependencies.
-    #[allow(unused)]
-    fn human_name(&self, package: &Package) -> Option<String> {
+    fn human_name(&self, _package: &Package) -> Option<String> {
         None
     }
 
@@ -320,7 +319,7 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
 
     /// A resolver for transitive dependency edges whose resolution can be
     /// proven identical across workspaces, enabling the shared closure DP
-    /// in [`all_transitive_closures`]. `None` (the default) means the
+    /// in `all_transitive_closures`. `None` (the default) means the
     /// format cannot make that promise and closures use the per-workspace
     /// walk.
     fn transitive_edge_resolver(&self) -> Option<Box<dyn TransitiveEdgeResolver + '_>> {
@@ -355,7 +354,7 @@ pub trait TransitiveEdgeResolver: Sync {
 
 /// Takes a lockfile, and a map of workspace directory paths -> (package name,
 /// version) and calculates the transitive closures for all of them
-pub fn all_transitive_closures<L: Lockfile + ?Sized>(
+pub(crate) fn all_transitive_closures<L: Lockfile + ?Sized>(
     lockfile: &L,
     workspaces: HashMap<String, BTreeMap<String, String>>,
     ignore_missing_packages: bool,
@@ -373,7 +372,7 @@ pub fn all_transitive_closures<L: Lockfile + ?Sized>(
 /// `Arc`.
 pub type SortedClosures = HashMap<String, Vec<Arc<Package>>>;
 
-/// Like [`all_transitive_closures`], but each closure is a `Vec` sorted by
+/// Like `all_transitive_closures`, but each closure is a `Vec` sorted by
 /// `Package`'s `(key, version)` ordering with members shared via `Arc`.
 /// The sorted form lets consumers hash or diff closures without re-sorting,
 /// and the `Arc` sharing avoids cloning two `String`s per closure member per
@@ -403,7 +402,7 @@ pub struct IndexedClosures {
 
 impl IndexedClosures {
     /// Materialize each closure as shared `Arc<Package>` members.
-    pub fn into_sorted(self) -> SortedClosures {
+    pub(crate) fn into_sorted(self) -> SortedClosures {
         let Self { packages, closures } = self;
         closures
             .into_iter()

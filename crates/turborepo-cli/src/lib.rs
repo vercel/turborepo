@@ -44,7 +44,8 @@ pub mod test_support {
         color: bool,
         env: &crate::Env,
     ) -> Result<turborepo_run::RunBuilderInput, String> {
-        let args = crate::Args::parse_args(args.to_vec()).map_err(|error| error.to_string())?;
+        let args =
+            crate::cli::Args::parse_args(args.to_vec()).map_err(|error| error.to_string())?;
         let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(repo_root)
             .map_err(|error| error.to_string())?;
         let ctx = crate::commands::RunCtx::new(
@@ -62,7 +63,7 @@ pub mod test_support {
 
 pub use turborepo_query_api::QueryServer;
 
-pub use crate::{cli::Args, env::Env, invocation::Invocation, panic_handler::panic_handler};
+pub use crate::{env::Env, invocation::Invocation, panic_handler::panic_handler};
 
 #[cfg(feature = "heap-dhat")]
 pub fn finish_heap_profile() {
@@ -99,7 +100,7 @@ pub fn main(
         [flag, rest @ ..] if flag == "--skip-infer" => rest,
         _ => words,
     };
-    if let Some(answer) = Args::completion_request(completion_words) {
+    if let Some(answer) = crate::cli::Args::completion_request(completion_words) {
         return Ok(i32::from(
             turborepo_stdio::deliver(answer.as_bytes()).is_err(),
         ));

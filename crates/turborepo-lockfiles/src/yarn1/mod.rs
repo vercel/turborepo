@@ -218,12 +218,6 @@ impl crate::TransitiveEdgeResolver for Yarn1EdgeResolver<'_> {
     }
 }
 
-pub fn yarn_subgraph(contents: &[u8], packages: &[String]) -> Result<Vec<u8>, crate::Error> {
-    let lockfile = Yarn1Lockfile::from_bytes(contents)?;
-    let pruned_lockfile = lockfile.subgraph(&[], packages)?;
-    pruned_lockfile.encode()
-}
-
 impl Entry {
     fn dependency_entries(&self) -> impl Iterator<Item = (String, String)> + '_ {
         self.dependencies

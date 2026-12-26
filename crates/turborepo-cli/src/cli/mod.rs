@@ -47,9 +47,9 @@ pub(crate) use args::ParseError;
 #[allow(unused_imports)]
 pub use args::{
     AffectedArgs, Args, BoundariesIgnore, Command, DaemonCommand, ExecutionArgs, GenerateCommand,
-    GenerateWorkspaceArgs, GeneratorCustomArgs, GraphOutput, HookShell, LsArgs, NonEmptyPath,
-    OutputFormat, PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand,
-    TraceAffectedArgs, TraceCommand, TraceWhyArgs, Verbosity,
+    GenerateWorkspaceArgs, GeneratorCustomArgs, GraphOutput, HookShell, NonEmptyPath, OutputFormat,
+    PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand, TraceAffectedArgs,
+    TraceCommand, TraceWhyArgs, Verbosity,
 };
 pub(crate) use command::{CliCommand, dispatch};
 pub(crate) use configuration::resolve_configuration_from_args_and_root;
@@ -554,7 +554,7 @@ async fn run_main(
     mut cli_args: Args,
     repo_state: Option<RepoState>,
     handoff: &Handoff,
-    #[allow(unused_variables)] logger: &TurboSubscriber,
+    logger: &TurboSubscriber,
     color_config: ColorConfig,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
     env: &Env,
