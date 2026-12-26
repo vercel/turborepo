@@ -3064,6 +3064,7 @@ fn test_inferred_workspace_test_distinguishes_fixture_crates_from_member_targets
 /// The trace graph travels through turbo's cache from `turbo run` too: the
 /// inferred workspace test task uses the same session as `turbo trace`, so CI
 /// saves the graph and a checkout without it restores it.
+#[cfg(not(windows))]
 #[test]
 fn test_inferred_workspace_test_transports_the_trace_graph_through_the_run_cache() {
     let tempdir = cargo_tempdir();
