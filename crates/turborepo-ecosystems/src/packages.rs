@@ -20,21 +20,12 @@ pub(crate) const RUST_MANIFESTS: &[PackageManifest] = &[PackageManifest::new(
 )];
 
 pub(crate) const PYTHON_MANIFESTS: &[PackageManifest] = &[
-    PackageManifest::new(
-        turborepo_repository::uv::PYPROJECT_TOML,
-        0,
-        "pypi",
-        python_project_name,
-    ),
+    PackageManifest::new(turborepo_uv::PYPROJECT_TOML, 0, "pypi", python_project_name),
     PackageManifest::new("setup.py", 1, "pypi", python_setup_name),
 ];
 
-pub(crate) const GO_MANIFESTS: &[PackageManifest] = &[PackageManifest::new(
-    turborepo_repository::go::GO_MOD,
-    0,
-    "go",
-    go_name,
-)];
+pub(crate) const GO_MANIFESTS: &[PackageManifest] =
+    &[PackageManifest::new(turborepo_go::GO_MOD, 0, "go", go_name)];
 
 fn dir_name(dir: &str) -> String {
     if dir.is_empty() {
@@ -49,17 +40,16 @@ fn cargo_name(contents: &str, _dir: &str) -> Option<String> {
 }
 
 fn python_project_name(contents: &str, dir: &str) -> Option<String> {
-    let name =
-        turborepo_repository::uv::manifest_project_name(contents).unwrap_or_else(|| dir_name(dir));
-    Some(turborepo_repository::uv::normalize_name(name.trim()))
+    let name = turborepo_uv::manifest_project_name(contents).unwrap_or_else(|| dir_name(dir));
+    Some(turborepo_uv::normalize_name(name.trim()))
 }
 
 fn python_setup_name(_contents: &str, dir: &str) -> Option<String> {
-    Some(turborepo_repository::uv::normalize_name(&dir_name(dir)))
+    Some(turborepo_uv::normalize_name(&dir_name(dir)))
 }
 
 fn go_name(contents: &str, dir: &str) -> Option<String> {
-    Some(turborepo_repository::go::manifest_module_path(contents).unwrap_or_else(|| dir_name(dir)))
+    Some(turborepo_go::manifest_module_path(contents).unwrap_or_else(|| dir_name(dir)))
 }
 
 /// Whether `file_name` is a package manifest in any built-in ecosystem.
