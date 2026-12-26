@@ -1,14 +1,18 @@
 use std::{future::Future, sync::Arc};
 
-use tracing::Instrument;
+use tracing::{Instrument, error, warn};
 use turborepo_api_client::SharedHttpClient;
 use turborepo_query_api::QueryServer;
 use turborepo_run::{self as run, RunFrontend, builder::RunBuilder};
-use turborepo_signals::{SignalHandler, listeners::get_signal};
+use turborepo_shim::Handoff;
+use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
-use turborepo_tracing::TurboSubscriber;
+use turborepo_tracing::{TurboSubscriber, inject_trace_metadata};
 
-use crate::commands::{RunCtx, managed};
+use crate::{
+    cli::{Args, CliCommand, ExecutionArgs, RunArgs, error, picker},
+    commands::{RunCtx, managed},
+};
 
 #[derive(Debug, PartialEq, Eq)]
 enum RunOutcome<T> {
@@ -41,6 +45,128 @@ where
                 .await;
             RunOutcome::Completed(result)
         }
+    }
+}
+
+/// Runs the requested tasks across packages.
+pub(crate) struct Run<'a> {
+    pub run_args: RunArgs,
+    pub execution_args: ExecutionArgs,
+    pub args: &'a Args,
+    pub http_client: SharedHttpClient,
+    pub query_server: Option<Arc<dyn QueryServer>>,
+    pub logger: &'a TurboSubscriber,
+    pub handoff: &'a Handoff,
+}
+
+impl CliCommand for Run<'_> {
+    type Context = RunCtx;
+    const NAME: &'static str = "run";
+
+    async fn run(
+        self,
+        mut base: RunCtx,
+        event: CommandEventBuilder,
+    ) -> Result<i32, crate::cli::Error> {
+        event.track_ui_mode(base.ui_mode());
+
+        if self.execution_args.tasks.is_empty() {
+            if !picker::interactive(&base.env) {
+                let tasks = error::potential_tasks(&base, event.clone()).await?;
+                error::print_potential_tasks(tasks, base.color_config);
+                finalize_chrome_profile(self.logger, base.version());
+                return Ok(1);
+            }
+            let signal = get_signal()?;
+            let handler = SignalHandler::new(signal);
+            let discovered = error::discover_picker_tasks(&base, event.clone()).await;
+            let discovered = match discovered {
+                Ok(discovered) => discovered,
+                Err(err) => {
+                    handler.close().await;
+                    return Err(err);
+                }
+            };
+            if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                handler.done().await;
+                finalize_chrome_profile(self.logger, base.version());
+                return Ok(0);
+            }
+            if discovered.tasks.is_empty() {
+                handler.close().await;
+                error::print_potential_tasks(discovered.potential_tasks, base.color_config);
+                finalize_chrome_profile(self.logger, base.version());
+                return Ok(1);
+            }
+            let mut picker_opts = base.opts.clone();
+            picker_opts.run_opts.single_package = discovered.single_package;
+            let picked = picker::pick(
+                discovered.tasks,
+                discovered.root_tasks,
+                picker_opts,
+                base.color_config,
+                &handler,
+            )
+            .await
+            .map_err(crate::cli::Error::Picker);
+            handler.close().await;
+            if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                finalize_chrome_profile(self.logger, base.version());
+                return Ok(0);
+            }
+            let Some(selected) = picked? else {
+                finalize_chrome_profile(self.logger, base.version());
+                return Ok(0);
+            };
+            base.opts.run_opts.tasks = selected;
+        }
+
+        self.run_args.track(&event);
+        self.args.track_run_config_flags(&event);
+        self.args.track_execution_config_flags(&event);
+        let verbosity: u8 = self.args.verbosity.into();
+        let version = base.version();
+        let exit_code = run(
+            base,
+            event,
+            self.http_client,
+            self.query_server.clone(),
+            self.logger,
+            verbosity,
+            self.handoff.global_warning().map(str::to_owned),
+        )
+        .await
+        .inspect(|code| {
+            if *code != 0 {
+                error!("run failed: command  exited ({code})");
+            }
+        })?;
+
+        // Chrome tracing is enabled early in shim::run(). Here we just
+        // flush and generate the markdown summary.
+        finalize_chrome_profile(self.logger, version);
+
+        Ok(exit_code)
+    }
+}
+
+fn finalize_chrome_profile(logger: &TurboSubscriber, version: &str) {
+    let Some(file_path) = logger.chrome_tracing_file() else {
+        return;
+    };
+
+    let _ = logger.flush_chrome_tracing();
+
+    if let Err(e) = inject_trace_metadata(std::path::Path::new(&file_path), version) {
+        warn!("Failed to inject trace metadata: {e}");
+    }
+
+    let md_path = format!("{file_path}.md");
+    if let Err(e) = turborepo_profile_md::trace_to_markdown(
+        std::path::Path::new(&file_path),
+        std::path::Path::new(&md_path),
+    ) {
+        warn!("Failed to generate profile markdown: {e}");
     }
 }
 

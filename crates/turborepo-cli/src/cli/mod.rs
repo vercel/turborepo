@@ -2,21 +2,20 @@ use std::{collections::HashMap, env, ffi::OsString, mem, sync::Arc};
 
 use camino::Utf8Path;
 pub use error::Error;
-use tracing::{debug, error, log::warn};
+use tracing::{debug, log::warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::SharedHttpClient;
 use turborepo_build_info::TurboState;
 use turborepo_config::{ConfigurationFileInputs, ResolvedConfig};
 use turborepo_repository::inference::{RepoMode, RepoState};
 use turborepo_shim::Handoff;
-use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
 use turborepo_style::{ColorConfig, GREY};
 use turborepo_telemetry::{
     TelemetryHandle,
     events::{EventBuilder, command::CommandEventBuilder, generic::GenericEventBuilder},
     init_telemetry,
 };
-use turborepo_tracing::{TurboSubscriber, inject_trace_metadata};
+use turborepo_tracing::TurboSubscriber;
 use turborepo_turbo_json::RootConfig;
 use turborepo_watch::WatchClient;
 
@@ -36,10 +35,10 @@ mod agent_guidance;
 mod args;
 mod command;
 mod configuration;
-mod error;
+pub(crate) mod error;
 pub(crate) mod flag_names;
 mod observability;
-mod picker;
+pub(crate) mod picker;
 #[cfg(test)]
 mod test;
 
@@ -898,91 +897,23 @@ async fn dispatch_command(
             run_args,
             execution_args,
         } => {
-            let event = CommandEventBuilder::new("run").with_parent(root_telemetry);
-            event.track_call();
-
-            let mut base = {
-                let _span = tracing::info_span!("run_ctx_new").entered();
-                run_ctx(cli_args, repo_root, version, color_config, env, resolved)?
-            };
-            event.track_ui_mode(base.ui_mode());
-
-            if execution_args.tasks.is_empty() {
-                if !picker::interactive(env) {
-                    let tasks = error::potential_tasks(&base, event.clone()).await?;
-                    print_potential_tasks(tasks, color_config);
-                    finalize_chrome_profile(logger, version);
-                    return Ok(1);
-                }
-                let signal = get_signal()?;
-                let handler = SignalHandler::new(signal);
-                let discovered = error::discover_picker_tasks(&base, event.clone()).await;
-                let discovered = match discovered {
-                    Ok(discovered) => discovered,
-                    Err(err) => {
-                        handler.close().await;
-                        return Err(err);
-                    }
-                };
-                if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
-                    handler.done().await;
-                    finalize_chrome_profile(logger, version);
-                    return Ok(0);
-                }
-                if discovered.tasks.is_empty() {
-                    handler.close().await;
-                    print_potential_tasks(discovered.potential_tasks, color_config);
-                    finalize_chrome_profile(logger, version);
-                    return Ok(1);
-                }
-                let mut picker_opts = base.opts.clone();
-                picker_opts.run_opts.single_package = discovered.single_package;
-                let picked = picker::pick(
-                    discovered.tasks,
-                    discovered.root_tasks,
-                    picker_opts,
-                    color_config,
-                    &handler,
-                )
-                .await
-                .map_err(error::Error::Picker);
-                handler.close().await;
-                if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
-                    finalize_chrome_profile(logger, version);
-                    return Ok(0);
-                }
-                let Some(selected) = picked? else {
-                    finalize_chrome_profile(logger, version);
-                    return Ok(0);
-                };
-                base.opts.run_opts.tasks = selected;
-            }
-
-            run_args.track(&event);
-            cli_args.track_run_config_flags(&event);
-            cli_args.track_execution_config_flags(&event);
-            let verbosity: u8 = cli_args.verbosity.into();
-            let exit_code = run::run(
-                base,
-                event,
-                http_client,
-                query_server.clone(),
-                logger,
-                verbosity,
-                handoff.global_warning().map(str::to_owned),
+            dispatch(
+                run::Run {
+                    run_args: run_args.clone(),
+                    execution_args: execution_args.clone(),
+                    args: cli_args,
+                    http_client,
+                    query_server: query_server.clone(),
+                    logger,
+                    handoff,
+                },
+                root_telemetry,
+                || {
+                    let _span = tracing::info_span!("run_ctx_new").entered();
+                    run_ctx(cli_args, repo_root, version, color_config, env, resolved)
+                },
             )
             .await
-            .inspect(|code| {
-                if *code != 0 {
-                    error!("run failed: command  exited ({code})");
-                }
-            })?;
-
-            // Chrome tracing is enabled early in shim::run(). Here we just
-            // flush and generate the markdown summary.
-            finalize_chrome_profile(logger, version);
-
-            Ok(exit_code)
         }
         Command::Query {
             subcommand,
@@ -1106,25 +1037,5 @@ async fn dispatch_command(
             turborepo_stdio::stdout!("{}", Args::completion_script((*shell).into()));
             Ok(0)
         }
-    }
-}
-
-fn finalize_chrome_profile(logger: &TurboSubscriber, version: &str) {
-    let Some(file_path) = logger.chrome_tracing_file() else {
-        return;
-    };
-
-    let _ = logger.flush_chrome_tracing();
-
-    if let Err(e) = inject_trace_metadata(std::path::Path::new(&file_path), version) {
-        warn!("Failed to inject trace metadata: {e}");
-    }
-
-    let md_path = format!("{file_path}.md");
-    if let Err(e) = turborepo_profile_md::trace_to_markdown(
-        std::path::Path::new(&file_path),
-        std::path::Path::new(&md_path),
-    ) {
-        warn!("Failed to generate profile markdown: {e}");
     }
 }

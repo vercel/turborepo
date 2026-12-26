@@ -11,7 +11,7 @@ use turborepo_style::ColorConfig;
 
 use crate::env::Env;
 
-pub(super) fn interactive(env: &Env) -> bool {
+pub(crate) fn interactive(env: &Env) -> bool {
     io::stdin().is_terminal()
         && turborepo_stdio::stdout().is_terminal()
         && turborepo_stdio::stderr().is_terminal()
@@ -211,7 +211,7 @@ impl<'a> Results<'a> {
     }
 }
 
-pub(super) async fn pick(
+pub(crate) async fn pick(
     tasks: BTreeMap<String, Vec<String>>,
     root_tasks: BTreeSet<String>,
     opts: Opts,
