@@ -2,10 +2,14 @@ use camino::Utf8Path;
 use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
+use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_turbo_json::RootConfig;
 use turborepo_types::{EnvMode, UIMode};
 
-use crate::{cli, config::ResolvedConfig};
+use crate::{
+    cli::{self, CliCommand},
+    config::ResolvedConfig,
+};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,7 +36,50 @@ struct ConfigOutput<'a> {
     concurrency: Option<&'a str>,
 }
 
-pub async fn run(
+/// Prints the resolved configuration for the current repository.
+pub(crate) struct Config;
+
+/// The repository and configuration resolved once for the invocation.
+pub(crate) struct ConfigContext {
+    repo_root: AbsoluteSystemPathBuf,
+    config: ResolvedConfig,
+    root_config: Option<RootConfig>,
+}
+
+impl ConfigContext {
+    pub(crate) fn new(
+        repo_root: AbsoluteSystemPathBuf,
+        config: ResolvedConfig,
+        root_config: Option<RootConfig>,
+    ) -> Self {
+        Self {
+            repo_root,
+            config,
+            root_config,
+        }
+    }
+}
+
+impl CliCommand for Config {
+    type Context = ConfigContext;
+    const NAME: &'static str = "config";
+
+    async fn run(
+        self,
+        context: ConfigContext,
+        _event: CommandEventBuilder,
+    ) -> Result<i32, cli::Error> {
+        run(
+            context.repo_root,
+            &context.config,
+            context.root_config.as_ref(),
+        )
+        .await?;
+        Ok(0)
+    }
+}
+
+async fn run(
     repo_root: AbsoluteSystemPathBuf,
     config: &ResolvedConfig,
     root_config: Option<&RootConfig>,

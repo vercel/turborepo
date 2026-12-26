@@ -38,7 +38,9 @@ fn test_config_defaults() {
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
     let output = run_turbo(tempdir.path(), &["config"]);
-    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
 
     let cfg = config_json(&output);
     assert_eq!(cfg["apiUrl"], "https://vercel.com/api");
@@ -51,6 +53,38 @@ fn test_config_defaults() {
     assert!(cfg["daemon"].is_null());
     assert!(cfg["concurrency"].is_null());
     assert_eq!(cfg["packageManager"], "npm");
+}
+
+#[test]
+fn config_reports_malformed_root_config() {
+    let tempdir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tempdir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tempdir.path().join("package-lock.json"),
+        r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(tempdir.path().join("turbo.json"), "{").unwrap();
+
+    let output = run_turbo(tempdir.path(), &["config"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+
+    assert!(
+        stderr.contains("Unable to read repository configuration"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("invalid JSON"), "{stderr}");
 }
 
 #[test]
