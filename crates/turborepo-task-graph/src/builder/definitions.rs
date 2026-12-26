@@ -220,6 +220,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // toolchain's execution for the task, and task-local contract facts.
         // Skip the memo for either package selector and for toolchains
         // deriving per-package hash wiring (e.g. Cargo crate closures).
+        let keep_command = self
+            .unexpanded_tasks
+            .is_some_and(|tasks| tasks.contains(task_id.as_inner()));
         let memo_key = {
             let package_scoped = turbo_json_chain
                 .iter()
@@ -234,7 +237,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     NativeTaskContract::derives_io,
                 )
             });
-            (!package_scoped && memoizable_contract).then(|| TaskDefMemoKey {
+            (!keep_command && !package_scoped && memoizable_contract).then(|| TaskDefMemoKey {
                 chain: turbo_json_chain
                     .iter()
                     .map(|turbo_json| *turbo_json as *const TurboJson as usize)
@@ -303,6 +306,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let task_args = TaskArgs::new(&self.pass_through_args, &self.requested_tasks);
         let pass_through = task_args.args_for_task(task_id.as_inner());
         let can_expand = !self.tasks_only
+            && !keep_command
             && pass_through.is_none()
             && processed_task_definition == TaskConfig::default();
         let had_explicit_cache = processed_task_definition.cache.is_some();

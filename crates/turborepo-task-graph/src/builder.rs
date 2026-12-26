@@ -66,6 +66,7 @@ pub struct EngineBuilder<'a, L: TurboJsonLoader> {
     /// so topological `^task` dependencies in dependency packages stay
     /// runnable, matching the repository-wide engine's allowed set.
     allowed_workspaces: Option<Vec<PackageName>>,
+    unexpanded_tasks: Option<&'a HashSet<TaskId<'static>>>,
     tasks_only: bool,
     add_all_tasks: bool,
     ignore_package_dependencies: bool,
@@ -101,6 +102,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             root_enabled_tasks: HashSet::new(),
             entrypoint_exclusions: HashSet::new(),
             allowed_workspaces: None,
+            unexpanded_tasks: None,
             tasks_only: false,
             add_all_tasks: false,
             ignore_package_dependencies: false,
@@ -140,6 +142,13 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         self.pass_through_args = pass_through_args;
         self.requested_tasks = requested_tasks;
         self.environments = environments;
+        self
+    }
+
+    /// Commands narrowed by the caller should run in place of their full
+    /// expansion.
+    pub fn with_unexpanded_tasks(mut self, tasks: &'a HashSet<TaskId<'static>>) -> Self {
+        self.unexpanded_tasks = Some(tasks);
         self
     }
 

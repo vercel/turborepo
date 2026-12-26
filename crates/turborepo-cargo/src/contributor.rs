@@ -442,8 +442,11 @@ impl RepositoryContributor for CargoContributor {
                     deliverables: Vec::new(),
                     manifest_alters_output_layout: false,
                 };
-                let workspace_native_tasks =
-                    native_tasks_for_package(&workspace_package_details, &workspace_name);
+                let workspace_native_tasks = package_tasks_with_tests(
+                    &workspace_package_details,
+                    &workspace_name,
+                    workspace.test_targets,
+                );
                 let mut task_contract = CargoTaskContract::new(
                     self.repo_root.clone(),
                     workspace_package_details.clone(),
