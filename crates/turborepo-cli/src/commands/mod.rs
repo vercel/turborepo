@@ -254,6 +254,7 @@ impl RunCtx {
             version: self.version(),
             managed_environment: None,
             root_config: self.root_config().cloned(),
+            credential_provider: Some(std::sync::Arc::new(turborepo_auth::AuthCredentialProvider)),
         }
     }
 
@@ -363,6 +364,7 @@ mod tests {
             clean.opts.run_opts.output.log_order,
             ResolvedLogOrder::Stream
         );
+        assert!(clean.run_builder_input().credential_provider.is_some());
     }
 
     #[test]

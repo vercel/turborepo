@@ -1276,7 +1276,7 @@ mod tests {
             cache_max_size: None,
         };
         let async_cache =
-            turborepo_cache::AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
+            turborepo_cache::AsyncCache::new(&cache_opts, repo_root, None, None).unwrap();
         let scm_state = turborepo_scm::LazyGitState::new();
         scm_state.resolve(None);
         let run_cache = Arc::new(turborepo_run_cache::RunCache::new(
