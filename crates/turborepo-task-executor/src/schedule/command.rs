@@ -1,6 +1,7 @@
 use super::Error;
 
-// The command factory the visitor builds, reporting failures as visitor errors.
+// The command factory the scheduler builds, reporting failures as scheduler
+// errors.
 pub(crate) type CommandFactory<'a> = crate::command::CommandFactory<'a, Error>;
 
 pub(crate) use crate::command::{MicroFrontendProxyProvider, ToolchainCommandProvider};

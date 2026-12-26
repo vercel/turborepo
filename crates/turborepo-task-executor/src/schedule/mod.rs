@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     error::Error as StdError,
     fmt,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use convert_case::{Case, Casing};
@@ -19,10 +19,11 @@ use itertools::Itertools;
 use miette::{Diagnostic, NamedSource, SourceSpan};
 pub use recursive_invocation::command_invokes_turbo;
 pub use runner::TaskRunner;
-use tokio::{sync::mpsc, task::JoinError};
-use tracing::Instrument;
+use tokio::{sync::Semaphore, task::JoinError};
+use tracing::{Instrument, debug};
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
+use turborepo_graph_utils::Walker;
 use turborepo_log::{
     RunEventSender,
     grouping::{GroupingLayer, GroupingMode},
@@ -38,7 +39,7 @@ use turborepo_run_summary::{
 };
 use turborepo_scm::OidHash;
 use turborepo_spanned::TURBO_SITE;
-use turborepo_task_graph::{ExecuteError, ExecutionOptions, TaskError};
+use turborepo_task_graph::{TaskError, TaskNode};
 use turborepo_task_hash::{
     DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig, HashPlan,
     PackageInputsHashes, PrecomputedTask, TaskHashTracker, TaskHasher,
@@ -47,7 +48,7 @@ use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_types::{
     EnvMode, HashTrackerCacheHitMetadata, HashTrackerDetailedMap, HashTrackerInfo,
-    ResolvedLogOrder, ResolvedLogPrefix,
+    ResolvedLogOrder, ResolvedLogPrefix, StopExecution,
 };
 
 use crate::{
@@ -55,10 +56,42 @@ use crate::{
     TaskHook, TaskOutcome,
 };
 
-type TaskJoinHandle = tokio::task::JoinHandle<Result<TaskOutcome, TaskInternalError>>;
+pub(crate) type TaskJoinHandle = tokio::task::JoinHandle<Result<TaskOutcome, TaskInternalError>>;
+
+type TaskSignalCallback = Box<dyn FnOnce(Result<(), StopExecution>) + Send>;
+
+/// The scheduler's completion signal for one dispatched task.
+///
+/// The executor reports its stop result before it records summary facts or
+/// saves to the cache, so the graph can release dependents at that point.
+/// Dropping the signal without a report treats the task as successful, as a
+/// dropped task callback did.
+pub(crate) struct TaskSignal {
+    on_finish: Option<TaskSignalCallback>,
+}
+
+impl TaskSignal {
+    pub(crate) fn new(on_finish: impl FnOnce(Result<(), StopExecution>) + Send + 'static) -> Self {
+        Self {
+            on_finish: Some(Box::new(on_finish)),
+        }
+    }
+
+    pub(crate) fn finish(&mut self, result: Result<(), StopExecution>) {
+        if let Some(on_finish) = self.on_finish.take() {
+            on_finish(result);
+        }
+    }
+}
+
+impl Drop for TaskSignal {
+    fn drop(&mut self) {
+        self.finish(Ok(()));
+    }
+}
 
 // This holds the whole world
-pub struct Visitor<'a> {
+pub struct Scheduler<'a> {
     global_env_mode: EnvMode,
     grouping_layer: Arc<GroupingLayer>,
     manager: ProcessManager,
@@ -145,8 +178,13 @@ pub enum Error {
     RecursiveTurbo(Box<RecursiveTurboError>),
     #[error("Could not find definition for task")]
     MissingDefinition,
-    #[error("Error while executing engine: {0}")]
-    Engine(#[from] ExecuteError),
+    #[error(
+        "Error while executing engine: Task graph contains a cycle — validate_graph should have \
+         rejected it before execution"
+    )]
+    CyclicTaskGraph,
+    #[error("Error while executing engine: Semaphore closed before all tasks finished")]
+    Semaphore,
     #[error(transparent)]
     TaskHash(#[from] TaskHashError),
     #[error(transparent)]
@@ -162,17 +200,17 @@ pub enum Error {
 }
 
 #[derive(Debug)]
-pub struct InternalErrors(Vec<InternalVisitorError>);
+pub struct InternalErrors(Vec<InternalScheduleError>);
 
 impl InternalErrors {
-    fn new(errors: Vec<InternalVisitorError>) -> Self {
+    fn new(errors: Vec<InternalScheduleError>) -> Self {
         Self(errors)
     }
 }
 
 impl From<String> for InternalErrors {
     fn from(message: String) -> Self {
-        Self(vec![InternalVisitorError::Message(message)])
+        Self(vec![InternalScheduleError::Message(message)])
     }
 }
 
@@ -189,17 +227,15 @@ impl fmt::Display for InternalErrors {
 }
 
 #[derive(Debug)]
-enum InternalVisitorError {
-    EngineJoin(JoinError),
+enum InternalScheduleError {
     Task(TaskInternalError),
     TaskJoin(JoinError),
     Message(String),
 }
 
-impl fmt::Display for InternalVisitorError {
+impl fmt::Display for InternalScheduleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EngineJoin(err) => write_join_error(f, "engine execution", err),
             Self::Task(err) => write!(f, "{err}"),
             Self::TaskJoin(err) => write_join_error(f, "task executor", err),
             Self::Message(message) => write!(f, "{message}"),
@@ -207,10 +243,10 @@ impl fmt::Display for InternalVisitorError {
     }
 }
 
-impl StdError for InternalVisitorError {
+impl StdError for InternalScheduleError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
-            Self::EngineJoin(err) | Self::TaskJoin(err) => Some(err),
+            Self::TaskJoin(err) => Some(err),
             Self::Task(err) => Some(err),
             Self::Message(_) => None,
         }
@@ -227,13 +263,13 @@ fn write_join_error(f: &mut fmt::Formatter<'_>, context: &str, err: &JoinError) 
     }
 }
 
-impl<'a> Visitor<'a> {
+impl<'a> Scheduler<'a> {
     pub fn with_managed_environment(mut self, tools: Arc<dyn crate::ManagedEnvironment>) -> Self {
         self.managed_environment = Some(tools);
         self
     }
 
-    // Disabling this lint until we stop adding state to the visitor.
+    // Disabling this lint until we stop adding state to the scheduler.
     // Once we have the full picture we will go about grouping these pieces of data
     // together
     #[expect(clippy::too_many_arguments)]
@@ -412,7 +448,7 @@ impl<'a> Visitor<'a> {
     }
 
     #[tracing::instrument(skip_all)]
-    pub async fn visit(
+    pub async fn schedule(
         &mut self,
         engine: Arc<TaskGraph>,
         telemetry: &GenericEventBuilder,
@@ -420,21 +456,11 @@ impl<'a> Visitor<'a> {
         // Pre-compute all task hashes and execution envs in parallel using
         // rayon. Tasks are grouped into topological waves so that each
         // task's dependency hashes are available before it is hashed.
-        // This replaces the per-task serial hashing that was inside the
-        // dispatch loop.
         let mut task_hashes = self
             .runner
             .compute_hashes(&self.hash_plan, &engine, telemetry)?;
 
         let concurrency = self.exec.concurrency as usize;
-        let (node_sender, mut node_stream) = mpsc::channel(concurrency);
-
-        let engine_handle = {
-            let engine = engine.clone();
-            tokio::spawn(engine.execute(ExecutionOptions::new(false, concurrency), node_sender))
-        };
-        let mut tasks = FuturesUnordered::new();
-
         let factory = ExecContextFactory::new(self, self.manager.clone(), &engine)?;
 
         // Every hash that isn't deferred is known now, so start downloading
@@ -460,6 +486,15 @@ impl<'a> Visitor<'a> {
             );
         }
 
+        if petgraph::algo::is_cyclic_directed(engine.task_graph()) {
+            return Err(Error::CyclicTaskGraph);
+        }
+
+        let (walker, mut ready_nodes) = Walker::new(engine.task_graph()).walk();
+        let walker = Arc::new(Mutex::new(walker));
+        let semaphore = Arc::new(Semaphore::new(concurrency));
+        let mut tasks: FuturesUnordered<TaskJoinHandle> = FuturesUnordered::new();
+
         // Errors from the dispatch loop are captured here rather than returned
         // immediately. This ensures we always drain the FuturesUnordered below,
         // so that every spawned task's TaskTracker is consumed before the
@@ -468,41 +503,78 @@ impl<'a> Visitor<'a> {
         let mut dispatch_error: Option<Error> = None;
 
         loop {
-            let message = node_stream
+            let node = ready_nodes
                 .recv()
                 .instrument(tracing::info_span!("visit_recv_wait"))
                 .await;
-            let Some(message) = message else {
+            let Some((node_id, done)) = node else {
                 break;
             };
-            if let Err(err) = self.runner.dispatch_task(
+
+            let task_id = match engine.task_graph().node_weight(node_id) {
+                Some(TaskNode::Task(task_id)) => task_id.clone(),
+                _ => {
+                    // Root task has nothing to do so we don't emit any event for it
+                    if done.send(true).is_err() {
+                        debug!(
+                            "Graph walker done callback receiver was closed before done signal \
+                             could be sent"
+                        );
+                    }
+                    continue;
+                }
+            };
+
+            let permit = match semaphore.clone().acquire_owned().await {
+                Ok(permit) => permit,
+                Err(_) => {
+                    dispatch_error = Some(Error::Semaphore);
+                    break;
+                }
+            };
+            let walker_for_node = walker.clone();
+            let signal = TaskSignal::new(move |result| {
+                let continue_walking_subgraph = match result {
+                    Err(StopExecution::AllTasks) => {
+                        if walker_for_node
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .cancel()
+                            .is_err()
+                        {
+                            debug!("Unable to cancel graph walk");
+                        }
+                        true
+                    }
+                    Err(StopExecution::DependentTasks) => false,
+                    Ok(()) => true,
+                };
+                if done.send(continue_walking_subgraph).is_err() {
+                    debug!("Graph walk done receiver closed before node was finished processing");
+                }
+                drop(permit);
+            });
+
+            match self.runner.start(
                 self,
-                message,
+                task_id,
                 &engine,
                 &mut task_hashes,
                 &factory,
                 telemetry,
-                &mut tasks,
+                signal,
             ) {
-                dispatch_error = Some(err);
-                break;
+                Ok(Some(handle)) => tasks.push(handle),
+                Ok(None) => {}
+                Err(err) => {
+                    dispatch_error = Some(err);
+                    break;
+                }
             }
         }
 
+        drop(ready_nodes);
         drop(factory);
-
-        // Close the receiver so the engine can finish if we broke out early.
-        // Without this, the engine would block trying to send the next task.
-        drop(node_stream);
-
-        // Always wait for the engine, even after a dispatch error. If we broke
-        // early the engine will see the closed channel and return
-        // Err(ExecuteError::Visitor), which is expected — not a real error.
-        let engine_result = engine_handle.await.map_err(|err| {
-            Error::InternalErrors(InternalErrors::new(vec![InternalVisitorError::EngineJoin(
-                err,
-            )]))
-        })?;
 
         // Always drain spawned tasks so every TaskTracker is consumed and
         // every outcome reaches the caller.
@@ -512,27 +584,25 @@ impl<'a> Visitor<'a> {
                 Ok(Ok(outcome)) => self.outcomes.push(outcome),
                 Ok(Err(e)) => {
                     self.internal_attempts += 1;
-                    internal_errors.push(InternalVisitorError::Task(e));
+                    internal_errors.push(InternalScheduleError::Task(e));
                 }
                 Err(e) => {
                     self.internal_attempts += 1;
-                    internal_errors.push(InternalVisitorError::TaskJoin(e));
+                    internal_errors.push(InternalScheduleError::TaskJoin(e));
                 }
             }
         }
 
         // Don't send Event::Stop here. The caller (commands/run.rs) sends Stop
-        // after run.run() returns, which is after visitor.finish() has emitted
+        // after run.run() returns, which is after scheduler.finish() has emitted
         // the run summary through the logger. Stopping the TUI here would kill
         // the event loop before the summary events reach app.log_events.
 
-        // Propagate the dispatch error first — the engine error is an expected
-        // consequence of us closing the channel early, not a root cause.
+        // Propagate the dispatch error first — graph walk errors are an
+        // expected consequence of us stopping early, not a root cause.
         if let Some(err) = dispatch_error {
             return Err(err);
         }
-
-        engine_result?;
 
         if !internal_errors.is_empty() {
             return Err(Error::InternalErrors(InternalErrors::new(internal_errors)));
@@ -548,7 +618,7 @@ impl<'a> Visitor<'a> {
         Ok(task_errors)
     }
 
-    /// Finishes visiting the tasks, creates the run summary, and either
+    /// Finishes scheduling the tasks, creates the run summary, and either
     /// prints, saves, or sends it to spaces.
     #[tracing::instrument(skip(
         self,
@@ -1135,7 +1205,7 @@ mod compiled_output_globs_tests {
 }
 
 #[cfg(test)]
-mod visitor_tests {
+mod scheduler_tests {
     use std::{
         collections::{BTreeMap, HashMap},
         sync::Arc,
@@ -1156,7 +1226,7 @@ mod visitor_tests {
     use turborepo_run_summary::{RunTracker, SummaryConfig};
     use turborepo_scm::{FileHashMode, LazyGitState, SCM};
     use turborepo_style::ColorConfig;
-    use turborepo_task_graph::{Building, TaskGraph as RawTaskGraph, TaskNode};
+    use turborepo_task_graph::{Building, TaskError, TaskGraph as RawTaskGraph, TaskNode};
     use turborepo_task_hash::{
         GlobalConfig, GlobalFileHashInputs, GlobalInputs, HashConfig, PackageInputsHashes,
         compute_external_deps_hashes,
@@ -1169,7 +1239,7 @@ mod visitor_tests {
         TaskCommandOverride, TaskDefinition, UIMode,
     };
 
-    use super::{TaskRunner, Visitor};
+    use super::{Scheduler, TaskRunner};
     use crate::{ExecConfig, TaskGraph, TaskHook};
 
     #[derive(Clone)]
@@ -1214,6 +1284,52 @@ mod visitor_tests {
         ])
     }
 
+    #[cfg(windows)]
+    fn failing_command(marker: &AbsoluteSystemPathBuf, label: &str) -> TaskCommandOverride {
+        let script = marker.parent().unwrap().join_component("fail-marker.bat");
+        TaskCommandOverride::Argv(vec![
+            "cmd.exe".to_string(),
+            "/C".to_string(),
+            script.as_str().to_owned(),
+            marker.as_str().to_owned(),
+            label.to_owned(),
+        ])
+    }
+
+    #[cfg(not(windows))]
+    fn failing_command(marker: &AbsoluteSystemPathBuf, label: &str) -> TaskCommandOverride {
+        TaskCommandOverride::Argv(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("printf '%s\\n' '{label}' >> '{}'; exit 1", marker.as_str()),
+        ])
+    }
+
+    async fn setup_repo() -> (
+        tempfile::TempDir,
+        AbsoluteSystemPathBuf,
+        AbsoluteSystemPathBuf,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let marker = repo_root.join_component("marker.log");
+        #[cfg(windows)]
+        {
+            repo_root
+                .join_component("record-marker.bat")
+                .create_with_contents("@echo %~2>>\"%~1\"\r\n")
+                .unwrap();
+            repo_root
+                .join_component("fail-marker.bat")
+                .create_with_contents("@echo %~2>>\"%~1\"\r\n@exit /b 1\r\n")
+                .unwrap();
+        }
+        (tmp, repo_root, marker)
+    }
+
     async fn fake_workspace(repo_root: &AbsoluteSystemPathBuf) -> PackageGraph {
         repo_root
             .join_component("package.json")
@@ -1235,50 +1351,75 @@ mod visitor_tests {
             .unwrap()
     }
 
-    fn fake_task_graph(marker: &AbsoluteSystemPathBuf) -> TaskGraph {
+    fn build_graph(
+        tasks: Vec<(TaskId<'static>, TaskCommandOverride)>,
+        edges: &[(usize, usize)],
+        connected: &[usize],
+    ) -> TaskGraph {
         let mut graph = RawTaskGraph::<Building, TaskDefinition>::new();
-        let base = TaskId::new("base", "build").into_owned();
-        let lib = TaskId::new("lib", "build").into_owned();
-        let app = TaskId::new("app", "build").into_owned();
-        for (task_id, label) in [
-            (base.clone(), "base#build"),
-            (lib.clone(), "lib#build"),
-            (app.clone(), "app#build"),
-        ] {
-            graph.get_index(&task_id);
+        for (task_id, command) in &tasks {
+            graph.get_index(task_id);
             graph.add_definition(
-                task_id,
+                task_id.clone(),
                 TaskDefinition {
-                    command: Some(fake_command(marker, label)),
+                    command: Some(command.clone()),
                     ..Default::default()
                 },
             );
         }
-        let base_index = graph.get_index(&base);
-        let lib_index = graph.get_index(&lib);
-        let app_index = graph.get_index(&app);
-        graph.task_graph_mut().add_edge(app_index, lib_index, ());
-        graph.task_graph_mut().add_edge(lib_index, base_index, ());
-        graph.connect_to_root(&base);
+        for &(dependent, dependency) in edges {
+            let dependent_index = graph.get_index(&tasks[dependent].0);
+            let dependency_index = graph.get_index(&tasks[dependency].0);
+            graph
+                .task_graph_mut()
+                .add_edge(dependent_index, dependency_index, ());
+        }
+        for &index in connected {
+            graph.connect_to_root(&tasks[index].0);
+        }
         graph.seal()
     }
 
-    #[tokio::test]
-    async fn visitor_runs_three_tasks_with_a_fake_command() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path())
-            .unwrap()
-            .to_realpath()
-            .unwrap();
-        let marker = repo_root.join_component("marker.log");
-        #[cfg(windows)]
-        repo_root
-            .join_component("record-marker.bat")
-            .create_with_contents("@echo %~2>>\"%~1\"\r\n")
-            .unwrap();
-        let package_graph = fake_workspace(&repo_root).await;
-        let engine = Arc::new(fake_task_graph(&marker));
+    fn chain_graph(marker: &AbsoluteSystemPathBuf, base_command: TaskCommandOverride) -> TaskGraph {
+        build_graph(
+            vec![
+                (TaskId::new("base", "build").into_owned(), base_command),
+                (
+                    TaskId::new("lib", "build").into_owned(),
+                    fake_command(marker, "lib#build"),
+                ),
+                (
+                    TaskId::new("app", "build").into_owned(),
+                    fake_command(marker, "app#build"),
+                ),
+            ],
+            &[(2, 1), (1, 0)],
+            &[0],
+        )
+    }
 
+    fn fake_task_graph(marker: &AbsoluteSystemPathBuf) -> TaskGraph {
+        chain_graph(marker, fake_command(marker, "base#build"))
+    }
+
+    fn marker_lines(marker: &AbsoluteSystemPathBuf) -> Vec<String> {
+        let mut lines = std::fs::read_to_string(marker.as_std_path())
+            .unwrap_or_default()
+            .replace("\r\n", "\n")
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        lines.sort();
+        lines
+    }
+
+    async fn run_fake_scheduler(
+        repo_root: &AbsoluteSystemPathBuf,
+        engine: Arc<TaskGraph>,
+        continue_on_error: ContinueMode,
+        concurrency: u32,
+    ) -> (Vec<TaskError>, Vec<TaskId<'static>>) {
+        let package_graph = fake_workspace(repo_root).await;
         let definitions = engine
             .task_ids()
             .map(|task_id| {
@@ -1299,7 +1440,7 @@ mod visitor_tests {
             task_nodes.iter(),
             &package_graph,
             &definitions,
-            &repo_root,
+            repo_root,
             false,
         )
         .unwrap();
@@ -1316,12 +1457,12 @@ mod visitor_tests {
             cache_max_age: None,
             cache_max_size: None,
         };
-        let async_cache = AsyncCache::new(&cache_opts, &repo_root, None, None, None).unwrap();
+        let async_cache = AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
         let git_state = LazyGitState::new();
         git_state.resolve(None);
         let run_cache = Arc::new(RunCache::new(
             async_cache,
-            &repo_root,
+            repo_root,
             RunCacheOpts::default(),
             &cache_opts,
             None,
@@ -1353,7 +1494,7 @@ mod visitor_tests {
             },
             None,
             None,
-            "visitor-test-global-key".to_string(),
+            "scheduler-test-global-key".to_string(),
             GlobalConfig {
                 root_engines: &root_engines,
                 env: &[],
@@ -1379,9 +1520,9 @@ mod visitor_tests {
         let exec = ExecConfig {
             pass_through_args: &no_args,
             tasks: &no_args,
-            concurrency: 2,
+            concurrency,
             env_mode: EnvMode::Strict,
-            continue_on_error: ContinueMode::Never,
+            continue_on_error,
             log_order: ResolvedLogOrder::Stream,
             log_prefix: ResolvedLogPrefix::None,
             single_package: false,
@@ -1389,7 +1530,7 @@ mod visitor_tests {
             ui_mode: UIMode::Stream,
         };
         let run_events = RunEventSender::new(Arc::new(Logger::new(vec![])));
-        let mut visitor = Visitor::new(
+        let mut scheduler = Scheduler::new(
             &workspace,
             run_cache,
             run_tracker,
@@ -1417,24 +1558,89 @@ mod visitor_tests {
         .unwrap();
 
         let telemetry = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
-        let errors = visitor.visit(engine.clone(), &telemetry).await.unwrap();
+        let task_ids = engine.task_ids().cloned().collect::<Vec<_>>();
+        let errors = scheduler
+            .schedule(engine.clone(), &telemetry)
+            .await
+            .unwrap();
+        let tracker = scheduler.hash_plan.hasher().task_hash_tracker();
+        let missing_hashes = task_ids
+            .into_iter()
+            .filter(|task_id| tracker.hash(task_id).is_none())
+            .collect();
+        (errors, missing_hashes)
+    }
+
+    #[tokio::test]
+    async fn scheduler_runs_three_tasks_with_a_fake_command() {
+        let (_tmp, repo_root, marker) = setup_repo().await;
+        let engine = Arc::new(fake_task_graph(&marker));
+        let (errors, missing_hashes) =
+            run_fake_scheduler(&repo_root, engine, ContinueMode::Never, 2).await;
         assert!(errors.is_empty(), "unexpected task errors: {errors:?}");
+        assert!(
+            missing_hashes.is_empty(),
+            "missing hashes: {missing_hashes:?}"
+        );
         assert_eq!(
             std::fs::read_to_string(marker.as_std_path())
                 .unwrap()
                 .replace("\r\n", "\n"),
             "base#build\nlib#build\napp#build\n"
         );
-        let tracker = visitor.hash_plan.hasher().task_hash_tracker();
-        for task_id in [
-            TaskId::new("base", "build"),
-            TaskId::new("lib", "build"),
-            TaskId::new("app", "build"),
-        ] {
-            assert!(
-                tracker.hash(&task_id).is_some(),
-                "missing hash for {task_id}"
-            );
-        }
+    }
+
+    #[tokio::test]
+    async fn scheduler_stops_dependents_but_continues_independent_tasks_after_soft_failure() {
+        let (_tmp, repo_root, marker) = setup_repo().await;
+        let engine = Arc::new(build_graph(
+            vec![
+                (
+                    TaskId::new("base", "build").into_owned(),
+                    failing_command(&marker, "base#build"),
+                ),
+                (
+                    TaskId::new("lib", "build").into_owned(),
+                    fake_command(&marker, "lib#build"),
+                ),
+                (
+                    TaskId::new("app", "build").into_owned(),
+                    fake_command(&marker, "app#build"),
+                ),
+            ],
+            &[(1, 0)],
+            &[0, 2],
+        ));
+
+        let (errors, _) =
+            run_fake_scheduler(&repo_root, engine, ContinueMode::DependenciesSuccessful, 1).await;
+
+        assert!(errors.iter().any(|error| error.task_id() == "base#build"));
+        assert_eq!(marker_lines(&marker), ["app#build", "base#build"]);
+    }
+
+    #[tokio::test]
+    async fn scheduler_stops_all_downstream_tasks_after_hard_failure() {
+        let (_tmp, repo_root, marker) = setup_repo().await;
+        let engine = Arc::new(chain_graph(&marker, failing_command(&marker, "base#build")));
+
+        let (errors, _) = run_fake_scheduler(&repo_root, engine, ContinueMode::Never, 1).await;
+
+        assert!(errors.iter().any(|error| error.task_id() == "base#build"));
+        assert_eq!(marker_lines(&marker), ["base#build"]);
+    }
+
+    #[tokio::test]
+    async fn scheduler_continues_dependents_after_always_continue_failure() {
+        let (_tmp, repo_root, marker) = setup_repo().await;
+        let engine = Arc::new(chain_graph(&marker, failing_command(&marker, "base#build")));
+
+        let (errors, _) = run_fake_scheduler(&repo_root, engine, ContinueMode::Always, 1).await;
+
+        assert!(errors.iter().any(|error| error.task_id() == "base#build"));
+        assert_eq!(
+            marker_lines(&marker),
+            ["app#build", "base#build", "lib#build"]
+        );
     }
 }

@@ -62,7 +62,7 @@ use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_scope::Selection;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
-use turborepo_task_executor::{ExecConfig, TaskHook, TaskRunner, Visitor};
+use turborepo_task_executor::{ExecConfig, Scheduler, TaskHook, TaskRunner};
 use turborepo_task_graph::{Built, TaskGraph};
 use turborepo_task_hash::{
     GlobalHashes, GlobalInputs, HashPlan, PackageInputsHashes, PrecomputedTask, TaskHasher,
@@ -177,8 +177,8 @@ type TaskHashes = HashMap<QueryTaskId, QueryTaskHash>;
 /// These are the expensive parts of hashing that do not depend on which tasks
 /// run or on their order: package file hashes, global file inputs, internal
 /// and external dependency hashes, and the global hash. Execution hands them
-/// to the visitor; a query hashes tasks from them. Computing them once per run
-/// keeps both paths in agreement.
+/// to the scheduler; a query hashes tasks from them. Computing them once per
+/// run keeps both paths in agreement.
 pub(crate) struct RunHashInputs {
     package_inputs_hashes: PackageInputsHashes,
     external_deps_hashes: Option<HashMap<String, String>>,
@@ -699,7 +699,7 @@ impl Run {
     }
 
     #[instrument(skip_all)]
-    async fn execute_visitor(
+    async fn execute_scheduler(
         &self,
         ui_sender: Option<TuiSender>,
         is_watch: bool,
@@ -707,7 +707,7 @@ impl Run {
     ) -> Result<i32, Error> {
         // Dry runs start resolving the summary's SCM state (a git subprocess)
         // during repo discovery. Hand it to the tracker so the summary
-        // doesn't spawn git after the visitor finishes.
+        // doesn't spawn git after the scheduler finishes.
         let scm_state_prefetch = self
             .plan
             .scm_state_prefetch
@@ -764,7 +764,7 @@ impl Run {
         };
         let task_hook: Arc<dyn TaskHook> = Arc::new(task_access.clone());
         let dry_run = run_opts.dry_run.is_some();
-        let mut visitor = Visitor::new(
+        let mut scheduler = Scheduler::new(
             self.plan.workspace.as_ref(),
             self.session.run_cache().clone(),
             run_tracker,
@@ -786,7 +786,7 @@ impl Run {
         .await?;
 
         if let Some(tools) = &self.plan.managed_environment {
-            visitor = visitor.with_managed_environment(tools.clone());
+            scheduler = scheduler.with_managed_environment(tools.clone());
         }
         if !dry_run && let Some(pane_size_rx) = pane_size_rx {
             spawn_pty_resize_listener(self.services.processes.clone(), pane_size_rx);
@@ -794,8 +794,8 @@ impl Run {
 
         debug!("running visitor");
 
-        let errors = visitor
-            .visit(self.plan.engine.clone(), &self.plan.run_telemetry)
+        let errors = scheduler
+            .schedule(self.plan.engine.clone(), &self.plan.run_telemetry)
             .await?;
 
         debug!("visitor completed, calculating exit code");
@@ -829,7 +829,7 @@ impl Run {
             self.services.processes.stop().await;
         }
 
-        let report = visitor
+        let report = scheduler
             .finish(
                 exit_code,
                 &self.plan.filtered_pkgs,
@@ -858,7 +858,7 @@ impl Run {
             self.setup_shutdown_handler(proxy_interrupt);
         }
 
-        self.execute_visitor(ui_sender, is_watch, proxy_shutdown)
+        self.execute_scheduler(ui_sender, is_watch, proxy_shutdown)
             .await
     }
 }

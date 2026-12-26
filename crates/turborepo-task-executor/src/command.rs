@@ -427,7 +427,7 @@ impl<'a, E: From<CommandProviderError>> CommandProvider<E> for ToolchainCommandP
             cmd.env("TURBO_MFE_PORT", port.to_string());
         }
 
-        // We always open stdin and the visitor will close it depending on task
+        // We always open stdin and the scheduler will close it depending on task
         // configuration
         cmd.open_stdin();
 
