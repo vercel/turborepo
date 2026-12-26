@@ -3,7 +3,7 @@
 //! This crate provides the core engine for executing tasks in a Turborepo
 //! monorepo. It handles task graph construction, dependency resolution, and
 //! parallel execution.
-
+#![allow(clippy::disallowed_macros)]
 // Engine builder errors retain rich diagnostics across 29 production functions.
 // Keep the shared error shape rather than adding a separate allocation at each
 // failure or scattering per-function lint attributes across the builder.

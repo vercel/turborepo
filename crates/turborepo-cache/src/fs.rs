@@ -3,7 +3,7 @@ use std::{backtrace::Backtrace, sync::Arc, time::Duration};
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_log::{CacheOutcome, RunEvent, RunEventSender};
 
@@ -739,7 +739,7 @@ pub(crate) fn evict_cache_dir(
     }
 
     if removed_count > 0 {
-        info!(
+        debug!(
             "cache eviction: removed {} entries, reclaimed {} bytes",
             removed_count, reclaimed_bytes
         );

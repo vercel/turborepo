@@ -815,59 +815,52 @@ async fn dispatch_command(
         Command::Ls {
             packages, output, ..
         } => {
-            let Some(ref query_server) = query_server else {
-                return Err(error::Error::QueryNotAvailable);
-            };
-            let event = CommandEventBuilder::new("ls").with_parent(root_telemetry);
-
-            event.track_call();
-            let output = *output;
-            let packages = packages.clone();
-            let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            event.track_ui_mode(base.ui_mode());
-            ls::run(base, packages, event, output, query_server.as_ref()).await?;
-
-            Ok(0)
+            dispatch(
+                ls::Ls {
+                    packages: packages.clone(),
+                    output: *output,
+                },
+                root_telemetry,
+                || {
+                    let query_server = query_server.ok_or(error::Error::QueryNotAvailable)?;
+                    let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
+                    Ok(ls::LsContext { base, query_server })
+                },
+            )
+            .await
         }
         Command::Link {
             no_gitignore,
             scope,
             yes,
         } => {
-            let event = CommandEventBuilder::new("link").with_parent(root_telemetry);
-            event.track_call();
-
-            if cli_args.team.is_some() {
-                warn!("team flag does not set the scope for linking. Use --scope instead.");
-            }
-
-            if cli_args.test_run {
-                turborepo_stdio::stdoutln!("Link test run successful");
-                return Ok(0);
-            }
-
-            let modify_gitignore = !*no_gitignore;
-            let yes = *yes;
-            let scope = scope.clone();
-            let base = config_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            event.track_ui_mode(base.ui_mode());
-
-            link::link(&base, scope, modify_gitignore, yes).await?;
-
-            Ok(0)
+            dispatch(
+                link::Link {
+                    no_gitignore: *no_gitignore,
+                    scope: scope.clone(),
+                    yes: *yes,
+                },
+                root_telemetry,
+                || {
+                    link::warn_on_team_flag(cli_args.team.is_some());
+                    if cli_args.test_run {
+                        return Ok(link::LinkContext::TestRun);
+                    }
+                    config_ctx(cli_args, repo_root, version, color_config, env, resolved)
+                        .map(|base| link::LinkContext::Config(Box::new(base)))
+                },
+            )
+            .await
         }
         Command::Logout { invalidate } => {
-            let event = CommandEventBuilder::new("logout").with_parent(root_telemetry);
-            event.track_call();
-            let invalidate = *invalidate;
-
-            let base = config_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            event.track_ui_mode(base.ui_mode());
-            let event_child = event.child();
-
-            logout::logout(&base, invalidate.unwrap_or(true), event_child).await?;
-
-            Ok(0)
+            dispatch(
+                logout::Logout {
+                    invalidate: *invalidate,
+                },
+                root_telemetry,
+                || config_ctx(cli_args, repo_root, version, color_config, env, resolved),
+            )
+            .await
         }
         Command::Login {
             sso_team,

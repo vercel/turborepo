@@ -28,6 +28,19 @@ disallowed-methods = [
   { path = "std::env::set_var", reason = "pass state to a child on its Command instead of writing the process environment" },
   { path = "std::env::remove_var", reason = "pass state to a child on its Command instead of writing the process environment" },
 ]
+# User-facing messages go through `turborepo-log`; `tracing` stays for
+# developer diagnostics (`debug!`, `trace!`). Crates that still call these
+# macros directly carry `#![allow(clippy::disallowed_macros)]`; that is the
+# allow-list.
+disallowed-macros = [
+  { path = "tracing::info", reason = "use turborepo-log for user-facing messages; keep tracing for debug/trace diagnostics" },
+  { path = "tracing::warn", reason = "use turborepo-log for user-facing messages; keep tracing for debug/trace diagnostics" },
+  { path = "tracing::error", reason = "use turborepo-log for user-facing messages; keep tracing for debug/trace diagnostics" },
+  { path = "turborepo_style::cprint", reason = "use turborepo-log for user-facing messages" },
+  { path = "turborepo_style::cprintln", reason = "use turborepo-log for user-facing messages" },
+  { path = "turborepo_style::ceprint", reason = "use turborepo-log for user-facing messages" },
+  { path = "turborepo_style::ceprintln", reason = "use turborepo-log for user-facing messages" },
+]
 
 # Tests can use panic-extraction helpers freely, including when the cargo lint
 # alias checks all targets and #[cfg(test)] modules.

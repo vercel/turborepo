@@ -2,6 +2,7 @@
 //!
 //! This crate provides types and traits for tracking task execution
 //! and generating run summaries.
+#![allow(clippy::disallowed_macros)]
 
 mod duration;
 mod execution;

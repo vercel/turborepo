@@ -5,6 +5,7 @@
 //! turbo.json configuration files.
 
 #![feature(error_generic_member_access)]
+#![allow(clippy::disallowed_macros)]
 // Allow unused_assignments for error/diagnostic struct fields that are read by
 // miette's derive macros, not directly by code. The derive macros generate code
 // that reads these fields for error formatting and display.

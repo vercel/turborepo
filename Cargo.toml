@@ -1,10 +1,7 @@
 [workspace]
 resolver = "3"
 
-members = [
-  "crates/turborepo*",
-  "packages/turbo-repository/rust",
-]
+members = ["crates/turborepo*", "packages/turbo-repository/rust"]
 
 [workspace.package]
 edition = "2024"

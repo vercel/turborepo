@@ -6,6 +6,7 @@
 //! - Log file handling and output mode management
 //! - Integration with output watchers for output tracking
 //! - Task definition-aware output glob handling
+#![allow(clippy::disallowed_macros)]
 
 mod logs;
 

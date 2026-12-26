@@ -20,7 +20,10 @@ use turborepo_run::builder::RunBuilder;
 use turborepo_style::{BOLD, BOLD_GREEN, ColorConfig, GREY, color, cwrite, cwriteln};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
-use crate::{cli, cli::OutputFormat, commands::RunCtx};
+use crate::{
+    cli::{self, CliCommand, OutputFormat},
+    commands::RunCtx,
+};
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
@@ -102,6 +105,36 @@ struct PackageDetailsDisplay {
 #[derive(Serialize)]
 struct PackageDetailsList {
     packages: Vec<PackageDetailsDisplay>,
+}
+
+/// Lists packages in the repository.
+pub(crate) struct Ls {
+    pub packages: Vec<String>,
+    pub output: Option<OutputFormat>,
+}
+
+/// The run context and query server the `ls` command reads.
+pub(crate) struct LsContext {
+    pub base: RunCtx,
+    pub query_server: Arc<dyn QueryServer>,
+}
+
+impl CliCommand for Ls {
+    type Context = LsContext;
+    const NAME: &'static str = "ls";
+
+    async fn run(self, context: LsContext, event: CommandEventBuilder) -> Result<i32, cli::Error> {
+        event.track_ui_mode(context.base.ui_mode());
+        run(
+            context.base,
+            self.packages,
+            event,
+            self.output,
+            context.query_server.as_ref(),
+        )
+        .await?;
+        Ok(0)
+    }
 }
 
 pub async fn run(

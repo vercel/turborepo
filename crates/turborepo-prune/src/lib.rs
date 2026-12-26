@@ -1,7 +1,7 @@
 //! Language-agnostic orchestration for selecting packages and materializing a
 //! pruned monorepo. Ecosystem-specific selection and file rendering enter
 //! through package graph prune domains.
-
+#![allow(clippy::disallowed_macros)]
 // Prune errors carry rich diagnostics from repository, configuration, and
 // engine layers across 26 result-returning functions. Boxing them would change
 // the shared CLI error boundary without reducing the underlying error size.

@@ -3,6 +3,9 @@
 //! - Env var containing current commit SHA
 //! - Env var containing current branch
 //! - Env var containing current user
+
+#![allow(clippy::disallowed_macros)]
+
 mod vendors;
 
 use std::{env, sync::OnceLock};
