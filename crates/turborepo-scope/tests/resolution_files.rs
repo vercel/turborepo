@@ -586,7 +586,7 @@ impl RepositoryContributor for GoWithoutComparison {
                 })
                 .collect();
             let resolution = ExternalResolutionDomain::new(
-                turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                turborepo_go::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::GO,
                 turbopath::AnchoredSystemPathBuf::default(),
                 members.map(String::from),
@@ -597,21 +597,18 @@ impl RepositoryContributor for GoWithoutComparison {
                 },
             );
             let observation = ChangeObservation::new()
-                .with_resolution_file(
-                    "go.work.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
-                )
+                .with_resolution_file("go.work.sum", turborepo_go::RESOLUTION_DOMAIN.clone())
                 .with_resolution_file(
                     "packages/api/go.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                    turborepo_go::RESOLUTION_DOMAIN.clone(),
                 )
                 .with_resolution_file(
                     "packages/consumer/go.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                    turborepo_go::RESOLUTION_DOMAIN.clone(),
                 )
                 .with_resolution_file(
                     "packages/independent/go.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                    turborepo_go::RESOLUTION_DOMAIN.clone(),
                 );
             let mut packages = go_packages;
             packages.push(aggregate);

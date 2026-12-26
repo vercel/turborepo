@@ -2430,7 +2430,7 @@ mod origins_match_tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         repo_root
-            .join_component(turborepo_repository::go::GO_WORK)
+            .join_component(turborepo_go::GO_WORK)
             .create_with_contents("go 1.22\n")
             .unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);
@@ -2473,7 +2473,7 @@ mod origins_match_tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
         repo_root
-            .join_component(turborepo_repository::uv::PYPROJECT_TOML)
+            .join_component(turborepo_uv::PYPROJECT_TOML)
             .create_with_contents("[tool.uv.workspace]\nmembers = ['packages/*']\n")
             .unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("app", "lib")]);

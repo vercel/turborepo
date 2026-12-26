@@ -1,7 +1,18 @@
 use std::ffi::OsString;
 
+use turborepo_repository::package_graph::{
+    PackageName, PackageTaskContext, PackageTaskContextKind,
+};
+
 use super::{contributor::*, discovery::*, manifest::*, prune::*, resolution::*, tasks::*, *};
-use crate::package_graph::{PackageName, PackageTaskContext, PackageTaskContextKind};
+
+#[test]
+fn uv_domain_constants_are_stable() {
+    assert_eq!(RESOLUTION_DOMAIN.as_str(), "python");
+    assert_eq!(PRUNE_DOMAIN.as_str(), "python");
+    assert_eq!(PYPROJECT_TOML, "pyproject.toml");
+    assert_eq!(UV_LOCK, "uv.lock");
+}
 
 #[test]
 fn only_the_managed_uv_inside_the_repository_is_trusted() {
@@ -225,8 +236,8 @@ async fn injected_uv_lock_observations_scope_dependency_fingerprints() {
         root: &AbsoluteSystemPathBuf,
         metadata: UvWorkspaceMetadata,
         lockfile: &str,
-    ) -> crate::package_graph::PackageGraph {
-        crate::package_graph::PackageGraph::builder_optional(root, None)
+    ) -> turborepo_repository::package_graph::PackageGraph {
+        turborepo_repository::package_graph::PackageGraph::builder_optional(root, None)
             .with_package_jsons(Some(HashMap::new()))
             .with_contributor(Arc::new(UvLockObservation {
                 root: root.clone(),
@@ -249,7 +260,7 @@ async fn injected_uv_lock_observations_scope_dependency_fingerprints() {
     let before = graph_for(&root, metadata("0.12.0"), initial_lock).await;
     let comment_only = graph_for(&root, metadata("0.12.0"), &comment_lock).await;
     let upgraded = graph_for(&root, metadata("0.12.1"), &upgraded_lock).await;
-    let fingerprint = |graph: &crate::package_graph::PackageGraph, name: &str| {
+    let fingerprint = |graph: &turborepo_repository::package_graph::PackageGraph, name: &str| {
         graph.package_resolution_states()[name]
             .task_hash()
             .expect("resolved package fingerprint")
@@ -280,13 +291,13 @@ async fn injected_uv_lock_observations_scope_dependency_fingerprints() {
         "an unaffected library remains a build prerequisite"
     );
 
-    use crate::change_mapper::{
+    use turborepo_repository::change_mapper::{
         ChangeMapper, ChangedResolutionFile, GlobalDepsPackageChangeMapper, LockfileContents,
         PackageChanges,
     };
     let lock_path = AnchoredSystemPathBuf::try_from(UV_LOCK).unwrap();
     let changed = HashSet::from([lock_path.clone()]);
-    let classify = |graph: &crate::package_graph::PackageGraph, current: &str| {
+    let classify = |graph: &turborepo_repository::package_graph::PackageGraph, current: &str| {
         root.join_component(UV_LOCK)
             .create_with_contents(current)
             .unwrap();
@@ -369,10 +380,12 @@ async fn injected_uv_lock_observations_scope_dependency_fingerprints() {
         discover_workspace_from_manifests(&root, false).unwrap(),
         None,
         Err("no lockfile".to_string()),
-        Some(crate::external_resolution::ResolutionIncompleteReason::new(
-            "uv-lockfile-unavailable",
-            "no lockfile",
-        )),
+        Some(
+            turborepo_repository::external_resolution::ResolutionIncompleteReason::new(
+                "uv-lockfile-unavailable",
+                "no lockfile",
+            ),
+        ),
         vec![WorkspaceRoot::new("uv", root.clone())],
         &ProbeEnv::default(),
         || Err("no uv identity".to_string()),
@@ -402,7 +415,7 @@ async fn injected_uv_lock_observations_scope_dependency_fingerprints() {
 
 #[tokio::test]
 async fn conservative_uv_resolution_makes_a_lockfile_change_undetermined() {
-    use crate::{
+    use turborepo_repository::{
         change_mapper::{
             ChangeMapper, ChangedResolutionFile, GlobalDepsPackageChangeMapper, LockfileContents,
             PackageChanges,
@@ -475,7 +488,7 @@ async fn conservative_uv_resolution_makes_a_lockfile_change_undetermined() {
         .create_with_contents(&current)
         .unwrap();
 
-    let graph = crate::package_graph::PackageGraph::builder_optional(&root, None)
+    let graph = turborepo_repository::package_graph::PackageGraph::builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
         .with_contributor(Arc::new(ConservativeUv {
             root: root.clone(),
@@ -502,7 +515,7 @@ async fn conservative_uv_resolution_makes_a_lockfile_change_undetermined() {
         matches!(
             changes,
             PackageChanges::All(
-                crate::change_mapper::AllPackageChangeReason::LockfileChangeDetectionFailed
+                turborepo_repository::change_mapper::AllPackageChangeReason::LockfileChangeDetectionFailed
             )
         ),
         "a lockfile change no closure can explain must be undetermined, not empty: {changes:?}"
@@ -569,7 +582,10 @@ fn test_workspace_metadata_rejects_non_workspace_local_dependency() {
     ));
 }
 
-fn resolved_args(task: &crate::native_tasks::NativeTask, pass_through: &[&str]) -> Vec<OsString> {
+fn resolved_args(
+    task: &turborepo_repository::native_tasks::NativeTask,
+    pass_through: &[&str],
+) -> Vec<OsString> {
     let repo_root =
         AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
     let context = PackageTaskContext::new_for_test(
@@ -589,7 +605,7 @@ fn resolved_args(task: &crate::native_tasks::NativeTask, pass_through: &[&str]) 
         .map(|argument| (*argument).to_string())
         .collect::<Vec<_>>();
 
-    crate::native_tasks::resolve_task_command(
+    turborepo_repository::native_tasks::resolve_task_command(
         &context,
         task,
         None,
@@ -1092,10 +1108,12 @@ impl RepositoryContributor for ObservedUvContributor {
                 workspace,
                 None,
                 Err("fixture has no lockfile".to_string()),
-                Some(crate::external_resolution::ResolutionIncompleteReason::new(
-                    "uv-fixture",
-                    "no lockfile",
-                )),
+                Some(
+                    turborepo_repository::external_resolution::ResolutionIncompleteReason::new(
+                        "uv-fixture",
+                        "no lockfile",
+                    ),
+                ),
                 vec![WorkspaceRoot::new("uv", self.root.clone())],
                 &ProbeEnv::default(),
                 || Err("fixture omits native toolchain identity".to_string()),
@@ -1152,7 +1170,7 @@ async fn observed_uv_workspace_builds_native_graph_and_quality_plan_without_uv()
             .collect::<std::collections::HashSet<_>>()
     );
 
-    let graph = crate::package_graph::PackageGraph::builder_optional(&root, None)
+    let graph = turborepo_repository::package_graph::PackageGraph::builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
         .with_contributor(contributor)
         .build()
@@ -1947,7 +1965,7 @@ fn test_quality_task_fallbacks_preserve_build() {
     assert_eq!(format.contract().defaults().cache, Some(false));
     assert_eq!(
         build.contract().entrypoint(),
-        Some(crate::native_tasks::TaskEntrypoint::Candidate)
+        Some(turborepo_repository::native_tasks::TaskEntrypoint::Candidate)
     );
     assert!(build.contract().derives_io());
 
@@ -1955,7 +1973,7 @@ fn test_quality_task_fallbacks_preserve_build() {
     assert!(!lint.participates());
     assert_eq!(
         lint.contract().entrypoint(),
-        Some(crate::native_tasks::TaskEntrypoint::Excluded)
+        Some(turborepo_repository::native_tasks::TaskEntrypoint::Excluded)
     );
     assert!(!tasks.iter().any(|task| task.name() == "test"));
 }
@@ -1992,7 +2010,7 @@ fn test_exact_root_and_member_pytest_commands() {
     );
     assert_eq!(
         root_test.contract().entrypoint(),
-        Some(crate::native_tasks::TaskEntrypoint::Candidate)
+        Some(turborepo_repository::native_tasks::TaskEntrypoint::Candidate)
     );
 
     let member: PyProjectManifest =
@@ -2030,7 +2048,7 @@ fn test_exact_root_and_member_pytest_commands() {
     );
     assert_eq!(
         member_test.contract().entrypoint(),
-        Some(crate::native_tasks::TaskEntrypoint::Candidate)
+        Some(turborepo_repository::native_tasks::TaskEntrypoint::Candidate)
     );
     assert!(member_test.command().unwrap().serial_group.is_none());
     assert_eq!(
@@ -2095,7 +2113,7 @@ fn test_exact_root_and_member_quality_commands() {
     let arguments = &task("check:pyright").command().unwrap().arguments;
     assert_eq!(
         arguments.pass_through_placement,
-        crate::native_tasks::PassThroughPlacement::BeforeSuffix
+        turborepo_repository::native_tasks::PassThroughPlacement::BeforeSuffix
     );
     assert_eq!(arguments.suffix, ["packages/app"]);
     assert_eq!(
@@ -2227,20 +2245,20 @@ fn test_quality_aggregates_fan_out_and_ruff_formats_canonically() {
     );
     assert!(matches!(
         task("lint").execution(),
-        crate::native_tasks::NativeTaskExecution::Aggregate(children)
+        turborepo_repository::native_tasks::NativeTaskExecution::Aggregate(children)
             if children.as_ref() == ["lint:ruff"]
     ));
     let check = task("check");
     assert!(matches!(
         check.execution(),
-        crate::native_tasks::NativeTaskExecution::Aggregate(children)
+        turborepo_repository::native_tasks::NativeTaskExecution::Aggregate(children)
             if children.as_ref() == ["check:mypy", "check:ty", "check:pyright"]
     ));
     assert!(check.command().is_none());
     assert_eq!(check.contract().defaults().cache, None);
     assert_eq!(
         check.contract().entrypoint(),
-        Some(crate::native_tasks::TaskEntrypoint::Candidate)
+        Some(turborepo_repository::native_tasks::TaskEntrypoint::Candidate)
     );
     assert!(!check.contract().derives_io());
 
@@ -2249,7 +2267,7 @@ fn test_quality_aggregates_fan_out_and_ruff_formats_canonically() {
     assert_eq!(mypy.contract().defaults().cache, Some(true));
     assert_eq!(
         mypy.contract().entrypoint(),
-        Some(crate::native_tasks::TaskEntrypoint::Candidate)
+        Some(turborepo_repository::native_tasks::TaskEntrypoint::Candidate)
     );
     assert!(mypy.contract().derives_io());
 }

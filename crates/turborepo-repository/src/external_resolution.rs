@@ -1135,6 +1135,10 @@ mod tests {
 
     static CARGO_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
         ExternalResolutionDomainId::from_static("cargo");
+    static UV_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+        ExternalResolutionDomainId::from_static("python");
+    static GO_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+        ExternalResolutionDomainId::from_static("go");
 
     use turbopath::AbsoluteSystemPathBuf;
 
@@ -1531,15 +1535,15 @@ mod tests {
             "javascript"
         );
         assert_eq!(CARGO_RESOLUTION_DOMAIN.as_str(), "cargo");
-        assert_eq!(crate::uv::RESOLUTION_DOMAIN.as_str(), "python");
-        assert_eq!(crate::go::RESOLUTION_DOMAIN.as_str(), "go");
+        assert_eq!(UV_RESOLUTION_DOMAIN.as_str(), "python");
+        assert_eq!(GO_RESOLUTION_DOMAIN.as_str(), "go");
         assert_ne!(
             crate::package_graph::javascript::RESOLUTION_DOMAIN,
             CARGO_RESOLUTION_DOMAIN
         );
-        assert_ne!(CARGO_RESOLUTION_DOMAIN, crate::uv::RESOLUTION_DOMAIN);
-        assert_ne!(CARGO_RESOLUTION_DOMAIN, crate::go::RESOLUTION_DOMAIN);
-        assert_ne!(crate::uv::RESOLUTION_DOMAIN, crate::go::RESOLUTION_DOMAIN);
+        assert_ne!(CARGO_RESOLUTION_DOMAIN, UV_RESOLUTION_DOMAIN);
+        assert_ne!(CARGO_RESOLUTION_DOMAIN, GO_RESOLUTION_DOMAIN);
+        assert_ne!(UV_RESOLUTION_DOMAIN, GO_RESOLUTION_DOMAIN);
     }
 
     #[test]
@@ -1851,7 +1855,7 @@ mod tests {
                     resolved(vec![PackageResolution::new("rust-crate", Vec::new())]),
                 ),
                 ExternalResolutionDomain::new(
-                    crate::uv::RESOLUTION_DOMAIN.clone(),
+                    UV_RESOLUTION_DOMAIN.clone(),
                     ToolchainId::PYTHON,
                     AnchoredSystemPathBuf::try_from("services/py").unwrap(),
                     vec!["py-pkg".to_string()],
@@ -1859,7 +1863,7 @@ mod tests {
                     resolved(vec![PackageResolution::new("py-pkg", Vec::new())]),
                 ),
                 ExternalResolutionDomain::new(
-                    crate::go::RESOLUTION_DOMAIN.clone(),
+                    GO_RESOLUTION_DOMAIN.clone(),
                     ToolchainId::GO,
                     AnchoredSystemPathBuf::try_from("services/go").unwrap(),
                     vec!["go-mod".to_string()],
@@ -1879,8 +1883,8 @@ mod tests {
         .unwrap();
         assert_eq!(generation.domains().len(), 4);
         assert!(generation.domain(&CARGO_RESOLUTION_DOMAIN).is_some());
-        assert!(generation.domain(&crate::uv::RESOLUTION_DOMAIN).is_some());
-        assert!(generation.domain(&crate::go::RESOLUTION_DOMAIN).is_some());
+        assert!(generation.domain(&UV_RESOLUTION_DOMAIN).is_some());
+        assert!(generation.domain(&GO_RESOLUTION_DOMAIN).is_some());
         assert!(generation.domain(&gleam_domain).is_some());
 
         let unregistered = ExternalResolutionDomain::new(

@@ -104,7 +104,10 @@ pub(super) fn discover_workspace_from_manifests(
     let Some(workspace) = root_manifest.workspace() else {
         return Ok(empty_workspace(name));
     };
-    let globs = crate::workspaces::WorkspaceGlobs::new(workspace.members.clone(), Vec::new())?;
+    let globs = turborepo_repository::workspaces::WorkspaceGlobs::new(
+        workspace.members.clone(),
+        Vec::new(),
+    )?;
     let exclusions = UvExclusions::new(&workspace.exclude)?;
     let mut parsed = Vec::new();
     let mut seen = HashMap::<String, String>::new();

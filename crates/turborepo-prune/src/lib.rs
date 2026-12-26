@@ -1482,8 +1482,8 @@ mod tests {
     use serde_json::json;
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_cargo as cargo;
+    use turborepo_go as go;
     use turborepo_repository::{
-        go,
         native_tasks::{
             NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
         },
@@ -1499,9 +1499,9 @@ mod tests {
             DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
             WorkspaceRoot,
         },
-        uv,
     };
     use turborepo_spanned::Spanned;
+    use turborepo_uv as uv;
 
     use super::{
         ADDITIONAL_FILES, ColorConfig, CommandEventBuilder, Error, FutureFlags, Prune, PruneInput,

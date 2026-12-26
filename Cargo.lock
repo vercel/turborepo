@@ -8294,10 +8294,12 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-cargo",
+ "turborepo-go",
  "turborepo-lockfiles",
  "turborepo-repository",
  "turborepo-spanned",
  "turborepo-turbo-json",
+ "turborepo-uv",
 ]
 
 [[package]]
@@ -8361,6 +8363,23 @@ dependencies = [
  "anyhow",
  "tempfile",
  "turbopath",
+]
+
+[[package]]
+name = "turborepo-go"
+version = "0.1.0"
+dependencies = [
+ "globwalk",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "turbopath",
+ "turborepo-rayon-compat",
+ "turborepo-repository",
+ "turborepo-testkit",
 ]
 
 [[package]]
@@ -8666,6 +8685,7 @@ dependencies = [
  "turborepo-cargo",
  "turborepo-config",
  "turborepo-ecosystems",
+ "turborepo-go",
  "turborepo-lockfiles",
  "turborepo-repository",
  "turborepo-scm",
@@ -8676,6 +8696,7 @@ dependencies = [
  "turborepo-task-graph",
  "turborepo-telemetry",
  "turborepo-turbo-json",
+ "turborepo-uv",
 ]
 
 [[package]]
@@ -8702,6 +8723,7 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-cargo",
+ "turborepo-go",
  "turborepo-lockfiles",
  "turborepo-microfrontends-config",
  "turborepo-query-api",
@@ -8859,6 +8881,7 @@ dependencies = [
  "turborepo-dirs",
  "turborepo-ecosystems",
  "turborepo-env",
+ "turborepo-go",
  "turborepo-hash",
  "turborepo-log",
  "turborepo-microfrontends",
@@ -8893,6 +8916,7 @@ dependencies = [
  "turborepo-types",
  "turborepo-ui",
  "turborepo-unescape",
+ "turborepo-uv",
  "turborepo-vercel-api",
  "url",
 ]
@@ -8956,6 +8980,7 @@ dependencies = [
  "turborepo-ci",
  "turborepo-config",
  "turborepo-env",
+ "turborepo-go",
  "turborepo-log",
  "turborepo-otel",
  "turborepo-rayon-compat",
@@ -9030,6 +9055,7 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-ecosystems",
+ "turborepo-go",
  "turborepo-repository",
  "turborepo-scm",
  "turborepo-spanned",
@@ -9336,6 +9362,7 @@ dependencies = [
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-types",
+ "turborepo-uv",
 ]
 
 [[package]]
@@ -9779,6 +9806,30 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "turborepo-uv"
+version = "0.1.0"
+dependencies = [
+ "glob",
+ "globwalk",
+ "node-semver",
+ "petgraph 0.8.3",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.18",
+ "tokio",
+ "toml",
+ "toml_edit 0.22.15",
+ "tracing",
+ "turbopath",
+ "turborepo-lockfiles",
+ "turborepo-rayon-compat",
+ "turborepo-repository",
+ "which",
 ]
 
 [[package]]
