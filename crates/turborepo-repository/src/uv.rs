@@ -4891,7 +4891,12 @@ version = "0.1.0"
             .iter()
             .map(|package| package.name().unwrap())
             .collect::<std::collections::HashSet<_>>();
-        assert_eq!(names, ["py-app", "py-lib", "acme"].into());
+        assert_eq!(
+            names,
+            ["py-app", "py-lib", "acme"]
+                .into_iter()
+                .collect::<std::collections::HashSet<_>>()
+        );
 
         let graph = crate::package_graph::PackageGraph::builder_optional(&root, None)
             .with_package_jsons(Some(HashMap::new()))
