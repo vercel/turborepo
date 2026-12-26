@@ -53,6 +53,11 @@ pub fn generate_typescript(schema: &RootSchema) -> String {
     output
 }
 
+/// Render one schema value as its non-null TypeScript type.
+pub(crate) fn render_schema_type(schema: &RootSchema, value: &Schema) -> String {
+    Emitter { schema }.render_non_null(value).0
+}
+
 struct Emitter<'a> {
     schema: &'a RootSchema,
 }

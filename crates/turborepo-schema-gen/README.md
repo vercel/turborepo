@@ -9,8 +9,9 @@ Generates JSON Schema and TypeScript type definitions from Rust types. Ensures t
 ```
 Rust types (turborepo-turbo-json)
     └── turborepo-schema-gen
-        ├── schema subcommand → schema.json
-        └── typescript subcommand → types.ts
+        ├── schema subcommand → schema.json, schema.v2.json
+        ├── typescript subcommand → types.ts
+        └── docs subcommand → configuration key table
 ```
 
 Uses `schemars` for JSON Schema generation and derives the TypeScript declarations from that schema.

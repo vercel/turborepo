@@ -1,7 +1,8 @@
 //! turbo-schema-gen: Generate JSON Schema and TypeScript types from Rust types
 //!
-//! This binary generates both `schema.json` and TypeScript type definitions
-//! from the Rust source of truth in `turborepo-turbo-json`.
+//! This binary generates `schema.json`, `schema.v2.json`, TypeScript type
+//! definitions, and the docs configuration key table from the Rust source of
+//! truth in `turborepo-turbo-json`.
 //!
 //! ## Usage
 //!
@@ -9,12 +10,13 @@
 //! # Generate JSON Schema to stdout
 //! turbo-schema-gen schema
 //!
-//! # Generate TypeScript types to stdout  
+//! # Generate TypeScript types to stdout
 //! turbo-schema-gen typescript
 //!
 //! # Write to files
 //! turbo-schema-gen schema -o schema.json
 //! turbo-schema-gen typescript -o types.ts
+//! turbo-schema-gen docs -o apps/docs/content/docs/reference/configuration.mdx
 //! ```
 
 use std::{fs, io::Write, path::PathBuf, str::FromStr};
@@ -23,6 +25,7 @@ use schemars::{schema::RootSchema, schema_for};
 use turborepo_turbo_json::RawTurboJson;
 use usage::{Cli as UsageCli, Subcommands};
 
+pub mod docs;
 pub mod typescript;
 
 /// Generate JSON Schema and TypeScript types for turbo.json
@@ -75,15 +78,26 @@ enum Commands {
         output: Option<PathBuf>,
     },
 
+    /// Update the docs page with the generated configuration key table
+    Docs {
+        /// Docs page to update (defaults to stdout)
+        #[usage(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
+
     /// Verify generated files match current Rust types
     Verify {
         /// Path to existing schema.json
         #[usage(long)]
-        schema: Option<PathBuf>,
+        schema: Vec<PathBuf>,
 
         /// Path to existing TypeScript types
         #[usage(long)]
         typescript: Option<PathBuf>,
+
+        /// Docs page to verify the generated key table against
+        #[usage(long)]
+        docs: Option<PathBuf>,
     },
 }
 
@@ -107,17 +121,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             write_output(&typescript, output.as_ref())?;
         }
 
-        Commands::Verify { schema, typescript } => {
+        Commands::Docs { output } => {
+            let table = docs::generate_key_table(&generate_schema());
+            if let Some(path) = output {
+                let existing = fs::read_to_string(&path)?;
+                let region = docs::render_docs_region(&table);
+                let updated = docs::replace_docs_region(&existing, &region)
+                    .map_err(|message| format!("{}: {message}", path.display()))?;
+                fs::write(&path, updated)?;
+                turborepo_stdio::stderrln!("Wrote output to {}", path.display());
+            } else {
+                turborepo_stdio::stdout().write_all(table.as_bytes())?;
+            }
+        }
+
+        Commands::Verify {
+            schema,
+            typescript,
+            docs,
+        } => {
             let mut success = true;
 
-            if let Some(schema_path) = schema
-                && !verify_schema(&schema_path)?
-            {
-                success = false;
+            for schema_path in schema {
+                if !verify_schema(&schema_path)? {
+                    success = false;
+                }
             }
 
             if let Some(ts_path) = typescript
                 && !verify_typescript(&ts_path)?
+            {
+                success = false;
+            }
+
+            if let Some(docs_path) = docs
+                && !verify_docs(&docs_path)?
             {
                 success = false;
             }
@@ -191,6 +229,27 @@ fn verify_schema(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>> {
         turborepo_stdio::stderrln!("Generated schema differs from existing file.");
         turborepo_stdio::stderrln!(
             "Run `turbo-schema-gen schema -o {}` to update.",
+            path.display()
+        );
+        Ok(false)
+    }
+}
+
+/// Verify that the docs page includes the generated configuration key table
+fn verify_docs(path: &PathBuf) -> Result<bool, Box<dyn std::error::Error>> {
+    let existing = fs::read_to_string(path)?;
+    let table = docs::generate_key_table(&generate_schema());
+    let expected = docs::render_docs_region(&table);
+
+    let matches = docs::docs_region(&existing).is_ok_and(|region| region == expected);
+    if matches {
+        turborepo_stdio::stderrln!("Docs key table verification passed: {}", path.display());
+        Ok(true)
+    } else {
+        turborepo_stdio::stderrln!("Docs key table verification FAILED: {}", path.display());
+        turborepo_stdio::stderrln!("Generated key table differs from the docs page.");
+        turborepo_stdio::stderrln!(
+            "Run `turbo-schema-gen docs -o {}` to update.",
             path.display()
         );
         Ok(false)
@@ -549,6 +608,16 @@ mod cli_tests {
     }
 
     #[test]
+    fn checked_in_schema_v2_matches_schema() {
+        let schema = include_str!("../../../packages/turbo-types/schemas/schema.json");
+        let schema_v2 = include_str!("../../../packages/turbo-types/schemas/schema.v2.json");
+        assert_eq!(
+            schema, schema_v2,
+            "schema.v2.json must stay identical to schema.json"
+        );
+    }
+
+    #[test]
     fn schema_defaults_and_explicit_values() {
         let Cli {
             command: Commands::Schema { output, pretty },
@@ -592,20 +661,49 @@ mod cli_tests {
         assert_eq!(output, Some(PathBuf::from("types.ts")));
 
         let Cli {
-            command: Commands::Verify { schema, typescript },
+            command: Commands::Docs { output },
+        } = Cli::parse_from(&[
+            OsStr::new("docs"),
+            OsStr::new("--output"),
+            OsStr::new("configuration.mdx"),
+        ])
+        .unwrap()
+        else {
+            panic!("expected docs command");
+        };
+        assert_eq!(output, Some(PathBuf::from("configuration.mdx")));
+
+        let Cli {
+            command:
+                Commands::Verify {
+                    schema,
+                    typescript,
+                    docs,
+                },
         } = Cli::parse_from(&[
             OsStr::new("verify"),
             OsStr::new("--schema"),
             OsStr::new("schema.json"),
+            OsStr::new("--schema"),
+            OsStr::new("schema.v2.json"),
             OsStr::new("--typescript"),
             OsStr::new("types.ts"),
+            OsStr::new("--docs"),
+            OsStr::new("configuration.mdx"),
         ])
         .unwrap()
         else {
             panic!("expected verify command");
         };
-        assert_eq!(schema, Some(PathBuf::from("schema.json")));
+        assert_eq!(
+            schema,
+            vec![
+                PathBuf::from("schema.json"),
+                PathBuf::from("schema.v2.json")
+            ]
+        );
         assert_eq!(typescript, Some(PathBuf::from("types.ts")));
+        assert_eq!(docs, Some(PathBuf::from("configuration.mdx")));
     }
 
     #[test]
