@@ -31,7 +31,7 @@ pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
 /// A fatal failure while computing JavaScript external resolution.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct ResolutionError(String);
+pub struct ResolutionError(String);
 
 impl From<String> for ResolutionError {
     fn from(message: String) -> Self {

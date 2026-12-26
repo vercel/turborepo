@@ -37,7 +37,7 @@ mod projections;
 mod views;
 
 pub use builder::{Error, LazyPackageGraph, LazyPlan, PackageGraphBuilder};
-pub use javascript::ChangedPackagesError;
+pub use javascript::{ChangedPackagesError, ResolutionError};
 pub use javascript_prune::{
     PRUNE_DOMAIN, PatchPathError, resolve_patch_source_path as resolve_prune_patch_source_path,
 };

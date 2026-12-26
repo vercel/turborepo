@@ -479,6 +479,11 @@ impl TaskContractKnowledge {
 pub enum TaskContractError {
     #[error("duplicate task-contract observation for scope {scope}")]
     DuplicateScope { scope: String },
+    #[error("scope task contract belongs to {contract}, not {toolchain}")]
+    ToolchainMismatch {
+        contract: ToolchainId,
+        toolchain: ToolchainId,
+    },
 }
 
 #[cfg(test)]
