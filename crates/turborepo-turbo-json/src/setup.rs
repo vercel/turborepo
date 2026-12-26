@@ -13,7 +13,6 @@ use std::{collections::BTreeMap, sync::Arc};
 use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
-use ts_rs::TS;
 use turborepo_repository::toolchain::ToolchainId;
 use turborepo_spanned::{Spanned, WithMetadata};
 
@@ -39,7 +38,7 @@ mod registries;
 /// locked version for this repository. `skip` neither
 /// provisions nor verifies the tool, which also skips the toolchain's
 /// dependencies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserializable, JsonSchema, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserializable, JsonSchema)]
 pub enum ToolPolicy {
     #[serde(rename = "managed")]
     Managed,
@@ -50,7 +49,7 @@ pub enum ToolPolicy {
 /// How `turbo setup` prepares a toolchain's dependencies. `locked` installs
 /// them from the committed ecosystem lockfile without changing it. `skip`
 /// does not install them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserializable, JsonSchema, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserializable, JsonSchema)]
 pub enum DependencyPolicy {
     #[serde(rename = "locked")]
     Locked,
