@@ -29,7 +29,7 @@ use std::{
     path::Path,
 };
 
-use turborepo_trace_core::repo::Model;
+use turborepo_trace_core::repo::{EcosystemPackage, Model};
 
 /// One first-party package.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,17 +108,22 @@ impl Workspace {
                 Some((d, n)) => (d, n),
                 None => ("", f.as_str()),
             };
-            if model.is_package_manifest(file)
-                && !dir
-                    .split('/')
-                    .any(|c| c == "vendor" || c == "testdata" || c == "node_modules")
+            if !dir
+                .split('/')
+                .any(|c| c == "vendor" || c == "testdata" || c == "node_modules")
             {
                 let bytes = cache.read(&root.join(f));
                 let text = bytes
                     .as_deref()
                     .and_then(|b| std::str::from_utf8(b).ok())
                     .unwrap_or_default();
-                if let Some(package) = model.ecosystem_package(file, text, dir) {
+                let package = if model.is_package_manifest(file) {
+                    model.ecosystem_package(file, text, dir)
+                } else {
+                    fallback_package(file, text, dir)
+                        .map(|(name, precedence)| EcosystemPackage { name, precedence })
+                };
+                if let Some(package) = package {
                     lang.push((
                         package.precedence,
                         PackageDef {
@@ -258,6 +263,70 @@ impl PartialEq for Members {
 }
 
 impl Eq for Members {}
+
+/// Package declarations for the default host model, which carries no
+/// ecosystem configuration.
+fn fallback_package(file: &str, text: &str, dir: &str) -> Option<(String, u8)> {
+    let dir_name = || {
+        if dir.is_empty() {
+            ".".to_owned()
+        } else {
+            dir.rsplit('/').next().unwrap_or(dir).to_owned()
+        }
+    };
+    match file {
+        "go.mod" => {
+            let module = turborepo_trace_lockfile::gosum::parse_go_mod(text)
+                .ok()
+                .and_then(|m| m.module)
+                .unwrap_or_else(dir_name);
+            Some((format!("go:{module}"), 0))
+        }
+        "Cargo.toml" => {
+            toml_field(text, &["[package]"], "name").map(|n| (format!("crates:{n}"), 0))
+        }
+        "pyproject.toml" => {
+            let name =
+                toml_field(text, &["[project]", "[tool.poetry]"], "name").unwrap_or_else(dir_name);
+            Some((
+                format!("pypi:{}", turborepo_trace_lockfile::pep503_name(&name)),
+                0,
+            ))
+        }
+        "setup.py" => Some((
+            format!(
+                "pypi:{}",
+                turborepo_trace_lockfile::pep503_name(&dir_name())
+            ),
+            1,
+        )),
+        _ => None,
+    }
+}
+
+/// `key = "value"` in one of the TOML `sections` (line-based; enough for
+/// package names).
+fn toml_field(text: &str, sections: &[&str], key: &str) -> Option<String> {
+    let mut in_section = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') {
+            in_section = sections.contains(&t);
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=')
+            && k.trim() == key
+        {
+            let v = v.trim();
+            let v = v.split('#').next().unwrap_or(v).trim();
+            return Some(v.trim_matches(|c| c == '"' || c == '\'').to_owned());
+        }
+    }
+    None
+}
 
 #[cfg(test)]
 mod tests {
