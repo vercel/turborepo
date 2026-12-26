@@ -8,16 +8,12 @@ use turborepo_repository::package_graph::PackageName;
 use turborepo_run_cache::TaskCacheContext;
 use turborepo_run_summary::TaskTracker;
 use turborepo_task_graph::Message;
-use turborepo_task_hash::{
-    ComputedHashes, Error as TaskHashError, HashPlan, PrecomputedTask,
-};
+use turborepo_task_hash::{ComputedHashes, Error as TaskHashError, HashPlan, PrecomputedTask};
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_types::StopExecution;
 
-use super::{
-    Error, ExecContextFactory, TaskJoinHandle, Visitor, recursive_root_script,
-};
+use super::{Error, ExecContextFactory, TaskJoinHandle, Visitor, recursive_root_script};
 use crate::TaskGraph;
 
 /// Executes the tasks a visitor dispatches and returns their outcomes.
@@ -59,13 +55,13 @@ impl TaskRunner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn dispatch_task<A: crate::TaskAccessProvider>(
+    pub(crate) fn dispatch_task(
         &self,
-        visitor: &Visitor<'_, A>,
+        visitor: &Visitor<'_>,
         message: Message<TaskId<'static>, Result<(), StopExecution>>,
         engine: &TaskGraph,
         task_hashes: &mut ComputedHashes,
-        factory: &ExecContextFactory<'_, A>,
+        factory: &ExecContextFactory<'_>,
         telemetry: &GenericEventBuilder,
         tasks: &mut FuturesUnordered<TaskJoinHandle>,
     ) -> Result<(), Error> {
@@ -164,7 +160,7 @@ impl TaskRunner {
                     task_cache,
                     execution_env,
                     takes_input,
-                    visitor.task_access.clone(),
+                    visitor.task_hook.clone(),
                 )?
             };
             let Some(mut exec_context) = exec_context else {
@@ -207,13 +203,10 @@ impl TaskRunner {
                 // background task. The child process stays tracked by
                 // the ProcessManager for later stop_tasks() calls.
                 let _ = callback.send(Ok(()));
-                // Use a no-op tracker for the detached task. The real
-                // tracker (from run_tracker.track_task) must NOT be
-                // passed to the spawn — its sender clone would keep
-                // ExecutionTracker::finish() blocked forever since
-                // the persistent process never exits. This caused
-                // Run::run() to never return, preventing the watch
-                // loop from processing file-change events.
+                // Use a no-op tracker for the detached task: its outcome is
+                // not part of this run's summary, and the persistent process
+                // never exits while the watch run is still building its
+                // summary.
                 let bg_tracker = TaskTracker::noop(info.into_owned());
                 let (bg_callback, _) = tokio::sync::oneshot::channel();
                 tokio::spawn(async move {

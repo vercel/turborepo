@@ -15,9 +15,7 @@ mod task_factory;
 mod tracker;
 
 pub use duration::TurboDuration;
-pub use execution::{
-    ExecutionSummary, SummaryState, TaskState, TaskSummaryInfo, TaskTracker,
-};
+pub use execution::{ExecutionSummary, SummaryState, TaskState, TaskSummaryInfo, TaskTracker};
 pub use global_hash::{GlobalEnvConfiguration, GlobalEnvVarSummary, GlobalHashSummary};
 pub use observability::Handle as ObservabilityHandle;
 pub use scm::SCMState;

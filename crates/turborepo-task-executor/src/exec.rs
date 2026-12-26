@@ -3,7 +3,8 @@
 //! This module contains the core task execution infrastructure, including:
 //! - `TaskExecutor`: Executes a single task with caching, output handling, and
 //!   error collection
-//! - Result types (`ExecOutcome`, `TaskOutcome`, `SuccessOutcome`, `InternalError`)
+//! - Result types (`ExecOutcome`, `TaskOutcome`, `SuccessOutcome`,
+//!   `InternalError`)
 
 use std::{
     collections::HashMap,
@@ -26,7 +27,7 @@ use turborepo_task_graph::{TaskError, TaskWarning};
 use turborepo_task_id::TaskId;
 use turborepo_types::{ContinueMode, StopExecution};
 
-use crate::TaskAccessProvider;
+use crate::TaskHook;
 
 /// Per-group mutexes for commands marked with a serial group (see
 /// [`Command::serial_group`]). At most one command per group runs at a time,
@@ -214,11 +215,11 @@ pub struct CacheRecord {
 /// - Saving to cache on success
 /// - Reporting errors and warnings
 ///
-/// It uses the concrete `TaskCache` from turborepo-run-cache and the run's
-/// error and warning collectors, and is generic over the task-access hook so
-/// that automatic caching works without this crate depending on
+/// It uses the concrete `TaskCache` from turborepo-run-cache, reports errors,
+/// warnings, and cache facts through its [`TaskOutcome`], and holds a
+/// [`TaskHook`] so automatic caching works without this crate depending on
 /// `turborepo-task-access`.
-pub struct TaskExecutor<A> {
+pub struct TaskExecutor {
     // Task identification
     pub task_id: TaskId<'static>,
     pub task_id_for_display: String,
@@ -237,7 +238,7 @@ pub struct TaskExecutor<A> {
     // Cache
     pub task_cache: TaskCache,
 
-    pub task_access: A,
+    pub task_hook: Arc<dyn TaskHook>,
 
     // Platform env validation
     pub platform_env: PlatformEnv,
@@ -246,7 +247,7 @@ pub struct TaskExecutor<A> {
     pub run_events: RunEventSender,
 }
 
-impl<A: TaskAccessProvider> TaskExecutor<A> {
+impl TaskExecutor {
     /// Execute the task.
     ///
     /// This is the main entry point for task execution. It:
@@ -308,9 +309,9 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
         // capture or cache writes.
         let execution = match &result {
             Ok(ExecOutcome::Success(SuccessOutcome::CacheHit)) => Some(tracker.cached().await),
-            Ok(ExecOutcome::Success(
-                SuccessOutcome::Run | SuccessOutcome::RunOutputError,
-            )) => Some(tracker.build_succeeded(0).await),
+            Ok(ExecOutcome::Success(SuccessOutcome::Run | SuccessOutcome::RunOutputError)) => {
+                Some(tracker.build_succeeded(0).await)
+            }
             Ok(ExecOutcome::Task { exit_code, message }) => {
                 let execution = tracker.build_failed(*exit_code, message).await;
                 match self.continue_on_error {
@@ -349,7 +350,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
         // execution while we walk the filesystem and write to cache.
         if should_save
             && self
-                .task_access
+                .task_hook
                 .can_cache(&self.task_hash, &self.task_id_for_display)
                 .unwrap_or(true)
         {
@@ -458,10 +459,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                         format!("command finished with error: {e}"),
                     ));
                     let error_string = e.to_string();
-                    errors.push(TaskError::from_spawn(
-                        self.task_id_for_display.clone(),
-                        e,
-                    ));
+                    errors.push(TaskError::from_spawn(self.task_id_for_display.clone(), e));
                     return Ok(ExecOutcome::Task {
                         exit_code: None,
                         message: error_string,
@@ -715,10 +713,7 @@ pub struct DryRunExecutor {
 
 impl DryRunExecutor {
     #[tracing::instrument(skip_all, fields(task = %self.task_id))]
-    pub async fn execute_dry_run(
-        &self,
-        run_events: &turborepo_log::RunEventSender,
-    ) -> TaskOutcome {
+    pub async fn execute_dry_run(&self, run_events: &turborepo_log::RunEventSender) -> TaskOutcome {
         let mut record = CacheRecord::default();
         if let Ok(Some(status)) = self.task_cache.exists().await {
             record.hit = Some(status);
@@ -1001,7 +996,7 @@ mod tests {
     #[derive(Clone, Copy, Default)]
     struct TestTaskAccess;
 
-    impl TaskAccessProvider for TestTaskAccess {
+    impl TaskHook for TestTaskAccess {
         fn is_enabled(&self) -> bool {
             false
         }
@@ -1014,7 +1009,9 @@ mod tests {
             None
         }
 
-        async fn save(&self) {}
+        fn save(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -1254,7 +1251,7 @@ mod tests {
         manager: ProcessManager,
         takes_input: bool,
         task_cache: TaskCache,
-    ) -> TaskExecutor<TestTaskAccess> {
+    ) -> TaskExecutor {
         TaskExecutor {
             task_id: TaskId::new("//", task).into_owned(),
             task_id_for_display: task.to_string(),
@@ -1266,7 +1263,7 @@ mod tests {
             takes_input,
             continue_on_error: ContinueMode::Never,
             task_cache,
-            task_access: TestTaskAccess,
+            task_hook: Arc::new(TestTaskAccess),
             platform_env: PlatformEnv::default(),
             run_events: RunEventSender::new(Arc::new(turborepo_log::Logger::new(vec![]))),
         }

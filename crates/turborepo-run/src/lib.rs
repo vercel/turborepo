@@ -62,7 +62,7 @@ use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_scope::Selection;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
-use turborepo_task_executor::{ExecConfig, TaskRunner, Visitor};
+use turborepo_task_executor::{ExecConfig, TaskHook, TaskRunner, Visitor};
 use turborepo_task_graph::{Built, TaskGraph};
 use turborepo_task_hash::{
     GlobalHashes, GlobalInputs, HashPlan, PackageInputsHashes, PrecomputedTask, TaskHasher,
@@ -762,13 +762,14 @@ impl Run {
         let Some(task_access) = self.plan.task_access.as_ref() else {
             unreachable!("runs are built with a session cache");
         };
+        let task_hook: Arc<dyn TaskHook> = Arc::new(task_access.clone());
         let dry_run = run_opts.dry_run.is_some();
         let mut visitor = Visitor::new(
             self.plan.workspace.as_ref(),
             self.session.run_cache().clone(),
             run_tracker,
             self.session.run_events().clone(),
-            task_access,
+            task_hook,
             exec,
             summary_config(run_opts),
             hash_config(run_opts),

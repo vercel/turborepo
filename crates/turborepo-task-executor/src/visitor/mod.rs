@@ -40,8 +40,8 @@ use turborepo_scm::OidHash;
 use turborepo_spanned::TURBO_SITE;
 use turborepo_task_graph::{ExecuteError, ExecutionOptions, TaskError};
 use turborepo_task_hash::{
-    DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig,
-    HashPlan, PackageInputsHashes, PrecomputedTask, TaskHashTracker, TaskHasher,
+    DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig, HashPlan,
+    PackageInputsHashes, PrecomputedTask, TaskHashTracker, TaskHasher,
 };
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::generic::GenericEventBuilder;
@@ -51,14 +51,14 @@ use turborepo_types::{
 };
 
 use crate::{
-    ExecConfig, ExecOutcome, InternalError as TaskInternalError, SuccessOutcome, TaskAccessProvider,
-    TaskGraph, TaskOutcome,
+    ExecConfig, ExecOutcome, InternalError as TaskInternalError, SuccessOutcome, TaskGraph,
+    TaskHook, TaskOutcome,
 };
 
 type TaskJoinHandle = tokio::task::JoinHandle<Result<TaskOutcome, TaskInternalError>>;
 
 // This holds the whole world
-pub struct Visitor<'a, A> {
+pub struct Visitor<'a> {
     global_env_mode: EnvMode,
     grouping_layer: Arc<GroupingLayer>,
     manager: ProcessManager,
@@ -67,7 +67,7 @@ pub struct Visitor<'a, A> {
     summary: SummaryConfig,
     run_cache: Arc<RunCache>,
     run_tracker: RunTracker,
-    task_access: &'a A,
+    task_hook: Arc<dyn TaskHook>,
     hash_plan: HashPlan<'a>,
     runner: TaskRunner,
     outcomes: Vec<TaskOutcome>,
@@ -227,7 +227,7 @@ fn write_join_error(f: &mut fmt::Formatter<'_>, context: &str, err: &JoinError) 
     }
 }
 
-impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
+impl<'a> Visitor<'a> {
     pub fn with_managed_environment(mut self, tools: Arc<dyn crate::ManagedEnvironment>) -> Self {
         self.managed_environment = Some(tools);
         self
@@ -242,7 +242,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         run_cache: Arc<RunCache>,
         run_tracker: RunTracker,
         run_events: RunEventSender,
-        task_access: &'a A,
+        task_hook: Arc<dyn TaskHook>,
         exec: ExecConfig<'a>,
         summary: SummaryConfig,
         hash_config: HashConfig,
@@ -297,7 +297,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
             summary,
             run_cache,
             run_tracker,
-            task_access,
+            task_hook,
             hash_plan: HashPlan::new(task_hasher, &repo.pkg_dep_graph, &repo.scm, exec.env_mode),
             runner,
             outcomes: Vec::new(),
@@ -539,7 +539,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         }
 
         // Write out the traced-config.json file if we have one
-        self.task_access.save().await;
+        self.task_hook.save().await;
 
         let mut task_errors = Vec::new();
         for outcome in &mut self.outcomes {
@@ -644,7 +644,6 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
     }
 }
 
-
 fn summary_state_from_outcomes(outcomes: &[TaskOutcome], internal_attempts: usize) -> SummaryState {
     let mut state = SummaryState {
         attempted: internal_attempts,
@@ -730,11 +729,7 @@ impl HashTrackerInfo for SummaryHashes<'_> {
     }
 
     fn expanded_outputs(&self, task_id: &TaskId) -> Option<Vec<AnchoredSystemPathBuf>> {
-        self.outcomes
-            .get(task_id)?
-            .cache
-            .expanded_outputs
-            .clone()
+        self.outcomes.get(task_id)?.cache.expanded_outputs.clone()
     }
 
     fn framework(&self, task_id: &TaskId) -> Option<String> {
@@ -746,6 +741,158 @@ impl HashTrackerInfo for SummaryHashes<'_> {
         task_id: &TaskId,
     ) -> Option<Vec<(turbopath::RelativeUnixPathBuf, String)>> {
         HashTrackerInfo::expanded_inputs(&self.hashes, task_id)
+    }
+}
+
+#[cfg(test)]
+mod outcome_summary_tests {
+    use turbopath::AnchoredSystemPathBuf;
+    use turborepo_run_summary::TaskExecutionSummary;
+    use turborepo_task_id::TaskId;
+    use turborepo_types::HashTrackerInfo;
+
+    use super::{ExecOutcome, SuccessOutcome, SummaryHashes, summary_state_from_outcomes};
+    use crate::{CacheRecord, TaskOutcome};
+
+    fn task(name: &str) -> TaskId<'static> {
+        TaskId::new("pkg", name).into_owned()
+    }
+
+    fn execution(exit_code: Option<i32>, error: Option<&str>) -> TaskExecutionSummary {
+        TaskExecutionSummary {
+            start_time: 10,
+            end_time: 20,
+            exit_code,
+            error: error.map(str::to_owned),
+        }
+    }
+
+    fn outcome(
+        name: &str,
+        result: ExecOutcome,
+        execution: Option<TaskExecutionSummary>,
+    ) -> TaskOutcome {
+        TaskOutcome {
+            task_id: task(name),
+            result,
+            cache: CacheRecord::default(),
+            execution,
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn outcomes_build_the_same_summary_counts_and_entries_as_task_events() {
+        let outcomes = vec![
+            outcome("dry", ExecOutcome::DryRun, None),
+            outcome(
+                "hit",
+                ExecOutcome::Success(SuccessOutcome::CacheHit),
+                Some(execution(Some(0), None)),
+            ),
+            outcome(
+                "run",
+                ExecOutcome::Success(SuccessOutcome::Run),
+                Some(execution(Some(0), None)),
+            ),
+            outcome(
+                "failed",
+                ExecOutcome::Task {
+                    exit_code: Some(2),
+                    message: "boom".to_owned(),
+                },
+                Some(execution(Some(2), Some("boom"))),
+            ),
+            outcome("shutdown", ExecOutcome::Shutdown, None),
+        ];
+
+        let state = summary_state_from_outcomes(&outcomes, 1);
+
+        assert_eq!(
+            state.attempted, 5,
+            "four tracked outcomes plus one internal error"
+        );
+        assert_eq!(state.success, 1);
+        assert_eq!(state.cached, 1);
+        assert_eq!(state.failed, 1);
+        assert_eq!(
+            state.tasks.len(),
+            4,
+            "dry runs are listed; canceled and internal tasks have no entry"
+        );
+        let dry = state
+            .tasks
+            .iter()
+            .find(|entry| entry.task_id == task("dry"))
+            .expect("dry-run task is listed");
+        assert!(
+            dry.execution.is_none(),
+            "dry runs list the task without execution facts"
+        );
+        let failed = state
+            .tasks
+            .iter()
+            .find(|entry| entry.task_id == task("failed"))
+            .expect("failed task is listed");
+        let failed_execution = failed
+            .execution
+            .as_ref()
+            .expect("failed execution is recorded");
+        assert_eq!(failed_execution.exit_code, Some(2));
+        assert_eq!(failed_execution.error.as_deref(), Some("boom"));
+        assert!(
+            state
+                .tasks
+                .iter()
+                .all(|entry| entry.task_id != task("shutdown"))
+        );
+    }
+
+    #[test]
+    fn dry_run_outcomes_do_not_count_as_attempted() {
+        let outcomes = vec![outcome("dry", ExecOutcome::DryRun, None)];
+
+        let state = summary_state_from_outcomes(&outcomes, 0);
+
+        assert_eq!(state.attempted, 0);
+        assert_eq!(state.tasks.len(), 1);
+        assert!(state.tasks[0].execution.is_none());
+    }
+
+    #[test]
+    fn summary_reads_cache_facts_from_outcomes() {
+        let outputs = vec![AnchoredSystemPathBuf::try_from("dist").unwrap()];
+        let mut outcome = outcome(
+            "hit",
+            ExecOutcome::Success(SuccessOutcome::CacheHit),
+            Some(execution(Some(0), None)),
+        );
+        outcome.cache = CacheRecord {
+            hit: Some(turborepo_cache::CacheHitMetadata {
+                source: turborepo_cache::CacheSource::Local,
+                time_saved: 42,
+                sha: Some("abc123".to_owned()),
+                dirty_hash: None,
+            }),
+            expanded_outputs: Some(outputs.clone()),
+        };
+        let outcomes = vec![outcome];
+        let summary_hashes =
+            SummaryHashes::new(turborepo_task_hash::TaskHashTracker::default(), &outcomes);
+
+        let hit = HashTrackerInfo::cache_status(&summary_hashes, &task("hit"))
+            .expect("cache hit comes from the outcome");
+        assert!(hit.local);
+        assert!(!hit.remote);
+        assert_eq!(hit.time_saved, 42);
+        assert_eq!(hit.sha.as_deref(), Some("abc123"));
+        assert_eq!(
+            HashTrackerInfo::expanded_outputs(&summary_hashes, &task("hit")),
+            Some(outputs)
+        );
+        assert!(HashTrackerInfo::cache_status(&summary_hashes, &task("missing")).is_none());
+        assert!(HashTrackerInfo::expanded_outputs(&summary_hashes, &task("missing")).is_none());
     }
 }
 
@@ -1023,12 +1170,12 @@ mod visitor_tests {
     };
 
     use super::{TaskRunner, Visitor};
-    use crate::{ExecConfig, TaskAccessProvider, TaskGraph};
+    use crate::{ExecConfig, TaskGraph, TaskHook};
 
     #[derive(Clone)]
     struct NoTaskAccess;
 
-    impl TaskAccessProvider for NoTaskAccess {
+    impl TaskHook for NoTaskAccess {
         fn is_enabled(&self) -> bool {
             false
         }
@@ -1041,7 +1188,9 @@ mod visitor_tests {
             None
         }
 
-        async fn save(&self) {}
+        fn save(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            Box::pin(async {})
+        }
     }
 
     #[cfg(windows)]
@@ -1219,7 +1368,7 @@ mod visitor_tests {
         let global_env_patterns: [String; 0] = [];
         let no_args: [String; 0] = [];
 
-        let task_access = NoTaskAccess;
+        let task_hook: Arc<dyn TaskHook> = Arc::new(NoTaskAccess);
         let run_tracker = RunTracker::new(
             Local::now(),
             "turbo run build".to_string(),
@@ -1245,7 +1394,7 @@ mod visitor_tests {
             run_cache,
             run_tracker,
             run_events,
-            &task_access,
+            task_hook,
             exec,
             SummaryConfig::default(),
             HashConfig {
