@@ -33,12 +33,18 @@ fn test_logout_while_logged_in() {
     mock_turbo_config(config_dir.path());
 
     let output = run_logout(config_dir.path());
-    assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
     assert!(
         stdout.contains("Logged out"),
         "expected 'Logged out', got: {stdout}"
     );
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
 }
 
 #[test]
@@ -70,7 +76,18 @@ fn test_logout_invalidates_by_default() {
         .arg("logout");
 
     let output = cmd.output().expect("failed to execute turbo");
-    assert!(!output.status.success(), "expected logout to fail");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+    assert!(
+        stderr.contains("could not logout. Something went wrong"),
+        "expected logout failure on stderr, got: {stderr}"
+    );
 
     let config = fs::read_to_string(turbo_config_path(config_dir.path()))
         .expect("expected config to remain on failed invalidate");

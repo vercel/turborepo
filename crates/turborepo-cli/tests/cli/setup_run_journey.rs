@@ -30,12 +30,24 @@ use serde_json::json;
 use sha2::{Digest, Sha256, Sha512};
 use turborepo_build_info::TurboState;
 use turborepo_setup::test_support::LoopbackServer;
+use turborepo_testkit as common;
 
-use crate::common;
+fn git(dir: &Path, args: &[&str]) {
+    turborepo_testkit::git(dir, args).unwrap();
+}
 
-const CA: &[u8] = include_bytes!("../fixtures/setup_upstream/ca.pem");
-const CERT: &[u8] = include_bytes!("../fixtures/setup_upstream/server.pem");
-const KEY: &[u8] = include_bytes!("../fixtures/setup_upstream/server-key.pem");
+const CA: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../turborepo/tests/fixtures/setup_upstream/ca.pem"
+));
+const CERT: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../turborepo/tests/fixtures/setup_upstream/server.pem"
+));
+const KEY: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../turborepo/tests/fixtures/setup_upstream/server-key.pem"
+));
 const ORIGINS: [&str; 2] = ["nodejs.org:443", "registry.npmjs.org:443"];
 const TOOLS_ONLY: &[&str] = &["setup", "--tools-only"];
 // Managed pnpm reports how turbo dispatched it, then runs `node` from PATH.
@@ -421,7 +433,7 @@ impl Journey {
         ] {
             fs::write(root.join(name), contents).unwrap();
         }
-        common::git(&root, &["init", "--quiet"]);
+        git(&root, &["init", "--quiet"]);
         Self {
             path: std::env::join_paths([poisoned, host]).unwrap(),
             upstream: Upstream::new(),
@@ -486,7 +498,7 @@ impl Journey {
     }
 
     fn command(&self, cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_turbo"));
+        let mut command = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"));
         command
             .env_clear()
             .current_dir(cwd)
@@ -870,7 +882,11 @@ fn repository_local_cli_pins_after_global_setup() {
     // A compatible copied pin is preserved, and the managed contract holds
     // through the handoff.
     fs::remove_file(&binary).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_turbo"), &binary).unwrap();
+    fs::copy(
+        turborepo_testkit::turbo_binary().expect("turbo binary"),
+        &binary,
+    )
+    .unwrap();
     let version = include_str!("../../../../version.txt")
         .lines()
         .next()
@@ -905,11 +921,11 @@ fn watch_uses_managed_tools_and_fails_on_drift() {
     let first = j.turbo(&j.root, TOOLS_ONLY, &[]);
     first.succeeds();
     let commit = |message: &str| {
-        common::git(&j.root, &["add", "."]);
-        common::git(&j.root, &["commit", "--quiet", "-m", message]);
+        git(&j.root, &["add", "."]);
+        git(&j.root, &["commit", "--quiet", "-m", message]);
     };
-    common::git(&j.root, &["config", "user.email", "journey@example.com"]);
-    common::git(&j.root, &["config", "user.name", "journey"]);
+    git(&j.root, &["config", "user.email", "journey@example.com"]);
+    git(&j.root, &["config", "user.name", "journey"]);
     commit("setup");
     let seen = j.upstream.connects().len();
     let args = ["watch", "build", "--ui=stream"];

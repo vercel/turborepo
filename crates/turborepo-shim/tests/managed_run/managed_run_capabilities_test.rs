@@ -89,7 +89,7 @@ fn assert_empty_report(output: &Output) {
 }
 
 fn binary() -> PathBuf {
-    assert_cmd::cargo::cargo_bin("turbo")
+    turborepo_testkit::turbo_binary().expect("turbo binary")
 }
 
 fn native_package(root: &Path) -> PathBuf {

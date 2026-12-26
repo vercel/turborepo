@@ -8,6 +8,11 @@ description = "Shim for invoking the correct turbo binary version in Turborepo"
 [package.metadata]
 concept = "The choice of which `turbo` binary runs an invocation, and the hand-off."
 
+[features]
+default = ["rustls-tls"]
+native-tls = ["turborepo-testkit/native-tls"]
+rustls-tls = ["turborepo-testkit/rustls-tls"]
+
 [lints]
 workspace = true
 
@@ -53,6 +58,12 @@ crossterm = "0.27"
 turborepo-process = { workspace = true }
 
 [dev-dependencies]
+assert_cmd = { workspace = true }
+nix = { workspace = true, features = ["signal"] }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+turborepo-cli = { workspace = true, features = ["test-support"] }
+turborepo-setup = { path = "../turborepo-setup" }
+turborepo-testkit = { workspace = true }
+turborepo-tool-install = { workspace = true }

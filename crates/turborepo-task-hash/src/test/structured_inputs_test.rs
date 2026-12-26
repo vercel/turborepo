@@ -21,7 +21,6 @@ fn package_inputs_hashes(
         graph,
         &definitions,
         repo_root,
-        None,
         true,
     )
     .unwrap()
@@ -96,7 +95,6 @@ fn deferred_task_hash(
             DeferredHashInputs {
                 scm: &SCM::new(repo_root),
                 repo_root,
-                repo_index: None,
                 dependency_output_hashes: None,
                 dependency_output_producers: &HashSet::new(),
             },
@@ -276,7 +274,6 @@ async fn eager_hash_dedup_preserves_input_provenance() {
             &graph,
             &definitions,
             &root,
-            None,
             true,
         )
         .unwrap()

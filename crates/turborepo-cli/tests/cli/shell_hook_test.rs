@@ -205,7 +205,7 @@ fn session(
         return None;
     };
     let home = temp.join("home");
-    let turbo = assert_cmd::cargo::cargo_bin("turbo");
+    let turbo = turborepo_testkit::turbo_binary().expect("turbo binary");
     let turbo = turbo.display();
     // bash and zsh run real prompts. Without a terminal, fish and pwsh never
     // draw one, so the test fires their prompt hooks after every command.

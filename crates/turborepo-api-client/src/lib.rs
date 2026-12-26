@@ -6,6 +6,7 @@
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_macros)]
 
 use std::{
     backtrace::Backtrace,

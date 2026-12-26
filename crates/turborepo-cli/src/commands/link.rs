@@ -18,9 +18,14 @@ use turborepo_secret::Credential;
 #[cfg(not(test))]
 use turborepo_style::CYAN;
 use turborepo_style::{BOLD, DialoguerTheme, GREY};
+use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_vercel_api::{CachingStatus, Team};
 
-use crate::{commands::ConfigCtx, config};
+use crate::{
+    cli::{CliCommand, Error as CliError},
+    commands::ConfigCtx,
+    config,
+};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -165,6 +170,43 @@ pub(crate) async fn verify_caching_enabled<'a>(
         CachingStatus::OverLimit => Err(Error::UsageLimit),
         CachingStatus::Paused => Err(Error::SpendingPaused),
         CachingStatus::Enabled => Ok(()),
+    }
+}
+
+/// Links the repository to a Vercel scope and enables Remote Caching.
+pub(crate) struct Link {
+    pub no_gitignore: bool,
+    pub scope: Option<String>,
+    pub yes: bool,
+}
+
+/// The test-run early return or the configuration the link command reads.
+pub(crate) enum LinkContext {
+    TestRun,
+    Config(Box<ConfigCtx>),
+}
+
+pub(crate) fn warn_on_team_flag(team_flag: bool) {
+    if team_flag {
+        warn!("team flag does not set the scope for linking. Use --scope instead.");
+    }
+}
+
+impl CliCommand for Link {
+    type Context = LinkContext;
+    const NAME: &'static str = "link";
+
+    async fn run(self, context: LinkContext, event: CommandEventBuilder) -> Result<i32, CliError> {
+        let base = match context {
+            LinkContext::TestRun => {
+                turborepo_stdio::stdoutln!("Link test run successful");
+                return Ok(0);
+            }
+            LinkContext::Config(base) => *base,
+        };
+        event.track_ui_mode(base.ui_mode());
+        link(&base, self.scope, !self.no_gitignore, self.yes).await?;
+        Ok(0)
     }
 }
 

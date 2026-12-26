@@ -327,7 +327,6 @@ mod tests {
                 &[],
                 false,
                 None,
-                None,
             )
             .unwrap();
         assert!(hashes.contains_key(&RelativeUnixPathBuf::new("package.json").unwrap()));
@@ -348,11 +347,12 @@ mod tests {
         test_utils::commit_all(&git_root);
 
         let scm = SCM::new(&repo_root);
-        let index = scm.build_repo_index(16).unwrap();
+        let index = std::sync::Arc::new(scm.build_repo_index(16).unwrap());
+        let scm = scm.with_repo_index(index);
         let package = AnchoredSystemPath::new("packages/app").unwrap();
         let inputs = ["src/**", "../other/sibling.txt"];
         let hashes = scm
-            .get_package_file_hashes::<&str>(&repo_root, package, &inputs, true, None, Some(&index))
+            .get_package_file_hashes::<&str>(&repo_root, package, &inputs, true, None)
             .unwrap();
 
         let mut keys: Vec<_> = hashes.keys().map(|key| key.as_str()).collect();

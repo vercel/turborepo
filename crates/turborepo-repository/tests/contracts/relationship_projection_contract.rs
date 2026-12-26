@@ -8,8 +8,11 @@ use turborepo_repository::{
     package_graph::{PackageGraph, PackageName, PruneDependencyMode},
     package_json::PackageJson,
 };
+use turborepo_testkit::{combined_output, run_turbo, setup};
 
-use crate::common::{combined_output, git, run_turbo, setup};
+fn git(dir: &Path, args: &[&str]) {
+    turborepo_testkit::git(dir, args).unwrap();
+}
 
 const FIXTURE: &str = "relationship_projection_contract";
 

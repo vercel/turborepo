@@ -44,7 +44,11 @@ fn peer(report: &str) -> (tempfile::TempDir, PathBuf) {
     let binary = temp
         .path()
         .join(if cfg!(windows) { "peer.exe" } else { "peer" });
-    fs::copy(env!("CARGO_BIN_EXE_echo_args"), &binary).unwrap();
+    fs::copy(
+        turborepo_testkit::echo_args_binary().expect("echo_args binary"),
+        &binary,
+    )
+    .unwrap();
     fs::write(temp.path().join("capability-peer.txt"), report).unwrap();
     (temp, binary)
 }

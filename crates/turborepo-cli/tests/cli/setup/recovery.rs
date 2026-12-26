@@ -182,7 +182,7 @@ impl Repo {
 
     /// `turbo`, routed through `proxy`.
     pub(super) fn command(&self, words: &[&str], proxy: &TcpListener) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_turbo"));
+        let mut command = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"));
         let proxy = format!("http://{}", proxy.local_addr().unwrap());
         command
             .env_clear()
@@ -323,7 +323,7 @@ impl Repo {
             }
             Ok(())
         };
-        crate::common::setup::install_tools(&clone, &self.store(), tools, None, stage);
+        turborepo_testkit::setup::install_tools(&clone, &self.store(), tools, None, stage);
     }
 
     /// How many trees the tool store holds.
@@ -340,12 +340,12 @@ impl Repo {
 
     /// The tool store this repository's home locates.
     pub(super) fn store(&self) -> PathBuf {
-        crate::common::setup::user_tool_store(&self.home, None)
+        turborepo_testkit::setup::user_tool_store(&self.home, None)
     }
 
     /// The setup record's bytes, if it names a usable environment.
     pub(super) fn inventory(&self) -> Option<Vec<u8>> {
-        let installed = crate::common::setup::installed(&self.root, &self.store())?;
+        let installed = turborepo_testkit::setup::installed(&self.root, &self.store())?;
         assert_eq!(installed.tools.len(), 2);
         Some(installed.record)
     }
@@ -485,7 +485,7 @@ fn killed_additional_tool_download_publishes_nothing_and_recovers_from_the_store
     assert_eq!(child.wait().unwrap().signal(), Some(Signal::SIGKILL as i32));
     drop(held);
     repo.assert_committed();
-    assert!(crate::common::setup::installed(&repo.root, &repo.store()).is_none());
+    assert!(turborepo_testkit::setup::installed(&repo.root, &repo.store()).is_none());
     assert_eq!(repo.trees(), 2, "no unverified bytes may reach the store");
     repo.expect(
         CHECK,
@@ -498,7 +498,7 @@ fn killed_additional_tool_download_publishes_nothing_and_recovers_from_the_store
         !diagnostic_contains(&text, "node 24.0.0 [distribution]"),
         "{text}"
     );
-    assert!(crate::common::setup::installed(&repo.root, &repo.store()).is_none());
+    assert!(turborepo_testkit::setup::installed(&repo.root, &repo.store()).is_none());
     // Another clone installs the tool, which completes the cohort here
     // without traffic.
     repo.seed_store(&["node", "pnpm", "fixture"]);

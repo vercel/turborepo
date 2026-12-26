@@ -23,12 +23,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use turborepo_testkit::{run_turbo_with_env, setup};
 use turborepo_trace_tasks::{
     Options, TaskRef, analyze_package,
     sources::{Fsx, SourceCx, TaskSource, Workspace, turbo::Turbo},
 };
-
-use crate::common::{run_turbo_with_env, setup};
 
 /// `p` with `.` and `..` resolved lexically.
 fn normalize(p: &Path) -> PathBuf {
@@ -54,7 +53,9 @@ struct Declared {
 }
 
 fn fixtures() -> Vec<String> {
-    let dir = crate::common::manifest_dir().join("../../turborepo-tests/integration/fixtures");
+    let dir = turborepo_testkit::workspace_root()
+        .expect("workspace root")
+        .join("turborepo-tests/integration/fixtures");
     let mut out: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()

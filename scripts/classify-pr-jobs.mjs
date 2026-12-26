@@ -56,6 +56,7 @@ function parseCargoManifest(tomlText) {
   let section = "";
   let packageName;
   const deps = new Set();
+  const devDeps = new Set();
 
   for (const rawLine of tomlText.split(/\r?\n/)) {
     const line = rawLine.replace(/#.*$/, "").trim();
@@ -75,27 +76,31 @@ function parseCargoManifest(tomlText) {
       continue;
     }
 
-    const isDepSection =
-      section === "dependencies" ||
+    const isDevSection =
       section === "dev-dependencies" ||
+      /\.dev-dependencies$/.test(section);
+    const isDepSection =
+      isDevSection ||
+      section === "dependencies" ||
       section === "build-dependencies" ||
-      /\.(dependencies|dev-dependencies|build-dependencies)$/.test(section);
+      /\.(dependencies|build-dependencies)$/.test(section);
 
     if (isDepSection) {
+      const target = isDevSection ? devDeps : deps;
       // Check for renamed dependency `alias = { package = "real-name", ... }`
       const pkgMatch = line.match(/\bpackage\s*=\s*"([^"]+)"/);
       if (pkgMatch) {
-        deps.add(pkgMatch[1]);
+        target.add(pkgMatch[1]);
         continue;
       }
       const keyMatch = line.match(/^([A-Za-z0-9_-]+)\s*=/);
       if (keyMatch) {
-        deps.add(keyMatch[1]);
+        target.add(keyMatch[1]);
       }
     }
   }
 
-  return { packageName, deps };
+  return { packageName, deps, devDeps };
 }
 
 /**
@@ -135,7 +140,8 @@ export function computeNapiCratePrefixes(repoRoot) {
     if (parsed.packageName) {
       packagesByName.set(parsed.packageName, {
         prefix,
-        deps: parsed.deps
+        deps: parsed.deps,
+        devDeps: parsed.devDeps
       });
     }
   }
@@ -146,10 +152,12 @@ export function computeNapiCratePrefixes(repoRoot) {
 
   const visited = new Set();
   const prefixes = new Set();
-  const queue = ["turborepo-napi"];
+  // Cargo compiles dev-dependencies only for the package under test, never
+  // for its dependencies.
+  const queue = [{ name: "turborepo-napi", includeDev: true }];
 
   while (queue.length > 0) {
-    const name = queue.pop();
+    const { name, includeDev } = queue.pop();
     if (visited.has(name)) continue;
     visited.add(name);
 
@@ -157,9 +165,10 @@ export function computeNapiCratePrefixes(repoRoot) {
     if (!pkg) continue;
     prefixes.add(pkg.prefix);
 
-    for (const dep of pkg.deps) {
+    const deps = includeDev ? [...pkg.deps, ...pkg.devDeps] : pkg.deps;
+    for (const dep of deps) {
       if (packagesByName.has(dep) && !visited.has(dep)) {
-        queue.push(dep);
+        queue.push({ name: dep, includeDev: false });
       }
     }
   }

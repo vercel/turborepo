@@ -3,7 +3,7 @@ use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf, PathError};
 
 use crate::{
-    Error, GitHashes, GitRepo, RepoGitIndex, SCM,
+    Error, GitHashes, GitRepo, SCM,
     hash_object::{hash_discovered_objects, hash_objects},
 };
 
@@ -39,7 +39,7 @@ impl SCM {
         }
     }
 
-    #[tracing::instrument(skip(self, turbo_root, package_path, inputs, on_method, repo_index))]
+    #[tracing::instrument(skip(self, turbo_root, package_path, inputs, on_method))]
     pub fn get_package_file_hashes<S: AsRef<str>>(
         &self,
         turbo_root: &AbsoluteSystemPath,
@@ -47,7 +47,6 @@ impl SCM {
         inputs: &[S],
         include_default_files: bool,
         on_method: Option<&mut dyn FnMut(FileHashMethod)>,
-        repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
         let spec = crate::input_selection::InputSpec::for_package(
             turbo_root,
@@ -55,7 +54,7 @@ impl SCM {
             inputs,
             include_default_files,
         )?;
-        self.get_input_file_hashes(&spec, on_method, repo_index)
+        self.get_input_file_hashes(&spec, on_method)
     }
 
     /// Hash only the selected inputs, without package defaults or mandatory
@@ -65,17 +64,15 @@ impl SCM {
         turbo_root: &AbsoluteSystemPath,
         package_path: &AnchoredSystemPath,
         inputs: &[S],
-        repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
         let spec = crate::input_selection::InputSpec::exact(turbo_root, package_path, inputs)?;
-        self.get_input_file_hashes(&spec, None, repo_index)
+        self.get_input_file_hashes(&spec, None)
     }
 
     fn get_input_file_hashes(
         &self,
         spec: &crate::input_selection::InputSpec,
         on_method: Option<&mut dyn FnMut(FileHashMethod)>,
-        repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
         let hashes = match self {
             SCM::Manual(_) => {
@@ -85,7 +82,7 @@ impl SCM {
                 crate::manual::get_input_file_hashes_without_git(spec, None, None)
             }
             SCM::Git(git) => {
-                let result = git.get_package_file_hashes_for_spec(spec, repo_index);
+                let result = git.get_package_file_hashes_for_spec(spec);
                 match result {
                     Ok(hashes) => {
                         if let Some(on_method) = on_method {
@@ -143,8 +140,8 @@ impl SCM {
         package_path: &AnchoredSystemPath,
         inclusions: &[String],
         exclusions: &[String],
-        repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
+        let repo_index = self.repo_index();
         let SCM::Git(git) = self else {
             return Ok(GitHashes::new());
         };
@@ -241,7 +238,6 @@ impl SCM {
             turbo_root,
             &full_pkg_path,
             &pkg_prefix,
-            repo_index,
             candidates,
             &mut hashes,
         )?;
@@ -301,7 +297,6 @@ impl GitRepo {
         package_path: &AnchoredSystemPath,
         inputs: &[S],
         include_default_files: bool,
-        repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
         let spec = crate::input_selection::InputSpec::for_package(
             turbo_root,
@@ -309,14 +304,13 @@ impl GitRepo {
             inputs,
             include_default_files,
         )?;
-        self.get_package_file_hashes_for_spec(&spec, repo_index)
+        self.get_package_file_hashes_for_spec(&spec)
     }
 
-    #[tracing::instrument(skip(self, spec, repo_index))]
+    #[tracing::instrument(skip(self, spec))]
     fn get_package_file_hashes_for_spec(
         &self,
         spec: &crate::input_selection::InputSpec,
-        repo_index: Option<&RepoGitIndex>,
     ) -> Result<GitHashes, Error> {
         let turbo_root = spec.turbo_root();
         let package_path = spec.package_path();
@@ -331,7 +325,7 @@ impl GitRepo {
             self.git_attrs(),
             self.slowest_files.as_ref(),
         );
-        match repo_index {
+        match self.repo_index.as_deref() {
             Some(index) => {
                 let files = crate::input_selection::select(spec, index)?;
                 crate::input_selection::hash(&files, index, &policy)
@@ -425,7 +419,6 @@ impl GitRepo {
         turbo_root: &AbsoluteSystemPath,
         full_pkg_path: &AbsoluteSystemPath,
         pkg_prefix: &turbopath::RelativeUnixPathBuf,
-        repo_index: Option<&RepoGitIndex>,
         candidate_paths: Vec<turbopath::RelativeUnixPathBuf>,
         hashes: &mut GitHashes,
     ) -> Result<(), Error> {
@@ -433,7 +426,7 @@ impl GitRepo {
             return Ok(());
         }
 
-        let (known_hashes, mut to_hash) = if let Some(index) = repo_index {
+        let (known_hashes, mut to_hash) = if let Some(index) = self.repo_index.as_deref() {
             index.partition_existing_paths_for_hashing(candidate_paths)
         } else {
             (Vec::new(), candidate_paths)
@@ -481,7 +474,7 @@ mod tests {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf, RelativeUnixPathBuf};
 
     use super::*;
-    use crate::{OidHash, manual::get_package_file_hashes_without_git};
+    use crate::{OidHash, RepoGitIndex, manual::get_package_file_hashes_without_git};
 
     fn tmp_dir() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
         let tmp_dir = tempfile::tempdir().unwrap();
@@ -517,6 +510,119 @@ mod tests {
     }
 
     #[test]
+    fn scm_repo_index_view_serves_inputs_explicit_and_tracked_outputs() -> Result<(), Error> {
+        let (_tmp, root) = tmp_dir();
+        setup_repository(&root);
+        let package_path = AnchoredSystemPathBuf::try_from("packages/app")?;
+        let package_dir = root.join_components(&["packages", "app"]);
+        let write = |parts: &[&str], contents: &str| {
+            let path = package_dir.join_components(parts);
+            path.ensure_dir().unwrap();
+            path.create_with_contents(contents).unwrap();
+        };
+        write(&["package.json"], "{}\n");
+        write(&["src", "keep.ts"], "keep\n");
+        write(&["src", "negative.ts"], "negative\n");
+        write(&["ignored.log"], "ignored\n");
+        write(&["tracked-ignored.txt"], "tracked ignored\n");
+        write(&["dist", "tracked.js"], "tracked output\n");
+        root.join_component(".gitignore")
+            .create_with_contents(
+                "packages/app/ignored.log\npackages/app/dist/\npackages/app/tracked-ignored.txt\n",
+            )
+            .unwrap();
+        require_git_cmd(
+            &root,
+            &[
+                "add",
+                "-f",
+                "packages/app/tracked-ignored.txt",
+                "packages/app/dist/tracked.js",
+            ],
+        );
+        commit_all(&root);
+        write(&["src", "untracked.ts"], "untracked\n");
+        write(&["dist", "generated.js"], "generated\n");
+
+        let plain = SCM::new(&root);
+        let index = std::sync::Arc::new(
+            plain
+                .build_repo_index(usize::MAX)
+                .expect("repository index"),
+        );
+        let indexed = plain.clone().with_repo_index(index);
+
+        let sorted_names = |hashes: &GitHashes| {
+            let mut names: Vec<String> = hashes.keys().map(|key| key.as_str().to_owned()).collect();
+            names.sort();
+            names
+        };
+        let exact_inputs: &[&str] = &["src/keep.ts", "!src/keep.ts", "missing.ts"];
+        let named_ignored: &[&str] = &["ignored.log"];
+        let inputs: &[&str] = &["src/**", "!src/negative.ts"];
+        let outputs = vec!["dist/**".to_owned()];
+        for (label, scm) in [("plain", &plain), ("indexed", &indexed)] {
+            let defaults =
+                scm.get_package_file_hashes::<&str>(&root, &package_path, &[], false, None)?;
+            assert_eq!(
+                sorted_names(&defaults),
+                [
+                    "dist/tracked.js",
+                    "package.json",
+                    "src/keep.ts",
+                    "src/negative.ts",
+                    "src/untracked.ts",
+                    "tracked-ignored.txt",
+                ],
+                "{label}: default inputs"
+            );
+            assert!(
+                !defaults.contains_key(&RelativeUnixPathBuf::new("ignored.log").unwrap()),
+                "{label}: ignored paths stay out of defaults"
+            );
+            assert!(
+                !defaults.contains_key(&RelativeUnixPathBuf::new("dist/generated.js").unwrap()),
+                "{label}: ignored outputs stay out of defaults"
+            );
+
+            let selected =
+                scm.get_package_file_hashes(&root, &package_path, inputs, false, None)?;
+            assert_eq!(
+                sorted_names(&selected),
+                ["package.json", "src/keep.ts", "src/untracked.ts"],
+                "{label}: explicit inputs"
+            );
+
+            let ignored =
+                scm.get_package_file_hashes(&root, &package_path, named_ignored, false, None)?;
+            assert_eq!(
+                sorted_names(&ignored),
+                ["ignored.log", "package.json"],
+                "{label}: named ignored input"
+            );
+
+            let exact = scm.get_explicit_input_file_hashes(&root, &package_path, exact_inputs)?;
+            assert!(exact.is_empty(), "{label}: negative exact selection");
+
+            let tracked = scm.get_tracked_output_hashes(&root, &package_path, &outputs, &[])?;
+            assert_eq!(
+                sorted_names(&tracked),
+                ["dist/tracked.js"],
+                "{label}: tracked outputs"
+            );
+            let excluded = scm.get_tracked_output_hashes(
+                &root,
+                &package_path,
+                &outputs,
+                &["dist/tracked.js".to_owned()],
+            )?;
+            assert!(excluded.is_empty(), "{label}: excluded tracked output");
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn test_tracked_outputs_with_nested_turbo_root_and_no_git_index() {
         let (_tmp, root) = tmp_dir();
         setup_repository(&root);
@@ -529,27 +635,24 @@ mod tests {
         let scm = SCM::new(&turbo_root);
         // An unborn repository may have no index yet; generated outputs are not inputs.
         assert!(
-            scm.get_tracked_output_hashes(&turbo_root, package_path, &inclusions, &[], None)
+            scm.get_tracked_output_hashes(&turbo_root, package_path, &inclusions, &[])
                 .unwrap()
                 .is_empty()
         );
         assert!(
             SCM::Manual(crate::FileHashMode::ContentOnly)
-                .get_tracked_output_hashes(&turbo_root, package_path, &inclusions, &[], None)
+                .get_tracked_output_hashes(&turbo_root, package_path, &inclusions, &[])
                 .unwrap()
                 .is_empty()
         );
         require_git_cmd(&root, &["add", "."]);
         for indexed in [false, true] {
-            let index = indexed.then(|| scm.build_repo_index(16).unwrap());
+            let scm = match indexed.then(|| scm.build_repo_index(16).unwrap()) {
+                Some(index) => scm.clone().with_repo_index(std::sync::Arc::new(index)),
+                None => scm.clone(),
+            };
             let hashes = scm
-                .get_tracked_output_hashes(
-                    &turbo_root,
-                    package_path,
-                    &inclusions,
-                    &[],
-                    index.as_ref(),
-                )
+                .get_tracked_output_hashes(&turbo_root, package_path, &inclusions, &[])
                 .unwrap();
             assert_eq!(hashes.len(), 1);
             assert!(hashes.contains_key(&RelativeUnixPathBuf::new("dist/LICENSE").unwrap()));
@@ -593,10 +696,11 @@ mod tests {
         let package = AnchoredSystemPath::new("").unwrap();
         let outputs = vec!["dist/**".to_owned()];
         let fallback = scm
-            .get_tracked_output_hashes(&root, package, &outputs, &[], None)
+            .get_tracked_output_hashes(&root, package, &outputs, &[])
             .unwrap();
-        let indexed = scm
-            .get_tracked_output_hashes(&root, package, &outputs, &[], Some(&index))
+        let indexed_scm = scm.clone().with_repo_index(std::sync::Arc::new(index));
+        let indexed = indexed_scm
+            .get_tracked_output_hashes(&root, package, &outputs, &[])
             .unwrap();
         assert_eq!(fallback, indexed);
         assert_eq!(fallback.len(), 1);
@@ -617,7 +721,6 @@ mod tests {
                 AnchoredSystemPath::new("packages/app").unwrap(),
                 &["dist/**".to_owned()],
                 &[],
-                None,
             )
             .unwrap()
             .is_empty()
@@ -639,7 +742,6 @@ mod tests {
                 AnchoredSystemPath::new("packages/app").unwrap(),
                 &["dist/**".to_owned()],
                 &[],
-                None,
             )
         };
         assert_eq!(read().unwrap().len(), 1);
@@ -704,7 +806,7 @@ mod tests {
                 (vec!["turbo.jsonc"], vec!["turbo.jsonc"]),
             ] {
                 let hashes = scm
-                    .get_explicit_input_file_hashes(&root, &package, &patterns, None)
+                    .get_explicit_input_file_hashes(&root, &package, &patterns)
                     .unwrap();
                 let mut actual: Vec<_> = hashes.keys().map(|path| path.as_str()).collect();
                 let mut expected = expected;
@@ -731,7 +833,7 @@ mod tests {
         let pkg_path = git_root.anchor(&git_root).unwrap();
         let scm = SCM::new(&git_root);
         let hashes = scm
-            .get_package_file_hashes(&git_root, &pkg_path, &["link"], false, None, None)
+            .get_package_file_hashes(&git_root, &pkg_path, &["link"], false, None)
             .unwrap();
         assert!(hashes.contains_key(&RelativeUnixPathBuf::new("link/input.txt").unwrap()));
 
@@ -798,8 +900,7 @@ mod tests {
         let root_package = AnchoredSystemPathBuf::try_from("")?;
         let inputs = ["**/*", ".git/config"];
 
-        let git_hashes =
-            git.get_package_file_hashes(&repo_root, &root_package, &inputs, true, None)?;
+        let git_hashes = git.get_package_file_hashes(&repo_root, &root_package, &inputs, true)?;
         let fallback_hashes = get_package_file_hashes_without_git(
             &repo_root,
             &root_package,
@@ -897,7 +998,7 @@ mod tests {
         let inputs = ["**/*", ".git"];
 
         let git_hashes =
-            git.get_package_file_hashes(&worktree_root, &root_package, &inputs, true, None)?;
+            git.get_package_file_hashes(&worktree_root, &root_package, &inputs, true)?;
         let fallback_hashes = get_package_file_hashes_without_git(
             &worktree_root,
             &root_package,
@@ -952,7 +1053,6 @@ mod tests {
                 &[],
                 false,
                 Some(&mut |method| reported.push(method)),
-                None,
             )
             .unwrap();
         let mut expected = GitHashes::new();
@@ -986,7 +1086,6 @@ mod tests {
                 &[],
                 false,
                 Some(&mut |method| manual_reported.push(method)),
-                None,
             )
             .unwrap();
         assert_eq!(manual_reported, vec![FileHashMethod::Manual]);
@@ -1004,7 +1103,6 @@ mod tests {
                 &[],
                 false,
                 Some(&mut |method| git_reported.push(method)),
-                None,
             )
             .unwrap();
         assert_eq!(git_reported, vec![FileHashMethod::Git]);
@@ -1213,8 +1311,7 @@ mod tests {
                 "bfe53d766e64d78f80050b73cd1c88095bc70abb",
             ),
         ]);
-        let hashes =
-            git.get_package_file_hashes::<&str>(&repo_root, &package_path, &[], false, None)?;
+        let hashes = git.get_package_file_hashes::<&str>(&repo_root, &package_path, &[], false)?;
         assert_eq!(hashes, all_expected);
 
         // add the new root file as an option
@@ -1340,13 +1437,7 @@ mod tests {
             }));
 
             let hashes = git
-                .get_package_file_hashes(
-                    &repo_root,
-                    &package_path,
-                    inputs,
-                    *include_default_files,
-                    None,
-                )
+                .get_package_file_hashes(&repo_root, &package_path, inputs, *include_default_files)
                 .unwrap();
             assert_eq!(hashes, expected);
         }
@@ -1435,7 +1526,7 @@ mod tests {
         // This is the call that previously failed with "is not parent of"
         let package_path = AnchoredSystemPathBuf::try_from("my-pkg")?;
         let hashes =
-            git.get_package_file_hashes::<&str>(&worktree_path, &package_path, &[], false, None)?;
+            git.get_package_file_hashes::<&str>(&worktree_path, &package_path, &[], false)?;
 
         assert!(
             hashes.contains_key(&RelativeUnixPathBuf::new("index.js").unwrap()),
@@ -1494,7 +1585,7 @@ mod tests {
         let scm = SCM::new_with_git_root(&turbo_root, git_root);
         let package_path = AnchoredSystemPath::new("my-pkg")?;
         let hashes = |scm: &SCM| {
-            scm.get_package_file_hashes::<&str>(&turbo_root, package_path, &[], false, None, None)
+            scm.get_package_file_hashes::<&str>(&turbo_root, package_path, &[], false, None)
         };
 
         let before = hashes(&scm)?;
@@ -1563,7 +1654,7 @@ mod tests {
         let package_path = AnchoredSystemPathBuf::try_from("my-pkg")?;
 
         let hashes =
-            git.get_package_file_hashes(&turbo_root, &package_path, &["**/*-file"], false, None)?;
+            git.get_package_file_hashes(&turbo_root, &package_path, &["**/*-file"], false)?;
 
         let expected = to_hash_map(&[
             ("committed-file", "3a29e62ea9ba15c4a4009d1f605d391cdd262033"),
@@ -1694,7 +1785,6 @@ mod tests {
                 &package_path,
                 inputs,
                 *include_default_files,
-                None,
             )?;
             if let Some(expect_outside) = expect_outside {
                 assert_eq!(
@@ -1824,7 +1914,6 @@ mod tests {
             &package_path,
             &["../../crates/lib/**", "!../../crates/lib/.turbo/**"],
             true,
-            None,
         )?;
 
         assert!(
@@ -1893,8 +1982,7 @@ mod tests {
         let SCM::Git(git) = SCM::new(&repo_root) else {
             panic!("expected git SCM");
         };
-        let git_hashes =
-            git.get_package_file_hashes(&repo_root, &package_path, &inputs, true, None)?;
+        let git_hashes = git.get_package_file_hashes(&repo_root, &package_path, &inputs, true)?;
         let manual_hashes = get_package_file_hashes_without_git(
             &repo_root,
             &package_path,
@@ -1956,7 +2044,8 @@ mod tests {
             ["packages", "app"].join(std::path::MAIN_SEPARATOR_STR),
         )?;
         let git = SCM::new(&repo_root);
-        let index = git.build_repo_index(usize::MAX);
+        let index = std::sync::Arc::new(git.build_repo_index(usize::MAX).unwrap());
+        let indexed = git.clone().with_repo_index(index);
         let manual = SCM::Manual(crate::FileHashMode::ContentOnly);
         fn keys(hashes: &GitHashes) -> Vec<&str> {
             let mut keys: Vec<&str> = hashes.keys().map(|key| key.as_str()).collect();
@@ -1978,17 +2067,9 @@ mod tests {
             "src/index.ts",
             "src/not-skip.ts",
         ];
-        for (label, scm, repo_index) in [
-            ("git", &git, None),
-            ("git-index", &git, index.as_ref()),
-            ("manual", &manual, None),
-        ] {
-            let hashes = scm.get_explicit_input_file_hashes(
-                &repo_root,
-                &package_path,
-                &exact_inputs,
-                repo_index,
-            )?;
+        for (label, scm) in [("git", &git), ("git-index", &indexed), ("manual", &manual)] {
+            let hashes =
+                scm.get_explicit_input_file_hashes(&repo_root, &package_path, &exact_inputs)?;
             assert_eq!(keys(&hashes), expected_exact, "exact {label}");
         }
 
@@ -2000,18 +2081,13 @@ mod tests {
             "src/index.ts",
             "src/not-skip.ts",
         ];
-        for (label, scm, repo_index) in [
-            ("git", &git, None),
-            ("git-index", &git, index.as_ref()),
-            ("manual", &manual, None),
-        ] {
+        for (label, scm) in [("git", &git), ("git-index", &indexed), ("manual", &manual)] {
             let hashes = scm.get_package_file_hashes(
                 &repo_root,
                 &package_path,
                 &default_inputs,
                 true,
                 None,
-                repo_index,
             )?;
             assert_eq!(keys(&hashes), expected_default, "defaults {label}");
         }
@@ -2092,7 +2168,6 @@ mod tests {
                 &repo_root,
                 &package_path,
                 &["../../../outside.txt"],
-                None,
             )?;
             assert_eq!(
                 included.len(),
@@ -2104,7 +2179,6 @@ mod tests {
                 &repo_root,
                 &package_path,
                 &["../../../outside.txt", "!../../../outside.txt"],
-                None,
             )?;
             assert!(
                 excluded.is_empty(),
@@ -2157,7 +2231,7 @@ mod tests {
         // Hash via git path
         let git = SCM::new(&repo_root);
         let git_hashes = git
-            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None, None)
+            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
         // Hash via manual path
@@ -2230,7 +2304,7 @@ mod tests {
         // Hash via git path
         let git = SCM::new(&repo_root);
         let git_hashes = git
-            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None, None)
+            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
         // Hash via manual path (no .git/) to verify both paths agree
@@ -2343,7 +2417,7 @@ mod tests {
         // Hash via git path (uses git ls-tree OIDs which are LF-normalized)
         let git = SCM::new(&repo_root);
         let git_hashes = git
-            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None, None)
+            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
         // Simulate turbo prune: copy files to a non-git directory
@@ -2440,7 +2514,7 @@ mod tests {
         // Get committed hash (from git ls-tree — uses normalized blob OID)
         let git = SCM::new(&repo_root);
         let committed_hashes = git
-            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None, None)
+            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
         // Touch the file to make it dirty (content unchanged, mtime updated)
@@ -2451,7 +2525,7 @@ mod tests {
 
         // Re-hash — now readme.md is dirty, goes through hash_objects()
         let dirty_hashes = git
-            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None, None)
+            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
         let key = RelativeUnixPathBuf::new("readme.md").unwrap();
@@ -2503,17 +2577,12 @@ mod tests {
         };
         let turbo_hash = || {
             let repo_index = RepoGitIndex::new(git).unwrap();
-            scm.get_package_file_hashes::<&str>(
-                &repo_root,
-                &pkg_path,
-                &[],
-                false,
-                None,
-                Some(&repo_index),
-            )
-            .unwrap()
-            .remove(&key)
-            .expect("data.txt hashed")
+            scm.clone()
+                .with_repo_index(std::sync::Arc::new(repo_index))
+                .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
+                .unwrap()
+                .remove(&key)
+                .expect("data.txt hashed")
         };
         let git_blob = || {
             let output = Command::new("git")
@@ -2593,7 +2662,7 @@ mod tests {
         // Hash via git path
         let git = SCM::new(&repo_root);
         let git_hashes = git
-            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None, None)
+            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
         // Simulate prune: copy to a non-git directory
@@ -2727,7 +2796,7 @@ mod tests {
         // Hash via git path (with autocrlf=true)
         let git = SCM::new(&repo_root);
         let git_hashes = git
-            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None, None)
+            .get_package_file_hashes::<&str>(&repo_root, &pkg_path, &[], false, None)
             .unwrap();
 
         // Hash via manual path

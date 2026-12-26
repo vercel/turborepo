@@ -8,6 +8,7 @@
 
 #![deny(clippy::all)]
 #![allow(clippy::mutable_key_type)]
+#![allow(clippy::disallowed_macros)]
 
 use std::{
     collections::{HashMap, HashSet},

@@ -370,15 +370,14 @@ impl Fixture {
     fn hashes(&self, backend: Backend, selection: Selection) -> GitHashes {
         let scm = self.scm(backend, selection);
         let index = self.index(&scm, backend);
+        let scm = match index {
+            Some(index) => scm.with_repo_index(std::sync::Arc::new(index)),
+            None => scm,
+        };
         let package = AnchoredSystemPathBuf::try_from(PACKAGE).unwrap();
         if selection == Selection::Exact {
             return scm
-                .get_explicit_input_file_hashes(
-                    &self.root,
-                    &package,
-                    selection.inputs(),
-                    index.as_ref(),
-                )
+                .get_explicit_input_file_hashes(&self.root, &package, selection.inputs())
                 .unwrap();
         }
         scm.get_package_file_hashes(
@@ -387,7 +386,6 @@ impl Fixture {
             selection.inputs(),
             selection.include_default_files(),
             None,
-            index.as_ref(),
         )
         .unwrap()
     }

@@ -30,7 +30,7 @@ use turborepo_env::{BySource, DetailedMap, EnvironmentVariableMap, WildcardMapCa
 use turborepo_frameworks::{Framework, Slug as FrameworkSlug, infer_framework};
 use turborepo_hash::{FileHashes, TaskHashable, TurboHash};
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageTaskContext};
-use turborepo_scm::{OidHash, RepoGitIndex, SCM};
+use turborepo_scm::{OidHash, SCM};
 use turborepo_task_graph::TaskNode;
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::task::PackageTaskEventBuilder;
@@ -124,21 +124,13 @@ fn validate_task_context(
 }
 
 impl PackageInputsHashes {
-    #[tracing::instrument(skip(
-        all_tasks,
-        package_graph,
-        task_definitions,
-        repo_root,
-        scm,
-        pre_built_index
-    ))]
+    #[tracing::instrument(skip(all_tasks, package_graph, task_definitions, repo_root, scm))]
     pub fn calculate_file_hashes<'a, T>(
         scm: &SCM,
         all_tasks: impl Iterator<Item = &'a TaskNode>,
         package_graph: &PackageGraph,
         task_definitions: &HashMap<TaskId<'static>, T>,
         repo_root: &AbsoluteSystemPath,
-        pre_built_index: Option<&RepoGitIndex>,
         needs_expanded_hashes: bool,
     ) -> Result<PackageInputsHashes, Error>
     where
@@ -151,16 +143,6 @@ impl PackageInputsHashes {
             });
         }
         tracing::trace!(scm_manual=%scm.is_manual(), "scm running in {} mode", if scm.is_manual() { "manual" } else { "git" });
-
-        // Use the pre-built index if provided, otherwise build one on the spot.
-        let owned_index;
-        let repo_index = match pre_built_index {
-            Some(idx) => Some(idx),
-            None => {
-                owned_index = scm.build_repo_index(package_graph.len());
-                owned_index.as_ref()
-            }
-        };
 
         struct TaskInfo<'b> {
             task_id: TaskId<'static>,
@@ -242,14 +224,12 @@ impl PackageInputsHashes {
                         &all_globs,
                         inputs.default,
                         None,
-                        repo_index,
                     )?;
                     if let Some(authored) = inputs.explicit_override_globs() {
                         hashes.extend(scm.get_explicit_input_file_hashes(
                             repo_root,
                             &package_path,
                             authored,
-                            repo_index,
                         )?);
                     }
                     let mut hashes: Vec<_> = hashes.into_iter().collect();
@@ -261,7 +241,6 @@ impl PackageInputsHashes {
                     &package_path,
                     &effective_inputs.tracked_outputs.inclusions,
                     &effective_inputs.tracked_outputs.exclusions,
-                    repo_index,
                 )?;
                 if !tracked_outputs.is_empty() {
                     file_hashes = combine_file_hashes(
@@ -377,7 +356,6 @@ pub struct TaskHashRequest<'a, 'context, 'dep, T> {
 pub struct DeferredHashInputs<'a> {
     pub scm: &'a SCM,
     pub repo_root: &'a AbsoluteSystemPath,
-    pub repo_index: Option<&'a RepoGitIndex>,
     pub dependency_output_hashes: Option<Arc<FileHashes<OidHash>>>,
     pub dependency_output_producers: &'a HashSet<TaskId<'static>>,
 }
@@ -535,7 +513,6 @@ impl<'a> TaskHasher<'a> {
         let DeferredHashInputs {
             scm,
             repo_root,
-            repo_index,
             dependency_output_hashes,
             dependency_output_producers,
         } = inputs;
@@ -558,7 +535,6 @@ impl<'a> TaskHasher<'a> {
                     package_path,
                     &task_definition.inputs().jit_globs,
                     task_definition.inputs().jit_default,
-                    repo_index,
                 )
             })
             .transpose()?;
@@ -904,32 +880,16 @@ pub fn get_internal_deps_hash(
     scm: &SCM,
     root: &AbsoluteSystemPath,
     package_dirs: Vec<&AnchoredSystemPath>,
-    pre_built_index: Option<&RepoGitIndex>,
 ) -> Result<String, Error> {
     if package_dirs.is_empty() {
         return Ok("".into());
     }
 
-    let owned_index;
-    let repo_index = match pre_built_index {
-        Some(idx) => Some(idx),
-        None => {
-            owned_index = scm.build_repo_index(package_dirs.len());
-            owned_index.as_ref()
-        }
-    };
-
     let mut file_hashes = package_dirs
         .into_par_iter()
         .map(|package_dir| {
-            let hashes = scm.get_package_file_hashes::<&str>(
-                root,
-                package_dir,
-                &[],
-                false,
-                None,
-                repo_index,
-            )?;
+            let hashes =
+                scm.get_package_file_hashes::<&str>(root, package_dir, &[], false, None)?;
             let package_prefix = package_dir.to_unix();
             // Package-relative paths repeat across root dependencies, so the key
             // carries the package directory. Colliding keys would drop one
@@ -966,9 +926,8 @@ pub fn file_hashes_for_inputs<S: AsRef<str>>(
     package_path: &AnchoredSystemPath,
     globs: &[S],
     default: bool,
-    repo_index: Option<&RepoGitIndex>,
 ) -> Result<Arc<FileHashes<OidHash>>, Error> {
-    scm.get_package_file_hashes(repo_root, package_path, globs, default, None, repo_index)
+    scm.get_package_file_hashes(repo_root, package_path, globs, default, None)
         .map(|h| {
             let mut v: Vec<_> = h.into_iter().collect();
             v.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
@@ -2127,7 +2086,6 @@ mod test {
                 DeferredHashInputs {
                     scm: &SCM::new(&second_root),
                     repo_root: &second_root,
-                    repo_index: None,
                     dependency_output_hashes: None,
                     dependency_output_producers: &HashSet::new(),
                 },
@@ -2161,7 +2119,6 @@ mod test {
             &graph,
             &definitions,
             &repo_root,
-            None,
             true,
         )
         .unwrap();
@@ -2190,7 +2147,6 @@ mod test {
             &graph,
             &definitions,
             &other_root,
-            None,
             false,
         )
         .unwrap_err();
@@ -2228,7 +2184,6 @@ mod test {
             &graph,
             &definitions,
             &repo_root,
-            None,
             false,
         )
         .unwrap();
@@ -2912,7 +2867,6 @@ mod test {
                 DeferredHashInputs {
                     scm: &SCM::new(&repo_root),
                     repo_root: &repo_root,
-                    repo_index: None,
                     dependency_output_hashes: None,
                     dependency_output_producers: &HashSet::new(),
                 },

@@ -11,7 +11,7 @@ use std::{
 };
 
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::debug;
 use turbopath::AbsoluteSystemPath;
 #[cfg(test)]
 use turbopath::AnchoredSystemPathBuf;
@@ -261,10 +261,15 @@ impl HTTPCache {
                 if enforce_key_length {
                     return Err(e.into());
                 }
-                warn!(
-                    "{e} This will become a fatal error in the next major version of Turborepo. \
-                     Enable `futureFlags.longerSignatureKey` in turbo.json to enforce this now."
-                );
+                turborepo_log::warn(
+                    turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
+                    format!(
+                        "{e} This will become a fatal error in the next major version of \
+                         Turborepo. Enable `futureFlags.longerSignatureKey` in turbo.json to \
+                         enforce this now."
+                    ),
+                )
+                .emit();
             }
 
             Some(authenticator)
@@ -319,7 +324,11 @@ impl HTTPCache {
     fn disable_after_cache_disabled(&self) -> bool {
         let first = self.availability.disable_all();
         if first {
-            warn!("remote cache is disabled; skipping remote cache for this run");
+            turborepo_log::warn(
+                turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
+                "remote cache is disabled; skipping remote cache for this run",
+            )
+            .emit();
         }
         first
     }
@@ -418,7 +427,7 @@ impl HTTPCache {
                 false
             }
             Err(e) => {
-                warn!("Failed to recover token after forbidden response: {:?}", e);
+                debug!("Failed to recover token after forbidden response: {e:?}");
                 false
             }
         };
@@ -1166,6 +1175,44 @@ mod test {
         signature_authentication::{ArtifactSignatureAuthenticator, SignatureError},
         test_cases::{TestCase, get_test_cases, validate_analytics},
     };
+
+    fn log_collector() -> &'static std::sync::Arc<turborepo_log::sinks::collector::CollectorSink> {
+        use std::sync::OnceLock;
+
+        use turborepo_log::sinks::collector::CollectorSink;
+
+        static COLLECTOR: OnceLock<std::sync::Arc<CollectorSink>> = OnceLock::new();
+        COLLECTOR.get_or_init(|| {
+            let collector = std::sync::Arc::new(CollectorSink::new());
+            let _ = turborepo_log::init(turborepo_log::Logger::new(vec![Box::new(
+                collector.clone(),
+            )]));
+            collector
+        })
+    }
+
+    #[test]
+    fn test_disabled_remote_cache_warning_is_emitted_once() {
+        let collector = log_collector();
+        let cache = cache_with_token("token");
+
+        assert!(cache.disable_after_cache_disabled());
+        assert!(!cache.disable_after_cache_disabled());
+
+        let events = collector.events();
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.message() == "remote cache is disabled; skipping remote cache for this run"
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].level(), turborepo_log::Level::Warn);
+        assert_eq!(
+            warnings[0].source(),
+            &turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache)
+        );
+    }
 
     fn cache_with_token(token: &str) -> HTTPCache {
         let api_client = APIClient::new(
@@ -2831,9 +2878,21 @@ mod test {
             team_slug: None,
         };
 
+        let collector = log_collector();
         let result = HTTPCache::new(api_client, &opts, api_auth, None);
 
         assert!(result.is_ok());
+        let events = collector.events();
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|event| event.message().contains("futureFlags.longerSignatureKey"))
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].level(), turborepo_log::Level::Warn);
+        assert_eq!(
+            warnings[0].source(),
+            &turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache)
+        );
     }
 
     #[test]

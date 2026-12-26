@@ -8,6 +8,8 @@
 //! - Edge cases: submodules, symlinks, gitignore, empty repos
 //! - Contract: sorted invariants, OID compatibility, clean-tree guarantees
 
+use std::sync::Arc;
+
 use turbopath::{AnchoredSystemPathBuf, RelativeUnixPathBuf};
 
 use crate::{Error, GitHashes, RepoGitIndex, SCM, test_utils};
@@ -72,13 +74,15 @@ impl TestRepo {
         scm
     }
 
-    fn build_repo_index(&self) -> RepoGitIndex {
-        self.scm()
-            .build_repo_index(16)
-            .expect("failed to build repo index")
+    fn build_repo_index(&self) -> Arc<RepoGitIndex> {
+        Arc::new(
+            self.scm()
+                .build_repo_index(16)
+                .expect("failed to build repo index"),
+        )
     }
 
-    fn build_scoped_repo_index(&self, prefixes: &[&str]) -> RepoGitIndex {
+    fn build_scoped_repo_index(&self, prefixes: &[&str]) -> Arc<RepoGitIndex> {
         let scm = self.scm();
         let mut index = scm
             .build_tracked_repo_index_eager()
@@ -89,28 +93,30 @@ impl TestRepo {
             .collect::<Vec<_>>();
         scm.populate_repo_index_untracked(&mut index, &prefixes)
             .expect("failed to scope repo index");
-        index
+        Arc::new(index)
     }
 
     fn get_hashes(&self, package_path: &str) -> GitHashes {
         let scm = self.scm();
         let pkg = AnchoredSystemPathBuf::try_from(package_path).unwrap();
         let index = self.build_repo_index();
-        scm.get_package_file_hashes::<&str>(&self.root, &pkg, &[], false, None, Some(&index))
+        scm.with_repo_index(index)
+            .get_package_file_hashes::<&str>(&self.root, &pkg, &[], false, None)
             .unwrap()
     }
 
-    fn get_hashes_with_index(&self, package_path: &str, index: &RepoGitIndex) -> GitHashes {
+    fn get_hashes_with_index(&self, package_path: &str, index: &Arc<RepoGitIndex>) -> GitHashes {
         let scm = self.scm();
         let pkg = AnchoredSystemPathBuf::try_from(package_path).unwrap();
-        scm.get_package_file_hashes::<&str>(&self.root, &pkg, &[], false, None, Some(index))
+        scm.with_repo_index(Arc::clone(index))
+            .get_package_file_hashes::<&str>(&self.root, &pkg, &[], false, None)
             .unwrap()
     }
 
     fn get_hashes_no_index(&self, package_path: &str) -> GitHashes {
         let scm = self.scm();
         let pkg = AnchoredSystemPathBuf::try_from(package_path).unwrap();
-        scm.get_package_file_hashes::<&str>(&self.root, &pkg, &[], false, None, None)
+        scm.get_package_file_hashes::<&str>(&self.root, &pkg, &[], false, None)
             .unwrap()
     }
 }
@@ -143,7 +149,7 @@ fn test_repo_index_defers_non_utf8_paths_until_matching_package_query() {
     assert!(web_hashes.contains_key(&path("src/index.ts")));
     assert!(web_hashes.contains_key(&path("package.json")));
 
-    let scm = repo.scm();
+    let scm = repo.scm().with_repo_index(Arc::clone(&index));
     let root_pkg = AnchoredSystemPathBuf::try_from("").unwrap();
     let mut reported = Vec::new();
     let err = scm
@@ -153,7 +159,6 @@ fn test_repo_index_defers_non_utf8_paths_until_matching_package_query() {
             &[],
             false,
             Some(&mut |method| reported.push(method)),
-            Some(&index),
         )
         .unwrap_err();
     assert!(matches!(err, Error::UnsupportedGitPath { .. }));
@@ -993,10 +998,11 @@ fn test_index_equivalence_no_commits_graceful() {
 
     // Whether it returns Some or None, it should not panic.
     // If it returns Some, the hashes should be reasonable.
-    if let Some(ref idx) = index {
+    if let Some(idx) = index {
+        let scm = scm.with_repo_index(Arc::new(idx));
         let pkg = turbopath::AnchoredSystemPathBuf::try_from("pkg-a").unwrap();
         let hashes = scm
-            .get_package_file_hashes::<&str>(&root, &pkg, &[], false, None, Some(idx))
+            .get_package_file_hashes::<&str>(&root, &pkg, &[], false, None)
             .unwrap();
         // With no commits, git has no HEAD, so behavior depends on
         // whether the index has been populated by `git add`.
@@ -1058,30 +1064,14 @@ fn oidc_hashes_across_scm_paths(
     let manual = SCM::Manual(crate::FileHashMode::ContentOnly);
     let package = AnchoredSystemPathBuf::try_from(package_path).unwrap();
     let index = repo.build_repo_index();
-    let indexed = git
-        .get_package_file_hashes(
-            &repo.root,
-            &package,
-            inputs,
-            include_default_files,
-            None,
-            Some(&index),
-        )
+    let indexed_scm = git.clone().with_repo_index(index);
+    let indexed = indexed_scm
+        .get_package_file_hashes(&repo.root, &package, inputs, include_default_files, None)
         .unwrap();
 
-    for (label, scm, repo_index) in [
-        ("Git without repo index", &git, None),
-        ("Manual SCM", &manual, None),
-    ] {
+    for (label, scm) in [("Git without repo index", &git), ("Manual SCM", &manual)] {
         let hashes = scm
-            .get_package_file_hashes(
-                &repo.root,
-                &package,
-                inputs,
-                include_default_files,
-                None,
-                repo_index,
-            )
+            .get_package_file_hashes(&repo.root, &package, inputs, include_default_files, None)
             .unwrap();
         assert_eq!(indexed, hashes, "{label}: package hashes must agree");
     }

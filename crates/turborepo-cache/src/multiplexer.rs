@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use futures::{StreamExt, future::join_all, stream};
-use tracing::{debug, info};
+use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 use turborepo_api_client::{APIAuth, APIClient};
 use turborepo_log::RunEventSender;
@@ -72,7 +72,7 @@ impl CacheMultiplexer {
             let cache_dir = fs.cache_directory().to_owned();
             let max_age = opts.cache_max_age;
             let max_size = opts.cache_max_size;
-            info!(
+            debug!(
                 ?max_age,
                 ?max_size,
                 "cache eviction enabled, running in background"

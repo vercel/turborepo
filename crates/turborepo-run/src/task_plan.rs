@@ -218,13 +218,25 @@ impl TaskPlan {
                 // the complete index. Nothing executes before this resolves, so
                 // hash error semantics are unchanged from when `Run`
                 // construction waited.
-                let repo_index_arc = {
+                let repo_index = {
                     self.repo_index
                         .get()
                         .instrument(tracing::info_span!("repo_index_untracked_await"))
                         .await
                 };
-                let repo_index = repo_index_arc.as_ref().as_ref();
+                // The hashing view is chosen once for every input and tracked
+                // output query in this plan. Without a pre-built index the same
+                // package-count policy decides whether one is worth building.
+                let hashing_scm = match repo_index {
+                    Some(index) => self.scm().clone().with_repo_index(index),
+                    None => turborepo_rayon_compat::block_in_place(|| {
+                        self.scm()
+                            .build_repo_index(self.pkg_dep_graph().len())
+                            .map(Arc::new)
+                            .map(|index| self.scm().clone().with_repo_index(index))
+                            .unwrap_or_else(|| self.scm().clone())
+                    }),
+                };
 
                 let is_monorepo = !self.opts.run_opts.single_package;
 
@@ -258,12 +270,11 @@ impl TaskPlan {
                                 || self.observability_enabled
                                 || self.report_requested;
                             file_hash_result = Some(PackageInputsHashes::calculate_file_hashes(
-                                self.scm(),
+                                &hashing_scm,
                                 self.engine.tasks(),
                                 self.pkg_dep_graph(),
                                 self.engine.task_definitions(),
                                 self.repo_root(),
-                                repo_index,
                                 needs_expanded,
                             ));
                         });
@@ -274,10 +285,9 @@ impl TaskPlan {
                                 internal_dep_paths
                                     .map(|dep_paths| {
                                         get_internal_deps_hash(
-                                            self.scm(),
+                                            &hashing_scm,
                                             self.repo_root(),
                                             dep_paths,
-                                            repo_index,
                                         )
                                     })
                                     .transpose(),

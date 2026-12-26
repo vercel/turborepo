@@ -16,15 +16,9 @@ fn dependency_output_hashes(
     for package in packages {
         let package = PackageName::from(*package);
         let context = graph.package_task_context(&package).unwrap();
-        let output_hashes = file_hashes_for_inputs(
-            &scm,
-            repo_root,
-            context.directory(),
-            &["dist/**"],
-            false,
-            None,
-        )
-        .unwrap();
+        let output_hashes =
+            file_hashes_for_inputs(&scm, repo_root, context.directory(), &["dist/**"], false)
+                .unwrap();
         for (path, hash) in output_hashes
             .0
             .iter()
@@ -91,7 +85,6 @@ fn consumer_hash_with_outputs(
             DeferredHashInputs {
                 scm: &SCM::new(repo_root),
                 repo_root,
-                repo_index: None,
                 dependency_output_hashes: Some(dependency_outputs),
                 dependency_output_producers: &selected_producers,
             },

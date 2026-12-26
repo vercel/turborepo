@@ -262,12 +262,49 @@ fn test_ls_all_packages() {
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
 
     let output = run_turbo(tempdir.path(), &["ls"]);
-    assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
     assert!(stdout.contains("3 packages"));
     assert!(stdout.contains("another"));
     assert!(stdout.contains("my-app"));
     assert!(stdout.contains("util"));
+}
+
+#[test]
+fn test_ls_reports_configuration_error() {
+    let tempdir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tempdir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tempdir.path().join("package-lock.json"),
+        r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(tempdir.path().join("turbo.json"), "{").unwrap();
+
+    let output = run_turbo(tempdir.path(), &["ls"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+    assert!(
+        stderr.contains("Unable to read repository configuration"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("invalid JSON"), "{stderr}");
 }
 
 #[test]

@@ -5,8 +5,11 @@ edition = { workspace = true }
 license = "MIT"
 
 [features]
+default = ["rustls-tls"]
 # Cross-crate test fixtures. Consumers enable this via dev-dependencies.
 test-support = []
+native-tls = ["turborepo-testkit/native-tls"]
+rustls-tls = ["turborepo-testkit/rustls-tls"]
 
 [package.metadata]
 concept = "The repository model: packages, their relationships, pinned versions, and change facts."
@@ -60,5 +63,9 @@ libc = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+turborepo-platform = { workspace = true }
 turborepo-repository = { path = ".", features = ["test-support"] }
+turborepo-setup = { path = "../turborepo-setup" }
+turborepo-testkit = { workspace = true }
+turborepo-tool-install = { workspace = true }
 turborepo-turbo-json = { workspace = true }

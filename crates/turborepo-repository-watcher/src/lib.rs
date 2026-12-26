@@ -20,6 +20,7 @@
 
 #![deny(clippy::all)]
 #![allow(clippy::mutable_key_type)]
+#![allow(clippy::disallowed_macros)]
 
 mod debouncer;
 pub mod globwatcher;

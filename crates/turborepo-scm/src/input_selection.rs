@@ -994,29 +994,30 @@ mod tests {
         let package = package();
         let inputs = ["foo:bar.txt"];
         let git = SCM::new(&root);
-        let index = git.build_repo_index(16);
+        let index = std::sync::Arc::new(git.build_repo_index(16).unwrap());
+        let indexed = git.clone().with_repo_index(index);
         let manual = SCM::Manual(FileHashMode::ContentOnly);
 
         let expected_keys = vec!["foo:bar.txt", "package.json"];
-        let run = |scm: &SCM, repo_index: Option<&crate::RepoGitIndex>| {
+        let run = |scm: &SCM| {
             let hashes = scm
-                .get_package_file_hashes(&root, &package, &inputs, false, None, repo_index)
+                .get_package_file_hashes(&root, &package, &inputs, false, None)
                 .unwrap();
             assert_eq!(names(&hashes), expected_keys);
             hashes
         };
-        let git_hashes = run(&git, None);
-        let indexed_hashes = run(&git, index.as_ref());
-        let manual_hashes = run(&manual, None);
+        let git_hashes = run(&git);
+        let indexed_hashes = run(&indexed);
+        let manual_hashes = run(&manual);
         assert_eq!(git_hashes, indexed_hashes);
         assert_eq!(git_hashes, manual_hashes);
 
-        let exact = git
-            .get_explicit_input_file_hashes(&root, &package, &inputs, index.as_ref())
+        let exact = indexed
+            .get_explicit_input_file_hashes(&root, &package, &inputs)
             .unwrap();
         assert_eq!(names(&exact), vec!["foo:bar.txt"]);
         let manual_exact = manual
-            .get_explicit_input_file_hashes(&root, &package, &inputs, None)
+            .get_explicit_input_file_hashes(&root, &package, &inputs)
             .unwrap();
         assert_eq!(exact, manual_exact);
     }

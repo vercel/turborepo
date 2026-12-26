@@ -5,7 +5,7 @@
 //! Primarily in a separate crate from the rest of the logic so the
 //! `@turbo/repository` NPM package can avoid depending on the entire Turborepo
 //! binary.
-
+#![allow(clippy::disallowed_macros)]
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 // Repository and package-manager APIs return shared structured errors across

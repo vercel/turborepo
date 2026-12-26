@@ -15,13 +15,16 @@ fn hashes(
         SCM::new(root)
     };
     let index = (backend == 1).then(|| scm.build_repo_index(16).unwrap());
+    let scm = match index {
+        Some(index) => scm.with_repo_index(std::sync::Arc::new(index)),
+        None => scm,
+    };
     scm.get_package_file_hashes(
         root,
         &AnchoredSystemPathBuf::try_from("packages/a").unwrap(),
         inputs,
         false,
         None,
-        index.as_ref(),
     )
 }
 
@@ -56,15 +59,12 @@ fn linked_tracked_outputs_use_referent_contents_and_permissions() {
         ] {
             let scm = SCM::new(&root).with_file_hash_mode(mode);
             let read = || {
-                let index = indexed.then(|| scm.build_repo_index(16).unwrap());
-                scm.get_tracked_output_hashes(
-                    &root,
-                    &package,
-                    &["**/*.sh".to_owned()],
-                    &[],
-                    index.as_ref(),
-                )
-                .unwrap()
+                let scm = match indexed.then(|| scm.build_repo_index(16).unwrap()) {
+                    Some(index) => scm.clone().with_repo_index(std::sync::Arc::new(index)),
+                    None => scm.clone(),
+                };
+                scm.get_tracked_output_hashes(&root, &package, &["**/*.sh".to_owned()], &[])
+                    .unwrap()
             };
             let before = read();
             assert_eq!(before.len(), 2, "indexed {indexed}, mode {mode:?}");
@@ -107,8 +107,12 @@ fn explicit_link_selection_keeps_authored_provenance() {
             SCM::new(&root)
         };
         let index = (backend == 1).then(|| scm.build_repo_index(16).unwrap());
+        let scm = match index {
+            Some(index) => scm.with_repo_index(std::sync::Arc::new(index)),
+            None => scm,
+        };
         let hashes = scm
-            .get_explicit_input_file_hashes(&root, &package, &["selected.txt"], index.as_ref())
+            .get_explicit_input_file_hashes(&root, &package, &["selected.txt"])
             .unwrap();
         assert_eq!(hashes.len(), 1, "backend {backend}");
         assert!(hashes.contains_key(&RelativeUnixPathBuf::new("selected.txt").unwrap()));
@@ -117,7 +121,6 @@ fn explicit_link_selection_keeps_authored_provenance() {
                 &root,
                 &package,
                 &["selected.txt", "!selected.txt"],
-                index.as_ref()
             )
             .unwrap()
             .is_empty()
@@ -149,16 +152,12 @@ fn linked_input_permission_mode_follows_referent() {
                 SCM::new(&root).with_file_hash_mode(mode)
             };
             let read = || {
-                let index = (backend == 1).then(|| scm.build_repo_index(16).unwrap());
-                scm.get_package_file_hashes(
-                    &root,
-                    &package,
-                    &["script.sh"],
-                    false,
-                    None,
-                    index.as_ref(),
-                )
-                .unwrap()
+                let scm = match (backend == 1).then(|| scm.build_repo_index(16).unwrap()) {
+                    Some(index) => scm.clone().with_repo_index(std::sync::Arc::new(index)),
+                    None => scm.clone(),
+                };
+                scm.get_package_file_hashes(&root, &package, &["script.sh"], false, None)
+                    .unwrap()
             };
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
             let before = read();
@@ -326,16 +325,12 @@ fn workspace_links_under_node_modules_are_not_followed() {
         } else {
             SCM::new(&root)
         };
-        let index = (mode == 1).then(|| scm.build_repo_index(16).unwrap());
+        let scm = match (mode == 1).then(|| scm.build_repo_index(16).unwrap()) {
+            Some(index) => scm.with_repo_index(std::sync::Arc::new(index)),
+            None => scm,
+        };
         let with_defaults = scm
-            .get_package_file_hashes(
-                &root,
-                &package,
-                &["**/*.{test,spec}.{ts,tsx}"],
-                true,
-                None,
-                index.as_ref(),
-            )
+            .get_package_file_hashes(&root, &package, &["**/*.{test,spec}.{ts,tsx}"], true, None)
             .unwrap();
         let mut names: Vec<_> = with_defaults.keys().map(|path| path.as_str()).collect();
         names.sort();
@@ -433,17 +428,10 @@ fn excluded_dirty_link_keeps_tracked_defaults() {
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(outside.join_component("target.txt"), &link).unwrap();
     let scm = SCM::new(&root);
-    let index = scm.build_repo_index(16).unwrap();
-    for index in [None, Some(&index)] {
+    let index = std::sync::Arc::new(scm.build_repo_index(16).unwrap());
+    for scm in [scm.clone(), scm.with_repo_index(index)] {
         let result = scm
-            .get_package_file_hashes(
-                &root,
-                &package,
-                &["src/**", "!src/excluded"],
-                true,
-                None,
-                index,
-            )
+            .get_package_file_hashes(&root, &package, &["src/**", "!src/excluded"], true, None)
             .unwrap();
         assert!(result.contains_key(&RelativeUnixPathBuf::new("control.txt").unwrap()));
     }

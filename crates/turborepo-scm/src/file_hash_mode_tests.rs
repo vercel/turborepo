@@ -108,6 +108,10 @@ fn package_hash(
         }
         _ => None,
     };
+    let scm = match index {
+        Some(index) => scm.with_repo_index(std::sync::Arc::new(index)),
+        None => scm,
+    };
     let hashes = scm
         .get_package_file_hashes(
             root,
@@ -115,7 +119,6 @@ fn package_hash(
             inputs,
             include_default,
             None,
-            index.as_ref(),
         )
         .unwrap();
     hashes[&path("script.sh")]
@@ -255,11 +258,15 @@ fn exact_inputs_hash_executable_permissions_without_package_defaults() {
                 }
                 _ => None,
             };
+            let scm = match index {
+                Some(index) => scm.with_repo_index(std::sync::Arc::new(index)),
+                None => scm,
+            };
             let mut hashes = Vec::new();
             for permissions in [0o644, 0o755, 0o644] {
                 chmod(&root, "packages/pkg/script.sh", permissions);
                 let selected = scm
-                    .get_explicit_input_file_hashes(&root, &package, &["script.sh"], index.as_ref())
+                    .get_explicit_input_file_hashes(&root, &package, &["script.sh"])
                     .unwrap();
                 assert_eq!(selected.len(), 1, "{backend:?}, {mode:?}");
                 hashes.push(selected[&path("script.sh")]);

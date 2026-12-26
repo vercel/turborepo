@@ -495,7 +495,7 @@ impl RunSession {
                     let sha = scm_state_task.await.ok().flatten();
                     let repo_index = repo_index.get().await;
                     let dirty_hash =
-                        tokio::task::spawn_blocking(move || match repo_index.as_ref() {
+                        tokio::task::spawn_blocking(move || match repo_index.as_deref() {
                             Some(repo_index) => scm.get_dirty_hash_from_repo_index(repo_index),
                             None => scm.get_dirty_hash(),
                         })

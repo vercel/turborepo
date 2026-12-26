@@ -102,7 +102,7 @@ bitflags::bitflags! {
 /// watcher.watch("/Users/foo/project", RecursiveMode::Recursive)?;
 /// watcher.watch("/Volumes/External/other", RecursiveMode::Recursive)?;
 /// ```
-pub struct FsEventWatcher {
+pub(crate) struct FsEventWatcher {
     paths: cf::CFMutableArrayRef,
     since_when: fs::FSEventStreamEventId,
     latency: cf::CFTimeInterval,

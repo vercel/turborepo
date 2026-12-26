@@ -13,7 +13,7 @@ use std::{
     process::Command,
 };
 
-use crate::common;
+use turborepo_testkit as common;
 
 fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut files = vec![];
@@ -42,7 +42,7 @@ fn turbo_with_home(root: &Path, words: &[&str], path: &Path, home: &Path) -> (i3
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     proxy.set_nonblocking(true).unwrap();
     let url = format!("http://{}", proxy.local_addr().unwrap());
-    let output = Command::new(env!("CARGO_BIN_EXE_turbo"))
+    let output = Command::new(turborepo_testkit::turbo_binary().unwrap())
         .env_clear()
         .current_dir(root)
         .args(words)

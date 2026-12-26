@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_macros)]
+
 pub mod affected_tests;
 pub mod boundaries;
 pub mod builder;
@@ -119,7 +121,7 @@ pub enum RemoteCacheStatus {
 /// index-free fallback.
 #[derive(Clone)]
 pub struct PendingRepoIndex {
-    index: futures::future::Shared<futures::future::BoxFuture<'static, Arc<Option<RepoGitIndex>>>>,
+    index: futures::future::Shared<futures::future::BoxFuture<'static, Option<Arc<RepoGitIndex>>>>,
 }
 
 impl PendingRepoIndex {
@@ -127,17 +129,19 @@ impl PendingRepoIndex {
         use futures::FutureExt;
         Self {
             index: async move {
-                Arc::new(task.await.unwrap_or_else(|e| {
-                    tracing::debug!("repo index task failed to join: {e}");
-                    None
-                }))
+                task.await
+                    .unwrap_or_else(|e| {
+                        tracing::debug!("repo index task failed to join: {e}");
+                        None
+                    })
+                    .map(Arc::new)
             }
             .boxed()
             .shared(),
         }
     }
 
-    pub(crate) async fn get(&self) -> Arc<Option<RepoGitIndex>> {
+    pub(crate) async fn get(&self) -> Option<Arc<RepoGitIndex>> {
         self.index.clone().await
     }
 }

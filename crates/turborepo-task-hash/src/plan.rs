@@ -272,11 +272,10 @@ impl<'a> HashPlan<'a> {
                     telemetry: task_hash_telemetry,
                 },
                 DeferredHashInputs {
+                    // Deferred inputs are hashed after dependencies run. The
+                    // plan's handle carries no repo index, so they read from disk.
                     scm: self.scm,
                     repo_root: self.hasher.repository_root(),
-                    // Deferred inputs are hashed after dependencies run. Read them
-                    // from disk instead of consulting the run-start repo index.
-                    repo_index: None,
                     dependency_output_hashes: hashes,
                     dependency_output_producers: &producers,
                 },

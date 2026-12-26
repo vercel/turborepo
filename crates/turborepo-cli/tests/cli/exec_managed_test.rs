@@ -17,8 +17,7 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use turborepo_setup::test_support::{LoopbackServer, OwnedSetupFixture};
-
-use crate::common;
+use turborepo_testkit as common;
 
 /// Records how it was started outside the repository, then exits 7.
 const NODE: &str = "#!/bin/sh\npwd > \"$HOME/exec-record\"\nprintf '%s\\n' \"$0\" \"$@\" >> \
@@ -122,7 +121,7 @@ impl Repo {
 
     fn exec(&self, dir: &str, words: &[&str]) -> (Output, String) {
         let home = self.owned.home();
-        let output = Command::new(env!("CARGO_BIN_EXE_turbo"))
+        let output = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"))
             .current_dir(self.owned.root().join(dir))
             .args(words)
             .env_clear()

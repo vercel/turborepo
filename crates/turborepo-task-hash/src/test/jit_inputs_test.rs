@@ -55,7 +55,6 @@ fn calculate_deferred_task_hash(
             DeferredHashInputs {
                 scm: &SCM::new(repo_root),
                 repo_root,
-                repo_index: None,
                 dependency_output_hashes: None,
                 dependency_output_producers: &HashSet::new(),
             },
@@ -195,7 +194,6 @@ async fn descendants_hash_with_resolved_jit_dependency_and_pre_dependency_startu
         build_context.directory(),
         &["marker.txt"],
         false,
-        None,
     )
     .unwrap();
 
@@ -222,7 +220,6 @@ async fn descendants_hash_with_resolved_jit_dependency_and_pre_dependency_startu
         build_context.directory(),
         &["marker.txt"],
         false,
-        None,
     )
     .unwrap();
     write_file(&repo_root, "app", ".generated/done.txt", "done\n");

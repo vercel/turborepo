@@ -21,7 +21,7 @@ async fn internal_deps_hash_separates_same_path_in_different_packages() {
     let other = AnchoredSystemPathBuf::try_from("packages/other").unwrap();
     let scm = SCM::new(&repo_root);
     let hash = |dirs: &[&AnchoredSystemPath]| {
-        get_internal_deps_hash(&scm, &repo_root, dirs.to_vec(), None).unwrap()
+        get_internal_deps_hash(&scm, &repo_root, dirs.to_vec()).unwrap()
     };
 
     let baseline = hash(&[&app, &other]);
@@ -56,11 +56,11 @@ async fn internal_deps_hash_handles_the_repository_root() {
 
     let root = AnchoredSystemPathBuf::try_from("").unwrap();
     let scm = SCM::new(&repo_root);
-    let baseline = get_internal_deps_hash(&scm, &repo_root, vec![&root], None).unwrap();
+    let baseline = get_internal_deps_hash(&scm, &repo_root, vec![&root]).unwrap();
 
     root_file.create_with_contents("v2").unwrap();
     assert_ne!(
         baseline,
-        get_internal_deps_hash(&scm, &repo_root, vec![&root], None).unwrap()
+        get_internal_deps_hash(&scm, &repo_root, vec![&root]).unwrap()
     );
 }

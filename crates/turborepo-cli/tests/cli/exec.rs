@@ -30,7 +30,7 @@ fn files(root: &Path) -> Vec<PathBuf> {
 /// Only the fixture's `bin` is on PATH; its probe would leave a marker file.
 fn invoke(root: &Path, dir: &str, words: &[&str]) -> (i32, String, String) {
     let before = files(root);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_turbo"));
+    let mut command = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"));
     command.env_clear();
     // Keep what Windows needs to find and start a `.cmd` probe.
     #[cfg(windows)]

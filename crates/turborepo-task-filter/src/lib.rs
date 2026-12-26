@@ -1,6 +1,7 @@
 //! Task-level filtering and affected detection for Turborepo.
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![allow(clippy::disallowed_macros)]
 
 mod task_change_detector;
 mod task_filter;

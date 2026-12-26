@@ -16,7 +16,7 @@ use std::{
 };
 
 use tokio::sync::oneshot;
-use tracing::{Instrument, error};
+use tracing::Instrument;
 use turbopath::AnchoredSystemPathBuf;
 use turborepo_cache::CacheHitMetadata;
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
@@ -404,7 +404,11 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                 .instrument(tracing::info_span!("cache_save", task = %self.task_id))
                 .await
             {
-                error!("error caching output: {e}");
+                turborepo_log::error(
+                    turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
+                    format!("error caching output: {e}"),
+                )
+                .emit();
             } else {
                 record.expanded_outputs = Some(self.task_cache.expanded_outputs().to_vec());
             }
@@ -563,13 +567,17 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
                 }
                 Ok(None) => {
                     telemetry.track_error(TrackedErrors::UnknownChildExit);
-                    error!("unable to determine why child exited");
+                    tracing::debug!("unable to determine why child exited");
                     return Err(InternalError::UnknownChildExit);
                 }
             };
 
             if let Err(e) = stdout_writer.flush() {
-                error!("error flushing logs: {e}");
+                turborepo_log::error(
+                    turborepo_log::Source::turbo(turborepo_log::Subsystem::Logs),
+                    format!("error flushing logs: {e}"),
+                )
+                .emit();
             }
             status
         };
@@ -577,7 +585,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             ChildExit::Finished(Some(0)) => Ok(ExecOutcome::Success(SuccessOutcome::Run)),
             ChildExit::Finished(Some(code)) => {
                 if let Err(e) = self.task_cache.on_error(task_handle) {
-                    error!("error reading logs: {e}");
+                    tracing::debug!("error reading logs: {e}");
                 }
                 // Check if this looks like an OOM-related exit code
                 let message = if let Some(oom_desc) = oom_description(code) {
@@ -608,7 +616,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             }
             ChildExit::Finished(None) | ChildExit::Failed => {
                 if let Err(e) = self.task_cache.on_error(task_handle) {
-                    error!("error reading logs: {e}");
+                    tracing::debug!("error reading logs: {e}");
                 }
                 let message = format!("command {} exited unexpectedly", process.label());
                 Self::emit_task_error(
@@ -630,7 +638,7 @@ impl<A: TaskAccessProvider> TaskExecutor<A> {
             ChildExit::KilledExternal => {
                 const SIGKILL_EXIT_CODE: i32 = 137;
                 if let Err(e) = self.task_cache.on_error(task_handle) {
-                    error!("error reading logs: {e}");
+                    tracing::debug!("error reading logs: {e}");
                 }
                 let message = format!(
                     "command {} was killed (exit code {}), likely due to running out of memory",
@@ -1145,11 +1153,40 @@ mod tests {
         }
     }
 
+    fn log_collector() -> &'static Arc<turborepo_log::sinks::collector::CollectorSink> {
+        use std::sync::OnceLock;
+
+        use turborepo_log::sinks::collector::CollectorSink;
+
+        static COLLECTOR: OnceLock<Arc<CollectorSink>> = OnceLock::new();
+        COLLECTOR.get_or_init(|| {
+            let collector = Arc::new(CollectorSink::new());
+            let _ = turborepo_log::init(turborepo_log::Logger::new(vec![Box::new(
+                collector.clone(),
+            )]));
+            collector
+        })
+    }
+
     async fn build_task_cache(
         repo_root: &turbopath::AbsoluteSystemPathBuf,
         task: &str,
         hash: &str,
         output_logs: turborepo_types::OutputLogsMode,
+    ) -> (turborepo_cache::AsyncCache, TaskCache) {
+        let definition = turborepo_types::TaskDefinition {
+            cache: true,
+            output_logs,
+            ..Default::default()
+        };
+        build_task_cache_with_definition(repo_root, task, hash, definition).await
+    }
+
+    async fn build_task_cache_with_definition(
+        repo_root: &turbopath::AbsoluteSystemPathBuf,
+        task: &str,
+        hash: &str,
+        definition: turborepo_types::TaskDefinition,
     ) -> (turborepo_cache::AsyncCache, TaskCache) {
         std::fs::write(
             repo_root.join_component("package.json").as_std_path(),
@@ -1196,11 +1233,6 @@ mod tests {
             false,
             scm_state,
         ));
-        let definition = turborepo_types::TaskDefinition {
-            cache: true,
-            output_logs,
-            ..Default::default()
-        };
         let task_cache = run_cache
             .task_cache(turborepo_run_cache::TaskCacheContext {
                 task_definition: &definition,
@@ -1365,6 +1397,69 @@ mod tests {
                 assert!(end_pos < finished_pos);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cache_save_failure_emits_one_log_event() {
+        let collector = log_collector();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path())
+            .unwrap()
+            .to_realpath()
+            .unwrap();
+        let definition = turborepo_types::TaskDefinition {
+            cache: true,
+            output_logs: turborepo_types::OutputLogsMode::Full,
+            outputs: turborepo_types::TaskOutputs {
+                inclusions: vec!["[".to_string()],
+                exclusions: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let (_async_cache, task_cache) =
+            build_task_cache_with_definition(&repo_root, "build", "hash-bad-glob", definition)
+                .await;
+
+        let sink = OrderedTestSink::new(StdinPolicy::Return);
+        let logger = Arc::new(turborepo_log::Logger::new(vec![Box::new(sink)]));
+        let grouping = turborepo_log::grouping::GroupingLayer::new(
+            logger,
+            turborepo_log::grouping::GroupingMode::Passthrough,
+        );
+        let mut executor = make_executor(
+            "build",
+            "hash-bad-glob",
+            node_command(&repo_root, ""),
+            ProcessManager::new(false, false),
+            false,
+            task_cache,
+        );
+        let (cb_tx, cb_rx) = oneshot::channel();
+        let telemetry = PackageTaskEventBuilder::new("//", "build");
+
+        executor
+            .execute(
+                None,
+                TaskTracker::noop(TaskId::new("//", "build").into_owned()),
+                grouping.task("//#build"),
+                cb_tx,
+                &telemetry,
+            )
+            .await
+            .unwrap();
+        assert_eq!(cb_rx.await.unwrap(), Ok(()));
+
+        let events = collector.events();
+        let errors: Vec<_> = events
+            .iter()
+            .filter(|event| event.message().starts_with("error caching output:"))
+            .collect();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].level(), turborepo_log::Level::Error);
+        assert_eq!(
+            errors[0].source(),
+            &turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache)
+        );
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use std::{
     process::Command,
 };
 
-use crate::common;
+use turborepo_testkit as common;
 
 #[cfg(all(
     target_os = "linux",
@@ -158,7 +158,7 @@ fn invoke_raw_options(
         },
     );
     let before = snapshot(root);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_turbo"));
+    let mut command = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"));
     command
         .env_clear()
         .current_dir(root)
@@ -1206,7 +1206,7 @@ fn prune(root: &Path, output: &Path, docker: bool) {
     monitor.set_nonblocking(true).expect("nonblocking monitor");
     let proxy = format!("http://{}", monitor.local_addr().expect("monitor address"));
     let before = snapshot(root);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_turbo"));
+    let mut command = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"));
     command
         .env_clear()
         .current_dir(root)
@@ -1565,7 +1565,8 @@ fn standalone_check_and_locked_plan_report_only_node_pnpm_and_reject_damage() {
         for docker in [false, true] {
             let output_root = pruned.root().join(if docker { "docker" } else { "plain" });
             let before = snapshot(root);
-            let mut command = Command::new(env!("CARGO_BIN_EXE_turbo"));
+            let mut command =
+                Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"));
             command
                 .env_clear()
                 .current_dir(root)
@@ -1829,7 +1830,7 @@ fn plain_setup_provisions_tools_and_reports_dependencies_skipped() {
             ],
         ),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_turbo"))
+        let output = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"))
             .env_clear()
             .current_dir(root)
             .args(["setup", mode])
@@ -1946,7 +1947,7 @@ fn invoke_with_telemetry(
     proxy.set_nonblocking(true).expect("nonblocking monitor");
     let url = format!("http://{}", proxy.local_addr().expect("monitor address"));
     let before = snapshot(root);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_turbo"));
+    let mut command = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"));
     command
         .env_clear()
         .current_dir(root)
@@ -2070,7 +2071,7 @@ fn setup_telemetry_is_standard_opt_out_redacted_and_never_changes_the_result() {
 
     // Each standard opt-out, and setup without the future flag: the same local
     // diagnostic with no notice, events, config, or connection.
-    let disable = Command::new(env!("CARGO_BIN_EXE_turbo"))
+    let disable = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"))
         .env_clear()
         .current_dir(temp.path())
         .args(["telemetry", "disable"])

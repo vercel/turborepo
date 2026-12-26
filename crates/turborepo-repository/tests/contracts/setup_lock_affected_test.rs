@@ -7,7 +7,7 @@ use std::{
     process::Output,
 };
 
-use crate::common::{git, run_turbo_with_env};
+use turborepo_testkit::run_turbo_with_env;
 
 fn commit(dir: &Path, message: &str) {
     git(dir, &["add", "."]);
@@ -15,6 +15,10 @@ fn commit(dir: &Path, message: &str) {
         dir,
         &["-c", "commit.gpgsign=false", "commit", "-qm", message],
     );
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    turborepo_testkit::git(dir, args).unwrap();
 }
 
 const TASK_INPUT_MODES: [(bool, bool); 4] =
@@ -90,7 +94,7 @@ fn write_lock(dir: &Path, store: Option<&Path>, revision: char) {
     if let Some(store) = store {
         let parsed = turborepo_setup::lock::Lock::parse(lock_bytes.as_bytes()).unwrap();
         let node = turborepo_setup::node_provision::NodePlan::from_lock(&parsed, platform).unwrap();
-        crate::common::setup::install_tools(
+        turborepo_testkit::setup::install_tools(
             dir,
             store,
             vec![node.inventory_tool().clone()],
