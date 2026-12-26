@@ -55,23 +55,53 @@ fn selected_profile() -> Result<String> {
     Ok(profile_for_executable(&executable).unwrap_or_else(|| "dev".to_owned()))
 }
 
+fn turbo_build_feature_args(native_tls: bool, heap_dhat: bool, pprof: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut features = Vec::new();
+    if native_tls {
+        args.push("--no-default-features".to_owned());
+        features.push("native-tls");
+    }
+    if heap_dhat {
+        features.push("heap-dhat");
+    }
+    if pprof {
+        features.push("pprof");
+    }
+    if !features.is_empty() {
+        args.push("--features".to_owned());
+        args.push(features.join(","));
+    }
+    args
+}
+
+fn selected_turbo_feature_args() -> Vec<String> {
+    turbo_build_feature_args(
+        cfg!(feature = "native-tls"),
+        cfg!(feature = "heap-dhat"),
+        cfg!(feature = "pprof"),
+    )
+}
+
 fn build_turbo_binary(name: &str) -> Result<PathBuf> {
     let root = workspace_root()?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let profile = selected_profile()?;
+    let mut args = vec![
+        "build".to_owned(),
+        "--locked".to_owned(),
+        "--package".to_owned(),
+        "turbo".to_owned(),
+        "--bin".to_owned(),
+        name.to_owned(),
+        "--profile".to_owned(),
+        profile,
+    ];
+    args.extend(selected_turbo_feature_args());
+    args.push("--message-format=json-render-diagnostics".to_owned());
     let output = Command::new(cargo)
         .current_dir(&root)
-        .args([
-            "build",
-            "--locked",
-            "--package",
-            "turbo",
-            "--bin",
-            name,
-            "--profile",
-            &profile,
-            "--message-format=json-render-diagnostics",
-        ])
+        .args(&args)
         .output()
         .with_context(|| format!("build turbo binary `{name}`"))?;
     if !output.status.success() {
@@ -352,6 +382,27 @@ mod tests {
         assert_eq!(
             envs.get(OsStr::new("TURBO_PRINT_VERSION_DISABLED")),
             Some(&Some(OsString::from("1")))
+        );
+    }
+
+    #[test]
+    fn binary_build_forwards_selected_features() {
+        assert!(super::turbo_build_feature_args(false, false, false).is_empty());
+        assert_eq!(
+            super::turbo_build_feature_args(true, false, false),
+            ["--no-default-features", "--features", "native-tls"]
+        );
+        assert_eq!(
+            super::turbo_build_feature_args(false, true, true),
+            ["--features", "heap-dhat,pprof"]
+        );
+        assert_eq!(
+            super::turbo_build_feature_args(true, true, true),
+            [
+                "--no-default-features",
+                "--features",
+                "native-tls,heap-dhat,pprof"
+            ]
         );
     }
 

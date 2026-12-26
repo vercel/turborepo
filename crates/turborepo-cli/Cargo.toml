@@ -17,6 +17,7 @@ native-tls = [
   "turbo-updater/native-tls",
   "turborepo-run/native-tls",
   "turborepo-watch/native-tls",
+  "turborepo-testkit/native-tls",
 ]
 rustls-tls = [
   "turborepo-api-client/rustls-tls",
@@ -25,11 +26,12 @@ rustls-tls = [
   "turbo-updater/rustls-tls",
   "turborepo-run/rustls-tls",
   "turborepo-watch/rustls-tls",
+  "turborepo-testkit/rustls-tls",
 ]
-heap-dhat = ["dep:dhat"]
+heap-dhat = ["dep:dhat", "turborepo-testkit/heap-dhat"]
 # Cross-crate fixtures only. Consumers must enable this via dev-dependencies.
 test-support = ["turborepo-setup/test-support"]
-pprof = ["turborepo-tracing/pprof"]
+pprof = ["turborepo-tracing/pprof", "turborepo-testkit/pprof"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dev-dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }
@@ -51,7 +53,7 @@ turborepo-http = { workspace = true, features = ["test-support"] }
 turborepo-run-context = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }
 turborepo-setup-catalog = { workspace = true, features = ["test-support"] }
-turborepo-testkit = { workspace = true, features = ["rustls-tls"] }
+turborepo-testkit = { workspace = true }
 turborepo-tool-install = { path = "../turborepo-tool-install", features = [
   "test-support",
 ] }

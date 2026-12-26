@@ -13,6 +13,9 @@ concept = "How a test builds a throwaway repository and runs `turbo` against it 
 default = ["rustls-tls"]
 native-tls = ["turborepo-cli/native-tls", "turborepo-run/native-tls"]
 rustls-tls = ["turborepo-cli/rustls-tls", "turborepo-run/rustls-tls"]
+# Test-only markers: forwarded to the nested turbo binary build.
+pprof = []
+heap-dhat = []
 
 [dependencies]
 anyhow = { workspace = true }
