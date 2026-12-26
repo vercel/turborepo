@@ -4810,16 +4810,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "papaya"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f92dd0b07c53a0a0c764db2ace8c541dc47320dad97c2200c2a637ab9dd2328f"
-dependencies = [
- "equivalent",
- "seize",
-]
-
-[[package]]
 name = "parking"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6287,16 +6277,6 @@ checksum = "cc1f0cbffaac4852523ce30d8bd3c5cdc873501d96ff467ca09b6767bb8cd5c0"
 dependencies = [
  "core-foundation-sys",
  "libc",
-]
-
-[[package]]
-name = "seize"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4b8d813387d566f627f3ea1b914c068aac94c40ae27ec43f5f33bde65abefe7"
-dependencies = [
- "libc",
- "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7824,35 +7804,6 @@ dependencies = [
  "turborepo-types",
  "which",
  "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "turbo-trace"
-version = "0.1.0"
-dependencies = [
- "camino",
- "dunce",
- "globwalk",
- "miette",
- "oxc_allocator",
- "oxc_ast",
- "oxc_estree",
- "oxc_parser",
- "oxc_span",
- "oxc_syntax",
- "serde_json",
- "tempfile",
- "test-case",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "turbopath",
- "turborepo-stdio",
- "turborepo-trace-core",
- "turborepo-trace-lang-js",
- "unrs_resolver",
- "usage-rs",
 ]
 
 [[package]]
@@ -9917,26 +9868,6 @@ name = "unit-prefix"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81e544489bf3d8ef66c953931f56617f423cd4b5494be343d9b9d3dda037b9a3"
-
-[[package]]
-name = "unrs_resolver"
-version = "1.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "339b63346c58759a57ee7cbbbc78f63350d1e8cfc39a9bfbf5b5b17ddc13934a"
-dependencies = [
- "cfg-if",
- "indexmap",
- "json-strip-comments 1.0.2",
- "once_cell",
- "papaya",
- "rustc-hash 2.1.3",
- "serde",
- "serde_json",
- "simdutf8",
- "thiserror 2.0.18",
- "tracing",
- "url",
-]
 
 [[package]]
 name = "unsafe-libyaml"

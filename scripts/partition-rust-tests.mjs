@@ -16,8 +16,7 @@ import { pathToFileURL } from "node:url";
 
 export const SKIP = "skip";
 
-// Temporarily pause experimental `turbo trace` tests in CI, not the separate
-// `turbo-trace` crate used by `turbo query` and `turbo boundaries`.
+// Temporarily pause experimental `turbo trace` tests in CI.
 const TRACE_CRATE = /^turborepo-trace(?:-|$)/;
 
 // Relative test-execution weights (seconds measured on macOS CI) so shards

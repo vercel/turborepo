@@ -2,7 +2,6 @@
 resolver = "3"
 
 members = [
-  "crates/turbo-trace",
   "crates/turborepo*",
   "packages/turbo-repository/rust",
 ]
@@ -264,7 +263,6 @@ tokio-rustls = { version = "0.26.0", default-features = false, features = [
 tokio-stream = "0.1.15"
 tonic = { version = "0.14", default-features = false }
 tracing-test = "0.2.4"
-unrs_resolver = "1.11.1"
 path-clean = "1.0.1"
 petgraph = { version = "0.8.3", default-features = false, features = ["std"] }
 pretty_assertions = "1.3.0"
