@@ -61,6 +61,7 @@ pub struct CargoCrate {
     /// The crate's deliverable targets. Non-empty exactly when the crate is
     /// an entrypoint (has `bin`/`cdylib`/`staticlib` targets).
     pub deliverables: Vec<Deliverable>,
+    pub(super) test_targets: Vec<TestTarget>,
     pub manifest_alters_output_layout: bool,
 }
 
@@ -232,6 +233,7 @@ pub(super) struct ParsedCrate {
     pub(super) manifest_path: AbsoluteSystemPathBuf,
     pub(super) dependencies: Vec<ResolvedDep>,
     pub(super) deliverables: Vec<Deliverable>,
+    pub(super) test_targets: Vec<TestTarget>,
     pub(super) manifest_alters_output_layout: bool,
 }
 
@@ -382,6 +384,7 @@ fn parse_members(
                 manifest_path: manifest_path.clone(),
                 dependencies,
                 deliverables,
+                test_targets: test_targets(&package.targets).unwrap_or_default(),
                 manifest_alters_output_layout,
             }
         })
@@ -528,6 +531,7 @@ pub(super) fn connect_crates(parsed: Vec<ParsedCrate>) -> Vec<CargoCrate> {
                 name: parsed_crate.name,
                 manifest_path: parsed_crate.manifest_path,
                 deliverables: parsed_crate.deliverables,
+                test_targets: parsed_crate.test_targets,
                 manifest_alters_output_layout: parsed_crate.manifest_alters_output_layout,
             }
         })
@@ -632,4 +636,57 @@ pub(super) struct MetadataDependency {
 pub(super) struct MetadataTarget {
     pub(super) name: String,
     pub(super) kind: Vec<String>,
+    test: Option<bool>,
+    doctest: Option<bool>,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TestTarget {
+    Lib,
+    Doc,
+    Bin(String),
+    Integration(String),
+}
+
+/// Only split when the selectors cover Cargo's entire default test set.
+/// Examples can be built without being run; explicit selectors lose that
+/// check. Required features can make an otherwise valid selector an error.
+fn test_targets(targets: &[MetadataTarget]) -> Option<Vec<TestTarget>> {
+    let mut tests = Vec::new();
+    for target in targets {
+        if !target.required_features.is_empty() {
+            return None;
+        }
+        let [kind] = target.kind.as_slice() else {
+            return None;
+        };
+        match kind.as_str() {
+            "custom-build" => (),
+            "lib" => {
+                if target.test? {
+                    tests.push(TestTarget::Lib);
+                }
+                if target.doctest? {
+                    tests.push(TestTarget::Doc);
+                }
+            }
+            "bin" | "test" => {
+                if !target.test? {
+                    continue;
+                }
+                if !is_valid_crate_name(&target.name) || target.name.starts_with('-') {
+                    return None;
+                }
+                tests.push(if kind == "bin" {
+                    TestTarget::Bin(target.name.clone())
+                } else {
+                    TestTarget::Integration(target.name.clone())
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(tests)
 }

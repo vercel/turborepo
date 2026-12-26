@@ -9,7 +9,7 @@ use crate::{
     cargo::{
         PRUNE_DOMAIN,
         layout::{cargo_output_layout, deliverable_output_paths, target_platform},
-        metadata::{Deliverable, DeliverableKind},
+        metadata::{Deliverable, DeliverableKind, TestTarget},
     },
     task_contracts::{
         DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
@@ -187,6 +187,34 @@ pub fn native_tasks_for_package(
             ),
         ));
     }
+    tasks
+}
+
+/// Keep Cargo in charge of running the harness, including doctests, companion
+/// binaries and the runtime environment. Never partition a workspace command
+/// by package: Cargo would resolve a different set of dependency features.
+pub(super) fn package_tasks_with_tests(
+    details: &CargoPackageDetails,
+    package: &str,
+    targets: Vec<TestTarget>,
+) -> Vec<crate::native_tasks::NativeTask> {
+    let mut tasks = native_tasks_for_package(details, package);
+    if targets.is_empty() {
+        return tasks;
+    }
+    let Some(test) = tasks.iter_mut().find(|task| task.name() == "test") else {
+        return tasks;
+    };
+    let children = test.expand_command(targets.into_iter().map(|target| match target {
+        TestTarget::Lib => ("test:lib".into(), vec!["--lib".into()]),
+        TestTarget::Doc => ("test:doc".into(), vec!["--doc".into()]),
+        TestTarget::Bin(name) => (format!("test:bin:{name}"), vec!["--bin".into(), name]),
+        TestTarget::Integration(name) => (
+            format!("test:integration:{name}"),
+            vec!["--test".into(), name],
+        ),
+    }));
+    tasks.extend(children);
     tasks
 }
 
@@ -486,7 +514,10 @@ impl TaskContract for CargoTaskContract {
         wants_automatic_inputs: bool,
         context: &toolchain::TaskIOContext<'_>,
     ) -> Option<toolchain::DerivedTaskIO> {
-        let subcommand = task_subcommand(self.package.kind, task)?;
+        let subcommand = task_subcommand(self.package.kind, task).or_else(|| {
+            let command = package.native_tasks().get(task)?.command()?;
+            command.arguments.prefix.first().map(String::as_str)
+        })?;
         let mut io = toolchain::DerivedTaskIO {
             input_globs: hash_input_globs(path_to_root),
             env: HASHED_ENV_VARS.iter().map(|var| var.to_string()).collect(),

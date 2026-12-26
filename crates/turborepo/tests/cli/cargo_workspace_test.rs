@@ -1958,6 +1958,187 @@ fn test_cargo_library_test_can_be_filtered() {
     );
 }
 
+fn cargo_test_graph(dir: &Path, args: &[&str]) -> Vec<serde_json::Value> {
+    let output = run_turbo(dir, args);
+    assert_command_success(&output, "inspect Cargo test graph");
+    serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["tasks"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn cargo_package_tests_are_addressable_in_the_execution_graph() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(
+        app.join("src/lib.rs"),
+        "/// ```\n/// assert!(true);\n/// ```\npub fn documented() {}\n#[test] fn library_case() \
+         {}\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        "fn main() {}\n#[test] fn binary_case() {}\n",
+    )
+    .unwrap();
+    fs::write(app.join("tests/smoke.rs"), r#"
+        #[test] fn launch_case() {
+            assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+            assert!(std::process::Command::new(env!("CARGO_BIN_EXE_app")).status().unwrap().success());
+        }
+    "#).unwrap();
+    commit_changes(dir);
+    let tasks = cargo_test_graph(dir, &["run", "app#test", "--dry=json"]);
+    let task = |id: &str| tasks.iter().find(|task| task["taskId"] == id).unwrap();
+    assert_eq!(task("app#test")["command"], "<AGGREGATE>");
+    assert_eq!(
+        task("app#test")["dependencies"],
+        serde_json::json!([
+            "app#test:bin:app",
+            "app#test:doc",
+            "app#test:integration:smoke",
+            "app#test:lib"
+        ])
+    );
+    let smoke = task("app#test:integration:smoke");
+    assert_eq!(
+        smoke["command"],
+        "cargo test --package=app --locked --test smoke"
+    );
+    assert!(
+        smoke["inputs"]["../lib-a/src/lib.rs"].is_string(),
+        "{smoke}"
+    );
+    let output = run_turbo(dir, &["run", "app#test", "--force", "--log-order=grouped"]);
+    assert_command_success(&output, "execute Cargo test graph");
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for case in [
+        "library_case",
+        "binary_case",
+        "launch_case",
+        "Doc-tests app",
+    ] {
+        assert_eq!(logs.matches(case).count(), 1, "{logs}");
+    }
+    fs::write(
+        app.join("src/lib.rs"),
+        "/// ```\n/// panic!(\"failing doctest\");\n/// ```\npub fn documented() {}\n",
+    )
+    .unwrap();
+    let output = run_turbo(dir, &["run", "test", "--filter=app", "--force"]);
+    assert!(
+        !output.status.success(),
+        "doctest failure must fail the aggregate"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("failing doctest")
+            || String::from_utf8_lossy(&output.stderr).contains("failing doctest"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn cargo_test_overrides_and_arguments_preserve_the_requested_scope() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    fs::create_dir_all(dir.join("crates/app/tests")).unwrap();
+    fs::write(
+        dir.join("crates/app/tests/smoke.rs"),
+        "#[test] fn selected() {}\n#[test] fn unselected() {panic!()}\n",
+    )
+    .unwrap();
+    let selected = run_turbo(
+        dir,
+        &[
+            "run",
+            "app#test:integration:smoke",
+            "--",
+            "--exact",
+            "selected",
+        ],
+    );
+    assert_command_success(&selected, "forward harness arguments to one target");
+    for args in [
+        &["run", "app#test", "--dry=json", "--only"][..],
+        &["run", "app#test", "--dry=json", "--", "launch_case"],
+    ] {
+        let tasks = cargo_test_graph(dir, args);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0]["command"], "cargo test --package=app --locked");
+    }
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{"futureFlags":{"experimentalCargoWorkspaces":true},"tasks":{"test":{"cache":false}}}"#,
+    )
+    .unwrap();
+    let configured = cargo_test_graph(dir, &["run", "app#test", "--dry=json"]);
+    assert_eq!(configured.len(), 1);
+    assert_eq!(configured[0]["resolvedTaskDefinition"]["cache"], false);
+    assert_eq!(
+        configured[0]["command"],
+        "cargo test --package=app --locked"
+    );
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags": {"experimentalCargoWorkspaces": true},
+        "tasks": {"app#test:integration:smoke": {"cache": false, "dependsOn": ["test:bin:app"]}}
+    }"#,
+    )
+    .unwrap();
+    let tasks = cargo_test_graph(dir, &["run", "app#test:integration:smoke", "--dry=json"]);
+    let smoke = tasks
+        .iter()
+        .find(|task| task["taskId"] == "app#test:integration:smoke")
+        .unwrap();
+    assert_eq!(smoke["resolvedTaskDefinition"]["cache"], false);
+    assert_eq!(
+        smoke["dependencies"],
+        serde_json::json!(["app#test:bin:app"])
+    );
+    assert_eq!(
+        smoke["command"],
+        "cargo test --package=app --locked --test smoke"
+    );
+}
+
+#[test]
+fn cargo_test_keeps_the_package_command_when_selectors_could_drop_work() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    let lib = dir.join("crates/lib-a");
+    fs::create_dir_all(lib.join("examples")).unwrap();
+    fs::write(lib.join("examples/demo.rs"), "fn main() {}\n").unwrap();
+    let app = dir.join("crates/app");
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(app.join("tests/gated.rs"), "#[test] fn gated() {}\n").unwrap();
+    let manifest = app.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str(
+        "\n[features]\nextra = []\n[[test]]\nname = \"gated\"\nrequired-features = [\"extra\"]\n",
+    );
+    fs::write(manifest, text).unwrap();
+    let tasks = cargo_test_graph(dir, &["run", "app#test", "lib-a#test", "--dry=json"]);
+    assert_eq!(tasks.len(), 2);
+    for task in tasks {
+        let name = task["package"].as_str().unwrap();
+        assert_eq!(
+            task["command"],
+            format!("cargo test --package={name} --locked")
+        );
+    }
+}
+
 #[test]
 fn test_cargo_format_formats_selected_crate() {
     let tempdir = cargo_tempdir();

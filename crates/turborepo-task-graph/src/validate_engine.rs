@@ -158,7 +158,7 @@ pub fn task_has_command(
         .and_then(|definition| definition.command.as_ref())
     {
         Some(TaskCommandOverride::Argv(_)) => true,
-        Some(TaskCommandOverride::OptOut) => false,
+        Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate) => false,
         None => context.native_tasks().defines(task.task()),
     }
 }
@@ -178,7 +178,7 @@ pub fn task_participates(
         .task_definition(task)
         .and_then(|definition| definition.command.as_ref())
     {
-        Some(TaskCommandOverride::Argv(_)) => true,
+        Some(TaskCommandOverride::Argv(_) | TaskCommandOverride::Aggregate) => true,
         Some(TaskCommandOverride::OptOut) => false,
         None => context.native_tasks().participates(task.task()),
     }

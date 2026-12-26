@@ -1415,6 +1415,9 @@ pub struct TaskDefinition {
 /// A task's resolved `command` override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskCommandOverride {
+    /// The inferred command is fulfilled by dependencies in the resolved graph.
+    /// Unlike an opt-out, this task still participates in selection.
+    Aggregate,
     /// Explicitly no command: the task is a no-op for this package.
     OptOut,
     /// Replaces the process argv the toolchain would have constructed: program

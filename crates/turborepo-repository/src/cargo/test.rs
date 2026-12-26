@@ -68,6 +68,7 @@ fn metadata_relationships_keep_cycle_closing_dev_inputs_without_task_cycles() {
             })
             .collect(),
         deliverables: Vec::new(),
+        test_targets: Vec::new(),
         manifest_alters_output_layout: false,
     };
     let crates = connect_crates(vec![

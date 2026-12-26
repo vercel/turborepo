@@ -3,7 +3,7 @@ source: crates/turborepo/tests/cli/cargo_workspace_test.rs
 expression: "json[\"packages\"][0][\"tasks\"]"
 ---
 {
-  "count": 7,
+  "count": 8,
   "items": [
     {
       "name": "build",
@@ -32,6 +32,10 @@ expression: "json[\"packages\"][0][\"tasks\"]"
     {
       "name": "test",
       "command": "cargo test --package=app --locked"
+    },
+    {
+      "name": "test:bin:app",
+      "command": "cargo test --package=app --locked --bin app"
     }
   ]
 }

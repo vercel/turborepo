@@ -115,6 +115,16 @@ pub struct NativeCommandTemplate {
     pub program: NativeCommandProgram,
     pub arguments: NativeCommandArguments,
     pub serial_group: Option<String>,
+    /// Same-scope commands that together implement this command when the
+    /// caller has not customized its execution.
+    expansion: Box<[String]>,
+}
+
+impl NativeCommandTemplate {
+    /// A single variant is still addressable, but needs no aggregate node.
+    pub fn expansion(&self) -> Option<&[String]> {
+        (self.expansion.len() > 1).then_some(&self.expansion)
+    }
 }
 
 /// What a native task does when selected.
@@ -234,12 +244,33 @@ impl NativeTask {
                 program,
                 arguments,
                 serial_group,
+                expansion: Box::default(),
             }),
             display: Some(display),
             script: None,
             cwd_policy,
             contract: NativeTaskContract::default(),
         }
+    }
+
+    /// Give an inferred command a set of independently addressable variants.
+    /// The original template remains the fallback for unsplittable requests.
+    pub(crate) fn expand_command(
+        &mut self,
+        variants: impl IntoIterator<Item = (String, Vec<String>)>,
+    ) -> Vec<Self> {
+        let children: Vec<_> = variants
+            .into_iter()
+            .map(|(name, args)| {
+                let mut child = self.clone().with_added_arguments(&args);
+                child.name = name;
+                child
+            })
+            .collect();
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.expansion = children.iter().map(|child| child.name.clone()).collect();
+        }
+        children
     }
 
     /// Construct a synthesized same-scope aggregate task.
@@ -415,8 +446,12 @@ impl NativeTaskKnowledge {
                 .map(|task| (task.name.clone(), task.participates()))
                 .collect();
             for task in &mut tasks {
-                let NativeTaskExecution::Aggregate(dependencies) = &mut task.execution else {
-                    continue;
+                let dependencies = match &mut task.execution {
+                    NativeTaskExecution::Aggregate(dependencies) => dependencies,
+                    NativeTaskExecution::Command(command) if !command.expansion.is_empty() => {
+                        &mut command.expansion
+                    }
+                    _ => continue,
                 };
                 let mut seen = HashSet::new();
                 let mut normalized = Vec::with_capacity(dependencies.len());
@@ -526,6 +561,7 @@ pub fn observation_from_scripts(
                         suffix: Vec::new(),
                     },
                     serial_group: None,
+                    expansion: Box::default(),
                 })
             } else {
                 NativeTaskExecution::None

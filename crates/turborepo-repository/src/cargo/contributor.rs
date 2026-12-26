@@ -18,7 +18,7 @@ use crate::{
         static_manifest::{package_scope_inventory, static_package_dependencies},
         tasks::{
             CargoPackageDetails, CargoPackageKind, CargoTaskContract, CargoWorkspaceDetails,
-            native_tasks_for_package,
+            native_tasks_for_package, package_tasks_with_tests,
         },
     },
     change_knowledge::ChangeObservation,
@@ -417,7 +417,8 @@ impl RepositoryContributor for CargoContributor {
                     deliverables: cargo_crate.deliverables,
                     manifest_alters_output_layout: cargo_crate.manifest_alters_output_layout,
                 };
-                let native_tasks = native_tasks_for_package(&details, &cargo_crate.name);
+                let native_tasks =
+                    package_tasks_with_tests(&details, &cargo_crate.name, cargo_crate.test_targets);
                 let task_contract = CargoTaskContract::new(
                     self.repo_root.clone(),
                     details.clone(),

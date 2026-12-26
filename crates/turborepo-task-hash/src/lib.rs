@@ -692,7 +692,10 @@ impl<'a> TaskHasher<'a> {
                 Some(TaskCommandOverride::Argv(argv)) => argv.as_slice(),
                 _ => &[],
             },
-            command_opt_out: matches!(task_definition.command(), Some(TaskCommandOverride::OptOut)),
+            command_opt_out: matches!(
+                task_definition.command(),
+                Some(TaskCommandOverride::OptOut | TaskCommandOverride::Aggregate)
+            ),
             experimental_ci: task_definition.experimental_ci(),
             added_args: task_definition.added_args(),
         };
