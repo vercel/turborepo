@@ -979,9 +979,12 @@ impl RunBuilder {
                     scm_base: self.opts.scm_base(),
                     scm_head: self.opts.scm_head(),
                     probe_env,
+                    cache: cache.map(CacheHandle::async_cache),
+                    cache_opts: &self.opts.cache_opts,
                 },
                 &mut engine,
-            );
+            )
+            .await;
         }
 
         Ok(BuiltExecutionContext {

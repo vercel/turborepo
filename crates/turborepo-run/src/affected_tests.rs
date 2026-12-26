@@ -15,9 +15,10 @@
 //! hash, its execution and `--dry` all see the narrowed command, and a
 //! narrowed run is never a cache hit for a full one.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, future::Future, pin::Pin};
 
 use turbopath::AbsoluteSystemPath;
+use turborepo_cache::{AsyncCache, CacheOpts};
 use turborepo_repository::{
     native_tasks::NativeCommandProgram,
     package_graph::{PackageGraph, PackageName},
@@ -44,6 +45,10 @@ pub struct AffectedTestsContext<'a> {
     pub scm_head: Option<&'a str>,
     /// Managed-tool overrides for any toolchain subprocesses selection spawns.
     pub probe_env: &'a ProbeEnv,
+    /// The run's cache, when one is open: the trace graph travels through it.
+    pub cache: Option<&'a AsyncCache>,
+    /// The run's cache actions and graph cache limits.
+    pub cache_opts: &'a CacheOpts,
 }
 
 /// A task of the run whose command a toolchain inferred.
@@ -73,16 +78,17 @@ pub enum Narrowed {
 pub trait AffectedTests: Send + Sync {
     /// What to narrow, by task. A task that is left out runs as it is: one
     /// that starts no tests, one whose command the selection cannot narrow,
-    /// and every task when there is no selection.
-    fn narrow(
-        &self,
-        cx: &AffectedTestsContext<'_>,
-        tasks: &[InferredCommand<'_>],
-    ) -> HashMap<TaskId<'static>, Narrowed>;
+    /// and every task when there is no selection. The selection may await the
+    /// graph transport through the run's cache.
+    fn narrow<'a>(
+        &'a self,
+        cx: &'a AffectedTestsContext<'a>,
+        tasks: &'a [InferredCommand<'a>],
+    ) -> Pin<Box<dyn Future<Output = HashMap<TaskId<'static>, Narrowed>> + Send + 'a>>;
 }
 
 /// Narrows the inferred commands of `engine`'s tasks with `selection`.
-pub(crate) fn apply(
+pub(crate) async fn apply(
     selection: &dyn AffectedTests,
     cx: &AffectedTestsContext<'_>,
     engine: &mut RunEngine,
@@ -99,7 +105,7 @@ pub(crate) fn apply(
         if tasks.is_empty() {
             return;
         }
-        selection.narrow(cx, &tasks)
+        selection.narrow(cx, &tasks).await
     };
     for (id, narrowed) in narrowed {
         if let Some(definition) = engine.task_definition_mut(&id) {

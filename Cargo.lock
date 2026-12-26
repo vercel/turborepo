@@ -8289,10 +8289,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "turborepo-fixed-map"
-version = "0.1.0"
-
-[[package]]
 name = "turborepo-frameworks"
 version = "0.1.0"
 dependencies = [
@@ -8918,7 +8914,6 @@ version = "0.1.0"
 dependencies = [
  "schemars",
  "serde_json",
- "ts-rs",
  "turborepo-stdio",
  "turborepo-turbo-json",
  "turborepo-types",
@@ -8952,6 +8947,7 @@ dependencies = [
  "turborepo-hash",
  "turborepo-log",
  "turborepo-stdio",
+ "turborepo-types",
  "which",
 ]
 
@@ -9101,7 +9097,6 @@ dependencies = [
  "syn 2.0.117",
  "test-case",
  "thiserror 2.0.18",
- "ts-rs",
 ]
 
 [[package]]
@@ -9229,6 +9224,7 @@ dependencies = [
  "turborepo-graph-utils",
  "turborepo-lockfiles",
  "turborepo-repository",
+ "turborepo-scm",
  "turborepo-spanned",
  "turborepo-stdio",
  "turborepo-task-id",
@@ -9276,7 +9272,6 @@ dependencies = [
  "serde_json",
  "test-case",
  "thiserror 2.0.18",
- "ts-rs",
 ]
 
 [[package]]
@@ -9656,9 +9651,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.18",
  "tracing",
- "ts-rs",
  "turbopath",
- "turborepo-fixed-map",
  "turborepo-repository",
  "turborepo-spanned",
  "turborepo-task-id",
@@ -9678,7 +9671,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.8",
- "ts-rs",
  "turbopath",
  "turborepo-secret",
  "turborepo-spanned",
@@ -9704,7 +9696,6 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
- "ts-rs",
 ]
 
 [[package]]

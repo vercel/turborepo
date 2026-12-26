@@ -23,9 +23,9 @@ use turborepo_watch::WatchClient;
 use crate::{
     cli::error::print_potential_tasks,
     commands::{
-        ConfigCtx, RepoCtx, RunCtx, bin, boundaries, config, daemon, devtools, docs, exec,
-        generate, get_mfe_port, hook, info, link, login, logout, ls, managed, prune, query, run,
-        scan, setup, telemetry, trace, unlink,
+        ConfigCtx, RepoCtx, ResolvedConfigCtx, RunCtx, bin, boundaries, config, daemon, devtools,
+        docs, exec, generate, get_mfe_port, hook, info, link, login, logout, ls, managed, prune,
+        query, run, scan, setup, telemetry, trace, unlink,
     },
     env::Env,
     get_version,
@@ -805,11 +805,10 @@ async fn dispatch_command(
             dispatch(config::Config, root_telemetry, || {
                 let configuration =
                     resolve_configuration_once(resolved, &repo_root, cli_args, env)?;
-                Ok(config::ConfigContext::new(
+                Ok(ResolvedConfigCtx {
                     repo_root,
-                    configuration.config.clone(),
-                    configuration.root_config.clone(),
-                ))
+                    config: configuration.config.clone(),
+                })
             })
             .await
         }

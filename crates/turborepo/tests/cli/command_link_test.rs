@@ -173,6 +173,7 @@ fn test_link_reports_missing_token_without_validating_run_options() {
 
     let mut cmd = turbo_command(repo.path());
     cmd.env("TURBO_CONFIG_DIR_PATH", config_dir.path())
+        .env("VERCEL_CONFIG_DIR_PATH", config_dir.path())
         .env("TURBO_CONCURRENCY", "invalid")
         .args([
             "--skip-infer",

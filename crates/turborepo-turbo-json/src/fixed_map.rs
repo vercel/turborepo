@@ -3,8 +3,6 @@
 //! This is exclusively used so we can lazily load `turbo.json`, cache the
 //! results, and return a reference to the loaded `turbo.json`.
 
-#![deny(clippy::all)]
-
 use std::sync::OnceLock;
 
 /// An error indicating that the key wasn't given to the constructor.

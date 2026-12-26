@@ -21,16 +21,15 @@
 use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
-use ts_rs::TS;
 
-// The one declaration of every future flag. A row names the flag's Rust field,
-// the key it uses in `turbo.json` and TypeScript, and its documentation. The
-// struct, its defaults, and every TypeScript form are generated from the rows.
+// The one declaration of every future flag. A row names the flag's Rust field
+// and its documentation. The struct, its camelCase JSON keys, and its defaults
+// are generated from the rows.
 macro_rules! future_flags {
     (
         $(
             $(#[$meta:meta])*
-            $field:ident => $key:literal
+            $field:ident
         ),+ $(,)?
     ) => {
         /// Opt into breaking changes prior to major releases, experimental
@@ -46,50 +45,6 @@ macro_rules! future_flags {
                 pub $field: bool,
             )+
         }
-
-        // Manual TS impl because `#[derive(TS)]` conflicts with the
-        // `Deserializable` derive. Every form renders the same field list.
-        impl TS for FutureFlags {
-            type WithoutGenerics = Self;
-            type OptionInnerType = Self;
-
-            fn name() -> String {
-                "FutureFlags".to_string()
-            }
-
-            fn inline() -> String {
-                format!("{{ {} }}", FutureFlags::typescript_fields())
-            }
-
-            fn inline_flattened() -> String {
-                Self::inline()
-            }
-
-            fn decl() -> String {
-                format!(
-                    "type FutureFlags = {{ {} }};",
-                    FutureFlags::typescript_fields()
-                )
-            }
-
-            fn decl_concrete() -> String {
-                Self::decl()
-            }
-
-            fn dependencies() -> Vec<ts_rs::Dependency> {
-                vec![]
-            }
-        }
-
-        impl FutureFlags {
-            fn typescript_fields() -> String {
-                [$( $key ),+]
-                    .iter()
-                    .map(|key| format!("{key}?: boolean"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        }
     };
 }
 
@@ -101,14 +56,14 @@ future_flags! {
     /// affect hashes.
     ///
     /// @defaultValue `false`
-    hash_file_permissions => "hashFilePermissions",
+    hash_file_permissions,
 
     /// When using `outputLogs: "errors-only"`, show task hashes when tasks
     /// complete successfully. This provides visibility into which tasks are
     /// running without showing full output logs.
     ///
     /// @defaultValue `false`
-    errors_only_show_hash => "errorsOnlyShowHash",
+    errors_only_show_hash,
 
     /// Enable experimental OpenTelemetry exporter support.
     ///
@@ -117,7 +72,7 @@ future_flags! {
     /// observability backend.
     ///
     /// @defaultValue `false`
-    experimental_observability => "experimentalObservability",
+    experimental_observability,
 
     /// Enforce a minimum length of 32 bytes for
     /// `TURBO_REMOTE_CACHE_SIGNATURE_KEY` when `remoteCache.signature` is
@@ -125,7 +80,7 @@ future_flags! {
     /// brute-force tag collision feasible.
     ///
     /// @defaultValue `false`
-    longer_signature_key => "longerSignatureKey",
+    longer_signature_key,
 
     /// Use task-level `inputs` globs to determine which tasks are affected by
     /// changed files when running with `--affected`. When enabled, only tasks
@@ -137,14 +92,14 @@ future_flags! {
     /// across enabled toolchains, in addition to its package-based closure.
     ///
     /// @defaultValue `false`
-    affected_using_task_inputs => "affectedUsingTaskInputs",
+    affected_using_task_inputs,
 
     /// When GitHub Actions reports a base branch that is not available as a
     /// local ref, fall back to `origin/<branch>`. This supports detached
     /// checkouts where only remote-tracking refs are present.
     ///
     /// @defaultValue `false`
-    github_actions_remote_base_ref_fallback => "githubActionsRemoteBaseRefFallback",
+    github_actions_remote_base_ref_fallback,
 
     /// Use task-level `inputs` globs to determine which tasks to re-run when
     /// files change in `turbo watch`. When enabled, only tasks whose declared
@@ -152,14 +107,14 @@ future_flags! {
     /// all tasks in changed packages.
     ///
     /// @defaultValue `false`
-    watch_using_task_inputs => "watchUsingTaskInputs",
+    watch_using_task_inputs,
 
     /// Include files matching `globalDependencies` globs in the `turbo prune`
     /// output. Without this flag, `globalDependencies` entries are preserved in
     /// the pruned `turbo.json` but the actual files are not copied.
     ///
     /// @defaultValue `false`
-    prune_includes_global_files => "pruneIncludesGlobalFiles",
+    prune_includes_global_files,
 
     /// Resolve `--filter` at the task level instead of the package level.
     /// Git-range filters (e.g. `--filter=[main]`) will match against task
@@ -167,7 +122,7 @@ future_flags! {
     /// traverse the task graph in addition to the package graph.
     ///
     /// @defaultValue `false`
-    filter_using_tasks => "filterUsingTasks",
+    filter_using_tasks,
 
     /// Select requested task entrypoints according to whether the task resolves
     /// a command in the repository. When any package can run a requested task,
@@ -176,7 +131,7 @@ future_flags! {
     /// missing tasks reached as dependencies remain in the Task Graph.
     ///
     /// @defaultValue `false`
-    strict_task_entrypoint_selection => "strictTaskEntrypointSelection",
+    strict_task_entrypoint_selection,
 
     /// Move global configuration keys under a top-level `global` key.
     ///
@@ -186,7 +141,7 @@ future_flags! {
     /// and `globalPassThroughEnv` becomes `passThroughEnv`.
     ///
     /// @defaultValue `false`
-    global_configuration => "globalConfiguration",
+    global_configuration,
 
     /// Treat the crates of a Cargo workspace as Turborepo packages.
     ///
@@ -213,7 +168,7 @@ future_flags! {
     /// feature is experimental.
     ///
     /// @defaultValue `false`
-    experimental_cargo_workspaces => "experimentalCargoWorkspaces",
+    experimental_cargo_workspaces,
 
     /// Treat the members of a uv workspace as Turborepo packages.
     ///
@@ -230,7 +185,7 @@ future_flags! {
     /// feature is experimental.
     ///
     /// @defaultValue `false`
-    experimental_python_workspaces => "experimentalPythonWorkspaces",
+    experimental_python_workspaces,
 
     /// Treat the modules listed in a `go.work` file as Turborepo packages.
     ///
@@ -240,7 +195,7 @@ future_flags! {
     /// appear in `turbo query`. This feature is experimental.
     ///
     /// @defaultValue `false`
-    experimental_go_workspaces => "experimentalGoWorkspaces",
+    experimental_go_workspaces,
 
     /// Allow task definitions to declare the command they run via the
     /// `command` field, replacing the toolchain's own resolution
@@ -248,7 +203,7 @@ future_flags! {
     /// this flag is a hard error — silently ignoring it would change what
     /// executes.
     #[schemars(skip)]
-    experimental_task_command => "experimentalTaskCommand",
+    experimental_task_command,
 
     /// Opt into experimental setup features that are still in progress.
     ///
@@ -259,7 +214,7 @@ future_flags! {
     /// `turbo.lock` or change run or hash behavior.
     ///
     /// @defaultValue `false`
-    experimental_setup => "experimentalSetup",
+    experimental_setup,
 }
 
 #[cfg(test)]
@@ -300,6 +255,28 @@ mod tests {
     }
 
     #[test]
+    fn experimental_task_command_parses_but_stays_out_of_the_schema() {
+        let schema = serde_json::to_value(schemars::schema_for!(FutureFlags)).unwrap();
+        assert!(
+            schema["properties"]
+                .as_object()
+                .is_some_and(|properties| !properties.contains_key("experimentalTaskCommand"))
+        );
+        let raw = crate::RawRootTurboJson::parse(
+            r#"{"futureFlags":{"experimentalTaskCommand":true}}"#,
+            "turbo.json",
+        )
+        .unwrap();
+        assert!(
+            raw.future_flags
+                .as_ref()
+                .unwrap()
+                .as_inner()
+                .experimental_task_command
+        );
+    }
+
+    #[test]
     fn every_flag_parses_a_boolean_and_rejects_other_values() {
         let keys = flag_keys();
         assert!(!keys.is_empty());
@@ -322,42 +299,5 @@ mod tests {
             .unwrap_err();
             assert!(!err.diagnostics.is_empty(), "{key}");
         }
-    }
-
-    #[test]
-    fn future_flags_are_optional_in_all_typescript_forms() {
-        for typescript in [
-            FutureFlags::inline(),
-            FutureFlags::inline_flattened(),
-            FutureFlags::decl(),
-            FutureFlags::decl_concrete(),
-        ] {
-            assert!(typescript.contains("experimentalSetup?: boolean"));
-            assert!(typescript.contains("hashFilePermissions?: boolean"));
-        }
-    }
-
-    #[test]
-    fn every_typescript_form_lists_the_declared_keys_in_one_order() {
-        let inline = FutureFlags::inline();
-        let body = inline
-            .strip_prefix("{ ")
-            .and_then(|rest| rest.strip_suffix(" }"))
-            .unwrap();
-        assert_eq!(FutureFlags::inline_flattened(), inline);
-        assert_eq!(
-            FutureFlags::decl(),
-            format!("type FutureFlags = {{ {body} }};")
-        );
-        assert_eq!(FutureFlags::decl_concrete(), FutureFlags::decl());
-
-        let mut typescript_keys: Vec<&str> = body
-            .split(", ")
-            .map(|field| field.strip_suffix("?: boolean").unwrap())
-            .collect();
-        let mut json_keys = flag_keys();
-        json_keys.sort();
-        typescript_keys.sort();
-        assert_eq!(typescript_keys, json_keys);
     }
 }

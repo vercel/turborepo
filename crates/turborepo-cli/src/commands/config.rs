@@ -3,11 +3,11 @@ use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_telemetry::events::command::CommandEventBuilder;
-use turborepo_turbo_json::RootConfig;
 use turborepo_types::{EnvMode, UIMode};
 
+use super::ResolvedConfigCtx;
 use crate::{
-    cli::{self, CliCommand},
+    cli::{self, CliCommand, Error as CliError},
     config::ResolvedConfig,
 };
 
@@ -36,57 +36,28 @@ struct ConfigOutput<'a> {
     concurrency: Option<&'a str>,
 }
 
-/// Prints the resolved configuration for the current repository.
+/// Prints the resolved configuration as JSON.
 pub(crate) struct Config;
 
-/// The repository and configuration resolved once for the invocation.
-pub(crate) struct ConfigContext {
-    repo_root: AbsoluteSystemPathBuf,
-    config: ResolvedConfig,
-    root_config: Option<RootConfig>,
-}
-
-impl ConfigContext {
-    pub(crate) fn new(
-        repo_root: AbsoluteSystemPathBuf,
-        config: ResolvedConfig,
-        root_config: Option<RootConfig>,
-    ) -> Self {
-        Self {
-            repo_root,
-            config,
-            root_config,
-        }
-    }
-}
-
 impl CliCommand for Config {
-    type Context = ConfigContext;
+    type Context = ResolvedConfigCtx;
     const NAME: &'static str = "config";
 
     async fn run(
         self,
-        context: ConfigContext,
+        context: ResolvedConfigCtx,
         _event: CommandEventBuilder,
-    ) -> Result<i32, cli::Error> {
-        run(
-            context.repo_root,
-            &context.config,
-            context.root_config.as_ref(),
-        )
-        .await?;
+    ) -> Result<i32, CliError> {
+        print_config(context.repo_root, &context.config).await?;
         Ok(0)
     }
 }
 
-async fn run(
+async fn print_config(
     repo_root: AbsoluteSystemPathBuf,
     config: &ResolvedConfig,
-    root_config: Option<&RootConfig>,
 ) -> Result<(), cli::Error> {
-    let future_flags = root_config
-        .map(RootConfig::future_flags)
-        .unwrap_or_default();
+    let future_flags = config.future_flags();
     let features = RepositoryLoader::new(&future_flags);
     let observation = features.observe_root(&repo_root)?;
     let package_graph = features
