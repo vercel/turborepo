@@ -35,16 +35,16 @@ impl SourceEligibility {
         }
     }
 
-    pub fn node(self) -> bool {
+    pub(crate) fn node(self) -> bool {
         self.node
     }
-    pub fn cargo(self) -> bool {
+    pub(crate) fn cargo(self) -> bool {
         self.cargo
     }
-    pub fn python(self) -> bool {
+    pub(crate) fn python(self) -> bool {
         self.python
     }
-    pub fn go(self) -> bool {
+    pub(crate) fn go(self) -> bool {
         self.go
     }
 }
@@ -134,7 +134,7 @@ impl fmt::Debug for Discovery {
 }
 
 impl Discovery {
-    pub fn capture(args: &Args, git: Arc<dyn Git>) -> Result<Self, Error> {
+    pub(crate) fn capture(args: &Args, git: Arc<dyn Git>) -> Result<Self, Error> {
         Self::capture_at(args, &AbsoluteSystemPathBuf::cwd()?, git)
     }
 
@@ -173,25 +173,25 @@ impl Discovery {
         })
     }
 
-    pub fn root_path(&self) -> &AbsoluteSystemPath {
+    pub(crate) fn root_path(&self) -> &AbsoluteSystemPath {
         &self.root.path
     }
-    pub fn flags(&self) -> FutureFlags {
+    pub(crate) fn flags(&self) -> FutureFlags {
         self.root.flags
     }
     /// The validated root `setup` policy; `revalidate` rejects later edits.
-    pub fn policy(&self) -> &turborepo_turbo_json::SetupPolicy {
+    pub(crate) fn policy(&self) -> &turborepo_turbo_json::SetupPolicy {
         &self.root.policy
     }
 
-    pub fn source_eligibility(&self) -> SourceEligibility {
+    pub(crate) fn source_eligibility(&self) -> SourceEligibility {
         self.eligibility
     }
 
     /// What Git reports for root turbo.lock, when it is not committed as is.
     /// Only feeds a reminder, so a missing Git or a non-repository answers
     /// `None`.
-    pub fn uncommitted_lock(&self) -> Option<UncommittedLock> {
+    pub(crate) fn uncommitted_lock(&self) -> Option<UncommittedLock> {
         let reply = self
             .git
             .status(self.root_path().as_std_path(), "turbo.lock")
@@ -206,7 +206,7 @@ impl Discovery {
     }
 
     /// Reject unsupported custom configuration BEFORE Snapshot/storage/network.
-    pub fn snapshot_root(&self) -> Result<&AbsoluteSystemPath, Error> {
+    pub(crate) fn snapshot_root(&self) -> Result<&AbsoluteSystemPath, Error> {
         match self.scope {
             ConfigScope::RootFiles(_) => Ok(self.root_path()),
             ConfigScope::UnsupportedCustom => Err(Error::UnsupportedConfig),
@@ -218,7 +218,7 @@ impl Discovery {
     /// preserve the original root diagnostic rather than flattening it to a
     /// generic conflict. Never recaptures or updates this expected state on
     /// drift.
-    pub fn revalidate(&self) -> Result<bool, Error> {
+    pub(crate) fn revalidate(&self) -> Result<bool, Error> {
         self.snapshot_root()?;
         let current = infer(&self.cwd, self.explicit_cwd, self.config.as_deref())?;
         let same_inputs = match &self.inputs {

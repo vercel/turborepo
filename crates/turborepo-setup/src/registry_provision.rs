@@ -774,13 +774,13 @@ impl RegistryPlan {
         })
     }
 
-    pub fn inventory_tool(&self) -> &Tool {
+    pub(crate) fn inventory_tool(&self) -> &Tool {
         &self.tool
     }
 
     /// Prepare without executing Node, then ensure the SAME complete desired
     /// set with all adapter callbacks. Only sealed trees allow reuse.
-    pub async fn prepare_if_needed(
+    pub(crate) async fn prepare_if_needed(
         &self,
         store: &SetupSession<'_>,
         desired: &[Tool],
@@ -790,7 +790,7 @@ impl RegistryPlan {
             .await
     }
 
-    pub async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         store: &SetupSession<'_>,
         desired: &[Tool],

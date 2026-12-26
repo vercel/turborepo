@@ -78,7 +78,7 @@ type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
 
 /// What the rule adds to an `affected` query.
 #[derive(Debug, Default)]
-pub struct Effects {
+pub(crate) struct Effects {
     /// The files to seed, each with its cause.
     pub seeds: Vec<(NodeId, Cause)>,
     /// Readable notes for `--stats` and `--explain`.
@@ -87,12 +87,12 @@ pub struct Effects {
 
 /// Whether the rule is on (`TURBO_TRACE_DEBUG_TSCONFIG_GOVERNED=0` turns it
 /// off).
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     turborepo_trace_core::debug::var_os("TSCONFIG_GOVERNED").is_none_or(|v| v != "0")
 }
 
 /// A changed package: its name and the change that says so.
-pub struct ChangedPackage<'a> {
+pub(crate) struct ChangedPackage<'a> {
     /// The package name.
     pub name: &'a str,
     /// The name resolves to something else for an importer (a workspace link
@@ -154,7 +154,7 @@ fn describe(root: &Path, m: &Moved) -> String {
 
 /// Applies the rule (see the module docs) to `changes`. `packages`: the
 /// third-party packages that changed.
-pub fn effects(
+pub(crate) fn effects(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],

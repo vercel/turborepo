@@ -30,9 +30,9 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod nft_parity {
-    pub mod cases;
-    pub mod lang;
-    pub mod report;
+    pub(crate) mod cases;
+    pub(crate) mod lang;
+    pub(crate) mod report;
 }
 
 use std::{

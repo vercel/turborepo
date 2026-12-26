@@ -24,14 +24,14 @@ const SKIP_NFT_API: &[(&str, &str)] = &[(
 
 /// nft filters platform-specific `prebuilds/**/*.node` files out of these cases
 /// and only requires that at least one was emitted (`nodeGypTests`).
-pub const NODE_GYP_TESTS: &[&str] = &[
+pub(crate) const NODE_GYP_TESTS: &[&str] = &[
     "datadog-pprof-node-gyp",
     "microtime-node-gyp",
     "zeromq-node-gyp",
 ];
 
 /// Per-entry closures nft asserts for `multi-input` (copied from unit.test.js).
-pub const MULTI_INPUT_CLOSURES: &[(&str, &[&str])] = &[
+pub(crate) const MULTI_INPUT_CLOSURES: &[(&str, &[&str])] = &[
     (
         "input.js",
         &[
@@ -74,14 +74,14 @@ pub const MULTI_INPUT_CLOSURES: &[(&str, &[&str])] = &[
 
 /// nft's `paths` option as passed by unit.test.js, relative to the nft repo
 /// root.
-pub const NFT_PATHS: &[(&str, &str)] = &[
+pub(crate) const NFT_PATHS: &[(&str, &str)] = &[
     ("dep", "test/unit/esm-paths/esm-dep.js"),
     ("dep/", "test/unit/esm-paths-trailer/"),
 ];
 
 /// One nft unit case, ready to run.
 #[derive(Debug, Clone)]
-pub struct Case {
+pub(crate) struct Case {
     /// Directory name under `test/unit/`.
     pub name: String,
     /// Entry file names inside the case directory.
@@ -137,7 +137,7 @@ fn root_package(path: &str) -> Option<String> {
 
 /// Loads every case under `fixtures` (directories with an `output.js`; `_root`
 /// holds nft's root files and is not a case).
-pub fn load(fixtures: &Path) -> Result<Vec<Case>, String> {
+pub(crate) fn load(fixtures: &Path) -> Result<Vec<Case>, String> {
     let mut names: Vec<String> = fs::read_dir(fixtures)
         .map_err(|e| format!("{}: {e}", fixtures.display()))?
         .filter_map(Result::ok)
@@ -240,7 +240,7 @@ fn load_case(dir: &Path, name: String) -> Result<Case, String> {
 /// nft always matches `default`, plus `require` or `import` by module system,
 /// and `node` only when the option is unset. The trace's `--conditions`
 /// replaces the whole set, so add them back.
-pub fn turbotrace_conditions(nft: &[String]) -> Vec<String> {
+pub(crate) fn turbotrace_conditions(nft: &[String]) -> Vec<String> {
     let mut out: Vec<String> = nft.to_vec();
     for c in ["import", "require", "default"] {
         if !out.iter().any(|x| x == c) {
@@ -252,7 +252,7 @@ pub fn turbotrace_conditions(nft: &[String]) -> Vec<String> {
 
 /// Applies nft's list normalizations for `case`. Returns whether a platform
 /// prebuild was found (only meaningful for [`NODE_GYP_TESTS`]).
-pub fn normalize(case: &str, files: &mut BTreeSet<String>) -> bool {
+pub(crate) fn normalize(case: &str, files: &mut BTreeSet<String>) -> bool {
     let mut found_prebuild = false;
     if NODE_GYP_TESTS.contains(&case) {
         files.retain(|f| {
@@ -268,7 +268,7 @@ pub fn normalize(case: &str, files: &mut BTreeSet<String>) -> bool {
 }
 
 /// pnpm may nest `react-is` under `prop-types` or hoist it.
-pub fn normalize_react_is(f: &str) -> String {
+pub(crate) fn normalize_react_is(f: &str) -> String {
     f.replace(
         "node_modules/prop-types/node_modules/react-is/",
         "node_modules/react-is/",

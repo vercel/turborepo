@@ -157,7 +157,7 @@ const CONFIG_NAMES: &[&str] = &[
 /// What the route-rule edits of `next.config.*` files change in an `affected`
 /// query.
 #[derive(Debug, Default)]
-pub struct Effects {
+pub(crate) struct Effects {
     /// File changes that are applied through `seeds` instead.
     pub drop: BTreeSet<String>,
     /// The nodes to seed, each with its cause.
@@ -170,7 +170,11 @@ pub struct Effects {
 /// only inside the bodies of route functions (see the module docs): the names
 /// of the route functions of the head revision; the error says why the change
 /// is not of that kind.
-pub fn route_rules_only(path: &str, base: &str, head: &str) -> Result<Vec<&'static str>, String> {
+pub(crate) fn route_rules_only(
+    path: &str,
+    base: &str,
+    head: &str,
+) -> Result<Vec<&'static str>, String> {
     let sites = crate::jsblank::Sites {
         props: ROUTE_FUNCTIONS,
         what: crate::jsblank::What::FunctionBodies,
@@ -228,7 +232,7 @@ fn next_jest_tests(engine: &Engine<'_, View<'_>>, path: &str) -> Vec<NodeId> {
 /// route rules only (see the module docs). `skip` names changes that are
 /// handled elsewhere. With `strict` every edit counts (the premise about
 /// wrappers is not assumed).
-pub fn effects(
+pub(crate) fn effects(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],
@@ -314,7 +318,7 @@ pub fn effects(
 /// How the modules a config loads count for the tests that read it
 /// (`TURBO_TRACE_DEBUG_CONFIG_IMPORTS`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Loads {
+pub(crate) enum Loads {
     /// Not at all (`0`): the reading before [`prepare`] existed.
     Off,
     /// Every load counts (`all`, and `--strict`).
@@ -324,7 +328,7 @@ pub enum Loads {
 }
 
 /// The mode the environment and `--strict` ask for.
-pub fn loads_mode(strict: bool) -> Loads {
+pub(crate) fn loads_mode(strict: bool) -> Loads {
     let v = turborepo_trace_core::debug::var_os("CONFIG_IMPORTS");
     match v.as_ref().and_then(|v| v.to_str()) {
         _ if strict => Loads::All,
@@ -891,7 +895,7 @@ fn cwd_reads(
 
 /// A test selected because something its Next.js config loads is affected.
 #[derive(Clone, Debug)]
-pub struct Hit {
+pub(crate) struct Hit {
     /// The chain from the changed (or uncertain) node to the config, both
     /// inclusive.
     witness: Vec<NodeId>,
@@ -902,7 +906,7 @@ pub struct Hit {
 
 /// What the modules that Next.js configs load add to an `affected` query.
 #[derive(Debug, Default)]
-pub struct Loaded {
+pub(crate) struct Loaded {
     /// The tests, each with the chain that selects it.
     pub tests: BTreeMap<NodeId, Hit>,
     /// Readable notes for `--stats`, `--explain` and JSON.
@@ -911,7 +915,7 @@ pub struct Loaded {
 
 /// The evaluation of what the configs load, before the layers that select
 /// entries after the engine have run for it ([`prepare`], [`Pending::finish`]).
-pub struct Pending {
+pub(crate) struct Pending {
     /// (config, its tests, its loads, the byte ranges of its route function
     /// bodies)
     #[allow(clippy::type_complexity)]
@@ -984,7 +988,7 @@ struct Load {
 /// entries. `None`: nothing to evaluate. The caller runs the names and the
 /// loads layer for [`Pending::set`] into [`Pending::layered`], then
 /// [`Pending::finish`].
-pub fn prepare(
+pub(crate) fn prepare(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     cs: &ChangeSet,
@@ -1197,7 +1201,7 @@ impl Pending {
     /// of them. When none is, no such read or load runs while a config
     /// loads, the layer's results would not count ([`Pending::finish`]) and
     /// the caller need not run it for [`Pending::set`].
-    pub fn holds(&mut self, engine: &Engine<'_, View<'_>>, sites: &[NodeId]) -> bool {
+    pub(crate) fn holds(&mut self, engine: &Engine<'_, View<'_>>, sites: &[NodeId]) -> bool {
         if sites.is_empty() {
             return false;
         }
@@ -1214,7 +1218,7 @@ impl Pending {
 
     /// The tests that what their config loads selects, once the layers have
     /// run: `names_opts` and `loads_opts` are the options they ran with.
-    pub fn finish(
+    pub(crate) fn finish(
         self,
         engine: &Engine<'_, View<'_>>,
         cs: &ChangeSet,
@@ -1378,7 +1382,7 @@ impl Pending {
 impl Loaded {
     /// Adds the verdicts to `report`: among `entries`, the tests whose config
     /// loads something affected.
-    pub fn apply(&self, g: &Graph, entries: &NodeSet, report: &mut AffectedReport) {
+    pub(crate) fn apply(&self, g: &Graph, entries: &NodeSet, report: &mut AffectedReport) {
         if self.tests.is_empty() {
             return;
         }

@@ -47,7 +47,7 @@ pub(crate) fn validate_restore_path(path: &AnchoredSystemPath) -> Result<(), Err
     Ok(())
 }
 
-pub fn restore_directory(
+pub(crate) fn restore_directory(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &Entry<impl io::Read>,
@@ -88,7 +88,7 @@ struct RestoredSymlink {
     raw: String,
 }
 
-pub struct CachedDirTree {
+pub(crate) struct CachedDirTree {
     // Every supported platform derives restoration from a locked root directory.
     #[cfg(unix)]
     root: Rc<File>,
@@ -118,7 +118,7 @@ pub struct CachedDirTree {
 }
 
 impl CachedDirTree {
-    pub fn new(initial_anchor: AbsoluteSystemPathBuf) -> Result<Self, Error> {
+    pub(crate) fn new(initial_anchor: AbsoluteSystemPathBuf) -> Result<Self, Error> {
         #[cfg(unix)]
         {
             let root = open_restore_root(&initial_anchor).map_err(|source| {
@@ -160,7 +160,7 @@ impl CachedDirTree {
     }
 
     #[cfg(any(unix, windows))]
-    pub fn record_symlink(
+    pub(crate) fn record_symlink(
         &mut self,
         path: AnchoredSystemPathBuf,
         logical_target: AnchoredSystemPathBuf,
@@ -206,7 +206,7 @@ impl CachedDirTree {
     }
 
     #[cfg(any(unix, windows))]
-    pub fn forget_symlink(&mut self, path: &AnchoredSystemPath) -> Result<(), Error> {
+    pub(crate) fn forget_symlink(&mut self, path: &AnchoredSystemPath) -> Result<(), Error> {
         let physical_path = self.physical_entry_path(path)?;
         #[cfg_attr(windows, allow(unused_variables))]
         let removed = self.restored_symlinks.remove(&physical_path).is_some();
@@ -219,17 +219,17 @@ impl CachedDirTree {
     }
 
     #[cfg(unix)]
-    pub fn symlink_target_is_dir(&self, _target: &AnchoredSystemPath) -> bool {
+    pub(crate) fn symlink_target_is_dir(&self, _target: &AnchoredSystemPath) -> bool {
         false
     }
 
     #[cfg(windows)]
-    pub fn symlink_target_is_dir(&self, target: &AnchoredSystemPath) -> bool {
+    pub(crate) fn symlink_target_is_dir(&self, target: &AnchoredSystemPath) -> bool {
         self.root_path.resolve(target).as_path().is_dir()
     }
 
     #[cfg(any(unix, windows))]
-    pub fn safe_mkdir_all(
+    pub(crate) fn safe_mkdir_all(
         &mut self,
         _anchor: &AbsoluteSystemPath,
         processed_name: &AnchoredSystemPath,
@@ -366,7 +366,10 @@ impl CachedDirTree {
     /// leaves the anchor is removed rather than left behind for the next
     /// reader to follow.
     #[cfg(any(unix, windows))]
-    pub fn validate_restored_symlinks(&self, anchor: &AbsoluteSystemPath) -> Result<(), Error> {
+    pub(crate) fn validate_restored_symlinks(
+        &self,
+        anchor: &AbsoluteSystemPath,
+    ) -> Result<(), Error> {
         let real_anchor = anchor.to_realpath()?;
         let mut failure = None;
 
@@ -664,7 +667,7 @@ pub(crate) struct RestoreDestination {
 impl RestoreDestination {
     /// Writes the file and returns its metadata as of the final write, when
     /// available, so callers need not stat the path again.
-    pub fn write_regular(
+    pub(crate) fn write_regular(
         &self,
         reader: &mut impl io::Read,
         mode: u32,
@@ -692,7 +695,7 @@ impl RestoreDestination {
         Ok(file.metadata().ok())
     }
 
-    pub fn write_symlink(&self, target: &str, _target_is_dir: bool) -> Result<(), Error> {
+    pub(crate) fn write_symlink(&self, target: &str, _target_is_dir: bool) -> Result<(), Error> {
         let target = CString::new(target)
             .map_err(|_| {
                 io::Error::new(
@@ -753,7 +756,7 @@ pub(crate) struct RestoreDestination {
 #[cfg(windows)]
 impl RestoreDestination {
     /// Returns `None` for the metadata: callers stat the final path instead.
-    pub fn write_regular(
+    pub(crate) fn write_regular(
         &self,
         reader: &mut impl io::Read,
         _mode: u32,
@@ -777,7 +780,7 @@ impl RestoreDestination {
         Ok(None)
     }
 
-    pub fn write_symlink(&self, target: &str, target_is_dir: bool) -> Result<(), Error> {
+    pub(crate) fn write_symlink(&self, target: &str, target_is_dir: bool) -> Result<(), Error> {
         let destination = self.parent_path.join_component(&self.file_name);
         for _ in 0..16 {
             let result = if target_is_dir {

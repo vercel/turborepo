@@ -10,7 +10,7 @@ use thiserror::Error;
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub const MIN_SIGNATURE_KEY_LENGTH: usize = 32;
+pub(crate) const MIN_SIGNATURE_KEY_LENGTH: usize = 32;
 /// The variable a run takes its artifact signing key from.
 pub(crate) const SIGNATURE_KEY_ENV_VAR: &str = "TURBO_REMOTE_CACHE_SIGNATURE_KEY";
 const SIGNATURE_MESSAGE_PREFIX: &[u8] = b"artifact-signature:v2";
@@ -46,7 +46,7 @@ pub enum SignatureError {
 }
 
 #[derive(Debug)]
-pub struct ArtifactSignatureAuthenticator {
+pub(crate) struct ArtifactSignatureAuthenticator {
     pub(crate) team_id: Vec<u8>,
     // Read once, when the remote store is built. `None` when the environment
     // sets no key, which signing reports at the artifact rather than at build.
@@ -57,21 +57,21 @@ impl ArtifactSignatureAuthenticator {
     /// Reads the signing key once, so every artifact a run signs or verifies
     /// uses the key the run started with, and the length check made when the
     /// store was built applies to that same key.
-    pub fn from_env(team_id: Vec<u8>) -> Self {
+    pub(crate) fn from_env(team_id: Vec<u8>) -> Self {
         Self::new(
             team_id,
             env::var_os(SIGNATURE_KEY_ENV_VAR).map(OsStringBytes::into_raw_vec),
         )
     }
 
-    pub fn new(team_id: Vec<u8>, secret_key: Option<Vec<u8>>) -> Self {
+    pub(crate) fn new(team_id: Vec<u8>, secret_key: Option<Vec<u8>>) -> Self {
         Self {
             team_id,
             secret_key,
         }
     }
 
-    pub fn validate_key_length(&self) -> Result<(), SignatureError> {
+    pub(crate) fn validate_key_length(&self) -> Result<(), SignatureError> {
         let key = self.secret_key()?;
         if key.len() < MIN_SIGNATURE_KEY_LENGTH {
             let len = key.len();
@@ -124,7 +124,7 @@ impl ArtifactSignatureAuthenticator {
 
     /// Starts an incremental tag computation for a body that will be fed in
     /// chunks, e.g. while a download streams to disk.
-    pub fn start_streaming_tag(
+    pub(crate) fn start_streaming_tag(
         &self,
         hash: &[u8],
         body_len: u64,
@@ -137,7 +137,7 @@ impl ArtifactSignatureAuthenticator {
     /// Computes the tag for a body that is read in bounded chunks rather than
     /// held in memory all at once.
     #[tracing::instrument(skip_all)]
-    pub fn generate_tag_reader(
+    pub(crate) fn generate_tag_reader(
         &self,
         hash: &[u8],
         mut artifact_body: impl Read,
@@ -151,7 +151,7 @@ impl ArtifactSignatureAuthenticator {
     /// Validates a body that is read in bounded chunks rather than held in
     /// memory all at once.
     #[tracing::instrument(skip_all)]
-    pub fn validate_reader(
+    pub(crate) fn validate_reader(
         &self,
         hash: &[u8],
         mut artifact_body: impl Read,
@@ -165,7 +165,7 @@ impl ArtifactSignatureAuthenticator {
 
     #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub fn generate_tag_bytes(
+    pub(crate) fn generate_tag_bytes(
         &self,
         hash: &[u8],
         artifact_body: &[u8],
@@ -176,7 +176,7 @@ impl ArtifactSignatureAuthenticator {
     }
 
     #[tracing::instrument(skip_all)]
-    pub fn generate_tag(
+    pub(crate) fn generate_tag(
         &self,
         hash: &[u8],
         artifact_body: &[u8],
@@ -188,7 +188,7 @@ impl ArtifactSignatureAuthenticator {
 
     #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub fn validate(
+    pub(crate) fn validate(
         &self,
         hash: &[u8],
         artifact_body: &[u8],
@@ -210,16 +210,19 @@ fn update_message_field(mac: &mut HmacSha256, field: &[u8]) {
 /// bounded chunks. Produced by
 /// [`ArtifactSignatureAuthenticator::start_streaming_tag`], which has already
 /// absorbed the fixed message fields and the body's length prefix.
-pub struct StreamingTag {
+pub(crate) struct StreamingTag {
     mac: HmacSha256,
 }
 
 impl StreamingTag {
-    pub fn update(&mut self, chunk: &[u8]) {
+    pub(crate) fn update(&mut self, chunk: &[u8]) {
         self.mac.update(chunk);
     }
 
-    pub fn update_from_reader(mut self, mut reader: impl Read) -> Result<Self, SignatureError> {
+    pub(crate) fn update_from_reader(
+        mut self,
+        mut reader: impl Read,
+    ) -> Result<Self, SignatureError> {
         let mut buffer = [0u8; 64 * 1024];
         loop {
             let n = reader.read(&mut buffer).map_err(|source| {
@@ -236,12 +239,12 @@ impl StreamingTag {
         Ok(self)
     }
 
-    pub fn finalize_tag(self) -> String {
+    pub(crate) fn finalize_tag(self) -> String {
         let output = self.mac.finalize();
         BASE64_STANDARD.encode(output.into_bytes())
     }
 
-    pub fn verify(self, expected_tag: &str) -> Result<bool, SignatureError> {
+    pub(crate) fn verify(self, expected_tag: &str) -> Result<bool, SignatureError> {
         let expected_bytes = BASE64_STANDARD.decode(expected_tag)?;
         Ok(self.mac.verify_slice(&expected_bytes).is_ok())
     }
@@ -254,7 +257,7 @@ mod tests {
     use super::*;
 
     impl ArtifactSignatureAuthenticator {
-        pub fn validate_tag(
+        pub(crate) fn validate_tag(
             &self,
             hash: &[u8],
             artifact_body: &[u8],

@@ -276,7 +276,7 @@ mod broken {
     };
 
     /// Violates every invariant, depending on its first argument.
-    pub struct Broken;
+    pub(crate) struct Broken;
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);
 

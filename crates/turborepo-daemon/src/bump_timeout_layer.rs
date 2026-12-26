@@ -11,11 +11,11 @@ use tower::{Layer, Service};
 use super::bump_timeout::BumpTimeout;
 
 /// A layer that resets a <BumpTimeout> when a request is received.
-pub struct BumpTimeoutLayer(Arc<BumpTimeout>);
+pub(crate) struct BumpTimeoutLayer(Arc<BumpTimeout>);
 
 impl BumpTimeoutLayer {
     #[allow(dead_code)]
-    pub fn new(timeout: Arc<BumpTimeout>) -> Self {
+    pub(crate) fn new(timeout: Arc<BumpTimeout>) -> Self {
         Self(timeout)
     }
 }
@@ -32,7 +32,7 @@ impl<S> Layer<S> for BumpTimeoutLayer {
 }
 
 #[derive(Clone)]
-pub struct BumpTimeoutService<S> {
+pub(crate) struct BumpTimeoutService<S> {
     inner: S,
     timeout: Arc<BumpTimeout>,
 }

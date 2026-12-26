@@ -7,7 +7,7 @@ use crate::{Array, Error, QueryRun, QueryTaskHash, QueryTaskId, package::Package
 
 /// Configured environment patterns, without expanding names or reading values.
 #[derive(Default, SimpleObject)]
-pub struct Environment {
+pub(crate) struct Environment {
     pub env: Vec<String>,
     pub pass_through_env: Vec<String>,
 }

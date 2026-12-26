@@ -111,7 +111,7 @@ fn descends(name: &str) -> bool {
 impl TreeIndex {
     /// Indexes the tree below `root` through `fs` on `threads` threads of a
     /// private pool.
-    pub fn build(
+    pub(crate) fn build(
         fs: &DirCache,
         root: &Path,
         walked: &std::collections::HashSet<PathBuf>,
@@ -244,7 +244,7 @@ impl TreeIndex {
     /// walked directories the index was built with; `None` when the index
     /// cannot answer (a directory it does not descend into, a listing over the
     /// budget, too many outside directories).
-    pub fn listing(
+    pub(crate) fn listing(
         &self,
         dir: &Path,
         glob: Option<&turborepo_trace_core::glob::Glob>,
@@ -387,7 +387,7 @@ pub(crate) struct Slot {
 
 impl Slot {
     /// Starts building the index of `root`.
-    pub fn start(
+    pub(crate) fn start(
         &self,
         fs: Arc<DirCache>,
         root: PathBuf,
@@ -404,7 +404,7 @@ impl Slot {
 
     /// The index, waiting for it if it is being built; `None` if it was not
     /// started or could not be built.
-    pub fn get(&self) -> Option<&TreeIndex> {
+    pub(crate) fn get(&self) -> Option<&TreeIndex> {
         self.index
             .get_or_init(|| {
                 let h = self

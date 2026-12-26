@@ -266,11 +266,11 @@ struct Anchor {
 }
 
 impl Anchor {
-    pub fn root_prefix_paths(&self) -> (&Path, &Path) {
+    pub(crate) fn root_prefix_paths(&self) -> (&Path, &Path) {
         self.root.split_at_depth(self.prefix)
     }
 
-    pub fn walk_with_behavior(self, behavior: impl Into<WalkBehavior>) -> WalkTree {
+    pub(crate) fn walk_with_behavior(self, behavior: impl Into<WalkBehavior>) -> WalkTree {
         WalkTree::with_prefix_and_behavior(self.root, self.prefix, behavior)
     }
 }
@@ -535,7 +535,7 @@ impl FilterAnyProgram {
         )
     }
 
-    pub fn residue(&self, candidate: CandidatePath<'_>) -> Option<EntryResidue> {
+    pub(crate) fn residue(&self, candidate: CandidatePath<'_>) -> Option<EntryResidue> {
         use FilterAnyProgram::{Exhaustive, Nonexhaustive, Partitioned};
 
         match self {

@@ -33,7 +33,7 @@ pub enum LayoutSections {
     },
 }
 
-pub struct App<W> {
+pub(crate) struct App<W> {
     pub(super) size: SizeInfo,
     /// One entry per task, keyed by task name.
     pub(super) tasks: Tasks<W>,
@@ -59,7 +59,7 @@ pub struct App<W> {
 }
 
 #[derive(Clone)]
-pub struct SelectionAutoscroll {
+pub(crate) struct SelectionAutoscroll {
     task: String,
     direction: Direction,
     row: u16,
@@ -68,7 +68,7 @@ pub struct SelectionAutoscroll {
 }
 
 impl<W> App<W> {
-    pub fn new(
+    pub(crate) fn new(
         rows: u16,
         cols: u16,
         tasks: Vec<String>,
@@ -133,7 +133,7 @@ impl<W> App<W> {
         }
     }
 
-    pub fn active_task(&self) -> Result<&str, Error> {
+    pub(crate) fn active_task(&self) -> Result<&str, Error> {
         self.tasks.name_at(self.selected_index())
     }
 
@@ -154,7 +154,7 @@ impl<W> App<W> {
 
     /// Stay on the selected task when the list reorders under it, without
     /// snapping an independently scrolled task-list viewport back.
-    pub fn pin_selection(&mut self) {
+    pub(crate) fn pin_selection(&mut self) {
         if let Ok(active_task) = self.active_task() {
             self.selected_task = Some(active_task.to_owned());
             self.task_list_scroll.select(Some(self.selected_index()));
@@ -215,7 +215,7 @@ impl<W> App<W> {
         Ok(())
     }
 
-    pub fn get_full_task(&self) -> Result<&TerminalOutput<W>, Error> {
+    pub(crate) fn get_full_task(&self) -> Result<&TerminalOutput<W>, Error> {
         let active_task = self.active_task()?;
         self.tasks
             .get(active_task)
@@ -225,7 +225,7 @@ impl<W> App<W> {
             })
     }
 
-    pub fn get_full_task_mut(&mut self) -> Result<&mut TerminalOutput<W>, Error> {
+    pub(crate) fn get_full_task_mut(&mut self) -> Result<&mut TerminalOutput<W>, Error> {
         // Clippy is wrong here, we need this to avoid a borrow checker error
         #[allow(clippy::unnecessary_to_owned)]
         let active_task = self.active_task()?.to_owned();
@@ -235,7 +235,7 @@ impl<W> App<W> {
             .ok_or(Error::TaskNotFound { name: active_task })
     }
 
-    pub fn cancel_selection_drag(&mut self) {
+    pub(crate) fn cancel_selection_drag(&mut self) {
         self.selection_autoscroll = None;
         if let Some(task_name) = self.selection_drag_task.take()
             && let Some(entry) = self.tasks.get_mut(&task_name)
@@ -319,7 +319,7 @@ impl<W> App<W> {
     }
 
     #[tracing::instrument(skip(self))]
-    pub fn next(&mut self) {
+    pub(crate) fn next(&mut self) {
         let num_rows = self.tasks.len();
         if num_rows == 0 {
             return;
@@ -337,7 +337,7 @@ impl<W> App<W> {
     }
 
     #[tracing::instrument(skip(self))]
-    pub fn previous(&mut self) {
+    pub(crate) fn previous(&mut self) {
         let num_rows = self.tasks.len();
         if num_rows == 0 {
             return;
@@ -377,7 +377,7 @@ impl<W> App<W> {
     }
 
     #[tracing::instrument(skip_all)]
-    pub fn scroll_terminal_output(
+    pub(crate) fn scroll_terminal_output(
         &mut self,
         direction: Direction,
         use_momentum: bool,
@@ -395,7 +395,10 @@ impl<W> App<W> {
         Ok(())
     }
 
-    pub fn scroll_terminal_output_by_page(&mut self, direction: Direction) -> Result<(), Error> {
+    pub(crate) fn scroll_terminal_output_by_page(
+        &mut self,
+        direction: Direction,
+    ) -> Result<(), Error> {
         self.log_scroll_momentum.reset();
         let pane_rows = self.size.pane_rows();
         let task = self.get_full_task_mut()?;
@@ -405,7 +408,7 @@ impl<W> App<W> {
         Ok(())
     }
 
-    pub fn enter_search(&mut self) -> Result<(), Error> {
+    pub(crate) fn enter_search(&mut self) -> Result<(), Error> {
         self.cancel_selection_drag();
         // Ensure task list is visible when searching
         if !self.preferences.is_task_list_visible() {
@@ -421,7 +424,7 @@ impl<W> App<W> {
         Ok(())
     }
 
-    pub fn exit_search(&mut self, restore_scroll: bool) {
+    pub(crate) fn exit_search(&mut self, restore_scroll: bool) {
         self.cancel_selection_drag();
         let mut prev_focus = LayoutSections::TaskList;
         mem::swap(&mut self.section_focus, &mut prev_focus);
@@ -438,7 +441,7 @@ impl<W> App<W> {
         }
     }
 
-    pub fn lock_search(&mut self) {
+    pub(crate) fn lock_search(&mut self) {
         self.cancel_selection_drag();
         if let LayoutSections::Search { results, .. } = &self.section_focus {
             self.section_focus = LayoutSections::SearchLocked {
@@ -447,7 +450,7 @@ impl<W> App<W> {
         }
     }
 
-    pub fn search_scroll(&mut self, direction: Direction) -> Result<(), Error> {
+    pub(crate) fn search_scroll(&mut self, direction: Direction) -> Result<(), Error> {
         self.cancel_selection_drag();
         let LayoutSections::Search { results, .. } = &self.section_focus else {
             debug!("scrolling search while not searching");
@@ -463,7 +466,7 @@ impl<W> App<W> {
         Ok(())
     }
 
-    pub fn search_enter_char(&mut self, c: char) -> Result<(), Error> {
+    pub(crate) fn search_enter_char(&mut self, c: char) -> Result<(), Error> {
         self.cancel_selection_drag();
         let LayoutSections::Search { results, .. } = &mut self.section_focus else {
             debug!("modifying search query while not searching");
@@ -474,7 +477,7 @@ impl<W> App<W> {
         Ok(())
     }
 
-    pub fn search_remove_char(&mut self) -> Result<(), Error> {
+    pub(crate) fn search_remove_char(&mut self) -> Result<(), Error> {
         self.cancel_selection_drag();
         let LayoutSections::Search { results, .. } = &mut self.section_focus else {
             debug!("modified search query while not searching");
@@ -528,7 +531,7 @@ impl<W> App<W> {
     /// running, and a finished task starts again, as it does when a watch run
     /// starts a task that completed in an earlier run.
     #[tracing::instrument(skip(self, output_logs))]
-    pub fn start_task(&mut self, task: &str, output_logs: OutputLogs) -> Result<(), Error> {
+    pub(crate) fn start_task(&mut self, task: &str, output_logs: OutputLogs) -> Result<(), Error> {
         debug!("starting {task}");
         // Name of currently highlighted task.
         // We will use this after the order switches.
@@ -548,7 +551,7 @@ impl<W> App<W> {
     /// so cache hits legitimately finish straight from the planned state —
     /// they never ran.
     #[tracing::instrument(skip(self, result))]
-    pub fn finish_task(&mut self, task: &str, result: TaskResult) -> Result<(), Error> {
+    pub(crate) fn finish_task(&mut self, task: &str, result: TaskResult) -> Result<(), Error> {
         debug!("finishing task {task}");
         // Name of currently highlighted task.
         // We will use this after the order switches.
@@ -562,7 +565,7 @@ impl<W> App<W> {
         Ok(())
     }
 
-    pub fn has_stdin(&self) -> Result<bool, Error> {
+    pub(crate) fn has_stdin(&self) -> Result<bool, Error> {
         if let Some(entry) = self.tasks.get(self.active_task()?) {
             Ok(entry.output().stdin.is_some())
         } else {
@@ -570,7 +573,7 @@ impl<W> App<W> {
         }
     }
 
-    pub fn interact(&mut self) -> Result<(), Error> {
+    pub(crate) fn interact(&mut self) -> Result<(), Error> {
         if matches!(self.section_focus, LayoutSections::Pane) {
             self.section_focus = LayoutSections::TaskList
         } else if self.has_stdin()? {
@@ -580,7 +583,7 @@ impl<W> App<W> {
     }
 
     #[tracing::instrument(skip(self))]
-    pub fn update_tasks(&mut self, tasks: Vec<String>) -> Result<(), Error> {
+    pub(crate) fn update_tasks(&mut self, tasks: Vec<String>) -> Result<(), Error> {
         if tasks.is_empty() {
             debug!("got request to update task list to empty list, ignoring request");
             return Ok(());
@@ -603,7 +606,7 @@ impl<W> App<W> {
     }
 
     #[tracing::instrument(skip(self))]
-    pub fn restart_tasks(&mut self, tasks: Vec<String>) -> Result<(), Error> {
+    pub(crate) fn restart_tasks(&mut self, tasks: Vec<String>) -> Result<(), Error> {
         debug!("tasks to reset: {tasks:?}");
         let highlighted_task = self.active_task()?.to_owned();
         let (rows, cols) = self.output_size();
@@ -621,7 +624,7 @@ impl<W> App<W> {
     }
 
     /// Persist all task output after closing the TUI
-    pub fn persist_tasks(&mut self) -> std::io::Result<()> {
+    pub(crate) fn persist_tasks(&mut self) -> std::io::Result<()> {
         for task_name in self.tasks.started_names() {
             if let Some(entry) = self.tasks.get(&task_name) {
                 entry.output().persist_screen(&task_name)?;
@@ -636,7 +639,7 @@ impl<W> App<W> {
     /// owned the screen. They're already stored in `self.log_events` with ANSI
     /// color codes baked in — we just need to replay the `Subsystem::Summary`
     /// subset to the terminal now that we've left the alternate screen.
-    pub fn persist_summary(&self) -> std::io::Result<()> {
+    pub(crate) fn persist_summary(&self) -> std::io::Result<()> {
         let mut stdout = turborepo_stdio::stdout().lock();
         for event in &self.log_events {
             if event.source() == &turborepo_log::Source::turbo(turborepo_log::Subsystem::Summary) {
@@ -663,7 +666,7 @@ impl<W> App<W> {
     /// produced since the previous excursion rather than re-printing the whole
     /// history each time. If a task's buffer shrinks (e.g. logs were cleared)
     /// the watermark resets and the remaining output is replayed in full.
-    pub fn replay_to_sink(&mut self, sink: &TerminalSink, filter: Option<&str>) {
+    pub(crate) fn replay_to_sink(&mut self, sink: &TerminalSink, filter: Option<&str>) {
         for task_name in self.tasks.started_names() {
             if filter.is_some_and(|selected| selected != task_name) {
                 continue;
@@ -686,7 +689,7 @@ impl<W> App<W> {
     }
 
     #[tracing::instrument(skip(self))]
-    pub fn set_status(
+    pub(crate) fn set_status(
         &mut self,
         task: String,
         status: String,
@@ -708,7 +711,10 @@ impl<W> App<W> {
         Ok(())
     }
 
-    pub fn handle_mouse(&mut self, event: crossterm::event::MouseEvent) -> Result<(), Error> {
+    pub(crate) fn handle_mouse(
+        &mut self,
+        event: crossterm::event::MouseEvent,
+    ) -> Result<(), Error> {
         self.handle_mouse_at(event, Instant::now())
     }
 
@@ -907,7 +913,7 @@ impl<W> App<W> {
         self.persist_active_task().ok();
     }
 
-    pub fn copy_selection(&mut self) -> Result<(), Error> {
+    pub(crate) fn copy_selection(&mut self) -> Result<(), Error> {
         self.cancel_selection_drag();
         let task = self.get_full_task_mut()?;
         let Some(text) = task.copy_selection() else {
@@ -953,34 +959,34 @@ impl<W> App<W> {
     }
 
     /// Resets scroll state
-    pub fn reset_scroll(&mut self) {
+    pub(crate) fn reset_scroll(&mut self) {
         self.selected_task = None;
         self.task_list_scroll.select(Some(0));
         self.reattach_task_list_scroll();
         self.cancel_selection_drag_if_task_changed();
     }
 
-    pub fn resize(&mut self, rows: u16, cols: u16) {
+    pub(crate) fn resize(&mut self, rows: u16, cols: u16) {
         self.cancel_selection_drag();
         self.size.resize(rows, cols);
         self.resize_task_outputs();
     }
 
-    pub fn jump_to_logs_top(&mut self) -> Result<(), Error> {
+    pub(crate) fn jump_to_logs_top(&mut self) -> Result<(), Error> {
         self.log_scroll_momentum.reset();
         let task = self.get_full_task_mut()?;
         task.scroll_to_top()?;
         Ok(())
     }
 
-    pub fn jump_to_logs_bottom(&mut self) -> Result<(), Error> {
+    pub(crate) fn jump_to_logs_bottom(&mut self) -> Result<(), Error> {
         self.log_scroll_momentum.reset();
         let task = self.get_full_task_mut()?;
         task.scroll_to_bottom()?;
         Ok(())
     }
 
-    pub fn clear_task_logs(&mut self) -> Result<(), Error> {
+    pub(crate) fn clear_task_logs(&mut self) -> Result<(), Error> {
         self.cancel_selection_drag();
         let task = self.get_full_task_mut()?;
         task.clear_logs();
@@ -990,7 +996,7 @@ impl<W> App<W> {
 
 impl<W: Write> App<W> {
     /// Insert a stdin to be associated with a task
-    pub fn insert_stdin(&mut self, task: &str, stdin: Option<W>) -> Result<(), Error> {
+    pub(crate) fn insert_stdin(&mut self, task: &str, stdin: Option<W>) -> Result<(), Error> {
         let entry = self
             .tasks
             .get_mut(task)
@@ -1002,7 +1008,7 @@ impl<W: Write> App<W> {
     }
 
     #[tracing::instrument(skip_all)]
-    pub fn forward_input(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub(crate) fn forward_input(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if matches!(self.section_focus, LayoutSections::Pane) {
             let task_output = self.get_full_task_mut()?;
             if let Some(stdin) = &mut task_output.stdin {
@@ -1021,7 +1027,7 @@ impl<W: Write> App<W> {
     }
 
     #[tracing::instrument(skip(self, output))]
-    pub fn process_output(&mut self, task: &str, output: &[u8]) -> Result<(), Error> {
+    pub(crate) fn process_output(&mut self, task: &str, output: &[u8]) -> Result<(), Error> {
         let entry = self
             .tasks
             .get_mut(task)

@@ -69,7 +69,7 @@ impl<'t> Glob<'t> {
 #[derive(Clone, Debug, Diagnostic, Error)]
 #[diagnostic(code(wax::glob::semantic_literal), severity(warning))]
 #[error("`{literal}` has been interpreted as a literal with no semantics")]
-pub struct SemanticLiteralWarning<'t> {
+pub(crate) struct SemanticLiteralWarning<'t> {
     #[source_code]
     expression: Cow<'t, str>,
     literal: Cow<'t, str>,
@@ -80,7 +80,7 @@ pub struct SemanticLiteralWarning<'t> {
 #[derive(Clone, Debug, Diagnostic, Error)]
 #[diagnostic(code(wax::glob::terminating_separator), severity(warning))]
 #[error("terminating separator may discard matches")]
-pub struct TerminatingSeparatorWarning<'t> {
+pub(crate) struct TerminatingSeparatorWarning<'t> {
     #[source_code]
     expression: Cow<'t, str>,
     #[label("here")]

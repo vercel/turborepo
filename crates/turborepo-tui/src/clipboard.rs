@@ -6,7 +6,7 @@ use std::process::Stdio;
 use base64::Engine;
 use which::which;
 
-pub fn copy_to_clipboard(s: &str) {
+pub(crate) fn copy_to_clipboard(s: &str) {
     match copy_impl(s, &PROVIDER) {
         Ok(()) => (),
         Err(err) => tracing::debug!("Unable to copy: {}", err.to_string()),

@@ -144,7 +144,7 @@ impl ConfigurationFileInputs {
     }
 }
 
-pub struct ConfigFile {
+pub(crate) struct ConfigFile {
     path: AbsoluteSystemPathBuf,
     credential_origin: CredentialOrigin,
 }
@@ -157,7 +157,9 @@ impl ConfigFile {
         }
     }
 
-    pub fn global_config(override_path: Option<AbsoluteSystemPathBuf>) -> Result<Self, Error> {
+    pub(crate) fn global_config(
+        override_path: Option<AbsoluteSystemPathBuf>,
+    ) -> Result<Self, Error> {
         let path = match override_path {
             Some(path) => path,
             None => AuthPaths::turbo_from_environment()?
@@ -168,7 +170,7 @@ impl ConfigFile {
         Ok(Self::from_path(path))
     }
 
-    pub fn local_config(repo_root: &AbsoluteSystemPath) -> Self {
+    pub(crate) fn local_config(repo_root: &AbsoluteSystemPath) -> Self {
         let path = repo_root.join_components(&[".turbo", "config.json"]);
         Self {
             path,
@@ -199,7 +201,7 @@ impl ConfigLayerSource for ConfigFile {
     }
 }
 
-pub struct AuthFile {
+pub(crate) struct AuthFile {
     path: Option<AbsoluteSystemPathBuf>,
     fallback: Option<Credential>,
     legacy_path: Option<AbsoluteSystemPathBuf>,
@@ -218,7 +220,7 @@ impl AuthFile {
         }
     }
 
-    pub fn global_auth(
+    pub(crate) fn global_auth(
         override_path: Option<AbsoluteSystemPathBuf>,
         fallback: Option<Credential>,
     ) -> Result<Self, Error> {

@@ -93,7 +93,7 @@ fn is_js(path: &str) -> bool {
 /// file is read as it is in the working tree, which is what the graph of a
 /// query describes. A file that cannot be read has no relation (its imports use
 /// everything).
-pub struct Relations<'g, G> {
+pub(crate) struct Relations<'g, G> {
     g: &'g G,
     root: PathBuf,
     cells: std::sync::OnceLock<Vec<std::sync::OnceLock<Option<Box<str>>>>>,
@@ -101,7 +101,7 @@ pub struct Relations<'g, G> {
 
 impl<'g, G: GraphView + Sync> Relations<'g, G> {
     /// The relations of the files of `g`, whose paths are relative to `root`.
-    pub fn new(g: &'g G, root: &Path) -> Self {
+    pub(crate) fn new(g: &'g G, root: &Path) -> Self {
         Relations {
             g,
             root: root.to_owned(),
@@ -123,7 +123,7 @@ impl<'g, G: GraphView + Sync> Relations<'g, G> {
     }
 
     /// The relation of `n` (a string that starts with `relation::TAG`).
-    pub fn get(&self, n: NodeId) -> Option<&str> {
+    pub(crate) fn get(&self, n: NodeId) -> Option<&str> {
         let cells = self.cells.get_or_init(|| {
             (0..self.g.node_count())
                 .map(|_| std::sync::OnceLock::new())
@@ -140,7 +140,7 @@ impl<'g, G: GraphView + Sync> Relations<'g, G> {
     }
 
     /// Whether the relation of `n` is worked out already.
-    pub fn ready(&self, n: NodeId) -> bool {
+    pub(crate) fn ready(&self, n: NodeId) -> bool {
         self.cells
             .get()
             .and_then(|c| c.get(n.0 as usize))
@@ -155,7 +155,7 @@ impl<'g, G: GraphView + Sync> Relations<'g, G> {
     /// yes; only a file with the word in it is lexed or parsed. A
     /// repository without any such file pays for a look at each of its files,
     /// once per query that asks.
-    pub fn any_this(&self, likely: &[NodeId]) -> bool {
+    pub(crate) fn any_this(&self, likely: &[NodeId]) -> bool {
         use rayon::prelude::*;
         let says_yes = |n: NodeId| {
             let Some(path) = self.file(n) else {
@@ -177,7 +177,7 @@ impl<'g, G: GraphView + Sync> Relations<'g, G> {
 /// The per-file relations of the graph
 /// (`turborepo_trace_lang_js::symbols::relation`), and the edges they are keyed
 /// by.
-pub struct ExportFacts<'a> {
+pub(crate) struct ExportFacts<'a> {
     /// The node of a root-relative path.
     pub node: NodeOf<'a>,
     /// The relation fact of a node (a string that starts with `relation::TAG`).
@@ -199,20 +199,21 @@ pub struct ExportFacts<'a> {
 }
 
 /// See [`ExportFacts::node`].
-pub type NodeOf<'a> = Box<dyn Fn(&str) -> Option<NodeId> + Sync + 'a>;
+pub(crate) type NodeOf<'a> = Box<dyn Fn(&str) -> Option<NodeId> + Sync + 'a>;
 
 /// See [`ExportFacts::fact`].
-pub type FactOf<'a> = Box<dyn Fn(NodeId) -> Option<&'a str> + Sync + 'a>;
+pub(crate) type FactOf<'a> = Box<dyn Fn(NodeId) -> Option<&'a str> + Sync + 'a>;
 
 /// See [`ExportFacts::mocks`].
-pub type MocksOf<'a> = Box<dyn Fn(&[String]) -> Vec<(String, Vec<Option<String>>)> + Sync + 'a>;
+pub(crate) type MocksOf<'a> =
+    Box<dyn Fn(&[String]) -> Vec<(String, Vec<Option<String>>)> + Sync + 'a>;
 
 /// See [`ExportFacts::edges`].
-pub type EdgesOf<'a> = Box<dyn Fn(NodeId, &mut dyn FnMut(u32, &str)) + Sync + 'a>;
+pub(crate) type EdgesOf<'a> = Box<dyn Fn(NodeId, &mut dyn FnMut(u32, &str)) + Sync + 'a>;
 
 /// What the walk asks about files: shapes and relations ([`Relations`]) and
 /// texts, all from the working tree.
-pub struct DiskSource<'a> {
+pub(crate) struct DiskSource<'a> {
     root: PathBuf,
     /// The file an import of a file resolves to: `(importer, specifier)` to a
     /// root-relative path.
@@ -281,7 +282,7 @@ const MAX_PROVIDES: usize = 4_096;
 const LIKELY_THIS: usize = 32;
 
 /// See [`DiskSource::with_resolver`].
-pub type Resolver<'a> = Box<dyn Fn(&str, &str) -> Option<String> + Sync + 'a>;
+pub(crate) type Resolver<'a> = Box<dyn Fn(&str, &str) -> Option<String> + Sync + 'a>;
 
 /// Builders of React that only make a value from their arguments (as named
 /// imports, or as members of the default or namespace import).
@@ -625,7 +626,7 @@ impl Oracle for At<'_, '_> {
 
 /// What the definition-level facts did during one `affected` run.
 #[derive(Clone, Debug, Default)]
-pub struct SymbolStats {
+pub(crate) struct SymbolStats {
     /// Importers that passed a change on through their exports only.
     pub passed: usize,
     /// Load-time statements that read a change but only build a value (closure
@@ -667,7 +668,7 @@ pub struct SymbolStats {
 
 impl<'a> DiskSource<'a> {
     /// Files below `root`.
-    pub fn new(root: &Path) -> Self {
+    pub(crate) fn new(root: &Path) -> Self {
         DiskSource {
             root: root.to_path_buf(),
             resolve: None,
@@ -692,7 +693,7 @@ impl<'a> DiskSource<'a> {
     /// `resolve` maps an import of a file to the file it resolves to, and
     /// `changed` lists the changed files, whose definitions are not used
     /// for that.
-    pub fn with_resolver(
+    pub(crate) fn with_resolver(
         mut self,
         resolve: Resolver<'a>,
         changed: impl IntoIterator<Item = String>,
@@ -704,7 +705,7 @@ impl<'a> DiskSource<'a> {
 
     /// `--strict`: no assumption about third-party packages. A load-time call
     /// into a package is load-time code.
-    pub fn strict(mut self, on: bool) -> Self {
+    pub(crate) fn strict(mut self, on: bool) -> Self {
         self.packages = !on;
         self
     }
@@ -752,7 +753,7 @@ impl<'a> DiskSource<'a> {
     }
 
     /// Takes shapes and relations from `facts`.
-    pub fn with_facts(mut self, facts: ExportFacts<'a>) -> Self {
+    pub(crate) fn with_facts(mut self, facts: ExportFacts<'a>) -> Self {
         self.facts = Some(facts);
         self
     }
@@ -960,7 +961,7 @@ impl<'a> DiskSource<'a> {
     }
 
     /// What `ModuleSource::taint` answered so far.
-    pub fn symbol_stats(&self) -> SymbolStats {
+    pub(crate) fn symbol_stats(&self) -> SymbolStats {
         self.stats.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
@@ -1057,7 +1058,7 @@ impl<'a> DiskSource<'a> {
     }
 
     /// Number of shapes scanned so far.
-    pub fn scanned(&self) -> usize {
+    pub(crate) fn scanned(&self) -> usize {
         self.shapes.lock().map(|m| m.len()).unwrap_or(0)
     }
 }
@@ -1357,7 +1358,7 @@ fn check_version<'s>(path: &str, src: &'s str) -> Result<(ex::Shape<'s>, Links),
 
 /// The outcome of [`candidates`].
 #[derive(Default)]
-pub struct CandidateCheck {
+pub(crate) struct CandidateCheck {
     /// Skippable modified files.
     pub candidates: Vec<Candidate>,
     /// Modified JS graph files that are not, with the reason.
@@ -1671,7 +1672,7 @@ fn barrel_candidate(
 /// Checks the modified JS files of `changes` at the base revision and in the
 /// working tree (in parallel): erased-equal files (`erase`) and barrel
 /// candidates (`barrels`).
-pub fn candidates<G: GraphView>(
+pub(crate) fn candidates<G: GraphView>(
     g: &G,
     root: &Path,
     changes: &[Change],
@@ -1751,7 +1752,7 @@ pub fn candidates<G: GraphView>(
 }
 
 /// See [`GraphFacts::mocks`].
-pub type MockCalls<'a> = dyn Fn(&[String]) -> Vec<(NodeId, Vec<Option<String>>)> + Sync + 'a;
+pub(crate) type MockCalls<'a> = dyn Fn(&[String]) -> Vec<(NodeId, Vec<Option<String>>)> + Sync + 'a;
 
 /// Share the module relations between changed exports and named file reads.
 pub(crate) fn query_source<'a, G: GraphView + Sync>(
@@ -1806,7 +1807,7 @@ pub(crate) fn query_source<'a, G: GraphView + Sync>(
 /// traced with each file. With it, changed exports is on: the relations of the
 /// files come from the working tree ([`Relations`]).
 #[derive(Clone, Copy)]
-pub struct GraphFacts<'a> {
+pub(crate) struct GraphFacts<'a> {
     /// The files that have test-runner mock calls ([`Relations::any_this`]
     /// looks at them first).
     pub mock_files: &'a (dyn Fn() -> Vec<NodeId> + Sync),
@@ -1816,7 +1817,7 @@ pub struct GraphFacts<'a> {
 }
 
 /// `affected` with barrel pruning, plus what the pruning did.
-pub struct Outcome {
+pub(crate) struct Outcome {
     /// The report.
     pub report: turborepo_trace_graph::AffectedReport,
     /// Pruning details.
@@ -1980,7 +1981,7 @@ pub(crate) fn unused_readers<G: GraphView + Sync>(
 /// - and are not selected through modules they replace with a mock
 ///   (`TURBO_TRACE_DEBUG_MOCKS=0`).
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate<'a, G: GraphView + Sync>(
+pub(crate) fn evaluate<'a, G: GraphView + Sync>(
     engine: &'a turborepo_trace_graph::Engine<'_, G>,
     root: &Path,
     changes: &turborepo_trace_graph::ChangeSet,
@@ -2057,7 +2058,7 @@ pub fn evaluate<'a, G: GraphView + Sync>(
 /// What `--explain` says about changed exports beyond the walk's own record
 /// (`turborepo_trace_graph::barrel::Reader`).
 #[derive(Default)]
-pub struct ExportNotes {
+pub(crate) struct ExportNotes {
     /// Per file that ended a walk: the load-time statement that reads the
     /// change, or why the file has no definition-level facts.
     pub readers: BTreeMap<String, String>,
@@ -2076,7 +2077,7 @@ impl ExportNotes {
     /// Writes what the rule assumed for an entry that a file tracked by its
     /// exports did not select: one sentence, for `--explain`. Nothing when
     /// no such file was skipped for the entry.
-    pub fn write_assumption<G: GraphView>(
+    pub(crate) fn write_assumption<G: GraphView>(
         &self,
         engine: &turborepo_trace_graph::Engine<'_, G>,
         pruned: &turborepo_trace_graph::barrel::PruneReport,
@@ -2118,7 +2119,7 @@ impl ExportNotes {
     /// Writes the lines of `--explain` for an entry that is affected through
     /// `witness`: which exports of the changed file changed and which file
     /// reads one of them, or why the changed file counts as a whole.
-    pub fn write<G: GraphView>(
+    pub(crate) fn write<G: GraphView>(
         &self,
         g: &G,
         pruned: &turborepo_trace_graph::barrel::PruneReport,
@@ -2146,7 +2147,7 @@ impl ExportNotes {
 
 impl Outcome {
     /// What `--explain` says about changed exports.
-    pub fn export_notes(&self) -> ExportNotes {
+    pub(crate) fn export_notes(&self) -> ExportNotes {
         let mut notes = ExportNotes {
             assumed_builders: self.symbols.assumed_builders.iter().cloned().collect(),
             assumed_names: self.symbols.assumed_names.iter().cloned().collect(),
@@ -2182,7 +2183,7 @@ impl Outcome {
 
     /// The JSON `pruning` object of `affected --format json`: erased-equal
     /// files and the per-entry edge modes.
-    pub fn pruning_json<G: GraphView>(&self, g: &G) -> serde_json::Value {
+    pub(crate) fn pruning_json<G: GraphView>(&self, g: &G) -> serde_json::Value {
         let p = &self.pruned;
         serde_json::json!({
             "erased": self.erased,
@@ -2273,7 +2274,7 @@ impl Outcome {
 
     /// The stderr lines of `--stats` for erased-equal files, edge modes and
     /// export-level tracking.
-    pub fn stats_line(&self) -> String {
+    pub(crate) fn stats_line(&self) -> String {
         let p = &self.pruned;
         let narrowed = self.candidates.iter().filter(|c| c.narrowed).count();
         let sum = |m: &BTreeMap<String, (usize, String)>| m.values().map(|v| v.0).sum::<usize>();

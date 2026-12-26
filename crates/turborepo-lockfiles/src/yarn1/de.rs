@@ -31,7 +31,7 @@ pub(super) const VALUE_COST: usize = 32;
 /// size.
 const EXPANSION_BUDGET_FACTOR: usize = 32;
 
-pub fn parse_syml(input: &str) -> Result<Value, super::Error> {
+pub(crate) fn parse_syml(input: &str) -> Result<Value, super::Error> {
     let budget = Budget::of(input);
     match all_consuming(property_statements(0, &budget))(input) {
         Ok((_, value)) => Ok(value),

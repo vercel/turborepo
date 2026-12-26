@@ -13,7 +13,7 @@ use turborepo_trace_graph::{EdgeSpec, MemGraph, RefFlags, RefKind, UncertaintyKi
 /// probes on src/a.ts: src/a-helper.ts, node_modules/left-pad
 /// membership on src/c.ts: locales/*.json
 /// ```
-pub fn graph() -> MemGraph {
+pub(crate) fn graph() -> MemGraph {
     let mut b = MemGraph::builder();
     let ta = b.file("test/a.test.ts");
     let tb = b.file("test/b.test.ts");

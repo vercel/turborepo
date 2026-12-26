@@ -203,7 +203,7 @@ fn exhausted(response: Option<Response>, error: Option<reqwest::Error>) -> Resul
 
 /// A retry strategy. Note that error statuses and TOO_MANY_REQUESTS are always
 /// retried.
-pub enum RetryStrategy {
+pub(crate) enum RetryStrategy {
     /// Retry in the case of connection issues, but ignore timeouts.
     Connection,
     /// Retry in the case of connection issues and timeouts.

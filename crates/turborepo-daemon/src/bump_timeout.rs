@@ -11,7 +11,7 @@ use tokio::time::Instant;
 /// to the current time plus the new duration. It is non-mutating
 /// and can be called from multiple threads.
 #[derive(Debug)]
-pub struct BumpTimeout {
+pub(crate) struct BumpTimeout {
     start: Instant,
     increment: Duration,
     deadline: AtomicU64,
@@ -19,7 +19,7 @@ pub struct BumpTimeout {
 
 impl BumpTimeout {
     #[allow(dead_code)]
-    pub fn new(increment: Duration) -> Self {
+    pub(crate) fn new(increment: Duration) -> Self {
         let start = Instant::now();
         let millis = increment.as_millis();
         Self {
@@ -29,36 +29,36 @@ impl BumpTimeout {
         }
     }
 
-    pub fn duration(&self) -> Duration {
+    pub(crate) fn duration(&self) -> Duration {
         Duration::from_millis(self.deadline.load(Ordering::Relaxed))
     }
 
     #[allow(dead_code)]
-    pub fn deadline(&self) -> Instant {
+    pub(crate) fn deadline(&self) -> Instant {
         self.start + self.duration()
     }
 
     #[allow(dead_code)]
-    pub fn elapsed(&self) -> Duration {
+    pub(crate) fn elapsed(&self) -> Duration {
         self.start.elapsed()
     }
 
     /// Resets the deadline to the current time plus the given duration.
-    pub fn reset(&self) {
+    pub(crate) fn reset(&self) {
         let duration = self.start.elapsed() + self.increment;
         self.deadline
             .store(duration.as_millis() as u64, Ordering::Relaxed);
     }
 
     #[allow(dead_code)]
-    pub fn as_instant(&self) -> Instant {
+    pub(crate) fn as_instant(&self) -> Instant {
         self.start + self.duration()
     }
 
     /// Waits until the deadline is reached, but if the deadline is
     /// changed while waiting, it will wait until the new deadline is reached.
     #[allow(dead_code)]
-    pub async fn wait(&self) {
+    pub(crate) async fn wait(&self) {
         let mut deadline = self.as_instant();
         loop {
             tokio::time::sleep_until(deadline).await;

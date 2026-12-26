@@ -13,7 +13,7 @@ use super::{
 type StringRef = Arc<str>;
 
 #[derive(Debug, Clone)]
-pub struct PackageIndex {
+pub(crate) struct PackageIndex {
     /// Direct lookup by lockfile key (e.g., "lodash", "parent/dep")
     by_key: HashMap<StringRef, PackageEntry>,
 
@@ -42,7 +42,7 @@ pub struct PackageIndex {
 
 impl PackageIndex {
     /// Create a new package index from a packages map.
-    pub fn new(packages: &super::Map<String, PackageEntry>) -> Self {
+    pub(crate) fn new(packages: &super::Map<String, PackageEntry>) -> Self {
         use rayon::prelude::*;
 
         /// Per-entry index inputs. Computing them (the deep entry clone,
@@ -173,13 +173,13 @@ impl PackageIndex {
 
     /// Get a package entry by lockfile key.
     #[cfg(test)]
-    pub fn get_by_key(&self, key: &str) -> Option<&PackageEntry> {
+    pub(crate) fn get_by_key(&self, key: &str) -> Option<&PackageEntry> {
         self.by_key.get(key)
     }
 
     /// Returns the number of packages in the index.
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.by_key.len()
     }
 
@@ -187,7 +187,7 @@ impl PackageIndex {
     ///
     /// If multiple keys map to the same ident, returns the first one
     /// (which is typically the workspace-scoped one due to sorting).
-    pub fn get_by_ident(&self, ident: &str) -> Option<(&str, &PackageEntry)> {
+    pub(crate) fn get_by_ident(&self, ident: &str) -> Option<(&str, &PackageEntry)> {
         let keys = self.by_ident.get(ident)?;
         let key = keys.first()?;
         let entry = self.by_key.get(key)?;
@@ -198,7 +198,7 @@ impl PackageIndex {
     ///
     /// One ident can be installed at several keys, and the installations can
     /// resolve their own nested dependencies differently.
-    pub fn keys_for_ident(&self, ident: &str) -> &[StringRef] {
+    pub(crate) fn keys_for_ident(&self, ident: &str) -> &[StringRef] {
         self.by_ident.get(ident).map_or(&[], |keys| keys.as_slice())
     }
 
@@ -206,7 +206,11 @@ impl PackageIndex {
     ///
     /// For example, get_workspace_scoped("web", "lodash") looks up
     /// "web/lodash".
-    pub fn get_workspace_scoped(&self, workspace: &str, package: &str) -> Option<&PackageEntry> {
+    pub(crate) fn get_workspace_scoped(
+        &self,
+        workspace: &str,
+        package: &str,
+    ) -> Option<&PackageEntry> {
         // Use a temporary Arc for the lookup key
         let lookup_key = (Arc::from(workspace), Arc::from(package));
         let key = self.workspace_scoped.get(&lookup_key)?;
@@ -217,7 +221,7 @@ impl PackageIndex {
     /// any of `parents`. These are the only names for which
     /// [`Self::get_workspace_scoped`] and [`Self::find_package`] can return a
     /// parent-specific entry when `parents` are the queried workspaces.
-    pub fn names_scoped_under<'a>(
+    pub(crate) fn names_scoped_under<'a>(
         &'a self,
         parents: &std::collections::HashSet<&str>,
     ) -> std::collections::HashSet<&'a str> {
@@ -233,7 +237,7 @@ impl PackageIndex {
     /// For example, get_bundled("parent", "dep") looks up "parent/dep" if it's
     /// bundled.
     #[cfg(test)]
-    pub fn get_bundled(&self, parent: &str, dep: &str) -> Option<&PackageEntry> {
+    pub(crate) fn get_bundled(&self, parent: &str, dep: &str) -> Option<&PackageEntry> {
         let entries = self.bundled_by_name.get(dep)?;
         let idx = entries
             .binary_search_by(|(p, _)| p.as_ref().cmp(parent))
@@ -248,7 +252,10 @@ impl PackageIndex {
     /// top-level), excluding bundled dependencies and workspace mappings —
     /// the same set find_matching_version's fallback previously discovered by
     /// scanning every package.
-    pub fn nested_candidates(&self, name: &str) -> impl Iterator<Item = (&str, &PackageEntry)> {
+    pub(crate) fn nested_candidates(
+        &self,
+        name: &str,
+    ) -> impl Iterator<Item = (&str, &PackageEntry)> {
         self.nested_by_name
             .get(name)
             .into_iter()
@@ -260,7 +267,7 @@ impl PackageIndex {
     /// 1. Workspace-scoped (if workspace provided)
     /// 2. Top-level / hoisted
     /// 3. Bundled dependencies
-    pub fn find_package<'a>(
+    pub(crate) fn find_package<'a>(
         &'a self,
         workspace: Option<&str>,
         name: &'a str,

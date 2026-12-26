@@ -83,12 +83,12 @@ impl<'a> EnvReader<'a> {
     }
 }
 
-pub struct EnvVars<'a> {
+pub(crate) struct EnvVars<'a> {
     environment: &'a HashMap<OsString, OsString>,
 }
 
 impl<'a> EnvVars<'a> {
-    pub fn new(environment: &'a HashMap<OsString, OsString>) -> Self {
+    pub(crate) fn new(environment: &'a HashMap<OsString, OsString>) -> Self {
         Self { environment }
     }
 }
@@ -236,7 +236,7 @@ impl ConfigLayerSource for EnvVars<'_> {
     }
 }
 
-pub fn truth_env_var(s: &str) -> Option<bool> {
+pub(crate) fn truth_env_var(s: &str) -> Option<bool> {
     match s {
         "true" | "1" => Some(true),
         "false" | "0" => Some(false),

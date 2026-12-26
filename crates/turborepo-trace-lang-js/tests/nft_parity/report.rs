@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 /// Outcome of one case (or one sub-check of a case), worst last.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Status {
+pub(crate) enum Status {
     /// Not run.
     Skip,
     /// Same file set as nft.
@@ -21,7 +21,7 @@ pub enum Status {
 }
 
 impl Status {
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Status::Skip => "SKIP",
             Status::Pass => "PASS",
@@ -31,7 +31,7 @@ impl Status {
         }
     }
 
-    pub fn classify(missing: &BTreeSet<String>, extra: &BTreeSet<String>) -> Status {
+    pub(crate) fn classify(missing: &BTreeSet<String>, extra: &BTreeSet<String>) -> Status {
         match (missing.is_empty(), extra.is_empty()) {
             (true, true) => Status::Pass,
             (true, false) => Status::Superset,
@@ -42,7 +42,7 @@ impl Status {
 
 /// A comparison of one trace against one expected list.
 #[derive(Debug, Default, Clone)]
-pub struct Check {
+pub(crate) struct Check {
     /// `cold`, `cached`, or `closure:<entry>` (multi-input).
     pub label: String,
     pub missing: BTreeSet<String>,
@@ -50,7 +50,11 @@ pub struct Check {
 }
 
 impl Check {
-    pub fn new(label: &str, expected: &BTreeSet<String>, actual: &BTreeSet<String>) -> Check {
+    pub(crate) fn new(
+        label: &str,
+        expected: &BTreeSet<String>,
+        actual: &BTreeSet<String>,
+    ) -> Check {
         Check {
             label: label.to_owned(),
             missing: expected.difference(actual).cloned().collect(),
@@ -58,14 +62,14 @@ impl Check {
         }
     }
 
-    pub fn status(&self) -> Status {
+    pub(crate) fn status(&self) -> Status {
         Status::classify(&self.missing, &self.extra)
     }
 }
 
 /// Result of one case.
 #[derive(Debug, Clone)]
-pub struct CaseResult {
+pub(crate) struct CaseResult {
     pub name: String,
     pub status: Status,
     pub inputs: Vec<String>,
@@ -84,7 +88,7 @@ pub struct CaseResult {
 
 impl CaseResult {
     /// The first check, which defines missing/extra for the table.
-    pub fn cold(&self) -> Option<&Check> {
+    pub(crate) fn cold(&self) -> Option<&Check> {
         self.checks.first()
     }
 
@@ -114,7 +118,7 @@ impl CaseResult {
     }
 }
 
-pub fn counts(results: &[CaseResult]) -> [(Status, usize); 5] {
+pub(crate) fn counts(results: &[CaseResult]) -> [(Status, usize); 5] {
     [
         Status::Pass,
         Status::Superset,
@@ -139,7 +143,7 @@ fn short_list(set: &BTreeSet<String>, case: &str, max: usize) -> String {
 }
 
 /// Human-readable summary table (Markdown).
-pub fn table(results: &[CaseResult], header: &str) -> String {
+pub(crate) fn table(results: &[CaseResult], header: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "{header}\n");
     let _ = writeln!(s, "| status | count |\n|---|---|");
@@ -200,7 +204,7 @@ pub fn table(results: &[CaseResult], header: &str) -> String {
     s
 }
 
-pub fn report_json(results: &[CaseResult], meta: Value) -> Value {
+pub(crate) fn report_json(results: &[CaseResult], meta: Value) -> Value {
     let summary: serde_json::Map<String, Value> = counts(results)
         .iter()
         .map(|(s, n)| (s.as_str().to_owned(), json!(n)))
@@ -213,12 +217,12 @@ pub fn report_json(results: &[CaseResult], meta: Value) -> Value {
 }
 
 /// Baseline: the set of cases that passed when it was recorded.
-pub struct Baseline {
+pub(crate) struct Baseline {
     pub pass: BTreeSet<String>,
 }
 
 impl Baseline {
-    pub fn load(path: &Path) -> Option<Baseline> {
+    pub(crate) fn load(path: &Path) -> Option<Baseline> {
         let text = std::fs::read_to_string(path).ok()?;
         let v: Value = serde_json::from_str(&text)
             .unwrap_or_else(|e| panic!("{}: invalid JSON: {e}", path.display()));
@@ -232,7 +236,7 @@ impl Baseline {
     }
 
     /// Cases that pass in the baseline but now run and do not pass.
-    pub fn regressions(&self, results: &[CaseResult]) -> Vec<String> {
+    pub(crate) fn regressions(&self, results: &[CaseResult]) -> Vec<String> {
         results
             .iter()
             .filter(|r| self.pass.contains(&r.name))
@@ -242,7 +246,7 @@ impl Baseline {
     }
 
     /// Cases that pass now but are not in the baseline.
-    pub fn improvements(&self, results: &[CaseResult]) -> Vec<String> {
+    pub(crate) fn improvements(&self, results: &[CaseResult]) -> Vec<String> {
         results
             .iter()
             .filter(|r| r.status == Status::Pass && !self.pass.contains(&r.name))
@@ -253,7 +257,7 @@ impl Baseline {
     /// The updated pass set: current passes, plus baseline passes that were
     /// skipped this run (for example because nft's npm dependencies were
     /// not installed).
-    pub fn updated(old: Option<&Baseline>, results: &[CaseResult]) -> BTreeSet<String> {
+    pub(crate) fn updated(old: Option<&Baseline>, results: &[CaseResult]) -> BTreeSet<String> {
         let mut pass: BTreeSet<String> = results
             .iter()
             .filter(|r| r.status == Status::Pass)

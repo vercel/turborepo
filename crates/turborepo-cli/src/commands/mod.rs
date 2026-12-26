@@ -41,13 +41,13 @@ pub(crate) mod unlink;
 
 /// The repository root shared by commands that do not resolve configuration.
 #[derive(Debug, Clone)]
-pub struct RepoCtx {
+pub(crate) struct RepoCtx {
     pub repo_root: AbsoluteSystemPathBuf,
 }
 
 /// The repository and resolved configuration read by `turbo config`.
 #[derive(Debug, Clone)]
-pub struct ResolvedConfigCtx {
+pub(crate) struct ResolvedConfigCtx {
     pub repo_root: AbsoluteSystemPathBuf,
     pub config: ResolvedConfig,
 }
@@ -55,7 +55,7 @@ pub struct ResolvedConfigCtx {
 /// The repository and resolved configuration shared by commands that do not
 /// resolve the options of `turbo run`.
 #[derive(Debug, Clone)]
-pub struct ConfigCtx {
+pub(crate) struct ConfigCtx {
     pub repo_root: AbsoluteSystemPathBuf,
     pub color_config: ColorConfig,
     pub env: Env,
@@ -75,7 +75,7 @@ pub struct ConfigCtx {
 
 impl ConfigCtx {
     #[tracing::instrument(skip_all)]
-    pub fn new(
+    pub(crate) fn new(
         args: &Args,
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
@@ -95,7 +95,7 @@ impl ConfigCtx {
     }
 
     /// Builds the context from configuration the caller already resolved.
-    pub fn from_config(
+    pub(crate) fn from_config(
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
         color_config: ColorConfig,
@@ -117,31 +117,31 @@ impl ConfigCtx {
         }
     }
 
-    pub fn api_client_opts(&self) -> &APIClientOpts {
+    pub(crate) fn api_client_opts(&self) -> &APIClientOpts {
         &self.api_client_opts
     }
 
-    pub fn repo_opts(&self) -> &RepoOpts {
+    pub(crate) fn repo_opts(&self) -> &RepoOpts {
         &self.repo_opts
     }
 
-    pub fn future_flags(&self) -> FutureFlags {
+    pub(crate) fn future_flags(&self) -> FutureFlags {
         self.future_flags
     }
 
-    pub fn ui_mode(&self) -> UIMode {
+    pub(crate) fn ui_mode(&self) -> UIMode {
         self.ui_mode
     }
 
-    pub fn root_config(&self) -> Option<&RootConfig> {
+    pub(crate) fn root_config(&self) -> Option<&RootConfig> {
         self.root_config.as_ref()
     }
 
-    pub fn configured_root_turbo_json_path(&self) -> Option<&AbsoluteSystemPathBuf> {
+    pub(crate) fn configured_root_turbo_json_path(&self) -> Option<&AbsoluteSystemPathBuf> {
         self.configured_root_turbo_json_path.as_ref()
     }
 
-    pub fn with_root_config(mut self, root_config: Option<RootConfig>) -> Self {
+    pub(crate) fn with_root_config(mut self, root_config: Option<RootConfig>) -> Self {
         self.root_config = root_config;
         self
     }
@@ -154,7 +154,7 @@ impl ConfigCtx {
         resolve_turbo_config_path(&self.repo_root)
     }
 
-    pub fn api_client(&self) -> Result<APIClient, ConfigError> {
+    pub(crate) fn api_client(&self) -> Result<APIClient, ConfigError> {
         let timeout = self.api_client_opts.timeout;
         let upload_timeout = self.api_client_opts.upload_timeout;
 
@@ -176,14 +176,14 @@ impl ConfigCtx {
         .map_err(ConfigError::ApiClient)
     }
 
-    pub fn version(&self) -> &'static str {
+    pub(crate) fn version(&self) -> &'static str {
         self.version
     }
 }
 
 /// The resolved options of one run, with the configuration they came from.
 #[derive(Debug, Clone)]
-pub struct RunCtx {
+pub(crate) struct RunCtx {
     ctx: ConfigCtx,
     pub opts: Opts,
 }
@@ -191,7 +191,7 @@ pub struct RunCtx {
 impl RunCtx {
     #[cfg(any(test, feature = "test-support"))]
     #[tracing::instrument(skip_all)]
-    pub fn new(
+    pub(crate) fn new(
         args: &Args,
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
@@ -212,7 +212,7 @@ impl RunCtx {
     }
 
     /// Builds the run context from configuration the caller already resolved.
-    pub fn from_config(
+    pub(crate) fn from_config(
         args: &Args,
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
@@ -229,22 +229,22 @@ impl RunCtx {
         })
     }
 
-    pub fn opts(&self) -> &Opts {
+    pub(crate) fn opts(&self) -> &Opts {
         &self.opts
     }
 
     /// The UI mode this run resolves to. `--json` forces streaming over the
     /// mode the configuration selects.
-    pub fn ui_mode(&self) -> UIMode {
+    pub(crate) fn ui_mode(&self) -> UIMode {
         self.opts.run_opts.output.presenter
     }
 
-    pub fn with_root_config(mut self, root_config: Option<RootConfig>) -> Self {
+    pub(crate) fn with_root_config(mut self, root_config: Option<RootConfig>) -> Self {
         self.ctx = self.ctx.with_root_config(root_config);
         self
     }
 
-    pub fn run_builder_input(&self) -> turborepo_run::RunBuilderInput {
+    pub(crate) fn run_builder_input(&self) -> turborepo_run::RunBuilderInput {
         turborepo_run::RunBuilderInput {
             repo_root: self.repo_root.clone(),
             color_config: self.color_config,
@@ -255,14 +255,18 @@ impl RunCtx {
         }
     }
 
-    pub fn managed_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
+    pub(crate) fn managed_builder_input(
+        &self,
+    ) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
         let managed = managed::select(self)?;
         let mut input = self.run_builder_input();
         input.managed_environment = managed;
         Ok(input)
     }
 
-    pub fn discovery_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
+    pub(crate) fn discovery_builder_input(
+        &self,
+    ) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
         let managed = managed::select_for_discovery(self)?;
         let mut input = self.run_builder_input();
         input.managed_environment = managed;

@@ -4,11 +4,11 @@
     not(feature = "native-tls"),
     any(target_os = "linux", target_os = "macos")
 ))]
-pub mod docs_upstream;
+pub(crate) mod docs_upstream;
 #[cfg(windows)]
-pub use turborepo_testkit::windows_arm64_host;
-pub use turborepo_testkit::{combined_output, process, process_launcher};
-pub mod setup;
+pub(crate) use turborepo_testkit::windows_arm64_host;
+pub(crate) use turborepo_testkit::{combined_output, process, process_launcher};
+pub(crate) mod setup;
 
 use std::{
     fs,
@@ -20,7 +20,7 @@ use std::{
 /// Prefer the runtime env var, which cargo sets when it runs the tests. Fall
 /// back to the compile-time value for a test binary that is started directly.
 #[allow(clippy::disallowed_methods)]
-pub fn manifest_dir() -> PathBuf {
+pub(crate) fn manifest_dir() -> PathBuf {
     match std::env::var("CARGO_MANIFEST_DIR") {
         Ok(dir) => PathBuf::from(dir),
         Err(_) => PathBuf::from(env!("CARGO_MANIFEST_DIR")),
@@ -59,7 +59,7 @@ fn new_toolchain_cache(toolchain: &str) -> tempfile::TempDir {
 /// tests into the single `cli` program, so one directory per process reaches
 /// every test and nothing needs a second process. A test that needs a cache to
 /// itself passes its own directory in, as the cold-cache cases do.
-pub fn go_toolchain_cache_dir() -> &'static Path {
+pub(crate) fn go_toolchain_cache_dir() -> &'static Path {
     GO_TOOLCHAIN_CACHE
         .get_or_init(|| new_toolchain_cache("go"))
         .path()
@@ -67,7 +67,7 @@ pub fn go_toolchain_cache_dir() -> &'static Path {
 
 /// Cargo's build directory, shared on the same terms as
 /// [`go_toolchain_cache_dir`].
-pub fn cargo_toolchain_build_dir() -> &'static Path {
+pub(crate) fn cargo_toolchain_build_dir() -> &'static Path {
     CARGO_TOOLCHAIN_CACHE
         .get_or_init(|| new_toolchain_cache("cargo"))
         .path()
@@ -77,7 +77,7 @@ pub fn cargo_toolchain_build_dir() -> &'static Path {
 /// - Path separators (backslash → forward slash for Windows)
 /// - Timing lines (e.g. "Time:    1.234s" → "Time:    [TIME]")
 /// - Binary name (turbo.exe → turbo on Windows)
-pub fn turbo_output_filters() -> Vec<(&'static str, &'static str)> {
+pub(crate) fn turbo_output_filters() -> Vec<(&'static str, &'static str)> {
     vec![
         (r"\\", "/"),
         (r"Time:\s*[\.0-9]+m?s", "Time:    [TIME]"),
@@ -93,42 +93,42 @@ pub fn turbo_output_filters() -> Vec<(&'static str, &'static str)> {
 /// spawns turbo must remove these before applying its own vars;
 /// per-test overrides (explicit env sets after removal) still win because
 /// later ops on a key replace earlier ones.
-pub fn ambient_turbo_env_keys() -> Vec<std::ffi::OsString> {
+pub(crate) fn ambient_turbo_env_keys() -> Vec<std::ffi::OsString> {
     turborepo_testkit::ambient_turbo_env_keys()
 }
 
 /// Return a pre-configured `Command` for the turbo binary with all standard
 /// env var suppression applied. Callers can chain `.arg()`, `.env()`, etc.
 /// before calling `.output()`.
-pub fn turbo_command(test_dir: &Path) -> assert_cmd::Command {
+pub(crate) fn turbo_command(test_dir: &Path) -> assert_cmd::Command {
     assert_cmd::Command::from_std(
         turborepo_testkit::turbo_command(test_dir).expect("turbo binary not found"),
     )
 }
 
 /// Run turbo with standard env var suppression. Returns the raw Output.
-pub fn run_turbo(test_dir: &Path, args: &[&str]) -> Output {
+pub(crate) fn run_turbo(test_dir: &Path, args: &[&str]) -> Output {
     run_turbo_with_env(test_dir, args, &[])
 }
 
 /// Run turbo with standard env var suppression plus additional env overrides.
-pub fn run_turbo_with_env(test_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+pub(crate) fn run_turbo_with_env(test_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     turborepo_testkit::run_turbo_with_env(test_dir, args, env)
 }
 
 /// Run a git command in the given directory, failing with its output on error.
-pub fn git(dir: &Path, args: &[&str]) {
+pub(crate) fn git(dir: &Path, args: &[&str]) {
     turborepo_testkit::git(dir, args).unwrap_or_else(|err| panic!("{err}"));
 }
 
 /// Commit staged changes, or do nothing when the index matches `HEAD`.
-pub fn git_commit_staged_if_changed(dir: &Path, message: &str) {
+pub(crate) fn git_commit_staged_if_changed(dir: &Path, message: &str) {
     turborepo_testkit::git_commit_staged_if_changed(dir, message)
         .unwrap_or_else(|err| panic!("{err}"));
 }
 
 /// Copy a turbo-config JSON into the test directory as `turbo.json` and commit.
-pub fn replace_turbo_json(dir: &Path, config_name: &str) {
+pub(crate) fn replace_turbo_json(dir: &Path, config_name: &str) {
     let src = manifest_dir()
         .join("../../turborepo-tests/integration/fixtures/turbo-configs")
         .join(config_name);
@@ -151,7 +151,7 @@ pub fn replace_turbo_json(dir: &Path, config_name: &str) {
 }
 
 /// Create a mock turbo config directory with a fake auth token.
-pub fn mock_turbo_config(config_dir: &Path) {
+pub(crate) fn mock_turbo_config(config_dir: &Path) {
     let turbo_dir = config_dir.join("turborepo");
     fs::create_dir_all(&turbo_dir).unwrap();
     fs::write(
@@ -162,7 +162,7 @@ pub fn mock_turbo_config(config_dir: &Path) {
 }
 
 /// Create a mock telemetry config directory with telemetry enabled.
-pub fn mock_telemetry_config(config_dir: &Path) {
+pub(crate) fn mock_telemetry_config(config_dir: &Path) {
     let turbo_dir = config_dir.join("turborepo");
     fs::create_dir_all(&turbo_dir).unwrap();
     fs::write(
@@ -175,7 +175,7 @@ pub fn mock_telemetry_config(config_dir: &Path) {
 /// Set up a lockfile-aware-caching test. Copies the shared base fixture then
 /// overlays the package-manager-specific files (lockfile, patches,
 /// package.json).
-pub fn setup_lockfile_test(dir: &Path, pm_name: &str) {
+pub(crate) fn setup_lockfile_test(dir: &Path, pm_name: &str) {
     let repo_root = manifest_dir().join("../../");
     let base_fixture =
         repo_root.join("turborepo-tests/integration/fixtures/lockfile_aware_caching");
@@ -209,7 +209,7 @@ pub fn setup_lockfile_test(dir: &Path, pm_name: &str) {
 /// Applies a lockfile-aware-caching fixture patch (copied into `dir` by
 /// [`setup_lockfile_test`]) to `target`. The fixture patches name scratch
 /// files as their destination, so the `+++` header is rewritten to `target`.
-pub fn apply_lockfile_patch(dir: &Path, target: &str, patch_file: &str) {
+pub(crate) fn apply_lockfile_patch(dir: &Path, target: &str, patch_file: &str) {
     let patch = fs::read_to_string(dir.join(patch_file))
         .unwrap()
         .lines()
@@ -234,7 +234,7 @@ pub fn apply_lockfile_patch(dir: &Path, target: &str, patch_file: &str) {
 
 /// Set up a find-turbo test fixture. Copies the fixture directory, makes
 /// scripts executable on Unix, and places echo_args as turbo.exe on Windows.
-pub fn setup_find_turbo(dir: &Path, fixture_name: &str) {
+pub(crate) fn setup_find_turbo(dir: &Path, fixture_name: &str) {
     let repo_root = manifest_dir().join("../../");
     let fixture_src = repo_root.join(format!(
         "turborepo-tests/integration/fixtures/find_turbo/{fixture_name}"
@@ -363,7 +363,7 @@ fn setup_linked_junctions(dir: &Path) {
 }
 
 /// Set all turbo package.json versions in a find-turbo fixture.
-pub fn set_find_turbo_version(dir: &Path, version: &str) {
+pub(crate) fn set_find_turbo_version(dir: &Path, version: &str) {
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -381,7 +381,7 @@ pub fn set_find_turbo_version(dir: &Path, version: &str) {
 }
 
 /// Replace all fake turbo binaries with symlinks to the given binary.
-pub fn set_find_turbo_link(dir: &Path, turbo_path: &Path) {
+pub(crate) fn set_find_turbo_link(dir: &Path, turbo_path: &Path) {
     let target_name = if cfg!(windows) { "turbo.exe" } else { "turbo" };
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
@@ -403,7 +403,7 @@ pub fn set_find_turbo_link(dir: &Path, turbo_path: &Path) {
 /// Run turbo with stdout connected to a pipe whose reader has already gone
 /// away, like `turbo ls | true`. Returns the exit status and stderr.
 #[cfg(unix)]
-pub fn run_turbo_with_closed_stdout(
+pub(crate) fn run_turbo_with_closed_stdout(
     dir: &Path,
     args: &[&str],
 ) -> (std::process::ExitStatus, String) {
@@ -414,7 +414,7 @@ pub fn run_turbo_with_closed_stdout(
 /// away, like `turbo ... 2>&1 | head -1` after `head` exits. Returns the exit
 /// status and stdout.
 #[cfg(unix)]
-pub fn run_turbo_with_closed_stderr(
+pub(crate) fn run_turbo_with_closed_stderr(
     dir: &Path,
     args: &[&str],
 ) -> (std::process::ExitStatus, String) {

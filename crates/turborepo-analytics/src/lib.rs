@@ -150,7 +150,7 @@ struct Worker<C> {
 }
 
 impl<C: AnalyticsClient + Clone + Send + Sync + 'static> Worker<C> {
-    pub fn start(mut self) -> JoinHandle<()> {
+    pub(crate) fn start(mut self) -> JoinHandle<()> {
         tokio::spawn(async move {
             loop {
                 select! {
@@ -192,7 +192,7 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> Worker<C> {
         })
     }
 
-    pub fn flush_events(&mut self) {
+    pub(crate) fn flush_events(&mut self) {
         // Reap completed requests during long runs rather than retaining every
         // task in the set until shutdown.
         while let Some(result) = self.requests.try_join_next() {
@@ -258,7 +258,7 @@ mod tests {
     }
 
     impl DummyClient {
-        pub fn events(&self) -> Vec<Vec<AnalyticsEvent>> {
+        pub(crate) fn events(&self) -> Vec<Vec<AnalyticsEvent>> {
             self.events.lock().unwrap().borrow().clone()
         }
     }

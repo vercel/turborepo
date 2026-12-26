@@ -171,7 +171,7 @@ fn finalize_chrome_profile(logger: &TurboSubscriber, version: &str) {
 }
 
 #[tracing::instrument(skip_all)]
-pub async fn run(
+pub(crate) async fn run(
     base: RunCtx,
     telemetry: CommandEventBuilder,
     http_client: SharedHttpClient,

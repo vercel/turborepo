@@ -73,7 +73,7 @@ const INLINING_KEYS: &[&str] = &["inline", "noExternal", "optimizer"];
 
 /// What the alias edits of vitest configs change in an `affected` query.
 #[derive(Debug, Default)]
-pub struct Effects {
+pub(crate) struct Effects {
     /// File changes that are applied through `seeds` instead.
     pub drop: BTreeSet<String>,
     /// The nodes to seed, each with its cause.
@@ -430,7 +430,7 @@ fn alias_edit(
 /// Applies the modified vitest configs of `changes` whose edits are alias
 /// entries (see the module docs). `skip` names changes that are handled
 /// elsewhere.
-pub fn effects(
+pub(crate) fn effects(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],

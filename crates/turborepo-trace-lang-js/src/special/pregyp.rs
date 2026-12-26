@@ -17,11 +17,11 @@ use super::Platform;
 /// whole manifest field, so a compact `package.json` that repeats a large one
 /// would otherwise expand into an arbitrarily large string. Real addon paths
 /// come nowhere near this: Linux `PATH_MAX` is 4096 bytes for a whole path.
-pub const MAX_PATTERN_BYTES: usize = 4096;
+pub(crate) const MAX_PATTERN_BYTES: usize = 4096;
 
 /// The addon location derived from a `binary` config.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ModulePattern {
+pub(crate) struct ModulePattern {
     /// Path relative to the package root, with `*` for unknown parts.
     pub pattern: String,
     /// Placeholders that could not be expanded.
@@ -30,7 +30,7 @@ pub struct ModulePattern {
 
 /// Why a `binary` config has no addon path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NoPattern {
+pub(crate) enum NoPattern {
     /// No `binary.module_name` or `binary.module_path` string.
     Missing,
     /// The expanded path would exceed [`MAX_PATTERN_BYTES`].
@@ -40,7 +40,7 @@ pub enum NoPattern {
 /// Expands the `binary` config of package.json `pj` for `platform`.
 /// [`NoPattern`] if there is no usable `binary.module_name`/
 /// `binary.module_path`, or if expanding it would exceed [`MAX_PATTERN_BYTES`].
-pub fn module_pattern(pj: &Value, platform: &Platform) -> Result<ModulePattern, NoPattern> {
+pub(crate) fn module_pattern(pj: &Value, platform: &Platform) -> Result<ModulePattern, NoPattern> {
     let binary = pj.get("binary").ok_or(NoPattern::Missing)?;
     let module_name = binary
         .get("module_name")

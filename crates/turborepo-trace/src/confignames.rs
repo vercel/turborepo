@@ -102,13 +102,13 @@ use crate::configdiff::{Named, mention_at};
 
 /// Whether the per-field rules are on (`TURBO_TRACE_DEBUG_CONFIG_NAMES=0` turns
 /// them off).
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     turborepo_trace_core::debug::var_os("CONFIG_NAMES").is_none_or(|v| v != "0")
 }
 
 /// The tools whose config readers the graph knows.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Tool {
+pub(crate) enum Tool {
     /// `next.config.*`: a node that the app's build tasks read, and a content
     /// input of the jest tests of a `next/jest` project.
     Next,
@@ -123,7 +123,7 @@ pub enum Tool {
 impl Tool {
     /// The tool that reads the config file named `file` (a base name), if it is
     /// one whose readers the graph knows.
-    pub fn of(file: &str) -> Option<Tool> {
+    pub(crate) fn of(file: &str) -> Option<Tool> {
         let code = |f: &str, stem: &str| {
             f.strip_prefix(stem).is_some_and(|ext| {
                 matches!(
@@ -412,7 +412,7 @@ impl<'a> Visit<'a> for Finder<'a, '_> {
 /// package name, and the short names the tool accepts for it). `links`: the
 /// config has an edge to the package, so its import specifiers are accounted
 /// for by the caller.
-pub fn named(tool: Tool, file: &str, src: &[u8], needles: &[&str], links: bool) -> Named {
+pub(crate) fn named(tool: Tool, file: &str, src: &[u8], needles: &[&str], links: bool) -> Named {
     let whole = |why: &str| Named::Readers(vec![why.to_owned()]);
     let Ok(text) = std::str::from_utf8(src) else {
         return whole("not UTF-8");

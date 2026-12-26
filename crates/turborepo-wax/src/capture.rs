@@ -11,7 +11,7 @@ struct OwnedText {
 }
 
 impl OwnedText {
-    pub fn get(&self, index: usize) -> Option<&str> {
+    pub(crate) fn get(&self, index: usize) -> Option<&str> {
         if index == 0 {
             Some(self.matched.as_ref())
         } else {

@@ -36,12 +36,10 @@ use tracing::{debug, trace};
 
 #[cfg(unix)]
 use self::process_scope::{TargetIdentity, process_group_matches_identity, signal_process_group};
+pub(crate) use self::shutdown::ShutdownStyle;
 #[cfg(test)]
 use self::test_guard::PtyTestGuard;
-pub use self::{
-    child_io::ChildStdin,
-    shutdown::{ChildExit, ShutdownStyle},
-};
+pub use self::{child_io::ChildStdin, shutdown::ChildExit};
 use self::{
     child_io::{ChildIO, ChildInput, ChildOutput},
     handle::{ChildHandle, SpawnResult},

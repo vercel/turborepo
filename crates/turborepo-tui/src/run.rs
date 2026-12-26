@@ -22,7 +22,7 @@ use super::{
 };
 
 /// Maximum TUI render cadence. State changes still render on demand.
-pub const FRAMERATE: Duration = Duration::from_millis(16);
+pub(crate) const FRAMERATE: Duration = Duration::from_millis(16);
 const RESIZE_DEBOUNCE_DELAY: Duration = Duration::from_millis(10);
 
 /// Logical display state of the render loop.
@@ -45,7 +45,7 @@ enum DisplayState {
 
 /// Handle the rendering of the `App` widget based on events received by
 /// `receiver`
-pub async fn run_app(
+pub(crate) async fn run_app(
     tasks: Vec<String>,
     receiver: AppReceiver,
     color_config: ColorConfig,

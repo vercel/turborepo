@@ -1,8 +1,8 @@
-pub const MIN_PORT: u16 = 3000;
-pub const MAX_PORT: u16 = 8000;
+pub(crate) const MIN_PORT: u16 = 3000;
+pub(crate) const MAX_PORT: u16 = 8000;
 const PORT_RANGE: u16 = MAX_PORT - MIN_PORT;
 
-pub fn generate_port_from_name(name: &str) -> u16 {
+pub(crate) fn generate_port_from_name(name: &str) -> u16 {
     let mut hash: i32 = 0;
     for c in name.chars() {
         let code = u32::from(c) as i32;
@@ -13,7 +13,7 @@ pub fn generate_port_from_name(name: &str) -> u16 {
     MIN_PORT + port as u16
 }
 
-pub fn parse_port_from_host(host: &str) -> Option<u16> {
+pub(crate) fn parse_port_from_host(host: &str) -> Option<u16> {
     // Remove protocol if present
     let without_protocol = if let Some(idx) = host.find("://") {
         &host[idx + 3..]

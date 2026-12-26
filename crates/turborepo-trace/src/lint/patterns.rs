@@ -136,7 +136,7 @@ fn fix_for(key: &str) -> String {
 }
 
 /// The findings of `test-pattern-above-root`.
-pub fn above_root(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+pub(crate) fn above_root(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     let files = tree_files(ctx.derived);
     let tree = Tree::new(&files);
     // The graph holds the root for a project whose tests the place decides (or may
@@ -233,7 +233,7 @@ pub fn above_root(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
 /// For `affected --explain`: when the answer "is the file at `rel` (from the
 /// root) a test" is another one here than at a neutral place, the sentence that
 /// says so. `None` when the place decides nothing for it.
-pub fn above_root_note(root: &Path, rel: &str) -> Option<String> {
+pub(crate) fn above_root_note(root: &Path, rel: &str) -> Option<String> {
     let abs = root.join(rel);
     for runner in RUNNERS {
         let Some(fw) = turborepo_trace_frameworks::framework(runner) else {

@@ -268,7 +268,7 @@ fn hand_off(command: std::process::Command, kind: HandOffKind) -> Result<i32, Er
 ///
 /// The config-directory overrides are resolved once here and carried through
 /// the plan so the in-process CLI receives the same value the shim used.
-pub fn run(
+pub(crate) fn run(
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
     env: &Env,
     invocation: Invocation<'_>,

@@ -27,7 +27,7 @@ impl<T> UnitVariance<T> for Variance<T> {
     }
 }
 
-pub trait ConjunctiveVariance<T>: Iterator + Sized
+pub(crate) trait ConjunctiveVariance<T>: Iterator + Sized
 where
     Self::Item: UnitVariance<T>,
     T: Invariance,
@@ -47,7 +47,7 @@ where
 {
 }
 
-pub trait DisjunctiveVariance<T>: Iterator + Sized
+pub(crate) trait DisjunctiveVariance<T>: Iterator + Sized
 where
     Self::Item: UnitVariance<T>,
     T: Invariance,
@@ -85,7 +85,7 @@ where
 {
 }
 
-pub trait UnitDepth: Sized {
+pub(crate) trait UnitDepth: Sized {
     fn unit_depth(self) -> Boundedness {
         Boundedness::Closed
     }
@@ -97,7 +97,7 @@ impl UnitDepth for Boundedness {
     }
 }
 
-pub trait CompositeDepth: Iterator + Sized {
+pub(crate) trait CompositeDepth: Iterator + Sized {
     fn composite_depth(self) -> Boundedness;
 }
 
@@ -115,7 +115,7 @@ where
     }
 }
 
-pub trait UnitBreadth: Sized {
+pub(crate) trait UnitBreadth: Sized {
     fn unit_breadth(self) -> Boundedness {
         Boundedness::Closed
     }
@@ -127,7 +127,7 @@ impl UnitBreadth for Boundedness {
     }
 }
 
-pub trait CompositeBreadth: Iterator + Sized {
+pub(crate) trait CompositeBreadth: Iterator + Sized {
     fn composite_breadth(self) -> Boundedness;
 }
 
@@ -148,7 +148,7 @@ where
     }
 }
 
-pub trait IntoInvariantText<'t> {
+pub(crate) trait IntoInvariantText<'t> {
     fn into_nominal_text(self) -> InvariantText<'t>;
 
     fn into_structural_text(self) -> InvariantText<'t>;
@@ -334,7 +334,7 @@ enum InvariantFragment<'t> {
 }
 
 impl<'t> InvariantFragment<'t> {
-    pub fn into_owned(self) -> InvariantFragment<'static> {
+    pub(crate) fn into_owned(self) -> InvariantFragment<'static> {
         use InvariantFragment::{Nominal, Structural};
 
         match self {
@@ -343,7 +343,7 @@ impl<'t> InvariantFragment<'t> {
         }
     }
 
-    pub fn as_string(&self) -> &Cow<'t, str> {
+    pub(crate) fn as_string(&self) -> &Cow<'t, str> {
         match self {
             InvariantFragment::Nominal(text) | InvariantFragment::Structural(text) => text,
         }
@@ -489,7 +489,7 @@ where
 
 // TODO: Is there some way to unify this with
 // `invariant_text_prefix_upper_bound`?
-pub fn invariant_text_prefix<'t, A, I>(tokens: I) -> String
+pub(crate) fn invariant_text_prefix<'t, A, I>(tokens: I) -> String
 where
     A: 't,
     I: IntoIterator<Item = &'t Token<'t, A>>,
@@ -520,7 +520,7 @@ where
     prefix
 }
 
-pub fn invariant_text_prefix_upper_bound<'t, A, I>(tokens: I) -> usize
+pub(crate) fn invariant_text_prefix_upper_bound<'t, A, I>(tokens: I) -> usize
 where
     A: 't,
     I: IntoIterator<Item = &'t Token<'t, A>>,
@@ -559,7 +559,7 @@ where
 ///
 /// A glob expression and its token tree are exhaustive if the terminal
 /// component has unbounded depth and unbounded variance.
-pub fn is_exhaustive<'i, 't, A, I>(tokens: I) -> bool
+pub(crate) fn is_exhaustive<'i, 't, A, I>(tokens: I) -> bool
 where
     't: 'i,
     A: 't,

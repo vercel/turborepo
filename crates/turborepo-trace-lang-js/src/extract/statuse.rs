@@ -94,7 +94,7 @@ fn kind_method_at(src: &[u8], i: usize) -> bool {
 /// whose `stat` results are never bound to one pays nothing for it. One pass
 /// over the source, so the file is never scanned a second time for the next
 /// binding. `n` bound `stat` results cost `n` lookups, not `n` scans.
-pub struct Uses<'s> {
+pub(crate) struct Uses<'s> {
     src: &'s [u8],
     /// Whether every occurrence of the name, other than declarations and
     /// property names, asks for the kind. A name that only occurs as a
@@ -107,7 +107,7 @@ pub struct Uses<'s> {
 impl<'s> Uses<'s> {
     /// Holds `src` without reading it. [`Uses::every_use_asks_kind`] classifies
     /// the file the first time a name is asked about.
-    pub fn of(src: &'s [u8]) -> Uses<'s> {
+    pub(crate) fn of(src: &'s [u8]) -> Uses<'s> {
         Uses {
             src,
             asks_kind: OnceLock::new(),
@@ -155,7 +155,7 @@ impl<'s> Uses<'s> {
     /// (from the start of the callee to just past its closing parenthesis) is
     /// used only for the kind of the entry, or not at all. See the module
     /// documentation.
-    pub fn kind_only(&self, start: usize, end: usize) -> bool {
+    pub(crate) fn kind_only(&self, start: usize, end: usize) -> bool {
         let src = self.src;
         if start > end || end > src.len() {
             return false;

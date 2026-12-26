@@ -33,7 +33,7 @@ use crate::{
 /// This implementation builds task graphs using the same logic as `turbo run`,
 /// ensuring consistency between what the devtools shows and what turbo actually
 /// executes.
-pub struct ProperTaskGraphBuilder {
+pub(crate) struct ProperTaskGraphBuilder {
     repo_root: AbsoluteSystemPathBuf,
     args: Args,
     env: Env,
@@ -43,7 +43,7 @@ pub struct ProperTaskGraphBuilder {
 
 impl ProperTaskGraphBuilder {
     /// Create a new proper task graph builder
-    pub fn new(repo_root: AbsoluteSystemPathBuf, args: Args, env: Env) -> Self {
+    pub(crate) fn new(repo_root: AbsoluteSystemPathBuf, args: Args, env: Env) -> Self {
         Self {
             repo_root,
             args,
@@ -54,7 +54,7 @@ impl ProperTaskGraphBuilder {
 
     /// Selects managed tools for turbo's own probes before the first build,
     /// like `turbo run`. Invalid configuration is left to that build.
-    pub fn activate_managed(&mut self) -> Result<(), turborepo_run::Error> {
+    pub(crate) fn activate_managed(&mut self) -> Result<(), turborepo_run::Error> {
         let Ok((ctx, _opts)) = self.resolve_ctx() else {
             return Ok(());
         };

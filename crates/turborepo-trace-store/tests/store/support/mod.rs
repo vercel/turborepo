@@ -2,16 +2,16 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
-pub mod monorepo;
+pub(crate) mod monorepo;
 
 /// A small deterministic PRNG (xorshift64*), so generated inputs are identical
 /// across runs and machines.
 #[derive(Clone, Debug)]
-pub struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
     /// Creates a generator; a zero seed is replaced by a constant.
-    pub fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Rng(if seed == 0 {
             0x9E37_79B9_7F4A_7C15
         } else {
@@ -20,7 +20,7 @@ impl Rng {
     }
 
     /// Next 64 random bits.
-    pub fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -30,7 +30,7 @@ impl Rng {
     }
 
     /// A value in `0..n` (`0` when `n == 0`).
-    pub fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         if n == 0 {
             0
         } else {
@@ -43,7 +43,7 @@ use std::path::Path;
 
 /// The JavaScript workspace members a fixture declares, as the host supplies
 /// them to a build.
-pub fn members(root: &Path) -> turborepo_trace_store::workspace::Members {
+pub(crate) fn members(root: &Path) -> turborepo_trace_store::workspace::Members {
     turborepo_trace_store::workspace::Members(std::sync::Arc::new(
         turborepo_trace_store::workspace::ListedMembers {
             js: turborepo_trace_testkit::declared_workspace_dirs(root),

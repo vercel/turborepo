@@ -216,7 +216,7 @@ struct Worker<C> {
 }
 
 impl<C: telemetry::TelemetryClient + Clone + Send + Sync + 'static> Worker<C> {
-    pub fn start(mut self) -> JoinHandle<()> {
+    pub(crate) fn start(mut self) -> JoinHandle<()> {
         tokio::spawn(async move {
             let mut timeout = tokio::time::sleep(NO_TIMEOUT);
             loop {
@@ -258,7 +258,7 @@ impl<C: telemetry::TelemetryClient + Clone + Send + Sync + 'static> Worker<C> {
         })
     }
 
-    pub fn flush_events(&mut self) {
+    pub(crate) fn flush_events(&mut self) {
         if !self.buffer.is_empty() {
             let events = std::mem::take(&mut self.buffer);
             let num_events = events.len();
@@ -344,7 +344,7 @@ mod tests {
     }
 
     impl DummyClient {
-        pub fn events(&self) -> Vec<Vec<TelemetryEvent>> {
+        pub(crate) fn events(&self) -> Vec<Vec<TelemetryEvent>> {
             self.events.lock().unwrap().borrow().clone()
         }
     }

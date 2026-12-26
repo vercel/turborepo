@@ -25,7 +25,7 @@ pub(super) struct Resolved<'g, 'a> {
 }
 
 impl<'g, 'a> Resolved<'g, 'a> {
-    pub fn of(doc: &'g wire::Document<'a>) -> Result<Self, NextFormatError> {
+    pub(crate) fn of(doc: &'g wire::Document<'a>) -> Result<Self, NextFormatError> {
         let graph = Graph::new(doc)?;
         let base_keys = graph.base_keys();
         let keys = graph.keys(&base_keys);

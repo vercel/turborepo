@@ -27,11 +27,11 @@ use turborepo_trace_core::{Base, Language, Span};
 use turborepo_trace_lang_js::{Import, Imports, JsLanguage, imports};
 
 #[derive(Debug, Default)]
-pub struct SeenFile {
+pub(crate) struct SeenFile {
     pub ast: Option<serde_json::Value>,
 }
 
-pub struct Tracer {
+pub(crate) struct Tracer {
     files: Vec<(AbsoluteSystemPathBuf, usize)>,
     ts_config: Option<AbsoluteSystemPathBuf>,
     cwd: AbsoluteSystemPathBuf,
@@ -71,7 +71,7 @@ pub enum TraceError {
 
 impl TraceResult {
     #[allow(dead_code)]
-    pub fn emit_errors(&self) {
+    pub(crate) fn emit_errors(&self) {
         // Stderr is unbuffered and miette renders a report as many small
         // fragments (often single characters), so formatting directly into
         // stderr costs one write syscall per fragment. Render reports first
@@ -118,7 +118,7 @@ fn render_error(error: &TraceError) -> String {
     format!("{:?}\n", Report::new(error.clone()))
 }
 
-pub struct TraceResult {
+pub(crate) struct TraceResult {
     pub errors: Vec<TraceError>,
     pub files: HashMap<AbsoluteSystemPathBuf, SeenFile>,
 }
@@ -133,7 +133,7 @@ impl fmt::Debug for TraceResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImportTraceType {
+pub(crate) enum ImportTraceType {
     All,
     Types,
     Values,
@@ -167,7 +167,7 @@ fn parse_program(
     Ok(serde_json::from_str(&json_string).ok())
 }
 
-pub fn parse_ast(
+pub(crate) fn parse_ast(
     file_path: &AbsoluteSystemPath,
     file_content: &str,
 ) -> Result<serde_json::Value, String> {
@@ -392,7 +392,7 @@ impl TraceResolver {
 }
 
 impl Tracer {
-    pub fn new(
+    pub(crate) fn new(
         cwd: AbsoluteSystemPathBuf,
         files: Vec<AbsoluteSystemPathBuf>,
         ts_config: Option<Utf8PathBuf>,
@@ -412,11 +412,11 @@ impl Tracer {
         }
     }
 
-    pub fn set_import_type(&mut self, import_type: ImportTraceType) {
+    pub(crate) fn set_import_type(&mut self, import_type: ImportTraceType) {
         self.import_type = import_type;
     }
 
-    pub fn set_include_ast(&mut self, include_ast: bool) {
+    pub(crate) fn set_include_ast(&mut self, include_ast: bool) {
         self.include_ast = include_ast;
     }
 
@@ -648,7 +648,7 @@ impl Tracer {
         Resolver::new(options)
     }
 
-    pub async fn trace(mut self, max_depth: Option<usize>) -> TraceResult {
+    pub(crate) async fn trace(mut self, max_depth: Option<usize>) -> TraceResult {
         let mut seen: HashMap<AbsoluteSystemPathBuf, SeenFile> = HashMap::new();
         let mut resolver_cache = ResolverInferenceCache::default();
         let resolver = resolver_cache.wrap(Self::create_resolver(self.ts_config.as_deref()));
@@ -687,7 +687,7 @@ impl Tracer {
             .collect()
     }
 
-    pub async fn reverse_trace(self) -> TraceResult {
+    pub(crate) async fn reverse_trace(self) -> TraceResult {
         let include_patterns: Vec<String> = JsLanguage
             .extensions()
             .iter()

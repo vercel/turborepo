@@ -30,7 +30,7 @@ use ::miette::LabeledSpan;
 /// ```
 pub type Span = (usize, usize);
 
-pub trait SpanExt {
+pub(crate) trait SpanExt {
     fn union(&self, other: &Self) -> Self;
 }
 

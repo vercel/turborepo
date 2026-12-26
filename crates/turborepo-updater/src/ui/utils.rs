@@ -3,13 +3,13 @@ use std::{io::Error as IOError, string::FromUtf8Error};
 use console::style;
 use thiserror::Error as ThisError;
 
-pub enum BorderAlignment {
+pub(crate) enum BorderAlignment {
     Divider,
     Top,
     Bottom,
 }
 
-pub enum Layout {
+pub(crate) enum Layout {
     Unknown,
     Small,
     Medium,
@@ -36,7 +36,7 @@ pub enum GetDisplayLengthError {
     ConvertError(#[from] FromUtf8Error),
 }
 
-pub fn x_border(width: usize, position: BorderAlignment) {
+pub(crate) fn x_border(width: usize, position: BorderAlignment) {
     let border = match position {
         BorderAlignment::Top => {
             format!("{}{}{}", TOP_LEFT, HORIZONTAL.repeat(width), TOP_RIGHT)
@@ -54,7 +54,7 @@ pub fn x_border(width: usize, position: BorderAlignment) {
     turborepo_stdio::stdoutln!("{}", style(border).yellow())
 }
 
-pub fn render_message(
+pub(crate) fn render_message(
     layout: Layout,
     width: usize,
     lines: Vec<&str>,

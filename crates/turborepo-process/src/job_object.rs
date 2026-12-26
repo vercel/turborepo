@@ -210,11 +210,11 @@ impl JobObject {
     }
 }
 
-pub fn has_descendant_processes(root: &ProcessIdentity) -> io::Result<bool> {
+pub(crate) fn has_descendant_processes(root: &ProcessIdentity) -> io::Result<bool> {
     Ok(!descendant_processes(root)?.0.is_empty())
 }
 
-pub fn terminate_descendant_processes(root: &ProcessIdentity) -> io::Result<()> {
+pub(crate) fn terminate_descendant_processes(root: &ProcessIdentity) -> io::Result<()> {
     let mut first_error = None;
     let (mut descendant_pids, mut candidates) = descendant_processes(root)?;
     descendant_pids.reverse();

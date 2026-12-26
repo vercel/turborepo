@@ -43,7 +43,7 @@ fn event_to_line(event: &LogEvent) -> Line<'_> {
     Line::from(vec![badge, source, message])
 }
 
-pub fn log_panel_area(area: Rect, event_count: usize) -> Rect {
+pub(crate) fn log_panel_area(area: Rect, event_count: usize) -> Rect {
     let screen_width = area.width;
     let screen_height = area.height;
 
@@ -72,7 +72,7 @@ pub fn log_panel_area(area: Rect, event_count: usize) -> Rect {
     result
 }
 
-pub fn render_log_panel(f: &mut ratatui::Frame, events: &[LogEvent]) {
+pub(crate) fn render_log_panel(f: &mut ratatui::Frame, events: &[LogEvent]) {
     let area = log_panel_area(*f.buffer_mut().area(), events.len());
     let area = area.intersection(*f.buffer_mut().area());
     f.render_widget(Clear, area);

@@ -58,7 +58,7 @@ impl Default for ChangedPackages {
 }
 
 impl ChangedPackages {
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         match self {
             ChangedPackages::All => false,
             ChangedPackages::Some { packages, .. } => packages.is_empty(),

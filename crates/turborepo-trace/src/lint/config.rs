@@ -26,7 +26,7 @@ use serde::Deserialize;
 /// `[lint]` as written. Rule names and severities are checked by the caller,
 /// which knows the rules.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct Config {
+pub(crate) struct Config {
     /// The baseline file, relative to the repository root.
     pub baseline: Option<String>,
     /// The test frameworks whose cost is reported.
@@ -56,7 +56,7 @@ struct RawLint {
 }
 
 /// Parses the text of a `turbotrace.toml`.
-pub fn parse(text: &str, source: &str) -> Result<Config> {
+pub(crate) fn parse(text: &str, source: &str) -> Result<Config> {
     let raw: RawRoot = toml::from_str(text).map_err(|e| anyhow!("{source}: {e}"))?;
     let source = source.to_owned();
     Ok(match raw.lint {
@@ -83,7 +83,7 @@ fn path() -> Option<PathBuf> {
 }
 
 /// The `[lint]` table of the hints file; the defaults when there is none.
-pub fn load() -> Result<Config> {
+pub(crate) fn load() -> Result<Config> {
     let Some(p) = path() else {
         return Ok(Config::default());
     };

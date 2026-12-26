@@ -120,13 +120,13 @@ impl From<Input> for Output {
     }
 }
 
-pub struct OverrideEnvVars<'a> {
+pub(crate) struct OverrideEnvVars<'a> {
     environment: &'a HashMap<OsString, OsString>,
     output: Output,
 }
 
 impl<'a> OverrideEnvVars<'a> {
-    pub fn new(environment: &'a HashMap<OsString, OsString>) -> Result<Self, Error> {
+    pub(crate) fn new(environment: &'a HashMap<OsString, OsString>) -> Result<Self, Error> {
         let input = Input::try_from(environment)?;
         let output = Output::from(input);
 

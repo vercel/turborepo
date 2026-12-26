@@ -1,8 +1,8 @@
 use std::{collections::HashMap, env, ffi::OsString, mem, sync::Arc};
 
 use camino::Utf8Path;
-pub use error::Error;
-use tracing::{debug, log::warn};
+pub(crate) use error::Error;
+use tracing::{debug, error, log::warn};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::SharedHttpClient;
 use turborepo_build_info::TurboState;
@@ -44,7 +44,7 @@ mod test;
 
 pub(crate) use args::ParseError;
 #[allow(unused_imports)]
-pub use args::{
+pub(crate) use args::{
     AffectedArgs, Args, BoundariesIgnore, Command, DaemonCommand, ExecutionArgs, GenerateCommand,
     GenerateWorkspaceArgs, GeneratorCustomArgs, GraphOutput, HookShell, NonEmptyPath, OutputFormat,
     PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand, TraceAffectedArgs,
@@ -62,7 +62,7 @@ fn exit_with_heap_profile(code: i32) -> ! {
 
 // Global turbo sets this environment variable to its cwd so that local
 // turbo can use it for package inference.
-pub const INVOCATION_DIR_ENV_VAR: &str = "TURBO_INVOCATION_DIR";
+pub(crate) const INVOCATION_DIR_ENV_VAR: &str = "TURBO_INVOCATION_DIR";
 
 pub(crate) fn configuration_inputs(
     env: &Env,
@@ -463,7 +463,7 @@ fn setup_dispatch_delegates_only_setup_before_worker_bootstrap()
 ///   we should colorize output.
 ///
 /// returns: Result<i32, Error>
-pub fn run(
+pub(crate) fn run(
     handoff: &Handoff,
     repo_state: Option<RepoState>,
     logger: &TurboSubscriber,

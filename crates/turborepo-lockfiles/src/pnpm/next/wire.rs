@@ -197,7 +197,7 @@ impl<'a> NextRef<'a> {
         }
     }
 
-    pub fn peers(&self) -> Option<&Bindings<'a>> {
+    pub(crate) fn peers(&self) -> Option<&Bindings<'a>> {
         self.with.as_ref()
     }
 
@@ -212,15 +212,15 @@ impl<'a> NextRef<'a> {
         1usize.saturating_add(peers)
     }
 
-    pub fn resolve(&self, alias: &str) -> Option<String> {
+    pub(crate) fn resolve(&self, alias: &str) -> Option<String> {
         key::resolve(alias, self.version)
     }
 
-    pub fn as_link_target(&self) -> Option<&'a str> {
+    pub(crate) fn as_link_target(&self) -> Option<&'a str> {
         key::as_link_target(self.version)
     }
 
-    pub fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self) -> Value {
         match &self.with {
             None => Value::from(self.version),
             Some(with) => {
@@ -280,7 +280,7 @@ pub(super) struct SnapshotEntry<'a> {
 }
 
 impl<'a> SnapshotEntry<'a> {
-    pub fn bindings(&self) -> impl Iterator<Item = (&'a str, &NextRef<'a>)> {
+    pub(crate) fn bindings(&self) -> impl Iterator<Item = (&'a str, &NextRef<'a>)> {
         self.peer_dependencies
             .iter()
             .chain(self.transitive_peer_dependencies.iter())
@@ -309,7 +309,7 @@ impl<'a> SnapshotEntry<'a> {
             .fold(unbound, usize::saturating_add)
     }
 
-    pub fn reference_in_scope(&self, name: &str) -> Option<&NextRef<'a>> {
+    pub(crate) fn reference_in_scope(&self, name: &str) -> Option<&NextRef<'a>> {
         [
             &self.dependencies,
             &self.optional_dependencies,
@@ -441,7 +441,7 @@ pub(super) struct PeerBinding<'a> {
 }
 
 impl<'a> PeerEntry<'a> {
-    pub fn parse(value: &'a Value, what: &str) -> Result<Self, NextFormatError> {
+    pub(crate) fn parse(value: &'a Value, what: &str) -> Result<Self, NextFormatError> {
         let map = match value {
             Value::String(specifier) => {
                 return Ok(PeerEntry {
@@ -541,13 +541,13 @@ pub(super) enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 3] = [
+    pub(crate) const ALL: [Section; 3] = [
         Section::Dependencies,
         Section::DevDependencies,
         Section::OptionalDependencies,
     ];
 
-    pub fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Section::Dependencies => "dependencies",
             Section::DevDependencies => "devDependencies",
@@ -732,7 +732,7 @@ pub(super) struct Document<'a> {
 }
 
 impl<'a> Document<'a> {
-    pub fn parse(tree: &'a Value) -> Result<Self, NextFormatError> {
+    pub(crate) fn parse(tree: &'a Value) -> Result<Self, NextFormatError> {
         let root = as_map(tree, "the main document")?;
         let projects = get(root, "projects")
             .map(|projects| {

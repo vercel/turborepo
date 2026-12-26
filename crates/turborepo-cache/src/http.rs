@@ -220,7 +220,7 @@ fn replace_api_auth_token(api_auth: &mut APIAuth, token: Credential) -> bool {
     true
 }
 
-pub struct HTTPCache {
+pub(crate) struct HTTPCache {
     client: APIClient,
     signer_verifier: Option<ArtifactSignatureAuthenticator>,
     api_auth: Arc<Mutex<APIAuth>>,
@@ -234,7 +234,7 @@ pub struct HTTPCache {
 
 impl HTTPCache {
     #[tracing::instrument(skip_all)]
-    pub fn new(
+    pub(crate) fn new(
         client: APIClient,
         opts: &CacheOpts,
         api_auth: APIAuth,
@@ -562,7 +562,7 @@ impl HTTPCache {
 
     #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub async fn put(
+    pub(crate) async fn put(
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
@@ -664,7 +664,7 @@ impl HTTPCache {
 
     /// Query remote hits in one request; missing or invalid entries are left to
     /// the caller to resolve with the single-artifact endpoint.
-    pub async fn batch_exists(
+    pub(crate) async fn batch_exists(
         &self,
         hashes: &[String],
     ) -> Result<HashMap<String, Option<CacheHitMetadata>>, Error> {
@@ -698,7 +698,7 @@ impl HTTPCache {
     }
 
     #[tracing::instrument(skip_all)]
-    pub async fn exists(&self, hash: &str) -> Result<Option<CacheHitMetadata>, Error> {
+    pub(crate) async fn exists(&self, hash: &str) -> Result<Option<CacheHitMetadata>, Error> {
         let response = self
             .execute_with_token_refresh(RemoteAccess::Read, hash, |api_auth| {
                 let client = &self.client;
@@ -767,7 +767,7 @@ impl HTTPCache {
     /// Fetches the artifact and restores its files below `anchor`.
     #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub async fn fetch(
+    pub(crate) async fn fetch(
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
@@ -1042,7 +1042,7 @@ impl HTTPCache {
         Ok(None)
     }
 
-    pub fn requests(&self) -> Arc<Mutex<UploadMap>> {
+    pub(crate) fn requests(&self) -> Arc<Mutex<UploadMap>> {
         self.uploads.clone()
     }
 

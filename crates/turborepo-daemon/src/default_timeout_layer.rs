@@ -25,7 +25,7 @@ use tonic::{codegen::http::Request, server::NamedService};
 use tower::{Layer, Service};
 
 #[derive(Clone, Debug)]
-pub struct DefaultTimeoutService<S> {
+pub(crate) struct DefaultTimeoutService<S> {
     inner: S,
 }
 
@@ -60,7 +60,7 @@ where
 /// non-blocking calls. See the module documentation for
 /// more information.
 #[derive(Clone, Debug)]
-pub struct DefaultTimeoutLayer;
+pub(crate) struct DefaultTimeoutLayer;
 
 impl<S> Layer<S> for DefaultTimeoutLayer {
     type Service = DefaultTimeoutService<S>;

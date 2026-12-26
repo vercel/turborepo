@@ -137,7 +137,7 @@ enum ArchiveSource {
 ///
 /// Implements [`Drop`] to clean up temporary files if `finish()` is not called.
 /// This ensures no orphaned temp files remain on disk after errors or panics.
-pub struct CacheWriter<'a> {
+pub(crate) struct CacheWriter<'a> {
     builder: tar::Builder<ArchiveSink<'a>>,
     /// The temporary path where the archive is being written.
     /// On `finish()`, this will be atomically renamed to `final_path`.
@@ -240,7 +240,7 @@ impl<'a> CacheWriter<'a> {
     ///
     /// After calling this method, the `Drop` implementation will not attempt
     /// to clean up the temp file since it has been successfully renamed.
-    pub fn finish(mut self) -> Result<(), Error> {
+    pub(crate) fn finish(mut self) -> Result<(), Error> {
         // Finish the tar archive - this writes the tar footer.
         self.builder
             .finish()
@@ -354,7 +354,10 @@ impl<'a> CacheWriter<'a> {
     }
 
     #[cfg(test)]
-    pub fn from_writer(writer: impl Write + 'a, use_compression: bool) -> Result<Self, Error> {
+    pub(crate) fn from_writer(
+        writer: impl Write + 'a,
+        use_compression: bool,
+    ) -> Result<Self, Error> {
         if use_compression {
             let zw = archive_encoder(writer)?.auto_finish();
             Ok(CacheWriter {
@@ -390,7 +393,7 @@ impl<'a> CacheWriter<'a> {
     // Uses atomic write pattern: writes to a temporary file, then renames
     // to the final path on `finish()`. This ensures concurrent safety when
     // multiple processes may be writing to the same cache location.
-    pub fn create(path: &AbsoluteSystemPath) -> Result<Self, Error> {
+    pub(crate) fn create(path: &AbsoluteSystemPath) -> Result<Self, Error> {
         let temp_path = generate_temp_path(path);
 
         let mut options = OpenOptions::new();

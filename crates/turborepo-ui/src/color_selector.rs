@@ -7,7 +7,7 @@ use console::{Style, StyledObject};
 
 static COLORS: OnceLock<[Style; 5]> = OnceLock::new();
 
-pub fn get_terminal_package_colors() -> &'static [Style; 5] {
+pub(crate) fn get_terminal_package_colors() -> &'static [Style; 5] {
     COLORS.get_or_init(|| {
         [
             Style::new().cyan(),
@@ -22,7 +22,7 @@ pub fn get_terminal_package_colors() -> &'static [Style; 5] {
 /// Selects colors for tasks and caches accordingly.
 /// Shared between tasks so allows for concurrent access.
 #[derive(Default)]
-pub struct ColorSelector {
+pub(crate) struct ColorSelector {
     inner: Arc<RwLock<ColorSelectorInner>>,
 }
 
@@ -34,7 +34,7 @@ struct ColorSelectorInner {
 
 impl ColorSelector {
     #[allow(clippy::let_and_return)]
-    pub fn color_for_key(&self, key: &str) -> &'static Style {
+    pub(crate) fn color_for_key(&self, key: &str) -> &'static Style {
         let inner = self
             .inner
             .read()
@@ -54,7 +54,7 @@ impl ColorSelector {
         color
     }
 
-    pub fn prefix_with_color(&self, cache_key: &str, prefix: &str) -> StyledObject<String> {
+    pub(crate) fn prefix_with_color(&self, cache_key: &str, prefix: &str) -> StyledObject<String> {
         if prefix.is_empty() {
             return Style::new().apply_to(String::new());
         }

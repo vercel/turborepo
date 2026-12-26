@@ -128,7 +128,7 @@ fn fix(d: &UndeclaredDependency, from: &str, name: &str) -> String {
 }
 
 /// `undeclared-dependency`.
-pub fn undeclared_dependencies(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+pub(crate) fn undeclared_dependencies(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     let g = ctx.derived;
     let found = ctx.engine.undeclared_dependencies(ctx.reach());
     let mut out = Vec::with_capacity(found.findings.len());
