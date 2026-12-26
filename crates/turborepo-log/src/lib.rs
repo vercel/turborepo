@@ -111,7 +111,10 @@ pub use logger::{
     InitError, LogEventBuilder, LogHandle, Logger, SinkRegistration, error, flush, global_logger,
     info, init, log, warn,
 };
-pub use run_event::{CacheOutcome, CacheSource, RunEvent, RunEventSender, TaskOutcome};
+pub use run_event::{
+    CacheOutcome, CacheSource, CompletedTask, RunCompleted, RunErrorScope, RunEvent,
+    RunEventSender, TaskOutcome, TrackedErrors,
+};
 pub use sink::LogSink;
 pub use sinks::structured::{StructuredLogSink, StructuredTaskWriter, TeeWriter};
 pub use task_event::{OutputLogs, TaskEvent, TaskResult};

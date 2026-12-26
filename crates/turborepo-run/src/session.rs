@@ -13,6 +13,7 @@ use turborepo_run_context::Workspace;
 use turborepo_run_summary::ObservabilityHandle;
 use turborepo_scm::{GitState, LazyGitState, SCM};
 use turborepo_secret::Credential;
+use turborepo_telemetry::{events::generic::GenericEventBuilder, sink::TelemetrySink};
 use turborepo_vercel_api::CachingStatusResponse;
 use url::Url;
 
@@ -371,6 +372,7 @@ fn open_cache_with_client(
 
 pub(crate) struct RunSessionInput<'a> {
     pub workspace: &'a Workspace,
+    pub run_telemetry: &'a GenericEventBuilder,
     pub opts: &'a Opts,
     pub api_auth: Option<APIAuth>,
     pub http_client: &'a SharedHttpClient,
@@ -388,6 +390,9 @@ pub struct RunSession {
     observability_handle: Option<ObservabilityHandle>,
     run_events: RunEventSender,
     _analytics_registration: Option<Arc<SinkRegistration>>,
+    telemetry_sink: Arc<TelemetrySink>,
+    _telemetry_registration: Arc<SinkRegistration>,
+    _observability_registration: Option<Arc<SinkRegistration>>,
     #[allow(dead_code)]
     api_auth: Option<APIAuth>,
 }
@@ -398,6 +403,7 @@ impl RunSession {
     ) -> Result<(Self, Option<AnalyticsHandle>), Error> {
         let RunSessionInput {
             workspace,
+            run_telemetry,
             opts,
             api_auth,
             http_client,
@@ -412,6 +418,8 @@ impl RunSession {
         let logger =
             turborepo_log::global_logger().unwrap_or_else(|| Arc::new(Logger::new(Vec::new())));
         let run_events = RunEventSender::new(logger);
+        let telemetry_sink = Arc::new(TelemetrySink::new(run_telemetry.clone()));
+        let telemetry_registration = Arc::new(run_events.add_sink(telemetry_sink.clone()));
         let (analytics_handle, analytics_registration) = api_auth
             .as_ref()
             .filter(|auth| auth.is_linked())
@@ -450,6 +458,7 @@ impl RunSession {
             workspace.color_config,
             opts.run_opts.dry_run.is_some(),
             scm_state.clone(),
+            run_events.clone(),
         ));
 
         let observability_handle = opts
@@ -485,6 +494,9 @@ impl RunSession {
                 });
                 turborepo_run_summary::observability::Handle::try_init(obs_opts, token)
             });
+        let observability_registration = observability_handle
+            .as_ref()
+            .map(|handle| Arc::new(run_events.add_sink(handle.sink())));
 
         if let Some(scm_state_task) = scm_state_task {
             let scm_state = scm_state.clone();
@@ -522,6 +534,9 @@ impl RunSession {
                 observability_handle,
                 run_events,
                 _analytics_registration: analytics_registration,
+                telemetry_sink,
+                _telemetry_registration: telemetry_registration,
+                _observability_registration: observability_registration,
                 api_auth,
             },
             analytics_handle,
@@ -542,6 +557,10 @@ impl RunSession {
 
     pub(crate) fn run_events(&self) -> &RunEventSender {
         &self.run_events
+    }
+
+    pub(crate) fn set_run_telemetry(&self, run_telemetry: GenericEventBuilder) {
+        self.telemetry_sink.set_run_parent(run_telemetry);
     }
 
     pub(crate) async fn resolve_remote_cache_status(&mut self) -> RemoteCacheStatus {

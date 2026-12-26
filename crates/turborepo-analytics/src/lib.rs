@@ -5,16 +5,19 @@
 //! so when the cache is hit or missed for the file system or the HTTP cache.
 //! Requires the user to be logged in to Vercel.
 
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 use thiserror::Error;
 use tokio::{
-    select,
     sync::{mpsc, oneshot},
     task::{JoinError, JoinHandle, JoinSet},
 };
 use tracing::debug;
-use turborepo_api_client::{APIAuth, analytics::AnalyticsClient};
+use turborepo_api_client::{
+    APIAuth,
+    analytics::AnalyticsClient,
+    batching::{BatchPolicy, BatchSender, BatchWorker, CloseDrain},
+};
 use turborepo_log::{CacheOutcome, CacheSource, LogEvent, LogSink, RunEvent};
 pub use turborepo_vercel_api::AnalyticsEvent;
 use uuid::Uuid;
@@ -56,17 +59,13 @@ pub fn start_analytics(
 ) -> (AnalyticsSender, AnalyticsHandle) {
     let (tx, rx) = mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    let session_id = Uuid::new_v4();
-    let worker = Worker {
-        rx,
-        buffer: Vec::new(),
-        session_id,
-        api_auth,
-        exit_ch: cancel_tx,
+    let sender = AnalyticsBatchSender {
         client,
-        requests: JoinSet::new(),
+        api_auth,
+        session_id: Uuid::new_v4(),
+        requests: Mutex::new(None),
     };
-    let handle = worker.start();
+    let handle = BatchWorker::start(rx, cancel_tx, sender, BATCH_POLICY);
 
     let analytics_handle = AnalyticsHandle {
         exit_ch: cancel_rx,
@@ -75,6 +74,13 @@ pub fn start_analytics(
 
     (tx, analytics_handle)
 }
+
+const BATCH_POLICY: BatchPolicy = BatchPolicy {
+    threshold: BUFFER_THRESHOLD,
+    idle_timeout: None,
+    close_drain: CloseDrain::CloseThenRecv,
+    await_in_flight: true,
+};
 
 /// A sink that turns cache lookup run events into analytics uploads.
 ///
@@ -138,81 +144,27 @@ impl AnalyticsHandle {
     }
 }
 
-struct Worker<C> {
-    rx: mpsc::UnboundedReceiver<AnalyticsEvent>,
-    buffer: Vec<AnalyticsEvent>,
-    session_id: Uuid,
-    api_auth: APIAuth,
-    // Used to cancel the worker
-    exit_ch: oneshot::Sender<()>,
+struct AnalyticsBatchSender<C> {
     client: C,
-    requests: JoinSet<()>,
+    api_auth: APIAuth,
+    session_id: Uuid,
+    requests: Mutex<Option<JoinSet<()>>>,
 }
 
-impl<C: AnalyticsClient + Clone + Send + Sync + 'static> Worker<C> {
-    pub(crate) fn start(mut self) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            loop {
-                select! {
-                    // We want the events to be prioritized over closing
-                    biased;
-                    event = self.rx.recv() => {
-                        if let Some(event) = event {
-                            self.buffer.push(event);
-                        } else {
-                            // There are no senders left so we can shut down
-                            break;
-                        }
-                        if self.buffer.len() >= BUFFER_THRESHOLD {
-                            self.flush_events();
-                        }
-                    }
-                    _ = self.exit_ch.closed() => {
-                        break;
-                    }
-                }
-            }
-            // Stop accepting new events, then drain anything already queued before the
-            // final flush. Closing a handle does not require dropping every sender.
-            self.rx.close();
-            while let Some(event) = self.rx.recv().await {
-                self.buffer.push(event);
-                if self.buffer.len() >= BUFFER_THRESHOLD {
-                    self.flush_events();
-                }
-            }
-            self.flush_events();
-            // If close_with_timeout expires, dropping the JoinHandle detaches this
-            // worker, allowing pending requests to finish in the background.
-            while let Some(result) = self.requests.join_next().await {
-                if let Err(err) = result {
-                    debug!("analytics request task failed: {}", err);
-                }
-            }
-        })
-    }
-
-    pub(crate) fn flush_events(&mut self) {
-        // Reap completed requests during long runs rather than retaining every
-        // task in the set until shutdown.
-        while let Some(result) = self.requests.try_join_next() {
-            if let Err(err) = result {
-                debug!("analytics request task failed: {}", err);
-            }
-        }
-        if !self.buffer.is_empty() {
-            let events = std::mem::take(&mut self.buffer);
-            self.send_events(events);
-        }
-    }
-
-    fn send_events(&mut self, mut events: Vec<AnalyticsEvent>) {
+impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEvent>
+    for AnalyticsBatchSender<C>
+{
+    fn send_batch(&self, mut events: Vec<AnalyticsEvent>) {
         let session_id = self.session_id;
         let client = self.client.clone();
         let api_auth = self.api_auth.clone();
         add_session_id(session_id, &mut events);
 
-        self.requests.spawn(async move {
+        let mut guard = self
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get_or_insert_with(JoinSet::new).spawn(async move {
             // We don't log an error for a timeout because
             // that's what the Go code does.
             if let Ok(Err(err)) =
@@ -222,6 +174,41 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> Worker<C> {
                 debug!("failed to record cache usage analytics. error: {}", err)
             }
         });
+    }
+
+    fn reap(&self) {
+        let mut guard = self
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(requests) = guard.as_mut() else {
+            return;
+        };
+        while let Some(result) = requests.try_join_next() {
+            if let Err(err) = result {
+                debug!("analytics request task failed: {}", err);
+            }
+        }
+    }
+
+    async fn finish(&self) {
+        let requests = {
+            let mut guard = self
+                .requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        let Some(mut requests) = requests else {
+            return;
+        };
+        // If close_with_timeout expires, dropping the JoinHandle detaches
+        // the worker, allowing pending requests to finish in the background.
+        while let Some(result) = requests.join_next().await {
+            if let Err(err) = result {
+                debug!("analytics request task failed: {}", err);
+            }
+        }
     }
 }
 

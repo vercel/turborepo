@@ -1303,7 +1303,11 @@ mod test {
                             .package_task_context(&PackageName::from(package))
                             .unwrap(),
                         &[],
-                        PackageTaskEventBuilder::new(package, "build"),
+                        PackageTaskEventBuilder::new(
+                            package,
+                            "build",
+                            turborepo_telemetry::Telemetry::default(),
+                        ),
                     )
                     .unwrap();
                 facts.insert(package, task_facts);
@@ -1440,7 +1444,11 @@ mod test {
                             &definition,
                             &context,
                             &[],
-                            PackageTaskEventBuilder::new(package, "codegen"),
+                            PackageTaskEventBuilder::new(
+                                package,
+                                "codegen",
+                                turborepo_telemetry::Telemetry::default(),
+                            ),
                         )
                         .unwrap();
                 }
@@ -1536,7 +1544,11 @@ mod test {
                             &definition,
                             &context,
                             &[],
-                            PackageTaskEventBuilder::new(package, "build"),
+                            PackageTaskEventBuilder::new(
+                                package,
+                                "build",
+                                turborepo_telemetry::Telemetry::default(),
+                            ),
                         )
                         .unwrap();
                     hashes.insert(package, facts.hash);
@@ -1744,7 +1756,11 @@ mod test {
                 &definition,
                 &graph.package_task_context(&package).unwrap(),
                 &[],
-                PackageTaskEventBuilder::new(package.as_str(), "build"),
+                PackageTaskEventBuilder::new(
+                    package.as_str(),
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap()
             .hash
@@ -1762,7 +1778,11 @@ mod test {
                 &definition,
                 &graph.package_task_context(&package).unwrap(),
                 &[],
-                PackageTaskEventBuilder::new(package.as_str(), "build"),
+                PackageTaskEventBuilder::new(
+                    package.as_str(),
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap()
             .hash
@@ -1809,7 +1829,11 @@ mod test {
                     &definition,
                     &package,
                     &[],
-                    PackageTaskEventBuilder::new("py-app", "build"),
+                    PackageTaskEventBuilder::new(
+                        "py-app",
+                        "build",
+                        turborepo_telemetry::Telemetry::default(),
+                    ),
                 )
                 .unwrap();
             (facts.hash, facts.env)
@@ -1869,7 +1893,11 @@ mod test {
                     &definition,
                     &context,
                     &[],
-                    PackageTaskEventBuilder::new("cargo-app", "build"),
+                    PackageTaskEventBuilder::new(
+                        "cargo-app",
+                        "build",
+                        turborepo_telemetry::Telemetry::default(),
+                    ),
                 )
                 .unwrap();
             (facts.hash, facts.env, env)
@@ -1915,7 +1943,11 @@ mod test {
                         &definition,
                         &context,
                         &[],
-                        PackageTaskEventBuilder::new("cargo-app", "build"),
+                        PackageTaskEventBuilder::new(
+                            "cargo-app",
+                            "build",
+                            turborepo_telemetry::Telemetry::default()
+                        ),
                     )
                     .unwrap()
                     .env
@@ -1967,7 +1999,11 @@ mod test {
                 &definition,
                 &package_context,
                 &[],
-                PackageTaskEventBuilder::new("app", "build"),
+                PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap();
         assert!(!package_facts.hash.is_empty());
@@ -1982,7 +2018,11 @@ mod test {
                 &definition,
                 &graph.package_task_context(&PackageName::Root).unwrap(),
                 &[],
-                PackageTaskEventBuilder::new("app", "build"),
+                PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap_err();
         assert!(matches!(mismatch, Error::TaskPackageMismatch { .. }));
@@ -1993,7 +2033,11 @@ mod test {
                 &definition,
                 &package_context,
                 &[],
-                PackageTaskEventBuilder::new("app", "build"),
+                PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap_err();
         assert!(
@@ -2022,7 +2066,11 @@ mod test {
                 &definition,
                 &context,
                 &[],
-                PackageTaskEventBuilder::new("app", "build"),
+                PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap();
 
@@ -2069,7 +2117,11 @@ mod test {
                 &definition,
                 &foreign_context,
                 &[],
-                PackageTaskEventBuilder::new("app", "build"),
+                PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap_err();
         assert!(matches!(
@@ -2084,7 +2136,11 @@ mod test {
                     task_definition: &definition,
                     package_context: &foreign_context,
                     dependency_set: &[],
-                    telemetry: PackageTaskEventBuilder::new("app", "build"),
+                    telemetry: PackageTaskEventBuilder::new(
+                        "app",
+                        "build",
+                        turborepo_telemetry::Telemetry::default(),
+                    ),
                 },
                 DeferredHashInputs {
                     scm: &SCM::new(&second_root),
@@ -2681,7 +2737,11 @@ mod test {
                     definition,
                     &context,
                     &[],
-                    PackageTaskEventBuilder::new("app", "build"),
+                    PackageTaskEventBuilder::new(
+                        "app",
+                        "build",
+                        turborepo_telemetry::Telemetry::default(),
+                    ),
                 )
                 .unwrap();
             (facts.hash, facts.env)
@@ -2819,7 +2879,11 @@ mod test {
                 &eager_def,
                 &web_context,
                 &[],
-                PackageTaskEventBuilder::new("web", "build"),
+                PackageTaskEventBuilder::new(
+                    "web",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap();
         let strict_tracker = strict_hasher.task_hash_tracker();
@@ -2852,7 +2916,11 @@ mod test {
                 &eager_def,
                 &other_context,
                 &[],
-                PackageTaskEventBuilder::new("other", "build"),
+                PackageTaskEventBuilder::new(
+                    "other",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap();
         assert!(plain_facts.framework.is_none());
@@ -2865,7 +2933,11 @@ mod test {
                     task_definition: &deferred_def,
                     package_context: &web_context,
                     dependency_set: &[],
-                    telemetry: PackageTaskEventBuilder::new("web", "codegen"),
+                    telemetry: PackageTaskEventBuilder::new(
+                        "web",
+                        "codegen",
+                        turborepo_telemetry::Telemetry::default(),
+                    ),
                 },
                 DeferredHashInputs {
                     scm: &SCM::new(&repo_root),
@@ -2892,7 +2964,11 @@ mod test {
                 &eager_def,
                 &web_context,
                 &[],
-                PackageTaskEventBuilder::new("web", "build"),
+                PackageTaskEventBuilder::new(
+                    "web",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             )
             .unwrap();
         assert_eq!(loose_facts.framework, strict_facts.framework);
@@ -2978,7 +3054,7 @@ mod test {
 
         let scm = SCM::new(&repo_root);
         let plan = HashPlan::new(hasher, &graph, &scm, EnvMode::Strict);
-        let telemetry = GenericEventBuilder::new();
+        let telemetry = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
 
         let mut computed = plan.compute(&engine, &telemetry, false).unwrap();
 

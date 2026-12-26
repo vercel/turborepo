@@ -259,7 +259,8 @@ impl<'a> HashPlan<'a> {
             .ok_or_else(|| Error::MissingPipelineEntry(task_id.clone()))?;
 
         let package_task_event =
-            PackageTaskEventBuilder::new(task_id.package(), task_id.task()).with_parent(telemetry);
+            PackageTaskEventBuilder::new(task_id.package(), task_id.task(), telemetry.telemetry())
+                .with_parent(telemetry);
         let task_hash_telemetry = package_task_event.child();
 
         let facts = if task_definition.inputs().has_deferred_inputs() {
@@ -321,7 +322,8 @@ impl<'a> HashPlan<'a> {
             .ok_or_else(|| Error::MissingPipelineEntry(task_id.clone()))?;
 
         let package_task_event =
-            PackageTaskEventBuilder::new(task_id.package(), task_id.task()).with_parent(telemetry);
+            PackageTaskEventBuilder::new(task_id.package(), task_id.task(), telemetry.telemetry())
+                .with_parent(telemetry);
         package_task_event.track_env_mode(&task_env_mode.to_string());
 
         let task_hash_telemetry = package_task_event.child();

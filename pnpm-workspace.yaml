@@ -14,8 +14,6 @@ minimumReleaseAgeExclude:
   - next
   - "@next/*"
   - "@vercel/geistdocs"
-  # Eve security and correctness releases must be adoptable immediately.
-  - eve
 
 catalog:
   "@arethetypeswrong/cli": "0.18.2"
@@ -50,15 +48,12 @@ catalog:
   update-check: "1.5.4"
 
 allowBuilds:
-  "@google/genai": true
   "@swc/core": true
   "@vercel/speed-insights": true
   "@vscode/vsce-sign": false
-  core-js-pure: true
   esbuild: true
   keytar: false
   phase: false
-  protobufjs: true
   sharp: true
   unrs-resolver: false
 

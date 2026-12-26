@@ -7,9 +7,15 @@ use turborepo_auth::{
     sso_login as auth_sso_login,
 };
 use turborepo_secret::SecretString;
-use turborepo_telemetry::events::command::{CommandEventBuilder, LoginMethod};
+use turborepo_telemetry::events::{
+    EventBuilder,
+    command::{CommandEventBuilder, LoginMethod},
+};
 
-use crate::commands::ConfigCtx;
+use crate::{
+    cli::{CliCommand, Error as CliError},
+    commands::ConfigCtx,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -29,6 +35,45 @@ pub enum Error {
     SerdeJson(#[from] serde_json::Error),
     #[error(transparent)]
     TurboJsonParse(#[from] turborepo_turbo_json::parser::BiomeParseError),
+}
+
+/// Logs in to the current Turborepo session.
+pub(crate) struct Login {
+    pub sso_team: Option<String>,
+    pub force: bool,
+    pub manual: bool,
+}
+
+/// The test-run early return or the configuration the login command reads.
+pub(crate) enum LoginContext {
+    TestRun,
+    Config(Box<ConfigCtx>),
+}
+
+impl CliCommand for Login {
+    type Context = LoginContext;
+    const NAME: &'static str = "login";
+
+    async fn run(self, context: LoginContext, event: CommandEventBuilder) -> Result<i32, CliError> {
+        let base = match context {
+            LoginContext::TestRun => {
+                turborepo_stdio::stdoutln!("Login test run successful");
+                return Ok(0);
+            }
+            LoginContext::Config(base) => *base,
+        };
+        event.track_ui_mode(base.ui_mode());
+        let event_child = event.child();
+        login(
+            &base,
+            event_child,
+            self.sso_team.as_deref(),
+            self.force,
+            self.manual,
+        )
+        .await?;
+        Ok(0)
+    }
 }
 
 pub(crate) async fn login(

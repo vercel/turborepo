@@ -188,17 +188,14 @@ impl<'a> ExecutionSummary<'a> {
         self.success
     }
 
-    // Used in observability/otel.rs to populate RunMetricsPayload.attempted_tasks
     pub(crate) fn attempted(&self) -> usize {
         self.attempted
     }
 
-    // Used in observability/otel.rs to populate RunMetricsPayload.failed_tasks
     pub(crate) fn failed(&self) -> usize {
         self.failed
     }
 
-    // Used in observability/otel.rs to populate RunMetricsPayload.cached_tasks
     pub(crate) fn cached(&self) -> usize {
         self.cached
     }
@@ -279,7 +276,7 @@ impl LogSink for ExecutionSink {
                     at: Local::now().timestamp_millis(),
                 });
             }
-            RunEvent::CacheLookup { .. } => {}
+            RunEvent::CacheLookup { .. } | RunEvent::Error { .. } | RunEvent::RunCompleted(_) => {}
         }
     }
 }

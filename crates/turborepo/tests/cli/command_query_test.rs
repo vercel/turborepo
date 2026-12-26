@@ -105,6 +105,69 @@ fn assert_single_package_affected_tasks(affected_using_task_inputs: bool) {
 }
 
 #[test]
+fn test_query_reports_configuration_error() {
+    let tempdir = tempfile::tempdir().unwrap();
+    fs::write(
+        tempdir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0"}"#,
+    )
+    .unwrap();
+    fs::write(tempdir.path().join("turbo.json"), "{").unwrap();
+
+    let output = run_turbo(tempdir.path(), &["query", "{ version }"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.is_empty(), "unexpected stdout: {stdout}");
+    assert!(
+        stderr.contains("Unable to read repository configuration"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("invalid JSON"), "{stderr}");
+}
+
+#[test]
+fn test_query_unknown_field_reports_error_and_exits_2() {
+    let tempdir = tempfile::tempdir().unwrap();
+    fs::write(
+        tempdir.path().join("package.json"),
+        r#"{"name":"root","packageManager":"npm@10.5.0","workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        tempdir.path().join("package-lock.json"),
+        r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root","workspaces":["packages/*"]},"packages/web":{"name":"web"},"node_modules/web":{"resolved":"packages/web","link":true}}}"#,
+    )
+    .unwrap();
+    fs::write(tempdir.path().join("turbo.json"), r#"{"tasks":{}}"#).unwrap();
+    fs::create_dir_all(tempdir.path().join("packages/web")).unwrap();
+    fs::write(
+        tempdir.path().join("packages/web/package.json"),
+        r#"{"name":"web","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let output = run_turbo(tempdir.path(), &["query", "{ unknownField }"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        json["errors"][0]["message"],
+        "Unknown field \"unknownField\" on type \"RepositoryQuery\"."
+    );
+    assert!(stderr.contains("Unknown field"), "{stderr}");
+}
+
+#[test]
 fn test_query_from_file() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();

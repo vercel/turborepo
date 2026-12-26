@@ -99,7 +99,10 @@ fn execute(f: &Fixture, mode: &str, tools: Arc<ManagedRun>) -> String {
         input.managed_environment = Some(tools);
         let (run, analytics) = RunBuilder::new(input, None)
             .unwrap()
-            .build(&handler, CommandEventBuilder::new("run"))
+            .build(
+                &handler,
+                CommandEventBuilder::new("run", turborepo_telemetry::Telemetry::default()),
+            )
             .await
             .unwrap();
         assert!(analytics.is_none());
@@ -225,7 +228,10 @@ fn declaration_drift_after_selection_fails_before_builder_work_or_task_dispatch(
         input.managed_environment = Some(tools);
         let result = RunBuilder::new(input, None)
             .unwrap()
-            .build(&handler, CommandEventBuilder::new("run"))
+            .build(
+                &handler,
+                CommandEventBuilder::new("run", turborepo_telemetry::Telemetry::default()),
+            )
             .await;
         handler.close().await;
         match result {

@@ -116,6 +116,27 @@
       "command": ["cargo", "lint"],
       "tags": ["ci", "ci:cpus:16"]
     },
+    // Keep the native-tls feature build covered. GitHub's macOS and Windows
+    // runners provide the platform TLS backend without system packages.
+    "turborepo-crates#check:native-tls": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
+        "$TURBO_ROOT$/Cargo.lock"
+      ],
+      "command": [
+        "cargo",
+        "check",
+        "--locked",
+        "-p",
+        "turbo",
+        "--no-default-features",
+        "--features",
+        "native-tls"
+      ],
+      "tags": ["!ci"]
+    },
     // Preserve the all-features coverage of cargo-deny-action. Hide the
     // inclusion graphs so each duplicate-version warning stays one line.
     "turborepo-crates#check:licenses": {
@@ -219,19 +240,12 @@
       "command": null
     },
     "check-openapi": {},
-    "//#build:ts": {
-      "outputs": ["packages/**/dist"],
-      "command": ["pnpm", "exec", "tsc", "-b", "tsconfig.project.json"]
-    },
     "//#check": {
       "command": ["pnpm", "exec", "ultracite", "check"]
     },
     "//#fix": {
       "cache": false,
       "command": ["pnpm", "exec", "ultracite", "fix"]
-    },
-    "build:ts": {
-      "outputs": ["dist/**/*"]
     },
     "build": {
       "outputs": [
