@@ -193,6 +193,56 @@ impl Package {
                 .unwrap_or_default(),
         )
     }
+
+    pub(crate) fn path_string(&self) -> Result<String, Error> {
+        Ok(self
+            .run
+            .workspace()
+            .pkg_dep_graph()
+            .package_task_context(&self.name)
+            .ok_or_else(|| Error::PackageNotFound(self.name.clone()))?
+            .directory()
+            .to_unix()
+            .to_string())
+    }
+
+    pub(crate) fn task_nodes(&self, filter: Option<TaskPredicate>) -> Array<RepositoryTask> {
+        self.get_task_names()
+            .into_iter()
+            .map(|name| RepositoryTask {
+                name,
+                package: self.clone(),
+                path_ids: None,
+            })
+            .filter(|task| {
+                filter
+                    .as_ref()
+                    .is_none_or(|predicate| predicate.check(task))
+            })
+            .collect()
+    }
+
+    pub(crate) fn all_dependency_nodes(&self) -> Array<Package> {
+        let graph = self.run.workspace().pkg_dep_graph();
+        self.collect_nodes(
+            graph
+                .relationships()
+                .filtering()
+                .transitive_dependencies(&self.name)
+                .unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn all_dependent_nodes(&self) -> Array<Package> {
+        let graph = self.run.workspace().pkg_dep_graph();
+        self.collect_nodes(
+            graph
+                .relationships()
+                .filtering()
+                .transitive_dependents(&self.name)
+                .unwrap_or_default(),
+        )
+    }
 }
 
 #[Object]
@@ -209,15 +259,7 @@ impl Package {
 
     /// The path to the package, relative to the repository root
     async fn path(&self) -> Result<String, Error> {
-        Ok(self
-            .run
-            .workspace()
-            .pkg_dep_graph()
-            .package_task_context(&self.name)
-            .ok_or_else(|| Error::PackageNotFound(self.name.clone()))?
-            .directory()
-            .to_unix()
-            .to_string())
+        self.path_string()
     }
 
     /// The upstream packages that have this package as a direct dependency
@@ -249,25 +291,11 @@ impl Package {
     }
 
     async fn all_dependents(&self) -> Result<Array<Package>, Error> {
-        let graph = self.run.workspace().pkg_dep_graph();
-        Ok(self.collect_nodes(
-            graph
-                .relationships()
-                .filtering()
-                .transitive_dependents(&self.name)
-                .unwrap_or_default(),
-        ))
+        Ok(self.all_dependent_nodes())
     }
 
     async fn all_dependencies(&self) -> Result<Array<Package>, Error> {
-        let graph = self.run.workspace().pkg_dep_graph();
-        Ok(self.collect_nodes(
-            graph
-                .relationships()
-                .filtering()
-                .transitive_dependencies(&self.name)
-                .unwrap_or_default(),
-        ))
+        Ok(self.all_dependency_nodes())
     }
 
     /// The downstream packages that depend on this package, indirectly
@@ -317,18 +345,6 @@ impl Package {
     }
 
     async fn tasks(&self, filter: Option<TaskPredicate>) -> Array<RepositoryTask> {
-        self.get_task_names()
-            .into_iter()
-            .map(|name| RepositoryTask {
-                name,
-                package: self.clone(),
-                path_ids: None,
-            })
-            .filter(|task| {
-                filter
-                    .as_ref()
-                    .is_none_or(|predicate| predicate.check(task))
-            })
-            .collect()
+        self.task_nodes(filter)
     }
 }

@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 /// Selects which affected collection the query returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AffectedQuerySelector {
+pub(crate) enum AffectedQuerySelector {
     Packages,
     Tasks,
 }
@@ -10,7 +10,7 @@ pub enum AffectedQuerySelector {
 /// Inputs for constructing an affected-packages or affected-tasks query.
 /// Environment-derived refs are supplied by the caller rather than read here.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AffectedQueryInput {
+pub(crate) struct AffectedQueryInput {
     pub selector: AffectedQuerySelector,
     pub base: Option<String>,
     pub head: Option<String>,
@@ -20,8 +20,18 @@ pub struct AffectedQueryInput {
     pub task_filters: Vec<String>,
 }
 
+impl AffectedQueryInput {
+    /// Refs the query compares; CLI values override the resolved configuration.
+    pub(crate) fn resolved_refs(&self) -> (Option<String>, Option<String>) {
+        (
+            ref_arg(self.base.as_deref(), self.scm_base.as_deref()).map(str::to_owned),
+            ref_arg(self.head.as_deref(), self.scm_head.as_deref()).map(str::to_owned),
+        )
+    }
+}
+
 /// Builds a GraphQL query for the selected affected collection.
-pub fn build_affected_query(input: &AffectedQueryInput) -> String {
+pub(crate) fn build_affected_query(input: &AffectedQueryInput) -> String {
     match input.selector {
         AffectedQuerySelector::Packages => build_affected_packages_query(input),
         AffectedQuerySelector::Tasks => build_affected_tasks_query(input),
@@ -55,12 +65,13 @@ fn build_affected_tasks_query(input: &AffectedQueryInput) -> String {
 }
 
 fn build_ref_args(input: &AffectedQueryInput) -> Vec<String> {
+    let (base, head) = input.resolved_refs();
     let mut args = Vec::new();
-    if let Some(base) = ref_arg(input.base.as_deref(), input.scm_base.as_deref()) {
-        args.push(format!("base: \"{}\"", escape_graphql_string(base)));
+    if let Some(base) = base {
+        args.push(format!("base: \"{}\"", escape_graphql_string(&base)));
     }
-    if let Some(head) = ref_arg(input.head.as_deref(), input.scm_head.as_deref()) {
-        args.push(format!("head: \"{}\"", escape_graphql_string(head)));
+    if let Some(head) = head {
+        args.push(format!("head: \"{}\"", escape_graphql_string(&head)));
     }
     args
 }
@@ -102,7 +113,7 @@ fn push_package_filter(args: &mut Vec<String>, packages: &[String]) {
 }
 
 /// Escapes a Rust string for use as a GraphQL string literal.
-pub fn escape_graphql_string(value: &str) -> String {
+pub(crate) fn escape_graphql_string(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -123,7 +134,7 @@ pub fn escape_graphql_string(value: &str) -> String {
 }
 
 /// Returns the number of affected tasks or packages in a query response.
-pub fn affected_result_count(json: &str) -> Option<u64> {
+pub(crate) fn affected_result_count(json: &str) -> Option<u64> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
     value
         .pointer("/data/affectedTasks/length")
@@ -134,7 +145,7 @@ pub fn affected_result_count(json: &str) -> Option<u64> {
 /// Interprets an affected query response as a CI exit code:
 /// `1` when results were found, `0` when there are no results, or `None` when
 /// the response does not contain a valid affected count.
-pub fn affected_query_exit_code(json: &str) -> Option<i32> {
+pub(crate) fn affected_query_exit_code(json: &str) -> Option<i32> {
     affected_result_count(json).map(|count| i32::from(count > 0))
 }
 
