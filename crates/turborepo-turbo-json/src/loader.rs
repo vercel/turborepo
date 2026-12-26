@@ -11,14 +11,15 @@ use std::{
 
 use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
-use turborepo_fixed_map::FixedMap;
 use turborepo_repository::package_graph::PackageName;
 use turborepo_spanned::Spanned;
 use turborepo_task_id::TaskName;
 use turborepo_types::EnvMode;
 pub use turborepo_types::{CONFIG_FILE, CONFIG_FILE_JSONC};
 
-use crate::{Error, FutureFlags, Pipeline, RawTaskDefinition, RootConfig, TurboJson};
+use crate::{
+    Error, FutureFlags, Pipeline, RawTaskDefinition, RootConfig, TurboJson, fixed_map::FixedMap,
+};
 
 /// Below this many packages, preloading turbo.json files runs on the calling
 /// thread. Fanning a handful of loads out across the rayon pool wakes every
