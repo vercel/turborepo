@@ -118,6 +118,10 @@ pub struct NativeCommandTemplate {
     /// Same-scope commands that together implement this command when the
     /// caller has not customized its execution.
     expansion: Box<[String]>,
+    pub expansion_parent: Option<String>,
+    // The tool arguments end before the separator. Both offsets are
+    // captured when the fixed harness arguments are attached.
+    harness_start: Option<(usize, usize)>,
 }
 
 impl NativeCommandTemplate {
@@ -216,11 +220,40 @@ impl NativeTask {
         let NativeTaskExecution::Command(template) = &mut self.execution else {
             return self;
         };
-        template.arguments.suffix.extend_from_slice(arguments);
-        if let Some(display) = &mut self.display {
-            for argument in arguments {
-                display.push(' ');
-                display.push_str(argument);
+        let suffix = &mut template.arguments.suffix;
+        let extra = format!(" {}", arguments.join(" "));
+        if let Some((arg, byte)) = &mut template.harness_start {
+            suffix.splice(*arg..*arg, arguments.iter().cloned());
+            *arg += arguments.len();
+            if let Some(display) = &mut self.display {
+                display.insert_str(*byte, &extra);
+                *byte += extra.len();
+            }
+        } else {
+            suffix.extend_from_slice(arguments);
+            if let Some(display) = &mut self.display {
+                display.push_str(&extra);
+            }
+        }
+        self
+    }
+
+    /// Append fixed arguments for the harness, sharing its separator with
+    /// any additional arguments supplied on the command line.
+    pub fn with_harness_arguments(mut self, arguments: &[String]) -> Self {
+        if !arguments.is_empty()
+            && let NativeTaskExecution::Command(template) = &mut self.execution
+            && let Some(PassThroughSeparator::Fixed(separator)) =
+                template.arguments.pass_through_separator.take()
+        {
+            template.harness_start = Some((
+                template.arguments.suffix.len(),
+                self.display.as_ref().map_or(0, String::len),
+            ));
+            template.arguments.suffix.push(separator.clone());
+            template.arguments.suffix.extend_from_slice(arguments);
+            if let Some(display) = &mut self.display {
+                display.push_str(&format!(" {separator} {}", arguments.join(" ")));
             }
         }
         self
@@ -245,6 +278,8 @@ impl NativeTask {
                 arguments,
                 serial_group,
                 expansion: Box::default(),
+                expansion_parent: None,
+                harness_start: None,
             }),
             display: Some(display),
             script: None,
@@ -253,24 +288,27 @@ impl NativeTask {
         }
     }
 
-    /// Give an inferred command a set of independently addressable variants.
-    /// The original template remains the fallback for unsplittable requests.
-    pub fn expand_command(
-        &mut self,
-        variants: impl IntoIterator<Item = (String, Vec<String>)>,
-    ) -> Vec<Self> {
-        let children: Vec<_> = variants
-            .into_iter()
-            .map(|(name, args)| {
-                let mut child = self.clone().with_added_arguments(&args);
-                child.name = name;
-                child
-            })
-            .collect();
+    /// An independently addressable variant, retaining the command's contract.
+    pub fn command_variant(&self, name: String, args: &[String]) -> Self {
+        let mut child = self.clone().with_added_arguments(args);
+        child.name = name;
+        child
+    }
+
+    /// Register both directions so a direct invocation can resolve its
+    /// parent's settings without scanning every task in the scope.
+    pub fn set_expansion(&mut self, children: &mut [Self]) {
+        if children.len() < 2 {
+            return;
+        }
         if let NativeTaskExecution::Command(command) = &mut self.execution {
             command.expansion = children.iter().map(|child| child.name.clone()).collect();
+            for child in children {
+                if let NativeTaskExecution::Command(variant) = &mut child.execution {
+                    variant.expansion_parent = Some(self.name.clone());
+                }
+            }
         }
-        children
     }
 
     /// Construct a synthesized same-scope aggregate task.
@@ -562,6 +600,8 @@ pub fn observation_from_scripts(
                     },
                     serial_group: None,
                     expansion: Box::default(),
+                    expansion_parent: None,
+                    harness_start: None,
                 })
             } else {
                 NativeTaskExecution::None

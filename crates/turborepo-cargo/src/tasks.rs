@@ -197,24 +197,118 @@ pub(super) fn package_tasks_with_tests(
     details: &CargoPackageDetails,
     package: &str,
     targets: Vec<TestTarget>,
+    filters: &crate::metadata::TestFilters,
 ) -> Vec<turborepo_repository::native_tasks::NativeTask> {
     let mut tasks = native_tasks_for_package(details, package);
-    if targets.is_empty() {
-        return tasks;
-    }
+
     let Some(test) = tasks.iter_mut().find(|task| task.name() == "test") else {
         return tasks;
     };
-    let children = test.expand_command(targets.into_iter().map(|target| match target {
-        TestTarget::Lib => ("test:lib".into(), vec!["--lib".into()]),
-        TestTarget::Doc => ("test:doc".into(), vec!["--doc".into()]),
-        TestTarget::Bin(name) => (format!("test:bin:{name}"), vec!["--bin".into(), name]),
-        TestTarget::Integration(name) => (
-            format!("test:integration:{name}"),
-            vec!["--test".into(), name],
-        ),
-    }));
+    use turborepo_repository::native_tasks::{
+        NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
+    };
+
+    let excludes: Vec<_> = filters
+        .exclude
+        .iter()
+        .flat_map(|name| ["--exclude".to_string(), name.clone()])
+        .collect();
+    let skips: Vec<_> = filters
+        .skip
+        .iter()
+        .flat_map(|name| ["--skip".to_string(), name.clone()])
+        .collect();
+    *test = test.clone().with_added_arguments(&excludes);
+    let mut children = Vec::new();
+    let mut individual = Vec::new();
+    let mut examples = false;
+    let mut units = Vec::new();
+    let mut integrations = Vec::new();
+    // Keep every named selector available. In a workspace with several
+    // binaries share compilation with the library harnesses. Integration
+    // tests already build their companion binaries, so batch them together.
+    let workspace = details.kind == CargoPackageKind::Workspace;
+    let batch_units = workspace
+        && targets
+            .iter()
+            .filter(|t| matches!(t, TestTarget::Bin(_)))
+            .count()
+            > 1;
+    let batch_tests = workspace
+        && targets
+            .iter()
+            .filter(|t| matches!(t, TestTarget::Integration(_)))
+            .count()
+            > 1;
+    for target in targets {
+        let (name, args, batch) = match target {
+            TestTarget::Lib => (
+                "test:lib".into(),
+                vec!["--lib".into()],
+                batch_units.then_some(&mut units),
+            ),
+            TestTarget::Doc => ("test:doc".into(), vec!["--doc".into()], None),
+            TestTarget::Bin(name) => (
+                format!("test:bin:{name}"),
+                vec!["--bin".into(), name],
+                batch_units.then_some(&mut units),
+            ),
+            TestTarget::Integration(name) => (
+                format!("test:integration:{name}"),
+                vec!["--test".into(), name],
+                batch_tests.then_some(&mut integrations),
+            ),
+            TestTarget::BuildExamples => {
+                examples = true;
+                continue;
+            }
+        };
+        let variant = test
+            .command_variant(name, &args)
+            .with_harness_arguments(&skips);
+        if let Some(batch) = batch {
+            batch.extend(args);
+            individual.push(variant);
+        } else {
+            children.push(variant);
+        }
+    }
+    for (name, args) in [("test:unit", units), ("test:integration", integrations)] {
+        if !args.is_empty() {
+            children.push(
+                test.command_variant(name.into(), &args)
+                    .with_harness_arguments(&skips),
+            );
+        }
+    }
+    *test = test.clone().with_harness_arguments(&skips);
+    if examples {
+        // `cargo test --examples` would run harnesses instead of compiling
+        // the ordinary example binaries checked by a default test run.
+        let args = [
+            "build",
+            "--workspace",
+            "--locked",
+            "--profile",
+            "test",
+            "--examples",
+        ];
+        children.push(
+            NativeTask::command_task(
+                "test:examples",
+                format!("cargo {}", args.join(" ")),
+                NativeCommandProgram::Tool("cargo".into()),
+                NativeCommandArguments::new(args.map(String::from).into()),
+                Some("cargo".into()),
+                WorkingDirectoryPolicy::RepositoryRoot,
+            )
+            .with_contract(test.contract().clone())
+            .with_added_arguments(&excludes),
+        );
+    }
+    test.set_expansion(&mut children);
     tasks.extend(children);
+    tasks.extend(individual);
     tasks
 }
 
@@ -454,6 +548,7 @@ pub struct CargoTaskContract {
     /// Only the aggregate runs `cargo test --workspace`. Package IDs are
     /// opaque: join them to the unit graph, never parse them as URLs.
     pub(crate) members: Option<Arc<HashMap<String, String>>>,
+    pub(crate) excluded_tests: Vec<String>,
     repo_root: AbsoluteSystemPathBuf,
     package: CargoPackageDetails,
     workspace: Option<CargoWorkspaceDetails>,
@@ -467,6 +562,7 @@ impl CargoTaskContract {
     ) -> Self {
         Self {
             members: None,
+            excluded_tests: Vec::new(),
             repo_root,
             package,
             workspace,
@@ -477,6 +573,12 @@ impl CargoTaskContract {
     /// aggregate.
     pub fn workspace_members(&self) -> Option<&HashMap<String, String>> {
         self.members.as_deref()
+    }
+
+    /// Members omitted from the default suite are still dependencies in
+    /// Cargo's unit graph, but must never contribute test selectors.
+    pub fn includes_tests(&self, package: &str) -> bool {
+        !self.excluded_tests.iter().any(|name| name == package)
     }
 
     pub(crate) fn into_scope_contract(self) -> ScopeTaskContract {

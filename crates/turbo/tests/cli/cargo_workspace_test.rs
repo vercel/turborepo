@@ -2015,6 +2015,144 @@ fn workspace_targets_keep_unified_features_and_run_shared_names_once() {
 }
 
 #[test]
+fn workspace_test_batches_share_settings_and_preserve_build_only_examples() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    for path in ["examples", "tests", "src/bin"] {
+        fs::create_dir_all(app.join(path)).unwrap();
+    }
+    fs::write(app.join("examples/demo.rs"), "fn main() { panic!() }\n").unwrap();
+    fs::write(
+        app.join("src/bin/helper.rs"),
+        "fn main() {}\n#[test] fn helper_case() {}\n",
+    )
+    .unwrap();
+    fs::write(app.join("tests/one.rs"), "#[test] fn first_case() {}\n").unwrap();
+    fs::write(app.join("tests/two.rs"), "#[test] fn second_case() {}\n").unwrap();
+    fs::write(dir.join("shared.txt"), "fixture").unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags": {"experimentalCargoWorkspaces": true},
+        "tasks": {"acme#test": {"tags":["ci"], "inputs":["$TURBO_DEFAULT$", "shared.txt"]}}
+    }"#,
+    )
+    .unwrap();
+    commit_changes(dir);
+    let graph = cargo_test_graph(dir, &["run", "test", "--dry=json"]);
+    assert_eq!(graph.len(), 5);
+    let task = |id: &str| graph.iter().find(|item| item["taskId"] == id).unwrap();
+    assert_eq!(
+        task("acme#test")["dependencies"],
+        serde_json::json!([
+            "acme#test:doc",
+            "acme#test:examples",
+            "acme#test:integration",
+            "acme#test:unit"
+        ])
+    );
+    assert_eq!(
+        task("acme#test:examples")["command"],
+        "cargo build --workspace --locked --profile test --examples"
+    );
+    let direct = cargo_test_graph(dir, &["run", "acme#test:unit", "--dry=json"]);
+    assert_eq!(direct[0]["hash"], task("acme#test:unit")["hash"]);
+    assert!(direct[0]["inputs"]["shared.txt"].is_string());
+    let query = run_turbo(
+        dir,
+        &[
+            "query",
+            r#"query { package(name: "acme") { tasks(filter: {has: {field: TAG, value: "ci"}}) { items { fullName command } } } }"#,
+        ],
+    );
+    assert_command_success(&query, "query tagged native commands");
+    let result: serde_json::Value = serde_json::from_slice(&query.stdout).unwrap();
+    let items = result["data"]["package"]["tasks"]["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 5);
+    for item in items {
+        let id = item["fullName"].as_str().unwrap();
+        if id == "acme#test" {
+            assert!(item["command"].is_null());
+        } else {
+            assert_eq!(task(id)["command"], item["command"]);
+        }
+    }
+    let output = run_turbo(dir, &["run", "test", "--force", "--log-order=grouped"]);
+    assert_command_success(&output, "run workspace batches");
+    let logs = String::from_utf8_lossy(&output.stdout);
+    for case in ["first_case", "second_case", "helper_case"] {
+        assert_eq!(logs.matches(case).count(), 1, "{logs}");
+    }
+    fs::write(
+        app.join("examples/demo.rs"),
+        "compile_error!(\"broken example\");",
+    )
+    .unwrap();
+    let output = run_turbo(dir, &["run", "acme#test:examples", "--force"]);
+    assert!(
+        !output.status.success(),
+        "broken examples must fail the build"
+    );
+}
+
+#[test]
+fn workspace_test_filters_apply_before_expansion_and_harness_arguments() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    let manifest = dir.join("Cargo.toml");
+    let original = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!(
+            "{original}\n[workspace.metadata.turborepo.test]\nexclude = ['lib-*']\nskip = \
+             ['paused']\n"
+        ),
+    )
+    .unwrap();
+    let app = dir.join("crates/app");
+    fs::create_dir_all(app.join("tests")).unwrap();
+    let source = app.join("tests/smoke.rs");
+    fs::write(
+        &source,
+        "#[test] fn kept() {}\n#[test] fn paused() { panic!() }\n",
+    )
+    .unwrap();
+    commit_changes(dir);
+    let graph = cargo_test_graph(dir, &["run", "test", "--dry=json"]);
+    assert_eq!(graph.len(), 3);
+    let smoke = graph
+        .iter()
+        .find(|item| item["taskId"] == "acme#test:integration:smoke")
+        .unwrap();
+    assert_eq!(
+        smoke["command"],
+        "cargo test --workspace --locked --exclude lib-a --test smoke -- --skip paused"
+    );
+    let output = run_turbo(
+        dir,
+        &[
+            "run",
+            "acme#test:integration:smoke",
+            "--force",
+            "--",
+            "--nocapture",
+        ],
+    );
+    assert_command_success(&output, "share the test harness separator");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("kept ... ok"));
+    fs::write(source, "#[test] fn edited() {}\n").unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a --test smoke -- --skip paused"
+    );
+}
+
+#[test]
 fn test_cargo_library_test_can_be_filtered() {
     let tempdir = cargo_tempdir();
     setup_cargo_monorepo(tempdir.path());
@@ -3116,9 +3254,15 @@ fn test_inferred_workspace_test_runs_only_the_library_without_doctests() {
 
     // A production edit reaches the integration binary and app as well.
     fs::write(source, text.replace("hello", "goodbye")).unwrap();
+    let task = workspace_test_task(dir);
+    assert_eq!(task["command"], "<AGGREGATE>");
     assert_eq!(
-        workspace_test_command(dir),
-        "cargo test --workspace --locked"
+        task["dependencies"],
+        serde_json::json!([
+            "acme#test:bin:app",
+            "acme#test:integration:other",
+            "acme#test:lib"
+        ])
     );
 }
 
@@ -3178,9 +3322,16 @@ fn test_inferred_workspace_test_runs_only_selected_integration_binaries() {
         "pub fn greeting() {}\n",
     )
     .unwrap();
+    let task = workspace_test_task(dir);
+    assert_eq!(task["command"], "<AGGREGATE>");
     assert_eq!(
-        workspace_test_command(dir),
-        "cargo test --workspace --locked"
+        task["dependencies"],
+        serde_json::json!([
+            "acme#test:bin:app",
+            "acme#test:doc",
+            "acme#test:integration",
+            "acme#test:lib"
+        ])
     );
 }
 

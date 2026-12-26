@@ -114,6 +114,8 @@ pub enum Error {
          Cargo.toml:\n\n    [workspace.metadata]\n    name = \"my-workspace\""
     )]
     MissingWorkspaceName,
+    #[error("invalid [workspace.metadata.turborepo.test]: {0}")]
+    TestFilters(String),
     #[error(
         "invalid Cargo workspace name {name:?}: {reason}. Set a valid name in the root Cargo.toml \
          under `[workspace.metadata] name`."

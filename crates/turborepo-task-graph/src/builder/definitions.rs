@@ -19,6 +19,19 @@ use crate::{
     loader::ChainLoaderAdapter,
 };
 
+/// Only propagate settings that describe each invocation independently.
+/// Shared outputs, ordering, overrides and execution controls keep the
+/// original command intact.
+fn can_distribute(config: &TaskConfig) -> bool {
+    let mut remainder = config.clone();
+    remainder.tags = None;
+    remainder.inputs = None;
+    remainder.description = None;
+    remainder.env = None;
+    remainder.pass_through_env = None;
+    remainder == TaskConfig::default()
+}
+
 /// Memo key for resolved task definitions: the turbo.json chain (by
 /// address; loader-owned for the duration of a build), the task name, and
 /// the package-dependent inputs that survive resolution: path to the repo
@@ -261,7 +274,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         }
 
         let chain_definitions = Self::resolve_task_definitions_from_chain(
-            turbo_json_chain,
+            &turbo_json_chain,
             task_id,
             task_name,
             &keys,
@@ -300,6 +313,32 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 .into_iter()
                 .map(|(definition, _)| definition),
         );
+        // Resolve the same defaults when running a variant directly (e.g. on
+        // a separate CI worker) as when reaching it through the aggregate.
+        if let NativeTaskExecution::Command(command) = &native_execution
+            && let Some(parent) = command.expansion_parent.as_deref()
+        {
+            let parent_id = Spanned::new(TaskId::new(task_id.package(), parent));
+            let parent_keys = TaskKeys::new(
+                &parent_id,
+                self.package_graph.package_selectors(&package_name),
+            );
+            let definitions = Self::resolve_task_definitions_from_chain(
+                &turbo_json_chain,
+                &parent_id,
+                &TaskName::from(parent),
+                &parent_keys,
+                self.is_single,
+                self.should_validate_engine,
+                true,
+            )?;
+            let mut defaults =
+                TaskConfig::from_iter(definitions.into_iter().map(|(config, _)| config));
+            if can_distribute(&defaults) {
+                defaults.merge(processed_task_definition);
+                processed_task_definition = defaults;
+            }
+        }
         // An expanded command is an alternative to executing the original,
         // not extra work. Keep that command if its configuration or arguments
         // would be lost by moving execution to independently resolved tasks.
@@ -308,7 +347,8 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let can_expand = !self.tasks_only
             && !keep_command
             && pass_through.is_none()
-            && processed_task_definition == TaskConfig::default();
+            && matches!(&native_execution, NativeTaskExecution::Command(command) if command.expansion().is_some())
+            && can_distribute(&processed_task_definition);
         let had_explicit_cache = processed_task_definition.cache.is_some();
         if let Some(context) = package_context.as_ref() {
             let defaults = native_contract
@@ -504,7 +544,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let selectors = self.package_graph.package_selectors(&package_name);
         let keys = TaskKeys::new(task_id, selectors);
         Ok(Self::resolve_task_definitions_from_chain(
-            turbo_json_chain,
+            &turbo_json_chain,
             task_id,
             task_name,
             &keys,
@@ -526,7 +566,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     /// (the file scopes it). The tag drives `command` precedence (see
     /// [`resolve_command_override`]).
     fn resolve_task_definitions_from_chain(
-        turbo_json_chain: Vec<&TurboJson>,
+        turbo_json_chain: &[&TurboJson],
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
         keys: &TaskKeys,
@@ -538,7 +578,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
         // Walk from most to least specific so an inheritance reset also
         // skips overridden definitions within the same file.
-        for (index, config) in turbo_json_chain.into_iter().enumerate().rev() {
+        for (index, config) in turbo_json_chain.iter().enumerate().rev() {
             for (raw, scoped) in keys.matches(config, true).rev() {
                 let definition = TaskConfig::from_raw(raw.clone(), &config.future_flags)?;
                 let reset = raw
