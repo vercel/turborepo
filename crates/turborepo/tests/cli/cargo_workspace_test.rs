@@ -1910,21 +1910,108 @@ fn test_unfiltered_cargo_verification_runs_once_at_workspace_scope() {
     let rust_tests: Vec<_> = tasks
         .iter()
         .filter(|task| {
-            task["taskId"]
+            task["command"]
                 .as_str()
-                .is_some_and(|task_id| task_id.ends_with("#test"))
-                && task["command"]
-                    .as_str()
-                    .is_some_and(|command| command.starts_with("cargo test"))
+                .is_some_and(|cmd| cmd.starts_with("cargo test"))
+        })
+        .map(|task| {
+            (
+                task["taskId"].as_str().unwrap(),
+                task["command"].as_str().unwrap(),
+            )
         })
         .collect();
     assert_eq!(
-        rust_tests.len(),
-        1,
-        "expected one Cargo test: {rust_tests:?}"
+        rust_tests,
+        [
+            (
+                "acme#test:bin:app",
+                "cargo test --workspace --locked --bin app"
+            ),
+            ("acme#test:doc", "cargo test --workspace --locked --doc"),
+            ("acme#test:lib", "cargo test --workspace --locked --lib"),
+        ]
     );
-    assert_eq!(rust_tests[0]["taskId"], "acme#test");
-    assert_eq!(rust_tests[0]["command"], "cargo test --workspace --locked");
+}
+
+#[test]
+fn workspace_targets_keep_unified_features_and_run_shared_names_once() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    let lib = dir.join("crates/lib-a");
+    let app = dir.join("crates/app");
+    let manifest = lib.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, format!("{text}\n[features]\nextra = []\n")).unwrap();
+    let manifest = app.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        text.replace(
+            r#"path = "../lib-a""#,
+            r#"path = "../lib-a", features = ["extra"]"#,
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(lib.join("tests")).unwrap();
+    fs::create_dir_all(app.join("tests")).unwrap();
+    fs::write(
+        lib.join("tests/smoke.rs"),
+        r#"
+        #[cfg(feature = "extra")] #[test] fn unified_feature_case() {}
+    "#,
+    )
+    .unwrap();
+    fs::write(app.join("tests/smoke.rs"), r#"
+        #[test] fn companion_case() {
+            assert!(std::process::Command::new(env!("CARGO_BIN_EXE_app")).status().unwrap().success());
+        }
+    "#).unwrap();
+    commit_changes(dir);
+    let tasks = cargo_test_graph(dir, &["run", "test", "--dry=json"]);
+    let parent = tasks
+        .iter()
+        .find(|task| task["taskId"] == "acme#test")
+        .unwrap();
+    assert_eq!(parent["command"], "<AGGREGATE>");
+    assert_eq!(
+        parent["dependencies"],
+        serde_json::json!([
+            "acme#test:bin:app",
+            "acme#test:doc",
+            "acme#test:integration:smoke",
+            "acme#test:lib"
+        ])
+    );
+    assert_eq!(
+        tasks.len(),
+        5,
+        "member tasks must not run alongside workspace tasks"
+    );
+    let output = run_turbo(dir, &["run", "test", "--force", "--log-order=grouped"]);
+    assert_command_success(&output, "workspace test targets");
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for case in ["unified_feature_case", "companion_case", "Doc-tests lib_a"] {
+        assert_eq!(logs.matches(case).count(), 1, "{logs}");
+    }
+
+    // An explicit selector would run the disabled target as well.
+    let manifest = app.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        manifest,
+        format!("{text}\n[[test]]\nname = 'smoke'\ntest = false\n"),
+    )
+    .unwrap();
+    commit_changes(dir);
+    let tasks = cargo_test_graph(dir, &["run", "test", "--dry=json"]);
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["command"], "cargo test --workspace --locked");
 }
 
 #[test]
@@ -2294,7 +2381,7 @@ fn test_ls_and_query_show_implicit_cargo_task_commands() {
         .as_array()
         .expect("aggregate task list");
     assert!(tasks.iter().any(|task| {
-        task["name"] == "test" && task["command"] == "cargo test --workspace --locked"
+        task["name"] == "test:lib" && task["command"] == "cargo test --workspace --locked --lib"
     }));
 
     let output = run_turbo(
@@ -2307,7 +2394,7 @@ fn test_ls_and_query_show_implicit_cargo_task_commands() {
         .as_array()
         .and_then(|tasks| tasks.iter().find(|task| task["taskId"] == "acme#test"))
         .expect("aggregate task in dry-run");
-    assert_eq!(task["command"], "cargo test --workspace --locked");
+    assert_eq!(task["command"], "<AGGREGATE>");
     assert_eq!(task["directory"], "");
     let expected_log = turborepo_types::TaskLogSpec::new(
         "acme",
@@ -2930,10 +3017,7 @@ fn test_inferred_workspace_test_falls_back_for_fixture_junctions() {
     assert_eq!(workspace_test_command(dir), "<OPT OUT>");
     create_directory_link(&actual, &app.join("fixtures").join("alias"));
     for _ in 0..2 {
-        assert_eq!(
-            workspace_test_command(dir),
-            "cargo test --workspace --locked"
-        );
+        assert_eq!(workspace_test_command(dir), "<AGGREGATE>");
     }
 }
 
@@ -3066,6 +3150,21 @@ fn test_inferred_workspace_test_runs_only_selected_integration_binaries() {
         task["resolvedTaskDefinition"]["cargoTestBinaries"],
         serde_json::json!({"app": ["selected"]})
     );
+    assert_eq!(task["dependencies"], serde_json::json!([]));
+    // Explicitly requested siblings survive narrowing. The unrelated test
+    // panics, so a stale expansion would also fail the unfiltered invocation.
+    let graph = inferred_test_run(dir, &["run", "acme#test", "acme#test:doc", "--dry=json"]);
+    assert_command_success(&graph, "narrow with an explicit doctest sibling");
+    let json: serde_json::Value = serde_json::from_slice(&graph.stdout).unwrap();
+    let ids: Vec<_> = json["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| task["taskId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["acme#test", "acme#test:doc"]);
+    let run = inferred_test_run(dir, &["run", "test", "--force"]);
+    assert_command_success(&run, "execute only affected workspace tests");
     let output = inferred_test_run(dir, &["run", "acme#test", "--", "--nocapture"]);
     assert!(output.status.success(), "{output:?}");
     assert!(
@@ -3340,11 +3439,8 @@ fn test_inferred_workspace_test_runs_the_affected_crates() {
     fs::write(dir.join("Cargo.lock"), lock).unwrap();
     commit_changes(dir);
 
-    // Without a change there is nothing to select with: every test runs.
-    assert_eq!(
-        workspace_test_command(dir),
-        "cargo test --workspace --locked"
-    );
+    // Without a change there is nothing to select with: every target runs.
+    assert_eq!(workspace_test_command(dir), "<AGGREGATE>");
 
     // A change of `lib-a` can affect its own tests and those of `app`.
     fs::write(

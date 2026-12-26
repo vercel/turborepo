@@ -76,6 +76,7 @@ impl CargoCrate {
 #[derive(Debug)]
 pub struct DiscoveredWorkspace {
     pub(super) member_ids: HashMap<String, String>,
+    pub(super) test_targets: Vec<TestTarget>,
     /// Whether internal crate relationships were read from Cargo's resolved
     /// package graph rather than from declared manifest paths.
     pub(crate) internal_relationships_resolved: bool,
@@ -119,6 +120,7 @@ pub(super) fn discover_crates_with_env(
     if !root_manifest_path.exists() {
         return Ok(DiscoveredWorkspace {
             member_ids: HashMap::new(),
+            test_targets: Vec::new(),
             internal_relationships_resolved: false,
             name: None,
             crates: Vec::new(),
@@ -167,6 +169,8 @@ pub(super) fn workspace_from_metadata(
         .iter()
         .map(|p| (p.id.clone(), p.name.clone()))
         .collect();
+    let test_targets =
+        test_targets(packages.iter().flat_map(|package| &package.targets)).unwrap_or_default();
     let (parsed, internal_relationships_resolved) =
         parse_members(repo_root, packages, metadata.resolve.as_ref());
     let crates = connect_crates(parsed);
@@ -186,6 +190,7 @@ pub(super) fn workspace_from_metadata(
 
     Ok(DiscoveredWorkspace {
         member_ids,
+        test_targets,
         internal_relationships_resolved,
         name,
         crates,
@@ -641,7 +646,7 @@ pub(super) struct MetadataTarget {
     required_features: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum TestTarget {
     Lib,
     Doc,
@@ -649,12 +654,24 @@ pub(super) enum TestTarget {
     Integration(String),
 }
 
-/// Only split when the selectors cover Cargo's entire default test set.
-/// Examples can be built without being run; explicit selectors lose that
-/// check. Required features can make an otherwise valid selector an error.
-fn test_targets(targets: &[MetadataTarget]) -> Option<Vec<TestTarget>> {
-    let mut tests = Vec::new();
+/// Cargo applies each selector to every selected package. One `--test smoke`
+/// runs all members' `smoke` targets, including ones with `test = false`.
+/// Only split if every selector has the same default across its owners.
+fn test_targets<'a>(
+    targets: impl IntoIterator<Item = &'a MetadataTarget>,
+) -> Option<Vec<TestTarget>> {
+    let mut enabled = BTreeSet::new();
+    let mut disabled = BTreeSet::new();
+    let mut record = |target, active: bool| {
+        if active {
+            enabled.insert(target);
+        } else {
+            disabled.insert(target);
+        }
+    };
     for target in targets {
+        // Required features can make an explicit selector an error. Examples
+        // can be built without running; explicit test selectors skip that check.
         if !target.required_features.is_empty() {
             return None;
         }
@@ -664,28 +681,24 @@ fn test_targets(targets: &[MetadataTarget]) -> Option<Vec<TestTarget>> {
         match kind.as_str() {
             "custom-build" => (),
             "lib" => {
-                if target.test? {
-                    tests.push(TestTarget::Lib);
-                }
-                if target.doctest? {
-                    tests.push(TestTarget::Doc);
-                }
+                record(TestTarget::Lib, target.test?);
+                record(TestTarget::Doc, target.doctest?);
             }
             "bin" | "test" => {
-                if !target.test? {
-                    continue;
-                }
                 if !is_valid_crate_name(&target.name) || target.name.starts_with('-') {
                     return None;
                 }
-                tests.push(if kind == "bin" {
+                let selector = if kind == "bin" {
                     TestTarget::Bin(target.name.clone())
                 } else {
                     TestTarget::Integration(target.name.clone())
-                });
+                };
+                record(selector, target.test?);
             }
             _ => return None,
         }
     }
-    Some(tests)
+    enabled
+        .is_disjoint(&disabled)
+        .then(|| enabled.into_iter().collect())
 }
