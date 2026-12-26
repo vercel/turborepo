@@ -930,10 +930,15 @@ fn main() -> std::process::ExitCode {
     let mut out = std::io::BufWriter::new(stdout.lock());
     let r = match cli.command {
         Command::Affected(c) => {
-            let (cmd, harness) = c.into();
+            let (mut cmd, harness) = c.into();
+            cmd.loc.cwd = Some(cwd.clone());
             commands::affected(cmd, &harness, &mut out)
         }
-        Command::Lint(c) => commands::lint(c.into(), &mut out),
+        Command::Lint(c) => {
+            let mut cmd: commands::LintCmd = c.into();
+            cmd.loc.cwd = Some(cwd.clone());
+            commands::lint(cmd, &mut out)
+        }
         Command::Graph {
             command: GraphCmd::Build(c),
         } => {
