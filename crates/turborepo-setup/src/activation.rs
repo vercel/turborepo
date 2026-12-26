@@ -10,13 +10,14 @@ use std::collections::BTreeSet;
 use turborepo_tool_install::{Selection, Tool};
 
 use crate::{
+    AdapterId,
     artifact_provision::{self, ArtifactPlan},
     bun_provision::BunPlan,
     execution_identity::{ExecutionContext, ExecutionSnapshot},
     go_discovery::GoVersion,
     go_provision::GoPlan,
     host_tools::{self, HostTools},
-    lock::{Installation, Lock, Platform, Snapshot, StorageError, additional},
+    lock::{Installation, Lock, Platform, Snapshot, StorageError},
     node_provision::NodePlan,
     npm_provision::NpmPlan,
     package_manager::{Declaration, Manager},
@@ -28,7 +29,14 @@ use crate::{
     yarn_provision::YarnPlan,
 };
 
-const SUPPORTED: [&str; 6] = ["node", "npm", "pnpm", "rust", "rustup", "go"];
+const SUPPORTED: [AdapterId; 6] = [
+    AdapterId::Node,
+    AdapterId::Npm,
+    AdapterId::Pnpm,
+    AdapterId::Rust,
+    AdapterId::Rustup,
+    AdapterId::Go,
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -170,22 +178,23 @@ impl ActivationPlan {
         let python = sources.ecosystems().python;
         if lock.tools().is_empty()
             || lock.tools().iter().any(|(id, tool)| {
+                let adapter = AdapterId::parse(&tool.adapter);
                 let builtin = id == &tool.adapter
-                    && (SUPPORTED.contains(&id.as_str())
-                        || matches!(id.as_str(), "yarn" | "bun")
-                        || (python && matches!(id.as_str(), "uv" | "python")));
+                    && (adapter.is_some_and(|id| SUPPORTED.contains(&id))
+                        || matches!(adapter, Some(AdapterId::Yarn | AdapterId::Bun))
+                        || (python && matches!(adapter, Some(AdapterId::Uv | AdapterId::Python))));
                 let installation = match &tool.installation {
                     Installation::Managed { .. } => true,
-                    Installation::Bundled { .. } => id == "npm",
+                    Installation::Bundled { .. } => id == AdapterId::Npm.as_str(),
                 };
-                !(builtin || tool.adapter == additional::ADAPTER) || !installation
+                !(builtin || tool.adapter == AdapterId::Artifact.as_str()) || !installation
             })
         {
             return Err(Error::UnsupportedAdapter);
         }
         // Without the Go workspace flag its declarations are unread, so a
         // locked Go selection is drift, as in setup, never activated.
-        if !sources.ecosystems().go && lock.tools().contains_key("go") {
+        if !sources.ecosystems().go && lock.tools().contains_key(AdapterId::Go.as_str()) {
             return Err(Error::DeclarationDrift);
         }
         sources
@@ -209,8 +218,8 @@ impl ActivationPlan {
         let mut tools = Vec::new();
         // Python- and Go-only repositories lock no Node; pnpm still requires it.
         let mut managed_node: Option<NodePlan> = None;
-        let host_node = host_tools.get("node");
-        if let Some(locked_node) = lock.tools().get("node") {
+        let host_node = host_tools.get(AdapterId::Node.as_str());
+        if let Some(locked_node) = lock.tools().get(AdapterId::Node.as_str()) {
             if let Some(host) = host_node {
                 let locked_ver =
                     semver::Version::parse(&locked_node.version).map_err(|_| Error::InvalidLock)?;
@@ -220,7 +229,7 @@ impl ActivationPlan {
                 {
                     return Err(Error::DeclarationDrift);
                 }
-                tools.push(host.inventory_tool("node", platform)?);
+                tools.push(host.inventory_tool(AdapterId::Node.as_str(), platform)?);
             } else {
                 let node = NodePlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
                 if !sources
@@ -238,9 +247,14 @@ impl ActivationPlan {
             (None, Some(host)) => Some(NodeBinding::Host(host)),
             (None, None) => None,
         };
-        if ["npm", "pnpm", "yarn", "bun"]
-            .iter()
-            .any(|id| lock.tools().contains_key(*id))
+        if [
+            AdapterId::Npm.as_str(),
+            AdapterId::Pnpm.as_str(),
+            AdapterId::Yarn.as_str(),
+            AdapterId::Bun.as_str(),
+        ]
+        .iter()
+        .any(|id| lock.tools().contains_key(*id))
         {
             let manager = sources.package_manager()?.ok_or(Error::DeclarationDrift)?;
             if let Some(tool) = manager_tool(lock, platform, node_binding, &manager)? {
@@ -248,8 +262,8 @@ impl ActivationPlan {
             }
         }
         // A selection holds its tools in ID order.
-        let host_python = host_tools.get("python");
-        if lock.tools().contains_key("uv") {
+        let host_python = host_tools.get(AdapterId::Python.as_str());
+        if lock.tools().contains_key(AdapterId::Uv.as_str()) {
             let plan = UvPlan::from_lock_with_host(lock, platform, host_python)
                 .map_err(|_| Error::InvalidLock)?;
             let requirement = sources.uv_requirement()?.ok_or(Error::DeclarationDrift)?;
@@ -258,7 +272,7 @@ impl ActivationPlan {
             }
             tools.push(plan.inventory_tool().clone());
         }
-        if let Some(locked_python) = lock.tools().get("python") {
+        if let Some(locked_python) = lock.tools().get(AdapterId::Python.as_str()) {
             let requirement = sources
                 .python_requirement()?
                 .ok_or(Error::DeclarationDrift)?;
@@ -268,7 +282,7 @@ impl ActivationPlan {
                 if !requirement.matches(&locked_ver) {
                     return Err(Error::DeclarationDrift);
                 }
-                tools.push(host.inventory_tool("python", platform)?);
+                tools.push(host.inventory_tool(AdapterId::Python.as_str(), platform)?);
             } else {
                 let plan = PythonPlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
                 if !requirement.matches(&version(plan.inventory_tool())?) {
@@ -278,9 +292,9 @@ impl ActivationPlan {
             }
         }
         // A selection holds its tools in id order.
-        let host_rust = host_tools.get("rust");
-        if let Some(tool) = lock.tools().get("rust") {
-            if !lock.tools().contains_key("rustup") {
+        let host_rust = host_tools.get(AdapterId::Rust.as_str());
+        if let Some(tool) = lock.tools().get(AdapterId::Rust.as_str()) {
+            if !lock.tools().contains_key(AdapterId::Rustup.as_str()) {
                 return Err(Error::InvalidLock);
             }
             // Same semantic binding as setup: the exact channel and options
@@ -290,17 +304,17 @@ impl ActivationPlan {
                 return Err(Error::DeclarationDrift);
             }
             if let Some(host) = host_rust {
-                tools.push(host.inventory_tool("rust", platform)?);
+                tools.push(host.inventory_tool(AdapterId::Rust.as_str(), platform)?);
             } else {
                 let rust = RustPlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
                 tools.push(rust.inventory_tool().clone());
             }
         }
-        if lock.tools().contains_key("rustup") && host_rust.is_none() {
+        if lock.tools().contains_key(AdapterId::Rustup.as_str()) && host_rust.is_none() {
             let rustup = RustupPlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
             tools.push(rustup.inventory_tool().clone());
         }
-        if let Some(locked_go) = lock.tools().get("go") {
+        if let Some(locked_go) = lock.tools().get(AdapterId::Go.as_str()) {
             let go_version = GoVersion::parse(&locked_go.version).ok_or(Error::InvalidLock)?;
             // Matching provenance cannot authorize a release outside the native
             // minimum or an exact `toolchain` preference.
@@ -310,8 +324,8 @@ impl ActivationPlan {
             {
                 return Err(Error::DeclarationDrift);
             }
-            if let Some(host) = host_tools.get("go") {
-                tools.push(host.inventory_tool("go", platform)?);
+            if let Some(host) = host_tools.get(AdapterId::Go.as_str()) {
+                tools.push(host.inventory_tool(AdapterId::Go.as_str(), platform)?);
             } else {
                 let go = GoPlan::from_lock(lock, platform).map_err(|_| Error::InvalidLock)?;
                 tools.push(go.inventory_tool().clone());
@@ -331,7 +345,7 @@ impl ActivationPlan {
         let selected: BTreeSet<_> = lock
             .tools()
             .keys()
-            .filter(|id| !(host_rust.is_some() && id.as_str() == "rustup"))
+            .filter(|id| !(host_rust.is_some() && id.as_str() == AdapterId::Rustup.as_str()))
             .cloned()
             .collect();
         let snapshot = if clone_local {
@@ -373,10 +387,10 @@ fn manager_tool(
 ) -> Result<Option<Tool>, Error> {
     let node = || node.ok_or(Error::InvalidLock);
     let id = match manager.manager {
-        Manager::Npm => "npm",
-        Manager::Pnpm => "pnpm",
-        Manager::Yarn => "yarn",
-        Manager::Bun => "bun",
+        Manager::Npm => AdapterId::Npm.as_str(),
+        Manager::Pnpm => AdapterId::Pnpm.as_str(),
+        Manager::Yarn => AdapterId::Yarn.as_str(),
+        Manager::Bun => AdapterId::Bun.as_str(),
         _ => return Err(Error::UnsupportedAdapter),
     };
     if !lock.tools().contains_key(id) {

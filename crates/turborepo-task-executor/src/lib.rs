@@ -23,7 +23,6 @@
 mod command;
 mod exec;
 mod exec_config;
-mod managed;
 mod visitor;
 
 use std::{future::Future, pin::Pin};
@@ -37,8 +36,8 @@ pub use exec::{
     TaskOutcome,
 };
 pub use exec_config::ExecConfig;
-pub use managed::ManagedEnvironment;
 use turbopath::AbsoluteSystemPathBuf;
+pub use turborepo_setup_engine::ManagedEnvironment;
 pub use visitor::{Error as VisitorError, TaskRunner, Visitor, command_invokes_turbo};
 
 type TaskGraph =

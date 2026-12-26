@@ -981,7 +981,7 @@ fn npm_no_lock_provisions_bundled_or_registry_npm_that_turbo_run_activates() {
         let repeat = Installed::open(&f.owned).current().unwrap().unwrap();
         assert_eq!(repeat.bin, current.bin);
         // Plain turbo run puts the same clone-local npm first on PATH.
-        let tools = crate::commands::managed::ManagedTools::inspect(
+        let tools = crate::commands::managed::inspect(
             root,
             &root.join("turbo.json"),
             true,

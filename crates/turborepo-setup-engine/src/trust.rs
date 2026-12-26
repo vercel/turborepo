@@ -55,7 +55,7 @@ impl Record {
     }
 }
 
-pub(crate) struct TrustStore {
+pub struct TrustStore {
     store: UserStore,
     /// This repository's directory in the user store.
     directory: PathBuf,
@@ -63,24 +63,21 @@ pub(crate) struct TrustStore {
 }
 
 /// Setup-recorded tools for the interactive shell hook only.
-pub(crate) struct Recorded {
-    pub(crate) activation: Activation,
+pub struct Recorded {
+    pub activation: Activation,
     /// turbo.lock changed since setup recorded this environment, including a
     /// lock added after `turbo setup --no-lock`.
-    pub(crate) stale: bool,
+    pub stale: bool,
 }
 
 /// The fixture's tool store, else the user's. Unit tests must name a store:
 /// the user's is never theirs to read or write.
-pub(crate) fn user_store(
+pub fn user_store(
     fixture: Option<&Path>,
     root: &Path,
 ) -> Result<UserStore, turborepo_tool_install::Error> {
     match fixture {
         Some(path) => UserStore::at(path, root),
-        #[cfg(test)]
-        None => Err(turborepo_tool_install::Error::NoStore),
-        #[cfg(not(test))]
         None => UserStore::locate(root),
     }
 }
@@ -88,22 +85,19 @@ pub(crate) fn user_store(
 /// [`user_store`] for commands that only read it, such as `turbo run` and
 /// `turbo exec`: `None` until setup creates the store, which nothing here
 /// does.
-pub(crate) fn existing_user_store(
+pub fn existing_user_store(
     fixture: Option<&Path>,
     root: &Path,
 ) -> Result<Option<UserStore>, turborepo_tool_install::Error> {
     match fixture {
         Some(path) => UserStore::existing(path, root),
-        #[cfg(test)]
-        None => Err(turborepo_tool_install::Error::NoStore),
-        #[cfg(not(test))]
         None => UserStore::existing(&UserStore::default_root()?, root),
     }
 }
 
 /// Whether `root` has a `turbo setup --no-lock` record in the tool store
 /// (`store`, else the user's): a routing hint, never authorization.
-pub(crate) fn records_clone_local(root: &Path, store: Option<&Path>) -> io::Result<bool> {
+pub fn records_clone_local(root: &Path, store: Option<&Path>) -> io::Result<bool> {
     let root = root.canonicalize()?;
     let Some(store) = existing_user_store(store, &root).map_err(io::Error::other)? else {
         return Ok(false);
@@ -251,7 +245,7 @@ fn private_directory(path: &Path) -> io::Result<()> {
 
 /// Every environment a repository record still binds, or `None` when a record
 /// cannot be judged and removal must not run on a partial view.
-pub(crate) fn live(store: &UserStore) -> Option<Live> {
+pub fn live(store: &UserStore) -> Option<Live> {
     let entries = match fs::read_dir(store.repos()) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Live::of([])),
@@ -284,7 +278,7 @@ pub(crate) fn live(store: &UserStore) -> Option<Live> {
 impl TrustStore {
     // `UserStore` located the store outside the repository. No writes until
     // publication. Missing user state simply prohibits reuse.
-    pub(crate) fn new(store: &UserStore, root: &Path) -> io::Result<Self> {
+    pub fn new(store: &UserStore, root: &Path) -> io::Result<Self> {
         let root = root.canonicalize()?;
         Ok(Self {
             directory: store.repo(&root),
@@ -293,16 +287,16 @@ impl TrustStore {
         })
     }
 
-    pub(crate) fn path(&self) -> PathBuf {
+    pub fn path(&self) -> PathBuf {
         self.directory.join("record.json")
     }
 
-    pub(crate) fn store(&self) -> &UserStore {
+    pub fn store(&self) -> &UserStore {
         &self.store
     }
 
     /// The repository's private `CARGO_HOME`.
-    pub(super) fn cargo_home(&self) -> PathBuf {
+    pub fn cargo_home(&self) -> PathBuf {
         self.store.cargo_home(&self.root)
     }
 
@@ -378,7 +372,7 @@ impl TrustStore {
         }))
     }
 
-    pub(super) fn preflight(&self) -> io::Result<()> {
+    pub fn preflight(&self) -> io::Result<()> {
         self.load().map(|_| ())
     }
 
@@ -393,7 +387,7 @@ impl TrustStore {
 
     /// The clone-local selection `turbo setup --no-lock` recorded, if this
     /// repository has one.
-    pub(crate) fn clone_local_selection(&self) -> io::Result<Option<Vec<u8>>> {
+    pub fn clone_local_selection(&self) -> io::Result<Option<Vec<u8>>> {
         Ok(self
             .load()?
             .and_then(|record| record.selection)
@@ -402,13 +396,13 @@ impl TrustStore {
 
     /// The environment this repository's record names, whatever turbo.lock
     /// says now.
-    pub(super) fn recorded_env(&self) -> io::Result<Option<EnvKey>> {
+    pub fn recorded_env(&self) -> io::Result<Option<EnvKey>> {
         Ok(self.load()?.map(|record| record.env))
     }
 
     /// An empty host map is a recorded all-managed installation, not a reason
     /// for readiness checks to select new tools from PATH.
-    pub(super) fn current_host_tools(&self) -> io::Result<Option<HostTools>> {
+    pub fn current_host_tools(&self) -> io::Result<Option<HostTools>> {
         let Some(record) = self.load()? else {
             return Ok(None);
         };
@@ -423,7 +417,7 @@ impl TrustStore {
 
     /// Validated host-provided tools recorded for this repository, or empty
     /// when none were recorded or no valid record exists.
-    pub(super) fn recorded_host_tools(&self) -> io::Result<HostTools> {
+    pub fn recorded_host_tools(&self) -> io::Result<HostTools> {
         let Some(record) = self.load()? else {
             return Ok(HostTools::empty());
         };
@@ -436,7 +430,7 @@ impl TrustStore {
     /// Each tool's version in the environment this clone last set up, by id,
     /// so a report can say what a run changed. Only a report reads this, so an
     /// unreadable record or a missing environment answers `None`.
-    pub(super) fn recorded_versions(&self) -> Option<BTreeMap<String, String>> {
+    pub fn recorded_versions(&self) -> Option<BTreeMap<String, String>> {
         let record = self.load().ok()??;
         if !self.same_directory(&record).ok()? {
             return None;
@@ -455,7 +449,7 @@ impl TrustStore {
     /// activation; it is reported so the hook can keep the last-installed
     /// tools active with a notice. MUST NOT authorize run or exec, which stay
     /// strict. Reads the record and the environment's seal, never a tree.
-    pub(crate) fn recorded(&self) -> io::Result<Option<Recorded>> {
+    pub fn recorded(&self) -> io::Result<Option<Recorded>> {
         let Some(record) = self.load()? else {
             return Ok(None);
         };
@@ -478,8 +472,8 @@ impl TrustStore {
     /// only a `--no-lock` record for the planned clone-local selection. The
     /// record must name this directory and exactly the plan's environment.
     /// Never writes and never reads a tree.
-    #[cfg(test)]
-    pub(super) fn authorize(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn authorize(
         &self,
         plan: &turborepo_setup::activation::ActivationPlan,
     ) -> Result<Option<Activation>, super::authorization::Error> {
@@ -488,23 +482,22 @@ impl TrustStore {
 
     /// [`TrustStore::authorize`] requiring the recorded `host_tools` map to
     /// match the validated `host_tools` used to plan `plan`.
-    pub(super) fn authorize_with_host(
+    pub fn authorize_with_host(
         &self,
         plan: &turborepo_setup::activation::ActivationPlan,
         host_tools: &HostTools,
     ) -> Result<Option<Activation>, super::authorization::Error> {
-        let Some(record) =
-            self.load().map_err(
-                |source| crate::commands::setup::authorization::Error::State {
-                    operation: "authorize_with_host",
-                    source,
-                },
-            )?
+        let Some(record) = self
+            .load()
+            .map_err(|source| crate::authorization::Error::State {
+                operation: "authorize_with_host",
+                source,
+            })?
         else {
             return Ok(None);
         };
         let lock = read(&self.root.join("turbo.lock"), false).map_err(|source| {
-            crate::commands::setup::authorization::Error::State {
+            crate::authorization::Error::State {
                 operation: "authorize_with_host",
                 source,
             }
@@ -513,7 +506,7 @@ impl TrustStore {
             || &record.env != plan.selection().key()
             || record.host_tools != *host_tools.as_map()
             || !self.same_directory(&record).map_err(|source| {
-                crate::commands::setup::authorization::Error::State {
+                crate::authorization::Error::State {
                     operation: "authorize_with_host",
                     source,
                 }
@@ -524,19 +517,17 @@ impl TrustStore {
         let activation = self.store.activate(&self.root, &record.env)?;
         // Nothing changed underneath the check.
         if read(&self.root.join("turbo.lock"), false).map_err(|source| {
-            crate::commands::setup::authorization::Error::State {
+            crate::authorization::Error::State {
                 operation: "authorize_with_host",
                 source,
             }
         })? != lock
             || self
                 .load()
-                .map_err(
-                    |source| crate::commands::setup::authorization::Error::State {
-                        operation: "authorize_with_host",
-                        source,
-                    },
-                )?
+                .map_err(|source| crate::authorization::Error::State {
+                    operation: "authorize_with_host",
+                    source,
+                })?
                 .as_ref()
                 != Some(&record)
         {
@@ -549,13 +540,13 @@ impl TrustStore {
     /// source and writer guards. `selection` is a `--no-lock` clone's
     /// selection; with neither it nor turbo.lock, no record remains.
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn publish(&self, env: &EnvKey, selection: Option<&[u8]>) -> io::Result<()> {
+    pub fn publish(&self, env: &EnvKey, selection: Option<&[u8]>) -> io::Result<()> {
         self.publish_with_host(env, selection, &HostTools::empty())
     }
 
     /// [`TrustStore::publish`] recording validated host-provided tools
     /// alongside the environment key.
-    pub(crate) fn publish_with_host(
+    pub fn publish_with_host(
         &self,
         env: &EnvKey,
         selection: Option<&[u8]>,

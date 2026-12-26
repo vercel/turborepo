@@ -702,7 +702,8 @@ impl Environment {
         sources: &Snapshot,
         store: &turborepo_tool_install::UserStore,
     ) -> Result<Self, Error> {
-        let context = crate::commands::managed::context().map_err(Error::Host)?;
+        let context =
+            crate::commands::managed::context().map_err(|error| Error::Host(error.to_string()))?;
         let trust = super::trust::TrustStore::new(store, root).map_err(|source| {
             crate::commands::setup::dependencies::Error::Io {
                 operation: "recorded",

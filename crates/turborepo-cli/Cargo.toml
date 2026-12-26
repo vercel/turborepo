@@ -29,7 +29,10 @@ rustls-tls = [
 ]
 heap-dhat = ["dep:dhat", "turborepo-testkit/heap-dhat"]
 # Cross-crate fixtures only. Consumers must enable this via dev-dependencies.
-test-support = ["turborepo-setup/test-support"]
+test-support = [
+  "turborepo-setup/test-support",
+  "turborepo-setup-engine/test-support",
+]
 pprof = ["turborepo-tracing/pprof", "turborepo-testkit/pprof"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dev-dependencies]
@@ -52,6 +55,7 @@ turborepo-download = { workspace = true, features = ["test-support"] }
 turborepo-http = { workspace = true, features = ["test-support"] }
 turborepo-run-context = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }
+turborepo-setup-engine = { workspace = true, features = ["test-support"] }
 turborepo-setup-catalog = { workspace = true, features = ["test-support"] }
 turborepo-testkit = { workspace = true }
 turborepo-tool-install = { path = "../turborepo-tool-install", features = [
@@ -128,6 +132,7 @@ turborepo-run = { workspace = true, default-features = false }
 turborepo-secret = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup" }
 turborepo-setup-catalog = { workspace = true }
+turborepo-setup-engine = { workspace = true }
 turborepo-shim = { workspace = true }
 turborepo-signals = { workspace = true }
 turborepo-style = { workspace = true }

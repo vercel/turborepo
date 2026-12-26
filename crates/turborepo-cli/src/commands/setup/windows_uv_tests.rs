@@ -117,10 +117,10 @@ impl Repo {
     }
     /// What `turbo run` and `turbo exec` apply: PATH plus runtime variables.
     fn activation(&self) -> (turborepo_run::EnvironmentVariableMap, PathBuf) {
-        use crate::commands::managed::{ManagedTools, context};
+        use crate::commands::managed::{ManagedTools, context, inspect};
         let root = self.owned.root();
         let config = root.join("turbo.json");
-        let tools = ManagedTools::inspect(root, &config, true, Some(self.owned.home()), context)
+        let tools = inspect(root, &config, true, Some(self.owned.home()), context)
             .unwrap()
             .unwrap();
         let env = tools.revalidate().unwrap();

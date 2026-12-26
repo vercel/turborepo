@@ -14,6 +14,7 @@ use turborepo_tool_install::{
 };
 
 use crate::{
+    AdapterId,
     go_discovery::GoVersion,
     go_resolution::{self, ARTIFACT_ORIGIN, GoTransport},
     lock::{self, Installation, Lock, Platform},
@@ -67,14 +68,17 @@ impl GoPlan {
     /// without modifying the lock or inferring executables.
     pub fn from_lock(lock: &Lock, platform: Platform) -> Result<Self, Error> {
         let (_, spelling) = crate::node::lock_target(platform).ok_or(Error::UnsupportedTarget)?;
-        let go = lock.tools().get("go").ok_or(Error::InvalidLock)?;
+        let go = lock
+            .tools()
+            .get(AdapterId::Go.as_str())
+            .ok_or(Error::InvalidLock)?;
         let version = GoVersion::parse(&go.version)
             .filter(|v| v.is_toolchain() && v.to_string() == go.version)
             .ok_or(Error::InvalidLock)?;
         let Installation::Managed { artifacts } = &go.installation else {
             return Err(Error::InvalidLock);
         };
-        if go.adapter != "go" || !go.options.is_empty() {
+        if go.adapter != AdapterId::Go.as_str() || !go.options.is_empty() {
             return Err(Error::InvalidLock);
         }
         let parts = artifacts.get(&platform).ok_or(Error::MissingTarget)?;
@@ -99,7 +103,10 @@ impl GoPlan {
         // with another release's standard library and tools.
         let vars = BTreeMap::from([
             (ManagedVar::Gotoolchain, VarValue::Word("local".into())),
-            (ManagedVar::Goroot, VarValue::Tree(TreeRef::new("go", ""))),
+            (
+                ManagedVar::Goroot,
+                VarValue::Tree(TreeRef::new(AdapterId::Go.as_str(), "")),
+            ),
         ]);
         // Unix launchers set them for every invocation. A Windows `go.exe` is
         // a hard link that relies on activation, which also gives it `GOROOT`
@@ -109,7 +116,8 @@ impl GoPlan {
         } else {
             (artifact.executables.iter())
                 .map(|(name, path)| {
-                    let program = LaunchProgram::Tree(TreeRef::new("go", path.clone()));
+                    let program =
+                        LaunchProgram::Tree(TreeRef::new(AdapterId::Go.as_str(), path.clone()));
                     let launch = Launch {
                         program,
                         args: Vec::new(),
@@ -121,7 +129,7 @@ impl GoPlan {
         };
         Ok(Self {
             tool: Tool {
-                id: "go".into(),
+                id: AdapterId::Go.as_str().into(),
                 version: go.version.clone(),
                 platform: spelling.into(),
                 artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),

@@ -8127,6 +8127,7 @@ dependencies = [
  "turborepo-secret",
  "turborepo-setup",
  "turborepo-setup-catalog",
+ "turborepo-setup-engine",
  "turborepo-shim",
  "turborepo-signals",
  "turborepo-stdio",
@@ -8897,6 +8898,7 @@ dependencies = [
  "turborepo-scope",
  "turborepo-secret",
  "turborepo-setup",
+ "turborepo-setup-engine",
  "turborepo-signals",
  "turborepo-spanned",
  "turborepo-stdio",
@@ -9130,6 +9132,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "turborepo-setup-engine"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.8",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.18",
+ "turbopath",
+ "turborepo-env",
+ "turborepo-platform",
+ "turborepo-repository",
+ "turborepo-setup",
+ "turborepo-tool-install",
+ "turborepo-turbo-json",
+]
+
+[[package]]
 name = "turborepo-shim"
 version = "0.1.0"
 dependencies = [
@@ -9268,6 +9291,7 @@ dependencies = [
  "turborepo-run-context",
  "turborepo-run-summary",
  "turborepo-scm",
+ "turborepo-setup-engine",
  "turborepo-spanned",
  "turborepo-style",
  "turborepo-task-graph",

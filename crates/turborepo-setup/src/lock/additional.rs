@@ -25,9 +25,10 @@ use turborepo_turbo_json::{
 };
 
 use super::{Artifact, Declaration, Format, Installation, Lock, Platform, Tool};
+use crate::AdapterId;
 
 /// Lock adapter for verified artifacts declared in `setup.additionalTools`.
-pub const ADAPTER: &str = "artifact";
+pub const ADAPTER: &str = AdapterId::Artifact.as_str();
 /// Each platform installs exactly one artifact part.
 pub const PART: &str = "artifact";
 /// The option that records which registry entry gave a tool's downloads, as

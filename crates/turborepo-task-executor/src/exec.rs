@@ -23,6 +23,7 @@ use turborepo_log::{RunErrorScope, RunEvent, RunEventSender, TrackedErrors};
 use turborepo_process::{ChildExit, ChildStdin, Command, ProcessManager};
 use turborepo_run_cache::TaskCache;
 use turborepo_run_summary::{TaskExecutionSummary, TaskTracker};
+use turborepo_setup_engine::ManagedError;
 use turborepo_task_graph::{TaskError, TaskWarning};
 use turborepo_task_id::TaskId;
 use turborepo_types::{ContinueMode, StopExecution};
@@ -182,7 +183,7 @@ pub enum SuccessOutcome {
 #[derive(Debug, thiserror::Error)]
 pub enum InternalError {
     #[error("managed setup validation failed: {0}")]
-    ManagedTools(String),
+    ManagedTools(ManagedError),
     #[error(transparent)]
     Io(turbopath::IoError),
     #[error("unable to determine why task exited")]
@@ -740,12 +741,12 @@ mod tests {
 
     struct FileGeneration(std::path::PathBuf);
     impl crate::ManagedEnvironment for FileGeneration {
-        fn revalidate(&self) -> Result<EnvironmentVariableMap, String> {
+        fn revalidate(&self) -> Result<EnvironmentVariableMap, ManagedError> {
             match std::fs::read(&self.0) {
                 Ok(bytes) if bytes == b"selected generation" => {
                     Ok(EnvironmentVariableMap::default())
                 }
-                _ => Err("setup generation changed; run turbo setup".into()),
+                _ => Err(ManagedError::GenerationChanged),
             }
         }
         fn cache_identity(&self) -> &str {

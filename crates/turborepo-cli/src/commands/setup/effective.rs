@@ -2,25 +2,8 @@
 //! inferred default. Reported before any download or installation.
 
 use turborepo_repository::toolchain::ToolchainId;
-use turborepo_setup::lock::Ecosystems;
-use turborepo_turbo_json::{DependencyPolicy, FutureFlags, SetupPolicy, ToolPolicy};
-
-/// The non-JavaScript ecosystems whose declarations setup captures: the
-/// workspace flag is on and the root policy manages the toolchain's tools (a
-/// skip policy ignores its declarations). Managed run must capture exactly the
-/// same way, or its Rust, Python and Go selections would read as drift.
-pub(crate) fn ecosystems(flags: &FutureFlags, policy: &SetupPolicy) -> Ecosystems {
-    let managed = |enabled: bool, id: ToolchainId| {
-        flags.experimental_setup
-            && enabled
-            && policy.toolchain(&id).tools.unwrap_or(ToolPolicy::Managed) == ToolPolicy::Managed
-    };
-    Ecosystems {
-        rust: managed(flags.experimental_cargo_workspaces, ToolchainId::RUST),
-        python: managed(flags.experimental_python_workspaces, ToolchainId::PYTHON),
-        go: managed(flags.experimental_go_workspaces, ToolchainId::GO),
-    }
-}
+pub(crate) use turborepo_setup_engine::managed::ecosystems;
+use turborepo_turbo_json::{DependencyPolicy, SetupPolicy, ToolPolicy};
 
 pub(super) const TOOLS_ONLY: &str = "--tools-only";
 
@@ -155,6 +138,7 @@ impl Plan {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_setup::lock::Ecosystems;
     use turborepo_turbo_json::{FutureFlags, RawRootTurboJson, RawTurboJson};
 
     use super::*;
