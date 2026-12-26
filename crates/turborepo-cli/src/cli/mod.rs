@@ -867,24 +867,22 @@ async fn dispatch_command(
             force,
             manual,
         } => {
-            let event = CommandEventBuilder::new("login").with_parent(root_telemetry);
-            event.track_call();
-            if cli_args.test_run {
-                turborepo_stdio::stdoutln!("Login test run successful");
-                return Ok(0);
-            }
-
-            let sso_team = sso_team.clone();
-            let force = *force;
-            let manual = *manual;
-
-            let base = config_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            event.track_ui_mode(base.ui_mode());
-            let event_child = event.child();
-
-            login::login(&base, event_child, sso_team.as_deref(), force, manual).await?;
-
-            Ok(0)
+            dispatch(
+                login::Login {
+                    sso_team: sso_team.clone(),
+                    force: *force,
+                    manual: *manual,
+                },
+                root_telemetry,
+                || {
+                    if cli_args.test_run {
+                        return Ok(login::LoginContext::TestRun);
+                    }
+                    config_ctx(cli_args, repo_root, version, color_config, env, resolved)
+                        .map(|base| login::LoginContext::Config(Box::new(base)))
+                },
+            )
+            .await
         }
         Command::Unlink => {
             let event = CommandEventBuilder::new("unlink").with_parent(root_telemetry);
