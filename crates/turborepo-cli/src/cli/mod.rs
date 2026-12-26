@@ -25,7 +25,7 @@ use crate::{
     commands::{
         ConfigCtx, RepoCtx, RunCtx, bin, boundaries, config, daemon, devtools, docs, exec,
         generate, get_mfe_port, hook, info, link, login, logout, ls, managed, prune, query, run,
-        setup, telemetry, trace, unlink,
+        scan, setup, telemetry, trace, unlink,
     },
     env::Env,
     get_version,
@@ -800,12 +800,7 @@ async fn dispatch_command(
             )
             .await
         }
-        Command::Scan => {
-            let event = CommandEventBuilder::new("scan").with_parent(root_telemetry);
-            event.track_call();
-            warn!("`turbo scan` is deprecated and will be removed in a future major version.");
-            Ok(1)
-        }
+        Command::Scan => dispatch(scan::Scan, root_telemetry, || Ok(())).await,
         Command::Config => {
             CommandEventBuilder::new("config")
                 .with_parent(root_telemetry)

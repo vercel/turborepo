@@ -33,6 +33,7 @@ mod command_link_test;
 mod command_logout_test;
 mod command_ls_test;
 mod command_query_test;
+mod command_scan_test;
 mod command_telemetry_test;
 mod command_test;
 mod completion;

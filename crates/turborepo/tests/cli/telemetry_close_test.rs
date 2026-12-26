@@ -859,3 +859,35 @@ fn telemetry_closes_when_telemetry_context_fails() {
         run.stdout
     );
 }
+
+#[test]
+fn telemetry_closes_after_scan_returns_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_with_telemetry(dir.path(), &["--skip-infer", "scan"], &[]);
+
+    assert_eq!(run.status, Some(1), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains("`turbo scan` is deprecated and will be removed in a future major version."),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "started"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        root_event_count(&run, "execution", "ended"),
+        1,
+        "{}",
+        run.stdout
+    );
+    assert!(has_command_call(&run, "scan"), "{}", run.stdout);
+    assert!(
+        !has_command_ui_mode(&run, "scan", "stream"),
+        "scan does not track a ui mode: {}",
+        run.stdout
+    );
+}
