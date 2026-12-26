@@ -526,7 +526,7 @@ impl WatchClient {
             None => turborepo_repository::toolchain::ProbeEnv::default(),
         };
         let graph_features =
-            turborepo_repository::repository_loader::RepositoryLoader::new(&base.opts.future_flags)
+            turborepo_ecosystems::repository_loader::RepositoryLoader::new(&base.opts.future_flags)
                 .with_probe_env(probe_env);
         let package_changes_watcher = PackageChangesWatcher::new(
             base.repo_root.clone(),

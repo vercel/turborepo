@@ -5,11 +5,9 @@ use tokio::{
     task::JoinHandle,
 };
 use turborepo_config::{CONFIG_FILE, resolve_turbo_config_path};
+use turborepo_ecosystems::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_filewatch::WatchScope;
-use turborepo_repository::{
-    package_graph::{PackageGraph, RepositoryDiscoverySnapshot},
-    repository_loader::{LoadOptions, RepositoryLoader},
-};
+use turborepo_repository::package_graph::{PackageGraph, RepositoryDiscoverySnapshot};
 use turborepo_turbo_json::RootConfig;
 
 use crate::{

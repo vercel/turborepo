@@ -1015,11 +1015,11 @@ mod tests {
         }
 
         fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+            use turborepo_cargo::{
+                CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
+                native_tasks_for_package,
+            };
             use turborepo_repository::{
-                cargo::{
-                    CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
-                    native_tasks_for_package,
-                },
                 relationships::{DependencyKind, Relationship},
                 toolchain::{DiscoveredPackage, DiscoveredPackages, WorkspaceRoot},
             };

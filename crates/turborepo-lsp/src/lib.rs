@@ -34,9 +34,9 @@ use turbopath::AbsoluteSystemPathBuf;
 use turborepo_daemon::{
     DaemonClient, DaemonConnector, DaemonConnectorError, DaemonError, Paths as DaemonPaths,
 };
+use turborepo_ecosystems::inference::RepoState;
 use turborepo_repository::{
     discovery,
-    inference::RepoState,
     package_graph::{self, PackageName, RepositoryDiscoverySnapshot},
 };
 #[cfg(test)]

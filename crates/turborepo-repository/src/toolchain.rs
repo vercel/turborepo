@@ -85,7 +85,7 @@ impl ToolchainId {
     pub const JAVASCRIPT: ToolchainId = ToolchainId(Cow::Borrowed("javascript"));
 
     /// The Rust toolchain: crates discovered from a Cargo workspace (see
-    /// [`crate::cargo`]). Named for the language — the public axis users
+    /// `turborepo-cargo`). Named for the language — the public axis users
     /// think in — while the implementation is Cargo-specific.
     /// Experimental, gated behind `futureFlags.experimentalCargoWorkspaces`.
     pub const RUST: ToolchainId = ToolchainId(Cow::Borrowed("rust"));
@@ -308,12 +308,12 @@ pub struct DiscoveredPackage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DiscoveredScopeKind {
+pub enum DiscoveredScopeKind {
     Package,
     Aggregate,
 }
 
-pub(crate) struct DiscoveredPackageParts {
+pub struct DiscoveredPackageParts {
     pub name: Option<String>,
     pub name_source: Option<Spanned<()>>,
     pub scope_kind: DiscoveredScopeKind,
@@ -497,11 +497,11 @@ impl DiscoveredPackage {
         &self.manifest_path
     }
 
-    pub(crate) fn scope_kind(&self) -> DiscoveredScopeKind {
+    pub fn scope_kind(&self) -> DiscoveredScopeKind {
         self.scope_kind
     }
 
-    pub(crate) fn into_parts(self) -> DiscoveredPackageParts {
+    pub fn into_parts(self) -> DiscoveredPackageParts {
         let Self {
             name,
             name_source,
@@ -583,7 +583,7 @@ impl DiscoveredPackageScope {
 
     /// Converts this scope into an execution-only aggregate, matching a
     /// [`DiscoveredPackage::aggregate`] observation from full discovery.
-    pub(crate) fn into_aggregate(mut self) -> Self {
+    pub fn into_aggregate(mut self) -> Self {
         self.scope_kind = DiscoveredScopeKind::Aggregate;
         self
     }
@@ -599,7 +599,7 @@ impl DiscoveredPackageScope {
         &self.manifest_path
     }
 
-    pub(crate) fn scope_kind(&self) -> DiscoveredScopeKind {
+    pub fn scope_kind(&self) -> DiscoveredScopeKind {
         self.scope_kind
     }
 
@@ -945,7 +945,7 @@ pub struct DerivedTaskIO {
 /// package managers inside the directory are excluded. Otherwise a
 /// dependency's task logs or `node_modules` would change its dependents'
 /// hashes.
-pub(crate) fn directory_source_globs(directory: &str) -> [String; 4] {
+pub fn directory_source_globs(directory: &str) -> [String; 4] {
     [
         format!("{directory}/**"),
         format!("!{directory}/.git/**"),

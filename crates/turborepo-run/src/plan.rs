@@ -11,9 +11,9 @@ use std::{
 };
 
 use turbopath::AbsoluteSystemPath;
+use turborepo_ecosystems::{EcosystemDescriptor, ecosystem_descriptors};
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_repository::{
-    bootstrap::{EcosystemDescriptor, Registry, ecosystem_descriptors},
     change_mapper::PackageInclusionReason,
     package_graph::{LazyPlan, PackageGraph, PackageName, TaskEntrypointPreference},
     repo_files::RepoFiles,
@@ -900,7 +900,7 @@ fn disabled_ecosystem_error(
     future_flags: &FutureFlags,
     name: &str,
 ) -> Option<SelectionError> {
-    let enabled = Registry::from_flags(future_flags);
+    let enabled = turborepo_ecosystems::registry_from_flags(future_flags);
     ecosystem_descriptors()
         .iter()
         .find(|descriptor| {

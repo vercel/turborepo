@@ -692,8 +692,7 @@ mod tests {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
     use turborepo_microfrontends::TurborepoMfeConfig as MfeConfig;
     use turborepo_repository::{
-        bootstrap::Registry, package_json::PackageJson, package_manager::JsPackageManager,
-        toolchain::ToolchainId,
+        package_json::PackageJson, package_manager::JsPackageManager, toolchain::ToolchainId,
     };
     use turborepo_spanned::Spanned;
     use turborepo_task_id::TaskName;
@@ -892,7 +891,7 @@ mod tests {
             .unwrap();
 
         PackageGraph::builder_optional(repo_root, None)
-            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
+            .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build()
             .await
             .unwrap()

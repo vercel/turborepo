@@ -22,6 +22,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-config = { path = "../turborepo-config" }
+turborepo-ecosystems = { workspace = true }
 turborepo-lockfiles = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-scm = { workspace = true }
@@ -39,5 +40,6 @@ libc = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
+turborepo-cargo = { workspace = true }
 turborepo-repository = { workspace = true, features = ["test-support"] }
 turborepo-spanned = { workspace = true }

@@ -21,7 +21,7 @@ use std::{
     process::{Child, Command},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -345,28 +345,25 @@ impl Watch {
 
     /// Waits until the output has every expected line while watch runs on.
     fn running_until(&mut self, expected: &[&str]) {
-        let deadline = Instant::now() + WATCH_TIMEOUT;
-        while !expected.iter().all(|line| self.output().contains(line)) {
-            assert!(
-                self.child.try_wait().unwrap().is_none(),
-                "{}",
-                self.output()
-            );
-            assert!(Instant::now() < deadline, "no task ran: {}", self.output());
-            thread::sleep(Duration::from_millis(100));
-        }
+        let ran = common::wait_until(WATCH_TIMEOUT, Duration::from_millis(100), || {
+            let output = self.output();
+            if expected.iter().all(|line| output.contains(line)) {
+                return Some(());
+            }
+            assert!(self.child.try_wait().unwrap().is_none(), "{output}");
+            None
+        });
+        assert!(ran.is_some(), "no task ran: {}", self.output());
     }
 
     /// The exit code, if watch stops on its own within `timeout`.
     fn exits_within(&mut self, timeout: Duration) -> Option<i32> {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                return Some(status.code().unwrap_or(-1));
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        None
+        common::wait_until(timeout, Duration::from_millis(100), || {
+            self.child
+                .try_wait()
+                .unwrap()
+                .map(|status| status.code().unwrap_or(-1))
+        })
     }
 }
 

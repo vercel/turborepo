@@ -8,14 +8,6 @@ use std::{fs, path::Path};
 
 use crate::common::setup;
 
-fn uv_available() -> bool {
-    let available = which::which("uv").is_ok();
-    if !available {
-        eprintln!("skipping: uv is not on PATH");
-    }
-    available
-}
-
 fn setup_uv_monorepo(dir: &Path) {
     setup::setup_integration_test(dir, "uv_monorepo", "npm@10.5.0", false).unwrap();
 }
@@ -253,7 +245,7 @@ fn test_uv_build_dependencies_and_hash_with_task_filtering() {
 }
 
 fn assert_uv_build_dependencies_and_hash_do_not_depend_on_entrypoint(filter_using_tasks: bool) {
-    if !uv_available() {
+    if !crate::common::require_tool("uv") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -701,7 +693,7 @@ fn test_uv_fallback_rejection_reports_why_it_fell_back() {
 
 #[test]
 fn test_uv_lock_change_only_affects_dependency_closure() {
-    if !uv_available() {
+    if !crate::common::require_tool("uv") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -797,7 +789,7 @@ fn test_uv_lock_change_only_affects_dependency_closure() {
 
 #[test]
 fn test_uv_build_caches_bundled_backend() {
-    if !uv_available() {
+    if !crate::common::require_tool("uv") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -847,7 +839,7 @@ fn test_uv_build_caches_bundled_backend() {
 
 #[test]
 fn test_uv_quality_tasks_are_cacheable_with_toolchain_identity() {
-    if !uv_available() {
+    if !crate::common::require_tool("uv") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -882,7 +874,7 @@ fn test_uv_quality_tasks_are_cacheable_with_toolchain_identity() {
 
 #[test]
 fn test_uv_python_selector_is_projected_without_raw_value_hashing() {
-    if !uv_available() {
+    if !crate::common::require_tool("uv") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -939,7 +931,7 @@ fn test_uv_python_selector_is_projected_without_raw_value_hashing() {
 
 #[test]
 fn test_uv_virtual_environment_cannot_be_cached_as_output() {
-    if !uv_available() {
+    if !crate::common::require_tool("uv") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1011,7 +1003,7 @@ fn test_uv_prune() {
     );
     assert!(manifest.contains(r#"name = "acme""#));
 
-    if uv_available() {
+    if crate::common::require_tool("uv") {
         let check = std::process::Command::new("uv")
             .args(["lock", "--check"])
             .env("UV_NO_CONFIG", "1")
@@ -1053,7 +1045,7 @@ fn test_uv_prune_mixed_repo() {
 
 #[test]
 fn test_uv_run_overrides_execute_concurrently() {
-    if !uv_available() {
+    if !crate::common::require_tool("uv") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();

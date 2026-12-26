@@ -13,9 +13,9 @@ use tracing::debug;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_build_info::TurboState;
 use turborepo_dirs::ConfigDirs;
+use turborepo_ecosystems::inference::{RepoMode, RepoState};
 use turborepo_repository::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
-    inference::{RepoMode, RepoState},
     package_manager::JsPackageManager,
     repo_files::RepoFiles,
 };
@@ -54,7 +54,7 @@ pub enum Error {
 
     /// Error from repository inference
     #[error(transparent)]
-    Inference(#[from] turborepo_repository::inference::Error),
+    Inference(#[from] turborepo_ecosystems::inference::Error),
 
     /// Failed to execute local turbo process
     #[error("Failed to execute local `turbo` process.")]
@@ -234,7 +234,7 @@ pub fn plan<E>(
             debug!("Repository Root: {}", repo_state.root);
             plan_correct_turbo(config_dirs, repo_state, args, ui, &managed_run_requirement)
         }
-        Err(err @ turborepo_repository::inference::Error::NotFound(_)) => {
+        Err(err @ turborepo_ecosystems::inference::Error::NotFound(_)) => {
             // A missing repository can still run global turbo. Malformed repository
             // configuration must retain its inference error instead of falling back.
             debug!("Repository inference failed: {}", err);
@@ -622,7 +622,8 @@ fn is_turbo_binary_path_set() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use turborepo_repository::{inference::JavaScriptRoot, package_manager::LockfileFormat};
+    use turborepo_ecosystems::inference::JavaScriptRoot;
+    use turborepo_repository::package_manager::LockfileFormat;
 
     use super::*;
 
@@ -1001,7 +1002,7 @@ mod tests {
             Err(PlanError::Shim(Error::Inference(err))) => {
                 assert!(!matches!(
                     err,
-                    turborepo_repository::inference::Error::NotFound(_)
+                    turborepo_ecosystems::inference::Error::NotFound(_)
                 ));
             }
             _ => panic!("malformed inference must preserve its error"),

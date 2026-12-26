@@ -4,8 +4,7 @@ use std::{
     io::Read,
     path::Path,
     process::{Child, Command, Output, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crate::common::{self, combined_output, setup};
@@ -57,24 +56,24 @@ fn read_child_output(child: &mut Child) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn wait_with_timeout(mut child: Child, timeout: Duration) -> Output {
-    let start = Instant::now();
-    let status = loop {
+    let status = crate::common::wait_until(timeout, Duration::from_millis(100), || {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if start.elapsed() > timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let (stdout, stderr) = read_child_output(&mut child);
-                    panic!(
-                        "turbo timed out after {timeout:?}\nstdout:\n{}\nstderr:\n{}",
-                        String::from_utf8_lossy(&stdout),
-                        String::from_utf8_lossy(&stderr),
-                    );
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
+            Ok(Some(status)) => Some(status),
+            Ok(None) => None,
             Err(err) => panic!("failed waiting for turbo: {err}"),
+        }
+    });
+    let status = match status {
+        Some(status) => status,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let (stdout, stderr) = read_child_output(&mut child);
+            panic!(
+                "turbo timed out after {timeout:?}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&stdout),
+                String::from_utf8_lossy(&stderr),
+            );
         }
     };
 

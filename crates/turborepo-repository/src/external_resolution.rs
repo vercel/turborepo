@@ -980,7 +980,7 @@ pub enum ExternalResolutionError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ExternalResolutionChanges {
+pub enum ExternalResolutionChanges {
     All,
     Packages(Vec<PackageResolutionChange>),
 }
@@ -1000,7 +1000,7 @@ pub struct PackageResolutionChange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum ExternalResolutionComparisonError {
+pub enum ExternalResolutionComparisonError {
     #[error("external resolution unavailable")]
     Unavailable,
     #[error("previous external resolution is missing package {0}")]
@@ -1009,7 +1009,7 @@ pub(crate) enum ExternalResolutionComparisonError {
 
 /// Compares two complete, normalized resolution domains without knowing which
 /// ecosystem produced them.
-pub(crate) fn compare_resolution_data(
+pub fn compare_resolution_data(
     current: &ExternalResolutionData,
     previous: &ExternalResolutionData,
     invalidate_all: bool,
@@ -1132,6 +1132,9 @@ fn sorted_identity_difference(
 #[cfg(test)]
 mod tests {
     use std::{hint::black_box, time::Instant};
+
+    static CARGO_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+        ExternalResolutionDomainId::from_static("cargo");
 
     use turbopath::AbsoluteSystemPathBuf;
 
@@ -1527,21 +1530,15 @@ mod tests {
             crate::package_graph::javascript::RESOLUTION_DOMAIN.as_str(),
             "javascript"
         );
-        assert_eq!(crate::cargo::RESOLUTION_DOMAIN.as_str(), "cargo");
+        assert_eq!(CARGO_RESOLUTION_DOMAIN.as_str(), "cargo");
         assert_eq!(crate::uv::RESOLUTION_DOMAIN.as_str(), "python");
         assert_eq!(crate::go::RESOLUTION_DOMAIN.as_str(), "go");
         assert_ne!(
             crate::package_graph::javascript::RESOLUTION_DOMAIN,
-            crate::cargo::RESOLUTION_DOMAIN
+            CARGO_RESOLUTION_DOMAIN
         );
-        assert_ne!(
-            crate::cargo::RESOLUTION_DOMAIN,
-            crate::uv::RESOLUTION_DOMAIN
-        );
-        assert_ne!(
-            crate::cargo::RESOLUTION_DOMAIN,
-            crate::go::RESOLUTION_DOMAIN
-        );
+        assert_ne!(CARGO_RESOLUTION_DOMAIN, crate::uv::RESOLUTION_DOMAIN);
+        assert_ne!(CARGO_RESOLUTION_DOMAIN, crate::go::RESOLUTION_DOMAIN);
         assert_ne!(crate::uv::RESOLUTION_DOMAIN, crate::go::RESOLUTION_DOMAIN);
     }
 
@@ -1572,7 +1569,7 @@ mod tests {
                 resolved(vec![PackageResolution::new("app", identities)]),
             );
             let rust = ExternalResolutionDomain::new(
-                crate::cargo::RESOLUTION_DOMAIN.clone(),
+                CARGO_RESOLUTION_DOMAIN.clone(),
                 ToolchainId::RUST,
                 AnchoredSystemPathBuf::default(),
                 vec!["crate".to_string()],
@@ -1590,7 +1587,7 @@ mod tests {
         let ordered = make(false);
         let reversed = make(true);
         assert_eq!(ordered, reversed);
-        assert_eq!(ordered.domains()[0].id(), &crate::cargo::RESOLUTION_DOMAIN);
+        assert_eq!(ordered.domains()[0].id(), &CARGO_RESOLUTION_DOMAIN);
         let javascript = ordered
             .domain(&crate::package_graph::javascript::RESOLUTION_DOMAIN)
             .unwrap();
@@ -1764,7 +1761,7 @@ mod tests {
         ));
 
         let unknown = ExternalResolutionDomain::new(
-            crate::cargo::RESOLUTION_DOMAIN.clone(),
+            CARGO_RESOLUTION_DOMAIN.clone(),
             ToolchainId::RUST,
             AnchoredSystemPathBuf::default(),
             vec!["missing".to_string()],
@@ -1846,7 +1843,7 @@ mod tests {
             &repository,
             vec![
                 ExternalResolutionDomain::new(
-                    crate::cargo::RESOLUTION_DOMAIN.clone(),
+                    CARGO_RESOLUTION_DOMAIN.clone(),
                     ToolchainId::RUST,
                     AnchoredSystemPathBuf::try_from("services/rust").unwrap(),
                     vec!["rust-crate".to_string()],
@@ -1881,17 +1878,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(generation.domains().len(), 4);
-        assert!(
-            generation
-                .domain(&crate::cargo::RESOLUTION_DOMAIN)
-                .is_some()
-        );
+        assert!(generation.domain(&CARGO_RESOLUTION_DOMAIN).is_some());
         assert!(generation.domain(&crate::uv::RESOLUTION_DOMAIN).is_some());
         assert!(generation.domain(&crate::go::RESOLUTION_DOMAIN).is_some());
         assert!(generation.domain(&gleam_domain).is_some());
 
         let unregistered = ExternalResolutionDomain::new(
-            crate::cargo::RESOLUTION_DOMAIN.clone(),
+            CARGO_RESOLUTION_DOMAIN.clone(),
             ToolchainId::RUST,
             AnchoredSystemPathBuf::default(),
             vec!["rust-crate".to_string()],
@@ -1901,7 +1894,7 @@ mod tests {
         assert!(matches!(
             ExternalResolutionGeneration::build(&repository, vec![unregistered]),
             Err(ExternalResolutionError::UnknownDomain { id, .. })
-                if id == crate::cargo::RESOLUTION_DOMAIN
+                if id == CARGO_RESOLUTION_DOMAIN
         ));
 
         let javascript_without_root_scope = ExternalResolutionDomain::new(

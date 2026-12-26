@@ -8,7 +8,8 @@ use std::{
     pin::Pin,
 };
 
-use turborepo_repository::{cargo::CargoTaskContract, package_graph::PackageName};
+use turborepo_cargo::CargoTaskContract;
+use turborepo_repository::package_graph::PackageName;
 use turborepo_run::affected_tests::{
     AffectedTests, AffectedTestsContext, InferredCommand, Narrowed,
 };

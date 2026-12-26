@@ -199,7 +199,7 @@ fn run_invocation_preserves_root_single_package_for_other_commands() {
 #[test_case::test_case(&["turbo", "query", "ls"] ; "ls")]
 #[test_case::test_case(&["turbo", "query"] ; "server")]
 fn query_invocation_preserves_inferred_and_explicit_repository_mode(argv: &[&str]) {
-    use turborepo_repository::inference::{RepoMode, RepoState};
+    use turborepo_ecosystems::inference::{RepoMode, RepoState};
 
     let tmp = tempfile::tempdir().unwrap();
     let root = turbopath::AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();

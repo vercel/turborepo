@@ -5,8 +5,7 @@ use std::path::Path;
 use crate::common::{run_turbo, setup};
 
 fn fixture_configs_dir() -> std::path::PathBuf {
-    crate::common::manifest_dir()
-        .join("../../turborepo-tests/integration/tests/edit-turbo-json/fixture-configs")
+    crate::common::manifest_dir().join("../../turborepo-tests/integration/fixtures/edit_turbo_json")
 }
 
 fn replace_turbo_json(dir: &Path, config_name: &str) {

@@ -227,7 +227,7 @@ pub(crate) async fn daemon_server(
         custom_turbo_json_path,
         allow_no_package_manager,
         {
-            let graph_features = turborepo_repository::repository_loader::RepositoryLoader::new(
+            let graph_features = turborepo_ecosystems::repository_loader::RepositoryLoader::new(
                 &base.future_flags(),
             );
             move |args| {
