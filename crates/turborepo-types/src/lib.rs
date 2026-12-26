@@ -260,6 +260,11 @@ impl UIMode {
     pub fn use_tui(&self) -> bool {
         matches!(self, Self::Tui)
     }
+
+    /// Whether this mode prefixes rendered output lines with timestamps.
+    pub fn should_include_timestamps(&self) -> bool {
+        matches!(self, Self::StreamWithTimestamps)
+    }
 }
 
 /// Log ordering mode for task output.
@@ -820,6 +825,9 @@ mod tests {
             "stream-with-experimental-timestamps".parse(),
             Ok(UIMode::StreamWithTimestamps)
         );
+        assert!(!UIMode::Tui.should_include_timestamps());
+        assert!(!UIMode::Stream.should_include_timestamps());
+        assert!(UIMode::StreamWithTimestamps.should_include_timestamps());
         assert_eq!(
             "fancy".parse::<UIMode>(),
             Err("invalid UI mode: fancy".into())

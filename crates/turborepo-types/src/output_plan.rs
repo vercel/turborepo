@@ -150,6 +150,26 @@ mod test {
     }
 
     #[test]
+    fn timestamps_mode_survives_until_json_takes_the_terminal() {
+        let plan = OutputPlan::resolve(OutputRequest {
+            presenter: UIMode::StreamWithTimestamps,
+            ..request()
+        });
+        assert_eq!(plan.presenter, UIMode::StreamWithTimestamps);
+
+        let plan = OutputPlan::resolve(OutputRequest {
+            json: true,
+            presenter: UIMode::StreamWithTimestamps,
+            ..request()
+        });
+        assert_eq!(
+            plan.presenter,
+            UIMode::Stream,
+            "--json gives the terminal to the structured stream"
+        );
+    }
+
+    #[test]
     fn json_keeps_a_configured_log_file_alongside_the_terminal_stream() {
         let repo_root = AbsoluteSystemPathBuf::try_from(std::env::current_dir().unwrap())
             .expect("current directory is absolute");

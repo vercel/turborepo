@@ -249,17 +249,28 @@ impl LockedWriter {
 ///   Silences all output while the TUI owns the screen, and owns the
 ///   raw-terminal flag and optional single-task filter during stream toggles.
 ///
+/// When constructed [`with_timestamps`](TerminalSink::with_timestamps),
+/// streamed task output and info, warning, and error lines start with a grey
+/// `[HH:MM:SS.mmm]` clock for the `stream-with-experimental-timestamps` UI
+/// mode. GitHub Actions workflow markers stay unprefixed.
+///
 /// On GitHub Actions, `Error` events also emit a `::error::` annotation
 /// line before the formatted output so the runner can parse it.
 pub struct TerminalSink {
     color_config: ColorConfig,
     stdout_reserved: bool,
     ci_annotations: bool,
+    timestamps: bool,
+    clock: fn() -> String,
     color_selector: ColorSelector,
     tasks: Mutex<HashMap<String, TaskRenderState>>,
     screen: Mutex<ScreenOwner>,
     stdout: LockedWriter,
     stderr: LockedWriter,
+}
+
+fn local_timestamp() -> String {
+    chrono::Local::now().format("%H:%M:%S%.3f").to_string()
 }
 
 impl TerminalSink {
@@ -287,12 +298,26 @@ impl TerminalSink {
             color_config,
             stdout_reserved,
             ci_annotations,
+            timestamps: false,
+            clock: local_timestamp,
             color_selector: ColorSelector::default(),
             tasks: Mutex::new(HashMap::new()),
             screen: Mutex::new(ScreenOwner::Free),
             stdout: LockedWriter::new(stdout),
             stderr: LockedWriter::new(stderr),
         }
+    }
+
+    /// Prefix each rendered line with the current local time.
+    pub fn with_timestamps(mut self, timestamps: bool) -> Self {
+        self.timestamps = timestamps;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_clock(mut self, clock: fn() -> String) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Whether stdout is permanently reserved for machine-readable output.
@@ -346,6 +371,41 @@ impl TerminalSink {
         }
     }
 
+    /// The `[HH:MM:SS.mmm] ` prefix for a rendered line, or empty when
+    /// timestamps are off.
+    fn timestamp_prefix(&self) -> String {
+        if !self.timestamps {
+            return String::new();
+        }
+        let timestamp = (self.clock)();
+        let grey_timestamp = self
+            .color_config
+            .apply(GREY.apply_to(format!("[{timestamp}]")));
+        format!("{grey_timestamp} ")
+    }
+
+    /// Prefix every line in `text` with the current timestamp.
+    fn prefix_lines(&self, text: &str) -> String {
+        if !self.timestamps {
+            return text.to_owned();
+        }
+        let prefix = self.timestamp_prefix();
+        let mut prefixed = String::with_capacity(text.len() + prefix.len());
+        for line in text.split_inclusive('\n') {
+            prefixed.push_str(&prefix);
+            prefixed.push_str(line);
+        }
+        prefixed
+    }
+
+    fn render_task_prefix(&self, base: &str) -> String {
+        if self.timestamps {
+            format!("{}{base}", self.timestamp_prefix())
+        } else {
+            base.to_owned()
+        }
+    }
+
     fn write_task_output(&self, task: &str, bytes: &[u8], raw: bool) {
         let mut tasks = self
             .tasks
@@ -362,11 +422,12 @@ impl TerminalSink {
         // Split on newlines. For each complete line, render prefix + line.
         for line in split_inclusive_byte(bytes, b'\n') {
             if line.ends_with(b"\n") {
+                let prefix = self.render_task_prefix(&state.prefix);
                 if state.line_buffer.is_empty() {
-                    render_prefixed_line(&mut rendered, &state.prefix, line, raw);
+                    render_prefixed_line(&mut rendered, &prefix, line, raw);
                 } else {
                     state.line_buffer.extend_from_slice(line);
-                    render_prefixed_line(&mut rendered, &state.prefix, &state.line_buffer, raw);
+                    render_prefixed_line(&mut rendered, &prefix, &state.line_buffer, raw);
                     state.line_buffer.clear();
                 }
             } else {
@@ -465,10 +526,8 @@ impl LogSink for TerminalSink {
                 }
                 // Print the raw message — it may carry its own ANSI
                 // formatting (e.g., summary colors). Don't wrap in GREY.
-                self.stdout.write(
-                    format!("{}\n", event.message()).as_bytes(),
-                    policy.raw_terminal,
-                );
+                let message = self.prefix_lines(&format!("{}\n", event.message()));
+                self.stdout.write(message.as_bytes(), policy.raw_terminal);
             }
             Level::Warn | Level::Error => {
                 if let Some(line) = self.format_stderr(event) {
@@ -551,18 +610,12 @@ impl TerminalSink {
 
         // Build the output up front so it can be newline-normalized in one
         // pass before writing (important under raw mode).
-        let mut line = String::new();
-
-        // GitHub Actions annotation — must start the line for
-        // the runner to parse it as a workflow command.
-        if self.ci_annotations && event.level() == Level::Error {
-            line.push_str(&format!("::error::{}\n", event.message()));
-        }
+        let mut human = String::new();
 
         // Task-scoped events get the task ID prefix so the user
         // knows which task produced the warning/error.
         if let Source::Task(id) = event.source() {
-            line.push_str(
+            human.push_str(
                 &self
                     .color_config
                     .apply(BOLD.apply_to(format!("{id}: ")))
@@ -570,21 +623,29 @@ impl TerminalSink {
             );
         }
 
-        line.push_str(&format!(
+        human.push_str(&format!(
             "{badge} {}",
             self.color_config
                 .apply(message_style.apply_to(event.message()))
         ));
 
         for (key, value) in event.fields() {
-            line.push_str(&format!(
+            human.push_str(&format!(
                 " {}",
                 self.color_config
                     .apply(GREY.apply_to(format!("{key}={value}")))
             ));
         }
 
-        line.push('\n');
+        human.push('\n');
+
+        let mut line = String::new();
+        // GitHub Actions annotation — must start the line for
+        // the runner to parse it as a workflow command.
+        if self.ci_annotations && event.level() == Level::Error {
+            line.push_str(&format!("::error::{}\n", event.message()));
+        }
+        line.push_str(&self.prefix_lines(&human));
         Some(line)
     }
 }
@@ -668,6 +729,30 @@ mod tests {
             stdout.clone(),
             stderr.clone(),
         ));
+        (sink, stdout, stderr)
+    }
+
+    fn fixed_clock() -> String {
+        "14:32:15.123".to_owned()
+    }
+
+    fn timestamped_sink(
+        color_config: ColorConfig,
+        ci_annotations: bool,
+    ) -> (Arc<TerminalSink>, Recorder, Recorder) {
+        let stdout = Recorder::default();
+        let stderr = Recorder::default();
+        let sink = Arc::new(
+            TerminalSink::with_writers(
+                color_config,
+                false,
+                ci_annotations,
+                stdout.clone(),
+                stderr.clone(),
+            )
+            .with_timestamps(true)
+            .with_clock(fixed_clock),
+        );
         (sink, stdout, stderr)
     }
 
@@ -1091,6 +1176,81 @@ mod tests {
         assert!(
             stdout.bytes().is_empty(),
             "the TUI owns the screen, so the runner gets no group markers"
+        );
+    }
+
+    #[test]
+    fn timestamps_mode_prefixes_lines_on_both_streams_in_order() {
+        let (sink, stdout, stderr) = timestamped_sink(ColorConfig::new(true), false);
+        sink.register_task("a", "a");
+        sink.register_task("b", "b");
+
+        sink.emit(&info_event("prelude"));
+        sink.task_output("a", OutputChannel::Stdout, b"one\ntwo\npar");
+        sink.task_output("b", OutputChannel::Stdout, b"b-line\n");
+        sink.task_output("a", OutputChannel::Stdout, b"tial\n");
+        sink.emit(&task_warn_event("a", "slow"));
+        sink.emit(&error_event("boom"));
+
+        assert_eq!(
+            stdout.text(),
+            "[14:32:15.123] prelude\n[14:32:15.123] a: one\n[14:32:15.123] a: two\n[14:32:15.123] \
+             b: b-line\n[14:32:15.123] a: partial\n",
+            "stdout keeps its order and stamps every line"
+        );
+        assert_eq!(
+            stderr.text(),
+            "[14:32:15.123] a:  WARNING  slow\n[14:32:15.123]  ERROR  boom\n",
+            "stderr keeps its order and stamps every line"
+        );
+    }
+
+    #[test]
+    fn timestamp_prefix_is_grey_when_color_is_enabled() {
+        let (sink, stdout, _) = timestamped_sink(ColorConfig::new(false), false);
+
+        sink.emit(&info_event("hello"));
+
+        assert_eq!(
+            stdout.text(),
+            "\x1b[2m[14:32:15.123]\x1b[0m hello\n",
+            "the clock is rendered grey before the message"
+        );
+    }
+
+    #[test]
+    fn timestamps_mode_keeps_github_actions_markers_unprefixed() {
+        let (sink, stdout, stderr) = timestamped_sink(ColorConfig::new(true), true);
+        sink.register_task("api", "api");
+
+        sink.begin_task_group("api", false);
+        sink.task_output("api", OutputChannel::Stdout, b"compiled\n");
+        sink.end_task_group("api", false);
+        sink.emit(&error_event("boom"));
+
+        assert_eq!(
+            stdout.text(),
+            "::group::api\n[14:32:15.123] api: compiled\n::endgroup::\n",
+            "workflow markers start the line so GitHub Actions can parse them"
+        );
+        assert_eq!(
+            stderr.text(),
+            "::error::boom\n[14:32:15.123]  ERROR  boom\n",
+            "only the human error line carries the clock"
+        );
+    }
+
+    #[test]
+    fn timestamps_mode_restamps_carriage_return_progress() {
+        let (sink, stdout, _) = timestamped_sink(ColorConfig::new(true), false);
+        sink.register_task("build", "build");
+
+        sink.task_output("build", OutputChannel::Stdout, b"10%\r20%\r100%\n");
+
+        assert_eq!(
+            stdout.text(),
+            "[14:32:15.123] build: 10%\r[14:32:15.123] build: 20%\r[14:32:15.123] build: 100%\n",
+            "each rewrite of a progress line starts with the clock"
         );
     }
 
