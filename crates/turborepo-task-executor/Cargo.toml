@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 # Foundation crates
-turbopath = { path = "../turborepo-paths" }
+turbopath = { path = "../turbopath" }
 turborepo-spanned = { workspace = true }
 turborepo-task-id = { path = "../turborepo-task-id" }
 turborepo-types = { path = "../turborepo-types" }
@@ -30,6 +30,7 @@ turborepo-run-cache = { path = "../turborepo-run-cache" }
 # Command execution
 shell-words = { workspace = true }
 turborepo-env = { workspace = true }
+turborepo-graph-utils = { path = "../turborepo-graph-utils" }
 turborepo-process = { workspace = true }
 
 # Walking the task graph and hashing its tasks
@@ -45,7 +46,7 @@ turborepo-setup-engine = { workspace = true }
 turborepo-task-graph = { workspace = true }
 turborepo-task-hash = { workspace = true }
 
-# Repository state the visitor reads
+# Repository state the scheduler reads
 turborepo-run-context = { workspace = true }
 
 # Run summary for TaskTracker

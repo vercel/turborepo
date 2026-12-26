@@ -3,7 +3,7 @@ use thiserror::Error;
 use turborepo_repository::package_graph;
 use turborepo_scope::filter::ResolutionError;
 use turborepo_setup_engine::ManagedError;
-use turborepo_task_executor::VisitorError;
+use turborepo_task_executor::ScheduleError;
 use turborepo_task_graph::{BuilderError, GraphVisualizerError, ValidateError};
 use turborepo_task_hash::{Error as TaskHashError, global_hash};
 use turborepo_tui as tui;
@@ -53,7 +53,7 @@ pub enum GraphError {
 pub enum ExecutionError {
     #[error(transparent)]
     #[diagnostic(transparent)]
-    Visitor(Box<VisitorError>),
+    Scheduler(Box<ScheduleError>),
     #[error(transparent)]
     RunSummary(Box<turborepo_run_summary::Error>),
     #[error("Background task failed: {0}")]
@@ -192,9 +192,9 @@ impl From<ResolutionError> for Error {
     }
 }
 
-impl From<VisitorError> for Error {
-    fn from(error: VisitorError) -> Self {
-        Self::Execution(ExecutionError::Visitor(Box::new(error)))
+impl From<ScheduleError> for Error {
+    fn from(error: ScheduleError) -> Self {
+        Self::Execution(ExecutionError::Scheduler(Box::new(error)))
     }
 }
 

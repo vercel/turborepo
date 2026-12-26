@@ -4,9 +4,9 @@
 //!
 //! # Architecture
 //!
-//! The executor runs one task of a graph and the visitor dispatches the tasks
-//! of that graph to it. The executor is decoupled from turborepo-run and from
-//! automatic task caching through one trait:
+//! The executor runs one task of a graph and the scheduler dispatches the
+//! tasks of that graph to it. The executor is decoupled from turborepo-run and
+//! from automatic task caching through one trait:
 //!
 //! - [`TaskHook`]: Hook for task access tracing and cache eligibility
 //!
@@ -23,7 +23,7 @@
 mod command;
 mod exec;
 mod exec_config;
-mod visitor;
+mod schedule;
 
 use std::{future::Future, pin::Pin};
 
@@ -36,9 +36,9 @@ pub use exec::{
     TaskOutcome,
 };
 pub use exec_config::ExecConfig;
+pub use schedule::{Error as ScheduleError, Scheduler, TaskRunner, command_invokes_turbo};
 use turbopath::AbsoluteSystemPathBuf;
 pub use turborepo_setup_engine::ManagedEnvironment;
-pub use visitor::{Error as VisitorError, TaskRunner, Visitor, command_invokes_turbo};
 
 type TaskGraph =
     turborepo_task_graph::TaskGraph<turborepo_task_graph::Built, turborepo_types::TaskDefinition>;

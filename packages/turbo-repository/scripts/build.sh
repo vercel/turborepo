@@ -5,7 +5,7 @@ user_provided_flags="$@"
 script_provided_flags="\
   --platform \
   -p=turborepo-napi \
-  --manifest-path=rust/Cargo.toml \
+  --manifest-path=../../crates/turborepo-napi/Cargo.toml \
   --output-dir=native \
   --no-js \
 "
