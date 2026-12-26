@@ -31,16 +31,7 @@ pub fn ambient_turbo_env_keys() -> Vec<OsString> {
         .collect()
 }
 
-static BINARY_BUILD: Mutex<()> = Mutex::new(());
-
-fn next_to_current_exe(name: &str) -> Result<PathBuf> {
-    let mut dir = std::env::current_exe().context("resolve current test executable")?;
-    dir.pop();
-    if dir.ends_with("deps") {
-        dir.pop();
-    }
-    Ok(dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
-}
+static BUILT_BINARIES: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
 fn build_turbo_binary(name: &str) -> Result<PathBuf> {
     let root = workspace_root()?;
@@ -88,33 +79,34 @@ fn workspace_binary(name: &str, env_var: &str) -> Result<PathBuf> {
             return Ok(path);
         }
     }
-    let sibling = next_to_current_exe(name)?;
-    if sibling.is_file() {
-        return Ok(sibling);
-    }
-    let _guard = BINARY_BUILD
+    let mut built = BUILT_BINARIES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if sibling.is_file() {
-        return Ok(sibling);
+    if let Some((_, path)) = built.iter().find(|(built, _)| built == name)
+        && path.is_file()
+    {
+        return Ok(path.clone());
     }
-    build_turbo_binary(name)
+    let path = build_turbo_binary(name)?;
+    built.retain(|(built, _)| built != name);
+    built.push((name.to_owned(), path.clone()));
+    Ok(path)
 }
 
-/// Locates the `turbo` binary built for the current Cargo target directory.
+/// Locates the `turbo` binary for the workspace.
 ///
-/// Prefers `CARGO_BIN_EXE_turbo` when set and non-empty, otherwise looks next
-/// to the current test executable (stepping out of `deps/` when needed), and
-/// builds the workspace `turbo` binary on demand when neither exists.
+/// Prefers `CARGO_BIN_EXE_turbo` when set and non-empty. Otherwise builds the
+/// workspace `turbo` binary through Cargo once per test process, so Cargo
+/// rechecks freshness against the current sources.
 pub fn turbo_binary() -> Result<PathBuf> {
     workspace_binary("turbo", "CARGO_BIN_EXE_turbo")
 }
 
 /// Locates the workspace `echo_args` test peer binary.
 ///
-/// Prefers `CARGO_BIN_EXE_echo_args` when set and non-empty, otherwise looks
-/// next to the current test executable, and builds it on demand when neither
-/// exists.
+/// Prefers `CARGO_BIN_EXE_echo_args` when set and non-empty. Otherwise builds
+/// the workspace binary through Cargo once per test process, so Cargo
+/// rechecks freshness against the current sources.
 pub fn echo_args_binary() -> Result<PathBuf> {
     workspace_binary("echo_args", "CARGO_BIN_EXE_echo_args")
 }
