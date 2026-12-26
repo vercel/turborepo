@@ -1,5 +1,7 @@
 //! A test host model that reads `turbo.json` and `microfrontends.json` from a
-//! fixture directory without depending on Turborepo's crates.
+//! fixture directory without depending on Turborepo's loaders. Package
+//! boundaries come from the same built-in ecosystem declarations as the
+//! production host.
 //!
 //! The adapter parity test checks it against the production host over the
 //! repository fixtures.
@@ -12,8 +14,9 @@ use std::{
 
 use serde_json::Value;
 use turborepo_trace_core::repo::{
-    MicrofrontendsApplication, MicrofrontendsConfig, MicrofrontendsGroup, Model, PackageQuery,
-    RepoModel, TurboConfig, TurboFutureFlags, TurboGlobals, TurboRoot, TurboRootEntry, TurboTask,
+    EcosystemPackage, MicrofrontendsApplication, MicrofrontendsConfig, MicrofrontendsGroup, Model,
+    PackageQuery, RepoModel, TurboConfig, TurboFutureFlags, TurboGlobals, TurboRoot,
+    TurboRootEntry, TurboTask,
 };
 
 /// A [`Model`] that reads the fixture's configuration from disk.
@@ -560,6 +563,24 @@ fn package_config_paths(dir: &Path) -> Vec<PathBuf> {
 }
 
 impl RepoModel for TestRepoModel {
+    fn is_package_manifest(&self, file_name: &str) -> bool {
+        turborepo_ecosystems::is_package_manifest(file_name)
+    }
+
+    fn ecosystem_package(
+        &self,
+        manifest: &str,
+        contents: &str,
+        dir: &str,
+    ) -> Option<EcosystemPackage> {
+        turborepo_ecosystems::package_for_manifest(manifest, contents, dir).map(|package| {
+            EcosystemPackage {
+                name: package.name,
+                precedence: package.precedence,
+            }
+        })
+    }
+
     fn turbo_package(&self, root: &Path, package: &PackageQuery<'_>) -> TurboConfig {
         let key = PackageKey {
             root: root.to_path_buf(),

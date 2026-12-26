@@ -105,7 +105,7 @@ function parseCargoManifest(tomlText) {
 
 /**
  * Compute the set of workspace directory prefixes (e.g. `crates/turbopath/`)
- * that `packages/turbo-repository/rust` transitively depends on.
+ * that `crates/turborepo-napi` transitively depends on.
  */
 export function computeNapiCratePrefixes(repoRoot) {
   const packagesByName = new Map();
@@ -122,18 +122,6 @@ export function computeNapiCratePrefixes(repoRoot) {
       }
     }
   }
-
-  const napiManifest = path.join(
-    repoRoot,
-    "packages/turbo-repository/rust/Cargo.toml"
-  );
-  if (!existsSync(napiManifest)) {
-    throw new Error("Missing packages/turbo-repository/rust/Cargo.toml");
-  }
-  candidates.push({
-    prefix: "packages/turbo-repository/rust/",
-    manifest: napiManifest
-  });
 
   for (const { prefix, manifest } of candidates) {
     const parsed = parseCargoManifest(readFileSync(manifest, "utf8"));

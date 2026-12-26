@@ -1,4 +1,4 @@
-# turborepo-paths
+# turbopath
 
 ## Purpose
 

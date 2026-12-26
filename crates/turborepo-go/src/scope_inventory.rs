@@ -280,12 +280,15 @@ fn parse_go_work(text: &str, work_path: &AbsoluteSystemPath) -> Result<ParsedGoW
 }
 
 fn parse_go_mod(text: &str, manifest_path: &AbsoluteSystemPath) -> Result<ParsedGoMod, Error> {
-    let malformed = |reason: String| Error::MalformedGoMod {
+    parse_go_mod_text(text).map_err(|reason| Error::MalformedGoMod {
         path: manifest_path.to_string(),
         reason,
-    };
+    })
+}
+
+fn parse_go_mod_text(text: &str) -> Result<ParsedGoMod, String> {
     let mut parsed = ParsedGoMod::default();
-    for (keyword, tokens) in scan_directives(text).map_err(malformed)? {
+    for (keyword, tokens) in scan_directives(text)? {
         // `require`, `replace`, `exclude`, `retract`, `godebug`, `go`,
         // and `toolchain` never decide which module this manifest
         // declares, and their semantics are version- and
@@ -293,20 +296,26 @@ fn parse_go_mod(text: &str, manifest_path: &AbsoluteSystemPath) -> Result<Parsed
         // discovery keeps every validation that depends on them.
         if keyword == "module" {
             if tokens.len() != 1 {
-                return Err(malformed(format!(
-                    "`module` expects one path, found {}",
-                    tokens.len()
-                )));
+                return Err(format!("`module` expects one path, found {}", tokens.len()));
             }
             if parsed.module_path.is_some() {
-                return Err(malformed(
+                return Err(
                     "duplicate `module` directive; each go.mod declares one module".to_string(),
-                ));
+                );
             }
             parsed.module_path = tokens.into_iter().next();
         }
     }
     Ok(parsed)
+}
+
+/// The module path a `go.mod` manifest declares, when its directives can be
+/// read. Manifests that cannot be parsed return `None` so file-oriented models
+/// can fall back to the directory name.
+pub fn manifest_module_path(contents: &str) -> Option<String> {
+    parse_go_mod_text(contents)
+        .ok()
+        .and_then(|parsed| parsed.module_path)
 }
 
 /// Flatten a `go.work`/`go.mod` file into `(keyword, entry tokens)` pairs,

@@ -91,7 +91,7 @@ mod test;
 
 pub use contributor::UvContributor;
 pub use discovery::{DiscoveredWorkspace, UvPackage};
-pub use manifest::is_workspace_root;
+pub use manifest::{is_workspace_root, manifest_project_name};
 pub use prune::prune_root_manifest;
 pub use resolution::{UvResolutionDiff, discover_workspace};
 pub use tasks::{

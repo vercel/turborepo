@@ -62,6 +62,24 @@ pub(super) struct TurboToolTable {
     name: Option<toml::Value>,
 }
 
+/// The distribution name a `pyproject.toml` declares, from `[project].name`
+/// or else `[tool.poetry].name`.
+pub fn manifest_project_name(contents: &str) -> Option<String> {
+    let document: toml::Value = toml::from_str(contents).ok()?;
+    document
+        .get("project")
+        .and_then(|project| project.get("name"))
+        .and_then(toml::Value::as_str)
+        .or_else(|| {
+            document
+                .get("tool")
+                .and_then(|tool| tool.get("poetry"))
+                .and_then(|poetry| poetry.get("name"))
+                .and_then(toml::Value::as_str)
+        })
+        .map(str::to_owned)
+}
+
 /// Recognize a uv workspace using the native root-manifest parser only.
 /// Member expansion, workspace naming, and toolchain discovery stay lazy.
 pub fn is_workspace_root(dir: &AbsoluteSystemPath) -> Result<bool, Error> {
