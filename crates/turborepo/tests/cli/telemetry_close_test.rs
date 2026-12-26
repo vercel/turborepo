@@ -1532,6 +1532,144 @@ fn telemetry_closes_when_query_context_fails() {
     );
 }
 
+#[test]
+fn telemetry_closes_after_completion_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = run_with_telemetry(dir.path(), &["--skip-infer", "completion", "bash"], &[]);
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("_usage_complete_turbo()"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq_execution_telemetry(&run, "completion");
+    assert!(
+        !has_command_ui_mode(&run, "completion", "stream"),
+        "completion does not track a ui mode: {}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_after_prune_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    write_run_workspace(dir.path());
+    let run = run_with_telemetry(
+        dir.path(),
+        &["--skip-infer", "prune", "web", "--out-dir", "pruned-out"],
+        &[],
+    );
+
+    assert_eq!(run.status, Some(0), "{}", run.stderr);
+    assert!(
+        run.stdout.contains("Generating pruned monorepo for web"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains(" - Added web"), "{}", run.stdout);
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq_execution_telemetry(&run, "prune");
+    assert!(
+        has_command_ui_mode(&run, "prune", "stream"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_when_prune_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    write_run_workspace(dir.path());
+    let run = run_with_telemetry(
+        dir.path(),
+        &["--skip-infer", "prune", "web", "--out-dir", "pruned-out"],
+        &[("TURBO_CONCURRENCY", "invalid")],
+    );
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("Invalid value for"),
+        "expected run option error, got: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stdout.contains("Generating pruned monorepo"),
+        "command ran after context failed: {}",
+        run.stdout
+    );
+    assert_eq_execution_telemetry(&run, "prune");
+    assert!(
+        !has_command_ui_mode(&run, "prune", "stream"),
+        "ui mode recorded after context failed: {}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_after_watch_returns_early() {
+    let dir = tempfile::tempdir().unwrap();
+    write_run_workspace(dir.path());
+    let run = run_with_telemetry(dir.path(), &["--skip-infer", "watch"], &[]);
+
+    assert_eq!(run.status, Some(1), "{}", run.stderr);
+    assert!(
+        run.stdout
+            .contains("No tasks provided, here are some potential ones"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stderr.is_empty(), "{}", run.stderr);
+    assert_eq_execution_telemetry(&run, "watch");
+    assert!(
+        has_command_ui_mode(&run, "watch", "stream"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn telemetry_closes_when_watch_context_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    write_run_workspace(dir.path());
+    let run = run_with_telemetry(
+        dir.path(),
+        &["--skip-infer", "watch", "build"],
+        &[("TURBO_CONCURRENCY", "invalid")],
+    );
+
+    assert_eq!(
+        run.status,
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("Invalid value for"),
+        "expected run option error, got: {}",
+        run.stderr
+    );
+    assert!(
+        !run.stdout.contains("Packages in scope") && !run.stdout.contains("No tasks provided"),
+        "command ran after context failed: {}",
+        run.stdout
+    );
+    assert_eq_execution_telemetry(&run, "watch");
+    assert!(
+        !has_command_ui_mode(&run, "watch", "stream"),
+        "ui mode recorded after context failed: {}",
+        run.stdout
+    );
+}
+
 fn assert_eq_execution_telemetry(run: &TelemetryRun, command: &str) {
     assert_eq!(
         root_event_count(run, "execution", "started"),
