@@ -8,7 +8,7 @@
 //! of that graph to it. The executor is decoupled from turborepo-run and from
 //! automatic task caching through one trait:
 //!
-//! - [`TaskAccessProvider`]: Abstraction for task access tracing
+//! - [`TaskHook`]: Hook for task access tracing and cache eligibility
 //!
 //! The main execution logic is in [`TaskExecutor`], which handles:
 //! - Cache checking and restoration
@@ -16,8 +16,9 @@
 //! - Cache saving on success
 //! - Error and warning collection
 //!
-//! A finished task's cache facts come back as a [`CacheRecord`], which the
-//! caller records; this crate names no hash tracker.
+//! A finished task's execution and cache facts come back as a [`TaskOutcome`],
+//! which the caller collects for the run summary; this crate names no hash
+//! tracker.
 
 mod command;
 mod exec;
@@ -25,34 +26,34 @@ mod exec_config;
 mod managed;
 mod visitor;
 
+use std::{future::Future, pin::Pin};
+
 pub use command::{
     CommandFactory, CommandProvider, CommandProviderError, MicroFrontendProxyProvider,
     ToolchainCommandProvider,
 };
 pub use exec::{
-    CacheRecord, DryRunExecutor, ExecOutcome, InternalError, SuccessOutcome, TaskErrorCollector,
-    TaskExecutor, TaskWarningCollector,
+    CacheRecord, DryRunExecutor, ExecOutcome, InternalError, SuccessOutcome, TaskExecutor,
+    TaskOutcome,
 };
 pub use exec_config::ExecConfig;
 pub use managed::ManagedEnvironment;
 use turbopath::AbsoluteSystemPathBuf;
-pub use visitor::{Error as VisitorError, Visitor, command_invokes_turbo};
+pub use visitor::{Error as VisitorError, TaskRunner, Visitor, command_invokes_turbo};
 
 type TaskGraph =
     turborepo_task_graph::TaskGraph<turborepo_task_graph::Built, turborepo_types::TaskDefinition>;
 
-/// Trait for task access tracing provider.
+/// Hook for task access tracing and cache eligibility.
 ///
 /// This trait abstracts task access tracing to allow the executor to work with
 /// automatic caching features without depending on the full TaskAccess
-/// implementation in `turborepo-task-access`.
-///
-/// Each task's executor owns a clone of the provider and runs on a spawned
-/// task, so an implementor is `'static`.
+/// implementation in `turborepo-task-access`. The run hands the executor one
+/// hook instead of a type parameter so the executor names no concrete owner.
 ///
 /// # Implementors
 /// - `TaskAccess` in `turborepo-task-access`
-pub trait TaskAccessProvider: Clone + Send + Sync + 'static {
+pub trait TaskHook: Send + Sync + 'static {
     /// Returns true if task access tracing is enabled
     fn is_enabled(&self) -> bool;
 
@@ -68,7 +69,7 @@ pub trait TaskAccessProvider: Clone + Send + Sync + 'static {
     fn can_cache(&self, task_hash: &str, task_id: &str) -> Option<bool>;
 
     /// Saves the task access trace results
-    fn save(&self) -> impl Future<Output = ()> + Send;
+    fn save(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 #[cfg(test)]
