@@ -50,10 +50,11 @@ impl AffectedTests for CargoAffectedTests {
                 head: cx.scm_head.map(str::to_owned),
             };
             session
-                .select(
+                .select_if(
                     Some(&changes),
                     |session| -> Result<_, turborepo_trace::Error> {
                         let mut narrowed = HashMap::new();
+                        let mut selected_any = false;
                         for task in cargo {
                             let Some(context) = cx
                                 .package_graph
@@ -75,7 +76,10 @@ impl AffectedTests for CargoAffectedTests {
                                 cx.probe_env,
                             );
                             let selected = match selection {
-                                Ok(Some(selected)) => selected,
+                                Ok(Some(selected)) => {
+                                    selected_any = true;
+                                    selected
+                                }
                                 Ok(None) => continue,
                                 Err(error) => {
                                     note(format!("affected tests: {error}; every test runs"));
@@ -98,7 +102,7 @@ impl AffectedTests for CargoAffectedTests {
                             }
                             narrowed.insert(task.id.clone(), result);
                         }
-                        Ok(narrowed)
+                        Ok((narrowed, selected_any))
                     },
                 )
                 .await

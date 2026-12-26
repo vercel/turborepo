@@ -95,10 +95,25 @@ impl<'a> Session<'a> {
         changes: Option<&Changes>,
         select: impl FnOnce(&Self) -> Result<T, E>,
     ) -> Result<T, E> {
+        self.select_if(changes, |session| {
+            select(session).map(|value| (value, true))
+        })
+        .await
+    }
+
+    /// Like [`Self::select`], with the closure reporting whether the restored
+    /// graph was refreshed and should be saved under the current head.
+    pub async fn select_if<T, E>(
+        &self,
+        changes: Option<&Changes>,
+        select: impl FnOnce(&Self) -> Result<(T, bool), E>,
+    ) -> Result<T, E> {
         self.restore(changes).await;
         let started = Instant::now();
-        let selected = turborepo_rayon_compat::block_in_place(|| select(self))?;
-        self.save(changes, started).await;
+        let (selected, save) = turborepo_rayon_compat::block_in_place(|| select(self))?;
+        if save {
+            self.save(changes, started).await;
+        }
         self.evict();
         Ok(selected)
     }
