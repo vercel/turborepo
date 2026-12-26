@@ -41,8 +41,8 @@ pub(super) fn uv_command_task(
     suffix: Vec<String>,
     serial_group: Option<String>,
     cacheable: bool,
-) -> crate::native_tasks::NativeTask {
-    use crate::native_tasks::{
+) -> turborepo_repository::native_tasks::NativeTask {
+    use turborepo_repository::native_tasks::{
         NativeCommandArguments, NativeCommandProgram, NativeTask, NativeTaskContract,
         PassThroughPlacement, WorkingDirectoryPolicy,
     };
@@ -77,8 +77,8 @@ pub(super) fn uv_command_task(
 pub(super) fn uv_task_entrypoint(
     kind: UvPackageKind,
     task: &str,
-) -> crate::native_tasks::TaskEntrypoint {
-    use crate::native_tasks::TaskEntrypoint;
+) -> turborepo_repository::native_tasks::TaskEntrypoint {
+    use turborepo_repository::native_tasks::TaskEntrypoint;
 
     match (kind, task) {
         (UvPackageKind::Workspace, "test") => TaskEntrypoint::Candidate,
@@ -107,8 +107,8 @@ pub(super) fn fallback_task_class(kind: UvPackageKind, task: &str) -> Option<UvT
     }
 }
 
-pub(super) fn excluded_uv_task(name: &str) -> crate::native_tasks::NativeTask {
-    use crate::native_tasks::{NativeTask, NativeTaskContract, TaskEntrypoint};
+pub(super) fn excluded_uv_task(name: &str) -> turborepo_repository::native_tasks::NativeTask {
+    use turborepo_repository::native_tasks::{NativeTask, NativeTaskContract, TaskEntrypoint};
 
     NativeTask::contract_task(
         name,
@@ -128,7 +128,7 @@ pub fn native_tasks_for_package(
     workspace_directories: &[String],
     toolchain_identified: bool,
     build_cacheable: bool,
-) -> Vec<crate::native_tasks::NativeTask> {
+) -> Vec<turborepo_repository::native_tasks::NativeTask> {
     let mut tasks = Vec::with_capacity(3);
     if kind == UvPackageKind::Package {
         tasks.push(uv_command_task(
@@ -194,8 +194,8 @@ pub(super) fn aggregate_task(
     kind: UvPackageKind,
     name: &str,
     children: Vec<String>,
-) -> crate::native_tasks::NativeTask {
-    use crate::native_tasks::{NativeTask, NativeTaskContract};
+) -> turborepo_repository::native_tasks::NativeTask {
+    use turborepo_repository::native_tasks::{NativeTask, NativeTaskContract};
 
     NativeTask::aggregate(name, children).with_contract(NativeTaskContract::new(
         toolchain::TaskDefaults::default(),
@@ -211,7 +211,7 @@ pub(super) fn declared_tool_task(
     execution: &ToolExecution,
     targets: &[String],
     serial_group: Option<String>,
-) -> crate::native_tasks::NativeTask {
+) -> turborepo_repository::native_tasks::NativeTask {
     let PythonTaskContext {
         kind,
         package,
@@ -266,7 +266,7 @@ pub(super) fn declared_tool_task(
 pub(super) fn pytest_task(
     context: PythonTaskContext<'_>,
     execution: &ToolExecution,
-) -> crate::native_tasks::NativeTask {
+) -> turborepo_repository::native_tasks::NativeTask {
     let targets = match context.kind {
         UvPackageKind::Package | UvPackageKind::VirtualPackage => {
             vec![context.package_directory.to_string()]
@@ -315,7 +315,7 @@ pub(super) fn python_tasks_for_package(
     plan: &QualityPlan,
     pytest: Option<&ToolExecution>,
     options: PythonTaskOptions,
-) -> Vec<crate::native_tasks::NativeTask> {
+) -> Vec<turborepo_repository::native_tasks::NativeTask> {
     let PythonTaskContext {
         kind,
         package,
@@ -535,7 +535,7 @@ pub(super) fn effective_virtual_environment(environment: &toolchain::TaskIOEnvir
 }
 
 pub(super) fn virtual_environment_path(
-    package: &crate::package_graph::PackageTaskContext<'_>,
+    package: &turborepo_repository::package_graph::PackageTaskContext<'_>,
     environment: &toolchain::TaskIOEnvironment,
 ) -> Option<String> {
     let configured = effective_virtual_environment(environment);
@@ -835,10 +835,10 @@ impl TaskContract for UvTaskContract {
 
     fn derived_task_io(
         &self,
-        package: &crate::package_graph::PackageTaskContext<'_>,
+        package: &turborepo_repository::package_graph::PackageTaskContext<'_>,
         task: &str,
         path_to_root: &str,
-        dependencies: &[crate::package_graph::PackageTaskContext<'_>],
+        dependencies: &[turborepo_repository::package_graph::PackageTaskContext<'_>],
         wants_automatic_inputs: bool,
         context: &toolchain::TaskIOContext<'_>,
     ) -> Option<toolchain::DerivedTaskIO> {

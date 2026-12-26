@@ -461,7 +461,7 @@ impl ResolutionDiff for UvResolutionDiff {
             .root()
             .join_component(UV_LOCK)
             .read_to_string()
-            .map_err(|source| crate::package_manager::Error::Io {
+            .map_err(|source| turborepo_repository::package_manager::Error::Io {
                 operation: "changed_packages",
                 source,
             })?;

@@ -1805,7 +1805,7 @@ mod test {
             .package_task_context(&PackageName::from("py-app"))
             .unwrap();
         let definition = TaskDefinition {
-            env: turborepo_repository::uv::HASHED_ENV_VARS
+            env: turborepo_uv::HASHED_ENV_VARS
                 .iter()
                 .map(|name| (*name).to_string())
                 .collect(),

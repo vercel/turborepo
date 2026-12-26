@@ -715,12 +715,14 @@ mod tests {
         }
 
         fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+            use turborepo_go::{
+                self as go, GoModule, native_tasks_for_module, native_tasks_for_workspace,
+            };
             use turborepo_repository::{
                 external_resolution::{
                     ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
                     PackageResolution, ResolutionCompleteness,
                 },
-                go::{self, GoModule, native_tasks_for_module, native_tasks_for_workspace},
                 relationships::{DependencyKind, Relationship},
                 toolchain::{DiscoveredPackage, DiscoveredPackages, ToolchainId, WorkspaceRoot},
             };

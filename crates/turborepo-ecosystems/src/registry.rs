@@ -4,7 +4,7 @@
 //! `futureFlags` key that switches it on, the root manifest that defines its
 //! workspace, the wording of its opt-in diagnostic, and the adapter that
 //! recognizes that root. The individual implementations live in
-//! `turborepo-repository` (and the extracted Cargo crate), behind the
+//! `turborepo-cargo`, `turborepo-go`, and `turborepo-uv`, behind the
 //! repository traits.
 
 use std::sync::{Arc, OnceLock};
@@ -40,7 +40,7 @@ pub fn ecosystem_descriptors() -> &'static [EcosystemDescriptor] {
                 ToolchainId::PYTHON,
                 Some(EcosystemDeclaration {
                     future_flag: "experimentalPythonWorkspaces",
-                    root_manifest: turborepo_repository::uv::PYPROJECT_TOML,
+                    root_manifest: turborepo_uv::PYPROJECT_TOML,
                     root_description: "a pyproject.toml",
                     support_noun: "Python package",
                     member_noun: "uv workspace members",
@@ -51,7 +51,7 @@ pub fn ecosystem_descriptors() -> &'static [EcosystemDescriptor] {
                 ToolchainId::GO,
                 Some(EcosystemDeclaration {
                     future_flag: "experimentalGoWorkspaces",
-                    root_manifest: turborepo_repository::go::GO_WORK,
+                    root_manifest: turborepo_go::GO_WORK,
                     root_description: "a go.work file",
                     support_noun: "Go workspace",
                     member_noun: "Go modules",
@@ -175,8 +175,8 @@ impl ToolchainBootstrap for PythonBootstrap {
         &self,
         dir: &AbsoluteSystemPath,
     ) -> Result<Option<BootstrapWorkspace>, BootstrapError> {
-        let path = dir.join_component(turborepo_repository::uv::PYPROJECT_TOML);
-        if !turborepo_repository::uv::is_workspace_root(dir)
+        let path = dir.join_component(turborepo_uv::PYPROJECT_TOML);
+        if !turborepo_uv::is_workspace_root(dir)
             .map_err(|source| BootstrapError::new(self.id(), path.clone(), source))?
         {
             return Ok(None);
@@ -184,7 +184,7 @@ impl ToolchainBootstrap for PythonBootstrap {
         Ok(Some(BootstrapWorkspace::new(
             dir.to_owned(),
             path,
-            turborepo_repository::uv::UvContributor::new(dir.to_owned()),
+            turborepo_uv::UvContributor::new(dir.to_owned()),
         )))
     }
 
@@ -193,7 +193,7 @@ impl ToolchainBootstrap for PythonBootstrap {
         dir: &AbsoluteSystemPath,
         options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(turborepo_repository::uv::UvContributor::new_with_probe_env(
+        Some(turborepo_uv::UvContributor::new_with_probe_env(
             dir.to_owned(),
             options.probe_env,
         ))
@@ -202,7 +202,7 @@ impl ToolchainBootstrap for PythonBootstrap {
     fn resolution_diff(
         &self,
     ) -> Option<Arc<dyn turborepo_repository::resolution_diff::ResolutionDiff>> {
-        Some(Arc::new(turborepo_repository::uv::UvResolutionDiff))
+        Some(Arc::new(turborepo_uv::UvResolutionDiff))
     }
 }
 
@@ -217,14 +217,14 @@ impl ToolchainBootstrap for GoBootstrap {
         &self,
         dir: &AbsoluteSystemPath,
     ) -> Result<Option<BootstrapWorkspace>, BootstrapError> {
-        let path = dir.join_component(turborepo_repository::go::GO_WORK);
+        let path = dir.join_component(turborepo_go::GO_WORK);
         let Some(contents) = path
             .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
             .map_err(|source| {
                 BootstrapError::new(
                     self.id(),
                     path.clone(),
-                    turborepo_repository::go::Error::ManifestRead {
+                    turborepo_go::Error::ManifestRead {
                         path: path.to_string(),
                         source,
                     },
@@ -235,12 +235,12 @@ impl ToolchainBootstrap for GoBootstrap {
         };
         // Share the inventory parser without checking members, their paths,
         // secondary workspaces, or whether the member list is empty.
-        turborepo_repository::go::validate_workspace_root(&contents, &path)
+        turborepo_go::validate_workspace_root(&contents, &path)
             .map_err(|source| BootstrapError::new(self.id(), path.clone(), source))?;
         Ok(Some(BootstrapWorkspace::new(
             dir.to_owned(),
             path,
-            turborepo_repository::go::GoContributor::new(dir.to_owned()),
+            turborepo_go::GoContributor::new(dir.to_owned()),
         )))
     }
 
@@ -249,7 +249,7 @@ impl ToolchainBootstrap for GoBootstrap {
         dir: &AbsoluteSystemPath,
         options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(turborepo_repository::go::GoContributor::new_with_probe_env(
+        Some(turborepo_go::GoContributor::new_with_probe_env(
             dir.to_owned(),
             options.probe_env,
         ))
@@ -440,19 +440,9 @@ mod tests {
                     .is_some()
             );
         } else if id == ToolchainId::PYTHON {
-            assert!(
-                error
-                    .source
-                    .downcast_ref::<turborepo_repository::uv::Error>()
-                    .is_some()
-            );
+            assert!(error.source.downcast_ref::<turborepo_uv::Error>().is_some());
         } else {
-            assert!(
-                error
-                    .source
-                    .downcast_ref::<turborepo_repository::go::Error>()
-                    .is_some()
-            );
+            assert!(error.source.downcast_ref::<turborepo_go::Error>().is_some());
             assert!(error.to_string().contains("go.work"));
         }
     }
@@ -465,23 +455,21 @@ mod tests {
     fn go_probe_rejects_malformed_root_without_reading_members(directive: &str) {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let manifest = root.join_component(turborepo_repository::go::GO_WORK);
+        let manifest = root.join_component(turborepo_go::GO_WORK);
         // The missing member must not hide a subsequent root syntax error.
         write(
             &root,
-            turborepo_repository::go::GO_WORK,
+            turborepo_go::GO_WORK,
             &format!("go 1.22\nuse ./missing\n{directive}"),
         );
         let error = registry([ToolchainId::GO]).probe(&root).unwrap_err();
         assert_eq!(error.toolchain, ToolchainId::GO);
         assert_eq!(error.path, manifest);
         assert!(matches!(
-            error
-                .source
-                .downcast_ref::<turborepo_repository::go::Error>(),
+            error.source.downcast_ref::<turborepo_go::Error>(),
             Some(
-                turborepo_repository::go::Error::MalformedGoWork { .. }
-                    | turborepo_repository::go::Error::UnknownGoWorkDirective { .. }
+                turborepo_go::Error::MalformedGoWork { .. }
+                    | turborepo_go::Error::UnknownGoWorkDirective { .. }
             )
         ));
         assert!(Registry::default().probe(&root).unwrap().is_empty());
@@ -493,7 +481,7 @@ mod tests {
     fn go_probe_recognizes_root_before_member_validation(contents: &str) {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        write(&root, turborepo_repository::go::GO_WORK, contents);
+        write(&root, turborepo_go::GO_WORK, contents);
         root.join_component("missing").create_dir_all().unwrap();
         let workspaces = registry([ToolchainId::GO]).probe(&root).unwrap();
         assert_eq!(workspaces.len(), 1);
@@ -506,13 +494,10 @@ mod tests {
         else {
             panic!("expected a retained native inventory error");
         };
-        let native = native
-            .downcast_ref::<turborepo_repository::go::Error>()
-            .unwrap();
+        let native = native.downcast_ref::<turborepo_go::Error>().unwrap();
         assert!(matches!(
             native,
-            turborepo_repository::go::Error::EmptyWorkspace
-                | turborepo_repository::go::Error::MissingGoMod { .. }
+            turborepo_go::Error::EmptyWorkspace | turborepo_go::Error::MissingGoMod { .. }
         ));
     }
 
@@ -521,18 +506,16 @@ mod tests {
     fn python_probe_preserves_native_root_parser_type_errors(contents: &str) {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        write(&root, turborepo_repository::uv::PYPROJECT_TOML, contents);
+        write(&root, turborepo_uv::PYPROJECT_TOML, contents);
         let error = registry([ToolchainId::PYTHON]).probe(&root).unwrap_err();
         assert_eq!(error.toolchain, ToolchainId::PYTHON);
         assert_eq!(
             error.path,
-            root.join_component(turborepo_repository::uv::PYPROJECT_TOML)
+            root.join_component(turborepo_uv::PYPROJECT_TOML)
         );
         assert!(matches!(
-            error
-                .source
-                .downcast_ref::<turborepo_repository::uv::Error>(),
-            Some(turborepo_repository::uv::Error::ManifestParse { .. })
+            error.source.downcast_ref::<turborepo_uv::Error>(),
+            Some(turborepo_uv::Error::ManifestParse { .. })
         ));
     }
 

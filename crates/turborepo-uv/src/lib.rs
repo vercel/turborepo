@@ -36,6 +36,9 @@
 //!
 //! Support is experimental and gated behind
 //! `futureFlags.experimentalPythonWorkspaces`.
+#![allow(clippy::disallowed_macros)]
+// uv resolution and contributor APIs return shared structured errors.
+#![allow(clippy::result_large_err)]
 #![allow(clippy::disallowed_methods)]
 
 mod prelude {
@@ -50,8 +53,7 @@ mod prelude {
     pub(super) use turbopath::{
         AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, MAX_CONFIG_FILE_BYTES,
     };
-
-    pub(super) use crate::{
+    pub(super) use turborepo_repository::{
         change_knowledge::ChangeObservation,
         external_resolution::{
             ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
@@ -158,7 +160,7 @@ pub enum Error {
     #[error("failed to parse root pyproject.toml: {0}")]
     ManifestEdit(#[from] Box<toml_edit::TomlError>),
     #[error(transparent)]
-    WorkspaceGlob(#[from] crate::workspaces::Error),
+    WorkspaceGlob(#[from] turborepo_repository::workspaces::Error),
     #[error("invalid [tool.uv.workspace] exclude pattern {pattern:?}: {source}")]
     InvalidExclude {
         pattern: String,
@@ -258,7 +260,7 @@ pub fn normalize_name(name: &str) -> String {
 /// The distribution-name form of a normalized package name: `-` becomes
 /// `_`, matching the file names `uv build` writes to the dist directory
 /// (PEP 625 / the wheel file name convention).
-pub(super) fn dist_name(normalized_name: &str) -> String {
+pub(crate) fn dist_name(normalized_name: &str) -> String {
     normalized_name.replace('-', "_")
 }
 
@@ -266,7 +268,7 @@ pub(super) fn dist_name(normalized_name: &str) -> String {
 /// identifier before any extras (`[...]`), version specifier, URL (`@`),
 /// or environment marker (`;`). Returns `None` for strings that do not
 /// start with a valid name.
-pub(super) fn pep508_name(dependency: &str) -> Option<&str> {
+pub(crate) fn pep508_name(dependency: &str) -> Option<&str> {
     let dependency = dependency.trim_start();
     let end = dependency
         .find(|char: char| !(char.is_ascii_alphanumeric() || matches!(char, '-' | '_' | '.')))

@@ -101,7 +101,7 @@ pub(super) fn static_source_dependencies(
 )]
 pub(super) fn static_package_dependencies(
     repo_root: &AbsoluteSystemPath,
-) -> Result<Vec<crate::static_dependencies::StaticPackageDependencies>, Error> {
+) -> Result<Vec<turborepo_repository::static_dependencies::StaticPackageDependencies>, Error> {
     let workspace = discover_workspace_from_manifests(repo_root, false)?;
     if workspace.packages.is_empty() {
         return Ok(Vec::new());
@@ -125,7 +125,7 @@ pub(super) fn static_package_dependencies(
         let manifest = PyProjectManifest::load(&package.manifest_path)?
             .ok_or_else(|| Error::MissingMemberName(package.manifest_path.to_string()))?;
         let mut unresolved = false;
-        let configs = crate::static_dependencies::ancestor_configuration_paths(
+        let configs = turborepo_repository::static_dependencies::ancestor_configuration_paths(
             repo_root,
             &package.manifest_path,
             &["uv.toml"],
@@ -228,13 +228,15 @@ pub(super) fn static_package_dependencies(
         }
         let mut dependencies = dependencies.into_iter().collect::<Vec<_>>();
         dependencies.sort();
-        result.push(crate::static_dependencies::StaticPackageDependencies {
-            package: package.name,
-            dependencies,
-            invalidation_paths: package_inputs,
-            invalidation_file_names: vec![PYPROJECT_TOML.to_string()],
-            unresolved,
-        });
+        result.push(
+            turborepo_repository::static_dependencies::StaticPackageDependencies {
+                package: package.name,
+                dependencies,
+                invalidation_paths: package_inputs,
+                invalidation_file_names: vec![PYPROJECT_TOML.to_string()],
+                unresolved,
+            },
+        );
     }
     Ok(result)
 }
@@ -327,7 +329,7 @@ impl RepositoryContributor for UvContributor {
                         None,
                         manifest_workspace,
                         raw_lockfile,
-                        Some(crate::external_resolution::ResolutionIncompleteReason::new(
+                        Some(turborepo_repository::external_resolution::ResolutionIncompleteReason::new(
                             "uv-lockfile-unavailable",
                             message,
                         )),
@@ -368,7 +370,9 @@ pub(super) fn assemble_uv_contribution(
     workspace: DiscoveredWorkspace,
     metadata: Option<UvWorkspaceMetadata>,
     lockfile: Result<String, String>,
-    resolution_incomplete: Option<crate::external_resolution::ResolutionIncompleteReason>,
+    resolution_incomplete: Option<
+        turborepo_repository::external_resolution::ResolutionIncompleteReason,
+    >,
     workspace_roots: Vec<WorkspaceRoot>,
     probe_env: &ProbeEnv,
     toolchain_identity: impl FnOnce() -> Result<UvToolchainIdentity, String>,

@@ -41,6 +41,7 @@ turborepo-cargo = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository", features = [
   "test-support",
 ] }
+turborepo-uv = { workspace = true }
 
 [features]
 default = []

@@ -91,14 +91,14 @@ impl ToolchainId {
     pub const RUST: ToolchainId = ToolchainId(Cow::Borrowed("rust"));
 
     /// The Python toolchain: packages discovered from a uv workspace (see
-    /// [`crate::uv`]). Named for the language, like [`ToolchainId::RUST`],
+    /// `turborepo-uv`). Named for the language, like [`ToolchainId::RUST`],
     /// while the implementation is uv-specific — uv is the only supported
     /// Python package manager. Experimental, gated behind
     /// `futureFlags.experimentalPythonWorkspaces`.
     pub const PYTHON: ToolchainId = ToolchainId(Cow::Borrowed("python"));
 
     /// The Go toolchain: modules discovered from a `go.work` workspace (see
-    /// [`crate::go`]). Experimental, gated behind
+    /// `turborepo-go`). Experimental, gated behind
     /// `futureFlags.experimentalGoWorkspaces`.
     pub const GO: ToolchainId = ToolchainId(Cow::Borrowed("go"));
 
@@ -176,7 +176,7 @@ struct ProbeEnvInner {
 impl ProbeEnv {
     /// Builds a probe environment from revalidated managed-tool overrides.
     /// The first entry of `PATH` (when present) is the authorized managed bin
-    /// directory that [`crate::uv`] trusts even when it lives inside the
+    /// directory that `turborepo-uv` trusts even when it lives inside the
     /// repository.
     pub fn from_managed_overrides(overrides: impl IntoIterator<Item = (String, String)>) -> Self {
         let vars: BTreeMap<String, String> = overrides.into_iter().collect();

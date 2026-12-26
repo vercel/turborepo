@@ -235,11 +235,15 @@ mod tests {
             AllPackageChangeReason, ChangeMapper, LockfileContents, PackageChanges,
             PackageInclusionReason,
         },
+        external_resolution::ExternalResolutionDomainId,
         package_graph::{PackageGraphBuilder, WorkspacePackage},
         package_json::PackageJson,
         package_manager::JsPackageManager,
         test_support::StaticPackageDiscovery,
     };
+
+    static GO_RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+        ExternalResolutionDomainId::from_static("go");
 
     #[tokio::test]
     async fn nested_package_owns_its_files() -> Result<(), anyhow::Error> {
@@ -955,7 +959,7 @@ mod tests {
                         })
                         .collect();
                     let resolution = ExternalResolutionDomain::new(
-                        crate::go::RESOLUTION_DOMAIN.clone(),
+                        GO_RESOLUTION_DOMAIN.clone(),
                         ToolchainId::GO,
                         AnchoredSystemPathBuf::default(),
                         members.map(String::from),
@@ -973,13 +977,10 @@ mod tests {
                     .with_external_resolution(resolution)
                     .with_change_observation(
                         ChangeObservation::new()
-                            .with_resolution_file(
-                                "go.work.sum",
-                                crate::go::RESOLUTION_DOMAIN.clone(),
-                            )
+                            .with_resolution_file("go.work.sum", GO_RESOLUTION_DOMAIN.clone())
                             .with_resolution_file(
                                 "packages/api/go.sum",
-                                crate::go::RESOLUTION_DOMAIN.clone(),
+                                GO_RESOLUTION_DOMAIN.clone(),
                             ),
                     ))
                 })

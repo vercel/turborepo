@@ -1,13 +1,22 @@
 use std::{fs, time::Instant};
 
-use super::{contributor::*, discovery::*, prune::*, resolution::*, tasks::*, *};
-use crate::{
+use turborepo_repository::{
     discovery::DiscoveryResponse,
     package_graph::{PackageGraph, PackageName},
     package_json::PackageJson,
     package_manager::JsPackageManager,
     test_support::StaticPackageDiscovery,
 };
+
+use super::{contributor::*, discovery::*, prune::*, resolution::*, tasks::*, *};
+
+#[test]
+fn go_domain_constants_are_stable() {
+    assert_eq!(RESOLUTION_DOMAIN.as_str(), "go");
+    assert_eq!(PRUNE_DOMAIN.as_str(), "go");
+    assert_eq!(GO_WORK, "go.work");
+    assert_eq!(GO_MOD, "go.mod");
+}
 
 #[test]
 fn package_names_preserve_valid_major_versions_and_final_components() {
@@ -582,7 +591,7 @@ fn models_internal_relationships() {
     assert_eq!(api.relationships.len(), 1);
     assert_eq!(
         api.relationships[0].target(),
-        &crate::relationships::RelationshipTarget::Internal("lib".to_string())
+        &turborepo_repository::relationships::RelationshipTarget::Internal("lib".to_string())
     );
 }
 
@@ -691,7 +700,7 @@ fn prune_plan_expands_dependencies_and_renders_workspace_deterministically() {
     let plan = knowledge
         .plan(
             &["api".to_string()],
-            &crate::prune_knowledge::PruneOptions::default(),
+            &turborepo_repository::prune_knowledge::PruneOptions::default(),
         )
         .unwrap()
         .expect("kept Go modules produce a plan");
@@ -1130,11 +1139,11 @@ fn task_context<'a>(
     root: &'a AbsoluteSystemPath,
     name: &str,
     directory: &'a str,
-    tasks: Vec<crate::native_tasks::NativeTask>,
-    kind: crate::package_graph::PackageTaskContextKind,
-    contract: crate::task_contracts::ScopeTaskContract,
-) -> crate::package_graph::PackageTaskContext<'a> {
-    crate::package_graph::PackageTaskContext::new_for_test_with_native_tasks(
+    tasks: Vec<turborepo_repository::native_tasks::NativeTask>,
+    kind: turborepo_repository::package_graph::PackageTaskContextKind,
+    contract: turborepo_repository::task_contracts::ScopeTaskContract,
+) -> turborepo_repository::package_graph::PackageTaskContext<'a> {
+    turborepo_repository::package_graph::PackageTaskContext::new_for_test_with_native_tasks(
         name.into(),
         root,
         turbopath::AnchoredSystemPath::new(directory).unwrap(),
@@ -1146,13 +1155,13 @@ fn task_context<'a>(
 }
 
 fn resolve_go_cmd(
-    context: &crate::package_graph::PackageTaskContext<'_>,
+    context: &turborepo_repository::package_graph::PackageTaskContext<'_>,
     task: &str,
     pass_through_args: Option<&[String]>,
     override_command: Option<&[String]>,
-) -> crate::toolchain::TaskCommand {
+) -> turborepo_repository::toolchain::TaskCommand {
     let native_task = context.native_tasks().get(task).expect("native Go task");
-    crate::native_tasks::resolve_task_command(
+    turborepo_repository::native_tasks::resolve_task_command(
         context,
         native_task,
         None,
@@ -1165,7 +1174,10 @@ fn resolve_go_cmd(
     .expect("Go command resolves")
 }
 
-fn task_cache(context: &crate::package_graph::PackageTaskContext<'_>, task: &str) -> Option<bool> {
+fn task_cache(
+    context: &turborepo_repository::package_graph::PackageTaskContext<'_>,
+    task: &str,
+) -> Option<bool> {
     context
         .native_tasks()
         .get(task)
@@ -1192,7 +1204,7 @@ fn module_task_table_renders_commands_and_argument_placement() {
         module.package_name(),
         "apps/api",
         native_tasks_for_module(&module),
-        crate::package_graph::PackageTaskContextKind::Package,
+        turborepo_repository::package_graph::PackageTaskContextKind::Package,
         GoTaskContract::module(&module, "linux", &[]).into_scope_contract(),
     );
 
@@ -1252,7 +1264,7 @@ fn module_task_table_renders_commands_and_argument_placement() {
             .unwrap()
             .contract()
             .entrypoint(),
-        Some(crate::native_tasks::TaskEntrypoint::Preferred)
+        Some(turborepo_repository::native_tasks::TaskEntrypoint::Preferred)
     );
 
     let dev = resolve_go_cmd(
@@ -1331,7 +1343,7 @@ fn executable_names_match_go_import_path_rules() {
                 module.package_name(),
                 "checkout",
                 native_tasks_for_module(&module),
-                crate::package_graph::PackageTaskContextKind::Package,
+                turborepo_repository::package_graph::PackageTaskContextKind::Package,
                 contract.clone().into_scope_contract(),
             );
             let build = resolve_go_cmd(&package, "build", None, None);
@@ -1374,7 +1386,7 @@ fn windows_module_executable_contract_uses_exe_suffix() {
         module.package_name(),
         "apps/api",
         native_tasks_for_module(&module),
-        crate::package_graph::PackageTaskContextKind::Package,
+        turborepo_repository::package_graph::PackageTaskContextKind::Package,
         contract.clone().into_scope_contract(),
     );
 
@@ -1454,7 +1466,7 @@ fn automatic_inputs_exclude_own_and_transitive_binaries_without_pruning_sources(
                     module.package_name(),
                     directory,
                     native_tasks_for_module(module),
-                    crate::package_graph::PackageTaskContextKind::Package,
+                    turborepo_repository::package_graph::PackageTaskContextKind::Package,
                     GoTaskContract::module(module, "linux", &[]).into_scope_contract(),
                 )
             })
@@ -1570,7 +1582,7 @@ fn module_and_dependency_io(
         module.package_name(),
         "app",
         native_tasks_for_module(module),
-        crate::package_graph::PackageTaskContextKind::Package,
+        turborepo_repository::package_graph::PackageTaskContextKind::Package,
         contract.clone().into_scope_contract(),
     );
     let aggregate_contract = GoTaskContract::workspace("linux", &[]);
@@ -1579,7 +1591,7 @@ fn module_and_dependency_io(
         GO_WORKSPACE_NAME,
         "",
         native_tasks_for_workspace(),
-        crate::package_graph::PackageTaskContextKind::Aggregate,
+        turborepo_repository::package_graph::PackageTaskContextKind::Aggregate,
         aggregate_contract.clone().into_scope_contract(),
     );
     let environment = toolchain::TaskIOEnvironment::default();
@@ -1633,7 +1645,7 @@ fn go_hash_inputs_track_sources_and_sums_without_siblings_or_native_outputs() {
             "api",
             "apps/api",
             native_tasks_for_module(&api),
-            crate::package_graph::PackageTaskContextKind::Package,
+            turborepo_repository::package_graph::PackageTaskContextKind::Package,
             contract.clone().into_scope_contract(),
         );
         let dep_context = task_context(
@@ -1641,7 +1653,7 @@ fn go_hash_inputs_track_sources_and_sums_without_siblings_or_native_outputs() {
             "lib",
             "packages/lib",
             native_tasks_for_module(&lib),
-            crate::package_graph::PackageTaskContextKind::Package,
+            turborepo_repository::package_graph::PackageTaskContextKind::Package,
             GoTaskContract::module(&lib, "linux", &[]).into_scope_contract(),
         );
         let environment = toolchain::TaskIOEnvironment::default();
@@ -1778,7 +1790,7 @@ fn go_hash_inputs_follow_dependency_edges_manifests_and_checksums() {
             "api",
             "apps/api",
             native_tasks_for_module(&api),
-            crate::package_graph::PackageTaskContextKind::Package,
+            turborepo_repository::package_graph::PackageTaskContextKind::Package,
             contract.clone().into_scope_contract(),
         );
         let dependency_contexts = dependencies
@@ -1789,7 +1801,7 @@ fn go_hash_inputs_follow_dependency_edges_manifests_and_checksums() {
                     dependency.package_name(),
                     directory,
                     native_tasks_for_module(dependency),
-                    crate::package_graph::PackageTaskContextKind::Package,
+                    turborepo_repository::package_graph::PackageTaskContextKind::Package,
                     GoTaskContract::module(dependency, "linux", &[]).into_scope_contract(),
                 )
             })
@@ -2203,7 +2215,7 @@ fn ambiguous_main_packages_do_not_register_dev_default() {
             .unwrap()
             .contract()
             .entrypoint(),
-        Some(crate::native_tasks::TaskEntrypoint::Candidate)
+        Some(turborepo_repository::native_tasks::TaskEntrypoint::Candidate)
     );
     let contract = GoTaskContract::module(module, "linux", &[]);
     let package = task_context(
@@ -2211,7 +2223,7 @@ fn ambiguous_main_packages_do_not_register_dev_default() {
         module.package_name(),
         "apps/api",
         tasks,
-        crate::package_graph::PackageTaskContextKind::Package,
+        turborepo_repository::package_graph::PackageTaskContextKind::Package,
         contract.clone().into_scope_contract(),
     );
     assert_eq!(
@@ -2417,7 +2429,7 @@ fn task_contracts_derive_module_executable_and_workspace_io() {
         executable.package_name(),
         "apps/api",
         native_tasks_for_module(&executable),
-        crate::package_graph::PackageTaskContextKind::Package,
+        turborepo_repository::package_graph::PackageTaskContextKind::Package,
         executable_contract.clone().into_scope_contract(),
     );
     assert!(package.task_contract().env_vars().contains(&"GOCACHE"));
@@ -2426,7 +2438,7 @@ fn task_contracts_derive_module_executable_and_workspace_io() {
         library.package_name(),
         "packages/lib",
         native_tasks_for_module(&library),
-        crate::package_graph::PackageTaskContextKind::Package,
+        turborepo_repository::package_graph::PackageTaskContextKind::Package,
         library_contract.clone().into_scope_contract(),
     );
     let environment = toolchain::TaskIOEnvironment::default();
@@ -2465,7 +2477,7 @@ fn task_contracts_derive_module_executable_and_workspace_io() {
         library.package_name(),
         "packages/lib",
         native_tasks_for_module(&library),
-        crate::package_graph::PackageTaskContextKind::Package,
+        turborepo_repository::package_graph::PackageTaskContextKind::Package,
         library_contract.clone().into_scope_contract(),
     );
     let library_io = library_contract
@@ -2486,7 +2498,7 @@ fn task_contracts_derive_module_executable_and_workspace_io() {
         GO_WORKSPACE_NAME,
         "",
         native_tasks_for_workspace(),
-        crate::package_graph::PackageTaskContextKind::Aggregate,
+        turborepo_repository::package_graph::PackageTaskContextKind::Aggregate,
         workspace_contract.clone().into_scope_contract(),
     );
     let aggregate_io = workspace_contract
@@ -2595,7 +2607,7 @@ fn go_argument_test_io(
         module.package_name(),
         "api",
         native_tasks_for_module(&module),
-        crate::package_graph::PackageTaskContextKind::Package,
+        turborepo_repository::package_graph::PackageTaskContextKind::Package,
         contract.clone().into_scope_contract(),
     );
     let environment = toolchain::TaskIOEnvironment::new(
@@ -3017,7 +3029,7 @@ fn contribution_reports_identity_resolution_and_prune_facts_without_a_toolchain(
     let plan = prune_domains[0]
         .plan(
             &["api".to_string()],
-            &crate::prune_knowledge::PruneOptions::default(),
+            &turborepo_repository::prune_knowledge::PruneOptions::default(),
         )
         .unwrap()
         .expect("a requested Go scope has a prune plan");
@@ -3119,7 +3131,7 @@ async fn contribution_builds_a_rootless_graph_from_in_memory_observation() {
         .expect("api task context");
     assert_eq!(
         api.kind(),
-        crate::package_graph::PackageTaskContextKind::Package
+        turborepo_repository::package_graph::PackageTaskContextKind::Package
     );
     assert_eq!(api.toolchain(), Some(&ToolchainId::GO));
     assert_eq!(api.directory().to_unix().as_str(), "apps/api");
@@ -3147,7 +3159,7 @@ async fn contribution_builds_a_rootless_graph_from_in_memory_observation() {
         .expect("aggregate task context");
     assert_eq!(
         aggregate.kind(),
-        crate::package_graph::PackageTaskContextKind::Aggregate
+        turborepo_repository::package_graph::PackageTaskContextKind::Aggregate
     );
     assert!(aggregate.native_tasks().get("build").is_some());
     // Verification and formatting are module-scoped: `go fmt` has no
@@ -3188,8 +3200,9 @@ async fn contribution_merges_javascript_and_go_scopes_without_colliding() {
     let response = StaticPackageDiscovery::from(DiscoveryResponse {
         package_manager: JsPackageManager::npm(),
         workspaces: vec![
-            crate::discovery::WorkspaceData::new(javascript.clone(), None).unwrap(),
-            crate::discovery::WorkspaceData::new(lib_javascript.clone(), None).unwrap(),
+            turborepo_repository::discovery::WorkspaceData::new(javascript.clone(), None).unwrap(),
+            turborepo_repository::discovery::WorkspaceData::new(lib_javascript.clone(), None)
+                .unwrap(),
         ],
     });
     let manifests = HashMap::from([
@@ -3205,16 +3218,15 @@ async fn contribution_merges_javascript_and_go_scopes_without_colliding() {
     let graph = PackageGraph::builder(&root, PackageJson::default())
         .with_package_discovery(response)
         .with_package_json_loader(move |path: &AbsoluteSystemPath| {
-            manifests
-                .get(path)
-                .cloned()
-                .ok_or_else(|| crate::package_json::Error::Io {
+            manifests.get(path).cloned().ok_or_else(|| {
+                turborepo_repository::package_json::Error::Io {
                     operation: "manifest_loader",
                     source: std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         "missing fixture manifest",
                     ),
-                })
+                }
+            })
         })
         .without_external_dependencies()
         .with_contributor(std::sync::Arc::new(contributor))
@@ -3308,7 +3320,9 @@ async fn go_module_and_javascript_package_can_share_a_name() {
     let javascript = root.join_components(&["packages", "js-pkg", "package.json"]);
     let response = StaticPackageDiscovery::from(DiscoveryResponse {
         package_manager: JsPackageManager::npm(),
-        workspaces: vec![crate::discovery::WorkspaceData::new(javascript.clone(), None).unwrap()],
+        workspaces: vec![
+            turborepo_repository::discovery::WorkspaceData::new(javascript.clone(), None).unwrap(),
+        ],
     });
     let manifests = HashMap::from([(
         javascript.clone(),
@@ -3318,16 +3332,15 @@ async fn go_module_and_javascript_package_can_share_a_name() {
     let graph = PackageGraph::builder(&root, PackageJson::default())
         .with_package_discovery(response)
         .with_package_json_loader(move |path: &AbsoluteSystemPath| {
-            manifests
-                .get(path)
-                .cloned()
-                .ok_or_else(|| crate::package_json::Error::Io {
+            manifests.get(path).cloned().ok_or_else(|| {
+                turborepo_repository::package_json::Error::Io {
                     operation: "manifest_loader",
                     source: std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         "missing fixture manifest",
                     ),
-                })
+                }
+            })
         })
         .without_external_dependencies()
         .with_contributor(std::sync::Arc::new(contributor))
