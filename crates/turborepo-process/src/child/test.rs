@@ -990,6 +990,57 @@ async fn test_detect_killed_someone_else(use_pty: bool) {
     assert_matches!(exit, Some(ChildExit::Finished(Some(3))));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn test_pty_wait_is_cancel_safe_and_preserves_ordered_output() {
+    use std::io::Read as _;
+
+    let _guard = super::test_guard::PtyTestGuard::acquire();
+    let mut cmd = Command::new("sh");
+    cmd.args([
+        "-c",
+        "printf 'first\\n'; sleep 0.2; printf 'second\\n'; exit 1",
+    ]);
+    let super::handle::SpawnResult {
+        mut handle,
+        io,
+        controller,
+        ..
+    } = super::handle::ChildHandle::spawn_pty(cmd, PtySize::default(), None, false)
+        .expect("failed to spawn PTY child");
+
+    let cancelled = tokio::time::timeout(Duration::from_millis(20), handle.wait()).await;
+    assert!(
+        cancelled.is_err(),
+        "cancelled wait should not observe an early exit"
+    );
+
+    let exit = tokio::time::timeout(Duration::from_secs(5), handle.wait())
+        .await
+        .expect("blocking PTY wait should observe the child exit")
+        .expect("PTY wait should not fail");
+    assert_eq!(exit, Some(1), "normal exit code 1 must stay an exit code");
+
+    assert_eq!(
+        handle.wait().await.expect("repeated wait should not fail"),
+        Some(1),
+        "repeated wait must report the same exit code"
+    );
+
+    drop(controller);
+    let ChildOutput::Pty(mut output) = io.output.expect("PTY output reader") else {
+        panic!("expected PTY output");
+    };
+    let mut bytes = Vec::new();
+    output
+        .read_to_end(&mut bytes)
+        .expect("failed to read PTY output");
+    let output = String::from_utf8_lossy(&bytes);
+    let first = output.find("first").expect("missing first line");
+    let second = output.find("second").expect("missing second line");
+    assert!(first < second, "output arrived out of order:\n{output}");
+}
+
 #[test_case(false)]
 #[test_case(TEST_PTY)]
 #[tokio::test]

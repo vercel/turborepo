@@ -10,8 +10,8 @@ use tokio::process::Command as TokioCommand;
 use tracing::debug;
 
 use super::{
-    ChildHandle, ChildHandleImpl, PtyIo, PtyProcess, SpawnResult, spawn_pty_process, take_pty_io,
-    take_tokio_io,
+    ChildHandle, ChildHandleImpl, PtyHandle, PtyIo, PtyProcess, SpawnResult, spawn_pty_process,
+    take_pty_io, take_tokio_io,
 };
 use crate::{
     Command, PtySize,
@@ -212,7 +212,7 @@ impl ChildHandle {
         Ok(SpawnResult {
             handle: ChildHandle {
                 pid,
-                imp: ChildHandleImpl::Pty(child),
+                imp: ChildHandleImpl::Pty(PtyHandle::new(child)?),
                 scope,
             },
             io: ChildIO { stdin, output },
