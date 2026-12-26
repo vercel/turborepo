@@ -46,6 +46,10 @@ mod exec;
 mod exec_managed_test;
 mod executable_permissions;
 mod experimental_otel_test;
+// Give libtest a distinct filter: `trace_test::` also matches
+// `turbo_trace_test::`.
+#[path = "trace_test.rs"]
+mod experimental_trace_test;
 mod filter_run_test;
 mod final_hash_contract;
 mod find_correct_turbo_test;
@@ -119,7 +123,6 @@ mod task_filter_package_scope_test;
 mod telemetry_close_test;
 mod toolchain_scope_test;
 mod trace_task_definitions_test;
-mod trace_test;
 mod tui_test;
 mod turbo_trace_test;
 mod unnamed_packages_test;

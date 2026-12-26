@@ -11,6 +11,9 @@ import {
   partitionCrates
 } from "./partition-rust-tests.mjs";
 
+const CLI_FILTER =
+  "-- --skip experimental_trace_test:: --skip trace_task_definitions_test::";
+
 const CRATES = [
   "turbo",
   "turbopath",
@@ -58,10 +61,7 @@ test("skips every shard when no Cargo tests are affected", () => {
     CRATES
   );
   for (const shard of [1, 2, 3]) {
-    assert.equal(
-      cargoShardArgs({ crates, shard, total: 3, windows: false }),
-      SKIP
-    );
+    assert.equal(cargoShardArgs({ crates, shard, total: 3 }), SKIP);
   }
 });
 
@@ -90,24 +90,34 @@ for (const total of [2, 3]) {
   });
 }
 
-test("skips empty shards and drops trace crates on Windows", () => {
+test("CI pauses experimental trace suites before partitioning, not query or boundaries", () => {
+  const crates = [...CRATES, "turbo-trace"];
+  const all = cargoShardArgs({ crates });
   assert.equal(
-    cargoShardArgs({ crates: ["wax"], shard: 2, total: 3, windows: false }),
+    all,
+    `-p turbo -p turbo-trace -p turbopath -p turborepo-cache -p wax ${CLI_FILTER}`
+  );
+  const shards = [1, 2, 3].map((shard) =>
+    cargoShardArgs({ crates, shard, total: 3 })
+  );
+  assert.equal(shards[0], `-p turbo ${CLI_FILTER}`);
+  assert.deepEqual(
+    shards
+      .slice(1)
+      .flatMap((line) =>
+        line
+          .split("-p ")
+          .slice(1)
+          .map((name) => name.trim())
+      )
+      .sort(),
+    ["turbo-trace", "turbopath", "turborepo-cache", "wax"]
+  );
+  assert.equal(
+    cargoShardArgs({ crates: ["turborepo-trace", "turborepo-trace-lang-js"] }),
     SKIP
   );
-  assert.equal(
-    cargoShardArgs({ crates: ["wax"], shard: 1, total: 3, windows: false }),
-    "-p wax"
-  );
-  assert.equal(
-    cargoShardArgs({
-      crates: ["turbo", "turborepo-trace", "turborepo-trace-store", "wax"],
-      shard: undefined,
-      total: 1,
-      windows: true
-    }),
-    "-p turbo -p wax"
-  );
+  assert.equal(cargoShardArgs({ crates: ["wax"], shard: 2, total: 3 }), SKIP);
 });
 
 test("only passes the integration targets owned by this shard", () => {
@@ -124,8 +134,7 @@ test("only passes the integration targets owned by this shard", () => {
     cargoShardArgs({
       ...selectionFromDryRun(dry, crates),
       shard: index,
-      total,
-      windows: false
+      total
     });
   assert.equal(shard(1, 2), "-p turbo --test affected --test watch");
   assert.equal(shard(2, 2), "-p turborepo-cache");
@@ -143,7 +152,7 @@ test("only passes the integration targets owned by this shard", () => {
     "-p turbo --test affected --test watch\n-p turborepo-cache --test roundtrip --test watch"
   );
   delete task.resolvedTaskDefinition;
-  assert.equal(shard(1, 2), "-p turbo");
+  assert.equal(shard(1, 2), `-p turbo ${CLI_FILTER}`);
 });
 
 test("library-only packages keep doctests and features without filtering other packages", () => {
@@ -223,7 +232,7 @@ test("unsafe or incomplete target lists keep the whole crate", () => {
   ]) {
     assert.equal(
       cargoShardArgs({ crates: ["turbo"], binaries: { turbo: names } }),
-      "-p turbo"
+      `-p turbo ${CLI_FILTER}`
     );
   }
 });

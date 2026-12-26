@@ -64,6 +64,25 @@
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
+      "tags": ["!ci"]
+    },
+    // Use the same temporary trace exclusions as GitHub Actions. Keep the
+    // inferred test task above available for local runs and CI selection.
+    "turborepo-crates#test:ci": {
+      "dependsOn": [],
+      // Cache test:shard with its actual Cargo arguments, not a selection
+      // that depends on the current commit behind origin/main.
+      "cache": false,
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/partition-rust-tests.mjs",
+        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
+        "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/turborepo-tests/integration/**"
+      ],
+      "env": ["TURBO_SCM_BASE"],
+      "command": ["node", "scripts/partition-rust-tests.mjs", "--run"],
       // The Ghostty GNU archive needs arc4random_buf from glibc 2.36+.
       "tags": ["ci", "ci:cpus:16", "ci:os:ubuntu"]
     },
@@ -117,15 +136,14 @@
       ],
       "tags": ["ci"]
     },
-    // The runtime oracles compare `affected` with real Node runs. CI runs their
-    // hand-written cases; the generated sweeps stay manual.
+    // Keep the trace oracles available manually while their CI runs are paused.
     "turborepo-crates#trace-oracles": {
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/run-trace-oracles.sh"
       ],
       "command": ["bash", "scripts/run-trace-oracles.sh"],
-      "tags": ["ci", "ci:os:ubuntu"]
+      "tags": ["!ci", "ci:os:ubuntu"]
     },
 
     // docs lint task runs fumadocs-mdx

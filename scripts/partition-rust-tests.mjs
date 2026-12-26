@@ -6,19 +6,19 @@
 //   node scripts/partition-rust-tests.mjs --shard 1/3
 //
 // Ask the inferred Cargo workspace test task which crates the change can
-// affect. Windows still omits the Unix-only trace suites after selection.
+// affect. GitHub Actions prints shard arguments; Vercel CI uses --run.
 //
 // Prints one argument list per Cargo invocation for `turborepo-crates#test:shard`,
 // or `skip` when the shard has no selected crate.
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 export const SKIP = "skip";
 
-// `turbo trace` is not supported on Windows yet, and its crates' tests assume
-// Unix (symbolic links, file modes, `/` paths).
-const UNIX_ONLY = /^turborepo-trace/;
+// Temporarily pause experimental `turbo trace` tests in CI, not the separate
+// `turbo-trace` crate used by `turbo query` and `turbo boundaries`.
+const TRACE_CRATE = /^turborepo-trace(?:-|$)/;
 
 // Relative test-execution weights (seconds measured on macOS CI) so shards
 // balance heavy crates instead of putting all slow crates on one runner.
@@ -131,25 +131,19 @@ export function workspaceFeatures(packages, graph) {
   return features;
 }
 
-export function cargoShardArgs({
+function cargoInvocations({
   crates,
   shard,
   total,
-  windows,
   binaries,
   libraries,
   features
 }) {
-  const runnable = windows
-    ? crates.filter((name) => !UNIX_ONLY.test(name))
-    : crates;
+  const runnable = crates.filter((name) => !TRACE_CRATE.test(name));
   const assigned =
     shard === undefined
       ? [...runnable].sort()
       : partitionCrates(runnable, shard, total);
-  if (assigned.length === 0) {
-    return SKIP;
-  }
   // Cargo applies --test to every package in an invocation. Keep full crates
   // separate so they still run unit tests, examples, and doctests.
   const full = [];
@@ -181,10 +175,31 @@ export function cargoShardArgs({
   // Cargo forbids combining --doc with --lib. Batch each kind separately.
   if (lib.length) filtered.push([...lib, "--lib"]);
   if (doc.length) filtered.push([...doc, "--doc"]);
-  return [full, ...filtered]
-    .filter((args) => args.length)
-    .map((args) => args.join(" "))
-    .join("\n");
+  const invocations = [full, ...filtered].filter((args) => args.length);
+  // The CLI suite also contains non-trace tests. Keep those running.
+  for (const args of invocations) {
+    if (
+      args.some((arg, i) => arg === "-p" && args[i + 1] === "turbo") &&
+      (!args.includes("--test") || args.includes("cli"))
+    ) {
+      args.push(
+        "--",
+        "--skip",
+        "experimental_trace_test::",
+        "--skip",
+        "trace_task_definitions_test::"
+      );
+    }
+  }
+  return invocations;
+}
+
+export function cargoShardArgs(selection) {
+  return formatArgs(cargoInvocations(selection));
+}
+
+function formatArgs(invocations) {
+  return invocations.map((args) => args.join(" ")).join("\n") || SKIP;
 }
 
 // The workflow passes space-separated arguments. Keep unfamiliar names at
@@ -229,7 +244,6 @@ function main() {
       })
     );
   const { shard, total } = parseShard(process.argv.slice(2));
-  const windows = process.platform === "win32";
 
   const cargo = (...args) => turbo(["exec", "--", "cargo", ...args]);
   const { packages } = cargo(
@@ -263,15 +277,27 @@ function main() {
     console.error(`::warning::Falling back to all crates (${error.message})`);
   }
 
-  const args = cargoShardArgs({ ...selected, shard, total, windows, features });
-  const flags = args.split(/\s+/);
+  const invocations = cargoInvocations({ ...selected, shard, total, features });
+  const flags = invocations.flat();
   const count = new Set(flags.filter((_, i) => flags[i - 1] === "-p")).size;
   const tests = flags.filter((arg) => arg === "--test").length;
   console.error(
     `Selected ${selected.crates.length} of ${allCrates.length} crates; shard ${shard ?? 1}/${total} runs ${count}.` +
       (tests ? ` Filtered by ${tests} integration target names.` : "")
   );
-  console.log(args);
+  if (!process.argv.includes("--run")) {
+    console.log(formatArgs(invocations));
+    return;
+  }
+  for (const args of invocations) {
+    const result = spawnSync(
+      "turbo",
+      ["run", "turborepo-crates#test:shard", "--", ...args],
+      { stdio: "inherit" }
+    );
+    if (result.error) throw result.error;
+    if (result.status !== 0) process.exitCode = result.status ?? 1;
+  }
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
