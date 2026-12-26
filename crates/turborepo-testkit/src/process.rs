@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) fn wait_for_process_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
+pub fn wait_for_process_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -20,7 +20,7 @@ pub(crate) fn wait_for_process_exit(child: &mut Child, timeout: Duration) -> Exi
 }
 
 #[cfg(unix)]
-pub(crate) mod unix {
+pub mod unix {
     #[cfg(target_os = "linux")]
     use std::fs;
     use std::{
@@ -37,12 +37,12 @@ pub(crate) mod unix {
     /// Owns a fixture's process group, including descendants holding output
     /// pipes. Never signal the test runner's own group, or a recycled group
     /// after teardown.
-    pub(crate) struct TaskTreeGuard {
+    pub struct TaskTreeGuard {
         pgid: Option<i32>,
     }
 
     impl TaskTreeGuard {
-        pub(crate) fn new(task_pid: i32) -> Self {
+        pub fn new(task_pid: i32) -> Self {
             let own_group = getpgid(None).map(Pid::as_raw).unwrap_or(0);
             let pgid = getpgid(Some(Pid::from_raw(task_pid)))
                 .ok()
@@ -51,7 +51,7 @@ pub(crate) mod unix {
             Self { pgid }
         }
 
-        pub(crate) fn disarm(&mut self) {
+        pub fn disarm(&mut self) {
             self.pgid = None;
         }
     }
@@ -86,7 +86,7 @@ pub(crate) mod unix {
         true
     }
 
-    pub(crate) fn wait_for_process_gone(pid: i32, timeout: Duration) {
+    pub fn wait_for_process_gone(pid: i32, timeout: Duration) {
         let start = Instant::now();
         while process_exists(pid) {
             if start.elapsed() > timeout {

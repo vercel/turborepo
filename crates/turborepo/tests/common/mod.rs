@@ -4,11 +4,11 @@
     not(feature = "native-tls"),
     any(target_os = "linux", target_os = "macos")
 ))]
-pub mod docs_upstream;
+pub(crate) mod docs_upstream;
 #[cfg(windows)]
-pub use turborepo_testkit::windows_arm64_host;
-pub use turborepo_testkit::{combined_output, process, process_launcher};
-pub mod setup;
+pub(crate) use turborepo_testkit::windows_arm64_host;
+pub(crate) use turborepo_testkit::{combined_output, process, process_launcher};
+pub(crate) mod setup;
 
 use std::{
     fs,
@@ -112,7 +112,7 @@ pub(crate) fn run_turbo(test_dir: &Path, args: &[&str]) -> Output {
 }
 
 /// Run turbo with standard env var suppression plus additional env overrides.
-pub fn run_turbo_with_env(test_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+pub(crate) fn run_turbo_with_env(test_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     turborepo_testkit::run_turbo_with_env(test_dir, args, env)
 }
 

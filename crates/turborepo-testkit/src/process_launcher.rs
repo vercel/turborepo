@@ -19,7 +19,7 @@ use super::process::unix::TaskTreeGuard;
 use super::{ambient_turbo_env_keys, process::wait_for_process_exit};
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Entrypoint {
+pub enum Entrypoint {
     Standalone,
     NpmWrapper,
     #[cfg(unix)]
@@ -27,7 +27,7 @@ pub(crate) enum Entrypoint {
 }
 
 /// Keep this alive until all launched processes have finished.
-pub(crate) struct ProcessLauncher {
+pub struct ProcessLauncher {
     install: TempDir,
     pub standalone: PathBuf,
     pub packaged_binary: PathBuf,
@@ -36,7 +36,7 @@ pub(crate) struct ProcessLauncher {
 }
 
 impl ProcessLauncher {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let install = tempfile::Builder::new()
             .prefix("turbo installed wrapper ")
             .tempdir()
@@ -55,7 +55,7 @@ impl ProcessLauncher {
     /// Materialize only published launcher/manifest and the host optional
     /// package. Copies (not symlinks) ensure native local handoff is
     /// exercised too.
-    pub(crate) fn install_package(root: &Path, binary: &Path) -> (PathBuf, PathBuf) {
+    pub fn install_package(root: &Path, binary: &Path) -> (PathBuf, PathBuf) {
         let source = crate::workspace_root()
             .expect("workspace root")
             .join("packages/turbo");
@@ -110,7 +110,7 @@ impl ProcessLauncher {
 
     /// Shared cwd/env/stdio defaults; callers may override args, env and stdio,
     /// or pass this command to a platform-specific terminal harness.
-    pub(crate) fn command(&self, entry: Entrypoint, cwd: &Path) -> Command {
+    pub fn command(&self, entry: Entrypoint, cwd: &Path) -> Command {
         match entry {
             Entrypoint::Standalone => self.prepare(Command::new(&self.standalone), cwd),
             Entrypoint::NpmWrapper => self.wrapper_command(&self.wrapper, cwd),
@@ -126,7 +126,7 @@ impl ProcessLauncher {
 
     /// A launcher installed in another tree, such as one that lacks the host
     /// platform package, with the same defaults as `command`.
-    pub(crate) fn wrapper_command(&self, wrapper: &Path, cwd: &Path) -> Command {
+    pub fn wrapper_command(&self, wrapper: &Path, cwd: &Path) -> Command {
         let mut command = Command::new(&self.node);
         command.arg(wrapper);
         self.prepare(command, cwd)
@@ -197,7 +197,7 @@ fn capture(mut reader: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
 /// Owns the launcher and its group on panic/timeout. Register task groups that
 /// native turbo starts separately with `track_task`, as in graceful shutdown
 /// tests.
-pub(crate) struct CapturedProcess {
+pub struct CapturedProcess {
     pub child: Child,
     stdout: Receiver<Vec<u8>>,
     stderr: Receiver<Vec<u8>>,
@@ -208,7 +208,7 @@ pub(crate) struct CapturedProcess {
 }
 
 impl CapturedProcess {
-    pub(crate) fn spawn(command: &mut Command) -> Self {
+    pub fn spawn(command: &mut Command) -> Self {
         let child = command.spawn().expect("failed spawning fixture entrypoint");
         #[cfg(unix)]
         let trees = vec![TaskTreeGuard::new(child.id() as i32)];
@@ -227,12 +227,12 @@ impl CapturedProcess {
     }
 
     #[cfg(unix)]
-    pub(crate) fn track_task(&mut self, pid: i32) {
+    pub fn track_task(&mut self, pid: i32) {
         self.trees.push(TaskTreeGuard::new(pid));
         self.task_pids.push(pid);
     }
 
-    pub(crate) fn finish(mut self, timeout: Duration) -> Output {
+    pub fn finish(mut self, timeout: Duration) -> Output {
         let status = wait_for_process_exit(&mut self.child, timeout);
         let stdout = self
             .stdout
