@@ -131,13 +131,29 @@ export function workspaceFeatures(packages, graph) {
   return features;
 }
 
+// On Windows the CLI alone took 255s versus ~30s of tests on each other
+// runner. Move expensive suites to those runners. Libtest matches substrings;
+// shard 1 keeps the complement, including newly added suites.
+const WINDOWS_CLI_GROUPS = [
+  [], // Shard 1 runs everything not explicitly assigned below.
+  ["cargo_workspace_test::", "affected_test::", "query_test::"],
+  ["go_workspace_test::", "watch_test::", "uv_workspace_test::", "prune_test::"]
+];
+
+function targetNames(names) {
+  return Array.isArray(names) && names.length && names.every(isTargetName)
+    ? [...new Set(names)].sort()
+    : undefined;
+}
+
 function cargoInvocations({
   crates,
   shard,
   total,
   binaries,
   libraries,
-  features
+  features,
+  platform
 }) {
   const runnable = crates.filter((name) => !TRACE_CRATE.test(name));
   const assigned =
@@ -150,9 +166,30 @@ function cargoInvocations({
   const filtered = [];
   const lib = [];
   const doc = [];
+  const splitCli =
+    platform === "win32" &&
+    total === WINDOWS_CLI_GROUPS.length &&
+    shard !== undefined &&
+    runnable.includes("turbo") &&
+    libraries?.turbo === undefined &&
+    (targetNames(binaries?.turbo)?.includes("cli") ?? true);
+  if (splitCli && !assigned.includes("turbo")) assigned.push("turbo");
   for (const crate of assigned) {
     const args = ["-p", crate, ...(features?.get(crate) ?? [])];
     const names = binaries?.[crate];
+    if (splitCli && crate === "turbo") {
+      // Only the original owner runs unit tests and other integration targets.
+      const targets = shard === 1 ? targetNames(names) : ["cli"];
+      for (const target of targets ?? []) args.push("--test", target);
+      const group = shard - 1;
+      args.push("--", ...WINDOWS_CLI_GROUPS[group]);
+      // If filters overlap, the first matching group owns the test.
+      const exclude =
+        shard === 1 ? WINDOWS_CLI_GROUPS : WINDOWS_CLI_GROUPS.slice(0, group);
+      for (const pattern of exclude.flat()) args.push("--skip", pattern);
+      filtered.push(args);
+      continue;
+    }
     const library = libraries?.[crate];
     if (library !== undefined) {
       if (names !== undefined || typeof library?.doctests !== "boolean") {
@@ -163,13 +200,14 @@ function cargoInvocations({
       }
       continue;
     }
-    if (!Array.isArray(names) || !names.length || !names.every(isTargetName)) {
+    const targets = targetNames(names);
+    if (!targets) {
       full.push(...args);
       continue;
     }
     // A target name in one package may also exist in another. Do not
     // select the other package's binary by combining their filters.
-    for (const name of [...new Set(names)].sort()) args.push("--test", name);
+    for (const name of targets) args.push("--test", name);
     filtered.push(args);
   }
   // Cargo forbids combining --doc with --lib. Batch each kind separately.
@@ -182,8 +220,8 @@ function cargoInvocations({
       args.some((arg, i) => arg === "-p" && args[i + 1] === "turbo") &&
       (!args.includes("--test") || args.includes("cli"))
     ) {
+      if (!args.includes("--")) args.push("--");
       args.push(
-        "--",
         "--skip",
         "experimental_trace_test::",
         "--skip",
@@ -277,7 +315,13 @@ function main() {
     console.error(`::warning::Falling back to all crates (${error.message})`);
   }
 
-  const invocations = cargoInvocations({ ...selected, shard, total, features });
+  const invocations = cargoInvocations({
+    ...selected,
+    shard,
+    total,
+    features,
+    platform: process.platform
+  });
   const flags = invocations.flat();
   const count = new Set(flags.filter((_, i) => flags[i - 1] === "-p")).size;
   const tests = flags.filter((arg) => arg === "--test").length;

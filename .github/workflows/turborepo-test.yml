@@ -338,8 +338,8 @@ jobs:
           args=$(node scripts/partition-rust-tests.mjs --shard ${{ matrix.shard }}/${{ matrix.os.shards }})
           # Each line is a separate invocation. Never mix --test with full crates.
           printf 'args<<END_ARGS\n%s\nEND_ARGS\n' "$args" >> "$GITHUB_OUTPUT"
-          # Only the shard building the CLI can seed its dependency graph.
-          if [[ $args =~ (^|[[:space:]])-p[[:space:]]turbo([[:space:]]|$) ]]; then
+          # Windows splits the CLI across runners. Only shard 1 seeds the shared cache.
+          if [[ ${{ matrix.shard }} == 1 && $args =~ (^|[[:space:]])-p[[:space:]]turbo([[:space:]]|$) ]]; then
             echo "builds-cli=true" >> "$GITHUB_OUTPUT"
           fi
         shell: bash
