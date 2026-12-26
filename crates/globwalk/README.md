@@ -1,4 +1,4 @@
-# turborepo-globwalk
+# globwalk
 
 ## Purpose
 
@@ -8,7 +8,7 @@ Glob pattern matching and directory walking for Turborepo. Wraps `wax` with Turb
 
 ```
 User glob string
-    └── turborepo-globwalk
+    └── globwalk
         ├── Escape special characters wax doesn't support
         ├── Normalize glob syntax
         └── wax (actual matching)

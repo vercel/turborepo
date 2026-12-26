@@ -12,7 +12,7 @@ concept = "What a task saves to the cache and how a cache hit is replayed."
 workspace = true
 
 [dependencies]
-globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
+globwalk = { version = "0.1.0", path = "../globwalk" }
 itertools = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["sync", "rt"] }
