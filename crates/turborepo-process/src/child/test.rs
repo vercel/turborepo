@@ -996,11 +996,13 @@ async fn test_pty_wait_is_cancel_safe_and_preserves_ordered_output() {
     use std::io::Read as _;
 
     let _guard = super::test_guard::PtyTestGuard::acquire();
-    let mut cmd = Command::new("sh");
+    let mut cmd = Command::new("node");
     cmd.args([
-        "-c",
-        "printf 'first\\n'; sleep 0.2; printf 'second\\n'; exit 1",
+        "-e",
+        "process.stdout.write('first\\n'); setTimeout(() => { process.stdout.write('second\\n'); \
+         process.exit(1); }, 200)",
     ]);
+    cmd.open_stdin();
     let super::handle::SpawnResult {
         mut handle,
         io,
@@ -1008,6 +1010,14 @@ async fn test_pty_wait_is_cancel_safe_and_preserves_ordered_output() {
         ..
     } = super::handle::ChildHandle::spawn_pty(cmd, PtySize::default(), None, false)
         .expect("failed to spawn PTY child");
+    let ChildOutput::Pty(mut output) = io.output.expect("PTY output reader") else {
+        panic!("expected PTY output");
+    };
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = output.read_to_end(&mut bytes);
+        (bytes, result)
+    });
 
     let cancelled = tokio::time::timeout(Duration::from_millis(20), handle.wait()).await;
     assert!(
@@ -1028,13 +1038,8 @@ async fn test_pty_wait_is_cancel_safe_and_preserves_ordered_output() {
     );
 
     drop(controller);
-    let ChildOutput::Pty(mut output) = io.output.expect("PTY output reader") else {
-        panic!("expected PTY output");
-    };
-    let mut bytes = Vec::new();
-    output
-        .read_to_end(&mut bytes)
-        .expect("failed to read PTY output");
+    let (bytes, result) = reader.join().expect("PTY output reader thread");
+    result.expect("failed to read PTY output");
     let output = String::from_utf8_lossy(&bytes);
     let first = output.find("first").expect("missing first line");
     let second = output.find("second").expect("missing second line");
