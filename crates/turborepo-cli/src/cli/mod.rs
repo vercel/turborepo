@@ -885,19 +885,14 @@ async fn dispatch_command(
             .await
         }
         Command::Unlink => {
-            let event = CommandEventBuilder::new("unlink").with_parent(root_telemetry);
-            event.track_call();
-            if cli_args.test_run {
-                turborepo_stdio::stdoutln!("Unlink test run successful");
-                return Ok(0);
-            }
-
-            let base = config_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            event.track_ui_mode(base.ui_mode());
-
-            unlink::unlink(&base)?;
-
-            Ok(0)
+            dispatch(unlink::Unlink, root_telemetry, || {
+                if cli_args.test_run {
+                    return Ok(unlink::UnlinkContext::TestRun);
+                }
+                config_ctx(cli_args, repo_root, version, color_config, env, resolved)
+                    .map(|base| unlink::UnlinkContext::Config(Box::new(base)))
+            })
+            .await
         }
         Command::Run {
             run_args,
