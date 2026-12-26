@@ -408,3 +408,29 @@ fn in_process_run_executes_tasks_with_the_isolated_env_policy() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn in_process_run_selects_managed_tools_for_a_locked_repository() -> Result<()> {
+    let repo = TestRepo::builder()
+        .file(
+            "package.json",
+            r#"{"name":"synthetic","private":true,"packageManager":"npm@10.5.0","workspaces":["apps/*"]}"#,
+        )
+        .file(
+            "apps/web/package.json",
+            r#"{"name":"web","scripts":{"build":"exit 0"}}"#,
+        )
+        .file(
+            "turbo.json",
+            r#"{"futureFlags":{"experimentalSetup":true},"tasks":{"build":{"cache":false}}}"#,
+        )
+        .file("turbo.lock", "{not a lock}")
+        .build()?;
+
+    let error = repo
+        .run(&["run", "build"])
+        .expect_err("a malformed turbo.lock must fail managed selection");
+    let error = format!("{error:#}");
+    assert!(error.contains("turbo setup"), "{error}");
+    Ok(())
+}

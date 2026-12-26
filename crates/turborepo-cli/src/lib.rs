@@ -32,7 +32,8 @@ pub mod test_support {
     };
 
     /// Resolves a `turbo run` invocation the way the CLI does and returns the
-    /// input a [`turborepo_run::builder::RunBuilder`] takes.
+    /// input a [`turborepo_run::builder::RunBuilder`] takes, including the
+    /// managed tool selection the run command applies.
     ///
     /// `args` is a full argument line, program name first, as
     /// `Args::parse_args` takes it. The run reads `repo_root` as its
@@ -54,7 +55,8 @@ pub mod test_support {
             env,
         )
         .map_err(|error| error.to_string())?;
-        Ok(ctx.run_builder_input())
+        ctx.managed_builder_input()
+            .map_err(|error| error.to_string())
     }
 }
 
