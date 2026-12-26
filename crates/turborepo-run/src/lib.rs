@@ -62,7 +62,7 @@ use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_scope::Selection;
 use turborepo_signals::SignalHandler;
 use turborepo_style::ColorConfig;
-use turborepo_task_executor::{ExecConfig, Visitor};
+use turborepo_task_executor::{ExecConfig, TaskRunner, Visitor};
 use turborepo_task_graph::{Built, TaskGraph};
 use turborepo_task_hash::{
     GlobalHashes, GlobalInputs, HashPlan, PackageInputsHashes, PrecomputedTask, TaskHasher,
@@ -762,6 +762,7 @@ impl Run {
         let Some(task_access) = self.plan.task_access.as_ref() else {
             unreachable!("runs are built with a session cache");
         };
+        let dry_run = run_opts.dry_run.is_some();
         let mut visitor = Visitor::new(
             self.plan.workspace.as_ref(),
             self.session.run_cache().clone(),
@@ -777,7 +778,7 @@ impl Run {
             self.services.processes.clone(),
             hash_inputs.task_env.clone(),
             &hash_inputs.global.env,
-            is_watch,
+            TaskRunner::new(is_watch, dry_run),
             self.plan.micro_frontend_configs.as_ref(),
             hash_inputs.external_deps_hashes.clone(),
         )
@@ -786,9 +787,7 @@ impl Run {
         if let Some(tools) = &self.plan.managed_environment {
             visitor = visitor.with_managed_environment(tools.clone());
         }
-        if self.plan.opts.run_opts.dry_run.is_some() {
-            visitor.dry_run();
-        } else if let Some(pane_size_rx) = pane_size_rx {
+        if !dry_run && let Some(pane_size_rx) = pane_size_rx {
             spawn_pty_resize_listener(self.services.processes.clone(), pane_size_rx);
         }
 

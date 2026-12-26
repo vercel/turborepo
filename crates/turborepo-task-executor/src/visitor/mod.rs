@@ -1,6 +1,7 @@
 mod command;
 mod exec;
 mod recursive_invocation;
+mod runner;
 
 use std::{
     borrow::Cow,
@@ -17,35 +18,36 @@ use globwalk::{MatchPath, Matcher, PatternSet};
 use itertools::Itertools;
 use miette::{Diagnostic, NamedSource, SourceSpan};
 pub use recursive_invocation::command_invokes_turbo;
+pub use runner::TaskRunner;
 use tokio::{sync::mpsc, task::JoinError};
-use tracing::{Instrument, Span, debug};
+use tracing::Instrument;
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_log::{
-    RunErrorScope, RunEvent, RunEventSender, TrackedErrors,
+    RunEventSender,
     grouping::{GroupingLayer, GroupingMode},
 };
 use turborepo_microfrontends_config::MicrofrontendsConfigs;
 use turborepo_process::ProcessManager;
 use turborepo_repository::package_graph::{PackageName, PackageTaskContext, ROOT_PKG_NAME};
-use turborepo_run_cache::{RunCache, TaskCacheContext};
+use turborepo_run_cache::RunCache;
 use turborepo_run_context::Workspace;
 use turborepo_run_summary::{
     self as summary, GlobalHashSummary, RunReport, RunTracker, SummaryConfig, SummaryState,
-    TaskState, TaskTracker,
+    TaskState,
 };
 use turborepo_scm::OidHash;
 use turborepo_spanned::TURBO_SITE;
-use turborepo_task_graph::{ExecuteError, ExecutionOptions, Message, TaskError};
+use turborepo_task_graph::{ExecuteError, ExecutionOptions, TaskError};
 use turborepo_task_hash::{
-    ComputedHashes, DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig,
+    DependencyOutputHashes, Error as TaskHashError, GlobalHashes, HashConfig,
     HashPlan, PackageInputsHashes, PrecomputedTask, TaskHashTracker, TaskHasher,
 };
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::generic::GenericEventBuilder;
 use turborepo_types::{
     EnvMode, HashTrackerCacheHitMetadata, HashTrackerDetailedMap, HashTrackerInfo,
-    ResolvedLogOrder, ResolvedLogPrefix, StopExecution,
+    ResolvedLogOrder, ResolvedLogPrefix,
 };
 
 use crate::{
@@ -57,7 +59,6 @@ type TaskJoinHandle = tokio::task::JoinHandle<Result<TaskOutcome, TaskInternalEr
 
 // This holds the whole world
 pub struct Visitor<'a, A> {
-    dry: bool,
     global_env_mode: EnvMode,
     grouping_layer: Arc<GroupingLayer>,
     manager: ProcessManager,
@@ -68,7 +69,7 @@ pub struct Visitor<'a, A> {
     run_tracker: RunTracker,
     task_access: &'a A,
     hash_plan: HashPlan<'a>,
-    is_watch: bool,
+    runner: TaskRunner,
     outcomes: Vec<TaskOutcome>,
     internal_attempts: usize,
     micro_frontends_configs: Option<&'a MicrofrontendsConfigs>,
@@ -251,7 +252,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         manager: ProcessManager,
         global_env: EnvironmentVariableMap,
         global_env_patterns: &'a [String],
-        is_watch: bool,
+        runner: TaskRunner,
         micro_frontends_configs: Option<&'a MicrofrontendsConfigs>,
         external_deps_hashes: Option<HashMap<String, String>>,
     ) -> Result<Self, Error> {
@@ -288,7 +289,6 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         let run_tracker = run_tracker.with_run_events(&run_events);
 
         Ok(Self {
-            dry: false,
             global_env_mode: exec.env_mode,
             grouping_layer,
             manager,
@@ -299,7 +299,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
             run_tracker,
             task_access,
             hash_plan: HashPlan::new(task_hasher, &repo.pkg_dep_graph, &repo.scm, exec.env_mode),
-            is_watch,
+            runner,
             outcomes: Vec::new(),
             internal_attempts: 0,
             managed_environment: None,
@@ -411,179 +411,6 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         }
     }
 
-    fn dispatch_task(
-        &self,
-        message: Message<TaskId<'static>, Result<(), StopExecution>>,
-        engine: &TaskGraph,
-        task_hashes: &mut ComputedHashes,
-        factory: &ExecContextFactory<'_, A>,
-        telemetry: &GenericEventBuilder,
-        tasks: &mut FuturesUnordered<TaskJoinHandle>,
-    ) -> Result<(), Error> {
-        let parent = Span::current();
-        let span = tracing::debug_span!(parent: &parent, "queue_task", task = %message.info);
-        let _enter = span.enter();
-        let Message { info, callback } = message;
-        let package_name = PackageName::from(info.package());
-
-        let Some(package_context) = self.repo.pkg_dep_graph.package_task_context(&package_name)
-        else {
-            return Err(Error::MissingPackage {
-                package_name: package_name.clone(),
-                task_id: info.clone(),
-            });
-        };
-        if let Some(error) = recursive_root_script(&info, &package_context) {
-            self.grouping_layer
-                .run_event_sender()
-                .emit(RunEvent::Error {
-                    scope: RunErrorScope::TaskDefinition {
-                        task: info.to_string(),
-                    },
-                    error: TrackedErrors::RecursiveError,
-                });
-            return Err(Error::RecursiveTurbo(Box::new(error)));
-        }
-
-        let task_definition = engine
-            .task_definition(&info)
-            .ok_or(Error::MissingDefinition)?;
-
-        // Move pre-computed hash and env out of the plan — each task is
-        // dispatched exactly once, so taking avoids cloning the env map.
-        let precomputed_task = task_hashes.take(&info).ok_or(Error::MissingDefinition)?;
-
-        let (task_hash, execution_env) = match precomputed_task {
-            PrecomputedTask::Ready(facts) => (facts.hash, facts.env),
-            PrecomputedTask::Deferred => {
-                if self.dry {
-                    (
-                        turborepo_task_hash::deferred_task_hash_message(&task_definition.inputs)
-                            .to_string(),
-                        EnvironmentVariableMap::default(),
-                    )
-                } else {
-                    let dependency_output_hashes = self.dependency_output_hashes(engine, &info)?;
-                    let facts = self.hash_plan.resolve(
-                        task_hashes,
-                        engine,
-                        &info,
-                        telemetry,
-                        dependency_output_hashes,
-                    )?;
-                    (facts.hash, facts.env)
-                }
-            }
-        };
-
-        debug!("task {} hash is {}", info, task_hash);
-
-        let task_cache = {
-            let _span = tracing::info_span!("task_cache_new").entered();
-            self.run_cache.task_cache(TaskCacheContext {
-                task_definition,
-                package_context: &package_context,
-                task_id: info.clone(),
-                hash: &task_hash,
-            })?
-        };
-
-        // Drop to avoid holding the span across an await
-
-        drop(_enter);
-
-        // here is where we do the logic split
-        match self.dry {
-            true => {
-                let dry_run_exec_context = factory.dry_run_exec_context(info.clone(), task_cache);
-                let run_events = self.grouping_layer.run_event_sender();
-                tasks.push(tokio::spawn(async move {
-                    Ok(dry_run_exec_context.execute_dry_run(&run_events).await)
-                }));
-            }
-            false => {
-                let takes_input = task_definition.interactive || task_definition.persistent;
-
-                let exec_context = {
-                    let _span = tracing::info_span!("exec_context_new").entered();
-                    factory.exec_context(
-                        info.clone(),
-                        task_hash,
-                        task_cache,
-                        execution_env,
-                        takes_input,
-                        self.task_access.clone(),
-                    )?
-                };
-                let Some(mut exec_context) = exec_context else {
-                    return Ok(());
-                };
-
-                let task_id_str = info.to_string();
-                let task_prefix = self.prefix(&info);
-                // The display label always includes the task name for
-                // CI group markers, even when log_prefix is None.
-                let display_label = if self.exec.single_package {
-                    info.task().to_string()
-                } else {
-                    format!("{}:{}", info.package(), info.task())
-                };
-                let task_handle = self
-                    .grouping_layer
-                    .task_with_label(&task_id_str, display_label);
-                self.grouping_layer
-                    .logger()
-                    .register_task(&task_id_str, &task_prefix);
-                let parent_span = Span::current();
-                let with_tasks = task_definition
-                    .with
-                    .iter()
-                    .flatten()
-                    .map(|task| {
-                        task.task_id()
-                            .unwrap_or_else(|| TaskId::new(info.package(), task.task()))
-                            .into_owned()
-                    })
-                    .collect::<Vec<_>>();
-                let manager = self.manager.clone();
-
-                if self.is_watch && task_definition.persistent {
-                    // In watch mode, persistent tasks are "fire-and-forget":
-                    // signal success to the engine immediately so dependent
-                    // tasks can proceed, then run the executor in a detached
-                    // background task. The child process stays tracked by
-                    // the ProcessManager for later stop_tasks() calls.
-                    let _ = callback.send(Ok(()));
-                    // Use a no-op tracker for the detached task. The real
-                    // tracker (from run_tracker.track_task) must NOT be
-                    // passed to the spawn — its sender clone would keep
-                    // ExecutionTracker::finish() blocked forever since
-                    // the persistent process never exits. This caused
-                    // Run::run() to never return, preventing the watch
-                    // loop from processing file-change events.
-                    let bg_tracker = TaskTracker::noop(info.into_owned());
-                    let (bg_callback, _) = tokio::sync::oneshot::channel();
-                    tokio::spawn(async move {
-                        let _outcome = exec_context
-                            .execute(parent_span.id(), bg_tracker, task_handle, bg_callback)
-                            .await;
-                        manager.stop_tasks(&with_tasks).await;
-                    });
-                } else {
-                    let tracker = self.run_tracker.track_task(info.into_owned());
-                    tasks.push(tokio::spawn(async move {
-                        let outcome = exec_context
-                            .execute(parent_span.id(), tracker, task_handle, callback)
-                            .await;
-                        manager.stop_tasks(&with_tasks).await;
-                        outcome
-                    }));
-                }
-            }
-        }
-        Ok(())
-    }
-
     #[tracing::instrument(skip_all)]
     pub async fn visit(
         &mut self,
@@ -595,10 +422,9 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         // task's dependency hashes are available before it is hashed.
         // This replaces the per-task serial hashing that was inside the
         // dispatch loop.
-        let mut task_hashes = turborepo_rayon_compat::block_in_place(|| {
-            let _span = tracing::info_span!("precompute_task_hashes").entered();
-            self.hash_plan.compute(&engine, telemetry, self.dry)
-        })?;
+        let mut task_hashes = self
+            .runner
+            .compute_hashes(&self.hash_plan, &engine, telemetry)?;
 
         let concurrency = self.exec.concurrency as usize;
         let (node_sender, mut node_stream) = mpsc::channel(concurrency);
@@ -615,7 +441,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         // remote artifacts instead of waiting for each task's dependencies to
         // finish. Only tasks that will try a cache restore when dispatched are
         // included: caching enabled and a command to run.
-        if !self.dry {
+        if !self.runner.is_dry() {
             self.run_cache.prefetch_remote(
                 || {
                     task_hashes
@@ -649,7 +475,8 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
             let Some(message) = message else {
                 break;
             };
-            if let Err(err) = self.dispatch_task(
+            if let Err(err) = self.runner.dispatch_task(
+                self,
                 message,
                 &engine,
                 &mut task_hashes,
@@ -744,7 +571,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
             summary,
             global_env_mode,
             hash_plan,
-            is_watch,
+            runner,
             outcomes,
             internal_attempts,
             run_tracker,
@@ -793,7 +620,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
                 &summary_hashes,
                 env_at_execution_start,
                 &repo.scm,
-                is_watch,
+                runner.is_watch(),
                 Some(hash_plan.hasher().external_deps_hash_cache()),
             )
             .await
@@ -814,10 +641,6 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
             true => task_id.task().to_string(),
             false => task_id.to_string(),
         }
-    }
-
-    pub fn dry_run(&mut self) {
-        self.dry = true;
     }
 }
 
@@ -1199,7 +1022,7 @@ mod visitor_tests {
         TaskCommandOverride, TaskDefinition, UIMode,
     };
 
-    use super::Visitor;
+    use super::{TaskRunner, Visitor};
     use crate::{ExecConfig, TaskAccessProvider, TaskGraph};
 
     #[derive(Clone)]
@@ -1437,7 +1260,7 @@ mod visitor_tests {
             ProcessManager::new(false, false),
             task_env,
             &global_env_patterns,
-            false,
+            TaskRunner::new(false, false),
             None,
             Some(external_deps_hashes),
         )

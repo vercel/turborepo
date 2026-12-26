@@ -37,7 +37,7 @@ pub use exec::{
 pub use exec_config::ExecConfig;
 pub use managed::ManagedEnvironment;
 use turbopath::AbsoluteSystemPathBuf;
-pub use visitor::{Error as VisitorError, Visitor, command_invokes_turbo};
+pub use visitor::{Error as VisitorError, TaskRunner, Visitor, command_invokes_turbo};
 
 type TaskGraph =
     turborepo_task_graph::TaskGraph<turborepo_task_graph::Built, turborepo_types::TaskDefinition>;
