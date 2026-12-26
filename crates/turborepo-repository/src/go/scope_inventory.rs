@@ -30,8 +30,7 @@ use std::collections::HashMap;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 
 use super::{
-    Error, GO_MOD, GO_WORK, GO_WORKSPACE_NAME, package_name, resolve_member_dir,
-    validate_single_workspace,
+    Error, GO_MOD, GO_WORK, GO_WORKSPACE_NAME, discovery::{resolve_member_dir, validate_single_workspace}, package_name,
 };
 use crate::toolchain::{DiscoveredPackageScope, DiscoveredPackageScopes, WorkspaceRoot};
 
