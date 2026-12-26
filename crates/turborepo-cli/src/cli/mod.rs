@@ -921,31 +921,23 @@ async fn dispatch_command(
             variables,
             schema,
         } => {
-            let Some(ref query_server) = query_server else {
+            let Some(query_server) = query_server else {
                 return Err(error::Error::QueryNotAvailable);
             };
-            let subcommand = subcommand.clone();
-            let query = query.clone();
-            let variables = variables.clone();
-            let schema = *schema;
-            let event = CommandEventBuilder::new("query").with_parent(root_telemetry);
-            event.track_call();
-
-            let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
-            event.track_ui_mode(base.ui_mode());
-
-            let query = query::run(
-                base,
-                event,
-                subcommand,
-                query,
-                variables.as_deref(),
-                schema,
-                query_server.as_ref(),
+            dispatch(
+                query::Query {
+                    subcommand: subcommand.clone(),
+                    query: query.clone(),
+                    variables: variables.clone(),
+                    schema: *schema,
+                },
+                root_telemetry,
+                || {
+                    let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
+                    Ok(query::QueryContext { base, query_server })
+                },
             )
-            .await?;
-
-            Ok(query)
+            .await
         }
         Command::Watch {
             execution_args,
