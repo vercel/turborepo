@@ -234,6 +234,11 @@ jobs:
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
 
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.22.x"
+
       - name: Add cargo problem matchers
         shell: bash
         run: echo "::add-matcher::.github/actions/setup-rust/matchers.json"
@@ -424,6 +429,11 @@ jobs:
         uses: ./.github/actions/setup-ghostty
         with:
           target: aarch64-apple-darwin
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.22.x"
 
       - name: Run ignored integration tests
         run: |
