@@ -76,7 +76,7 @@ impl CliCommand for Login {
     }
 }
 
-pub async fn login(
+pub(crate) async fn login(
     base: &ConfigCtx,
     telemetry: CommandEventBuilder,
     sso_team: Option<&str>,

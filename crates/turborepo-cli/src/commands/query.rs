@@ -213,7 +213,7 @@ impl CliCommand for Query {
     }
 }
 
-pub async fn run(
+pub(crate) async fn run(
     base: RunCtx,
     telemetry: CommandEventBuilder,
     subcommand: Option<QuerySubcommand>,
