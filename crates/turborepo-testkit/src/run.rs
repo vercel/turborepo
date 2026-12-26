@@ -133,7 +133,10 @@ pub(crate) fn run_in_process(
                 let (run, analytics) = RunBuilder::new(input, None)
                     .context("create run builder")?
                     .with_report()
-                    .build(&handler, CommandEventBuilder::new("run"))
+                    .build(
+                        &handler,
+                        CommandEventBuilder::new("run", turborepo_telemetry::Telemetry::default()),
+                    )
                     .await
                     .map_err(anyhow::Error::from)
                     .context("build run")?;

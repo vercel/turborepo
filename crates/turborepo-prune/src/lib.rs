@@ -1841,7 +1841,12 @@ mod tests {
     }
 
     async fn prune_initialization_error(input: &PruneInput) -> Error {
-        match Prune::new(input, CommandEventBuilder::new("prune")).await {
+        match Prune::new(
+            input,
+            CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+        )
+        .await
+        {
             Ok(_) => panic!("expected prune initialization to fail"),
             Err(error) => error,
         }
@@ -2827,7 +2832,11 @@ mod tests {
                 root_turbo_json_path: repo_root.join_component("turbo.json"),
                 root_config: None,
             };
-            let result = crate::prune(input, CommandEventBuilder::new("prune")).await;
+            let result = crate::prune(
+                input,
+                CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+            )
+            .await;
             assert!(
                 result.is_err(),
                 "expected prune (docker={docker}) to reject symlink at {symlink_rel}"
@@ -2944,9 +2953,12 @@ mod tests {
                 root_turbo_json_path: repo_root.join_component("turbo.json"),
                 root_config: None,
             };
-            crate::prune(input, CommandEventBuilder::new("prune"))
-                .await
-                .unwrap();
+            crate::prune(
+                input,
+                CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+            )
+            .await
+            .unwrap();
 
             let out_lock = repo_root.join_components(&["out", "vlt-lock.json"]);
             let out_mode = out_lock.symlink_metadata().unwrap().permissions().mode() & 0o777;
@@ -3011,9 +3023,12 @@ mod tests {
             root_turbo_json_path: repo_root.join_component("turbo.json"),
             root_config: None,
         };
-        crate::prune(input, CommandEventBuilder::new("prune"))
-            .await
-            .unwrap();
+        crate::prune(
+            input,
+            CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+        )
+        .await
+        .unwrap();
 
         let out_ws = repo_root.join_components(&["out", "pnpm-workspace.yaml"]);
         assert!(out_ws.symlink_metadata().unwrap().file_type().is_file());
@@ -3065,9 +3080,12 @@ mod tests {
             root_turbo_json_path: vlt_root.join_component("turbo.json"),
             root_config: None,
         };
-        crate::prune(vlt_input, CommandEventBuilder::new("prune"))
-            .await
-            .unwrap();
+        crate::prune(
+            vlt_input,
+            CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+        )
+        .await
+        .unwrap();
 
         let vlt_out_ws = vlt_root.join_components(&["out", "pnpm-workspace.yaml"]);
         assert!(
@@ -3146,9 +3164,12 @@ mod tests {
             root_turbo_json_path: turbo_json_path,
             root_config: Some(loaded_root),
         };
-        crate::prune(input, CommandEventBuilder::new("prune"))
-            .await
-            .unwrap();
+        crate::prune(
+            input,
+            CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+        )
+        .await
+        .unwrap();
 
         let pruned_json = root
             .join_components(&["out", "turbo.json"])

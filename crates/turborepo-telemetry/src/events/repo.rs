@@ -3,7 +3,7 @@ use turborepo_vercel_api::telemetry::{TelemetryEvent, TelemetryRepoEvent};
 use uuid::Uuid;
 
 use super::{Event, EventBuilder, EventType, Identifiable};
-use crate::{config::TelemetryConfig, telem};
+use crate::{Telemetry, config::TelemetryConfig};
 
 pub enum RepoType {
     SinglePackage,
@@ -16,6 +16,8 @@ pub struct RepoEventBuilder {
     repo: String,
     parent_id: Option<String>,
     is_ci: bool,
+    #[serde(skip)]
+    telemetry: Telemetry,
 }
 
 impl Identifiable for RepoEventBuilder {
@@ -26,7 +28,7 @@ impl Identifiable for RepoEventBuilder {
 
 impl EventBuilder for RepoEventBuilder {
     fn with_parent<U: Identifiable>(mut self, parent_event: &U) -> Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.parent_id = Some(parent_event.get_id().clone());
@@ -34,7 +36,7 @@ impl EventBuilder for RepoEventBuilder {
     }
 
     fn track(&self, event: Event) {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return;
         }
 
@@ -43,29 +45,31 @@ impl EventBuilder for RepoEventBuilder {
             EventType::NonSensitive => event.value.to_string(),
         };
 
-        telem(TelemetryEvent::Repo(TelemetryRepoEvent {
-            id: self.id.clone(),
-            repo: self.repo.clone(),
-            key: event.key,
-            value: val,
-            parent_id: self.parent_id.clone(),
-        }));
+        self.telemetry
+            .send(TelemetryEvent::Repo(TelemetryRepoEvent {
+                id: self.id.clone(),
+                repo: self.repo.clone(),
+                key: event.key,
+                value: val,
+                parent_id: self.parent_id.clone(),
+            }));
     }
 
     fn child(&self) -> Self {
-        Self::new(&self.repo).with_parent(self)
+        Self::new(&self.repo, self.telemetry.clone()).with_parent(self)
     }
 }
 
 // events
 impl RepoEventBuilder {
-    pub fn new(repo_identifier: &str) -> Self {
-        if crate::is_disabled() {
+    pub fn new(repo_identifier: &str, telemetry: Telemetry) -> Self {
+        if telemetry.is_disabled() {
             return Self {
                 id: String::new(),
                 repo: String::new(),
                 parent_id: None,
                 is_ci: false,
+                telemetry,
             };
         }
 
@@ -74,11 +78,16 @@ impl RepoEventBuilder {
             repo: TelemetryConfig::one_way_hash(repo_identifier),
             parent_id: None,
             is_ci: turborepo_ci::is_ci(),
+            telemetry,
         }
     }
 
+    pub fn telemetry(&self) -> Telemetry {
+        self.telemetry.clone()
+    }
+
     pub fn track_package_manager(&self, name: String) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -91,7 +100,7 @@ impl RepoEventBuilder {
     }
 
     pub fn track_type(&self, repo_type: RepoType) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -107,7 +116,7 @@ impl RepoEventBuilder {
     }
 
     pub fn track_size(&self, size: usize) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {

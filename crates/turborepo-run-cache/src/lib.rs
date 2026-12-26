@@ -29,12 +29,14 @@ use turborepo_cache::{
     ArchivePathRemap, AsyncCache, CacheError, CacheHitMetadata, CacheOpts, CacheSource, UploadMap,
 };
 use turborepo_hash::{FileHashes, TurboHash};
-use turborepo_log::{CacheOutcome, OutputChannel, OutputLogs, grouping::TaskHandle};
+use turborepo_log::{
+    CacheOutcome, OutputChannel, OutputLogs, RunErrorScope, RunEvent, RunEventSender,
+    TrackedErrors, grouping::TaskHandle,
+};
 use turborepo_repository::package_graph::PackageTaskContext;
 use turborepo_scm::{LazyGitState, SCM};
 use turborepo_style::{ColorConfig, ColorStripWriter, GREY, color};
 use turborepo_task_id::TaskId;
-use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
 use turborepo_types::{
     OutputLogsMode, RunCacheOpts, TaskDefinition, TaskDefinitionExt, TaskLogSpec, TaskOutputs,
     TaskOutputsExt,
@@ -138,6 +140,8 @@ pub struct RunCache {
     /// complete successfully. Controlled by the `errorsOnlyShowHash` future
     /// flag.
     errors_only_show_hash: bool,
+    /// The run's event stream; cache failures are reported on it.
+    run_events: RunEventSender,
 }
 
 /// Task-specific context used to create cache operations.
@@ -164,6 +168,7 @@ impl RunCache {
         ui: ColorConfig,
         is_dry_run: bool,
         scm_state: LazyGitState,
+        run_events: RunEventSender,
     ) -> Self {
         let task_output_logs = if is_dry_run {
             Some(OutputLogsMode::None)
@@ -182,6 +187,7 @@ impl RunCache {
             ui,
             errors_only_show_hash: run_cache_opts.errors_only_show_hash,
             scm_state,
+            run_events,
         }
     }
 
@@ -239,6 +245,7 @@ impl RunCache {
             ui: self.ui,
             warnings: self.warnings.clone(),
             errors_only_show_hash: self.errors_only_show_hash,
+            run_events: self.run_events.clone(),
         })
     }
 
@@ -458,6 +465,8 @@ pub struct TaskCache {
     /// complete successfully. Controlled by the `errorsOnlyShowHash` future
     /// flag.
     errors_only_show_hash: bool,
+    /// The run's event stream; cache failures are reported on it.
+    run_events: RunEventSender,
 }
 
 impl TaskCache {
@@ -597,7 +606,6 @@ impl TaskCache {
     pub async fn restore_outputs(
         &mut self,
         task_handle: &mut TaskHandle,
-        telemetry: &PackageTaskEventBuilder,
     ) -> Result<Option<CacheHitMetadata>, Error> {
         if self.caching_disabled || self.run_cache.reads_disabled {
             let message = if self.task_output_logs == OutputLogsMode::ErrorsOnly
@@ -644,7 +652,7 @@ impl TaskCache {
                 {
                     Ok(changed_output_globs) => !changed_output_globs.is_empty(),
                     Err(err) => {
-                        telemetry.track_error(TrackedErrors::WatcherSkipOutputRestoreCheckFailed);
+                        self.record_error(TrackedErrors::WatcherSkipOutputRestoreCheckFailed);
                         debug!(
                             "Failed to check if we can skip restoring outputs for {}: {}. \
                              Proceeding to check cache",
@@ -664,7 +672,7 @@ impl TaskCache {
             {
                 Ok(changed) => !changed.is_empty(),
                 Err(error) => {
-                    telemetry.track_error(TrackedErrors::WatcherSkipOutputRestoreCheckFailed);
+                    self.record_error(TrackedErrors::WatcherSkipOutputRestoreCheckFailed);
                     debug!(%error, "Failed to check task log; restoring from cache");
                     true
                 }
@@ -721,7 +729,7 @@ impl TaskCache {
                     )
                     .await
             {
-                telemetry.track_error(TrackedErrors::WatcherFailedToMarkOutputsAsCached);
+                self.record_error(TrackedErrors::WatcherFailedToMarkOutputsAsCached);
                 let task_id = &self.task_id;
                 debug!("Failed to mark outputs as cached for {task_id}: {err}");
             }
@@ -789,11 +797,7 @@ impl TaskCache {
         Ok(cache_status)
     }
 
-    pub async fn save_outputs(
-        &mut self,
-        duration: Duration,
-        telemetry: &PackageTaskEventBuilder,
-    ) -> Result<(), Error> {
+    pub async fn save_outputs(&mut self, duration: Duration) -> Result<(), Error> {
         if self.caching_disabled || self.run_cache.writes_disabled {
             return Ok(());
         }
@@ -917,7 +921,7 @@ impl TaskCache {
                 )
                 .await
             {
-                telemetry.track_error(TrackedErrors::WatcherFailedToMarkOutputsAsCached);
+                self.record_error(TrackedErrors::WatcherFailedToMarkOutputsAsCached);
                 let task_id = &self.task_id;
                 debug!("failed to mark outputs as cached for {task_id}: {err}");
             }
@@ -930,6 +934,15 @@ impl TaskCache {
 
     pub fn expanded_outputs(&self) -> &[AnchoredSystemPathBuf] {
         &self.expanded_outputs
+    }
+
+    fn record_error(&self, error: TrackedErrors) {
+        self.run_events.emit(RunEvent::Error {
+            scope: RunErrorScope::TaskExecution {
+                task: self.task_id.to_string(),
+            },
+            error,
+        });
     }
 }
 
@@ -1096,8 +1109,8 @@ mod test {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
     use turborepo_cache::{ArchivePathRemap, AsyncCache, CacheActions, CacheConfig, CacheOpts};
     use turborepo_log::{
-        CacheOutcome, LogSink, Logger, OutputChannel, OutputLogs, TaskEvent, TaskResult,
-        grouping::GroupingLayer,
+        CacheOutcome, LogSink, Logger, OutputChannel, OutputLogs, RunEvent, RunEventSender,
+        TaskEvent, TaskResult, grouping::GroupingLayer,
     };
     use turborepo_repository::{
         bootstrap::Registry,
@@ -1108,7 +1121,6 @@ mod test {
     use turborepo_scm::{GitState, LazyGitState};
     use turborepo_style::ColorConfig;
     use turborepo_task_id::TaskId;
-    use turborepo_telemetry::events::task::PackageTaskEventBuilder;
     use turborepo_types::{OutputLogsMode, RunCacheOpts, TaskDefinition, TaskLogSpec, TaskOutputs};
 
     use super::{OutputWatcher, OutputWatcherError, RunCache, TaskCache, TaskCacheContext};
@@ -1205,6 +1217,7 @@ mod test {
             ColorConfig::new(false),
             false,
             resolved_git_state(),
+            RunEventSender::new(Arc::new(Logger::new(vec![]))),
         ))
     }
 
@@ -1313,12 +1326,7 @@ mod test {
         writeln!(writer, "ordinary log").unwrap();
         writer.flush().unwrap();
         drop(writer);
-        task.save_outputs(
-            Duration::from_millis(1),
-            &PackageTaskEventBuilder::new("app", name),
-        )
-        .await
-        .unwrap();
+        task.save_outputs(Duration::from_millis(1)).await.unwrap();
         assert_eq!(
             task.expanded_outputs,
             vec![task.log_spec.disk_path().to_owned()]
@@ -1350,10 +1358,7 @@ mod test {
             })
             .unwrap();
         broad_task
-            .save_outputs(
-                Duration::from_millis(1),
-                &PackageTaskEventBuilder::new("app", name),
-            )
+            .save_outputs(Duration::from_millis(1))
             .await
             .unwrap();
         assert!(
@@ -1474,6 +1479,7 @@ mod test {
         let cache = AsyncCache::new(&cache_opts, repo_root, None, None, None).unwrap();
         let warnings = Arc::new(Mutex::new(Vec::new()));
         let ui = ColorConfig::new(true);
+        let run_events = RunEventSender::new(Arc::new(Logger::new(vec![])));
         let run_cache = Arc::new(RunCache {
             task_output_logs: None,
             cache,
@@ -1486,6 +1492,7 @@ mod test {
             ui,
             errors_only_show_hash,
             scm_state,
+            run_events: run_events.clone(),
         });
 
         let log_spec = TaskLogSpec::new(
@@ -1520,6 +1527,7 @@ mod test {
             ui,
             warnings,
             errors_only_show_hash,
+            run_events,
         }
     }
 
@@ -1807,6 +1815,63 @@ mod test {
         assert_send_sync::<OutputWatcherError>();
     }
 
+    #[derive(Default)]
+    struct ErrorSink {
+        errors: Mutex<Vec<(String, String)>>,
+    }
+
+    impl LogSink for ErrorSink {
+        fn emit(&self, _event: &turborepo_log::LogEvent) {}
+
+        fn run_event(&self, event: &RunEvent) {
+            if let RunEvent::Error { scope, error } = event {
+                let task = match scope {
+                    turborepo_log::RunErrorScope::TaskExecution { task }
+                    | turborepo_log::RunErrorScope::TaskDefinition { task } => task.clone(),
+                    turborepo_log::RunErrorScope::Run => String::new(),
+                };
+                self.errors.lock().unwrap().push((task, error.to_string()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn watcher_failures_report_one_run_event_error_each() {
+        let temp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+        let error_sink = Arc::new(ErrorSink::default());
+        let run_events =
+            RunEventSender::new(Arc::new(Logger::new(vec![Box::new(error_sink.clone())])));
+        let mut task = task_cache_for_outputs_with_mode(
+            &repo_root,
+            vec!["dist/**".to_string()],
+            OutputLogsMode::Full,
+            false,
+        );
+        task.output_watcher = Some(Arc::new(MockOutputWatcher::returning_get_error()));
+        task.run_events = run_events;
+
+        let (_sink, mut handle) = recording_task_handle();
+        let result = task.restore_outputs(&mut handle).await.unwrap();
+        assert!(result.is_none(), "a watcher error falls through to a miss");
+
+        let errors = error_sink.errors.lock().unwrap().clone();
+        assert_eq!(
+            errors,
+            vec![
+                (
+                    "pkg#build".to_string(),
+                    "watcher:skip_output_restore_check_failed".to_string()
+                ),
+                (
+                    "pkg#build".to_string(),
+                    "watcher:skip_output_restore_check_failed".to_string()
+                ),
+            ],
+            "each failed watcher check reports once"
+        );
+    }
+
     #[tokio::test]
     async fn output_writer_respects_output_log_modes() {
         let temp = tempdir().unwrap();
@@ -1845,7 +1910,6 @@ mod test {
     async fn cache_miss_status_respects_output_log_modes() {
         let temp = tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
 
         for (mode, errors_only_show_hash, expected, unexpected) in [
             (
@@ -1883,10 +1947,7 @@ mod test {
             );
             let (sink, mut handle) = recording_task_handle();
 
-            let result = task_cache
-                .restore_outputs(&mut handle, &telemetry)
-                .await
-                .unwrap();
+            let result = task_cache.restore_outputs(&mut handle).await.unwrap();
             assert!(result.is_none());
 
             let output = sink.output_string();
@@ -1928,12 +1989,7 @@ mod test {
                 dirty_hash: Some("late-dirty".to_string()),
             }));
         });
-        task.save_outputs(
-            Duration::from_millis(10),
-            &PackageTaskEventBuilder::new("pkg", "build"),
-        )
-        .await
-        .unwrap();
+        task.save_outputs(Duration::from_millis(10)).await.unwrap();
         task.run_cache.cache.wait().await.unwrap();
 
         let meta_path = repo_root.join_components(&[".turbo", "cache", "test-hash-meta.json"]);
@@ -1948,7 +2004,6 @@ mod test {
         let temp = tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
 
-        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
         let mut warmer =
             task_cache_for_outputs_with_mode(&repo_root, Vec::new(), OutputLogsMode::Full, false);
         warmer.log_file_path.ensure_dir().unwrap();
@@ -1957,7 +2012,7 @@ mod test {
             .create_with_contents("cached-output\n")
             .unwrap();
         warmer
-            .save_outputs(Duration::from_millis(10), &telemetry)
+            .save_outputs(Duration::from_millis(10))
             .await
             .unwrap();
         warmer.run_cache.cache.wait().await.unwrap();
@@ -1999,10 +2054,7 @@ mod test {
             );
             let (sink, mut handle) = recording_task_handle();
 
-            let result = task_cache
-                .restore_outputs(&mut handle, &telemetry)
-                .await
-                .unwrap();
+            let result = task_cache.restore_outputs(&mut handle).await.unwrap();
             assert!(result.is_some());
 
             let output = sink.output_string();
@@ -2050,14 +2102,13 @@ mod test {
     async fn cache_status_is_reported_through_the_task_handle() {
         let temp = tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
         let mut task_cache =
             task_cache_for_outputs_with_mode(&repo_root, Vec::new(), OutputLogsMode::Full, false);
         let (sink, mut handle) = recording_task_handle();
 
         assert!(
             task_cache
-                .restore_outputs(&mut handle, &telemetry)
+                .restore_outputs(&mut handle)
                 .await
                 .unwrap()
                 .is_none(),
@@ -2081,16 +2132,12 @@ mod test {
     async fn grouped_log_order_does_not_delay_the_cache_status() {
         let temp = tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
-        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
         let mut task_cache =
             task_cache_for_outputs_with_mode(&repo_root, Vec::new(), OutputLogsMode::Full, false);
         let (sink, mut handle) =
             recording_task_handle_in(turborepo_log::grouping::GroupingMode::Grouped);
 
-        task_cache
-            .restore_outputs(&mut handle, &telemetry)
-            .await
-            .unwrap();
+        task_cache.restore_outputs(&mut handle).await.unwrap();
 
         assert_eq!(sink.cache_statuses().len(), 1);
         assert!(
@@ -2151,10 +2198,9 @@ mod test {
         std::fs::write(repo_dir.join("dist/output.txt"), b"output").unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.as_path()).unwrap();
         let mut task_cache = task_cache_for_outputs(&repo_root, vec!["dist/**".to_string()]);
-        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
 
         task_cache
-            .save_outputs(Duration::from_millis(10), &telemetry)
+            .save_outputs(Duration::from_millis(10))
             .await
             .unwrap();
 
@@ -2177,10 +2223,9 @@ mod test {
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.as_path()).unwrap();
         let mut task_cache =
             task_cache_for_outputs(&repo_root, vec!["packages/pkg/../shared/**".to_string()]);
-        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
 
         task_cache
-            .save_outputs(Duration::from_millis(10), &telemetry)
+            .save_outputs(Duration::from_millis(10))
             .await
             .unwrap();
 
@@ -2204,11 +2249,8 @@ mod test {
         std::fs::write(outside_dir.join("output.txt"), b"outside").unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.as_path()).unwrap();
         let mut task_cache = task_cache_for_outputs(&repo_root, vec!["../outside/**".to_string()]);
-        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
 
-        let result = task_cache
-            .save_outputs(Duration::from_millis(10), &telemetry)
-            .await;
+        let result = task_cache.save_outputs(Duration::from_millis(10)).await;
 
         assert!(
             result.is_err(),
@@ -2230,10 +2272,9 @@ mod test {
 
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.as_path()).unwrap();
         let mut task_cache = task_cache_for_outputs(&repo_root, vec!["dist/**".to_string()]);
-        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
 
         task_cache
-            .save_outputs(Duration::from_millis(10), &telemetry)
+            .save_outputs(Duration::from_millis(10))
             .await
             .unwrap();
 
@@ -2263,10 +2304,9 @@ mod test {
 
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.as_path()).unwrap();
         let mut task_cache = task_cache_for_outputs(&repo_root, vec!["pkg/dist/**".to_string()]);
-        let telemetry = PackageTaskEventBuilder::new("pkg", "build");
 
         task_cache
-            .save_outputs(Duration::from_millis(10), &telemetry)
+            .save_outputs(Duration::from_millis(10))
             .await
             .unwrap();
 
@@ -2314,10 +2354,9 @@ mod test {
             &repo_root,
             vec!["packages/nested/deep-pkg/dist/**".to_string()],
         );
-        let telemetry = PackageTaskEventBuilder::new("nested", "build");
 
         task_cache
-            .save_outputs(Duration::from_millis(10), &telemetry)
+            .save_outputs(Duration::from_millis(10))
             .await
             .unwrap();
 
@@ -2377,10 +2416,9 @@ mod test {
             &repo_root,
             vec!["**/node_modules/.cache/tsbuildinfo.json".to_string()],
         );
-        let telemetry = PackageTaskEventBuilder::new("pkg", "type-check");
 
         task_cache
-            .save_outputs(Duration::from_millis(10), &telemetry)
+            .save_outputs(Duration::from_millis(10))
             .await
             .unwrap();
 
@@ -2421,35 +2459,22 @@ mod test {
             })
             .unwrap();
         let pkg_turbo = root.join_components(&["packages", "app", ".turbo"]);
-        let telemetry = PackageTaskEventBuilder::new("app", "build");
 
         let (_, mut handle) = recording_task_handle();
-        assert!(
-            task.restore_outputs(&mut handle, &telemetry)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(task.restore_outputs(&mut handle).await.unwrap().is_none());
         {
             let mut writer = task.output_writer(std::io::sink()).unwrap();
             writeln!(writer, "fresh centralized output").unwrap();
             writer.flush().unwrap();
         }
-        task.save_outputs(Duration::from_millis(5), &telemetry)
-            .await
-            .unwrap();
+        task.save_outputs(Duration::from_millis(5)).await.unwrap();
         cache.cache.wait().await.unwrap();
         assert!(!pkg_turbo.exists());
         assert!(task.log_file_path.exists());
 
         task.log_file_path.remove_file().unwrap();
         let (sink, mut handle) = recording_task_handle();
-        assert!(
-            task.restore_outputs(&mut handle, &telemetry)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(task.restore_outputs(&mut handle).await.unwrap().is_some());
         assert!(!pkg_turbo.exists());
         assert_eq!(
             task.log_file_path.read_to_string().unwrap(),
@@ -2489,7 +2514,7 @@ mod test {
         let (sink, mut handle) = recording_task_handle();
         assert!(
             legacy_task
-                .restore_outputs(&mut handle, &telemetry)
+                .restore_outputs(&mut handle)
                 .await
                 .unwrap()
                 .is_some()
@@ -2541,10 +2566,7 @@ mod test {
             writer.flush().unwrap();
         }
 
-        let telemetry = PackageTaskEventBuilder::new("app", "build");
-        task.save_outputs(Duration::from_millis(5), &telemetry)
-            .await
-            .unwrap();
+        task.save_outputs(Duration::from_millis(5)).await.unwrap();
         cache.cache.wait().await.unwrap();
 
         assert!(
@@ -2623,9 +2645,8 @@ mod test {
             writer.flush().unwrap();
         }
 
-        let telemetry = PackageTaskEventBuilder::new("//", "build");
         root_task
-            .save_outputs(Duration::from_millis(5), &telemetry)
+            .save_outputs(Duration::from_millis(5))
             .await
             .unwrap();
         cache.cache.wait().await.unwrap();

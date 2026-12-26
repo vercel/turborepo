@@ -63,7 +63,11 @@ fn eager_task_hash(
             definition,
             &graph.package_task_context(&package).unwrap(),
             &[],
-            PackageTaskEventBuilder::new(task_id.package(), task_id.task()),
+            PackageTaskEventBuilder::new(
+                task_id.package(),
+                task_id.task(),
+                turborepo_telemetry::Telemetry::default(),
+            ),
         )
         .unwrap()
         .hash
@@ -90,7 +94,11 @@ fn deferred_task_hash(
                 task_definition: definition,
                 package_context: &graph.package_task_context(&package).unwrap(),
                 dependency_set: &[],
-                telemetry: PackageTaskEventBuilder::new(task_id.package(), task_id.task()),
+                telemetry: PackageTaskEventBuilder::new(
+                    task_id.package(),
+                    task_id.task(),
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             },
             DeferredHashInputs {
                 scm: &SCM::new(repo_root),

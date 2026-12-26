@@ -5,25 +5,25 @@ use std::{
 };
 
 use turborepo_config::{ExperimentalOtelMetricsOptions, ExperimentalOtelOptions};
-use turborepo_log::CacheOutcome;
-use turborepo_otel::{RunMetricsPayload, TaskMetricsPayload};
+use turborepo_log::{LogEvent, LogSink, RunEvent};
 use url::{Host, Url};
 
 use super::{Handle, RunObserver};
-use crate::{RunSummary, task::TaskSummary};
 
 /// OpenTelemetry-based observer implementation.
 struct OtelObserver {
     handle: turborepo_otel::Handle,
 }
 
-impl RunObserver for OtelObserver {
-    fn record(&self, summary: &RunSummary<'_>) {
-        if let Some(payload) = build_payload(summary) {
-            self.handle.record_run(&payload);
-        }
-    }
+impl LogSink for OtelObserver {
+    fn emit(&self, _event: &LogEvent) {}
 
+    fn run_event(&self, event: &RunEvent) {
+        self.handle.run_event(event);
+    }
+}
+
+impl RunObserver for OtelObserver {
     fn shutdown(&self) {
         // `shutdown` consumes the handle. Clone the cheap, Arc-backed handle first.
         self.handle.clone().shutdown();
@@ -218,86 +218,13 @@ fn metrics_config(
     }
 }
 
-fn build_payload(summary: &RunSummary<'_>) -> Option<RunMetricsPayload> {
-    let execution = summary.execution_summary()?;
-    let duration_ms = (execution.end_time - execution.start_time) as f64;
-    let attempted_tasks = execution.attempted() as u64;
-    let failed_tasks = execution.failed() as u64;
-    let cached_tasks = execution.cached() as u64;
-
-    let tasks = summary
-        .tasks()
-        .iter()
-        .map(build_task_payload)
-        .collect::<Vec<_>>();
-
-    let scm = summary.scm_state();
-
-    Some(RunMetricsPayload {
-        run_id: summary.id().to_string(),
-        turbo_version: summary.turbo_version().to_string(),
-        duration_ms,
-        attempted_tasks,
-        failed_tasks,
-        cached_tasks,
-        exit_code: execution.exit_code,
-        scm_branch: scm.branch().map(|s| s.to_string()),
-        scm_revision: scm.sha().map(|s| s.to_string()),
-        tasks,
-    })
-}
-
-fn build_task_payload(task: &TaskSummary) -> TaskMetricsPayload {
-    let duration_ms = task
-        .shared
-        .execution
-        .as_ref()
-        .map(|exec| (exec.end_time - exec.start_time) as f64);
-    let exit_code = task
-        .shared
-        .execution
-        .as_ref()
-        .and_then(|exec| exec.exit_code);
-    let cache_status: CacheOutcome = task.shared.cache.status();
-    let cache_source = task
-        .shared
-        .cache
-        .cache_source_label()
-        .map(|label| label.to_string());
-
-    TaskMetricsPayload {
-        task_id: task.task_id.to_string(),
-        task: task.task.clone(),
-        package: task.package.clone(),
-        hash: task
-            .shared
-            .hash
-            .as_ref()
-            .map_or_else(String::new, ToString::to_string),
-        external_inputs_hash: task.shared.hash_of_external_dependencies.clone(),
-        // TODO: Keep passthrough CLI args out of OTEL payloads until we define
-        // a sensitive-data redaction policy for `cli_arguments`.
-        command: task.shared.command.clone(),
-        duration_ms,
-        cache_status,
-        cache_source,
-        exit_code,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::collections::BTreeMap;
 
     use turborepo_config::ExperimentalOtelProtocol;
-    use turborepo_task_id::TaskId;
-    use turborepo_types::EnvMode;
 
     use super::*;
-    use crate::task::{
-        SharedTaskSummary, TaskCacheSummary, TaskEnvConfiguration, TaskEnvVarSummary,
-        TaskExecutionSummary, TaskSummaryTaskDefinition,
-    };
 
     fn make_config(headers: BTreeMap<String, String>) -> turborepo_otel::Config {
         turborepo_otel::Config {
@@ -648,60 +575,6 @@ mod tests {
                 case.name
             );
         }
-    }
-
-    #[test]
-    fn go_task_summary_facts_reach_otel_payload() {
-        let task = TaskSummary {
-            task_id: TaskId::from_static("example.com/api".to_string(), "build".to_string()),
-            task: "build".to_string(),
-            package: "example.com/api".to_string(),
-            shared: SharedTaskSummary {
-                hash: Some(Arc::from("task-hash")),
-                hash_reason: None,
-                inputs: BTreeMap::new(),
-                hash_of_external_dependencies: "go-resolution-hash".to_string(),
-                cache: TaskCacheSummary::cache_miss(),
-                command: "go build -o dist/api .".to_string(),
-                cli_arguments: Vec::new(),
-                outputs: Some(vec!["dist/api".to_string()]),
-                excluded_outputs: None,
-                log_file: None,
-                directory: Some("apps/api".to_string()),
-                dependencies: Vec::new(),
-                dependents: Vec::new(),
-                with: Vec::new(),
-                resolved_task_definition: TaskSummaryTaskDefinition::default(),
-                expanded_outputs: Vec::new(),
-                framework: String::new(),
-                env_mode: EnvMode::Strict,
-                environment_variables: TaskEnvVarSummary {
-                    specified: TaskEnvConfiguration {
-                        env: Vec::new(),
-                        pass_through_env: None,
-                    },
-                    configured: Vec::new(),
-                    inferred: Vec::new(),
-                    pass_through: None,
-                },
-                execution: Some(TaskExecutionSummary {
-                    start_time: 10,
-                    end_time: 20,
-                    error: None,
-                    exit_code: Some(0),
-                }),
-            },
-        };
-
-        let payload = build_task_payload(&task);
-        assert_eq!(payload.task_id, "example.com/api#build");
-        assert_eq!(payload.task, "build");
-        assert_eq!(payload.package, "example.com/api");
-        assert_eq!(payload.command, "go build -o dist/api .");
-        assert_eq!(payload.hash, "task-hash");
-        assert_eq!(payload.external_inputs_hash, "go-resolution-hash");
-        assert_eq!(payload.duration_ms, Some(10.0));
-        assert_eq!(payload.exit_code, Some(0));
     }
 
     #[test]

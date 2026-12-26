@@ -3,34 +3,37 @@
 //!
 //! More detail is available at https://turborepo.dev/docs/telemetry.
 
-#![feature(error_generic_member_access)]
 // miette's derive macro causes false positives for this lint
 #![allow(unused_assignments)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 pub mod config;
-pub mod errors;
 pub mod events;
+pub mod sink;
 
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use config::{ConfigError, TelemetryConfig};
 use events::TelemetryEvent;
 use thiserror::Error;
 use tokio::{
-    select,
     sync::{mpsc, oneshot},
     task::{JoinError, JoinHandle},
 };
 use tracing::{debug, trace};
-use turborepo_api_client::telemetry;
+use turborepo_api_client::{
+    batching::{BatchPolicy, BatchSender, BatchWorker, CloseDrain},
+    telemetry,
+};
 use turborepo_style::{BOLD, ColorConfig, GREY, color};
 use uuid::Uuid;
 
 const BUFFER_THRESHOLD: usize = 10;
 
-static EVENT_TIMEOUT: Duration = Duration::from_millis(1000);
-static NO_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
-static REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const EVENT_TIMEOUT: Duration = Duration::from_millis(1000);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -46,10 +49,64 @@ pub enum Error {
 
 pub type TelemetrySender = mpsc::UnboundedSender<TelemetryEvent>;
 
+/// The telemetry channel a builder reports through.
+///
+/// Builders carry this value rather than reading process-global state. A
+/// builder with no installed channel keeps constructing events, and drops
+/// them with the same development diagnostic an uninitialized process used.
+#[derive(Clone, Debug, Default)]
+pub enum Telemetry {
+    #[default]
+    Uninitialized,
+    Disabled,
+    Enabled(TelemetrySender),
+}
+
+impl Telemetry {
+    /// A channel the user opted out of. Builders are inert and never read or
+    /// write the telemetry config.
+    pub fn disabled() -> Self {
+        Self::Disabled
+    }
+
+    /// Whether builders using this channel are inert.
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, Self::Disabled)
+    }
+
+    /// Send one event through this channel.
+    pub fn send(&self, event: TelemetryEvent) {
+        match self {
+            Self::Disabled => {}
+            Self::Enabled(sender) => {
+                if let Err(err) = sender.send(event) {
+                    debug!("failed to send telemetry event. error: {}", err)
+                }
+            }
+            Self::Uninitialized => {
+                // If we're in debug mode - log a warning
+                if cfg!(debug_assertions) && !cfg!(test) {
+                    turborepo_stdio::stdoutln!(
+                        "\n[DEVELOPMENT ERROR] telemetry sender not initialized\n"
+                    );
+                }
+                debug!("telemetry sender not initialized");
+            }
+        }
+    }
+}
+
+/// Guards the one process-wide telemetry initialization.
+///
+/// The channel itself is a value on each builder, not process state; only
+/// calling [`init_telemetry`] twice is still an error.
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+
 /// The handle on the `Worker` tokio thread, along with a channel
 /// to indicate to the thread that it should shut down. Inert when disabled.
 pub struct TelemetryHandle {
     worker: Option<WorkerHandle>,
+    telemetry: Telemetry,
 }
 
 struct WorkerHandle {
@@ -57,39 +114,10 @@ struct WorkerHandle {
     handle: JoinHandle<()>,
 }
 
-// None means initialization has not happened, not that the user opted out.
-enum TelemetryState {
-    Disabled,
-    Enabled(TelemetrySender),
-}
-
-static TELEMETRY_STATE: OnceLock<TelemetryState> = OnceLock::new();
-
-// Only explicit opt-out makes builders inert. Before initialization, preserve
-// event construction and the missing-initialization diagnostic in `telem`.
-fn is_disabled() -> bool {
-    matches!(TELEMETRY_STATE.get(), Some(TelemetryState::Disabled))
-}
-
-// A global instance of the TelemetrySender.
-pub fn telem(event: events::TelemetryEvent) {
-    match TELEMETRY_STATE.get() {
-        Some(TelemetryState::Disabled) => {}
-        Some(TelemetryState::Enabled(sender)) => {
-            let result = sender.send(event);
-            if let Err(err) = result {
-                debug!("failed to send telemetry event. error: {}", err)
-            }
-        }
-        None => {
-            // If we're in debug mode - log a warning
-            if cfg!(debug_assertions) && !cfg!(test) {
-                turborepo_stdio::stdoutln!(
-                    "\n[DEVELOPMENT ERROR] telemetry sender not initialized\n"
-                );
-            }
-            debug!("telemetry sender not initialized");
-        }
+impl TelemetryHandle {
+    /// The telemetry channel this handle owns.
+    pub fn telemetry(&self) -> Telemetry {
+        self.telemetry.clone()
     }
 }
 
@@ -100,82 +128,81 @@ fn init(
 ) -> Result<(TelemetryHandle, TelemetrySender, bool), Box<dyn std::error::Error>> {
     let (tx, rx) = mpsc::unbounded_channel();
     if !config.is_enabled() {
-        return Ok((TelemetryHandle { worker: None }, tx, false));
+        return Ok((
+            TelemetryHandle {
+                worker: None,
+                telemetry: Telemetry::Disabled,
+            },
+            tx,
+            false,
+        ));
     }
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let enabled = true;
 
     let session_id = Uuid::new_v4();
-    let worker = Worker {
-        rx,
-        buffer: Vec::new(),
-        exit_ch: cancel_tx,
+    let sender = TelemetryBatchSender {
         client,
         session_id: session_id.to_string(),
         telemetry_id: config.get_id().to_string(),
-        enabled,
         color_config,
     };
-    let handle = worker.start();
+    let handle = BatchWorker::start(rx, cancel_tx, sender, BATCH_POLICY);
 
     let telemetry_handle = TelemetryHandle {
         worker: Some(WorkerHandle {
             exit_ch: cancel_rx,
             handle,
         }),
+        telemetry: Telemetry::Enabled(tx.clone()),
     };
 
     // return
     Ok((telemetry_handle, tx, enabled))
 }
 
-/// Starts the `Worker` on a separate tokio thread. Returns an `TelemetrySender`
-/// and an `TelemetryHandle`.
+/// Starts the `Worker` on a separate tokio thread. Returns an
+/// `TelemetryHandle`.
 ///
-/// We have two different types because the TelemetrySender should be shared
-/// across threads (i.e. Clone + Send), while the TelemetryHandle cannot be
-/// shared since it contains the structs necessary to shut down the worker.
+/// The sender should be shared across threads (i.e. Clone + Send), while the
+/// TelemetryHandle cannot be shared since it contains the structs necessary to
+/// shut down the worker.
 pub fn init_telemetry(
     client: impl telemetry::TelemetryClient + Clone + Send + Sync + 'static,
     color_config: ColorConfig,
 ) -> Result<(TelemetryHandle, bool), Box<dyn std::error::Error>> {
-    init_with_state(
-        &TELEMETRY_STATE,
+    if INITIALIZED.swap(true, Ordering::SeqCst) {
+        debug!("telemetry already initialized");
+        return Err(Box::new(Error::AlreadyInitialized()));
+    }
+    match init_with_loader(
         client,
         color_config,
         TelemetryConfig::with_default_config_path,
-    )
+    ) {
+        Ok(result) => Ok(result),
+        Err(err) => {
+            INITIALIZED.store(false, Ordering::SeqCst);
+            Err(err)
+        }
+    }
 }
 
-fn init_with_state(
-    state: &OnceLock<TelemetryState>,
+fn init_with_loader(
     client: impl telemetry::TelemetryClient + Clone + Send + Sync + 'static,
     color_config: ColorConfig,
     load_config: impl FnOnce() -> Result<TelemetryConfig, ConfigError>,
 ) -> Result<(TelemetryHandle, bool), Box<dyn std::error::Error>> {
-    if state.get().is_some() {
-        debug!("telemetry already initialized");
-        return Err(Box::new(Error::AlreadyInitialized()));
-    }
-
-    let (handle, new_state, enabled) = if config::is_disabled_by_env() {
-        (
-            TelemetryHandle { worker: None },
-            TelemetryState::Disabled,
+    if config::is_disabled_by_env() {
+        return Ok((
+            TelemetryHandle {
+                worker: None,
+                telemetry: Telemetry::Disabled,
+            },
             false,
-        )
-    } else {
-        let (handle, sender, enabled) = init(load_config()?, client, color_config)?;
-        let new_state = if enabled {
-            TelemetryState::Enabled(sender)
-        } else {
-            TelemetryState::Disabled
-        };
-        (handle, new_state, enabled)
-    };
-    state
-        .set(new_state)
-        .map_err(|_| Box::new(Error::AlreadyInitialized()) as Box<dyn std::error::Error>)?;
+        ));
+    }
+    let (handle, _sender, enabled) = init(load_config()?, client, color_config)?;
     Ok((handle, enabled))
 }
 
@@ -203,78 +230,29 @@ impl TelemetryHandle {
     }
 }
 
-struct Worker<C> {
-    rx: mpsc::UnboundedReceiver<TelemetryEvent>,
-    buffer: Vec<TelemetryEvent>,
-    // Used to cancel the worker
-    exit_ch: oneshot::Sender<()>,
+#[derive(Clone)]
+struct TelemetryBatchSender<C> {
     client: C,
     telemetry_id: String,
     session_id: String,
-    enabled: bool,
     color_config: ColorConfig,
 }
 
-impl<C: telemetry::TelemetryClient + Clone + Send + Sync + 'static> Worker<C> {
-    pub(crate) fn start(mut self) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            let mut timeout = tokio::time::sleep(NO_TIMEOUT);
-            loop {
-                select! {
-                    // We want the events to be prioritized over closing
-                    biased;
-                    event = self.rx.recv() => {
-                        if let Some(event) = event {
-                            self.buffer.push(event);
-                        } else {
-                            // There are no senders left so we can shut down
-                            break;
-                        }
-                        if self.buffer.len() == BUFFER_THRESHOLD {
-                            self.flush_events();
-                            timeout = tokio::time::sleep(NO_TIMEOUT);
-                        } else {
-                            timeout = tokio::time::sleep(EVENT_TIMEOUT);
-                        }
-                    }
-                    _ = timeout => {
-                        self.flush_events();
-                        timeout = tokio::time::sleep(NO_TIMEOUT);
-                    }
-                    _ = self.exit_ch.closed() => {
-                        break;
-                    }
-                }
-            }
-            // Drain events that arrived between polling `self.rx.recv()` and
-            // observing `self.exit_ch.closed()` so shutdown never drops them.
-            while let Ok(event) = self.rx.try_recv() {
-                self.buffer.push(event);
-                if self.buffer.len() == BUFFER_THRESHOLD {
-                    self.flush_events();
-                }
-            }
-            self.flush_events();
-        })
-    }
+const BATCH_POLICY: BatchPolicy = BatchPolicy {
+    threshold: BUFFER_THRESHOLD,
+    idle_timeout: Some(EVENT_TIMEOUT),
+    close_drain: CloseDrain::TryRecv,
+    await_in_flight: false,
+};
 
-    pub(crate) fn flush_events(&mut self) {
-        if !self.buffer.is_empty() {
-            let events = std::mem::take(&mut self.buffer);
-            let num_events = events.len();
-            self.send_events(events);
-            trace!(
-                "Flushed telemetry event queue (num_events={:?})",
-                num_events
-            );
-        }
-    }
-
-    fn send_events(&self, events: Vec<TelemetryEvent>) {
-        if !self.enabled {
-            return;
-        }
-
+impl<C: telemetry::TelemetryClient + Clone + Send + Sync + 'static> BatchSender<TelemetryEvent>
+    for TelemetryBatchSender<C>
+{
+    fn send_batch(&self, events: Vec<TelemetryEvent>) {
+        trace!(
+            "Flushed telemetry event queue (num_events={:?})",
+            events.len()
+        );
         if config::is_debug() {
             for event in &events {
                 let pretty_event = serde_json::to_string_pretty(&event)
@@ -307,6 +285,7 @@ impl<C: telemetry::TelemetryClient + Clone + Send + Sync + 'static> Worker<C> {
 mod tests {
     use std::{
         cell::RefCell,
+        collections::BTreeMap,
         sync::{Arc, Mutex},
         time::Duration,
     };
@@ -320,7 +299,15 @@ mod tests {
     use turborepo_style::ColorConfig;
     use turborepo_vercel_api::telemetry::{TelemetryEvent, TelemetryGenericEvent};
 
-    use crate::{config::TelemetryConfig, init};
+    use crate::{
+        Telemetry,
+        config::TelemetryConfig,
+        events::{
+            EventBuilder, EventType, Identifiable, command::CommandEventBuilder,
+            generic::GenericEventBuilder, repo::RepoEventBuilder, task::PackageTaskEventBuilder,
+        },
+        init, init_telemetry,
+    };
 
     const OPT_OUT_FIXTURE: &str = include_str!("../tests/fixtures/opt-out/cases.json");
 
@@ -332,8 +319,15 @@ mod tests {
     #[derive(serde::Deserialize)]
     struct OptOutCase {
         name: String,
-        env: std::collections::BTreeMap<String, String>,
+        env: BTreeMap<String, String>,
         disabled: bool,
+        #[serde(default)]
+        config: Option<OptOutConfig>,
+    }
+
+    #[derive(Clone, Copy, serde::Deserialize)]
+    struct OptOutConfig {
+        telemetry_enabled: bool,
     }
 
     #[derive(Clone)]
@@ -397,22 +391,12 @@ mod tests {
         (temp_dir, path)
     }
 
-    // Each scenario gets its own process so environment variables and the global
-    // OnceLock cannot race with other tests.
+    // Each scenario gets its own process so environment variables and the
+    // one-time initialization guard cannot race with other tests.
     #[test]
     #[allow(clippy::disallowed_methods)]
     fn test_telemetry_state() {
         use std::{fmt, process::Command};
-
-        use crate::{
-            TELEMETRY_STATE, TelemetryState,
-            events::{
-                EventBuilder, EventType, Identifiable, command::CommandEventBuilder,
-                generic::GenericEventBuilder, repo::RepoEventBuilder,
-                task::PackageTaskEventBuilder,
-            },
-            init_telemetry,
-        };
 
         let Ok(scenario) = std::env::var("TURBO_TELEMETRY_TEST_SCENARIO") else {
             let fixture: OptOutFixture = serde_json::from_str(OPT_OUT_FIXTURE).unwrap();
@@ -437,7 +421,7 @@ mod tests {
                     );
                 };
 
-            for scenario in ["uninitialized", "failed-init", "config", "enabled"] {
+            for scenario in ["uninitialized", "failed-init", "enabled"] {
                 run_scenario(scenario, &std::collections::BTreeMap::new());
             }
             for (index, case) in fixture.cases.iter().enumerate() {
@@ -451,28 +435,19 @@ mod tests {
                 .unwrap()
                 .join_components(&["turborepo", "telemetry.json"]);
         if scenario == "uninitialized" {
-            assert!(TELEMETRY_STATE.get().is_none());
-            assert!(!crate::is_disabled());
-            assert!(!GenericEventBuilder::new().get_id().is_empty());
+            let telemetry = Telemetry::default();
+            assert!(!telemetry.is_disabled());
+            assert!(!GenericEventBuilder::new(telemetry).get_id().is_empty());
             return;
         }
         if scenario == "failed-init" {
-            let state = std::sync::OnceLock::new();
             for _ in 0..2 {
-                let result =
-                    super::init_with_state(&state, SlowClient, ColorConfig::new(false), || {
-                        Err(crate::config::ConfigError::Message("test failure".into()))
-                    });
+                let result = super::init_with_loader(SlowClient, ColorConfig::new(false), || {
+                    Err(crate::config::ConfigError::Message("test failure".into()))
+                });
                 assert!(result.is_err());
-                assert!(state.get().is_none());
             }
             return;
-        }
-        if scenario == "config" {
-            TelemetryConfig::new(config_path.clone())
-                .unwrap()
-                .disable()
-                .unwrap();
         }
         let opt_out_case = scenario.strip_prefix("opt-out:").map(|index| {
             let fixture: OptOutFixture = serde_json::from_str(OPT_OUT_FIXTURE).unwrap();
@@ -482,6 +457,14 @@ mod tests {
                 .nth(index.parse().unwrap())
                 .unwrap()
         });
+        if let Some(config) = opt_out_case.as_ref().and_then(|case| case.config) {
+            let mut config_file = TelemetryConfig::new(config_path.clone()).unwrap();
+            if config.telemetry_enabled {
+                config_file.enable().unwrap();
+            } else {
+                config_file.disable().unwrap();
+            }
+        }
         let expected_enabled = opt_out_case
             .as_ref()
             .map_or(scenario == "enabled", |case| !case.disabled);
@@ -495,15 +478,14 @@ mod tests {
         let (handle, enabled) = init_telemetry(client.clone(), ColorConfig::new(false)).unwrap();
         assert_eq!(enabled, expected_enabled);
         assert_eq!(handle.worker.is_some(), enabled);
+        assert_eq!(handle.telemetry().is_disabled(), !enabled);
         assert!(init_telemetry(client.clone(), ColorConfig::new(false)).is_err());
 
         if enabled {
-            assert!(matches!(
-                TELEMETRY_STATE.get(),
-                Some(TelemetryState::Enabled(_))
-            ));
-            let parent = GenericEventBuilder::new();
-            let task = PackageTaskEventBuilder::new("package", "build").with_parent(&parent);
+            assert!(matches!(handle.telemetry(), Telemetry::Enabled(_)));
+            let parent = GenericEventBuilder::new(handle.telemetry());
+            let task = PackageTaskEventBuilder::new("package", "build", handle.telemetry())
+                .with_parent(&parent);
             assert!(!task.get_id().is_empty());
             task.track_env_mode("strict");
             task.child().track_env_mode("loose");
@@ -536,21 +518,20 @@ mod tests {
             return;
         }
 
-        assert!(matches!(
-            TELEMETRY_STATE.get(),
-            Some(TelemetryState::Disabled)
-        ));
+        assert!(matches!(handle.telemetry(), Telemetry::Disabled));
         struct MustNotFormat;
         impl fmt::Display for MustNotFormat {
             fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
                 panic!("disabled telemetry formatted an event");
             }
         }
-        let generic = GenericEventBuilder::new();
-        let command = CommandEventBuilder::new("run").with_parent(&generic);
-        let repo = RepoEventBuilder::new("private-repo").with_parent(&generic);
+        let telemetry = handle.telemetry();
+        let generic = GenericEventBuilder::new(telemetry.clone());
+        let command = CommandEventBuilder::new("run", telemetry.clone()).with_parent(&generic);
+        let repo = RepoEventBuilder::new("private-repo", telemetry.clone()).with_parent(&generic);
         let task =
-            PackageTaskEventBuilder::new("private-package", "private-task").with_parent(&repo);
+            PackageTaskEventBuilder::new("private-package", "private-task", telemetry.clone())
+                .with_parent(&repo);
         generic.track_arg_value("test", MustNotFormat, EventType::Sensitive);
         command.track_arg_value("test", MustNotFormat, EventType::Sensitive);
         command.track_ui_mode(MustNotFormat);
@@ -561,7 +542,7 @@ mod tests {
         assert!(repo.child().get_id().is_empty());
         assert!(task.child().get_id().is_empty());
         // Direct events are also silently ignored, not queued.
-        crate::telem(TelemetryEvent::Generic(TelemetryGenericEvent {
+        telemetry.send(TelemetryEvent::Generic(TelemetryGenericEvent {
             id: String::new(),
             parent_id: None,
             key: String::new(),
@@ -569,12 +550,42 @@ mod tests {
         }));
         futures::executor::block_on(handle.close_with_timeout());
         assert!(client.events().is_empty());
-        if scenario != "config" {
-            let label = opt_out_case
-                .as_ref()
-                .map_or(scenario.as_str(), |case| case.name.as_str());
-            assert!(!config_path.exists(), "{label} touched the config");
+        let label = opt_out_case
+            .as_ref()
+            .map_or(scenario.as_str(), |case| case.name.as_str());
+        match opt_out_case.as_ref().and_then(|case| case.config) {
+            Some(config) => {
+                // The env rule short-circuits before the config file is read,
+                // so an existing config keeps its contents.
+                let contents = config_path.read_to_string().unwrap();
+                let written: serde_json::Value = serde_json::from_str(&contents).unwrap();
+                assert_eq!(
+                    written["telemetry_enabled"].as_bool(),
+                    Some(config.telemetry_enabled),
+                    "{label} rewrote the config"
+                );
+            }
+            None => assert!(!config_path.exists(), "{label} touched the config"),
         }
+    }
+
+    #[test]
+    fn telemetry_values_route_independently() {
+        let (enabled_tx, mut enabled_rx) = mpsc::unbounded_channel();
+        let enabled = GenericEventBuilder::new(Telemetry::Enabled(enabled_tx));
+        let disabled = GenericEventBuilder::new(Telemetry::Disabled);
+        assert!(!enabled.get_id().is_empty());
+        assert!(disabled.get_id().is_empty());
+
+        enabled.track_platform("linux");
+        disabled.track_platform("linux");
+
+        let event = enabled_rx
+            .try_recv()
+            .expect("the enabled value delivers its events");
+        assert!(matches!(event, TelemetryEvent::Generic(_)));
+        assert!(enabled_rx.try_recv().is_err(), "one event per track call");
+        assert!(disabled.child().get_id().is_empty());
     }
 
     #[tokio::test]
@@ -755,7 +766,7 @@ mod tests {
         let (_tmp, temp_dir) = temp_dir();
         let config_path = temp_dir.join_components(&["turborepo", "telemetry.json"]);
         // Exercise the race between enqueueing events and closing `exit_ch`
-        // while the sender stays open (matching global `TELEMETRY_STATE`).
+        // while the sender stays open (matching the enabled telemetry value).
         for _ in 0..50 {
             let config = TelemetryConfig::new(config_path.clone()).unwrap();
             let (tx, mut rx) = mpsc::unbounded_channel();

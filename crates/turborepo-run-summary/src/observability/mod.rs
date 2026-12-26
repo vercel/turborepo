@@ -17,20 +17,18 @@
 //!
 //! The abstraction ensures that callers only depend on the generic `Handle`
 //! type and are not coupled to any specific observability implementation.
+//! Observers are sinks on the run event stream.
 
 use std::sync::Arc;
 
 use turborepo_config::ExperimentalObservabilityOptions;
-
-use crate::RunSummary;
+use turborepo_log::LogSink;
 
 mod otel;
 
 /// Trait for observing completed Turborepo runs, allowing different
 /// observability backends like OpenTelemetry to be plugged in.
-pub(crate) trait RunObserver: Send + Sync {
-    /// Record metrics for a completed run.
-    fn record(&self, summary: &RunSummary<'_>);
+pub(crate) trait RunObserver: LogSink + Send + Sync {
     /// Shutdown the observer, flushing any pending metrics.
     /// This is called when the handle is dropped or explicitly shut down.
     fn shutdown(&self);
@@ -53,9 +51,9 @@ impl std::fmt::Debug for Handle {
 }
 
 impl Handle {
-    /// Record metrics for a completed run.
-    pub fn record(&self, summary: &RunSummary<'_>) {
-        self.inner.record(summary);
+    /// The observer as a sink for the run event stream.
+    pub fn sink(&self) -> Arc<dyn LogSink> {
+        self.inner.clone()
     }
 
     /// Shutdown the observer, flushing any pending metrics.

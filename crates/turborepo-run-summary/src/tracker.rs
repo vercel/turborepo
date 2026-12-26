@@ -18,7 +18,7 @@ use tabwriter::TabWriter;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath};
 use turborepo_env::EnvironmentVariableMap;
-use turborepo_log::RunEventSender;
+use turborepo_log::{CompletedTask, RunCompleted, RunEvent, RunEventSender};
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use turborepo_scm::SCM;
 use turborepo_style::{BOLD, BOLD_CYAN, ColorConfig, GREY, color, cwriteln};
@@ -85,6 +85,7 @@ pub struct RunSummary<'a> {
     should_save: bool,
     run_type: RunType,
     observability_handle: Option<ObservabilityHandle>,
+    run_events: Option<RunEventSender>,
 }
 
 /// How a run summary appears in JSON.
@@ -349,6 +350,7 @@ impl RunTracker {
         };
 
         let summary_state = self.execution_tracker.finish().await?;
+        let run_events = self.run_events.clone();
 
         // Build task summaries in parallel — each task_summary call is read-only
         // on the engine, hash tracker, and package graph.
@@ -392,6 +394,7 @@ impl RunTracker {
             should_save,
             run_type,
             observability_handle: self.observability_handle.clone(),
+            run_events,
         })
     }
 
@@ -545,29 +548,27 @@ impl Serialize for SinglePackageRunSummary<'_> {
 }
 
 impl<'a> RunSummary<'a> {
-    // Used in observability/otel.rs to populate RunMetricsPayload.run_id
-    pub(crate) fn id(&self) -> &Ksuid {
-        &self.id
-    }
-
-    // Used in observability/otel.rs to populate RunMetricsPayload.turbo_version
-    pub(crate) fn turbo_version(&self) -> &'static str {
-        self.turbo_version
-    }
-
-    // Used in observability/otel.rs to access execution summary for metrics
-    pub(crate) fn execution_summary(&self) -> Option<&ExecutionSummary<'a>> {
-        self.execution.as_ref()
-    }
-
-    // Used in observability/otel.rs to iterate over tasks for TaskMetricsPayload
-    pub(crate) fn tasks(&self) -> &[TaskSummary] {
-        &self.tasks
-    }
-
-    // Used in observability/otel.rs to populate RunMetricsPayload SCM fields
-    pub(crate) fn scm_state(&self) -> &SCMState {
-        &self.scm
+    /// Announce this run's facts on the run event stream for observers.
+    fn emit_completed(&self) {
+        let Some(execution) = self.execution.as_ref() else {
+            return;
+        };
+        let Some(run_events) = &self.run_events else {
+            return;
+        };
+        let event = RunCompleted {
+            run_id: self.id.to_string(),
+            turbo_version: self.turbo_version.to_string(),
+            duration_ms: execution.end_time - execution.start_time,
+            attempted_tasks: execution.attempted() as u64,
+            failed_tasks: execution.failed() as u64,
+            cached_tasks: execution.cached() as u64,
+            exit_code: execution.exit_code,
+            scm_branch: self.scm.branch().map(str::to_owned),
+            scm_revision: self.scm.sha().map(str::to_owned),
+            tasks: self.tasks.iter().map(completed_task).collect(),
+        };
+        run_events.emit(RunEvent::RunCompleted(event));
     }
 
     #[tracing::instrument(skip(self, pkg_dep_graph, ui))]
@@ -586,7 +587,7 @@ impl<'a> RunSummary<'a> {
         if let Some(handle) = self.observability_handle.take() {
             // Only record metrics for actual runs, not dry runs
             if !matches!(self.run_type, RunType::DryJson | RunType::DryText) {
-                handle.record(&self);
+                self.emit_completed();
             }
             handle.shutdown();
         }
@@ -1222,6 +1223,29 @@ impl<'a> RunSummary<'a> {
     }
 }
 
+/// The per-task facts a finished run reports on the event stream.
+fn completed_task(task: &TaskSummary) -> CompletedTask {
+    let execution = task.shared.execution.as_ref();
+    CompletedTask {
+        task_id: task.task_id.to_string(),
+        task: task.task.clone(),
+        package: task.package.clone(),
+        hash: task
+            .shared
+            .hash
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string),
+        external_inputs_hash: task.shared.hash_of_external_dependencies.clone(),
+        // TODO: Keep passthrough CLI args out of OTEL payloads until we define
+        // a sensitive-data redaction policy for `cli_arguments`.
+        command: task.shared.command.clone(),
+        duration_ms: execution.map(|exec| exec.end_time - exec.start_time),
+        cache_status: task.shared.cache.status(),
+        cache_source: task.shared.cache.source(),
+        exit_code: execution.and_then(|exec| exec.exit_code),
+    }
+}
+
 /// Buffer size for the `--dry` text rendering. Its output is a few lines per
 /// task, so a large monorepo's dry run prints megabytes.
 const TEXT_OUTPUT_BUFFER_BYTES: usize = 64 * 1024;
@@ -1326,6 +1350,7 @@ mod tests {
             should_save: false,
             run_type: RunType::Real,
             observability_handle: None,
+            run_events: None,
         }
     }
 
@@ -1396,5 +1421,160 @@ mod tests {
 
         let error = write_pretty_json(&mut BrokenWriter, &serde_json::json!({})).unwrap_err();
         assert!(matches!(error, Error::Serde(_)));
+    }
+
+    #[test]
+    fn completed_task_carries_task_summary_facts() {
+        use turborepo_log::CacheOutcome;
+
+        let task = TaskSummary {
+            task_id: TaskId::from_static("example.com/api".to_string(), "build".to_string()),
+            task: "build".to_string(),
+            package: "example.com/api".to_string(),
+            shared: SharedTaskSummary {
+                hash: Some(Arc::from("task-hash")),
+                hash_reason: None,
+                inputs: BTreeMap::new(),
+                hash_of_external_dependencies: "go-resolution-hash".to_string(),
+                cache: TaskCacheSummary::cache_miss(),
+                command: "go build -o dist/api .".to_string(),
+                cli_arguments: Vec::new(),
+                outputs: Some(vec!["dist/api".to_string()]),
+                excluded_outputs: None,
+                log_file: None,
+                directory: Some("apps/api".to_string()),
+                dependencies: Vec::new(),
+                dependents: Vec::new(),
+                with: Vec::new(),
+                resolved_task_definition: TaskSummaryTaskDefinition::default(),
+                expanded_outputs: Vec::new(),
+                framework: String::new(),
+                env_mode: EnvMode::Strict,
+                environment_variables: TaskEnvVarSummary {
+                    specified: TaskEnvConfiguration {
+                        env: Vec::new(),
+                        pass_through_env: None,
+                    },
+                    configured: Vec::new(),
+                    inferred: Vec::new(),
+                    pass_through: None,
+                },
+                execution: Some(crate::task::TaskExecutionSummary {
+                    start_time: 10,
+                    end_time: 20,
+                    error: None,
+                    exit_code: Some(0),
+                }),
+            },
+        };
+
+        let facts = completed_task(&task);
+        assert_eq!(facts.task_id, "example.com/api#build");
+        assert_eq!(facts.task, "build");
+        assert_eq!(facts.package, "example.com/api");
+        assert_eq!(facts.command, "go build -o dist/api .");
+        assert_eq!(facts.hash, "task-hash");
+        assert_eq!(facts.external_inputs_hash, "go-resolution-hash");
+        assert_eq!(facts.duration_ms, Some(10));
+        assert_eq!(facts.exit_code, Some(0));
+        assert_eq!(facts.cache_status, CacheOutcome::Miss);
+        assert_eq!(facts.cache_source, None);
+
+        let hit = TaskSummary {
+            shared: SharedTaskSummary {
+                cache: TaskCacheSummary::from(Some(HashTrackerCacheHitMetadata {
+                    local: true,
+                    remote: false,
+                    time_saved: 5,
+                    sha: None,
+                    dirty_hash: None,
+                })),
+                execution: None,
+                ..task.shared
+            },
+            ..task
+        };
+        let facts = completed_task(&hit);
+        assert_eq!(facts.cache_status, CacheOutcome::Hit);
+        assert_eq!(facts.cache_source, Some(turborepo_log::CacheSource::Local));
+        assert_eq!(facts.duration_ms, None);
+        assert_eq!(facts.exit_code, None);
+    }
+
+    #[test]
+    fn run_summary_announces_completed_run_to_event_sinks() {
+        struct CaptureRunEvents(std::sync::Mutex<Vec<RunEvent>>);
+
+        impl turborepo_log::LogSink for CaptureRunEvents {
+            fn emit(&self, _event: &turborepo_log::LogEvent) {}
+
+            fn run_event(&self, event: &RunEvent) {
+                self.0.lock().unwrap().push(event.clone());
+            }
+        }
+
+        let capture = Arc::new(CaptureRunEvents(std::sync::Mutex::new(Vec::new())));
+        let events = RunEventSender::new(Arc::new(turborepo_log::Logger::new(vec![Box::new(
+            capture.clone(),
+        )])));
+        let package = PackageName::from("pkg");
+        let mut summary = single_package_summary(&package);
+        summary.id = Ksuid::new(None, None);
+        let start = Local::now();
+        let end = start + chrono::Duration::milliseconds(1500);
+        summary.execution = Some(ExecutionSummary::new(
+            "turbo run build".to_string(),
+            crate::execution::SummaryState {
+                attempted: 3,
+                failed: 1,
+                cached: 1,
+                success: 1,
+                tasks: Vec::new(),
+            },
+            None,
+            1,
+            start,
+            end,
+        ));
+        summary.scm = serde_json::from_value(json!({
+            "type": "git",
+            "sha": "abc123",
+            "branch": "main"
+        }))
+        .expect("scm state deserializes");
+        summary.run_events = Some(events.clone());
+        let expected_id = summary.id.to_string();
+        summary.emit_completed();
+
+        let announced = capture.0.lock().unwrap().clone();
+        let [RunEvent::RunCompleted(run)] = announced.as_slice() else {
+            panic!("expected one completed run event, got {announced:?}");
+        };
+        assert_eq!(run.run_id, expected_id);
+        assert_eq!(run.turbo_version, "2.0.0");
+        assert_eq!(run.duration_ms, 1500);
+        assert_eq!(run.attempted_tasks, 3);
+        assert_eq!(run.failed_tasks, 1);
+        assert_eq!(run.cached_tasks, 1);
+        assert_eq!(run.exit_code, 1);
+        assert_eq!(run.scm_branch.as_deref(), Some("main"));
+        assert_eq!(run.scm_revision.as_deref(), Some("abc123"));
+        assert_eq!(run.tasks.len(), 1);
+        assert_eq!(run.tasks[0].task_id, "pkg#build");
+        assert_eq!(run.tasks[0].task, "build");
+        assert_eq!(run.tasks[0].package, "pkg");
+        assert_eq!(run.tasks[0].hash, "hash");
+        assert_eq!(run.tasks[0].command, "echo build");
+        assert_eq!(run.tasks[0].duration_ms, None);
+        assert_eq!(run.tasks[0].cache_status, turborepo_log::CacheOutcome::Miss);
+
+        let mut no_execution = single_package_summary(&package);
+        no_execution.run_events = Some(events);
+        no_execution.emit_completed();
+        assert_eq!(
+            capture.0.lock().unwrap().len(),
+            1,
+            "a summary without execution announces nothing"
+        );
     }
 }

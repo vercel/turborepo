@@ -80,7 +80,11 @@ fn consumer_hash_with_outputs(
                 task_definition: &TaskDefinition::default(),
                 package_context: &package_context,
                 dependency_set: &dependency_set,
-                telemetry: PackageTaskEventBuilder::new("app", "build"),
+                telemetry: PackageTaskEventBuilder::new(
+                    "app",
+                    "build",
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             },
             DeferredHashInputs {
                 scm: &SCM::new(repo_root),

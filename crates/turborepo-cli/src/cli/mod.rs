@@ -11,7 +11,7 @@ use turborepo_repository::inference::{RepoMode, RepoState};
 use turborepo_shim::Handoff;
 use turborepo_style::{ColorConfig, GREY};
 use turborepo_telemetry::{
-    TelemetryHandle,
+    Telemetry, TelemetryHandle,
     events::{EventBuilder, command::CommandEventBuilder, generic::GenericEventBuilder},
     init_telemetry,
 };
@@ -125,7 +125,7 @@ pub(crate) fn initialize_deferred_telemetry_client(
     http_client: SharedHttpClient,
     color_config: ColorConfig,
     version: &str,
-) -> Option<TelemetryHandle> {
+) -> (Option<TelemetryHandle>, Telemetry) {
     let deferred_client = turborepo_api_client::telemetry::DeferredTelemetryClient::new(
         http_client.clone(),
         "https://telemetry.vercel.com",
@@ -136,11 +136,12 @@ pub(crate) fn initialize_deferred_telemetry_client(
             if enabled {
                 http_client.activate();
             }
-            Some(handle)
+            let telemetry = handle.telemetry();
+            (Some(handle), telemetry)
         }
         Err(error) => {
             debug!("failed to start telemetry: {:?}", error);
-            None
+            (None, Telemetry::default())
         }
     }
 }
@@ -612,7 +613,7 @@ async fn run_main(
         )?;
         managed::validate(&ctx)?;
     }
-    let telemetry_handle = {
+    let (telemetry_handle, telemetry) = {
         let _span = tracing::info_span!("telemetry_init").entered();
         initialize_deferred_telemetry_client(http_client.clone(), color_config, version)
     };
@@ -625,7 +626,7 @@ async fn run_main(
         &mut resolved,
     );
 
-    let root_telemetry = GenericEventBuilder::new();
+    let root_telemetry = GenericEventBuilder::new(telemetry);
     root_telemetry.track_start();
 
     // track system info
@@ -943,7 +944,8 @@ async fn dispatch_command(
             execution_args,
             experimental_write_cache,
         } => {
-            let event = CommandEventBuilder::new("watch").with_parent(root_telemetry);
+            let event = CommandEventBuilder::new("watch", root_telemetry.telemetry())
+                .with_parent(root_telemetry);
             event.track_call();
             let base = run_ctx(cli_args, repo_root, version, color_config, env, resolved)?;
             event.track_ui_mode(base.ui_mode());
@@ -996,7 +998,8 @@ async fn dispatch_command(
             output_dir,
             use_gitignore,
         } => {
-            let event = CommandEventBuilder::new("prune").with_parent(root_telemetry);
+            let event = CommandEventBuilder::new("prune", root_telemetry.telemetry())
+                .with_parent(root_telemetry);
             event.track_call();
             let scope = scope_arg
                 .as_ref()
@@ -1023,7 +1026,7 @@ async fn dispatch_command(
             Ok(0)
         }
         Command::Completion { shell } => {
-            CommandEventBuilder::new("completion")
+            CommandEventBuilder::new("completion", root_telemetry.telemetry())
                 .with_parent(root_telemetry)
                 .track_call();
             turborepo_stdio::stdout!("{}", Args::completion_script((*shell).into()));
