@@ -89,6 +89,8 @@ pub struct EffectiveOptions {
     vendor: VendorMode,
     /// Whether `go.work` files are used.
     workspace: bool,
+    /// Machine-independent description of the options for the graph cache key.
+    key: String,
 }
 
 impl EffectiveOptions {
@@ -102,27 +104,49 @@ impl EffectiveOptions {
     fn with(opts: &GoOptions, env: &Env) -> Self {
         let mut tags = opts.tags.clone();
         tags.extend(env.tags.iter().cloned());
+        let cgo = opts.cgo.or(env.cgo);
+        let go_minor = opts.go_minor.unwrap_or(LATEST_GO_MINOR);
+        let modcache = normalize(
+            &opts
+                .modcache
+                .clone()
+                .unwrap_or_else(|| env.modcache.clone()),
+        );
+        let goroot = match &opts.goroot {
+            GoRoot::Auto => env.goroot.clone(),
+            GoRoot::Path(p) => Some(normalize(p)),
+            GoRoot::None => None,
+        };
+        let vendor = match opts.vendor {
+            VendorMode::Auto => env.vendor.unwrap_or(VendorMode::Auto),
+            mode => mode,
+        };
+        let workspace = opts.workspace.unwrap_or(env.workspace);
+        // Environment-derived paths differ across machines even when the Go
+        // options are equivalent; keep only declared paths in the key.
+        let modcache_key = opts
+            .modcache
+            .as_ref()
+            .map(|p| format!("{:?}", normalize(p)))
+            .unwrap_or_else(|| "env".to_owned());
+        let goroot_key = match &opts.goroot {
+            GoRoot::Auto => format!("auto:{}", goroot.is_some()),
+            GoRoot::Path(p) => format!("{:?}", normalize(p)),
+            GoRoot::None => "none".to_owned(),
+        };
+        let key = format!(
+            "tags={tags:?};cgo={cgo:?};go_minor={go_minor};modcache={modcache_key};\
+             goroot={goroot_key};vendor={vendor:?};workspace={workspace}"
+        );
         EffectiveOptions {
             tags,
-            cgo: opts.cgo.or(env.cgo),
-            go_minor: opts.go_minor.unwrap_or(LATEST_GO_MINOR),
-            modcache: normalize(
-                &opts
-                    .modcache
-                    .clone()
-                    .unwrap_or_else(|| env.modcache.clone()),
-            ),
-            goroot: match &opts.goroot {
-                GoRoot::Auto => env.goroot.clone(),
-                GoRoot::Path(p) => Some(normalize(p)),
-                GoRoot::None => None,
-            },
-            // An explicit `-mod` is a choice of the project, not a default.
-            vendor: match opts.vendor {
-                VendorMode::Auto => env.vendor.unwrap_or(VendorMode::Auto),
-                mode => mode,
-            },
-            workspace: opts.workspace.unwrap_or(env.workspace),
+            cgo,
+            go_minor,
+            modcache,
+            goroot,
+            vendor,
+            workspace,
+            key,
         }
     }
 
@@ -131,7 +155,7 @@ impl EffectiveOptions {
     /// that describes these options, so that a graph stored under one set
     /// of them is not reused under another.
     pub(crate) fn config_key(&self) -> String {
-        format!("facts-{}/{:?}", crate::FACTS_VERSION, self)
+        format!("facts-{}/{}", crate::FACTS_VERSION, self.key)
     }
 
     /// Build tags.
