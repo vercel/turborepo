@@ -64,7 +64,7 @@ mod test;
 
 pub use contributor::GoContributor;
 pub use discovery::{DiscoveredWorkspace, discover_workspace};
-pub use scope_inventory::validate_workspace_root;
+pub use scope_inventory::{manifest_module_path, validate_workspace_root};
 pub use tasks::{
     GoTaskContract, HASHED_ENV_VARS, native_tasks_for_module, native_tasks_for_workspace,
 };

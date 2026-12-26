@@ -2,12 +2,12 @@
 //!
 //! The JavaScript workspace members come from the host through
 //! [`WorkspaceMembers`] (`turbo` supplies them from its package graph). The
-//! repo root is always a package, and every other language's manifest defines
-//! its own package boundary. A file belongs to the deepest package root above
-//! it.
+//! repo root is always a package, and every other language's package boundary
+//! comes from the host's repository model through [`Model`]: each ecosystem
+//! declares the manifests that define its packages. A file belongs to the
+//! deepest package root above it.
 //!
-//! Other languages have their own package boundaries, which need no workspace
-//! declaration:
+//! Built-in ecosystems declare these package manifests:
 //!
 //! | Manifest | Package | Name |
 //! |---|---|---|
@@ -60,6 +60,7 @@ impl Workspace {
         cache: &crate::smallfiles::SmallFiles,
         members: &dyn WorkspaceMembers,
     ) -> Workspace {
+        let model = members.model();
         let read_json = |p: &Path| -> Option<serde_json::Value> {
             serde_json::from_slice(&cache.read(p)?).ok()
         };
@@ -99,35 +100,38 @@ impl Workspace {
             }
         }));
         // Language package boundaries (see the module docs).
+        let model = model.get();
         let mut roots: HashSet<String> = packages.iter().map(|p| p.root.clone()).collect();
-        let mut lang: Vec<(String, PackageDef)> = Vec::new();
+        let mut lang: Vec<(u8, PackageDef)> = Vec::new();
         for f in files {
             let (dir, file) = match f.rsplit_once('/') {
                 Some((d, n)) => (d, n),
                 None => ("", f.as_str()),
             };
-            if matches!(
-                file,
-                "pyproject.toml" | "setup.py" | "go.mod" | "Cargo.toml"
-            ) && !dir
-                .split('/')
-                .any(|c| c == "vendor" || c == "testdata" || c == "node_modules")
-                && let Some(name) = lang_package_name(cache, &root.join(f), file, dir)
+            if model.is_package_manifest(file)
+                && !dir
+                    .split('/')
+                    .any(|c| c == "vendor" || c == "testdata" || c == "node_modules")
             {
-                lang.push((
-                    file.to_owned(),
-                    PackageDef {
-                        name,
-                        root: dir.to_owned(),
-                        manifest: Some(f.clone()),
-                    },
-                ));
+                let bytes = cache.read(&root.join(f));
+                let text = bytes
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .unwrap_or_default();
+                if let Some(package) = model.ecosystem_package(file, text, dir) {
+                    lang.push((
+                        package.precedence,
+                        PackageDef {
+                            name: package.name,
+                            root: dir.to_owned(),
+                            manifest: Some(f.clone()),
+                        },
+                    ));
+                }
             }
         }
-        // `pyproject.toml` wins over `setup.py` in the same directory.
-        lang.sort_by(|a, b| {
-            (a.1.root.as_str(), a.0 == "setup.py").cmp(&(b.1.root.as_str(), b.0 == "setup.py"))
-        });
+        // Lower precedence runs first; equal precedence keeps file order.
+        lang.sort_by(|a, b| (a.1.root.as_str(), a.0).cmp(&(b.1.root.as_str(), b.0)));
         for (_, def) in lang {
             if def.root.is_empty() {
                 // The repo root is already a package; name it after the language manifest
@@ -255,85 +259,15 @@ impl PartialEq for Members {
 
 impl Eq for Members {}
 
-/// The package name a language manifest declares, namespaced by ecosystem;
-/// `None` if the file is not a package manifest (a virtual `Cargo.toml`
-/// workspace).
-fn lang_package_name(
-    cache: &crate::smallfiles::SmallFiles,
-    path: &Path,
-    file: &str,
-    dir: &str,
-) -> Option<String> {
-    let bytes = cache.read(path);
-    let text = bytes
-        .as_deref()
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .unwrap_or_default();
-    let dir_name = || {
-        if dir.is_empty() {
-            ".".to_owned()
-        } else {
-            dir.rsplit('/').next().unwrap_or(dir).to_owned()
-        }
-    };
-    match file {
-        "go.mod" => {
-            let module = turborepo_trace_lockfile::gosum::parse_go_mod(text)
-                .ok()
-                .and_then(|m| m.module)
-                .unwrap_or_else(dir_name);
-            Some(format!("go:{module}"))
-        }
-        "Cargo.toml" => toml_field(text, &["[package]"], "name").map(|n| format!("crates:{n}")),
-        "pyproject.toml" => {
-            let name =
-                toml_field(text, &["[project]", "[tool.poetry]"], "name").unwrap_or_else(dir_name);
-            Some(format!(
-                "pypi:{}",
-                turborepo_trace_lockfile::pep503_name(&name)
-            ))
-        }
-        "setup.py" => Some(format!(
-            "pypi:{}",
-            turborepo_trace_lockfile::pep503_name(&dir_name())
-        )),
-        _ => None,
-    }
-}
-
-/// `key = "value"` in one of the TOML `sections` (line-based; enough for
-/// package names).
-fn toml_field(text: &str, sections: &[&str], key: &str) -> Option<String> {
-    let mut in_section = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            in_section = sections.contains(&t);
-            continue;
-        }
-        if !in_section {
-            continue;
-        }
-        if let Some((k, v)) = t.split_once('=')
-            && k.trim() == key
-        {
-            let v = v.trim();
-            let v = v.split('#').next().unwrap_or(v).trim();
-            return Some(v.trim_matches(|c| c == '"' || c == '\'').to_owned());
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn listed(js: &[&str]) -> ListedMembers {
+    fn listed(root: &Path, js: &[&str]) -> ListedMembers {
         ListedMembers {
             js: js.iter().map(|s| (*s).to_owned()).collect(),
             cargo: None,
-            model: Model::default(),
+            model: turborepo_trace_testkit::repo_model(root),
         }
     }
 
@@ -371,7 +305,7 @@ mod tests {
         std::fs::write(r.join("package.json"), r#"{"workspaces":["web"]}"#).unwrap();
         let mut names: Vec<String> = files.iter().map(|(f, _)| f.to_string()).collect();
         names.push("package.json".into());
-        let w = discover(r, &names, &listed(&["web"]));
+        let w = discover(r, &names, &listed(r, &["web"]));
         let roots: Vec<_> = w
             .packages
             .iter()
@@ -393,7 +327,7 @@ mod tests {
         // Without a root package.json the root takes the language manifest's name.
         std::fs::remove_file(r.join("package.json")).unwrap();
         names.pop();
-        let w = discover(r, &names, &listed(&["web"]));
+        let w = discover(r, &names, &listed(r, &["web"]));
         assert_eq!(w.packages[0].name, "pypi:my-app");
         assert_eq!(w.packages[0].manifest.as_deref(), Some("pyproject.toml"));
     }
@@ -411,7 +345,11 @@ mod tests {
             "module example.com/ok\nignore (\n\t./a\n\t./b\n)\n",
         )
         .unwrap();
-        let w = discover(r, &["svc/go.mod".into(), "ok/go.mod".into()], &listed(&[]));
+        let w = discover(
+            r,
+            &["svc/go.mod".into(), "ok/go.mod".into()],
+            &listed(r, &[]),
+        );
         let name = |root: &str| {
             w.packages
                 .iter()
@@ -443,7 +381,7 @@ mod tests {
         std::fs::write(r.join("apps/web/package.json"), r#"{"name":"web"}"#).unwrap();
         std::fs::write(r.join("packages/x/package.json"), r#"{"name":"web"}"#).unwrap();
         let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
-        let w = discover(r, &files, &listed(&["apps/web", "packages/x", "tests"]));
+        let w = discover(r, &files, &listed(r, &["apps/web", "packages/x", "tests"]));
         let roots: Vec<_> = w
             .packages
             .iter()
