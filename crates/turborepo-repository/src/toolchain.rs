@@ -583,7 +583,7 @@ impl DiscoveredPackageScope {
 
     /// Converts this scope into an execution-only aggregate, matching a
     /// [`DiscoveredPackage::aggregate`] observation from full discovery.
-    pub(crate) fn into_aggregate(mut self) -> Self {
+    pub fn into_aggregate(mut self) -> Self {
         self.scope_kind = DiscoveredScopeKind::Aggregate;
         self
     }

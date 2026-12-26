@@ -6,20 +6,17 @@ use super::{discovery::*, manifest::*, prune::*, resolution::*, tasks::*, *};
 
 /// The uv repository contributor. Registered during graph construction when
 /// `futureFlags.experimentalPythonWorkspaces` is enabled.
-pub(crate) struct UvContributor {
+pub struct UvContributor {
     repo_root: AbsoluteSystemPathBuf,
     probe_env: ProbeEnv,
 }
 
 impl UvContributor {
-    pub(crate) fn new(repo_root: AbsoluteSystemPathBuf) -> Arc<Self> {
+    pub fn new(repo_root: AbsoluteSystemPathBuf) -> Arc<Self> {
         Self::new_with_probe_env(repo_root, ProbeEnv::default())
     }
 
-    pub(crate) fn new_with_probe_env(
-        repo_root: AbsoluteSystemPathBuf,
-        probe_env: ProbeEnv,
-    ) -> Arc<Self> {
+    pub fn new_with_probe_env(repo_root: AbsoluteSystemPathBuf, probe_env: ProbeEnv) -> Arc<Self> {
         Arc::new(Self {
             repo_root,
             probe_env,
@@ -241,7 +238,6 @@ pub(super) fn static_package_dependencies(
     }
     Ok(result)
 }
-
 
 impl RepositoryContributor for UvContributor {
     fn discover_static_dependencies(&self) -> toolchain::DiscoverStaticDependenciesFuture<'_> {
@@ -589,4 +585,3 @@ pub(super) fn assemble_uv_contribution(
         .with_change_observation(change_observation)
         .with_prune_domain(Arc::new(prune_domain)))
 }
-

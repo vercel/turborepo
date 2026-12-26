@@ -8,7 +8,7 @@ use turborepo_daemon::{
     RediscoveringPackageChangesWatcher, clean_daemon, follow_daemon_logs, run_lifecycle_command,
     serve,
 };
-use turborepo_repository::inference::RepoState;
+use turborepo_ecosystems::inference::RepoState;
 use usage::{Cli, Subcommands};
 
 const DAEMON_NOT_RUNNING_MESSAGE: &str =

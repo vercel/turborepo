@@ -3,16 +3,15 @@
 use biome_json_parser::JsonParserOptions;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
-use turborepo_spanned::json::deserialize_from_json_str;
-
 #[cfg(test)]
-use crate::bootstrap::javascript::JavaScriptBootstrap;
-pub use crate::bootstrap::javascript::JavaScriptRoot;
-use crate::{
+use turborepo_repository::bootstrap::javascript::JavaScriptBootstrap;
+pub use turborepo_repository::bootstrap::javascript::JavaScriptRoot;
+use turborepo_repository::{
     bootstrap::{BootstrapError, Registry, RepositoryBootstrap, RootObservation},
     discovery::select_turbo_config_path,
     package_json,
 };
+use turborepo_spanned::json::deserialize_from_json_str;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RepoMode {
@@ -72,8 +71,12 @@ impl InferInfo {
             bootstrap = bootstrap.with_config_path(config_path.to_owned());
         }
         let observation = bootstrap.observe(path).map_err(|error| match error {
-            crate::bootstrap::RootObservationError::Bootstrap(error) => Error::Bootstrap(error),
-            crate::bootstrap::RootObservationError::PackageJson(error) => Error::PackageJson(error),
+            turborepo_repository::bootstrap::RootObservationError::Bootstrap(error) => {
+                Error::Bootstrap(error)
+            }
+            turborepo_repository::bootstrap::RootObservationError::PackageJson(error) => {
+                Error::PackageJson(error)
+            }
         })?;
         Ok(observation.is_repository().then_some(Self(observation)))
     }
@@ -112,7 +115,7 @@ impl RepoState {
         config_path: Option<&AbsoluteSystemPath>,
     ) -> Result<Self, Error> {
         Self::infer_with_registry(reference_dir, config_path, |_, flags| {
-            Registry::from_flags(flags)
+            crate::registry_from_flags(flags)
         })
     }
 
@@ -249,10 +252,8 @@ mod test {
 
     use test_case::test_case;
     use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-
-    use super::{Error, JavaScriptRoot, RepoMode, RepoState};
-    use crate::{
-        bootstrap::{BootstrapError, BootstrapWorkspace, Registry, ToolchainBootstrap},
+    use turborepo_repository::{
+        bootstrap::{BootstrapError, BootstrapWorkspace, ToolchainBootstrap},
         package_json::PackageJson,
         package_manager::{self, JsPackageManager},
         repo_files::RepoFiles,
@@ -261,6 +262,8 @@ mod test {
             DiscoveredPackageScopes, RepositoryContributor, ToolchainId, WorkspaceRoot,
         },
     };
+
+    use super::{Error, JavaScriptRoot, RepoMode, RepoState};
 
     fn tmp_dir() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
         let tmp_dir = tempfile::tempdir().unwrap();
@@ -1385,7 +1388,7 @@ mod test {
         let registry_for =
             |dir: &AbsoluteSystemPath, flags: &serde_json::Map<String, serde_json::Value>| {
                 visited.borrow_mut().push(dir.to_owned());
-                let registry = Registry::from_flags(flags);
+                let registry = crate::registry_from_flags(flags);
                 if flags
                     .get("experimentalFourthWorkspaces")
                     .and_then(serde_json::Value::as_bool)

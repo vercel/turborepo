@@ -11,9 +11,9 @@ use turborepo_devtools::{
     GraphData, GraphEdge, RepositoryGraphBuilder, TaskGraphData, TaskGraphError, TaskNode,
     package_graph_to_data,
 };
+use turborepo_ecosystems::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_repository::{
     package_graph::{PackageGraph, PackageName},
-    repository_loader::{LoadOptions, RepositoryLoader},
     toolchain::ProbeEnv,
 };
 use turborepo_run::{engine_loader::EngineTurboJsonLoader, opts::Opts};

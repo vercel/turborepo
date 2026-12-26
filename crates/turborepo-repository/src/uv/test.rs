@@ -1,7 +1,6 @@
-use super::{contributor::*, discovery::*, manifest::*, prune::*, resolution::*, tasks::*, *};
-
 use std::ffi::OsString;
 
+use super::{contributor::*, discovery::*, manifest::*, prune::*, resolution::*, tasks::*, *};
 use crate::package_graph::{PackageName, PackageTaskContext, PackageTaskContextKind};
 
 #[test]
@@ -44,8 +43,8 @@ fn toolchain_identities_use_probe_env_without_global_state() {
     std::fs::set_permissions(&python_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let uv_script = format!(
-        "#!/bin/sh\ncase \"$1\" in\n--version) echo \"uv 0.13.0 ($UV_PYTHON)\" ;;\npython) \
-         echo '{}' ;;\n*) exit 1 ;;\nesac\n",
+        "#!/bin/sh\ncase \"$1\" in\n--version) echo \"uv 0.13.0 ($UV_PYTHON)\" ;;\npython) echo \
+         '{}' ;;\n*) exit 1 ;;\nesac\n",
         python_path.display()
     );
     for bin in [&managed_bin, &untrusted_bin] {
@@ -91,8 +90,7 @@ fn toolchain_identities_use_probe_env_without_global_state() {
     .unwrap()
     .into_string()
     .unwrap();
-    let untrusted_env =
-        ProbeEnv::from_managed_overrides([("PATH".to_string(), untrusted_path)]);
+    let untrusted_env = ProbeEnv::from_managed_overrides([("PATH".to_string(), untrusted_path)]);
     let Err(err) = toolchain_identities(&root, &untrusted_env) else {
         panic!("untrusted in-repo uv should be rejected");
     };
@@ -183,8 +181,8 @@ async fn injected_uv_lock_observations_scope_dependency_fingerprints() {
     for (name, extra) in [
         (
             "py-app",
-            "dependencies = ['py-lib', 'ruff>=0.12']\n[tool.uv.sources]\npy-lib = { workspace \
-             = true }\n",
+            "dependencies = ['py-lib', 'ruff>=0.12']\n[tool.uv.sources]\npy-lib = { workspace = \
+             true }\n",
         ),
         ("py-lib", ""),
     ] {
@@ -305,8 +303,7 @@ async fn injected_uv_lock_observations_scope_dependency_fingerprints() {
             )
             .unwrap()
     };
-    let PackageChanges::Some(comment_only_changes) = classify(&comment_only, &comment_lock)
-    else {
+    let PackageChanges::Some(comment_only_changes) = classify(&comment_only, &comment_lock) else {
         panic!("a lockfile comment must not cause global invalidation");
     };
     assert!(
@@ -407,8 +404,8 @@ async fn injected_uv_lock_observations_scope_dependency_fingerprints() {
 async fn conservative_uv_resolution_makes_a_lockfile_change_undetermined() {
     use crate::{
         change_mapper::{
-            ChangeMapper, ChangedResolutionFile, GlobalDepsPackageChangeMapper,
-            LockfileContents, PackageChanges,
+            ChangeMapper, ChangedResolutionFile, GlobalDepsPackageChangeMapper, LockfileContents,
+            PackageChanges,
         },
         external_resolution::ResolutionIncompleteReason,
         toolchain::{DiscoverPackageScopesFuture, DiscoverPackagesFuture},
@@ -488,8 +485,7 @@ async fn conservative_uv_resolution_makes_a_lockfile_change_undetermined() {
         .build()
         .await
         .unwrap();
-    let detector =
-        GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>()).unwrap();
+    let detector = GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>()).unwrap();
     let mapper = ChangeMapper::new(&graph, Vec::new(), detector);
     let lock_path = AnchoredSystemPathBuf::try_from(UV_LOCK).unwrap();
     let changes = mapper
@@ -573,10 +569,7 @@ fn test_workspace_metadata_rejects_non_workspace_local_dependency() {
     ));
 }
 
-fn resolved_args(
-    task: &crate::native_tasks::NativeTask,
-    pass_through: &[&str],
-) -> Vec<OsString> {
+fn resolved_args(task: &crate::native_tasks::NativeTask, pass_through: &[&str]) -> Vec<OsString> {
     let repo_root =
         AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
     let context = PackageTaskContext::new_for_test(
@@ -839,8 +832,7 @@ fn test_legacy_dev_declaration_respects_default_groups() {
     let default_manifest: PyProjectManifest =
         toml::from_str("[tool.uv]\ndev-dependencies = ['ruff']\n").unwrap();
     let disabled_manifest: PyProjectManifest =
-        toml::from_str("[tool.uv]\ndev-dependencies = ['ruff']\ndefault-groups = []\n")
-            .unwrap();
+        toml::from_str("[tool.uv]\ndev-dependencies = ['ruff']\ndefault-groups = []\n").unwrap();
 
     let declaration = |manifest: &PyProjectManifest| {
         manifest
@@ -972,9 +964,8 @@ fn test_homogeneous_and_heterogeneous_quality_plans() {
     let black = declarations("[project]\ndependencies=['black']\n");
     let quality_group = declarations("[dependency-groups]\nquality=['ruff']\n");
     let other_group = declarations("[dependency-groups]\nother=['ruff']\n");
-    let effective = |member: &ToolDeclarations| {
-        QualityPlan::effective(&ToolDeclarations::default(), member)
-    };
+    let effective =
+        |member: &ToolDeclarations| QualityPlan::effective(&ToolDeclarations::default(), member);
 
     let member_owned = QualityPlan::homogeneous(&[effective(&ruff), effective(&ruff)]);
     assert!(member_owned.lint_homogeneous);
@@ -984,8 +975,7 @@ fn test_homogeneous_and_heterogeneous_quality_plans() {
         ExecutionOwner::AllMembers
     );
 
-    let grouped =
-        QualityPlan::homogeneous(&[effective(&quality_group), effective(&quality_group)]);
+    let grouped = QualityPlan::homogeneous(&[effective(&quality_group), effective(&quality_group)]);
     assert_eq!(
         grouped.lint[&PythonTool::Ruff]
             .group
@@ -1341,8 +1331,8 @@ fn test_manifest_fallback_rejects_non_member_path_sources() {
         ),
         ("", "helper = { path = \"vendor/helper\" }", ""),
         (
-            "helper = [{ path = \"../../vendor/helper\", marker = \"sys_platform == 'linux'\" \
-             }, { index = \"pypi\" }]",
+            "helper = [{ path = \"../../vendor/helper\", marker = \"sys_platform == 'linux'\" }, \
+             { index = \"pypi\" }]",
             "",
             "packages/core",
         ),
@@ -1667,14 +1657,12 @@ fn test_discover_workspace_without_pyproject_is_empty() {
 
 #[test]
 fn test_buildable_member_detection() {
-    let virtual_project: PyProjectManifest =
-        toml::from_str("[project]\nname = \"app\"\n").unwrap();
+    let virtual_project: PyProjectManifest = toml::from_str("[project]\nname = \"app\"\n").unwrap();
     assert!(!virtual_project.is_buildable());
 
-    let standard_project: PyProjectManifest = toml::from_str(
-        "[project]\nname = \"app\"\n[build-system]\nrequires = [\"hatchling\"]\n",
-    )
-    .unwrap();
+    let standard_project: PyProjectManifest =
+        toml::from_str("[project]\nname = \"app\"\n[build-system]\nrequires = [\"hatchling\"]\n")
+            .unwrap();
     assert!(standard_project.is_buildable());
 
     let legacy_project: PyProjectManifest =
@@ -1877,9 +1865,7 @@ fn test_user_uv_config_is_classified_by_task_effect() {
         untracked_uv_configuration_reason(UvTaskClass::Quality, &index_environment),
         None
     );
-    assert!(
-        untracked_uv_configuration_reason(UvTaskClass::Build, &index_environment).is_some()
-    );
+    assert!(untracked_uv_configuration_reason(UvTaskClass::Build, &index_environment).is_some());
 
     std::fs::write(&config_path, "constraint-dependencies = [\"foo==1\"]\n").unwrap();
     assert!(untracked_uv_configuration_reason(UvTaskClass::Quality, &environment).is_some());
@@ -1971,8 +1957,7 @@ fn test_quality_task_fallbacks_preserve_build() {
 
 #[test]
 fn test_exact_root_and_member_pytest_commands() {
-    let root: PyProjectManifest =
-        toml::from_str("[project]\ndependencies=['pytest']\n").unwrap();
+    let root: PyProjectManifest = toml::from_str("[project]\ndependencies=['pytest']\n").unwrap();
     let root_execution = root
         .tool_declarations(DeclarationOwner::Root)
         .execution(PythonTool::Pytest)
@@ -2142,8 +2127,7 @@ fn test_exact_root_and_member_quality_commands() {
 
 #[test]
 fn test_workspace_all_members_command() {
-    let manifest: PyProjectManifest =
-        toml::from_str("[project]\ndependencies=['ruff']\n").unwrap();
+    let manifest: PyProjectManifest = toml::from_str("[project]\ndependencies=['ruff']\n").unwrap();
     let declarations = manifest.tool_declarations(DeclarationOwner::Member);
     let member = QualityPlan::effective(&ToolDeclarations::default(), &declarations);
     let plan = QualityPlan::homogeneous(&[member.clone(), member]);
@@ -2877,8 +2861,7 @@ local = { path = "packages/gone-dir" }
 
 #[test]
 fn test_prune_root_manifest_requires_workspace() {
-    let error =
-        prune_root_manifest("[project]\nname = \"x\"\n", &[], &HashSet::new()).unwrap_err();
+    let error = prune_root_manifest("[project]\nname = \"x\"\n", &[], &HashSet::new()).unwrap_err();
     assert!(matches!(error, Error::NotAWorkspace));
 }
 

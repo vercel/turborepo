@@ -11,6 +11,7 @@ concept = "The background process: its protocol, server, client, and start and s
 workspace = true
 
 [dependencies]
+turborepo-ecosystems = { workspace = true }
 command-group = { version = "2.1.0", features = ["with-tokio"] }
 futures = { workspace = true }
 futures-core = "0.3.30"

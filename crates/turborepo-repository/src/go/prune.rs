@@ -1,8 +1,5 @@
 use super::*;
 
-
-
-
 #[derive(Debug, Clone)]
 pub(super) struct GoPruneReplacement {
     pub(super) old_path: String,

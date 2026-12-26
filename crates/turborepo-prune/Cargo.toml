@@ -12,6 +12,7 @@ concept = "`turbo prune`: write a pruned copy of the repository for chosen packa
 workspace = true
 
 [dependencies]
+turborepo-ecosystems = { workspace = true }
 fs-err = { workspace = true }
 globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 ignore = { workspace = true }

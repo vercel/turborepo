@@ -53,7 +53,7 @@ fn cargo_change_observation(
 /// The Cargo repository contributor. Registered during graph construction when
 /// `futureFlags.experimentalCargoWorkspaces` is enabled and the repository
 /// root contains a `Cargo.toml`.
-pub(crate) struct CargoContributor {
+pub struct CargoContributor {
     repo_root: AbsoluteSystemPathBuf,
     resolve_external_dependencies: bool,
     probe_env: ProbeEnv,
@@ -79,16 +79,11 @@ pub(super) enum LockedProbe {
 }
 
 impl CargoContributor {
-    pub(crate) fn new(repo_root: AbsoluteSystemPathBuf) -> Arc<Self> {
+    pub fn new(repo_root: AbsoluteSystemPathBuf) -> Arc<Self> {
         Self::new_with_options(repo_root, true, ProbeEnv::default())
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_without_external_dependencies(repo_root: AbsoluteSystemPathBuf) -> Arc<Self> {
-        Self::new_with_options(repo_root, false, ProbeEnv::default())
-    }
-
-    pub(crate) fn new_with_options(
+    pub fn new_with_options(
         repo_root: AbsoluteSystemPathBuf,
         resolve_external_dependencies: bool,
         probe_env: ProbeEnv,

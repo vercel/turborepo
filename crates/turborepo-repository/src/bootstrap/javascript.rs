@@ -231,10 +231,7 @@ impl JavaScriptBootstrap {
 
 #[cfg(test)]
 mod tests {
-    use test_case::test_case;
-
     use super::*;
-    use crate::bootstrap::{Registry, RepositoryBootstrap};
 
     fn write(root: &AbsoluteSystemPath, relative: &str, contents: &str) {
         let path = root.join_component(relative);
@@ -484,39 +481,5 @@ mod tests {
             vec!["libs/*"]
         );
         assert!(changed.pnpm_settings().unwrap().catalogs().is_none());
-    }
-
-    #[test_case(r#"{"name":"metadata","private":true,"version":"1.0.0"}"#, false; "metadata_only")]
-    #[test_case(r#"{"scripts":{"build":"echo build"}}"#, true; "scripts")]
-    #[test_case(r#"{"dependencies":{"library":"1.0.0"}}"#, true; "dependencies")]
-    #[test_case(r#"{"devDependencies":{"turbo":"2.0.0"}}"#, true; "dev_dependencies")]
-    #[test_case(r#"{"workspaces":[]}"#, true; "empty_workspace_declaration")]
-    #[test_case(r#"{"packageManager":"invalid"}"#, true; "invalid_explicit_manager")]
-    #[test_case(r#"{"devEngines":{"packageManager":{"name":"invalid"}}}"#, true; "invalid_dev_engines")]
-    fn native_root_only_omits_incidental_javascript(contents: &str, participates: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
-        root.join_component("package.json")
-            .create_with_contents(contents)
-            .unwrap();
-        root.join_component("Cargo.toml")
-            .create_with_contents("[workspace]\nmembers = []\n")
-            .unwrap();
-        let bootstrap =
-            RepositoryBootstrap::new(Registry::new([crate::toolchain::ToolchainId::RUST]));
-        let observation = bootstrap.observe(root).unwrap();
-        assert!(observation.is_repository());
-        let (javascript, plan) = observation.into_graph_parts().unwrap();
-        assert_eq!(javascript.is_some(), participates);
-        assert_eq!(plan.native_workspaces().len(), 1);
-
-        // Omitting metadata is permitted only when another ecosystem recognizes
-        // the root; JS-only repositories retain their legacy validation path.
-        let (javascript, _) = RepositoryBootstrap::default()
-            .observe(root)
-            .unwrap()
-            .into_graph_parts()
-            .unwrap();
-        assert!(javascript.is_some());
     }
 }

@@ -13,7 +13,7 @@ use turborepo_build_info::TurboState;
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_process::ProcessManager;
 #[cfg(test)]
-use turborepo_repository::{bootstrap::Registry, change_mapper::PackageInclusionReason};
+use turborepo_repository::change_mapper::PackageInclusionReason;
 use turborepo_repository::{
     package_graph::{LazyPlan, PackageGraph, PackageName},
     package_json,
@@ -110,8 +110,8 @@ struct BuiltExecutionContext {
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
 }
 
+use turborepo_ecosystems::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_microfrontends_config::MicrofrontendsConfigs;
-use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_task_access::TaskAccess;
 use turborepo_turbo_json::{RootConfig, TurboJson, TurboJsonLoader, TurboJsonReader};
 
@@ -2139,7 +2139,7 @@ mod origins_match_tests {
                     ..Default::default()
                 },
             )])))
-            .with_bootstrap_registry(&Registry::new([
+            .with_bootstrap_registry(&turborepo_ecosystems::registry([
                 ToolchainId::RUST,
                 ToolchainId::GO,
                 ToolchainId::PYTHON,

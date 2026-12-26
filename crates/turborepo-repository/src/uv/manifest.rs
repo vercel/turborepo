@@ -1,6 +1,5 @@
 use super::*;
 
-
 // ---------------------------------------------------------------------------
 // pyproject.toml parsing
 // ---------------------------------------------------------------------------
@@ -65,7 +64,7 @@ pub(super) struct TurboToolTable {
 
 /// Recognize a uv workspace using the native root-manifest parser only.
 /// Member expansion, workspace naming, and toolchain discovery stay lazy.
-pub(crate) fn is_workspace_root(dir: &AbsoluteSystemPath) -> Result<bool, Error> {
+pub fn is_workspace_root(dir: &AbsoluteSystemPath) -> Result<bool, Error> {
     Ok(
         PyProjectManifest::load(&dir.join_component(PYPROJECT_TOML))?
             .is_some_and(|manifest| manifest.has_workspace()),
@@ -586,4 +585,3 @@ pub(super) fn workspace_name(
     }
     Ok(Some(name.to_string()))
 }
-

@@ -2615,16 +2615,42 @@ mod test {
         }
     }
 
+    struct FailingBootstrap;
+
+    impl crate::bootstrap::ToolchainBootstrap for FailingBootstrap {
+        fn id(&self) -> ToolchainId {
+            ToolchainId::RUST
+        }
+
+        fn probe(
+            &self,
+            root: &AbsoluteSystemPath,
+        ) -> Result<Option<crate::bootstrap::BootstrapWorkspace>, crate::bootstrap::BootstrapError>
+        {
+            let path = root.join_component("Cargo.toml");
+            if path.exists() {
+                return Err(crate::bootstrap::BootstrapError::new(
+                    self.id(),
+                    path,
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "malformed native root manifest",
+                    ),
+                ));
+            }
+            Ok(None)
+        }
+    }
+
     #[tokio::test]
     async fn bootstrap_registry_preserves_probe_errors_in_eager_and_lazy_builds() {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
         let path = root.join_component("Cargo.toml");
         path.create_with_contents("[workspace").unwrap();
-        let builder = || {
-            PackageGraphBuilder::new_optional(root, None)
-                .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
-        };
+        let registry = Registry::default().with_adapter(Arc::new(FailingBootstrap));
+        let builder =
+            || PackageGraphBuilder::new_optional(root, None).with_bootstrap_registry(&registry);
         for error in [
             builder().build().await.err().unwrap(),
             builder().build_lazy().await.err().unwrap(),

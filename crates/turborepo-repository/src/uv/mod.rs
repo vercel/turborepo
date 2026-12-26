@@ -45,10 +45,12 @@ mod prelude {
         process::Command,
         sync::Arc,
     };
+
     pub(super) use serde::Deserialize;
     pub(super) use turbopath::{
         AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, MAX_CONFIG_FILE_BYTES,
     };
+
     pub(super) use crate::{
         change_knowledge::ChangeObservation,
         external_resolution::{
@@ -85,9 +87,9 @@ mod tasks;
 #[cfg(test)]
 mod test;
 
-pub(crate) use contributor::UvContributor;
+pub use contributor::UvContributor;
 pub use discovery::{DiscoveredWorkspace, UvPackage};
-pub(crate) use manifest::is_workspace_root;
+pub use manifest::is_workspace_root;
 pub use prune::prune_root_manifest;
 pub use resolution::{UvResolutionDiff, discover_workspace};
 pub use tasks::{
@@ -280,4 +282,3 @@ pub fn is_valid_workspace_name(name: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
-

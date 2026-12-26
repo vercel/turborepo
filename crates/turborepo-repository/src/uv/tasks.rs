@@ -1,6 +1,5 @@
 use super::{manifest::*, *};
 
-
 // ---------------------------------------------------------------------------
 // Native tasks
 // ---------------------------------------------------------------------------
@@ -75,7 +74,10 @@ pub(super) fn uv_command_task(
     ))
 }
 
-pub(super) fn uv_task_entrypoint(kind: UvPackageKind, task: &str) -> crate::native_tasks::TaskEntrypoint {
+pub(super) fn uv_task_entrypoint(
+    kind: UvPackageKind,
+    task: &str,
+) -> crate::native_tasks::TaskEntrypoint {
     use crate::native_tasks::TaskEntrypoint;
 
     match (kind, task) {
@@ -281,7 +283,11 @@ pub(super) fn pytest_task(
     )
 }
 
-pub(super) fn warn_formatter_precedence(scope: &str, formatters: &[PythonTool], selected: PythonTool) {
+pub(super) fn warn_formatter_precedence(
+    scope: &str,
+    formatters: &[PythonTool],
+    selected: PythonTool,
+) {
     if formatters.len() < 2 {
         return;
     }
@@ -587,7 +593,9 @@ pub(super) const FROZEN_VERIFICATION_CONFIG_KEYS: &[&str] = &[
     "refresh-package",
 ];
 
-pub(super) fn external_uv_config_paths(environment: &toolchain::TaskIOEnvironment) -> Vec<std::path::PathBuf> {
+pub(super) fn external_uv_config_paths(
+    environment: &toolchain::TaskIOEnvironment,
+) -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
     if let Some(config_home) = environment.get("XDG_CONFIG_HOME") {
         paths.push(std::path::PathBuf::from(config_home).join("uv/uv.toml"));
@@ -961,4 +969,3 @@ impl TaskContract for UvTaskContract {
         Some(io)
     }
 }
-

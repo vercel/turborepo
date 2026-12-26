@@ -1,7 +1,6 @@
-use super::{contributor::*, discovery::*, prune::*, resolution::*, tasks::*, *};
-
 use std::{fs, time::Instant};
 
+use super::{contributor::*, discovery::*, prune::*, resolution::*, tasks::*, *};
 use crate::{
     discovery::DiscoveryResponse,
     package_graph::{PackageGraph, PackageName},
@@ -561,8 +560,8 @@ fn models_internal_relationships() {
             (
                 "apps/api",
                 "example.com/api",
-                "module example.com/api\n\ngo 1.22\n\nrequire example.com/lib \
-                 v0.0.0\n\nreplace example.com/lib => ../../packages/lib\n",
+                "module example.com/api\n\ngo 1.22\n\nrequire example.com/lib v0.0.0\n\nreplace \
+                 example.com/lib => ../../packages/lib\n",
             ),
             ("packages/lib", "example.com/lib", ""),
         ],
@@ -757,19 +756,14 @@ fn toolchain_fingerprint_covers_every_behavior_changing_go_environment_family() 
     let root = checkout_root("repo");
     let values = complete_go_environment();
     let baseline =
-        normalized_go_toolchain_version(&root, "go version go1.24.0 linux/amd64", &values)
-            .unwrap();
+        normalized_go_toolchain_version(&root, "go version go1.24.0 linux/amd64", &values).unwrap();
 
     for variable in FINGERPRINTED_GO_ENV_VARS {
         let mut changed = values.clone();
         changed.insert((*variable).to_string(), format!("changed-{variable}"));
         assert_ne!(
-            normalized_go_toolchain_version(
-                &root,
-                "go version go1.24.0 linux/amd64",
-                &changed,
-            )
-            .unwrap(),
+            normalized_go_toolchain_version(&root, "go version go1.24.0 linux/amd64", &changed,)
+                .unwrap(),
             baseline,
             "{variable} must invalidate the Go resolution fingerprint"
         );
@@ -815,8 +809,7 @@ fn toolchain_fingerprint_normalizes_checkout_paths_and_ignores_local_state() {
         (
             "GOFLAGS".to_string(),
             format!(
-                "-tags=integration \
-                 -overlay={first_prefix}{separator}config{separator}overlay.json"
+                "-tags=integration -overlay={first_prefix}{separator}config{separator}overlay.json"
             ),
         ),
         (
@@ -833,12 +826,8 @@ fn toolchain_fingerprint_normalizes_checkout_paths_and_ignores_local_state() {
             .unwrap();
     assert_eq!(
         normalized_first,
-        normalized_go_toolchain_version(
-            &second_root,
-            "go version go1.24.0 linux/amd64",
-            &second,
-        )
-        .unwrap(),
+        normalized_go_toolchain_version(&second_root, "go version go1.24.0 linux/amd64", &second,)
+            .unwrap(),
     );
     assert!(
         normalized_first.contains(&format!("compiler{}", std::env::consts::EXE_SUFFIX)),
@@ -980,10 +969,7 @@ fn listed_module(path: &str, version: &str, sum: &str) -> GoListModule {
     }
 }
 
-fn resolution_keys<'a>(
-    resolutions: &'a [PackageResolution],
-    package: &str,
-) -> HashSet<&'a str> {
+fn resolution_keys<'a>(resolutions: &'a [PackageResolution], package: &str) -> HashSet<&'a str> {
     resolution_for(resolutions, package)
         .identities()
         .iter()
@@ -1183,10 +1169,7 @@ fn resolve_go_cmd(
     .expect("Go command resolves")
 }
 
-fn task_cache(
-    context: &crate::package_graph::PackageTaskContext<'_>,
-    task: &str,
-) -> Option<bool> {
+fn task_cache(context: &crate::package_graph::PackageTaskContext<'_>, task: &str) -> Option<bool> {
     context
         .native_tasks()
         .get(task)
@@ -1528,9 +1511,7 @@ fn automatic_inputs_exclude_own_and_transitive_binaries_without_pruning_sources(
             .unwrap();
             for directory in ["app", "bridge", "worker"] {
                 assert!(files.contains(&root.join_components(&[directory, "source.go"])));
-                assert!(
-                    files.contains(&root.join_components(&[directory, "dist", "data.txt"]))
-                );
+                assert!(files.contains(&root.join_components(&[directory, "dist", "data.txt"])));
             }
             for (directory, binary) in [("app", "api"), ("worker", "worker")] {
                 for suffix in ["", ".exe"] {
@@ -1635,9 +1616,7 @@ fn git_for_source_fixture(root: &AbsoluteSystemPath, args: &[&str]) {
 
 #[test]
 fn go_hash_inputs_track_sources_and_sums_without_siblings_or_native_outputs() {
-    fn observe(
-        root: &AbsoluteSystemPath,
-    ) -> (toolchain::DerivedTaskIO, BTreeMap<String, Vec<u8>>) {
+    fn observe(root: &AbsoluteSystemPath) -> (toolchain::DerivedTaskIO, BTreeMap<String, Vec<u8>>) {
         let api = GoModule {
             module_path: "example.com/api".to_string(),
             manifest_path: root.join_components(&["apps", "api", GO_MOD]),
@@ -1791,10 +1770,7 @@ fn go_hash_inputs_follow_dependency_edges_manifests_and_checksums() {
             relationships: dependencies
                 .iter()
                 .map(|(dependency, _)| {
-                    Relationship::internal(
-                        dependency.package_name(),
-                        DependencyKind::Production,
-                    )
+                    Relationship::internal(dependency.package_name(), DependencyKind::Production)
                 })
                 .collect(),
             runnable_target: Some(".".to_string()),
@@ -2169,8 +2145,7 @@ fn embed_patterns_preserve_not_yet_created_binary_names() {
     module_dir
         .join_component("main.go")
         .create_with_contents(
-            "package main\nimport _ \"embed\"\n//go:embed api*\nvar data string\nfunc main() \
-             {}\n",
+            "package main\nimport _ \"embed\"\n//go:embed api*\nvar data string\nfunc main() {}\n",
         )
         .unwrap();
     module_dir
@@ -2690,8 +2665,7 @@ fn go_derived_io_checks_persisted_and_projected_goflags() {
             "'-modfile=other file.mod'",
             "\"-pkgdir=other dir\"",
         ] {
-            for (persisted, projected) in [(flags, None), ("", Some(flags)), (flags, Some(""))]
-            {
+            for (persisted, projected) in [(flags, None), ("", Some(flags)), (flags, Some(""))] {
                 let io = go_argument_test_io(workspace, "test", &[], persisted, projected);
                 assert_eq!(io.input_safety, DerivedInputSafety::Untracked);
                 assert_eq!(io.outputs, DerivedOutputs::Unavailable);
@@ -2710,8 +2684,7 @@ fn go_derived_io_preserves_ordinary_flags() {
             "-run=TestExample",
             "-v",
         ] {
-            let io =
-                go_argument_test_io(workspace, "test", &[flag.to_string()], flag, Some(flag));
+            let io = go_argument_test_io(workspace, "test", &[flag.to_string()], flag, Some(flag));
             assert_eq!(io.input_safety, DerivedInputSafety::Tracked);
             assert_eq!(io.outputs, DerivedOutputs::Resolved(Vec::new()));
         }
@@ -3339,9 +3312,7 @@ async fn go_module_and_javascript_package_can_share_a_name() {
     let javascript = root.join_components(&["packages", "js-pkg", "package.json"]);
     let response = StaticPackageDiscovery::from(DiscoveryResponse {
         package_manager: JsPackageManager::npm(),
-        workspaces: vec![
-            crate::discovery::WorkspaceData::new(javascript.clone(), None).unwrap(),
-        ],
+        workspaces: vec![crate::discovery::WorkspaceData::new(javascript.clone(), None).unwrap()],
     });
     let manifests = HashMap::from([(
         javascript.clone(),
@@ -3446,8 +3417,7 @@ fn contribution_assembles_observed_packages_resolution_and_prune_without_go() {
     };
     let environment = observed_environment(&root);
     let identity = ExternalPackageIdentity::new("go", "go version go1.22.0 fixture");
-    let discovered =
-        contributed_packages(&root, workspace, &environment, || Ok(identity)).unwrap();
+    let discovered = contributed_packages(&root, workspace, &environment, || Ok(identity)).unwrap();
     let (packages, roots, resolutions, observations, prune) = discovered.into_parts();
     assert_eq!(
         packages

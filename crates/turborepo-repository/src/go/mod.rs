@@ -19,8 +19,10 @@ mod prelude {
         process::Command,
         sync::Arc,
     };
+
     pub(super) use serde::Deserialize;
     pub(super) use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+
     pub(super) use crate::{
         change_knowledge::ChangeObservation,
         external_resolution::{
@@ -40,8 +42,8 @@ mod prelude {
         },
         toolchain::{
             self, DerivedInputSafety, DerivedOutputs, DiscoverPackageScopesFuture,
-            DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackageScopes,
-            DiscoveredPackages, ProbeEnv, RepositoryContributor, ToolchainId, WorkspaceRoot,
+            DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
+            ProbeEnv, RepositoryContributor, ToolchainId, WorkspaceRoot,
         },
     };
 }
@@ -57,11 +59,12 @@ mod tasks;
 #[cfg(test)]
 mod test;
 
-pub(crate) use contributor::GoContributor;
-pub(crate) use scope_inventory::validate_workspace_root;
-pub use discovery::DiscoveredWorkspace;
-pub use discovery::discover_workspace;
-pub use tasks::{GoTaskContract, HASHED_ENV_VARS, native_tasks_for_module, native_tasks_for_workspace};
+pub use contributor::GoContributor;
+pub use discovery::{DiscoveredWorkspace, discover_workspace};
+pub use scope_inventory::validate_workspace_root;
+pub use tasks::{
+    GoTaskContract, HASHED_ENV_VARS, native_tasks_for_module, native_tasks_for_workspace,
+};
 pub const GO_WORK: &str = "go.work";
 
 /// The conventional file name for a Go module manifest.
@@ -290,4 +293,3 @@ fn is_version_element(element: &str) -> bool {
             && version.bytes().all(|byte| byte.is_ascii_digit())
     })
 }
-

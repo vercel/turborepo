@@ -401,9 +401,9 @@ mod test {
 
     use turbopath::AbsoluteSystemPath;
     use turborepo_repository::{
-        bootstrap::Registry, discovery::WorkspaceData, package_graph::PackageGraph,
-        package_json::PackageJson, package_manager::JsPackageManager,
-        test_support::StaticPackageDiscovery, toolchain::ToolchainId,
+        discovery::WorkspaceData, package_graph::PackageGraph, package_json::PackageJson,
+        package_manager::JsPackageManager, test_support::StaticPackageDiscovery,
+        toolchain::ToolchainId,
     };
     use turborepo_spanned::Spanned;
 
@@ -500,7 +500,7 @@ mod test {
 
         let graph = PackageGraph::builder(root, PackageJson::default())
             .with_package_discovery(dummy_discovery(&tmp))
-            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
+            .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build()
             .await
             .unwrap();

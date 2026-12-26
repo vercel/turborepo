@@ -54,7 +54,7 @@ mod tasks;
 #[cfg(test)]
 mod test;
 
-pub(crate) use contributor::CargoContributor;
+pub use contributor::CargoContributor;
 pub use metadata::{
     CargoCrate, Deliverable, DeliverableKind, DiscoveredWorkspace, TARGET_DIR, discover_crates,
     is_valid_crate_name,

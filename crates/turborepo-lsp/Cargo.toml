@@ -22,6 +22,7 @@ rustls-tls = []
 workspace = true
 
 [dependencies]
+turborepo-ecosystems = { workspace = true }
 crop = "0.4.0"
 globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 go-parse-duration = { workspace = true }

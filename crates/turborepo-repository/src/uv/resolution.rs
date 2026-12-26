@@ -1,6 +1,5 @@
 use super::{discovery::*, manifest::*, *};
 
-
 // ---------------------------------------------------------------------------
 // External dependency hashing
 // ---------------------------------------------------------------------------
@@ -10,7 +9,10 @@ pub(super) struct UvToolchainIdentity {
     pub(super) uv_version: node_semver::Version,
 }
 
-pub(super) fn bundled_uv_build_matches(requirement: &str, uv_version: &node_semver::Version) -> bool {
+pub(super) fn bundled_uv_build_matches(
+    requirement: &str,
+    uv_version: &node_semver::Version,
+) -> bool {
     let Some(name) = pep508_name(requirement) else {
         return false;
     };
@@ -290,7 +292,9 @@ pub(super) fn canonical_json(value: &serde_json::Value) -> String {
     }
 }
 
-pub(super) fn metadata_package_identity(node: &UvMetadataNode) -> Option<turborepo_lockfiles::Package> {
+pub(super) fn metadata_package_identity(
+    node: &UvMetadataNode,
+) -> Option<turborepo_lockfiles::Package> {
     let source = node.source.as_ref()?.as_object()?;
     let name = node.name.clone()?;
     let mut version = node.version.clone().unwrap_or_default();
@@ -427,7 +431,6 @@ pub(super) fn package_resolution(
         }),
     )
 }
-
 
 /// uv's comparison of a changed `uv.lock` against the resolution this
 /// generation was built from.

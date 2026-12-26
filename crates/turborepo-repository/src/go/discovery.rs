@@ -1,8 +1,5 @@
 use super::{prune::*, tasks::*, *};
 
-
-
-
 /// The result of Go workspace discovery.
 #[derive(Debug, Default)]
 pub struct DiscoveredWorkspace {
@@ -140,7 +137,10 @@ pub(super) fn command_remediation(command: &str) -> &'static str {
     }
 }
 
-pub(super) fn go_work_json(repo_root: &AbsoluteSystemPath, probe_env: &ProbeEnv) -> Result<GoWorkJson, Error> {
+pub(super) fn go_work_json(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<GoWorkJson, Error> {
     let output = run_go(
         repo_root,
         &["work", "edit", "-json"],
@@ -185,7 +185,10 @@ pub(super) fn go_mod_edit_json(
     })
 }
 
-pub(super) fn go_mod_graph(repo_root: &AbsoluteSystemPath, probe_env: &ProbeEnv) -> Result<String, Error> {
+pub(super) fn go_mod_graph(
+    repo_root: &AbsoluteSystemPath,
+    probe_env: &ProbeEnv,
+) -> Result<String, Error> {
     let output = run_go(repo_root, &["mod", "graph"], "go mod graph", probe_env)?;
     if !output.status.success() {
         return Err(Error::CommandFailed {
@@ -494,7 +497,9 @@ pub(super) fn module_package_inputs(
     ))
 }
 
-pub(super) fn tracked_source_files(repo_root: &AbsoluteSystemPath) -> Option<HashSet<AbsoluteSystemPathBuf>> {
+pub(super) fn tracked_source_files(
+    repo_root: &AbsoluteSystemPath,
+) -> Option<HashSet<AbsoluteSystemPathBuf>> {
     // One read-only index query for the entire workspace, never one per module.
     // Index membership is stable across missing, restored, or mutated binaries.
     // If Git/index knowledge is unavailable, retain all potential source inputs.
@@ -601,7 +606,10 @@ pub(super) fn validate_single_workspace(
 
 /// A `go.work` below another `go.mod` belongs to that nested module, which Go
 /// excludes from the member's packages.
-pub(super) fn is_in_nested_module(member_dir: &AbsoluteSystemPath, work_path: &AbsoluteSystemPath) -> bool {
+pub(super) fn is_in_nested_module(
+    member_dir: &AbsoluteSystemPath,
+    work_path: &AbsoluteSystemPath,
+) -> bool {
     work_path
         .ancestors()
         .skip(1)
@@ -609,7 +617,9 @@ pub(super) fn is_in_nested_module(member_dir: &AbsoluteSystemPath, work_path: &A
         .any(|dir| dir.join_component(GO_MOD).exists())
 }
 
-pub(super) fn workspaces_under(dir: &AbsoluteSystemPath) -> Result<Vec<AbsoluteSystemPathBuf>, Error> {
+pub(super) fn workspaces_under(
+    dir: &AbsoluteSystemPath,
+) -> Result<Vec<AbsoluteSystemPathBuf>, Error> {
     let includes = ["**/go.work"]
         .into_iter()
         .map(str::parse)
@@ -737,7 +747,6 @@ pub(super) fn relationships_from_mod_graph(
     }
     Ok(relationships)
 }
-
 
 /// One member's Go command output, gathered outside the validation loop so
 /// members can be probed at once.

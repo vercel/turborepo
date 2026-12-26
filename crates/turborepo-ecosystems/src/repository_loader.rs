@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_lockfiles::Lockfile;
-
-use crate::{
+use turborepo_repository::{
     bootstrap::{
         ContributorPlan, Registry, RepositoryBootstrap, RootObservation, RootObservationError,
         javascript::ResolvedJavaScript,
@@ -103,7 +102,7 @@ impl std::fmt::Debug for RepositoryLoader {
 impl RepositoryLoader {
     pub fn new(future_flags: &impl serde::Serialize) -> Self {
         Self {
-            registry: Registry::from_flags(future_flags),
+            registry: crate::registry_from_flags(future_flags),
             probe_env: ProbeEnv::default(),
         }
     }
@@ -252,46 +251,57 @@ mod tests {
         root: turbopath::AbsoluteSystemPathBuf,
     }
 
-    impl crate::bootstrap::ToolchainBootstrap for CountingBootstrap {
+    impl turborepo_repository::bootstrap::ToolchainBootstrap for CountingBootstrap {
         fn id(&self) -> ToolchainId {
             ToolchainId::new("fake")
         }
         fn probe(
             &self,
             root: &AbsoluteSystemPath,
-        ) -> Result<Option<crate::bootstrap::BootstrapWorkspace>, crate::bootstrap::BootstrapError>
-        {
+        ) -> Result<
+            Option<turborepo_repository::bootstrap::BootstrapWorkspace>,
+            turborepo_repository::bootstrap::BootstrapError,
+        > {
             self.probes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(Some(crate::bootstrap::BootstrapWorkspace::new(
-                root.to_owned(),
-                root.join_component("fake.workspace"),
-                Arc::new(EmptyContributor(self.root.clone())),
-            )))
+            Ok(Some(
+                turborepo_repository::bootstrap::BootstrapWorkspace::new(
+                    root.to_owned(),
+                    root.join_component("fake.workspace"),
+                    Arc::new(EmptyContributor(self.root.clone())),
+                ),
+            ))
         }
         fn contributor(
             &self,
             _: &AbsoluteSystemPath,
-            _: crate::bootstrap::ContributorOptions,
-        ) -> Option<Arc<dyn crate::toolchain::RepositoryContributor>> {
+            _: turborepo_repository::bootstrap::ContributorOptions,
+        ) -> Option<Arc<dyn turborepo_repository::toolchain::RepositoryContributor>> {
             Some(Arc::new(EmptyContributor(self.root.clone())))
         }
     }
 
     struct EmptyContributor(turbopath::AbsoluteSystemPathBuf);
-    impl crate::toolchain::RepositoryContributor for EmptyContributor {
+    impl turborepo_repository::toolchain::RepositoryContributor for EmptyContributor {
         fn id(&self) -> ToolchainId {
             ToolchainId::new("fake")
         }
-        fn discover_packages(&self) -> crate::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
             panic!("lazy construction must not invoke full discovery")
         }
-        fn discover_package_scopes(&self) -> crate::toolchain::DiscoverPackageScopesFuture<'_> {
+        fn discover_package_scopes(
+            &self,
+        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
             Box::pin(async {
-                Ok(crate::toolchain::DiscoveredPackageScopes::new(
-                    Vec::new(),
-                    vec![crate::toolchain::WorkspaceRoot::new("fake", self.0.clone())],
-                ))
+                Ok(
+                    turborepo_repository::toolchain::DiscoveredPackageScopes::new(
+                        Vec::new(),
+                        vec![turborepo_repository::toolchain::WorkspaceRoot::new(
+                            "fake",
+                            self.0.clone(),
+                        )],
+                    ),
+                )
             })
         }
     }
@@ -344,7 +354,7 @@ mod tests {
         let defaults = defaults
             .as_object()
             .expect("FutureFlags serializes to an object");
-        for descriptor in crate::bootstrap::ecosystem_descriptors() {
+        for descriptor in crate::ecosystem_descriptors() {
             let flag = descriptor
                 .future_flag()
                 .expect("a built-in descriptor declares a flag");
@@ -356,7 +366,7 @@ mod tests {
                 .into_iter()
                 .collect::<serde_json::Map<_, _>>();
             assert_eq!(
-                crate::bootstrap::Registry::from_flags(&flags)
+                crate::registry_from_flags(&flags)
                     .enabled_ids()
                     .collect::<Vec<_>>(),
                 [descriptor.id()],
@@ -377,7 +387,7 @@ mod tests {
             let enabled = all_native_features();
             assert!(matches!(
                 observed_root_manifest(&enabled, root),
-                Err(package_graph::Error::PackageJson(crate::package_json::Error::Io { source: io, .. }))
+                Err(package_graph::Error::PackageJson(turborepo_repository::package_json::Error::Io { source: io, .. }))
                     if io.kind() == ErrorKind::NotFound
             ));
             root.join_component(manifest)
@@ -420,7 +430,7 @@ mod tests {
     async fn load_and_load_lazy_share_javascript_membership_and_edges() {
         use std::collections::BTreeSet;
 
-        use crate::package_graph::{PackageName, PackageNode};
+        use turborepo_repository::package_graph::{PackageName, PackageNode};
 
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
@@ -482,7 +492,7 @@ mod tests {
     async fn injected_manifests_replace_discovery_for_load_and_load_lazy() {
         use std::collections::BTreeSet;
 
-        use crate::package_graph::{PackageName, PackageNode};
+        use turborepo_repository::package_graph::{PackageName, PackageNode};
 
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
@@ -662,7 +672,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             graph.javascript().package_manager(),
-            Some(&crate::package_manager::JsPackageManager::npm())
+            Some(&turborepo_repository::package_manager::JsPackageManager::npm())
         );
         assert!(
             graph

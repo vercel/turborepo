@@ -1,7 +1,5 @@
 use super::{discovery::*, *};
 
-
-
 pub(super) fn go_command_task(
     name: &'static str,
     subcommand: &'static str,
@@ -484,7 +482,10 @@ pub(super) fn go_argument_has_untracked_inputs(argument: &str) -> bool {
     )
 }
 
-pub(super) fn go_cache_prefixes(repo_root: &AbsoluteSystemPath, environment: &GoEnvironment) -> Vec<String> {
+pub(super) fn go_cache_prefixes(
+    repo_root: &AbsoluteSystemPath,
+    environment: &GoEnvironment,
+) -> Vec<String> {
     let mut prefixes = Vec::new();
     for path in [&environment.build_cache, &environment.module_cache] {
         let path = AbsoluteSystemPathBuf::from_unknown(repo_root, path);
@@ -498,4 +499,3 @@ pub(super) fn go_cache_prefixes(repo_root: &AbsoluteSystemPath, environment: &Go
     prefixes.dedup();
     prefixes
 }
-

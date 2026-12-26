@@ -1,7 +1,5 @@
 use super::{discovery::*, *};
 
-
-
 pub(super) fn module_identity(module: &GoListModule) -> ExternalPackageIdentity {
     fn describe(module: &GoListModule) -> String {
         format!(
@@ -93,4 +91,3 @@ pub(super) fn external_resolutions(
     resolutions.push(PackageResolution::new(GO_WORKSPACE_NAME, aggregate));
     Ok(resolutions)
 }
-

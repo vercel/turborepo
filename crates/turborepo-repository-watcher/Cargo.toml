@@ -12,6 +12,7 @@ concept = "Repository state derived from file events: changed packages, file has
 workspace = true
 
 [dependencies]
+turborepo-ecosystems = { workspace = true }
 futures = { workspace = true }
 globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 notify = { workspace = true }

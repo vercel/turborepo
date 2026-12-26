@@ -1,8 +1,5 @@
 use super::{discovery::*, resolution::*, tasks::*, *};
 
-
-
-
 pub(super) fn go_change_observation(
     repo_root: &AbsoluteSystemPath,
     modules: &[GoModule],
@@ -47,17 +44,17 @@ pub(super) fn package_from_module(
 
 /// The Go repository contributor. Registered during graph construction when
 /// `futureFlags.experimentalGoWorkspaces` is enabled.
-pub(crate) struct GoContributor {
+pub struct GoContributor {
     repo_root: AbsoluteSystemPathBuf,
     probe_env: ProbeEnv,
 }
 
 impl GoContributor {
-    pub(crate) fn new(repo_root: AbsoluteSystemPathBuf) -> std::sync::Arc<Self> {
+    pub fn new(repo_root: AbsoluteSystemPathBuf) -> std::sync::Arc<Self> {
         Self::new_with_probe_env(repo_root, ProbeEnv::default())
     }
 
-    pub(crate) fn new_with_probe_env(
+    pub fn new_with_probe_env(
         repo_root: AbsoluteSystemPathBuf,
         probe_env: ProbeEnv,
     ) -> std::sync::Arc<Self> {
@@ -246,4 +243,3 @@ impl RepositoryContributor for GoContributor {
         Box::pin(self.discover_package_scopes_inner())
     }
 }
-

@@ -3,9 +3,8 @@
 use std::env;
 
 use tracing::debug;
-use turborepo_repository::{
-    inference::RepoState, package_manager::JsPackageManager, repo_files::RepoFiles,
-};
+use turborepo_ecosystems::inference::RepoState;
+use turborepo_repository::{package_manager::JsPackageManager, repo_files::RepoFiles};
 
 const TURBO_DOWNLOAD_LOCAL_ENABLED: &str = "TURBO_DOWNLOAD_LOCAL_ENABLED";
 
@@ -75,11 +74,8 @@ impl LocalTurboConfig {
 mod test {
     use tempfile::TempDir;
     use turbopath::AbsoluteSystemPath;
-    use turborepo_repository::{
-        inference::{JavaScriptRoot, RepoMode},
-        package_json::PackageJson,
-        package_manager::Error,
-    };
+    use turborepo_ecosystems::inference::{JavaScriptRoot, RepoMode};
+    use turborepo_repository::{package_json::PackageJson, package_manager::Error};
 
     use super::*;
 
