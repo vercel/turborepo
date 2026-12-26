@@ -1,0 +1,276 @@
+{
+  "discovery": [
+    {
+      "name": "reads an npm workspace project",
+      "files": {
+        "package.json": {
+          "name": "npm-app",
+          "packageManager": "npm@10.0.0",
+          "workspaces": ["packages/*"]
+        },
+        "package-lock.json": "{}",
+        "packages/app/package.json": { "name": "app" },
+        "packages/ui/package.json": { "name": "ui" }
+      },
+      "expected": {
+        "packageManager": "npm",
+        "lockfile": "package-lock.json",
+        "workspaceConfig": null,
+        "globs": ["packages/*"],
+        "workspaces": ["app", "ui"]
+      }
+    },
+    {
+      "name": "reads a bun workspace with a binary lockfile",
+      "files": {
+        "package.json": {
+          "name": "bun-app",
+          "packageManager": "bun@1.2.0",
+          "workspaces": ["packages/*"]
+        },
+        "bun.lockb": "",
+        "packages/app/package.json": { "name": "app" }
+      },
+      "expected": {
+        "packageManager": "bun",
+        "lockfile": "bun.lockb",
+        "workspaceConfig": null,
+        "globs": ["packages/*"],
+        "workspaces": ["app"]
+      }
+    },
+    {
+      "name": "aube ignores a stray nub lockfile when its borrowed lockfile is bun",
+      "files": {
+        "package.json": {
+          "name": "aube-app",
+          "packageManager": "aube@0.1.0",
+          "workspaces": ["packages/*"]
+        },
+        "bun.lock": "",
+        "nub.lock": "lockfileVersion: '9.0'\n",
+        "packages/app/package.json": { "name": "app" }
+      },
+      "expected": {
+        "packageManager": "aube",
+        "lockfile": "bun.lock",
+        "workspaceConfig": null,
+        "globs": ["packages/*"],
+        "workspaces": ["app"]
+      }
+    },
+    {
+      "name": "nub prefers bun.lock over its own stale lockfile",
+      "files": {
+        "package.json": {
+          "name": "nub-app",
+          "packageManager": "nub@0.6.0",
+          "workspaces": ["packages/*"]
+        },
+        "bun.lock": "",
+        "nub.lock": "lockfileVersion: '9.0'\n",
+        "packages/app/package.json": { "name": "app" }
+      },
+      "expected": {
+        "packageManager": "nub",
+        "lockfile": "bun.lock",
+        "workspaceConfig": null,
+        "globs": ["packages/*"],
+        "workspaces": ["app"]
+      }
+    },
+    {
+      "name": "reads pnpm workspace configuration",
+      "files": {
+        "package.json": {
+          "name": "pnpm-app",
+          "packageManager": "pnpm@9.12.3"
+        },
+        "pnpm-workspace.yaml": "packages:\n  - packages/*\n",
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+        "packages/app/package.json": { "name": "app" }
+      },
+      "expected": {
+        "packageManager": "pnpm",
+        "lockfile": "pnpm-lock.yaml",
+        "workspaceConfig": "pnpm-workspace.yaml",
+        "globs": ["packages/*"],
+        "workspaces": ["app"]
+      }
+    },
+    {
+      "name": "keeps vlt workspaces declared in package.json out of a workspace config path",
+      "files": {
+        "package.json": {
+          "name": "vlt-app",
+          "packageManager": "vlt@1.9.0",
+          "workspaces": ["packages/*"]
+        },
+        "vlt.json": { "registries": {} },
+        "packages/app/package.json": { "name": "app" }
+      },
+      "expected": {
+        "packageManager": "vlt",
+        "lockfile": "vlt-lock.json",
+        "workspaceConfig": null,
+        "globs": ["packages/*"],
+        "workspaces": ["app"]
+      }
+    }
+  ],
+  "conversions": [
+    {
+      "name": "converts an npm workspace to pnpm",
+      "files": {
+        "package.json": {
+          "name": "npm-app",
+          "packageManager": "npm@10.0.0",
+          "workspaces": ["packages/*"],
+          "devDependencies": { "ui": "*" }
+        },
+        "package-lock.json": "{}",
+        "packages/app/package.json": {
+          "name": "app",
+          "dependencies": { "ui": "*", "left-pad": "1.3.0" }
+        },
+        "packages/ui/package.json": { "name": "ui" }
+      },
+      "to": { "name": "pnpm", "version": "9.0.0" },
+      "options": { "dry": false, "skipInstall": true },
+      "expectedPackageManager": "pnpm",
+      "expectedFiles": {
+        "package.json": {
+          "name": "npm-app",
+          "devEngines": {
+            "packageManager": { "name": "pnpm", "version": "9.0.0" }
+          },
+          "devDependencies": { "ui": "workspace:*" }
+        },
+        "pnpm-workspace.yaml": "packages:\n  - \"packages/*\"",
+        "package-lock.json": null,
+        "packages/app/package.json": {
+          "name": "app",
+          "dependencies": { "ui": "workspace:*", "left-pad": "1.3.0" }
+        },
+        "packages/ui/package.json": { "name": "ui" }
+      }
+    },
+    {
+      "name": "converts a pnpm workspace to yarn",
+      "files": {
+        "package.json": {
+          "name": "pnpm-app",
+          "packageManager": "pnpm@9.0.0"
+        },
+        "pnpm-workspace.yaml": "packages:\n  - packages/*\n",
+        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+        "packages/app/package.json": {
+          "name": "app",
+          "dependencies": { "ui": "workspace:*" }
+        },
+        "packages/ui/package.json": { "name": "ui" }
+      },
+      "to": { "name": "yarn", "version": "1.22.19" },
+      "options": { "dry": false, "skipInstall": true },
+      "expectedPackageManager": "yarn",
+      "expectedFiles": {
+        "package.json": {
+          "name": "pnpm-app",
+          "devEngines": {
+            "packageManager": { "name": "yarn", "version": "1.22.19" }
+          },
+          "workspaces": ["packages/*"]
+        },
+        "pnpm-workspace.yaml": null,
+        "pnpm-lock.yaml": null,
+        "packages/app/package.json": {
+          "name": "app",
+          "dependencies": { "ui": "*" }
+        },
+        "packages/ui/package.json": { "name": "ui" }
+      }
+    },
+    {
+      "name": "dry conversion leaves every file untouched",
+      "files": {
+        "package.json": {
+          "name": "npm-app",
+          "packageManager": "npm@10.0.0",
+          "workspaces": ["packages/*"]
+        },
+        "package-lock.json": "{}",
+        "packages/app/package.json": { "name": "app" }
+      },
+      "to": { "name": "yarn", "version": "1.22.19" },
+      "options": { "dry": true, "skipInstall": true },
+      "expectedPackageManager": "npm",
+      "expectedFiles": {
+        "package.json": {
+          "name": "npm-app",
+          "packageManager": "npm@10.0.0",
+          "workspaces": ["packages/*"]
+        },
+        "package-lock.json": "{}",
+        "packages/app/package.json": { "name": "app" }
+      }
+    }
+  ],
+  "errors": [
+    {
+      "name": "rejects a vlt.json with a null workspaces field",
+      "operation": "discover",
+      "files": {
+        "package.json": { "packageManager": "vlt@1.9.0" },
+        "vlt.json": { "workspaces": null }
+      },
+      "expectedError": {
+        "type": "package_manager-unable_to_detect",
+        "messageContains": "vlt.json:"
+      }
+    },
+    {
+      "name": "reports a missing package.json",
+      "operation": "discover",
+      "files": { "turbo.json": "{}" },
+      "expectedError": {
+        "type": "package_json-missing",
+        "messageContains": "no \"package.json\" found"
+      }
+    },
+    {
+      "name": "rejects converting to the manager already in use",
+      "operation": "convert",
+      "files": {
+        "package.json": {
+          "name": "npm-app",
+          "packageManager": "npm@10.0.0"
+        },
+        "package-lock.json": "{}"
+      },
+      "to": { "name": "npm", "version": "10.0.0" },
+      "options": { "dry": false, "skipInstall": true },
+      "expectedError": {
+        "type": "package_manager-already_in_use",
+        "messageContains": "already using this package manager"
+      }
+    },
+    {
+      "name": "rejects converting unsupported globs to bun",
+      "operation": "convert",
+      "files": {
+        "package.json": {
+          "name": "npm-app",
+          "packageManager": "npm@10.0.0",
+          "workspaces": ["packages/**/*"]
+        },
+        "package-lock.json": "{}"
+      },
+      "to": { "name": "bun", "version": "1.2.0" },
+      "options": { "dry": false, "skipInstall": true },
+      "expectedError": {
+        "type": "bun-workspace_glob_error",
+        "messageContains": "workspace globs unsupported"
+      }
+    }
+  ]
+}

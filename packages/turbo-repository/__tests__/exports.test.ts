@@ -6,7 +6,18 @@ import {
   PackageManager,
   StaticWorkspace,
   Workspace,
-  editTurboJson
+  convertFinish,
+  convertStart,
+  describeWorkspaceProject,
+  editTurboJson,
+  managerSpecs,
+  managersClean,
+  managersConvertLock,
+  managersCreate,
+  managersRemove,
+  packageManagerInstallDetails,
+  packageManagerInstallMeta,
+  projectFromRepoDescription
 } from "../js/dist/index.js";
 
 const nativeLibExports = [
@@ -15,7 +26,18 @@ const nativeLibExports = [
   PackageManager,
   StaticWorkspace,
   Workspace,
-  editTurboJson
+  convertFinish,
+  convertStart,
+  describeWorkspaceProject,
+  editTurboJson,
+  managerSpecs,
+  managersClean,
+  managersConvertLock,
+  managersCreate,
+  managersRemove,
+  packageManagerInstallDetails,
+  packageManagerInstallMeta,
+  projectFromRepoDescription
 ];
 
 describe("exports", () => {

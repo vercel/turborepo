@@ -1075,6 +1075,9 @@ importers:
       '@inquirer/prompts':
         specifier: 'catalog:'
         version: 7.10.1(@types/node@20.11.30)
+      '@turbo/repository':
+        specifier: workspace:*
+        version: link:../turbo-repository
       commander:
         specifier: 'catalog:'
         version: 11.1.0

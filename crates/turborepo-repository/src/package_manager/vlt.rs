@@ -50,13 +50,6 @@ impl Iterator for VltDetector<'_> {
     }
 }
 
-/// The one field read from `vlt.json` and from the root `package.json`. Its
-/// shape is checked separately, so a wrong one is reported as such.
-#[derive(Debug, Deserialize)]
-struct Config {
-    workspaces: Option<serde_json::Value>,
-}
-
 /// The `workspaces` field of `vlt.json`: a glob, a list of globs, or globs
 /// under named groups.
 #[derive(Debug, Deserialize)]
@@ -227,9 +220,12 @@ pub(crate) fn get_configured_workspaces_with_pnpm(
         let Some(contents) = read(repo_root, file)? else {
             return Ok(None);
         };
-        let config: Config =
+        let config: serde_json::Value =
             serde_json::from_str(&contents).map_err(|error| invalid(file, error))?;
-        Ok(config.workspaces)
+        let object = config
+            .as_object()
+            .ok_or_else(|| invalid(file, "must be a JSON object"))?;
+        Ok(object.get("workspaces").cloned())
     };
 
     let file = WORKSPACE_CONFIGURATION_PATH;

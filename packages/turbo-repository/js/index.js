@@ -124,7 +124,18 @@ const {
   Workspace: NativeWorkspace,
   StaticWorkspace,
   Package,
-  editTurboJson
+  editTurboJson,
+  describeWorkspaceProject,
+  projectFromRepoDescription,
+  managersCreate,
+  managersRemove,
+  managersClean,
+  managersConvertLock,
+  convertStart,
+  convertFinish,
+  packageManagerInstallMeta,
+  packageManagerInstallDetails,
+  managerSpecs
 } = nativeBinding;
 
 class Workspace extends NativeWorkspace {
@@ -142,3 +153,14 @@ module.exports.StaticWorkspace = StaticWorkspace;
 module.exports.PackageDetails = PackageDetails;
 module.exports.Package = Package;
 module.exports.editTurboJson = editTurboJson;
+module.exports.describeWorkspaceProject = describeWorkspaceProject;
+module.exports.projectFromRepoDescription = projectFromRepoDescription;
+module.exports.managersCreate = managersCreate;
+module.exports.managersRemove = managersRemove;
+module.exports.managersClean = managersClean;
+module.exports.managersConvertLock = managersConvertLock;
+module.exports.convertStart = convertStart;
+module.exports.convertFinish = convertFinish;
+module.exports.packageManagerInstallMeta = packageManagerInstallMeta;
+module.exports.packageManagerInstallDetails = packageManagerInstallDetails;
+module.exports.managerSpecs = managerSpecs;

@@ -272,25 +272,25 @@ describe("managers", () => {
         "packages/app/package.json": { name: "app" }
       });
       const project = await getWorkspaceDetails({ root });
-      const rm = jest
-        .spyOn(fs, "rm")
-        .mockRejectedValueOnce(new Error("node_modules removal failed"));
+      const unremovable =
+        process.platform === "linux"
+          ? "/proc/1"
+          : process.platform === "darwin"
+            ? "/System"
+            : path.join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+      project.workspaceData.workspaces[0]!.paths.nodeModules = unremovable;
 
-      try {
-        await expect(
-          MANAGERS.aube.remove({
-            project,
-            to: { name: "npm", version: "10.0.0" },
-            logger: new Logger({ interactive: false, dry: false }),
-            options: { interactive: false, dry: false }
-          })
-        ).rejects.toMatchObject({
-          name: "ConvertError",
-          type: "error_removing_node_modules"
-        });
-      } finally {
-        rm.mockRestore();
-      }
+      await expect(
+        MANAGERS.aube.remove({
+          project,
+          to: { name: "npm", version: "10.0.0" },
+          logger: new Logger({ interactive: false, dry: false }),
+          options: { interactive: false, dry: false }
+        })
+      ).rejects.toMatchObject({
+        name: "ConvertError",
+        type: "error_removing_node_modules"
+      });
     });
   });
 

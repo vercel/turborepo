@@ -23,7 +23,7 @@ use turborepo_watch::WatchClient;
 use crate::{
     cli::error::print_potential_tasks,
     commands::{
-        ConfigCtx, RepoCtx, RunCtx, bin, boundaries, config, daemon, devtools, docs, exec,
+        ConfigCtx, RepoCtx, RunCtx, bin, boundaries, config, convert, daemon, devtools, docs, exec,
         generate, get_mfe_port, hook, info, link, login, logout, ls, managed, prune, query, run,
         setup, telemetry, trace, unlink,
     },
@@ -759,6 +759,24 @@ async fn dispatch_command(
                 },
                 root_telemetry,
                 || Ok(()),
+            )
+            .await
+        }
+        Command::Convert {
+            to,
+            dry,
+            skip_install,
+            ignore_unchanged_package_manager,
+        } => {
+            dispatch(
+                convert::Convert {
+                    to: to.clone(),
+                    dry: *dry,
+                    skip_install: *skip_install,
+                    ignore_unchanged_package_manager: *ignore_unchanged_package_manager,
+                },
+                root_telemetry,
+                || Ok(RepoCtx { repo_root }),
             )
             .await
         }

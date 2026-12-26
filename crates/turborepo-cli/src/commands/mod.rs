@@ -18,6 +18,7 @@ pub(crate) mod affected_tests;
 pub(crate) mod bin;
 pub(crate) mod boundaries;
 pub(crate) mod config;
+pub(crate) mod convert;
 pub(crate) mod daemon;
 pub(crate) mod devtools;
 pub(crate) mod docs;

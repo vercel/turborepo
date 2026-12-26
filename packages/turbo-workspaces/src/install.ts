@@ -1,135 +1,48 @@
 import type { PackageManager } from "./types";
 import execa from "execa";
 import ora from "ora";
-import { satisfies } from "semver";
+import {
+  packageManagerInstallDetails,
+  packageManagerInstallMeta
+} from "@turbo/repository";
 import { ConvertError } from "./errors";
 import { Logger } from "./logger";
+import { toNativeInstallMeta } from "./native";
 import type {
   RequestedPackageManagerDetails,
   PackageManagerInstallDetails,
   InstallArgs
 } from "./types";
 
+const NATIVE_PACKAGE_MANAGERS = packageManagerInstallDetails();
+
+function managerDetails(packageManager: PackageManager) {
+  return (NATIVE_PACKAGE_MANAGERS[packageManager] ?? []).map(
+    toNativeInstallMeta
+  );
+}
+
 export const PACKAGE_MANAGERS: Record<
   PackageManager,
   Array<PackageManagerInstallDetails>
 > = {
-  npm: [
-    {
-      name: "npm",
-      template: "npm",
-      command: "npm",
-      installArgs: ["install"],
-      version: "latest",
-      executable: "npx",
-      semver: "*",
-      default: true
-    }
-  ],
-  pnpm: [
-    {
-      name: "pnpm6",
-      template: "pnpm",
-      command: "pnpm",
-      installArgs: ["install"],
-      version: "latest-6",
-      executable: "pnpx",
-      semver: "6.x"
-    },
-    {
-      name: "pnpm",
-      template: "pnpm",
-      command: "pnpm",
-      installArgs: ["install", "--fix-lockfile"],
-      version: "latest",
-      executable: "pnpm dlx",
-      semver: ">=7",
-      default: true
-    }
-  ],
-  yarn: [
-    {
-      name: "yarn",
-      template: "yarn",
-      command: "yarn",
-      installArgs: ["install"],
-      version: "1.x",
-      executable: "npx",
-      semver: "<2",
-      default: true
-    },
-    {
-      name: "berry",
-      template: "berry",
-      command: "yarn",
-      installArgs: ["install", "--no-immutable"],
-      version: "stable",
-      executable: "yarn dlx",
-      semver: ">=2"
-    }
-  ],
-  bun: [
-    {
-      name: "bun",
-      template: "bun",
-      command: "bun",
-      installArgs: ["install"],
-      version: "latest",
-      executable: "bunx",
-      semver: "^1.0.1",
-      default: true
-    }
-  ],
-  vlt: [
-    {
-      name: "vlt",
-      template: "vlt",
-      command: "vlt",
-      installArgs: ["install"],
-      version: "latest",
-      executable: "vlx",
-      semver: ">=1.9.0",
-      default: true
-    }
-  ],
-  nub: [
-    {
-      name: "nub",
-      template: "nub",
-      command: "nub",
-      installArgs: ["install"],
-      version: "latest",
-      executable: "nub exec",
-      semver: "*",
-      default: true
-    }
-  ],
-  aube: [
-    {
-      name: "aube",
-      template: "aube",
-      command: "aube",
-      installArgs: ["install"],
-      version: "latest",
-      executable: "aube",
-      semver: "*",
-      default: true
-    }
-  ]
+  npm: managerDetails("npm"),
+  pnpm: managerDetails("pnpm"),
+  yarn: managerDetails("yarn"),
+  bun: managerDetails("bun"),
+  vlt: managerDetails("vlt"),
+  nub: managerDetails("nub"),
+  aube: managerDetails("aube")
 };
 
 export function getPackageManagerMeta(
   packageManager: RequestedPackageManagerDetails
 ) {
-  const { version, name } = packageManager;
-  if (version) {
-    return PACKAGE_MANAGERS[name].find((manager) =>
-      satisfies(version, manager.semver)
-    );
-  }
-  return PACKAGE_MANAGERS[name].find((manager) => {
-    return manager.default;
+  const meta = packageManagerInstallMeta({
+    name: packageManager.name,
+    version: packageManager.version
   });
+  return meta ? toNativeInstallMeta(meta) : undefined;
 }
 
 export async function install(args: InstallArgs) {

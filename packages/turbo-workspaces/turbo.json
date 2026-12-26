@@ -17,7 +17,8 @@
       // facts; the TypeScript suite reads the same rows.
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/crates/turborepo-repository/tests/fixtures/repository-conformance/**"
+        "$TURBO_ROOT$/crates/turborepo-repository/tests/fixtures/repository-conformance/**",
+        "$TURBO_ROOT$/crates/turborepo-repository/tests/fixtures/workspace-conversion/**"
       ],
       "tags": ["ci"]
     },

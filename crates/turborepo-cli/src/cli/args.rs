@@ -1118,6 +1118,22 @@ pub enum Command {
         #[usage(long)]
         docs_version: Option<String>,
     },
+    /// Convert a repository between package managers
+    Convert {
+        /// The package manager to convert to
+        #[usage(long, value_name = "PACKAGE_MANAGER")]
+        to: String,
+        /// Show what would change without writing files
+        #[usage(long)]
+        dry: bool,
+        /// Do not install dependencies after conversion
+        #[usage(long)]
+        skip_install: bool,
+        /// Prevent failure when the repository already uses the target package
+        /// manager
+        #[usage(long)]
+        ignore_unchanged_package_manager: bool,
+    },
     /// Generate a new app / package
     #[usage(aliases = ["g", "gen"])]
     Generate {

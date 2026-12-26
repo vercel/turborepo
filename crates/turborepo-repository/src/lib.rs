@@ -40,4 +40,5 @@ pub mod task_contracts;
 pub mod test_support;
 pub mod toolchain;
 pub mod uv;
+pub mod workspace_conversion;
 pub mod workspaces;

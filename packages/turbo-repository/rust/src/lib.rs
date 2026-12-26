@@ -26,6 +26,7 @@ use turborepo_scm::SCM;
 use turborepo_scope::{ChangedFilesDetector, GitRange};
 mod internal;
 mod static_workspace;
+mod workspace_conversion;
 
 #[napi(string_enum = "lowercase")]
 #[derive(Clone, Copy)]

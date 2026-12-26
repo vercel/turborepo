@@ -1,26 +1,14 @@
 import picocolors from "picocolors";
-import { MANAGERS } from "./managers";
-import type {
-  Project,
-  Options,
-  RequestedPackageManagerDetails,
-  AvailablePackageManagerDetails
-} from "./types";
+import {
+  convertFinish,
+  convertStart,
+  managersConvertLock
+} from "@turbo/repository";
 import { install } from "./install";
+import { applyOperation, toNativeOptions, toNativeProject } from "./native";
 import type { Logger } from "./logger";
-import { ConvertError } from "./errors";
+import type { Project, Options, RequestedPackageManagerDetails } from "./types";
 
-/*
-  * Convert a project using workspaces from one package manager to another.
-
-  Steps are run in the following order:
-  1. managerFrom.remove
-  2. managerTo.create
-  3. managerTo.convertLock
-  3. install
-  4. managerFrom.clean
-
-*/
 export async function convertProject({
   project,
   convertTo,
@@ -36,48 +24,31 @@ export async function convertProject({
     `Converting project from ${project.packageManager} to ${convertTo.name}.`
   );
 
-  if (!options?.ignoreUnchangedPackageManager) {
-    if (project.packageManager === convertTo.name) {
-      throw new ConvertError("You are already using this package manager", {
-        type: "package_manager-already_in_use"
-      });
-    }
+  const nativeProject = toNativeProject(project);
+  const target = { name: convertTo.name, version: convertTo.version };
+  const nativeOptions = toNativeOptions(options);
 
-    if (!convertTo.version) {
-      throw new ConvertError(
-        `${convertTo.name} is not installed, or could not be located`,
-        {
-          type: "package_manager-could_not_be_found"
-        }
-      );
-    }
-  }
+  await applyOperation(
+    convertStart(nativeProject, target, nativeOptions),
+    logger,
+    project.paths.root
+  );
 
-  // this cast is safe since we've just verified that the version exists above
-  const to = convertTo as AvailablePackageManagerDetails;
-
-  // remove old workspace data
-  if (!options?.ignoreUnchangedPackageManager) {
-    await MANAGERS[project.packageManager].remove({
-      project,
-      to,
-      logger,
-      options
-    });
-  }
-
-  // create new workspace data
-  await MANAGERS[to.name].create({ project, to, logger, options });
   logger.mainStep("Installing dependencies");
   if (!options?.skipInstall) {
-    await MANAGERS[to.name].convertLock({ project, to, logger, options });
-    await install({ project, to, logger, options });
+    await applyOperation(
+      managersConvertLock(nativeProject, target, nativeOptions),
+      logger,
+      project.paths.root
+    );
+    await install({ project, to: convertTo, logger, options });
   } else {
     logger.subStep(picocolors.yellow("Skipping install"));
   }
 
-  logger.mainStep(`Cleaning up ${project.packageManager} workspaces`);
-  if (project.packageManager !== convertTo.name) {
-    await MANAGERS[project.packageManager].clean({ project, logger, options });
-  }
+  await applyOperation(
+    convertFinish(nativeProject, target, nativeOptions),
+    logger,
+    project.paths.root
+  );
 }

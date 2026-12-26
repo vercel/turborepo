@@ -152,6 +152,22 @@ export declare class Workspace {
   findPackageByPath(path: string): Promise<Package>;
 }
 
+export declare function convertFinish(
+  project: NativeWorkspaceProject,
+  target: NativeConvertTarget,
+  options?: NativeConversionOptions | undefined | null
+): NativeOperationOutcome;
+
+export declare function convertStart(
+  project: NativeWorkspaceProject,
+  target: NativeConvertTarget,
+  options?: NativeConversionOptions | undefined | null
+): NativeOperationOutcome;
+
+export declare function describeWorkspaceProject(
+  root: string
+): NativeProjectOutcome;
+
 /** Apply edits to a JSON/JSONC document, preserving comments and formatting. */
 export declare function editTurboJson(
   text: string,
@@ -248,6 +264,168 @@ export interface LockfilePackages {
   /** Declared package-manager version, when available. */
   packageManagerVersion?: string;
 }
+
+export declare function managersClean(
+  project: NativeWorkspaceProject,
+  options?: NativeConversionOptions | undefined | null
+): NativeOperationOutcome;
+
+export declare function managersConvertLock(
+  project: NativeWorkspaceProject,
+  target: NativeConvertTarget,
+  options?: NativeConversionOptions | undefined | null
+): NativeOperationOutcome;
+
+export declare function managersCreate(
+  project: NativeWorkspaceProject,
+  target: NativeConvertTarget,
+  options?: NativeConversionOptions | undefined | null
+): NativeOperationOutcome;
+
+export declare function managerSpecs(): Record<string, NativeManagerSpecInfo>;
+
+export declare function managersRemove(
+  project: NativeWorkspaceProject,
+  target: NativeConvertTarget,
+  options?: NativeConversionOptions | undefined | null
+): NativeOperationOutcome;
+
+export interface NativeConversionError {
+  kind: string;
+  message: string;
+}
+
+export interface NativeConversionEvent {
+  kind: NativeConversionEventKind;
+  message: string;
+}
+
+export declare const enum NativeConversionEventKind {
+  Header = "Header",
+  MainStep = "MainStep",
+  RootHeader = "RootHeader",
+  RootStep = "RootStep",
+  WorkspaceHeader = "WorkspaceHeader",
+  WorkspaceStep = "WorkspaceStep",
+  SubStep = "SubStep",
+  SubStepFailure = "SubStepFailure",
+  BlankLine = "BlankLine"
+}
+
+export interface NativeConversionOptions {
+  dry?: boolean;
+  skipInstall?: boolean;
+  ignoreUnchangedPackageManager?: boolean;
+}
+
+export interface NativeConvertTarget {
+  name: string;
+  version?: string;
+}
+
+export interface NativeDescriptionPackage {
+  name: string;
+  path: string;
+}
+
+export interface NativeInstallMeta {
+  name: string;
+  template: string;
+  command: string;
+  installArgs: Array<string>;
+  version: string;
+  executable: string;
+  semver: string;
+  isDefault?: boolean;
+}
+
+export interface NativeLockfileStep {
+  kind: NativeLockfileStepKind;
+  path?: string;
+  program?: string;
+  args: Array<string>;
+  outputPath?: string;
+}
+
+export declare const enum NativeLockfileStepKind {
+  RemoveFile = "RemoveFile",
+  RunCommand = "RunCommand",
+  RunCommandToFile = "RunCommandToFile"
+}
+
+export interface NativeManagerSpecInfo {
+  lock: string;
+  keepFrom: Array<string>;
+  convertFrom: Array<string>;
+  workspaceConfig: string;
+}
+
+export interface NativeOperationOutcome {
+  events: Array<NativeConversionEvent>;
+  steps: Array<NativeLockfileStep>;
+  error?: NativeConversionError;
+}
+
+export interface NativeProjectIdentity {
+  name: string;
+  description?: string;
+}
+
+export interface NativeProjectOutcome {
+  project?: NativeWorkspaceProject;
+  error?: NativeConversionError;
+}
+
+export interface NativeProjectPaths {
+  root: string;
+  packageJson: string;
+  lockfile: string;
+  nodeModules: string;
+  workspaceConfig?: string;
+}
+
+export interface NativeWorkspace {
+  name: string;
+  description?: string;
+  paths: NativeWorkspacePaths;
+}
+
+export interface NativeWorkspaceData {
+  globs: Array<string>;
+  workspaces: Array<NativeWorkspace>;
+}
+
+export interface NativeWorkspacePaths {
+  root: string;
+  packageJson: string;
+  nodeModules: string;
+}
+
+export interface NativeWorkspaceProject {
+  name: string;
+  description?: string;
+  packageManager: string;
+  paths: NativeProjectPaths;
+  workspaceData: NativeWorkspaceData;
+}
+
+export declare function packageManagerInstallDetails(): Record<
+  string,
+  Array<NativeInstallMeta>
+>;
+
+export declare function packageManagerInstallMeta(
+  target: NativeConvertTarget
+): NativeInstallMeta | null;
+
+export declare function projectFromRepoDescription(
+  root: string,
+  packageManagerName: string,
+  lockfile: string,
+  globs: Array<string>,
+  packages: Array<NativeDescriptionPackage>,
+  identity?: NativeProjectIdentity | undefined | null
+): NativeProjectOutcome;
 
 /** Packages that may be affected, including transitive input dependents. */
 export interface StaticAffectedPackages {

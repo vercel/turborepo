@@ -51,6 +51,8 @@ pub enum Error {
     #[diagnostic(transparent)]
     Daemon(#[from] DaemonError),
     #[error(transparent)]
+    Convert(#[from] crate::commands::convert::Error),
+    #[error(transparent)]
     Docs(#[from] docs::Error),
     #[error(transparent)]
     Generate(#[from] generate::Error),
