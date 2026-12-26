@@ -83,6 +83,9 @@ pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
 /// Native prune domain for Go workspaces.
 pub static PRUNE_DOMAIN: PruneDomainId = PruneDomainId::from_static("go");
 
+/// Machine-local Go variables required by task execution but excluded from
+/// verbatim task hashes. Path-bearing behavior is already represented by its
+/// checkout-normalized external identity; cache locations never participate.
 pub(crate) const PROJECTED_ONLY_ENV_VARS: &[&str] = &[
     "GOENV",
     "GOPATH",

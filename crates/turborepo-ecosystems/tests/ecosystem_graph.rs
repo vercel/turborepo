@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -13,7 +15,6 @@ use turborepo_ecosystems::{registry, registry_from_flags, registry_from_root_man
 use turborepo_lockfiles::Lockfile;
 use turborepo_repository::{
     bootstrap::RepositoryBootstrap,
-    cargo,
     change_mapper::{
         AllPackageChangeReason, ChangeMapper, ChangedResolutionFile, GlobalDepsPackageChangeMapper,
         LockfileContents, PackageChangeMapper, PackageChanges, PackageInclusionReason,
@@ -275,7 +276,7 @@ async fn test_cargo_toolchain_packages_in_graph() {
                 .resolution_files()
                 .iter()
                 .any(|file| file.path().to_unix().as_str() == "Cargo.lock"
-                    && file.domain().as_str() == cargo::RESOLUTION_DOMAIN.as_str()),
+                    && file.domain().as_str() == turborepo_cargo::RESOLUTION_DOMAIN.as_str()),
             "Cargo resolution must remain a graph resolution file"
         );
         assert!(matches!(
@@ -305,7 +306,7 @@ async fn test_pure_cargo_workspace_has_no_javascript() {
             .resolution_files()
             .iter()
             .any(|file| file.path().to_unix().as_str() == "Cargo.lock"
-                && file.domain().as_str() == cargo::RESOLUTION_DOMAIN.as_str()),
+                && file.domain().as_str() == turborepo_cargo::RESOLUTION_DOMAIN.as_str()),
         "pure Cargo repository retains its resolution files"
     );
     let states = pkg_graph.package_resolution_states();
@@ -623,14 +624,12 @@ checksum = "reg-b-1.0.0"
                 .create_with_contents(&current)
                 .unwrap();
             let graph = PackageGraph::builder_optional(&root, None)
-                .with_contributor(
-                    turborepo_repository::cargo::CargoContributor::new_with_options(
-                        root.clone(),
-                        false,
-                        turborepo_repository::toolchain::ProbeEnv::default(),
-                    ),
-                )
-                .with_resolution_diff(Arc::new(turborepo_repository::cargo::CargoResolutionDiff))
+                .with_contributor(turborepo_cargo::CargoContributor::new_with_options(
+                    root.clone(),
+                    false,
+                    turborepo_repository::toolchain::ProbeEnv::default(),
+                ))
+                .with_resolution_diff(Arc::new(turborepo_cargo::CargoResolutionDiff))
                 .build()
                 .await
                 .unwrap();
@@ -727,7 +726,7 @@ async fn cargo_and_javascript_keep_separate_dependency_graphs() {
     assert!(graph.package_resolution_states().contains_key("rust:app"));
     let plan = graph
         .prune_plan(
-            &turborepo_repository::cargo::PRUNE_DOMAIN,
+            &turborepo_cargo::PRUNE_DOMAIN,
             &["rust:app".into()],
             &turborepo_repository::prune_knowledge::PruneOptions::default(),
         )
@@ -860,16 +859,12 @@ async fn resolution_files_drive_lockfile_change_mapper_across_ecosystems()
         root,
         PackageJson::load(&root.join_component("package.json"))?,
     )
-    .with_contributor(
-        turborepo_repository::cargo::CargoContributor::new_with_options(
-            root.to_owned(),
-            false,
-            turborepo_repository::toolchain::ProbeEnv::default(),
-        ),
-    )
-    .with_resolution_diff(std::sync::Arc::new(
-        turborepo_repository::cargo::CargoResolutionDiff,
+    .with_contributor(turborepo_cargo::CargoContributor::new_with_options(
+        root.to_owned(),
+        false,
+        turborepo_repository::toolchain::ProbeEnv::default(),
     ))
+    .with_resolution_diff(std::sync::Arc::new(turborepo_cargo::CargoResolutionDiff))
     .build()
     .await?;
 
@@ -883,7 +878,7 @@ async fn resolution_files_drive_lockfile_change_mapper_across_ecosystems()
             ("package-lock.json".to_string(), "javascript",),
             (
                 "Cargo.lock".to_string(),
-                turborepo_repository::cargo::RESOLUTION_DOMAIN.as_str(),
+                turborepo_cargo::RESOLUTION_DOMAIN.as_str(),
             ),
         ]
     );
@@ -968,13 +963,11 @@ async fn configuration_matches_without_javascript_package_manager() {
         fs::write(canonical.join(path), contents).unwrap();
     }
     let graph = PackageGraph::builder_optional(root, None)
-        .with_contributor(
-            turborepo_repository::cargo::CargoContributor::new_with_options(
-                root.to_owned(),
-                false,
-                turborepo_repository::toolchain::ProbeEnv::default(),
-            ),
-        )
+        .with_contributor(turborepo_cargo::CargoContributor::new_with_options(
+            root.to_owned(),
+            false,
+            turborepo_repository::toolchain::ProbeEnv::default(),
+        ))
         .build()
         .await
         .unwrap();
@@ -1023,13 +1016,11 @@ async fn snapshot_comparison_accepts_only_javascript_owned_resolution_files() {
         root,
         PackageJson::load(&root.join_component("package.json")).unwrap(),
     )
-    .with_contributor(
-        turborepo_repository::cargo::CargoContributor::new_with_options(
-            root.to_owned(),
-            false,
-            turborepo_repository::toolchain::ProbeEnv::default(),
-        ),
-    )
+    .with_contributor(turborepo_cargo::CargoContributor::new_with_options(
+        root.to_owned(),
+        false,
+        turborepo_repository::toolchain::ProbeEnv::default(),
+    ))
     .build()
     .await
     .unwrap();
@@ -1044,7 +1035,7 @@ async fn snapshot_comparison_accepts_only_javascript_owned_resolution_files() {
             ("pnpm-lock.yaml".to_string(), "javascript",),
             (
                 "Cargo.lock".to_string(),
-                turborepo_repository::cargo::RESOLUTION_DOMAIN.as_str(),
+                turborepo_cargo::RESOLUTION_DOMAIN.as_str(),
             ),
         ]
     );

@@ -29,7 +29,7 @@ pub fn ecosystem_descriptors() -> &'static [EcosystemDescriptor] {
                 ToolchainId::RUST,
                 Some(EcosystemDeclaration {
                     future_flag: "experimentalCargoWorkspaces",
-                    root_manifest: turborepo_repository::cargo::CARGO_TOML,
+                    root_manifest: turborepo_cargo::CARGO_TOML,
                     root_description: "a Cargo workspace",
                     support_noun: "Cargo package",
                     member_noun: "Rust crates",
@@ -120,34 +120,28 @@ impl ToolchainBootstrap for RustBootstrap {
         &self,
         dir: &AbsoluteSystemPath,
     ) -> Result<Option<BootstrapWorkspace>, BootstrapError> {
-        let path = dir.join_component(turborepo_repository::cargo::CARGO_TOML);
+        let path = dir.join_component(turborepo_cargo::CARGO_TOML);
         let error = |source| BootstrapError::new(self.id(), path.clone(), source);
         let Some(contents) = path
             .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
-            .map_err(|source| {
-                error(turborepo_repository::cargo::Error::WorkspaceFileRead(
-                    source,
-                ))
-            })?
+            .map_err(|source| error(turborepo_cargo::Error::WorkspaceFileRead(source)))?
         else {
             return Ok(None);
         };
         // Match Cargo's in-process inventory parser, without expanding members.
-        let document: toml_edit::DocumentMut = contents.parse().map_err(|source| {
-            error(turborepo_repository::cargo::Error::ManifestParse(Box::new(
-                source,
-            )))
-        })?;
+        let document: toml_edit::DocumentMut = contents
+            .parse()
+            .map_err(|source| error(turborepo_cargo::Error::ManifestParse(Box::new(source))))?;
         let Some(workspace) = document.get("workspace") else {
             return Ok(None);
         };
         if workspace.as_table().is_none() {
-            return Err(error(turborepo_repository::cargo::Error::NotAWorkspace));
+            return Err(error(turborepo_cargo::Error::NotAWorkspace));
         }
         Ok(Some(BootstrapWorkspace::new(
             dir.to_owned(),
             path,
-            turborepo_repository::cargo::CargoContributor::new(dir.to_owned()),
+            turborepo_cargo::CargoContributor::new(dir.to_owned()),
         )))
     }
 
@@ -156,19 +150,17 @@ impl ToolchainBootstrap for RustBootstrap {
         dir: &AbsoluteSystemPath,
         options: ContributorOptions,
     ) -> Option<Arc<dyn RepositoryContributor>> {
-        Some(
-            turborepo_repository::cargo::CargoContributor::new_with_options(
-                dir.to_owned(),
-                options.resolve_external_dependencies,
-                options.probe_env,
-            ),
-        )
+        Some(turborepo_cargo::CargoContributor::new_with_options(
+            dir.to_owned(),
+            options.resolve_external_dependencies,
+            options.probe_env,
+        ))
     }
 
     fn resolution_diff(
         &self,
     ) -> Option<Arc<dyn turborepo_repository::resolution_diff::ResolutionDiff>> {
-        Some(Arc::new(turborepo_repository::cargo::CargoResolutionDiff))
+        Some(Arc::new(turborepo_cargo::CargoResolutionDiff))
     }
 }
 
@@ -444,7 +436,7 @@ mod tests {
             assert!(
                 error
                     .source
-                    .downcast_ref::<turborepo_repository::cargo::Error>()
+                    .downcast_ref::<turborepo_cargo::Error>()
                     .is_some()
             );
         } else if id == ToolchainId::PYTHON {

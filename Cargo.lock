@@ -8018,6 +8018,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "turborepo-cargo"
+version = "0.1.0"
+dependencies = [
+ "dunce",
+ "either",
+ "glob",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "toml",
+ "toml_edit 0.22.15",
+ "tracing",
+ "turbopath",
+ "turborepo-lockfiles",
+ "turborepo-rayon-compat",
+ "turborepo-repository",
+ "which",
+]
+
+[[package]]
 name = "turborepo-ci"
 version = "0.1.0"
 dependencies = [
@@ -8078,6 +8100,7 @@ dependencies = [
  "turborepo-auth",
  "turborepo-boundaries",
  "turborepo-build-info",
+ "turborepo-cargo",
  "turborepo-ci",
  "turborepo-config",
  "turborepo-daemon",
@@ -8270,6 +8293,7 @@ dependencies = [
  "toml_edit 0.22.15",
  "tracing",
  "turbopath",
+ "turborepo-cargo",
  "turborepo-lockfiles",
  "turborepo-repository",
  "turborepo-spanned",
@@ -8639,6 +8663,7 @@ dependencies = [
  "tokio",
  "tracing",
  "turbopath",
+ "turborepo-cargo",
  "turborepo-config",
  "turborepo-ecosystems",
  "turborepo-lockfiles",
@@ -8676,6 +8701,7 @@ dependencies = [
  "tokio",
  "tracing",
  "turbopath",
+ "turborepo-cargo",
  "turborepo-lockfiles",
  "turborepo-microfrontends-config",
  "turborepo-query-api",
@@ -8926,6 +8952,7 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-cache",
+ "turborepo-cargo",
  "turborepo-ci",
  "turborepo-config",
  "turborepo-env",
@@ -9299,6 +9326,7 @@ dependencies = [
  "tracing",
  "turbopath",
  "turborepo-cache",
+ "turborepo-cargo",
  "turborepo-env",
  "turborepo-frameworks",
  "turborepo-hash",

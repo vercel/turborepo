@@ -1481,8 +1481,9 @@ mod tests {
 
     use serde_json::json;
     use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_cargo as cargo;
     use turborepo_repository::{
-        cargo, go,
+        go,
         native_tasks::{
             NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
         },

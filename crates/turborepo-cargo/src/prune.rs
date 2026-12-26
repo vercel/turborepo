@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
-
-use crate::{
-    cargo::{CARGO_LOCK, CARGO_TOML, Error, PRUNE_DOMAIN, metadata::CargoCrate},
+use turborepo_repository::{
     prune_knowledge::{PruneDomain, PruneFile, PruneFileTarget, PruneOptions, PrunePlan},
     toolchain::ProbeEnv,
 };
+
+use crate::{CARGO_LOCK, CARGO_TOML, Error, PRUNE_DOMAIN, metadata::CargoCrate};
 
 /// Rewrite the workspace root Cargo.toml for a pruned repository containing
 /// only `kept_dirs` (workspace-relative unix paths of the retained crates).
@@ -90,7 +90,7 @@ fn normalize_dir(dir: &str) -> String {
 /// Cargo prune inputs captured atomically with the discovery generation.
 #[derive(Debug)]
 pub(super) struct CargoPruneKnowledge {
-    domain: crate::prune_knowledge::PruneDomainId,
+    domain: turborepo_repository::prune_knowledge::PruneDomainId,
     lockfile: Result<String, String>,
     root_manifest: String,
     package_directories: HashMap<String, String>,
@@ -127,7 +127,7 @@ impl CargoPruneKnowledge {
 }
 
 impl PruneDomain for CargoPruneKnowledge {
-    fn id(&self) -> &crate::prune_knowledge::PruneDomainId {
+    fn id(&self) -> &turborepo_repository::prune_knowledge::PruneDomainId {
         &self.domain
     }
 
@@ -135,11 +135,12 @@ impl PruneDomain for CargoPruneKnowledge {
         &self,
         kept_packages: &[String],
         _options: &PruneOptions,
-    ) -> Result<Option<PrunePlan>, crate::prune_knowledge::Error> {
+    ) -> Result<Option<PrunePlan>, turborepo_repository::prune_knowledge::Error> {
         if kept_packages.is_empty() {
             return Ok(None);
         }
-        let failed = |error: Error| crate::prune_knowledge::Error::Failed(Box::new(error));
+        let failed =
+            |error: Error| turborepo_repository::prune_knowledge::Error::Failed(Box::new(error));
         let lockfile = self
             .lockfile
             .as_ref()
@@ -176,7 +177,12 @@ impl PruneDomain for CargoPruneKnowledge {
                 ".cargo/config",
             ]
             .into_iter()
-            .map(|path| crate::prune_knowledge::PruneCopy::new(path, PruneFileTarget::Project))
+            .map(|path| {
+                turborepo_repository::prune_knowledge::PruneCopy::new(
+                    path,
+                    PruneFileTarget::Project,
+                )
+            })
             .collect(),
             patches: Vec::new(),
         }))

@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 
-use crate::cargo::{
+use crate::{
     CARGO_LOCK, CARGO_TOML, Error, TARGET_DIR,
     metadata::{
         DiscoveredWorkspace, Metadata, MetadataDependency, MetadataPackage, metadata_path,
@@ -55,7 +55,7 @@ pub(super) fn static_cargo_configs(
 
 pub(super) fn static_package_dependencies(
     repo_root: &AbsoluteSystemPath,
-) -> Result<Vec<crate::static_dependencies::StaticPackageDependencies>, Error> {
+) -> Result<Vec<turborepo_repository::static_dependencies::StaticPackageDependencies>, Error> {
     let workspace = discover_crates_from_manifests(repo_root)?;
     if workspace.crates.is_empty() {
         return Ok(Vec::new());
@@ -115,22 +115,24 @@ pub(super) fn static_package_dependencies(
             .any(|path| {
                 metadata_path(path).is_none_or(|path| !directories.contains(path.as_std_path()))
             });
-            Ok(crate::static_dependencies::StaticPackageDependencies {
-                package: package.name,
-                dependencies: package
-                    .relationships
-                    .iter()
-                    .filter_map(|relationship| match relationship.target() {
-                        crate::relationships::RelationshipTarget::Internal(name) => {
-                            Some(name.clone())
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-                invalidation_paths: package_inputs,
-                invalidation_file_names: vec![CARGO_TOML.to_string()],
-                unresolved: unresolved || unknown_path,
-            })
+            Ok(
+                turborepo_repository::static_dependencies::StaticPackageDependencies {
+                    package: package.name,
+                    dependencies: package
+                        .relationships
+                        .iter()
+                        .filter_map(|relationship| match relationship.target() {
+                            turborepo_repository::relationships::RelationshipTarget::Internal(
+                                name,
+                            ) => Some(name.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    invalidation_paths: package_inputs,
+                    invalidation_file_names: vec![CARGO_TOML.to_string()],
+                    unresolved: unresolved || unknown_path,
+                },
+            )
         })
         .collect()
 }
@@ -364,7 +366,7 @@ pub(super) fn static_metadata_package(
 pub(super) fn static_path_is_automatic_member(
     repo_root: &AbsoluteSystemPath,
     directory: &AbsoluteSystemPath,
-    membership: &crate::workspaces::WorkspaceGlobs,
+    membership: &turborepo_repository::workspaces::WorkspaceGlobs,
 ) -> Result<bool, Error> {
     if !repo_root.contains(directory) || !directory.join_component(CARGO_TOML).exists() {
         return Ok(false);
@@ -415,13 +417,15 @@ pub(super) fn discover_crates_from_manifests(
     let exclusions = workspace.map_or_else(Vec::new, |workspace| {
         static_string_array(workspace, "exclude")
     });
-    let automatic_members =
-        crate::workspaces::WorkspaceGlobs::new(vec!["**".to_string()], exclusions.clone())?;
+    let automatic_members = turborepo_repository::workspaces::WorkspaceGlobs::new(
+        vec!["**".to_string()],
+        exclusions.clone(),
+    )?;
     let mut pending = Vec::new();
     if let Some(workspace) = workspace {
         let members = static_string_array(workspace, "members");
         if !members.is_empty() {
-            let globs = crate::workspaces::WorkspaceGlobs::new(members, exclusions)?;
+            let globs = turborepo_repository::workspaces::WorkspaceGlobs::new(members, exclusions)?;
             pending.extend(globs.get_manifests(repo_root, CARGO_TOML)?);
         }
     }

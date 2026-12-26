@@ -10,7 +10,8 @@
 //! globs, automatic path-dependency members, excludes, target-specific
 //! dependency tables, renames). Lazy core discovery needs only scope
 //! identity — which crates, which manifests, the workspace aggregate, and
-//! the workspace root — so [`RepositoryContributor::discover_package_scopes`]
+//! the workspace root — so
+//! [`RepositoryContributor::discover_package_scopes`](turborepo_repository::toolchain::RepositoryContributor::discover_package_scopes)
 //! parses the same manifests in-process, without invoking Cargo, rustc, or
 //! `which`. A separate static-dependency query exposes conservative local
 //! inputs for affectedness; it does not promote inventory to authoritative task
@@ -40,9 +41,15 @@
 //! Support is experimental and gated behind
 //! `futureFlags.experimentalCargoWorkspaces`.
 
+#![allow(clippy::disallowed_macros)]
+// Cargo resolution and contributor APIs return shared structured errors.
+#![allow(clippy::result_large_err)]
+
 use std::io;
 
-use crate::{external_resolution::ExternalResolutionDomainId, prune_knowledge::PruneDomainId};
+use turborepo_repository::{
+    external_resolution::ExternalResolutionDomainId, prune_knowledge::PruneDomainId,
+};
 
 mod contributor;
 mod layout;
@@ -97,7 +104,7 @@ pub enum Error {
     #[error("failed to parse Cargo.toml: {0}")]
     ManifestParse(#[from] Box<toml_edit::TomlError>),
     #[error("failed to discover Cargo workspace members: {0}")]
-    WorkspaceDiscovery(#[from] crate::workspaces::Error),
+    WorkspaceDiscovery(#[from] turborepo_repository::workspaces::Error),
     #[error("root Cargo.toml has no [workspace] table")]
     NotAWorkspace,
     #[error(

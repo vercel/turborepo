@@ -303,14 +303,14 @@ pub enum TaskEntrypointPreference {
 }
 
 impl<'a> PackageTaskContext<'a> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[rustfmt::skip]
-    pub(crate) fn new_for_test(package: PackageName, repository_root: &'a AbsoluteSystemPath, directory: &'a AnchoredSystemPath, kind: PackageTaskContextKind, toolchain: Option<&'a crate::toolchain::ToolchainId>) -> Self {
+    pub fn new_for_test(package: PackageName, repository_root: &'a AbsoluteSystemPath, directory: &'a AnchoredSystemPath, kind: PackageTaskContextKind, toolchain: Option<&'a crate::toolchain::ToolchainId>) -> Self {
         Self::new_for_test_with_native_tasks(package, repository_root, directory, kind, toolchain, None, None)
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_test_with_native_tasks(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_for_test_with_native_tasks(
         package: PackageName,
         repository_root: &'a AbsoluteSystemPath,
         directory: &'a AnchoredSystemPath,

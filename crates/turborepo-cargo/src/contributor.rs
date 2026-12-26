@@ -1,26 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-
-use crate::{
-    cargo::{
-        CARGO_LOCK, CARGO_TOML, Error, RESOLUTION_DOMAIN,
-        layout::{CargoHomeEnvironment, cargo_config_influence, manifest_alters_profile_dirs},
-        metadata::{
-            DiscoveredWorkspace, Metadata, discover_crates_with_env, workspace_from_metadata,
-        },
-        prune::CargoPruneKnowledge,
-        resolution::{
-            ResolutionIdentities, external_closures_from_lockfile, locked_metadata, read_lockfile,
-            require_lockfile, rustc_info, rustc_supported_targets,
-            validate_resolved_local_packages,
-        },
-        static_manifest::{package_scope_inventory, static_package_dependencies},
-        tasks::{
-            CargoPackageDetails, CargoPackageKind, CargoTaskContract, CargoWorkspaceDetails,
-            native_tasks_for_package,
-        },
-    },
+use turborepo_repository::{
     change_knowledge::ChangeObservation,
     external_resolution::{
         ExternalResolutionData, ExternalResolutionDomain, ResolutionCompleteness,
@@ -31,6 +12,22 @@ use crate::{
         self, DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
         DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, ProbeEnv,
         RepositoryContributor, ToolchainId, WorkspaceRoot,
+    },
+};
+
+use crate::{
+    CARGO_LOCK, CARGO_TOML, Error, RESOLUTION_DOMAIN,
+    layout::{CargoHomeEnvironment, cargo_config_influence, manifest_alters_profile_dirs},
+    metadata::{DiscoveredWorkspace, Metadata, discover_crates_with_env, workspace_from_metadata},
+    prune::CargoPruneKnowledge,
+    resolution::{
+        ResolutionIdentities, external_closures_from_lockfile, locked_metadata, read_lockfile,
+        require_lockfile, rustc_info, rustc_supported_targets, validate_resolved_local_packages,
+    },
+    static_manifest::{package_scope_inventory, static_package_dependencies},
+    tasks::{
+        CargoPackageDetails, CargoPackageKind, CargoTaskContract, CargoWorkspaceDetails,
+        native_tasks_for_package,
     },
 };
 
@@ -58,14 +55,14 @@ pub struct CargoContributor {
     resolve_external_dependencies: bool,
     probe_env: ProbeEnv,
     /// The locked `cargo metadata` attempt started by
-    /// [`RepositoryContributor::prefetch_packages`], consumed by the next
-    /// [`RepositoryContributor::discover_packages`].
+    /// [`RepositoryContributor::prefetch_packages`](turborepo_repository::toolchain::RepositoryContributor::prefetch_packages), consumed by the next
+    /// [`RepositoryContributor::discover_packages`](turborepo_repository::toolchain::RepositoryContributor::discover_packages).
     prefetched: std::sync::Mutex<Option<std::thread::JoinHandle<LockedProbe>>>,
 }
 
 /// The locked `cargo metadata` attempt of [`discover_contributor_workspace`],
 /// separated so it can run ahead of
-/// [`RepositoryContributor::discover_packages`]. Holds only the lockfile read
+/// [`RepositoryContributor::discover_packages`](turborepo_repository::toolchain::RepositoryContributor::discover_packages). Holds only the lockfile read
 /// that gates the subprocess and the subprocess result; every error, warning,
 /// and derived fact is still produced by `discover_packages` in its original
 /// order.
@@ -324,7 +321,7 @@ impl RepositoryContributor for CargoContributor {
                     (
                         Err(message.clone()),
                         turborepo_lockfiles::CargoExternalClosures::default(),
-                        Some(crate::external_resolution::ResolutionIncompleteReason::new(
+                        Some(turborepo_repository::external_resolution::ResolutionIncompleteReason::new(
                             "cargo-lockfile-unavailable",
                             message,
                         )),
@@ -502,7 +499,7 @@ impl RepositoryContributor for CargoContributor {
     /// The cheap scope inventory for lazy discovery: every workspace crate's
     /// name and manifest path, plus the workspace aggregate scope, without
     /// invoking Cargo, rustc, `which`, or any other process. Scope identities
-    /// match [`RepositoryContributor::discover_packages`] exactly; facts
+    /// match [`RepositoryContributor::discover_packages`](turborepo_repository::toolchain::RepositoryContributor::discover_packages) exactly; facts
     /// beyond identity — tasks, relationships, external resolution, hashing,
     /// and prune — stay with full discovery, which remains authoritative.
     fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {

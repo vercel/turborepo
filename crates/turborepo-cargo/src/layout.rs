@@ -1,14 +1,12 @@
 use std::io;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_repository::toolchain::{self, ProbeEnv};
 
 use crate::{
-    cargo::{
-        CARGO_TOML,
-        metadata::{Deliverable, DeliverableKind},
-        tasks::{CargoPackageDetails, CargoWorkspaceDetails, join_prefix},
-    },
-    toolchain::{self, ProbeEnv},
+    CARGO_TOML,
+    metadata::{Deliverable, DeliverableKind},
+    tasks::{CargoPackageDetails, CargoWorkspaceDetails, join_prefix},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

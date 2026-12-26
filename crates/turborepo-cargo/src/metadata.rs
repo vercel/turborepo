@@ -2,13 +2,11 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde::Deserialize;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
-
-use crate::{
-    cargo::{CARGO_TOML, Error},
-    package_json::DependencyKind,
-    relationships::Relationship,
-    toolchain::ProbeEnv,
+use turborepo_repository::{
+    package_json::DependencyKind, relationships::Relationship, toolchain::ProbeEnv,
 };
+
+use crate::{CARGO_TOML, Error};
 
 /// The Cargo default build directory, relative to the repo root.
 pub const TARGET_DIR: &str = "target";
@@ -83,8 +81,9 @@ pub struct DiscoveredWorkspace {
     /// The workspace's name from `[workspace.metadata] name`, validated
     /// against the crate set when present. Not required at this layer —
     /// it only becomes mandatory when the workspace package is actually
-    /// synthesized (see [`RepositoryContributor::discover_packages`]), so
-    /// manifests without members don't demand a name for nothing.
+    /// synthesized (see
+    /// [`RepositoryContributor::discover_packages`](turborepo_repository::toolchain::RepositoryContributor::discover_packages)),
+    /// so manifests without members don't demand a name for nothing.
     pub name: Option<String>,
     pub crates: Vec<CargoCrate>,
     /// Whether Cargo reported any workspace packages before Turborepo's

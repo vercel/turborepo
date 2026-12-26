@@ -4,18 +4,18 @@ use std::{
 };
 
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-
-use crate::{
-    cargo::{
-        PRUNE_DOMAIN,
-        layout::{cargo_output_layout, deliverable_output_paths, target_platform},
-        metadata::{Deliverable, DeliverableKind},
-    },
+use turborepo_repository::{
     task_contracts::{
         DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
         TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
     },
     toolchain::{self, ToolchainId},
+};
+
+use crate::{
+    PRUNE_DOMAIN,
+    layout::{cargo_output_layout, deliverable_output_paths, target_platform},
+    metadata::{Deliverable, DeliverableKind},
 };
 
 /// How a Cargo-toolchain package participates in task execution.
@@ -133,8 +133,8 @@ pub fn display_command(kind: CargoPackageKind, task: &str, package: &str) -> Opt
 pub fn native_tasks_for_package(
     details: &CargoPackageDetails,
     package: &str,
-) -> Vec<crate::native_tasks::NativeTask> {
-    use crate::native_tasks::{
+) -> Vec<turborepo_repository::native_tasks::NativeTask> {
+    use turborepo_repository::native_tasks::{
         NativeCommandArguments, NativeCommandProgram, NativeTask, NativeTaskContract,
         PassThroughPlacement, PassThroughSeparator, WorkingDirectoryPolicy,
     };
@@ -206,8 +206,8 @@ pub(super) fn cargo_task_defaults(
 pub(super) fn cargo_task_entrypoint(
     kind: CargoPackageKind,
     task: &str,
-) -> Option<crate::native_tasks::TaskEntrypoint> {
-    use crate::native_tasks::TaskEntrypoint;
+) -> Option<turborepo_repository::native_tasks::TaskEntrypoint> {
+    use turborepo_repository::native_tasks::TaskEntrypoint;
 
     library_subcommand(task)?;
     Some(match (task == "build", kind) {
@@ -382,9 +382,9 @@ pub(super) fn ancestor_config_globs(
 ///
 /// Cargo.lock is deliberately absent: locked dependencies participate in
 /// each crate task's external-dependency hash, scoped to that crate's
-/// transitive closure (see [`external_closures`]), so a dependency bump only
+/// transitive closure (see `external_closures`), so a dependency bump only
 /// invalidates the crates that actually depend on it. The compiler identity
-/// participates the same way (see [`rustc_info`]).
+/// participates the same way (see `rustc_info`).
 pub fn hash_input_globs(prefix: &str) -> Vec<String> {
     [
         "Cargo.toml",
@@ -479,10 +479,10 @@ impl TaskContract for CargoTaskContract {
 
     fn derived_task_io(
         &self,
-        package: &crate::package_graph::PackageTaskContext<'_>,
+        package: &turborepo_repository::package_graph::PackageTaskContext<'_>,
         task: &str,
         path_to_root: &str,
-        dependencies: &[crate::package_graph::PackageTaskContext<'_>],
+        dependencies: &[turborepo_repository::package_graph::PackageTaskContext<'_>],
         wants_automatic_inputs: bool,
         context: &toolchain::TaskIOContext<'_>,
     ) -> Option<toolchain::DerivedTaskIO> {
@@ -562,9 +562,13 @@ impl TaskContract for CargoTaskContract {
                 .iter()
                 .filter(
                     |dependency| match dependency.task_contract().dependency_source_inputs() {
-                        crate::task_contracts::DependencySourceInputs::Include => true,
-                        crate::task_contracts::DependencySourceInputs::Exclude => false,
-                        crate::task_contracts::DependencySourceInputs::Unknown => {
+                        turborepo_repository::task_contracts::DependencySourceInputs::Include => {
+                            true
+                        }
+                        turborepo_repository::task_contracts::DependencySourceInputs::Exclude => {
+                            false
+                        }
+                        turborepo_repository::task_contracts::DependencySourceInputs::Unknown => {
                             unknown = true;
                             false
                         }

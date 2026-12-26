@@ -493,9 +493,6 @@ pub const HASHED_ENV_VARS: &[&str] = &[
     "VIRTUAL_ENV",
 ];
 
-/// Variables needed for task-I/O derivation or strict-mode execution whose raw
-/// values are represented semantically elsewhere rather than in the task hash.
-
 pub(super) const UV_DOWNLOAD_POLICY_ENV_VARS: &[&str] = &[
     "UV_DEFAULT_INDEX",
     "UV_EXCLUDE_NEWER",

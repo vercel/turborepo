@@ -2164,12 +2164,12 @@ mod tests {
         }
 
         fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
-            use turborepo_repository::{
-                cargo::{
-                    CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
-                    native_tasks_for_package,
-                },
-                toolchain::{DiscoveredPackage, DiscoveredPackages, WorkspaceRoot},
+            use turborepo_cargo::{
+                CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
+                native_tasks_for_package,
+            };
+            use turborepo_repository::toolchain::{
+                DiscoveredPackage, DiscoveredPackages, WorkspaceRoot,
             };
 
             Box::pin(async move {

@@ -235,6 +235,10 @@ mod tests {
         })
     }
 
+    #[allow(
+        clippy::result_large_err,
+        reason = "preserve the repository's typed package graph diagnostics"
+    )]
     fn observed_root_manifest(
         loader: &RepositoryLoader,
         root: &AbsoluteSystemPath,

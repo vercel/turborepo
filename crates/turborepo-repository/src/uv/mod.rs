@@ -109,6 +109,8 @@ pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
 /// Native prune domain for Python (uv) workspaces.
 pub static PRUNE_DOMAIN: PruneDomainId = PruneDomainId::from_static("python");
 
+/// Variables needed for task-I/O derivation or strict-mode execution whose raw
+/// values are represented semantically elsewhere rather than in the task hash.
 pub(crate) const PROJECTED_ONLY_ENV_VARS: &[&str] = &[
     // Config roots locate uv configuration. Frozen verification tasks classify
     // its fields, while builds conservatively disable implicit caching.

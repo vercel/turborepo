@@ -1,10 +1,7 @@
 use std::{collections::HashSet, io};
 
 use turbopath::AbsoluteSystemPath;
-
-use super::metadata::{Metadata, metadata_path};
-use crate::{
-    cargo::{CARGO_LOCK, CARGO_TOML, Error, RESOLUTION_DOMAIN},
+use turborepo_repository::{
     external_resolution::{
         ExternalPackageIdentity, ExternalResolutionChanges, ExternalResolutionData,
         ExternalResolutionDomainId, PackageResolution, PackageResolutionChange,
@@ -14,6 +11,9 @@ use crate::{
     resolution_diff::{ResolutionDiff, ResolutionDiffContext},
     toolchain::ProbeEnv,
 };
+
+use super::metadata::{Metadata, metadata_path};
+use crate::{CARGO_LOCK, CARGO_TOML, Error, RESOLUTION_DOMAIN};
 
 /// Builds package resolutions from indexed lockfile closures. Members'
 /// closures overlap heavily, so each external identity is materialized and
@@ -280,7 +280,7 @@ impl ResolutionDiff for CargoResolutionDiff {
             .root()
             .join_component(CARGO_LOCK)
             .read_to_string()
-            .map_err(|source| crate::package_manager::Error::Io {
+            .map_err(|source| turborepo_repository::package_manager::Error::Io {
                 operation: "changed_packages",
                 source,
             })?;

@@ -203,10 +203,6 @@ pub const HASHED_ENV_VARS: &[&str] = &[
     "CGO_ENABLED",
 ];
 
-/// Machine-local Go variables required by task execution but excluded from
-/// verbatim task hashes. Path-bearing behavior is already represented by its
-/// checkout-normalized external identity; cache locations never participate.
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum GoContractKind {
     Module { output_name: Option<String> },
