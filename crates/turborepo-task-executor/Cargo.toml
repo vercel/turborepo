@@ -12,30 +12,30 @@ workspace = true
 
 [dependencies]
 # Foundation crates
-turbopath = { path = "../turbopath" }
+turbopath = { workspace = true }
 turborepo-spanned = { workspace = true }
-turborepo-task-id = { path = "../turborepo-task-id" }
-turborepo-types = { path = "../turborepo-types" }
+turborepo-task-id = { workspace = true }
+turborepo-types = { workspace = true }
 
 # Package graph types for command providers
-turborepo-repository = { path = "../turborepo-repository" }
+turborepo-repository = { workspace = true }
 
 # Microfrontends configuration the command providers read
-turborepo-microfrontends-config = { path = "../turborepo-microfrontends-config" }
+turborepo-microfrontends-config = { workspace = true }
 
 # Cache
-turborepo-cache = { path = "../turborepo-cache" }
-turborepo-run-cache = { path = "../turborepo-run-cache" }
+turborepo-cache = { workspace = true }
+turborepo-run-cache = { workspace = true }
 
 # Command execution
 shell-words = { workspace = true }
 turborepo-env = { workspace = true }
-turborepo-graph-utils = { path = "../turborepo-graph-utils" }
+turborepo-graph-utils = { workspace = true }
 turborepo-process = { workspace = true }
 
 # Walking the task graph and hashing its tasks
 convert_case = "0.6.0"
-globwalk = { version = "0.1.0", path = "../globwalk" }
+globwalk = { workspace = true }
 itertools = { workspace = true }
 petgraph = { workspace = true }
 rayon = "1.7.0"
@@ -49,10 +49,10 @@ turborepo-task-hash = { workspace = true }
 turborepo-run-context = { workspace = true }
 
 # Run summary for TaskTracker
-turborepo-run-summary = { path = "../turborepo-run-summary" }
+turborepo-run-summary = { workspace = true }
 
 # Telemetry
-turborepo-telemetry = { path = "../turborepo-telemetry" }
+turborepo-telemetry = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true, features = ["sync", "rt"] }
