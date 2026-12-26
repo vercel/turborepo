@@ -33,9 +33,32 @@ pub fn ambient_turbo_env_keys() -> Vec<OsString> {
 
 static BUILT_BINARIES: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
 
+fn profile_for_executable(executable: &Path) -> Option<String> {
+    for ancestor in executable.ancestors().skip(1) {
+        if matches!(
+            ancestor.file_name().and_then(|name| name.to_str()),
+            Some("deps" | "build")
+        ) {
+            let directory = ancestor.parent()?.file_name()?.to_str()?;
+            return Some(if directory == "debug" {
+                "dev".to_owned()
+            } else {
+                directory.to_owned()
+            });
+        }
+    }
+    None
+}
+
+fn selected_profile() -> Result<String> {
+    let executable = std::env::current_exe().context("resolve current test executable")?;
+    Ok(profile_for_executable(&executable).unwrap_or_else(|| "dev".to_owned()))
+}
+
 fn build_turbo_binary(name: &str) -> Result<PathBuf> {
     let root = workspace_root()?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let profile = selected_profile()?;
     let output = Command::new(cargo)
         .current_dir(&root)
         .args([
@@ -45,6 +68,8 @@ fn build_turbo_binary(name: &str) -> Result<PathBuf> {
             "turbo",
             "--bin",
             name,
+            "--profile",
+            &profile,
             "--message-format=json-render-diagnostics",
         ])
         .output()
@@ -327,6 +352,27 @@ mod tests {
         assert_eq!(
             envs.get(OsStr::new("TURBO_PRINT_VERSION_DISABLED")),
             Some(&Some(OsString::from("1")))
+        );
+    }
+
+    #[test]
+    fn binary_build_profile_follows_the_test_executable_profile() {
+        assert_eq!(
+            super::profile_for_executable(Path::new("/w/target/debug/deps/cli-1")).as_deref(),
+            Some("dev")
+        );
+        assert_eq!(
+            super::profile_for_executable(Path::new("/w/target/release/deps/cli-1")).as_deref(),
+            Some("release")
+        );
+        assert_eq!(
+            super::profile_for_executable(Path::new("/w/target/custom/build/pkg/hash/out/cli"))
+                .as_deref(),
+            Some("custom")
+        );
+        assert_eq!(
+            super::profile_for_executable(Path::new("/w/other/place/cli")),
+            None
         );
     }
 }
