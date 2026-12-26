@@ -14,7 +14,7 @@ use turborepo_types::TaskInputs;
 /// default "hash everything in the package" behavior), `default` is set
 /// to `true` so that package files are still included alongside the
 /// global inputs.
-pub fn prepend_global_inputs(
+pub(crate) fn prepend_global_inputs(
     inputs: &mut TaskInputs,
     had_explicit_inputs: bool,
     global_deps: &[String],

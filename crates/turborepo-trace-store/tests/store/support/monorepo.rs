@@ -28,7 +28,7 @@ use super::Rng;
 
 /// Shape of the generated monorepo.
 #[derive(Clone, Debug)]
-pub struct Monorepo {
+pub(crate) struct Monorepo {
     /// Workspace packages (about 10% are apps).
     pub packages: usize,
     /// Source files per package (tests included).
@@ -63,7 +63,7 @@ impl Default for Monorepo {
 /// Sets the mtime of every file and directory below `root` (symlinks excluded)
 /// to `secs` seconds ago, so a freshly generated tree is not too recent to
 /// trust for reuse.
-pub fn backdate(root: &Path, secs: u64) -> io::Result<()> {
+pub(crate) fn backdate(root: &Path, secs: u64) -> io::Result<()> {
     let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
     fn walk(p: &Path, t: std::time::SystemTime) -> io::Result<()> {
         let md = fs::symlink_metadata(p)?;
@@ -84,7 +84,7 @@ pub fn backdate(root: &Path, secs: u64) -> io::Result<()> {
 
 /// What was generated.
 #[derive(Clone, Debug, Default)]
-pub struct MonorepoStats {
+pub(crate) struct MonorepoStats {
     /// Files written (symlinks excluded).
     pub files: usize,
     /// Source files (`.ts`) in workspace packages.
@@ -112,7 +112,7 @@ struct Pkg {
 impl Monorepo {
     /// The default shape divided by `div` (at least 4 packages and 4 files per
     /// package).
-    pub fn scaled(div: usize) -> Self {
+    pub(crate) fn scaled(div: usize) -> Self {
         let d = Monorepo::default();
         let div = div.max(1);
         Monorepo {
@@ -195,7 +195,7 @@ impl Monorepo {
 
     /// The workspace packages (directory) with the directories of their
     /// workspace dependencies, as generated.
-    pub fn workspace_deps(&self) -> Vec<(String, Vec<String>)> {
+    pub(crate) fn workspace_deps(&self) -> Vec<(String, Vec<String>)> {
         let pkgs = self.plan();
         pkgs.iter()
             .map(|p| {
@@ -208,7 +208,7 @@ impl Monorepo {
     }
 
     /// Generates the monorepo into the empty directory `root`.
-    pub fn generate_in(&self, root: &Path) -> io::Result<MonorepoStats> {
+    pub(crate) fn generate_in(&self, root: &Path) -> io::Result<MonorepoStats> {
         let pkgs = self.plan();
         let mut st = MonorepoStats::default();
         let mut rng = Rng::new(self.seed ^ 0xA5A5);

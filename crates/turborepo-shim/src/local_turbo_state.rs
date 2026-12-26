@@ -18,17 +18,17 @@ use turborepo_repository::package_json::PackageJson;
 
 /// Structure that holds information on an existing local turbo install
 #[derive(Debug)]
-pub struct LocalTurboState {
+pub(crate) struct LocalTurboState {
     bin_path: PathBuf,
     version: String,
 }
 
 impl LocalTurboState {
-    pub fn version(&self) -> &str {
+    pub(crate) fn version(&self) -> &str {
         &self.version
     }
 
-    pub fn binary(&self) -> &Path {
+    pub(crate) fn binary(&self) -> &Path {
         &self.bin_path
     }
     // Hoisted strategy:
@@ -214,7 +214,7 @@ impl LocalTurboState {
     //
     // In spite of that, the only known unsupported local invocation is
     // Yarn/Berry < 2.1 PnP
-    pub fn infer(root_path: &AbsoluteSystemPath) -> Option<Self> {
+    pub(crate) fn infer(root_path: &AbsoluteSystemPath) -> Option<Self> {
         let binary_name = TurboState::binary_name();
 
         // Prefer scoped `@turbo/{platform}` over legacy `turbo-{platform}`.
@@ -272,7 +272,7 @@ impl LocalTurboState {
 
     /// Managed dispatch may not turn an installed but broken pin into absence.
     /// Initial Node/pnpm repositories use the node_modules strategies, not PnP.
-    pub fn infer_managed(root: &AbsoluteSystemPath) -> Result<Option<Self>, std::io::Error> {
+    pub(crate) fn infer_managed(root: &AbsoluteSystemPath) -> Result<Option<Self>, std::io::Error> {
         let paths: &[&[&str]] = &[
             &[
                 TurboState::scoped_platform_package_scope(),
@@ -321,7 +321,7 @@ impl LocalTurboState {
 
     /// Check to see if the detected local executable is the one currently
     /// running.
-    pub fn local_is_self(&self) -> bool {
+    pub(crate) fn local_is_self(&self) -> bool {
         std::env::current_exe().is_ok_and(|current_exe| {
             fs_canonicalize(current_exe)
                 .is_ok_and(|canonical_current_exe| canonical_current_exe == self.bin_path)

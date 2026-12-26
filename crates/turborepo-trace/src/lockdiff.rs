@@ -56,11 +56,11 @@ use turborepo_trace_store::Graph;
 /// single commits without history. A binary
 /// from before the merge-base rule ignores the variable and compares
 /// with the revision anyway.
-pub const EXACT_BASE_ENV: &str = "EXACT_BASE";
+pub(crate) const EXACT_BASE_ENV: &str = "EXACT_BASE";
 
 /// Whether `--since <rev>` is taken as it is ([`EXACT_BASE_ENV`],
 /// `--exact-base`).
-pub fn exact_base(flag: bool) -> bool {
+pub(crate) fn exact_base(flag: bool) -> bool {
     flag || turborepo_trace_core::debug::var_os(EXACT_BASE_ENV).is_some_and(|v| v == "1")
 }
 
@@ -87,7 +87,7 @@ pub(crate) fn scm_changes(files: Vec<ChangedFile>) -> Vec<Change> {
 
 /// A package changed for some importers, with the reason.
 #[derive(Clone, Debug)]
-pub struct PackageChange {
+pub(crate) struct PackageChange {
     /// The graph package.
     pub package: PackageId,
     /// Importers it changed for.
@@ -100,7 +100,7 @@ pub struct PackageChange {
 
 /// Everything derived from lockfile and manifest changes.
 #[derive(Debug, Default)]
-pub struct Effects {
+pub(crate) struct Effects {
     /// Changed packages.
     pub packages: Vec<PackageChange>,
     /// File changes to drop (lockfiles diffed precisely).
@@ -119,7 +119,7 @@ pub struct Effects {
 /// A direct dependency whose resolution changed for one importer
 /// ([`Effects::importer_deps`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImporterDep {
+pub(crate) struct ImporterDep {
     /// Root of the importing first-party package (`""` for the repository
     /// root).
     pub importer: String,
@@ -231,11 +231,11 @@ fn parse(name: &str, text: Option<&str>, go_sum: Option<&str>) -> Option<LockSid
 /// Old and new sides of changed non-Go lockfiles, parsed ahead of [`effects`]
 /// (they don't need the graph, so this overlaps with the graph refresh).
 #[derive(Default)]
-pub struct PreParsed(HashMap<String, (Option<LockSide>, Option<LockSide>)>);
+pub(crate) struct PreParsed(HashMap<String, (Option<LockSide>, Option<LockSide>)>);
 
 /// Parses the old (`git show`) and new sides of every changed non-Go lockfile
 /// in `changes`.
-pub fn preparse(root: &Path, changes: &[Change], git: Option<&GitBase>) -> PreParsed {
+pub(crate) fn preparse(root: &Path, changes: &[Change], git: Option<&GitBase>) -> PreParsed {
     let todo: Vec<&Change> = changes
         .iter()
         .filter(|c| matches!(ecosystem(split(&c.path).1), Some(e) if e != "go"))
@@ -272,7 +272,7 @@ pub fn preparse(root: &Path, changes: &[Change], git: Option<&GitBase>) -> PrePa
 
 // Invariant: `precise` holds only when `new` is Some.
 #[allow(clippy::expect_used)]
-pub fn effects(
+pub(crate) fn effects(
     g: &Graph,
     changes: &[Change],
     git: Option<&GitBase>,

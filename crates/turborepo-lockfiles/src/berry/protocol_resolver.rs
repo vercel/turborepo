@@ -4,7 +4,7 @@ use super::identifiers::{Descriptor, Ident};
 
 /// A data structure for resolving descriptors when the protocol isn't known
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct DescriptorResolver {
+pub(crate) struct DescriptorResolver {
     // Only probed by key (never iterated), so the fast non-DoS-resistant hash
     // cannot affect results; it is filled once per lockfile descriptor.
     mapping: FxHashMap<Key, Entry>,
@@ -30,7 +30,7 @@ struct RangeAndProtocol {
 
 impl DescriptorResolver {
     /// Add a descriptor to the resolver
-    pub fn insert(&mut self, descriptor: &Descriptor) -> Option<String> {
+    pub(crate) fn insert(&mut self, descriptor: &Descriptor) -> Option<String> {
         let key = Key::new(descriptor)?;
         let entry = self.mapping.entry(key).or_default();
         entry.insert_descriptor(descriptor)
@@ -38,7 +38,7 @@ impl DescriptorResolver {
 
     /// If given a descriptor without a protocol it will return all matching
     /// descriptors with a protocol
-    pub fn get(&self, descriptor: &Descriptor) -> Option<&str> {
+    pub(crate) fn get(&self, descriptor: &Descriptor) -> Option<&str> {
         let key = Key::new(descriptor)?;
         self.mapping.get(&key).and_then(|e| e.get(descriptor))
     }

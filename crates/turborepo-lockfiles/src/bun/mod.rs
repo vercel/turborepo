@@ -118,10 +118,11 @@ mod subgraph;
 mod test;
 mod types;
 
-pub use data::{BunLockfile, Error};
+pub use data::BunLockfile;
+pub(crate) use data::Error;
 use id::PossibleKeyIter;
 use index::PackageIndex;
-pub use types::{PackageIdent, PackageKey, VersionSpec};
+pub(crate) use types::{PackageIdent, PackageKey, VersionSpec};
 
 type Map<K, V> = std::collections::BTreeMap<K, V>;
 type BTreeSet<T> = std::collections::BTreeSet<T>;

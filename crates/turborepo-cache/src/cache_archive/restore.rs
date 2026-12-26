@@ -19,12 +19,12 @@ use crate::{
     },
 };
 
-pub struct CacheReader<'a> {
+pub(crate) struct CacheReader<'a> {
     reader: Box<dyn Read + 'a>,
 }
 
 impl<'a> CacheReader<'a> {
-    pub fn from_reader(reader: impl Read + 'a, is_compressed: bool) -> Result<Self, Error> {
+    pub(crate) fn from_reader(reader: impl Read + 'a, is_compressed: bool) -> Result<Self, Error> {
         let reader: Box<dyn Read> = if is_compressed {
             Box::new(zstd::Decoder::new(reader).map_err(|source| {
                 crate::cache_archive::Error::IO {
@@ -40,7 +40,7 @@ impl<'a> CacheReader<'a> {
         Ok(CacheReader { reader })
     }
 
-    pub fn open(path: &AbsoluteSystemPathBuf) -> Result<Self, Error> {
+    pub(crate) fn open(path: &AbsoluteSystemPathBuf) -> Result<Self, Error> {
         let _span = tracing::info_span!("cache_reader_open").entered();
         let file = path
             .open()
@@ -67,7 +67,7 @@ impl<'a> CacheReader<'a> {
     }
 
     #[cfg(test)]
-    pub fn restore(
+    pub(crate) fn restore(
         &mut self,
         anchor: &AbsoluteSystemPath,
         previous_manifest: Option<&RestoreManifest>,
@@ -75,7 +75,7 @@ impl<'a> CacheReader<'a> {
         self.restore_with_remap(anchor, previous_manifest, &ArchivePathRemap::none())
     }
 
-    pub fn restore_with_remap(
+    pub(crate) fn restore_with_remap(
         &mut self,
         anchor: &AbsoluteSystemPath,
         previous_manifest: Option<&RestoreManifest>,

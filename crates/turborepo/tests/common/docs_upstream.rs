@@ -16,7 +16,7 @@ use rustls::{
 };
 
 /// The test CA trust anchor, named in `SSL_CERT_FILE` for the child binary.
-pub const CA_PATH: &str = concat!(
+pub(crate) const CA_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/docs_upstream/ca.pem"
 );
@@ -31,14 +31,14 @@ const DOCS_ORIGINS: [&str; 2] = [
 /// A TLS-terminating CONNECT proxy that answers the versioned docs origins
 /// with one fixed search response. Other origins receive a refusal so a test
 /// observes every request the binary makes.
-pub struct DocsUpstream {
+pub(crate) struct DocsUpstream {
     proxy: String,
     requests: Arc<AtomicUsize>,
     paths: Arc<Mutex<Vec<String>>>,
 }
 
 impl DocsUpstream {
-    pub fn new(body: &'static str) -> Self {
+    pub(crate) fn new(body: &'static str) -> Self {
         let tls = Arc::new(
             rustls::ServerConfig::builder_with_provider(Arc::new(
                 rustls::crypto::ring::default_provider(),
@@ -74,15 +74,15 @@ impl DocsUpstream {
         }
     }
 
-    pub fn proxy(&self) -> &str {
+    pub(crate) fn proxy(&self) -> &str {
         &self.proxy
     }
 
-    pub fn requests(&self) -> usize {
+    pub(crate) fn requests(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
     }
 
-    pub fn paths(&self) -> Vec<String> {
+    pub(crate) fn paths(&self) -> Vec<String> {
         self.paths.lock().unwrap().clone()
     }
 }

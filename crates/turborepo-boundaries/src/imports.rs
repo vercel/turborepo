@@ -287,7 +287,7 @@ impl AmbientModules {
 
 /// All the places a dependency can be declared
 #[derive(Clone, Copy)]
-pub struct DependencyLocations<'a> {
+pub(crate) struct DependencyLocations<'a> {
     // The containing package's name. We allow a package to import itself per JavaScript convention
     pub(crate) package: &'a str,
     pub(crate) workspace_packages: &'a HashSet<PackageName>,

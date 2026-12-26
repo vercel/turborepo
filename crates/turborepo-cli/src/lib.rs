@@ -25,11 +25,12 @@ mod panic_handler;
 pub mod process_exit;
 mod shim;
 /// Cross-crate fixtures only; never reachable from a CLI flag or environment.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
+    pub use crate::commands::setup::{RecordedInstallation, recorded_installation_for_tests};
+    #[cfg(feature = "test-support")]
     pub use crate::commands::setup::{
-        RecordedInstallation, frozen_tools_for_tests, install_tools_for_tests,
-        recorded_installation_for_tests, setup_for_tests,
+        frozen_tools_for_tests, install_tools_for_tests, setup_for_tests,
     };
 
     /// Resolves a `turbo run` invocation the way the CLI does and returns the

@@ -13,7 +13,7 @@ type State<const BUCKETS: usize> = Mutex<(usize, [(usize, usize); BUCKETS])>;
 /// Consists of a total file upload time and a ring buffer of bytes sent per
 /// second over some time interval.
 #[pin_project]
-pub struct UploadProgress<const BUCKETS: usize, const INTERVAL: usize, S: Stream> {
+pub(crate) struct UploadProgress<const BUCKETS: usize, const INTERVAL: usize, S: Stream> {
     /// A pair of bucket generation and bytes uploaded in that bucket.
     ///
     /// We need to store the generation to ensure that we don't accidentally
@@ -26,7 +26,10 @@ pub struct UploadProgress<const BUCKETS: usize, const INTERVAL: usize, S: Stream
 
 impl<const BUCKETS: usize, const INTERVAL: usize, S: Stream> UploadProgress<BUCKETS, INTERVAL, S> {
     /// Create a new `UploadProgress` with the given stream and interval.
-    pub fn new(inner: S, size: Option<usize>) -> (Self, UploadProgressQuery<BUCKETS, INTERVAL>) {
+    pub(crate) fn new(
+        inner: S,
+        size: Option<usize>,
+    ) -> (Self, UploadProgressQuery<BUCKETS, INTERVAL>) {
         let state = Arc::new(Mutex::new((0, [(0, 0); BUCKETS])));
         let now = Instant::now();
         let query = UploadProgressQuery::new(now, Arc::downgrade(&state), size);

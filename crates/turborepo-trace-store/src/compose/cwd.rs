@@ -122,7 +122,7 @@ use crate::{
 
 /// A directory read through a working-directory-relative path is only resolved
 /// per test when it holds at most this many files.
-pub const MAX_DIR_FILES: usize = 512;
+pub(crate) const MAX_DIR_FILES: usize = 512;
 
 /// Extensions a JS module path is tried with (the resolver's JS and TS lists).
 pub(super) const MODULE_EXTS: &[&str] = &[
@@ -130,11 +130,11 @@ pub(super) const MODULE_EXTS: &[&str] = &[
 ];
 
 /// Appended to the detail of a record resolved per test.
-pub const RESOLVED_NOTE: &str = "resolved per test from the test runner's working directory";
+pub(crate) const RESOLVED_NOTE: &str = "resolved per test from the test runner's working directory";
 
 /// Appended to the detail of a record resolved from the directory of the task
 /// that runs the file.
-pub const RESOLVED_TASK_NOTE: &str = "resolved from the directory of the task that runs it";
+pub(crate) const RESOLVED_TASK_NOTE: &str = "resolved from the directory of the task that runs it";
 
 /// One `cwd_dependent` reference.
 pub(super) struct SiteRef {
@@ -371,7 +371,7 @@ fn join_cwd(cwd: &str, spec: &str) -> Option<String> {
 /// of any package (with a path filter, `--projects`, a root config):
 /// `process.cwd()` in such a test may be the root. Not `go test` and `cargo
 /// test`, which run every test in the directory of its package.
-pub const ROOT_RUNNERS: &[&str] = &["jest", "vitest", "pytest"];
+pub(crate) const ROOT_RUNNERS: &[&str] = &["jest", "vitest", "pytest"];
 
 /// A relative path as the levels it climbs and the names that follow them
 /// (`../../packages/ui/dist/a.svg`: 2 and `packages`, `ui`, `dist`, `a.svg`).

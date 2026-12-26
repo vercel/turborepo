@@ -7,17 +7,17 @@ use std::sync::OnceLock;
 
 /// An error indicating that the key wasn't given to the constructor.
 #[derive(Debug)]
-pub struct UnknownKey;
+pub(crate) struct UnknownKey;
 
 /// A FixedMap is created with every key known at the start and cannot have
 /// value removed or written over.
 #[derive(Debug)]
-pub struct FixedMap<K, V> {
+pub(crate) struct FixedMap<K, V> {
     inner: Vec<(K, OnceLock<V>)>,
 }
 
 impl<K: Ord, V> FixedMap<K, V> {
-    pub fn new(keys: impl Iterator<Item = K>) -> Self {
+    pub(crate) fn new(keys: impl Iterator<Item = K>) -> Self {
         let mut inner = keys.map(|key| (key, OnceLock::new())).collect::<Vec<_>>();
         inner.sort_by(|(k1, _), (k2, _)| k1.cmp(k2));
         Self { inner }
@@ -26,7 +26,7 @@ impl<K: Ord, V> FixedMap<K, V> {
     /// Get a value for a key.
     ///
     /// Returns `None` if key hasn't had a value inserted yet.
-    pub fn get(&self, key: &K) -> Result<Option<&V>, UnknownKey> {
+    pub(crate) fn get(&self, key: &K) -> Result<Option<&V>, UnknownKey> {
         let item_index = self
             .inner
             .binary_search_by(|(k, _)| k.cmp(key))
@@ -38,7 +38,7 @@ impl<K: Ord, V> FixedMap<K, V> {
     /// Insert a value for a key.
     ///
     /// There is no guarantee that the provided value will be the one returned.
-    pub fn insert(&self, key: &K, value: V) -> Result<&V, UnknownKey> {
+    pub(crate) fn insert(&self, key: &K, value: V) -> Result<&V, UnknownKey> {
         let item_index = self
             .inner
             .binary_search_by(|(k, _)| k.cmp(key))

@@ -5,7 +5,7 @@ use turborepo_turbo_json::RootConfig;
 
 use super::{ConfigLayer, ConfigurationFileInputs, Error, ResolvedConfig, TurborepoConfigBuilder};
 
-pub fn resolve_configuration_with_overrides(
+pub(crate) fn resolve_configuration_with_overrides(
     repo_root: &AbsoluteSystemPath,
     overrides: ConfigLayer,
     environment: HashMap<OsString, OsString>,
@@ -19,7 +19,7 @@ pub fn resolve_configuration_with_overrides(
 /// configuration loaded while resolving settings, so callers that need the
 /// shared root config (rather than just its derived settings) can reuse it
 /// without re-reading the file.
-pub fn resolve_configuration_with_overrides_and_root(
+pub(crate) fn resolve_configuration_with_overrides_and_root(
     repo_root: &AbsoluteSystemPath,
     overrides: ConfigLayer,
     environment: HashMap<OsString, OsString>,
@@ -30,7 +30,7 @@ pub fn resolve_configuration_with_overrides_and_root(
         .build_with_inputs_and_root(environment, file_inputs)
 }
 
-pub fn resolve_configuration_for_shim(
+pub(crate) fn resolve_configuration_for_shim(
     repo_root: &AbsoluteSystemPath,
     root_turbo_json_path: Option<&AbsoluteSystemPathBuf>,
     environment: HashMap<OsString, OsString>,

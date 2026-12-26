@@ -67,7 +67,7 @@ fn convert_turbo_json_path(
 }
 
 /// Runs the daemon command.
-pub async fn daemon_client(
+pub(crate) async fn daemon_client(
     command: &DaemonCommand,
     base: &ConfigCtx,
     custom_turbo_json_path: Option<camino::Utf8PathBuf>,
@@ -191,7 +191,7 @@ pub async fn daemon_client(
 }
 
 #[tracing::instrument(skip(base, logging), fields(repo_root = %base.repo_root))]
-pub async fn daemon_server(
+pub(crate) async fn daemon_server(
     base: &ConfigCtx,
     idle_time: &str,
     turbo_json_path: Option<camino::Utf8PathBuf>,

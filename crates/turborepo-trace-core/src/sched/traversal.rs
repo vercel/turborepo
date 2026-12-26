@@ -154,7 +154,7 @@ pub(crate) struct Run<'t> {
 }
 
 impl<'t> Run<'t> {
-    pub fn new(shared: &'t Shared) -> Self {
+    pub(crate) fn new(shared: &'t Shared) -> Self {
         Run {
             shared,
             state: DashMap::new(),
@@ -164,7 +164,7 @@ impl<'t> Run<'t> {
     /// Traverses from `entries` (real paths) until no new files are found.
     /// `entry_links` are symlinks crossed to reach the entries; they are
     /// included unparsed.
-    pub fn run(&self, entries: &[FileId], entry_links: &[FileId]) {
+    pub(crate) fn run(&self, entries: &[FileId], entry_links: &[FileId]) {
         self.shared.pool.scope(|s| {
             for &e in entries {
                 s.spawn(move |s| self.visit(s, e, true, true));

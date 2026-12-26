@@ -44,7 +44,9 @@ pub(super) struct Importer<'a> {
 }
 
 impl<'a> Importer<'a> {
-    pub fn resolved_dependencies(&self) -> impl Iterator<Item = (&'a str, &ResolvedDep<'a>)> {
+    pub(crate) fn resolved_dependencies(
+        &self,
+    ) -> impl Iterator<Item = (&'a str, &ResolvedDep<'a>)> {
         self.sections
             .iter()
             .flat_map(|(_, deps)| deps.iter().map(|(alias, dep)| (*alias, dep)))
@@ -109,7 +111,7 @@ pub(super) struct Graph<'g, 'a> {
 }
 
 impl<'g, 'a> Graph<'g, 'a> {
-    pub fn new(doc: &'g Document<'a>) -> Result<Self, NextFormatError> {
+    pub(crate) fn new(doc: &'g Document<'a>) -> Result<Self, NextFormatError> {
         let importers = resolve_importers(doc)?;
         let mut graph = Graph::index(doc, importers);
         graph.children = (0..graph.keys.len())
@@ -166,12 +168,12 @@ impl<'g, 'a> Graph<'g, 'a> {
         }
     }
 
-    pub fn entry(&self, sid: Sid) -> &'g SnapshotEntry<'a> {
+    pub(crate) fn entry(&self, sid: Sid) -> &'g SnapshotEntry<'a> {
         let (package, element) = self.slots[sid];
         &self.doc.packages[package].snapshots[element]
     }
 
-    pub fn importer(&self, id: &str) -> &Importer<'a> {
+    pub(crate) fn importer(&self, id: &str) -> &Importer<'a> {
         &self.importers[self.importer_index[id]]
     }
 
@@ -227,7 +229,7 @@ impl<'g, 'a> Graph<'g, 'a> {
         Some(self.snapshot_in_scope(start, count, referrer))
     }
 
-    pub fn snapshot_with_bindings(
+    pub(crate) fn snapshot_with_bindings(
         &self,
         start: Sid,
         count: usize,

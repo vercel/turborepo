@@ -210,7 +210,7 @@ impl CliCommand for Link {
     }
 }
 
-pub async fn link(
+pub(crate) async fn link(
     base: &ConfigCtx,
     scope: Option<String>,
     modify_gitignore: bool,

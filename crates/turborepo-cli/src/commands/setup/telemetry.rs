@@ -28,11 +28,11 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub fn gate_passed(&mut self) {
+    pub(crate) fn gate_passed(&mut self) {
         self.gated = true;
     }
 
-    pub fn request(&mut self, request: &SetupRequest) {
+    pub(crate) fn request(&mut self, request: &SetupRequest) {
         self.request = Some((
             match request.mode {
                 Mode::Provision => SetupMode::Provision,

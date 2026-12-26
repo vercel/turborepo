@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// External resolution domain for JavaScript package-manager lockfile data.
-pub static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
+pub(crate) static RESOLUTION_DOMAIN: ExternalResolutionDomainId =
     ExternalResolutionDomainId::from_static("javascript");
 
 /// A fatal failure while computing JavaScript external resolution.

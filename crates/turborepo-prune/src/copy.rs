@@ -53,7 +53,7 @@ enum PlannedEntryKind {
 ///
 /// Sources that were not planned, or that do not resolve their ignore rules
 /// from a shared root, are walked on demand by [`CopyPlan::copy`].
-pub struct CopyPlan {
+pub(crate) struct CopyPlan {
     use_gitignore: bool,
     gitignore_root: Option<AbsoluteSystemPathBuf>,
     ignore: Option<Arc<IgnoreSnapshot>>,
@@ -67,7 +67,10 @@ fn load_ignore_snapshot(root: &AbsoluteSystemPath) -> Arc<IgnoreSnapshot> {
 
 impl CopyPlan {
     /// A plan that walks every source on demand.
-    pub fn unplanned(use_gitignore: bool, gitignore_root: Option<&AbsoluteSystemPath>) -> Self {
+    pub(crate) fn unplanned(
+        use_gitignore: bool,
+        gitignore_root: Option<&AbsoluteSystemPath>,
+    ) -> Self {
         let ignore = if use_gitignore {
             gitignore_root.map(load_ignore_snapshot)
         } else {
@@ -83,7 +86,7 @@ impl CopyPlan {
 
     /// Resolve the contents of every source directory that shares a walk root
     /// with the others, so that copying them performs one walk in total.
-    pub fn new<'a>(
+    pub(crate) fn new<'a>(
         srcs: impl IntoIterator<Item = &'a AbsoluteSystemPath>,
         use_gitignore: bool,
         gitignore_root: Option<&AbsoluteSystemPath>,
@@ -128,7 +131,7 @@ impl CopyPlan {
     }
 
     /// Copy `src` into `dst`, reusing the planned walk when there is one.
-    pub fn copy(
+    pub(crate) fn copy(
         &self,
         src: impl AsRef<AbsoluteSystemPath>,
         dst: impl AsRef<AbsoluteSystemPath>,
@@ -554,7 +557,7 @@ fn make_dir_copy(
     Ok(())
 }
 
-pub fn copy_file(
+pub(crate) fn copy_file(
     from: impl AsRef<AbsoluteSystemPath>,
     to: impl AsRef<AbsoluteSystemPath>,
 ) -> Result<(), Error> {

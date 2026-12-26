@@ -94,7 +94,7 @@ type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
 
 /// What the `references` edits of tsconfig files change in an `affected` query.
 #[derive(Debug, Default)]
-pub struct Effects {
+pub(crate) struct Effects {
     /// File changes that are applied through the seeds instead.
     pub drop: BTreeSet<String>,
     /// The nodes to seed, each with its cause.
@@ -106,7 +106,7 @@ pub struct Effects {
 }
 
 /// Whether the rule is on (`TURBO_TRACE_DEBUG_TSCONFIG_FIELDS=0` turns it off).
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     crate::configdiff::enabled()
         && turborepo_trace_core::debug::var_os("TSCONFIG_FIELDS").is_none_or(|v| v != "0")
 }
@@ -470,7 +470,7 @@ fn reference_reader(engine: &Engine<'_, View<'_>>, readers: &[NodeId]) -> Option
 /// elsewhere.
 // Invariant: `o` is a `json!` object literal.
 #[allow(clippy::expect_used)]
-pub fn effects(
+pub(crate) fn effects(
     engine: &Engine<'_, View<'_>>,
     root: &Path,
     changes: &[Change],

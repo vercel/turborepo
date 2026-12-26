@@ -777,7 +777,7 @@ impl NpmLockfile {
 }
 
 impl NpmPackage {
-    pub fn dep_keys(&self) -> impl Iterator<Item = &String> {
+    pub(crate) fn dep_keys(&self) -> impl Iterator<Item = &String> {
         self.dependencies
             .keys()
             .chain(self.dev_dependencies.keys())

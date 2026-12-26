@@ -11,7 +11,7 @@ use turbopath::write_regular_file_replacing;
 
 static HEAP_PROFILER: Mutex<Option<HeapProfiler>> = Mutex::new(None);
 
-pub fn start_global(raw_path: impl Into<PathBuf>) {
+pub(crate) fn start_global(raw_path: impl Into<PathBuf>) {
     let mut profiler = HEAP_PROFILER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -21,7 +21,7 @@ pub fn start_global(raw_path: impl Into<PathBuf>) {
     }
 }
 
-pub fn finish_global() {
+pub(crate) fn finish_global() {
     let profiler = HEAP_PROFILER
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -30,13 +30,13 @@ pub fn finish_global() {
     drop(profiler);
 }
 
-pub struct HeapProfiler {
+pub(crate) struct HeapProfiler {
     raw_path: PathBuf,
     profiler: Option<dhat::Profiler>,
 }
 
 impl HeapProfiler {
-    pub fn start(raw_path: impl Into<PathBuf>) -> Self {
+    pub(crate) fn start(raw_path: impl Into<PathBuf>) -> Self {
         let raw_path = raw_path.into();
 
         if let Some(parent) = raw_path

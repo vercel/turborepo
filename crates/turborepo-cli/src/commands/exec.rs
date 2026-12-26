@@ -61,7 +61,7 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 }
 
-pub fn run(
+pub(crate) fn run(
     repo_root: &AbsoluteSystemPath,
     args: &Args,
     command: &[OsString],
@@ -89,7 +89,7 @@ pub fn run(
 /// `turbo exec --print-env`: the environment `turbo exec` would give a
 /// program, under the same strict authorization. Never installs anything and
 /// never runs a command.
-pub fn print_env(
+pub(crate) fn print_env(
     repo_root: &AbsoluteSystemPath,
     args: &Args,
     format: PrintEnv,

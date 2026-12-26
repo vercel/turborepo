@@ -18,8 +18,9 @@ pub use traits::TurboHash;
 use turborepo_types::{EnvMode, TaskOutputs};
 
 // `scripts/generate-capnp.sh` writes `proto_capnp.rs` from `proto.capnp`.
-// Generated Cap'n Proto setters use infallible unwraps.
-#[allow(dead_code, clippy::unwrap_used)]
+// Generated Cap'n Proto setters use infallible unwraps and mark every item pub
+// in a private module.
+#[allow(dead_code, clippy::unwrap_used, unreachable_pub)]
 mod proto_capnp {
     use turborepo_types::EnvMode;
 

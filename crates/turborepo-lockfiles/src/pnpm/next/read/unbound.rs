@@ -12,7 +12,7 @@ pub(in crate::pnpm::data::next) struct UnboundPeers<'a> {
 }
 
 impl<'a> Graph<'_, 'a> {
-    pub fn unbound_peers(&self) -> Result<UnboundPeers<'a>, NextFormatError> {
+    pub(crate) fn unbound_peers(&self) -> Result<UnboundPeers<'a>, NextFormatError> {
         let own: Vec<Vec<&'a str>> = (0..self.keys.len())
             .map(|sid| self.own_unbound_peers(sid))
             .collect();
@@ -47,7 +47,7 @@ impl<'a> Graph<'_, 'a> {
         Ok(UnboundPeers { below })
     }
 
-    pub fn unbound_below(&self, sid: Sid, unbound: &UnboundPeers<'a>) -> BTreeSet<&'a str> {
+    pub(crate) fn unbound_below(&self, sid: Sid, unbound: &UnboundPeers<'a>) -> BTreeSet<&'a str> {
         let declared = &self.doc.packages[self.slots[sid].0].peer_ranges;
         unbound.below[sid]
             .iter()

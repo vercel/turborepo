@@ -9,21 +9,21 @@ pub(crate) struct TestFile {
 }
 
 impl TestFile {
-    pub fn file(path: AnchoredSystemPathBuf, contents: &'static str) -> Self {
+    pub(crate) fn file(path: AnchoredSystemPathBuf, contents: &'static str) -> Self {
         Self {
             path,
             contents: Some(contents),
         }
     }
 
-    pub fn directory(path: AnchoredSystemPathBuf) -> Self {
+    pub(crate) fn directory(path: AnchoredSystemPathBuf) -> Self {
         Self {
             path,
             contents: None,
         }
     }
 
-    pub fn create(&self, repo_root: &AbsoluteSystemPath) -> Result<()> {
+    pub(crate) fn create(&self, repo_root: &AbsoluteSystemPath) -> Result<()> {
         let file_path = repo_root.resolve(&self.path);
         match self.contents {
             Some(contents) => {
@@ -38,11 +38,11 @@ impl TestFile {
         Ok(())
     }
 
-    pub fn path(&self) -> &AnchoredSystemPath {
+    pub(crate) fn path(&self) -> &AnchoredSystemPath {
         &self.path
     }
 
-    pub fn contents(&self) -> Option<&str> {
+    pub(crate) fn contents(&self) -> Option<&str> {
         self.contents
     }
 }
@@ -54,7 +54,7 @@ pub(crate) struct TestCase {
 }
 
 impl TestCase {
-    pub fn initialize(&self, repo_root: &AbsoluteSystemPath) -> Result<()> {
+    pub(crate) fn initialize(&self, repo_root: &AbsoluteSystemPath) -> Result<()> {
         for file in &self.files {
             file.create(repo_root)?;
         }

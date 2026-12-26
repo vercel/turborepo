@@ -25,18 +25,18 @@ impl ChildCommandChannel {
         (ChildCommandChannel(tx), rx)
     }
 
-    pub fn shutdown(
+    pub(crate) fn shutdown(
         &self,
         shutdown_style: ShutdownStyle,
     ) -> Result<(), mpsc::error::SendError<ChildCommand>> {
         self.0.send(ChildCommand::Shutdown(shutdown_style))
     }
 
-    pub fn kill(&self) -> Result<(), mpsc::error::SendError<ChildCommand>> {
+    pub(crate) fn kill(&self) -> Result<(), mpsc::error::SendError<ChildCommand>> {
         self.0.send(ChildCommand::Kill)
     }
 
-    pub fn resize(&self, size: PtySize) -> Result<(), mpsc::error::SendError<ChildCommand>> {
+    pub(crate) fn resize(&self, size: PtySize) -> Result<(), mpsc::error::SendError<ChildCommand>> {
         self.0.send(ChildCommand::Resize(size))
     }
 }

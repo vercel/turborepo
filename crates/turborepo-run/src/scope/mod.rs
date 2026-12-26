@@ -20,7 +20,7 @@ use turborepo_types::{FilterMode, ScopeOpts};
     clippy::result_large_err,
     reason = "scope resolution returns turborepo-scope's resolution error"
 )]
-pub fn change_detector<'a>(
+pub(crate) fn change_detector<'a>(
     opts: &'a ScopeOpts,
     selection: &Selection,
     turbo_root: &'a AbsoluteSystemPath,
@@ -82,7 +82,7 @@ pub(crate) fn has_committed_setup_lock(
     clippy::result_large_err,
     reason = "scope resolution returns turborepo-scope's resolution error"
 )]
-pub fn resolve_packages_with_change_detector<T: GitChangeDetector>(
+pub(crate) fn resolve_packages_with_change_detector<T: GitChangeDetector>(
     selection: &Selection,
     turbo_root: &AbsoluteSystemPath,
     pkg_graph: &PackageGraph,

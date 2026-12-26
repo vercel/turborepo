@@ -81,16 +81,16 @@ fn emit_output_wait_status(log: &turborepo_log::LogHandle, task_id: &str) {
 mod windows_oom {
     /// STATUS_NO_MEMORY (0xC0000017) - insufficient memory to complete
     /// operation
-    pub const STATUS_NO_MEMORY: i32 = 0xC0000017_u32 as i32;
+    pub(crate) const STATUS_NO_MEMORY: i32 = 0xC0000017_u32 as i32;
     /// STATUS_STACK_OVERFLOW (0xC00000FD) - stack overflow, often
     /// memory-related
-    pub const STATUS_STACK_OVERFLOW: i32 = 0xC00000FD_u32 as i32;
+    pub(crate) const STATUS_STACK_OVERFLOW: i32 = 0xC00000FD_u32 as i32;
     /// STATUS_COMMITMENT_LIMIT (0xC000012D) - system committed memory limit
     /// reached
-    pub const STATUS_COMMITMENT_LIMIT: i32 = 0xC000012D_u32 as i32;
+    pub(crate) const STATUS_COMMITMENT_LIMIT: i32 = 0xC000012D_u32 as i32;
 
     /// Check if an exit code indicates an out-of-memory condition on Windows.
-    pub fn is_oom_exit_code(code: i32) -> bool {
+    pub(crate) fn is_oom_exit_code(code: i32) -> bool {
         matches!(
             code,
             STATUS_NO_MEMORY | STATUS_STACK_OVERFLOW | STATUS_COMMITMENT_LIMIT
@@ -98,7 +98,7 @@ mod windows_oom {
     }
 
     /// Get a human-readable description of the Windows OOM exit code.
-    pub fn oom_description(code: i32) -> &'static str {
+    pub(crate) fn oom_description(code: i32) -> &'static str {
         match code {
             STATUS_NO_MEMORY => "STATUS_NO_MEMORY: insufficient memory",
             STATUS_STACK_OVERFLOW => "STATUS_STACK_OVERFLOW: stack overflow",

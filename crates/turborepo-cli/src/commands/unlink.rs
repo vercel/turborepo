@@ -44,7 +44,7 @@ fn unlink_remote_caching(base: &ConfigCtx) -> Result<(), cli::Error> {
     Ok(())
 }
 
-pub fn unlink(base: &ConfigCtx) -> Result<(), cli::Error> {
+pub(crate) fn unlink(base: &ConfigCtx) -> Result<(), cli::Error> {
     unlink_remote_caching(base)?;
     Ok(())
 }

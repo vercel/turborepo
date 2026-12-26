@@ -39,7 +39,7 @@ pub enum ShutdownStyle {
 /// Child process stopped.
 #[allow(dead_code)]
 #[derive(Debug)]
-pub struct ShutdownFailed;
+pub(crate) struct ShutdownFailed;
 
 impl From<std::io::Error> for ShutdownFailed {
     fn from(_: std::io::Error) -> Self {

@@ -11,14 +11,14 @@ pub(crate) struct UnsupportedGitPath {
 }
 
 impl UnsupportedGitPath {
-    pub fn new(source: &'static str, bytes: &[u8]) -> Self {
+    pub(crate) fn new(source: &'static str, bytes: &[u8]) -> Self {
         Self {
             source,
             bytes: bytes.to_vec(),
         }
     }
 
-    pub fn is_within_prefix(&self, prefix: &RelativeUnixPathBuf) -> bool {
+    pub(crate) fn is_within_prefix(&self, prefix: &RelativeUnixPathBuf) -> bool {
         let prefix = prefix.as_str().as_bytes();
         let path = self.bytes.as_slice();
 
@@ -27,7 +27,7 @@ impl UnsupportedGitPath {
             || (path.len() > prefix.len() && path.starts_with(prefix) && path[prefix.len()] == b'/')
     }
 
-    pub fn into_error(self) -> Error {
+    pub(crate) fn into_error(self) -> Error {
         Error::UnsupportedGitPath {
             origin: self.source,
             path: escape_bytes(&self.bytes),

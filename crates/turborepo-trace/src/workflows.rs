@@ -79,7 +79,7 @@ type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
 
 /// What workflow changes add to an `affected` query.
 #[derive(Debug, Default)]
-pub struct Effects {
+pub(crate) struct Effects {
     /// Modified workflow and action files handled here: not file changes for
     /// the engine.
     pub drop: BTreeSet<String>,
@@ -536,7 +536,7 @@ impl<'g> Runs<'g> {
 
 /// Computes the workflow effects of `changes` (see the module docs). `git`
 /// supplies the base revision's files.
-pub fn effects(
+pub(crate) fn effects(
     g: &Graph,
     engine: &Engine<'_, View<'_>>,
     root: &Path,
@@ -899,7 +899,7 @@ pub(crate) fn go_mod_dirs(root: &Path) -> impl Fn(&str) -> bool + '_ {
 /// changed. A launch that can't be mapped to files adds nothing here: its task
 /// runs whole on every change (`uncoveredTasks`). `skip` names the changes
 /// that are handled elsewhere.
-pub fn script_effects(
+pub(crate) fn script_effects(
     g: &Graph,
     root: &Path,
     changes: &[Change],
@@ -983,7 +983,7 @@ pub fn script_effects(
 impl Effects {
     /// Adds the verdicts to `report`: among `entries`, the changed jobs, the
     /// tests they run and the readers of dropped files are affected.
-    pub fn apply(&self, g: &Graph, entries: &NodeSet, report: &mut AffectedReport) {
+    pub(crate) fn apply(&self, g: &Graph, entries: &NodeSet, report: &mut AffectedReport) {
         if self.jobs.is_empty() && self.tests.is_empty() && self.readers.is_empty() {
             return;
         }

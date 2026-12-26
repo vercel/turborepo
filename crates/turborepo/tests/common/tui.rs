@@ -26,7 +26,7 @@ use nix::{
 };
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
 
-pub struct Options {
+pub(crate) struct Options {
     pub cols: u16,
     pub rows: u16,
     pub env: BTreeMap<String, String>,
@@ -47,27 +47,27 @@ impl Default for Options {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Color {
+pub(crate) struct Color {
     pub r: u8,
     pub g: u8,
     pub b: u8,
 }
 
-pub struct Cell {
+pub(crate) struct Cell {
     pub x: u16,
     pub y: u16,
     pub text: String,
     pub foreground: Color,
 }
 
-pub struct Frame {
+pub(crate) struct Frame {
     pub cols: u16,
     pub rows: u16,
     pub cells: Vec<Cell>,
 }
 
 impl Frame {
-    pub fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         let mut lines = vec![String::new(); self.rows as usize];
         for cell in &self.cells {
             lines[cell.y as usize].push_str(&cell.text);
@@ -120,7 +120,7 @@ impl Frame {
     }
 }
 
-pub struct Shot {
+pub(crate) struct Shot {
     pub frame: Frame,
 }
 
@@ -133,7 +133,7 @@ impl OnPtyWrite for Replies {
     }
 }
 
-pub struct Session {
+pub(crate) struct Session {
     terminal: Terminal<'static>,
     render: RenderState<'static>,
     master: Box<dyn MasterPty + Send>,
@@ -147,7 +147,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(command: &[String], cwd: Option<&Path>, options: &Options) -> Result<Self> {
+    pub(crate) fn start(command: &[String], cwd: Option<&Path>, options: &Options) -> Result<Self> {
         let program = command.first().context("empty PTY command")?;
         let mut terminal = Terminal::new(options.cols, options.rows)?;
         let render = RenderState::new()?;
@@ -247,14 +247,14 @@ impl Session {
         Ok(())
     }
 
-    pub fn capture(&mut self) -> Result<Shot> {
+    pub(crate) fn capture(&mut self) -> Result<Shot> {
         self.drain()?;
         Ok(Shot {
             frame: Frame::read(&self.terminal, &mut self.render)?,
         })
     }
 
-    pub fn send(&mut self, mut bytes: &[u8]) -> Result<()> {
+    pub(crate) fn send(&mut self, mut bytes: &[u8]) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !bytes.is_empty() {
             match self.writer.write(bytes) {
@@ -270,12 +270,18 @@ impl Session {
         Ok(())
     }
 
-    pub fn logs(&mut self) -> Result<Vec<u8>> {
+    pub(crate) fn logs(&mut self) -> Result<Vec<u8>> {
         self.drain()?;
         Ok(self.transcript.clone())
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16, pixel_w: u16, pixel_h: u16) -> Result<()> {
+    pub(crate) fn resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        pixel_w: u16,
+        pixel_h: u16,
+    ) -> Result<()> {
         self.drain()?;
         self.terminal
             .resize(cols, rows, pixel_w.into(), pixel_h.into())?;
@@ -288,7 +294,7 @@ impl Session {
         self.answer_queries()
     }
 
-    pub fn wait_for_exit(&mut self, timeout: Duration) -> Result<Option<ExitStatus>> {
+    pub(crate) fn wait_for_exit(&mut self, timeout: Duration) -> Result<Option<ExitStatus>> {
         let deadline = Instant::now() + timeout;
         loop {
             self.drain()?;

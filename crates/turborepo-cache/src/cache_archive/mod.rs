@@ -8,10 +8,10 @@ mod zstd_sink;
 
 use std::backtrace::Backtrace;
 
-pub use create::CacheWriter;
-pub use restore::CacheReader;
+pub(crate) use create::CacheWriter;
+pub(crate) use restore::CacheReader;
 pub(crate) use restore_directory::validate_restore_path;
-pub use restore_manifest::RestoreManifest;
+pub(crate) use restore_manifest::RestoreManifest;
 use thiserror::Error;
 
 /// Everything that can go wrong while reading or writing a cache archive: the

@@ -427,7 +427,7 @@ mod test {
     }
 
     impl LoadDirTest {
-        pub const fn new(pkg_dir: &'static str) -> Self {
+        pub(crate) const fn new(pkg_dir: &'static str) -> Self {
             Self {
                 pkg_dir,
                 has_v1: false,
@@ -438,32 +438,32 @@ mod test {
             }
         }
 
-        pub const fn has_v1(mut self) -> Self {
+        pub(crate) const fn has_v1(mut self) -> Self {
             self.has_v1 = true;
             self
         }
 
-        pub const fn has_alt_v1(mut self) -> Self {
+        pub(crate) const fn has_alt_v1(mut self) -> Self {
             self.has_alt_v1 = true;
             self
         }
 
-        pub const fn has_versionless(mut self) -> Self {
+        pub(crate) const fn has_versionless(mut self) -> Self {
             self.has_versionless = true;
             self
         }
 
-        pub const fn expects_config(mut self) -> Self {
+        pub(crate) const fn expects_config(mut self) -> Self {
             self.expected_found = true;
             self
         }
 
-        pub const fn with_filename(mut self, filename: &'static str) -> Self {
+        pub(crate) const fn with_filename(mut self, filename: &'static str) -> Self {
             self.expected_filename = Some(filename);
             self
         }
 
-        pub fn expected_path(&self) -> Option<AnchoredSystemPathBuf> {
+        pub(crate) fn expected_path(&self) -> Option<AnchoredSystemPathBuf> {
             let filename = self.expected_filename?;
             Some(
                 AnchoredSystemPath::new(self.pkg_dir)

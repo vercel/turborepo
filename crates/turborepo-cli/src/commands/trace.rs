@@ -24,14 +24,15 @@ use crate::{
 };
 
 /// The environment variable that enables `turbo trace`.
-pub const GATE_ENV_VAR: &str = "TURBO_EXPERIMENTAL_TRACE";
+pub(crate) const GATE_ENV_VAR: &str = "TURBO_EXPERIMENTAL_TRACE";
 
 /// What the command prints, to stderr, when the gate is off.
-pub const GATE_MESSAGE: &str = "`turbo trace` is experimental: set TURBO_EXPERIMENTAL_TRACE=1";
+pub(crate) const GATE_MESSAGE: &str =
+    "`turbo trace` is experimental: set TURBO_EXPERIMENTAL_TRACE=1";
 
 /// Whether `turbo trace` is enabled: `TURBO_EXPERIMENTAL_TRACE` is `1` or
 /// `true` (any case). Every other value, the empty one included, is off.
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     env::var(GATE_ENV_VAR).is_ok_and(|value| gate_value_enables(&value))
 }
 
@@ -41,7 +42,7 @@ fn gate_value_enables(value: &str) -> bool {
 
 /// The gate check `cli::run` performs first: `Some(exit code)` when the gate
 /// is off and the command must stop.
-pub fn refuse_unless_enabled() -> Option<i32> {
+pub(crate) fn refuse_unless_enabled() -> Option<i32> {
     if enabled() {
         None
     } else {

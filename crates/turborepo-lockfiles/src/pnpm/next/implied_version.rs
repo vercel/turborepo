@@ -15,7 +15,7 @@ pub(super) struct Implied<'a> {
 }
 
 impl<'a> Implied<'a> {
-    pub fn of(
+    pub(crate) fn of(
         catalogs: Option<&'a BTreeMap<String, BTreeMap<String, CatalogEntry>>>,
         packages: &[Package<'a>],
         projects: &[Project<'a>],
@@ -27,7 +27,7 @@ impl<'a> Implied<'a> {
         }
     }
 
-    pub fn version(&self, id: &str, alias: &str, specifier: &str) -> Option<String> {
+    pub(crate) fn version(&self, id: &str, alias: &str, specifier: &str) -> Option<String> {
         implied_version(
             alias,
             specifier,

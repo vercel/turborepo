@@ -12,13 +12,13 @@ pub enum Error {
     Serde(#[from] serde_json::Error),
 }
 
-pub struct PreferenceLoader {
+pub(crate) struct PreferenceLoader {
     file_path: AbsoluteSystemPathBuf,
     config: Preferences,
 }
 
 impl PreferenceLoader {
-    pub fn new(repo_root: &AbsoluteSystemPathBuf) -> Self {
+    pub(crate) fn new(repo_root: &AbsoluteSystemPathBuf) -> Self {
         let file_path = repo_root.join_components(TUI_PREFERENCES_PATH_COMPONENTS);
         let contents = file_path
             .read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)
@@ -36,24 +36,24 @@ impl PreferenceLoader {
         Self { file_path, config }
     }
 
-    pub fn is_task_list_visible(&self) -> bool {
+    pub(crate) fn is_task_list_visible(&self) -> bool {
         self.config.is_task_list_visible.unwrap_or(true)
     }
 
-    pub fn set_is_task_list_visible(&mut self, value: Option<bool>) {
+    pub(crate) fn set_is_task_list_visible(&mut self, value: Option<bool>) {
         self.config.is_task_list_visible = value;
     }
 
-    pub fn active_task(&self) -> Option<&str> {
+    pub(crate) fn active_task(&self) -> Option<&str> {
         let active_task = self.config.active_task.as_deref()?;
         Some(active_task)
     }
 
-    pub fn set_active_task(&mut self, value: Option<String>) {
+    pub(crate) fn set_active_task(&mut self, value: Option<String>) {
         self.config.active_task = value;
     }
 
-    pub fn flush_to_disk(&self) -> Result<(), Error> {
+    pub(crate) fn flush_to_disk(&self) -> Result<(), Error> {
         self.file_path.ensure_dir().map_err(|source| {
             crate::preferences::Error::Io(turbopath::IoError::new("flush_to_disk", source))
         })?;
@@ -68,7 +68,7 @@ impl PreferenceLoader {
 }
 
 #[derive(Serialize, Deserialize, Debug)]
-pub struct Preferences {
+pub(crate) struct Preferences {
     pub is_task_list_visible: Option<bool>,
     pub active_task: Option<String>,
 }

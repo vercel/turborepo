@@ -42,7 +42,7 @@ pub enum Error {
 }
 
 #[derive(Clone)]
-pub struct FSCache {
+pub(crate) struct FSCache {
     cache_directory: Arc<AbsoluteSystemPathBuf>,
     run_events: Option<RunEventSender>,
 }
@@ -98,7 +98,7 @@ impl FSCache {
     }
 
     #[tracing::instrument(skip_all)]
-    pub fn new(
+    pub(crate) fn new(
         cache_dir: &Utf8Path,
         repo_root: &AbsoluteSystemPath,
         run_events: Option<RunEventSender>,
@@ -140,7 +140,7 @@ impl FSCache {
 
     #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub fn fetch(
+    pub(crate) fn fetch(
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
@@ -350,7 +350,7 @@ impl FSCache {
 
     #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub fn put(
+    pub(crate) fn put(
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
@@ -452,7 +452,7 @@ impl FSCache {
     }
 
     #[cfg(test)]
-    pub fn evict(&self, max_age: Option<Duration>, max_size: Option<u64>) -> (u64, u64) {
+    pub(crate) fn evict(&self, max_age: Option<Duration>, max_size: Option<u64>) -> (u64, u64) {
         evict_cache_dir(self.cache_directory.as_ref(), max_age, max_size)
     }
 }

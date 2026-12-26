@@ -29,11 +29,11 @@ use turbopath::{MAX_METADATA_FILE_BYTES, read_regular_file_bounded};
 use super::{Finding, INVALID_SUPPRESSION, UNUSED_SUPPRESSION, rule_names};
 
 /// The marker that starts a suppression inside a comment.
-pub const MARKER: &str = "turbo-trace-ignore";
+pub(crate) const MARKER: &str = "turbo-trace-ignore";
 
 /// A suppression comment as written.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Comment<'a> {
+pub(crate) struct Comment<'a> {
     /// The rules it names.
     pub rules: Vec<&'a str>,
     /// Why.
@@ -42,7 +42,7 @@ pub struct Comment<'a> {
 
 /// Parses one source line. `None`: the line has no suppression comment.
 /// `Some(Err(why))`: it has one that is malformed.
-pub fn parse_line(line: &str) -> Option<Result<Comment<'_>, &'static str>> {
+pub(crate) fn parse_line(line: &str) -> Option<Result<Comment<'_>, &'static str>> {
     let at = line.find(MARKER)?;
     // The marker must open a comment.
     let before = line[..at].trim_end();
@@ -87,7 +87,7 @@ pub fn parse_line(line: &str) -> Option<Result<Comment<'_>, &'static str>> {
 }
 
 /// The result of [`apply`].
-pub struct Applied {
+pub(crate) struct Applied {
     /// Per finding, in the order given: the reason of the comment that
     /// suppresses it.
     pub reasons: Vec<Option<String>>,
@@ -161,7 +161,11 @@ fn comments(
 /// Applies the suppression comments of the files that have findings. `findings`
 /// must be grouped by file. `enabled(rule)`: whether the rule ran; `None` for
 /// an unknown name.
-pub fn apply(root: &Path, findings: &[Finding], enabled: &dyn Fn(&str) -> Option<bool>) -> Applied {
+pub(crate) fn apply(
+    root: &Path,
+    findings: &[Finding],
+    enabled: &dyn Fn(&str) -> Option<bool>,
+) -> Applied {
     let mut out = Applied {
         reasons: vec![None; findings.len()],
         meta: Vec::new(),

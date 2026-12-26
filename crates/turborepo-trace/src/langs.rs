@@ -38,11 +38,11 @@ pub struct LangArgs {
 }
 
 /// Constructs one language from the options.
-pub type LangCtor = fn(&LangArgs) -> Arc<dyn Language>;
+pub(crate) type LangCtor = fn(&LangArgs) -> Arc<dyn Language>;
 
 /// Every compiled-in language, in priority order (earlier wins extension
 /// conflicts). Python and shell scripts are not compiled in yet.
-pub const LANGUAGES: &[LangCtor] = &[
+pub(crate) const LANGUAGES: &[LangCtor] = &[
     js,
     wgsl,
     #[cfg(feature = "go")]
@@ -118,6 +118,6 @@ impl LangArgs {
 }
 
 /// Instantiates all compiled-in languages with `args`.
-pub fn all(args: &LangArgs) -> Vec<Arc<dyn Language>> {
+pub(crate) fn all(args: &LangArgs) -> Vec<Arc<dyn Language>> {
     LANGUAGES.iter().map(|ctor| ctor(args)).collect()
 }

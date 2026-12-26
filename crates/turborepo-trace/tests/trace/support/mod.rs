@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 /// Cargo builds this executable alongside each selected integration test.
-pub fn harness() -> PathBuf {
+pub(crate) fn harness() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_trace_test_harness"))
 }
 
@@ -16,7 +16,7 @@ pub fn harness() -> PathBuf {
 /// `~/.cache/turborepo-trace-tests` (not `/var/tmp`: reads below a temporary
 /// directory are a case of their own).
 #[allow(dead_code)]
-pub fn outside_tmp() -> PathBuf {
+pub(crate) fn outside_tmp() -> PathBuf {
     let in_a_package =
         |d: &std::path::Path| d.ancestors().any(|a| a.join("package.json").is_file());
     let target = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));

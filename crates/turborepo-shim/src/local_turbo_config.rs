@@ -12,7 +12,7 @@ const TURBO_DOWNLOAD_LOCAL_ENABLED: &str = "TURBO_DOWNLOAD_LOCAL_ENABLED";
 /// Struct containing information about the desired local turbo version
 /// according to lockfiles, package.jsons, and if all else fails turbo.json
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalTurboConfig {
+pub(crate) struct LocalTurboConfig {
     turbo_version: String,
 }
 
@@ -26,7 +26,7 @@ fn is_env_var_truthy(env_var: &str) -> Option<bool> {
 }
 
 impl LocalTurboConfig {
-    pub fn infer(repo_state: &RepoState) -> Option<Self> {
+    pub(crate) fn infer(repo_state: &RepoState) -> Option<Self> {
         Self::infer_internal(repo_state, is_env_var_truthy(TURBO_DOWNLOAD_LOCAL_ENABLED))
     }
 
@@ -42,7 +42,7 @@ impl LocalTurboConfig {
         Some(Self { turbo_version })
     }
 
-    pub fn turbo_version(&self) -> &str {
+    pub(crate) fn turbo_version(&self) -> &str {
         &self.turbo_version
     }
 

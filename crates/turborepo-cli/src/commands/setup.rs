@@ -241,7 +241,7 @@ impl SetupRequest {
 
 /// The CLI entry point: setup, then standard telemetry about its outcome. Only
 /// after the outcome is final, so telemetry cannot affect it.
-pub fn run_with_telemetry(
+pub(crate) fn run_with_telemetry(
     args: &Args,
     setup_args: &SetupArgs,
     color_config: ColorConfig,
@@ -270,7 +270,7 @@ pub fn run_with_telemetry(
 
 /// Production setup without telemetry, so tests never initialize it.
 #[cfg(test)]
-pub fn run(args: &Args, setup_args: &SetupArgs, git: Arc<dyn Git>) -> Result<i32, Error> {
+pub(crate) fn run(args: &Args, setup_args: &SetupArgs, git: Arc<dyn Git>) -> Result<i32, Error> {
     let (console, _) = output::Console::capture(output::Mode::Plain);
     run_observed(
         args,

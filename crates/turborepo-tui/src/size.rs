@@ -3,14 +3,14 @@ use super::{PANE_LEFT_PADDING_WITH_SIDEBAR, table::width_hint};
 const PANE_SIZE_RATIO: f32 = 3.0 / 4.0;
 
 #[derive(Debug, Clone, Copy)]
-pub struct SizeInfo {
+pub(crate) struct SizeInfo {
     task_width_hint: u16,
     rows: u16,
     cols: u16,
 }
 
 impl SizeInfo {
-    pub fn new<'a>(rows: u16, cols: u16, tasks: impl Iterator<Item = &'a str>) -> Self {
+    pub(crate) fn new<'a>(rows: u16, cols: u16, tasks: impl Iterator<Item = &'a str>) -> Self {
         let task_width_hint = width_hint(tasks);
         Self {
             rows,
@@ -19,12 +19,12 @@ impl SizeInfo {
         }
     }
 
-    pub fn resize(&mut self, rows: u16, cols: u16) {
+    pub(crate) fn resize(&mut self, rows: u16, cols: u16) {
         self.rows = rows;
         self.cols = cols;
     }
 
-    pub fn pane_rows(&self) -> u16 {
+    pub(crate) fn pane_rows(&self) -> u16 {
         self.rows
             // Account for header and footer in layout
             .saturating_sub(2)
@@ -33,17 +33,17 @@ impl SizeInfo {
             .max(1)
     }
 
-    pub fn task_list_width(&self) -> u16 {
+    pub(crate) fn task_list_width(&self) -> u16 {
         self.cols.saturating_sub(self.rendered_pane_cols())
     }
 
     /// Number of task rows visible in the task list, accounting for the
     /// header row and the two key-bind footer rows rendered by the table.
-    pub fn task_list_visible_task_rows(&self) -> u16 {
+    pub(crate) fn task_list_visible_task_rows(&self) -> u16 {
         self.rows.saturating_sub(3)
     }
 
-    pub fn pane_cols_with_sidebar(&self, has_sidebar: bool) -> u16 {
+    pub(crate) fn pane_cols_with_sidebar(&self, has_sidebar: bool) -> u16 {
         if has_sidebar {
             // Want to maximize pane width
             let ratio_pane_width = (f32::from(self.cols) * PANE_SIZE_RATIO) as u16;
@@ -58,11 +58,11 @@ impl SizeInfo {
         }
     }
 
-    pub fn rendered_pane_cols(&self) -> u16 {
+    pub(crate) fn rendered_pane_cols(&self) -> u16 {
         self.rendered_pane_cols_with_sidebar(true)
     }
 
-    pub fn rendered_pane_cols_with_sidebar(&self, has_sidebar: bool) -> u16 {
+    pub(crate) fn rendered_pane_cols_with_sidebar(&self, has_sidebar: bool) -> u16 {
         self.pane_cols_with_sidebar(has_sidebar)
             .saturating_add(if has_sidebar {
                 PANE_LEFT_PADDING_WITH_SIDEBAR
@@ -71,7 +71,7 @@ impl SizeInfo {
             })
     }
 
-    pub fn pane_left_padding_with_sidebar(&self, has_sidebar: bool) -> u16 {
+    pub(crate) fn pane_left_padding_with_sidebar(&self, has_sidebar: bool) -> u16 {
         if has_sidebar {
             PANE_LEFT_PADDING_WITH_SIDEBAR
         } else {

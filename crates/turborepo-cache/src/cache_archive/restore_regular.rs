@@ -12,7 +12,7 @@ use super::Error;
 use crate::cache_archive::restore_directory::CachedDirTree;
 
 /// The outcome of restoring one regular file.
-pub enum RegularRestore {
+pub(crate) enum RegularRestore {
     /// The file on disk matched the manifest and was not rewritten.
     Skipped,
     /// The file was written to disk. Carries its metadata when the writer
@@ -20,7 +20,7 @@ pub enum RegularRestore {
     Written(Option<std::fs::Metadata>),
 }
 
-pub fn restore_regular(
+pub(crate) fn restore_regular(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &mut Entry<impl Read>,

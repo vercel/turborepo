@@ -4,7 +4,7 @@ use crate::parse::TraceEvent;
 
 /// Uniquely identifies a function by its name and source location.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct FunctionId {
+pub(crate) struct FunctionId {
     pub name: String,
     pub category: String,
     pub file: String,
@@ -12,7 +12,7 @@ pub struct FunctionId {
 }
 
 impl FunctionId {
-    pub fn location(&self) -> String {
+    pub(crate) fn location(&self) -> String {
         if self.file.is_empty() {
             self.category.clone()
         } else if self.line > 0 {
@@ -25,7 +25,7 @@ impl FunctionId {
 
 /// Aggregated timing data for a single function.
 #[derive(Debug, Clone)]
-pub struct FunctionStats {
+pub(crate) struct FunctionStats {
     pub id: FunctionId,
     /// Total wall time spent in this function (including children).
     pub total_time_us: f64,
@@ -47,7 +47,7 @@ struct ResolvedSpan {
 
 /// Full analysis result.
 #[derive(Debug)]
-pub struct ProfileAnalysis {
+pub(crate) struct ProfileAnalysis {
     pub total_duration_us: f64,
     pub span_count: u64,
     pub functions: Vec<FunctionStats>,
@@ -55,7 +55,7 @@ pub struct ProfileAnalysis {
     pub call_edges: HashMap<(FunctionId, FunctionId), u64>,
 }
 
-pub fn analyze(events: &[TraceEvent]) -> ProfileAnalysis {
+pub(crate) fn analyze(events: &[TraceEvent]) -> ProfileAnalysis {
     let spans = resolve_spans(events);
     let total_duration_us = compute_total_duration(&spans);
     let span_count = spans.len() as u64;

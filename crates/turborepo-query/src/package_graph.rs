@@ -6,14 +6,14 @@ use turborepo_repository::package_graph::{DependencyKind, PackageName};
 
 use crate::{Array, Error, PackagePredicate, QueryRun, package::Package};
 
-pub struct PackageGraph {
+pub(crate) struct PackageGraph {
     run: Arc<dyn QueryRun>,
     center: Option<PackageName>,
     filter: Option<PackagePredicate>,
 }
 
 impl PackageGraph {
-    pub fn new(
+    pub(crate) fn new(
         run: Arc<dyn QueryRun>,
         center: Option<String>,
         filter: Option<PackagePredicate>,

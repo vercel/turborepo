@@ -19,6 +19,7 @@ turborepo = ["path:crates/turborepo*"]
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assert)'] }
+unreachable_pub = "deny"
 
 [workspace.lints.clippy]
 expect_used = "deny"

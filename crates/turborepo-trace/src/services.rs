@@ -53,7 +53,7 @@ type View<'g> = turborepo_trace_graph::Patched<'g, Graph>;
 
 /// A test selected because its task starts a changed service.
 #[derive(Clone, Debug)]
-pub struct Hit {
+pub(crate) struct Hit {
     /// The chain from the changed node to the service's task, both inclusive.
     pub service: Vec<NodeId>,
     /// The task that starts the service and runs the test.
@@ -64,7 +64,7 @@ pub struct Hit {
 
 /// What changed services add to an `affected` query.
 #[derive(Debug, Default)]
-pub struct Effects {
+pub(crate) struct Effects {
     /// Tests of tasks that start a changed service.
     pub tests: BTreeMap<NodeId, Hit>,
     /// Readable notes for `--format json` and `--stats`.
@@ -73,7 +73,7 @@ pub struct Effects {
 
 /// Computes the tests selected through changed services (see the module docs).
 /// `opts` are the options of the main evaluation.
-pub fn effects(
+pub(crate) fn effects(
     g: &Graph,
     engine: &Engine<'_, View<'_>>,
     cs: &ChangeSet,
@@ -175,7 +175,7 @@ pub fn effects(
 impl Effects {
     /// Adds the verdicts to `report`: among `entries`, the tests of tasks that
     /// start a changed service are affected.
-    pub fn apply(&self, g: &Graph, entries: &NodeSet, report: &mut AffectedReport) {
+    pub(crate) fn apply(&self, g: &Graph, entries: &NodeSet, report: &mut AffectedReport) {
         if self.tests.is_empty() {
             return;
         }

@@ -1,11 +1,11 @@
 use console::{Term, measure_text_width};
 
 use crate::UpdateNotifierError;
-pub mod utils;
+pub(crate) mod utils;
 
 const DEFAULT_PADDING: usize = 8;
 
-pub fn message(text: &str) -> Result<(), UpdateNotifierError> {
+pub(crate) fn message(text: &str) -> Result<(), UpdateNotifierError> {
     let size = Term::stdout().size_checked();
     let lines: Vec<&str> = text.split('\n').map(|line| line.trim()).collect();
 

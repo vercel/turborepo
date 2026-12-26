@@ -234,7 +234,7 @@ enum WalkErrorKind {
 }
 
 impl WalkErrorKind {
-    pub fn path(&self) -> Option<&Path> {
+    pub(crate) fn path(&self) -> Option<&Path> {
         match self {
             WalkErrorKind::Io { path, .. } => path.as_ref().map(PathBuf::as_ref),
             WalkErrorKind::LinkCycle { leaf, .. } => Some(leaf.as_ref()),

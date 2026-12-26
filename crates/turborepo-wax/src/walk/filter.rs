@@ -118,8 +118,8 @@ where
     }
 }
 
-pub type Filtrate<T> = Product<FiltrateKind, T>;
-pub type Residue<T> = Product<ResidueKind, T>;
+pub(crate) type Filtrate<T> = Product<FiltrateKind, T>;
+pub(crate) type Residue<T> = Product<ResidueKind, T>;
 
 impl<T> Filtrate<T> {
     pub fn filter(self) -> Residue<T> {
@@ -661,7 +661,7 @@ where
 /// [`Iterator`]: std::iter::Iterator
 /// [`SeparatingFilter`]: crate::walk::filter::SeparatingFilter
 /// [`SeparatingFilterInput`]: crate::walk::filter::SeparatingFilterInput
-pub fn filtrate<I>(filter: &mut I) -> Option<<I::Feed as Feed>::Filtrate>
+pub(crate) fn filtrate<I>(filter: &mut I) -> Option<<I::Feed as Feed>::Filtrate>
 where
     I: SeparatingFilter,
 {

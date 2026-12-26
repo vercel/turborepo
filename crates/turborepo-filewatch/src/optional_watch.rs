@@ -64,7 +64,7 @@ mod test {
     /// allowing consumers to poll a future and get the value if it is
     /// available, but otherwise just continue on, rather than wait.
     #[tokio::test]
-    pub async fn now_or_never_works() {
+    pub(crate) async fn now_or_never_works() {
         let (tx, mut rx) = super::OptionalWatch::new();
 
         tx.send(Some(42)).unwrap();
@@ -73,7 +73,7 @@ mod test {
     }
 
     #[tokio::test]
-    pub async fn get_returns_error_when_sender_dropped() {
+    pub(crate) async fn get_returns_error_when_sender_dropped() {
         let (tx, mut rx) = super::OptionalWatch::<i32>::new();
 
         // Drop the sender without ever sending a value
@@ -85,7 +85,7 @@ mod test {
     }
 
     #[tokio::test]
-    pub async fn get_with_timeout_returns_elapsed_when_no_value() {
+    pub(crate) async fn get_with_timeout_returns_elapsed_when_no_value() {
         let (_tx, mut rx) = super::OptionalWatch::<i32>::new();
 
         // The sender is alive but never sends. A timeout should fire

@@ -39,7 +39,7 @@ use serde::{
 /// JSON with object keys in document order (condition order decides
 /// resolution).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Json {
+pub(crate) enum Json {
     /// `null`.
     Null,
     /// A boolean.
@@ -104,7 +104,7 @@ impl<'de> Deserialize<'de> for Json {
 
 impl Json {
     /// Parses a document; `None` unless it is a JSON object.
-    pub fn parse_object(text: &str) -> Option<Json> {
+    pub(crate) fn parse_object(text: &str) -> Option<Json> {
         match serde_json::from_str::<Json>(text).ok()? {
             j @ Json::Obj(_) => Some(j),
             _ => None,
@@ -112,7 +112,7 @@ impl Json {
     }
 
     /// The value of `key` (the last one, as `JSON.parse` keeps it).
-    pub fn get(&self, key: &str) -> Option<&Json> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
         match self {
             Json::Obj(m) => m.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
@@ -120,7 +120,7 @@ impl Json {
     }
 
     /// The string, if it is one.
-    pub fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Json::Str(s) => Some(s),
             _ => None,
@@ -129,7 +129,7 @@ impl Json {
 }
 
 /// The fields this module compares entry by entry.
-pub const FIELDS: &[&str] = &[
+pub(crate) const FIELDS: &[&str] = &[
     "exports",
     "imports",
     "main",
@@ -142,11 +142,11 @@ pub const FIELDS: &[&str] = &[
 
 /// A shape the model does not understand, with the reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Shape(pub String);
+pub(crate) struct Shape(pub String);
 
 /// Whether the answer to one request differs between two manifests.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Outcome {
+pub(crate) struct Outcome {
     /// What a runtime resolver gets differs.
     pub runtime: bool,
     /// What type resolution gets differs.
@@ -155,7 +155,7 @@ pub struct Outcome {
 
 impl Outcome {
     /// Whether anything differs.
-    pub fn any(self) -> bool {
+    pub(crate) fn any(self) -> bool {
         self.runtime || self.types
     }
 }
@@ -410,7 +410,7 @@ fn both<'a, T>(
 
 /// Whether the manifests `old` and `new` answer `request` differently.
 /// `request` is `.`, a subpath `./x`, or an `imports` specifier `#x`.
-pub fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome, Shape> {
+pub(crate) fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome, Shape> {
     let mut out = Outcome::default();
     let mut budget = SubstitutionBudget::new();
     if request.starts_with('#') {
@@ -468,7 +468,7 @@ pub fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome,
 /// the runtime entry fields. Type-only fields and `types` conditions do not
 /// count. Shapes outside the model are reported as [`Shape`], so callers keep
 /// the whole-file treatment.
-pub fn runtime_changed(old: &Json, new: &Json) -> Result<bool, Shape> {
+pub(crate) fn runtime_changed(old: &Json, new: &Json) -> Result<bool, Shape> {
     match (old.get("exports"), new.get("exports")) {
         (None, None) => {}
         (Some(a), Some(b)) => {
@@ -517,7 +517,7 @@ pub fn runtime_changed(old: &Json, new: &Json) -> Result<bool, Shape> {
 
 /// Whether any of [`FIELDS`] differs between the two manifests, as written (key
 /// order included).
-pub fn fields_differ(old: &Json, new: &Json) -> Vec<&'static str> {
+pub(crate) fn fields_differ(old: &Json, new: &Json) -> Vec<&'static str> {
     FIELDS
         .iter()
         .copied()

@@ -6,7 +6,7 @@ use super::{BTreeSet, Map, PackageIndex, types::split_ident};
 /// Represents a platform constraint that can be either inclusive or exclusive.
 /// This matches Bun's Negatable type for os/cpu/libc fields.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub enum Negatable {
+pub(crate) enum Negatable {
     /// No constraint - package works on all platforms
     #[default]
     None,
@@ -97,7 +97,7 @@ impl<'de> Deserialize<'de> for Negatable {
 
 impl Negatable {
     /// Returns true if this is an empty/none constraint
-    pub fn is_none(&self) -> bool {
+    pub(crate) fn is_none(&self) -> bool {
         matches!(self, Negatable::None)
     }
 }
@@ -285,7 +285,7 @@ impl PackageEntry {
 }
 
 impl PackageInfo {
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.dependencies.is_empty()
             && self.dev_dependencies.is_empty()
             && self.optional_dependencies.is_empty()
@@ -294,7 +294,7 @@ impl PackageInfo {
             && self.other.is_empty()
     }
 
-    pub fn all_dependencies(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub(crate) fn all_dependencies(&self) -> impl Iterator<Item = (&str, &str)> {
         [
             self.dependencies.iter(),
             self.dev_dependencies.iter(),

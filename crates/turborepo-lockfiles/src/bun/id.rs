@@ -1,10 +1,10 @@
 /// An iterator that returns increasingly less specific keys
-pub struct PossibleKeyIter<'a> {
+pub(crate) struct PossibleKeyIter<'a> {
     key: Option<&'a str>,
 }
 
 impl<'a> PossibleKeyIter<'a> {
-    pub fn new(key: &'a str) -> Self {
+    pub(crate) fn new(key: &'a str) -> Self {
         Self { key: Some(key) }
     }
 }

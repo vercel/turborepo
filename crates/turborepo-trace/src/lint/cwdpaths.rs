@@ -27,7 +27,7 @@ use super::{Ctx, Finding};
 const RULE: &str = "cwd-path-explained";
 
 /// The findings of `cwd-path-explained`.
-pub fn explained(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+pub(crate) fn explained(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     Ok(ctx
         .graph
         .cwd_dropped()

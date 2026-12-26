@@ -8,7 +8,7 @@ use turborepo_repository::package_graph::{PackageGraph, PackageName};
 use crate::types::{GraphEdge, PackageGraphData, PackageNode};
 
 /// Identifier used for the root package in the graph
-pub const ROOT_PACKAGE_ID: &str = "__ROOT__";
+pub(crate) const ROOT_PACKAGE_ID: &str = "__ROOT__";
 
 /// Converts a PackageGraph to our serializable PackageGraphData format.
 pub fn package_graph_to_data(pkg_graph: &PackageGraph) -> PackageGraphData {

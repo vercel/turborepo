@@ -245,7 +245,7 @@ mod tests {
     }
 
     impl DummyClient {
-        pub fn events(&self) -> Vec<Vec<AnalyticsEvent>> {
+        pub(crate) fn events(&self) -> Vec<Vec<AnalyticsEvent>> {
             self.events.lock().unwrap().borrow().clone()
         }
     }

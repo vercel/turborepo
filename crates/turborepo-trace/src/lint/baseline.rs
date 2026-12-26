@@ -28,14 +28,14 @@ use serde::{Deserialize, Serialize};
 use super::Finding;
 
 /// The file name looked up in the repository root.
-pub const DEFAULT_FILE: &str = "lint-baseline.json";
+pub(crate) const DEFAULT_FILE: &str = "lint-baseline.json";
 
 /// The format version this binary reads and writes.
 const VERSION: u32 = 1;
 
 /// What identifies a finding in the baseline.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Key {
+pub(crate) struct Key {
     /// Repo-relative file. First: entries sort by file.
     pub file: String,
     /// Rule name.
@@ -46,7 +46,7 @@ pub struct Key {
 
 impl Key {
     /// The key of a finding.
-    pub fn of(f: &Finding) -> Key {
+    pub(crate) fn of(f: &Finding) -> Key {
         Key {
             file: f.file.clone(),
             rule: f.rule.to_owned(),
@@ -58,7 +58,7 @@ impl Key {
 /// One line of the baseline file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Entry {
+pub(crate) struct Entry {
     /// Rule name.
     pub rule: String,
     /// Repo-relative file.
@@ -95,14 +95,14 @@ struct RawFile {
 /// A baseline: entries sorted by file, rule and key, each (file, rule, key)
 /// once.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Baseline {
+pub(crate) struct Baseline {
     /// The entries.
     pub entries: Vec<Entry>,
 }
 
 /// The result of [`Baseline::matches`].
 #[derive(Debug, PartialEq, Eq)]
-pub struct Matched {
+pub(crate) struct Matched {
     /// Per finding, in the order given: whether an entry accepts it.
     pub baselined: Vec<bool>,
     /// Entries in scope without a finding; `count` is the number missing.
@@ -126,7 +126,7 @@ impl Baseline {
     }
 
     /// The baseline that accepts exactly these findings.
-    pub fn from_keys(keys: impl IntoIterator<Item = Key>) -> Baseline {
+    pub(crate) fn from_keys(keys: impl IntoIterator<Item = Key>) -> Baseline {
         let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
         for k in keys {
             *counts.entry(k).or_default() += 1;
@@ -136,7 +136,7 @@ impl Baseline {
 
     /// Parses a baseline file. Entries with the same rule, file and key (a
     /// merge of two branches) add up.
-    pub fn parse(text: &str) -> Result<Baseline> {
+    pub(crate) fn parse(text: &str) -> Result<Baseline> {
         let raw: RawFile = serde_json::from_str(text)?;
         if raw.version != VERSION {
             bail!(
@@ -152,7 +152,7 @@ impl Baseline {
     }
 
     /// Reads `path`. A missing file is an empty baseline.
-    pub fn load(path: &Path) -> Result<Baseline> {
+    pub(crate) fn load(path: &Path) -> Result<Baseline> {
         match std::fs::read_to_string(path) {
             Ok(t) => Baseline::parse(&t).with_context(|| format!("baseline {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Baseline::default()),
@@ -161,7 +161,7 @@ impl Baseline {
     }
 
     /// The file's text: pretty-printed, one entry per line.
-    pub fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         let s = |v: &str| serde_json::Value::String(v.to_owned()).to_string();
         let mut out = format!("{{\n  \"version\": {VERSION},\n  \"entries\": [");
         for (i, e) in self.entries.iter().enumerate() {
@@ -183,7 +183,7 @@ impl Baseline {
     }
 
     /// Writes the file, creating its directory if needed.
-    pub fn write(&self, path: &Path) -> Result<()> {
+    pub(crate) fn write(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("cannot create {}", dir.display()))?;
@@ -193,13 +193,13 @@ impl Baseline {
     }
 
     /// Number of findings the baseline accepts.
-    pub fn total(&self) -> usize {
+    pub(crate) fn total(&self) -> usize {
         self.entries.iter().map(|e| e.count).sum()
     }
 
     /// Matches `findings` against the entries. Entries for which `in_scope` is
     /// false (a rule that did not run, an excluded file) are never stale.
-    pub fn matches(&self, findings: &[Key], in_scope: &dyn Fn(&Entry) -> bool) -> Matched {
+    pub(crate) fn matches(&self, findings: &[Key], in_scope: &dyn Fn(&Entry) -> bool) -> Matched {
         let mut left: BTreeMap<Key, usize> =
             self.entries.iter().map(|e| (e.id(), e.count)).collect();
         let baselined = findings

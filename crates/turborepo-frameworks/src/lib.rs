@@ -87,7 +87,11 @@ fn get_frameworks() -> Result<&'static [Framework], &'static serde_json::Error> 
 }
 
 impl Matcher {
-    pub fn test(&self, declarations: PackageExternalDeclarations<'_>, is_monorepo: bool) -> bool {
+    pub(crate) fn test(
+        &self,
+        declarations: PackageExternalDeclarations<'_>,
+        is_monorepo: bool,
+    ) -> bool {
         let has_dep = |dep: &str| -> bool {
             declarations.iter().any(|declaration| {
                 let kind_matches = if is_monorepo {

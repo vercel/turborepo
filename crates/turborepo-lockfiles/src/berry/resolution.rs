@@ -40,7 +40,7 @@ struct Specifier {
 #[grammar = "src/berry/resolution.pest"]
 struct ResolutionParser;
 
-pub fn parse_resolution(resolution: &str) -> Result<Resolution, Error> {
+pub(crate) fn parse_resolution(resolution: &str) -> Result<Resolution, Error> {
     let resolution = ResolutionParser::parse(Rule::resolution, resolution)
         .map_err(Box::new)?
         .next()
@@ -211,7 +211,7 @@ impl Resolution {
 }
 
 impl Specifier {
-    pub fn new(full_name: &str, description: Option<&str>) -> Result<Specifier, Error> {
+    pub(crate) fn new(full_name: &str, description: Option<&str>) -> Result<Specifier, Error> {
         let ident = Ident::try_from(full_name)?.to_owned();
 
         Ok(Specifier {
@@ -221,7 +221,7 @@ impl Specifier {
         })
     }
 
-    pub fn ident(&self) -> &Ident<'static> {
+    pub(crate) fn ident(&self) -> &Ident<'static> {
         &self.ident
     }
 }
