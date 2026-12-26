@@ -3017,10 +3017,7 @@ fn test_inferred_workspace_test_falls_back_for_fixture_junctions() {
     assert_eq!(workspace_test_command(dir), "<OPT OUT>");
     create_directory_link(&actual, &app.join("fixtures").join("alias"));
     for _ in 0..2 {
-        assert_eq!(
-            workspace_test_command(dir),
-            "cargo test --workspace --locked"
-        );
+        assert_eq!(workspace_test_command(dir), "<AGGREGATE>");
     }
 }
 
