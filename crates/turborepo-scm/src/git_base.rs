@@ -760,4 +760,31 @@ mod tests {
             .unwrap();
         assert!(status.success(), "child test failed: {status:?}");
     }
+
+    #[test]
+    fn nested_graph_root_with_pathspec_magic_is_literal() {
+        let (_tmp, root) = crate::test_utils::tmp_dir();
+        let nested = root.join_components(&[":(app)", "src"]);
+        nested.create_dir_all().unwrap();
+        let file = nested.join_component("lib.rs");
+        file.create_with_contents("base\n").unwrap();
+        crate::test_utils::init_repo(&root);
+        crate::test_utils::commit_all(&root);
+        let graph_root = root.join_component(":(app)");
+        file.create_with_contents("changed\n").unwrap();
+
+        let base = GitBase::new(graph_root.as_std_path(), "HEAD", false).unwrap();
+        let tracked = base.tracked_changes().unwrap();
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].path.to_unix().as_str(), "src/lib.rs");
+        assert_eq!(base.show("src/lib.rs").as_deref(), Some("base\n"));
+
+        let scm = crate::SCM::new(&graph_root);
+        let changed = scm
+            .changed_files_with_status(&graph_root, Some("HEAD"), None, true, false, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].path.to_unix().as_str(), "src/lib.rs");
+    }
 }
