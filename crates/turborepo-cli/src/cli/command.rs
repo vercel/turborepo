@@ -32,7 +32,8 @@ pub(crate) async fn dispatch<C: CliCommand>(
     root_telemetry: &GenericEventBuilder,
     build_context: impl FnOnce() -> Result<C::Context, Error>,
 ) -> Result<i32, Error> {
-    let event = CommandEventBuilder::new(C::NAME).with_parent(root_telemetry);
+    let event =
+        CommandEventBuilder::new(C::NAME, root_telemetry.telemetry()).with_parent(root_telemetry);
     event.track_call();
     let context = build_context()?;
     command.run(context, event).await
@@ -80,28 +81,28 @@ mod tests {
 
     #[test]
     fn dispatch_returns_the_commands_exit_code() {
-        let root = GenericEventBuilder::new();
+        let root = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
         let result = futures::executor::block_on(dispatch(Exit(7), &root, || Ok(())));
         assert!(matches!(result, Ok(7)));
     }
 
     #[test]
     fn dispatch_passes_the_built_context_to_the_command() {
-        let root = GenericEventBuilder::new();
+        let root = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
         let result = futures::executor::block_on(dispatch(NeedsContext, &root, || Ok(9)));
         assert!(matches!(result, Ok(9)));
     }
 
     #[test]
     fn dispatch_propagates_a_command_error() {
-        let root = GenericEventBuilder::new();
+        let root = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
         let result = futures::executor::block_on(dispatch(Failing, &root, || Ok(())));
         assert!(matches!(result, Err(Error::NoCommand)));
     }
 
     #[test]
     fn dispatch_propagates_a_context_error_without_running_the_command() {
-        let root = GenericEventBuilder::new();
+        let root = GenericEventBuilder::new(turborepo_telemetry::Telemetry::default());
         let result =
             futures::executor::block_on(dispatch(NeedsContext, &root, || Err(Error::NoCommand)));
         assert!(matches!(result, Err(Error::NoCommand)));

@@ -547,7 +547,7 @@ impl RunBuilder {
     }
 
     fn run_telemetry(&self, telemetry: &CommandEventBuilder) -> GenericEventBuilder {
-        let run_telemetry = GenericEventBuilder::new().with_parent(telemetry);
+        let run_telemetry = GenericEventBuilder::new(telemetry.telemetry()).with_parent(telemetry);
         // Pulled from initAnalyticsClient in run.go
         let is_linked = turborepo_api_client::is_linked(&self.api_auth);
         run_telemetry.track_is_linked(is_linked);
@@ -739,7 +739,8 @@ impl RunBuilder {
         let root_package_json = root_observation.root_package_json().cloned();
         let run_telemetry = self.run_telemetry(telemetry);
         let repo_telemetry =
-            RepoEventBuilder::new(&self.repo_root.to_string()).with_parent(telemetry);
+            RepoEventBuilder::new(&self.repo_root.to_string(), telemetry.telemetry())
+                .with_parent(telemetry);
 
         session::warm_http_client(&self.opts, &self.api_auth, &self.http_client, true);
 
@@ -777,7 +778,7 @@ impl RunBuilder {
             Err(turborepo_repository::package_graph::Error::PackageJson(
                 package_json::Error::Io { source: io, .. },
             )) if io.kind() == ErrorKind::NotFound => {
-                run_telemetry.track_error(TrackedErrors::InvalidPackageDiscovery);
+                emit_discovery_error(&run_telemetry, TrackedErrors::InvalidPackageDiscovery);
                 return Err(turborepo_repository::package_graph::Error::PackageJson(
                     package_json::Error::Io {
                         operation: "load_package_json",
@@ -1336,8 +1337,10 @@ impl RunBuilder {
         self.opts = self.opts.with_single_package(is_single_package);
 
         let run_telemetry = self.run_telemetry(&telemetry);
+        session.set_run_telemetry(run_telemetry.clone());
         let repo_telemetry =
-            RepoEventBuilder::new(&self.repo_root.to_string()).with_parent(&telemetry);
+            RepoEventBuilder::new(&self.repo_root.to_string(), telemetry.telemetry())
+                .with_parent(&telemetry);
         repo_telemetry.track_type(if is_single_package {
             RepoType::SinglePackage
         } else {
@@ -1494,6 +1497,7 @@ impl RunBuilder {
         let api_auth = builder.api_auth.clone();
         let (mut session, analytics_handle) = RunSession::open(RunSessionInput {
             workspace: discovery.workspace.as_ref(),
+            run_telemetry: &discovery.run_telemetry,
             opts: &builder.opts,
             api_auth,
             http_client: &builder.http_client,
@@ -1534,6 +1538,26 @@ impl RunBuilder {
             analytics_handle,
         ))
     }
+}
+
+/// Report a discovery failure on the run event stream without a session.
+///
+/// The run's telemetry event carries the error directly, as it did before the
+/// stream existed; the sink is attached only for this event so nothing else
+/// can observe it twice.
+fn emit_discovery_error(
+    run_telemetry: &turborepo_telemetry::events::generic::GenericEventBuilder,
+    error: TrackedErrors,
+) {
+    let logger = std::sync::Arc::new(turborepo_log::Logger::new(Vec::new()));
+    let run_events = turborepo_log::RunEventSender::new(logger);
+    let _registration = run_events.add_sink(std::sync::Arc::new(
+        turborepo_telemetry::sink::TelemetrySink::new(run_telemetry.clone()),
+    ));
+    run_events.emit(turborepo_log::RunEvent::Error {
+        scope: turborepo_log::RunErrorScope::Run,
+        error,
+    });
 }
 
 /// Whether every file this task hashes stays inside its package directory.
@@ -1984,7 +2008,10 @@ mod origins_match_tests {
         .skip_repo_index_and_scm_state();
         builder.opts.future_flags.experimental_cargo_workspaces = true;
 
-        let telemetry = turborepo_telemetry::events::command::CommandEventBuilder::new("run");
+        let telemetry = turborepo_telemetry::events::command::CommandEventBuilder::new(
+            "run",
+            turborepo_telemetry::Telemetry::default(),
+        );
         let discovery = builder
             .discover_repo(
                 &telemetry,
@@ -2924,7 +2951,8 @@ mod retained_workspace_tests {
             r#"{"extends":["//"],"tasks":{"build":{"inputs":["one.txt"]}}}"#,
         );
 
-        let telemetry = CommandEventBuilder::new("watch");
+        let telemetry =
+            CommandEventBuilder::new("watch", turborepo_telemetry::Telemetry::default());
         let handler = SignalHandler::new(stream::pending::<Option<Signal>>());
         let first = RunBuilder::new(retained_input(&repo_root), None)
             .unwrap()

@@ -18,6 +18,9 @@ const OPT_OUT_CASES = JSON.parse(
     name: string;
     env: Record<string, string>;
     disabled: boolean;
+    config?: {
+      telemetry_enabled?: boolean;
+    };
   }>;
 };
 
@@ -273,12 +276,17 @@ describe("TelemetryConfig", () => {
   });
 
   describe("isEnabled", () => {
-    for (const { name, env, disabled } of OPT_OUT_CASES.cases) {
+    for (const {
+      name,
+      env,
+      disabled,
+      config: fixtureConfig
+    } of OPT_OUT_CASES.cases) {
       it(name, () => {
         const config = new TelemetryConfig({
           configPath: "/path/to/config.json",
           config: {
-            telemetry_enabled: true,
+            telemetry_enabled: fixtureConfig?.telemetry_enabled ?? true,
             telemetry_id: "123456",
             telemetry_salt: "private-salt"
           }

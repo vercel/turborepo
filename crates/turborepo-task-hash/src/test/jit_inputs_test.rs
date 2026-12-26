@@ -50,7 +50,11 @@ fn calculate_deferred_task_hash(
                 task_definition: definition,
                 package_context: &graph.package_task_context(&package).unwrap(),
                 dependency_set: &[],
-                telemetry: PackageTaskEventBuilder::new(task_id.package(), task_id.task()),
+                telemetry: PackageTaskEventBuilder::new(
+                    task_id.package(),
+                    task_id.task(),
+                    turborepo_telemetry::Telemetry::default(),
+                ),
             },
             DeferredHashInputs {
                 scm: &SCM::new(repo_root),
@@ -163,7 +167,11 @@ fn hash_jit_dependency_and_startup_descendant(
             build_definition,
             &build_context,
             &[&generate_node],
-            PackageTaskEventBuilder::new(build.package(), build.task()),
+            PackageTaskEventBuilder::new(
+                build.package(),
+                build.task(),
+                turborepo_telemetry::Telemetry::default(),
+            ),
         )
         .unwrap()
         .hash;

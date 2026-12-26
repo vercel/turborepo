@@ -44,6 +44,10 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 httpmock = { workspace = true }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = [
+  "metrics",
+  "testing",
+] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 # The client test exercises the certificate policy, so the test build asks for
 # the loopback chain that proves it.

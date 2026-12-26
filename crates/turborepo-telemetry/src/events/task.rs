@@ -3,7 +3,7 @@ use turborepo_vercel_api::telemetry::{TelemetryEvent, TelemetryTaskEvent};
 use uuid::Uuid;
 
 use super::{Event, EventBuilder, EventType, Identifiable, TrackedErrors};
-use crate::{config::TelemetryConfig, telem};
+use crate::{Telemetry, config::TelemetryConfig};
 
 // task names that will be passed through to the API without obfuscation
 const ALLOWLIST: [&str; 8] = [
@@ -29,6 +29,8 @@ pub struct PackageTaskEventBuilder {
     task: String,
     parent_id: Option<String>,
     is_ci: bool,
+    #[serde(skip)]
+    telemetry: Telemetry,
 }
 
 impl Identifiable for PackageTaskEventBuilder {
@@ -39,7 +41,7 @@ impl Identifiable for PackageTaskEventBuilder {
 
 impl EventBuilder for PackageTaskEventBuilder {
     fn with_parent<U: Identifiable>(mut self, parent_event: &U) -> Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.parent_id = Some(parent_event.get_id().clone());
@@ -47,7 +49,7 @@ impl EventBuilder for PackageTaskEventBuilder {
     }
 
     fn track(&self, event: Event) {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return;
         }
 
@@ -60,19 +62,20 @@ impl EventBuilder for PackageTaskEventBuilder {
             EventType::NonSensitive => event.value.to_string(),
         };
 
-        telem(TelemetryEvent::Task(TelemetryTaskEvent {
-            id: self.id.clone(),
-            package: self.package.clone(),
-            task: self.task.clone(),
-            parent_id: self.parent_id.clone(),
-            key: event.key,
-            value: val,
-        }));
+        self.telemetry
+            .send(TelemetryEvent::Task(TelemetryTaskEvent {
+                id: self.id.clone(),
+                package: self.package.clone(),
+                task: self.task.clone(),
+                parent_id: self.parent_id.clone(),
+                key: event.key,
+                value: val,
+            }));
     }
 
     fn child(&self) -> Self {
-        if crate::is_disabled() {
-            return Self::new("", "");
+        if self.telemetry.is_disabled() {
+            return Self::new("", "", self.telemetry.clone());
         }
 
         // `package` and `task` are already obfuscated where required by
@@ -84,19 +87,21 @@ impl EventBuilder for PackageTaskEventBuilder {
             task: self.task.clone(),
             parent_id: Some(self.id.clone()),
             is_ci: self.is_ci,
+            telemetry: self.telemetry.clone(),
         }
     }
 }
 
 impl PackageTaskEventBuilder {
-    pub fn new(package: &str, task: &str) -> Self {
-        if crate::is_disabled() {
+    pub fn new(package: &str, task: &str, telemetry: Telemetry) -> Self {
+        if telemetry.is_disabled() {
             return Self {
                 id: String::new(),
                 package: String::new(),
                 task: String::new(),
                 parent_id: None,
                 is_ci: false,
+                telemetry,
             };
         }
 
@@ -120,12 +125,17 @@ impl PackageTaskEventBuilder {
             package,
             task,
             is_ci: turborepo_ci::is_ci(),
+            telemetry,
         }
+    }
+
+    pub fn telemetry(&self) -> Telemetry {
+        self.telemetry.clone()
     }
 
     // event methods
     pub fn track_framework(&self, framework: String) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -138,7 +148,7 @@ impl PackageTaskEventBuilder {
     }
 
     pub fn track_env_mode(&self, mode: &str) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -151,7 +161,7 @@ impl PackageTaskEventBuilder {
     }
 
     pub fn track_file_hash_method(&self, method: FileHashMethod) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {
@@ -168,7 +178,7 @@ impl PackageTaskEventBuilder {
 
     // errors
     pub fn track_error(&self, error: TrackedErrors) -> &Self {
-        if crate::is_disabled() {
+        if self.telemetry.is_disabled() {
             return self;
         }
         self.track(Event {

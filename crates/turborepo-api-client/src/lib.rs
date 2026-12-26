@@ -34,6 +34,7 @@ use url::Url;
 pub use crate::error::{Error, Rejection, Result, is_auth_rejection_status};
 
 pub mod analytics;
+pub mod batching;
 mod error;
 mod retry;
 mod shared_http_client;

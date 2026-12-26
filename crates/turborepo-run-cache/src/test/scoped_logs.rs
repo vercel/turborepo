@@ -184,13 +184,8 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
         let notes = log_dir.join_component("notes.log");
         notes.ensure_dir().unwrap();
         notes.create_with_contents("user artifact\n").unwrap();
-        for (index, task) in tasks.iter_mut().enumerate() {
-            task.save_outputs(
-                Duration::from_millis(1),
-                &PackageTaskEventBuilder::new(NAMES[index], "build"),
-            )
-            .await
-            .unwrap();
+        for task in tasks.iter_mut() {
+            task.save_outputs(Duration::from_millis(1)).await.unwrap();
         }
         cache.cache.wait().await.unwrap();
         assert!(cache.warnings.lock().unwrap().is_empty());
@@ -205,15 +200,7 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
                 std::fs::remove_dir_all(centralized_dir.as_std_path()).unwrap();
             }
             let (sink, mut handle) = recording_task_handle();
-            assert!(
-                task.restore_outputs(
-                    &mut handle,
-                    &PackageTaskEventBuilder::new(NAMES[index], "build")
-                )
-                .await
-                .unwrap()
-                .is_some()
-            );
+            assert!(task.restore_outputs(&mut handle).await.unwrap().is_some());
             assert_eq!(paths[index].read_to_string().unwrap(), contents[index]);
             assert!(sink.output_string().contains(&contents[index]));
             for (other, path) in paths.iter().enumerate() {
@@ -240,15 +227,7 @@ async fn concurrent_scoped_logs_save_restore_and_replay_independently() {
             let expected = contents[index].clone();
             restorations.spawn(async move {
                 let (sink, mut handle) = recording_task_handle();
-                assert!(
-                    task.restore_outputs(
-                        &mut handle,
-                        &PackageTaskEventBuilder::new(NAMES[index], "build")
-                    )
-                    .await
-                    .unwrap()
-                    .is_some()
-                );
+                assert!(task.restore_outputs(&mut handle).await.unwrap().is_some());
                 assert_eq!(task.log_file_path.read_to_string().unwrap(), expected);
                 assert!(sink.output_string().contains(&expected));
             });
@@ -431,10 +410,7 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
         let notes = root.join_components(&[".turbo", "notes.log"]);
         notes.create_with_contents("user artifact\n").unwrap();
         let task = &mut tasks[0];
-        let telemetry = PackageTaskEventBuilder::new(NAMES[0], "build");
-        task.save_outputs(Duration::from_millis(1), &telemetry)
-            .await
-            .unwrap();
+        task.save_outputs(Duration::from_millis(1)).await.unwrap();
         cache.cache.wait().await.unwrap();
 
         // Restore without any logs present: peer bytes must not be in the archive,
@@ -444,12 +420,7 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
         }
         std::fs::remove_file(&notes).unwrap();
         let (sink, mut handle) = recording_task_handle();
-        assert!(
-            task.restore_outputs(&mut handle, &telemetry)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(task.restore_outputs(&mut handle).await.unwrap().is_some());
         assert_eq!(paths[0].read_to_string().unwrap(), "original log 0\n");
         assert!(sink.output_string().contains("original log 0\n"));
         if literal_outputs {
@@ -472,12 +443,7 @@ async fn symlinked_output_directory_does_not_archive_or_overwrite_peer_logs() {
         }
         std::fs::remove_file(&paths[0]).unwrap();
         let (_, mut handle) = recording_task_handle();
-        assert!(
-            task.restore_outputs(&mut handle, &telemetry)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(task.restore_outputs(&mut handle).await.unwrap().is_some());
         assert_eq!(paths[0].read_to_string().unwrap(), "original log 0\n");
         for (index, path) in paths.iter().enumerate().skip(1) {
             assert_eq!(
@@ -661,17 +627,13 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
         })
         .unwrap();
     assert_eq!(task_a.log_file_path, task_b.log_file_path);
-    let telemetry = PackageTaskEventBuilder::new(NAMES[0], "build");
 
     {
         let mut writer = task_a.output_writer(std::io::sink()).unwrap();
         writeln!(writer, "log for A").unwrap();
         writer.flush().unwrap();
     }
-    task_a
-        .save_outputs(Duration::from_millis(1), &telemetry)
-        .await
-        .unwrap();
+    task_a.save_outputs(Duration::from_millis(1)).await.unwrap();
     cache.cache.wait().await.unwrap();
     watcher.assert_registration_pair(&task_a);
 
@@ -679,13 +641,7 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
     // log must still fetch the archive and re-register both watches.
     std::fs::remove_file(&task_a.log_file_path).unwrap();
     let (sink, mut handle) = recording_task_handle();
-    assert!(
-        task_a
-            .restore_outputs(&mut handle, &telemetry)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(task_a.restore_outputs(&mut handle).await.unwrap().is_some());
     assert_eq!(
         task_a.log_file_path.read_to_string().unwrap(),
         "log for A\n"
@@ -698,13 +654,7 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
     // A restored snapshot is now current: prove the mock is not simply forcing
     // every restore, and that registration on restore captured the file bytes.
     let (sink, mut handle) = recording_task_handle();
-    assert!(
-        task_a
-            .restore_outputs(&mut handle, &telemetry)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(task_a.restore_outputs(&mut handle).await.unwrap().is_some());
     assert!(sink.output_string().contains("outputs already on disk"));
     watcher.assert_check_pair("hash-A");
     assert!(watcher.registrations.lock().unwrap().is_empty());
@@ -714,10 +664,7 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
         writeln!(writer, "log for B").unwrap();
         writer.flush().unwrap();
     }
-    task_b
-        .save_outputs(Duration::from_millis(1), &telemetry)
-        .await
-        .unwrap();
+    task_b.save_outputs(Duration::from_millis(1)).await.unwrap();
     cache.cache.wait().await.unwrap();
     watcher.assert_registration_pair(&task_b);
     assert_eq!(
@@ -732,12 +679,7 @@ async fn watcher_tracks_excluded_scoped_log_deletion_and_hash_switches() {
         (&mut task_b, "log for B\n", "log for A\n"),
     ] {
         let (sink, mut handle) = recording_task_handle();
-        assert!(
-            task.restore_outputs(&mut handle, &telemetry)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(task.restore_outputs(&mut handle).await.unwrap().is_some());
         assert_eq!(task.log_file_path.read_to_string().unwrap(), expected);
         assert!(sink.output_string().contains(expected));
         assert!(!sink.output_string().contains(unexpected));
@@ -806,9 +748,8 @@ async fn unshared_root_outputs_preserve_peer_logs_and_ordinary_lookalikes() {
     writeln!(writer, "root output").unwrap();
     writer.flush().unwrap();
     drop(writer);
-    let telemetry = PackageTaskEventBuilder::new("//", "build");
     root_task
-        .save_outputs(Duration::from_millis(1), &telemetry)
+        .save_outputs(Duration::from_millis(1))
         .await
         .unwrap();
     cache.cache.wait().await.unwrap();
@@ -831,7 +772,7 @@ async fn unshared_root_outputs_preserve_peer_logs_and_ordinary_lookalikes() {
     let (_, mut handle) = recording_task_handle();
     assert!(
         root_task
-            .restore_outputs(&mut handle, &telemetry)
+            .restore_outputs(&mut handle)
             .await
             .unwrap()
             .is_some()

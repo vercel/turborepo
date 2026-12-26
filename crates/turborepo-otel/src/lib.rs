@@ -12,17 +12,15 @@
 //! - [`Config`]: Resolved configuration for the exporter (endpoint, protocol,
 //!   headers, etc.)
 //! - [`Protocol`]: The transport protocol to use (gRPC or HTTP/Protobuf)
-//! - [`Handle`]: The main entry point for recording metrics; manages the OTLP
-//!   exporter lifecycle
-//! - [`RunMetricsPayload`] / [`TaskMetricsPayload`]: Structured data
-//!   representing run and task metrics
+//! - [`Handle`]: A [`LogSink`] that records metrics from the run event stream;
+//!   manages the OTLP exporter lifecycle
 //! - [`MetricsConfig`]: Toggle which metric categories to emit (run summaries,
 //!   task details)
 //!
 //! # Usage
 //!
 //! ```ignore
-//! use turborepo_otel::{Config, Handle, MetricsConfig, Protocol, RunMetricsPayload};
+//! use turborepo_otel::{Config, Handle, MetricsConfig, Protocol};
 //! use std::collections::BTreeMap;
 //! use std::time::Duration;
 //!
@@ -38,8 +36,8 @@
 //!
 //! let handle = Handle::try_new(config)?;
 //!
-//! // After a run completes, record metrics:
-//! handle.record_run(&run_payload);
+//! // Register `handle` on the run event stream; it records metrics when the
+//! // run reports its completion.
 //!
 //! // On shutdown, flush pending metrics:
 //! handle.shutdown();
@@ -111,7 +109,7 @@ use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
 use thiserror::Error;
 use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
 use tracing::debug;
-use turborepo_log::CacheOutcome;
+use turborepo_log::{CacheOutcome, LogEvent, LogSink, RunCompleted, RunEvent};
 
 const DURATION_HISTOGRAM_BOUNDARIES_MS: &[f64] = &[
     100.0,
@@ -230,36 +228,6 @@ pub struct Config {
     pub metrics: MetricsConfig,
 }
 
-/// Summary of a Turborepo run encoded for metrics export.
-#[derive(Debug)]
-pub struct RunMetricsPayload {
-    pub run_id: String,
-    pub turbo_version: String,
-    pub duration_ms: f64,
-    pub attempted_tasks: u64,
-    pub failed_tasks: u64,
-    pub cached_tasks: u64,
-    pub exit_code: i32,
-    pub scm_branch: Option<String>,
-    pub scm_revision: Option<String>,
-    pub tasks: Vec<TaskMetricsPayload>,
-}
-
-/// Per-task metrics details.
-#[derive(Debug)]
-pub struct TaskMetricsPayload {
-    pub task_id: String,
-    pub task: String,
-    pub package: String,
-    pub hash: String,
-    pub external_inputs_hash: String,
-    pub command: String,
-    pub duration_ms: Option<f64>,
-    pub cache_status: CacheOutcome,
-    pub cache_source: Option<String>,
-    pub exit_code: Option<i32>,
-}
-
 /// Errors that can occur while configuring or using the exporter.
 #[derive(Error, Debug)]
 pub enum Error {
@@ -361,24 +329,24 @@ impl Handle {
         })
     }
 
-    pub fn record_run(&self, payload: &RunMetricsPayload) {
+    fn record_completed_run(&self, run: &RunCompleted) {
         tracing::debug!(
             target: "turborepo_otel",
             "record_run payload: run_id={} attempted={} failed={} cached={}",
-            payload.run_id,
-            payload.attempted_tasks,
-            payload.failed_tasks,
-            payload.cached_tasks
+            run.run_id,
+            run.attempted_tasks,
+            run.failed_tasks,
+            run.cached_tasks
         );
         if self.inner.metrics.run_summary {
             self.inner
                 .instruments
-                .record_run_summary(payload, self.inner.metrics);
+                .record_run_summary(run, self.inner.metrics);
         }
         if self.inner.metrics.task_details {
             self.inner
                 .instruments
-                .record_task_details(payload, self.inner.metrics);
+                .record_task_details(run, self.inner.metrics);
         }
     }
 
@@ -406,31 +374,42 @@ impl Handle {
     }
 }
 
+impl LogSink for Handle {
+    fn emit(&self, _event: &LogEvent) {}
+
+    fn run_event(&self, event: &RunEvent) {
+        if let RunEvent::RunCompleted(run) = event {
+            self.record_completed_run(run);
+        }
+    }
+}
+
 impl Instruments {
-    fn record_run_summary(&self, payload: &RunMetricsPayload, metrics: MetricsConfig) {
+    fn record_run_summary(&self, run: &RunCompleted, metrics: MetricsConfig) {
         tracing::debug!(
             target: "turborepo_otel",
             "record_run_summary run_id={} duration_ms={} attempted={}",
-            payload.run_id,
-            payload.duration_ms,
-            payload.attempted_tasks
+            run.run_id,
+            run.duration_ms,
+            run.attempted_tasks
         );
-        let attrs = build_run_attributes(payload, metrics.run_attributes);
-        self.run_duration.record(payload.duration_ms, &attrs);
-        self.run_attempted.add(payload.attempted_tasks, &attrs);
-        self.run_failed.add(payload.failed_tasks, &attrs);
-        self.run_cached.add(payload.cached_tasks, &attrs);
+        let attrs = build_run_attributes(run, metrics.run_attributes);
+        let duration_ms = run.duration_ms as f64;
+        self.run_duration.record(duration_ms, &attrs);
+        self.run_attempted.add(run.attempted_tasks, &attrs);
+        self.run_failed.add(run.failed_tasks, &attrs);
+        self.run_cached.add(run.cached_tasks, &attrs);
     }
 
-    fn record_task_details(&self, payload: &RunMetricsPayload, metrics: MetricsConfig) {
+    fn record_task_details(&self, run: &RunCompleted, metrics: MetricsConfig) {
         tracing::debug!(
             target: "turborepo_otel",
             "record_task_details run_id={} task_count={}",
-            payload.run_id,
-            payload.tasks.len()
+            run.run_id,
+            run.tasks.len()
         );
-        let base_attrs = build_run_attributes(payload, metrics.run_attributes);
-        for task in payload.tasks.iter() {
+        let base_attrs = build_run_attributes(run, metrics.run_attributes);
+        for task in run.tasks.iter() {
             let mut attrs = base_attrs.clone();
             attrs.push(KeyValue::new("turbo.task.name", task.task.clone()));
             attrs.push(KeyValue::new("turbo.task.package", task.package.clone()));
@@ -450,14 +429,18 @@ impl Instruments {
                 CacheOutcome::Miss => "miss",
             };
             attrs.push(KeyValue::new("turbo.task.cache_status", cache_status));
-            if let Some(source) = &task.cache_source {
-                attrs.push(KeyValue::new("turbo.task.cache_source", source.clone()));
+            if let Some(source) = task.cache_source {
+                let label = match source {
+                    turborepo_log::CacheSource::Local => "LOCAL",
+                    turborepo_log::CacheSource::Remote => "REMOTE",
+                };
+                attrs.push(KeyValue::new("turbo.task.cache_source", label));
             }
             if let Some(exit_code) = task.exit_code {
                 attrs.push(KeyValue::new("turbo.task.exit_code", exit_code as i64));
             }
             if let Some(duration) = task.duration_ms {
-                self.task_duration.record(duration, &attrs);
+                self.task_duration.record(duration as f64, &attrs);
             }
             self.task_cache.add(1, &attrs);
         }
@@ -619,27 +602,21 @@ fn create_instruments(meter: &Meter) -> Instruments {
     }
 }
 
-fn build_run_attributes(
-    payload: &RunMetricsPayload,
-    run_attributes: RunAttributesConfig,
-) -> Vec<KeyValue> {
+fn build_run_attributes(run: &RunCompleted, run_attributes: RunAttributesConfig) -> Vec<KeyValue> {
     let mut attrs = Vec::with_capacity(6);
     if run_attributes.id {
-        attrs.push(KeyValue::new("turbo.run.id", payload.run_id.clone()));
+        attrs.push(KeyValue::new("turbo.run.id", run.run_id.clone()));
     }
     attrs.push(KeyValue::new(
         "turbo.run.exit_code",
-        payload.exit_code.to_string(),
+        run.exit_code.to_string(),
     ));
-    attrs.push(KeyValue::new(
-        "turbo.version",
-        payload.turbo_version.clone(),
-    ));
-    if let Some(branch) = &payload.scm_branch {
+    attrs.push(KeyValue::new("turbo.version", run.turbo_version.clone()));
+    if let Some(branch) = &run.scm_branch {
         attrs.push(KeyValue::new("turbo.scm.branch", branch.clone()));
     }
     if run_attributes.scm_revision
-        && let Some(revision) = &payload.scm_revision
+        && let Some(revision) = &run.scm_revision
     {
         attrs.push(KeyValue::new("turbo.scm.revision", revision.clone()));
     }
@@ -649,6 +626,8 @@ fn build_run_attributes(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    use turborepo_log::CompletedTask;
 
     use super::*;
 
@@ -918,5 +897,231 @@ mod tests {
                 .iter()
                 .any(|(k, v)| *k == SERVICE_NAME && *v == "custom")
         );
+    }
+
+    fn test_handle(
+        metrics: MetricsConfig,
+    ) -> (Handle, opentelemetry_sdk::metrics::InMemoryMetricExporter) {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+        let provider = SdkMeterProvider::builder().with_reader(reader).build();
+        let meter = provider.meter("turborepo");
+        let instruments = Arc::new(create_instruments(&meter));
+        (
+            Handle {
+                inner: Arc::new(HandleInner {
+                    provider,
+                    instruments,
+                    metrics,
+                }),
+            },
+            exporter,
+        )
+    }
+
+    fn completed_run() -> RunCompleted {
+        RunCompleted {
+            run_id: "run-1".to_string(),
+            turbo_version: "2.0.0".to_string(),
+            duration_ms: 1500,
+            attempted_tasks: 3,
+            failed_tasks: 1,
+            cached_tasks: 1,
+            exit_code: 1,
+            scm_branch: Some("main".to_string()),
+            scm_revision: Some("abc123".to_string()),
+            tasks: vec![
+                CompletedTask {
+                    task_id: "pkg#build".to_string(),
+                    task: "build".to_string(),
+                    package: "pkg".to_string(),
+                    hash: "task-hash".to_string(),
+                    external_inputs_hash: "deps-hash".to_string(),
+                    command: "echo build".to_string(),
+                    duration_ms: Some(20),
+                    cache_status: CacheOutcome::Hit,
+                    cache_source: Some(turborepo_log::CacheSource::Local),
+                    exit_code: Some(0),
+                },
+                CompletedTask {
+                    task_id: "pkg#test".to_string(),
+                    task: "test".to_string(),
+                    package: "pkg".to_string(),
+                    hash: "test-hash".to_string(),
+                    external_inputs_hash: "deps-hash".to_string(),
+                    command: "echo test".to_string(),
+                    duration_ms: None,
+                    cache_status: CacheOutcome::Miss,
+                    cache_source: None,
+                    exit_code: None,
+                },
+            ],
+        }
+    }
+
+    fn kv_map<'a>(
+        attrs: impl Iterator<Item = &'a KeyValue>,
+    ) -> std::collections::BTreeMap<String, String> {
+        attrs
+            .map(|kv| (kv.key.as_str().to_string(), kv.value.to_string()))
+            .collect()
+    }
+
+    fn metric_names(data: &opentelemetry_sdk::metrics::data::ResourceMetrics) -> Vec<String> {
+        data.scope_metrics()
+            .flat_map(|scope| scope.metrics().map(|metric| metric.name().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn run_completed_event_records_metrics_without_duplicates() {
+        let metrics = MetricsConfig {
+            run_summary: true,
+            task_details: true,
+            run_attributes: RunAttributesConfig {
+                id: true,
+                scm_revision: true,
+            },
+            task_attributes: TaskAttributesConfig {
+                id: true,
+                hashes: true,
+            },
+        };
+        let (handle, exporter) = test_handle(metrics);
+        let run = completed_run();
+
+        handle.run_event(&RunEvent::RunCompleted(run.clone()));
+        // Events other than a completed run record nothing.
+        handle.run_event(&RunEvent::CacheLookup {
+            hash: "hash".to_string(),
+            source: turborepo_log::CacheSource::Local,
+            outcome: CacheOutcome::Hit,
+            duration: 1,
+        });
+        handle.run_event(&RunEvent::TaskStarted {
+            task: "pkg#build".to_string(),
+        });
+        drop(run);
+
+        handle.inner.provider.force_flush().unwrap();
+        let finished = exporter.get_finished_metrics().unwrap();
+        let collected = finished.last().expect("metrics were exported");
+        let names = metric_names(collected);
+        for expected in [
+            "turbo.run.duration_ms",
+            "turbo.run.tasks.attempted",
+            "turbo.run.tasks.failed",
+            "turbo.run.tasks.cached",
+            "turbo.task.duration_ms",
+            "turbo.task.cache.events",
+        ] {
+            assert!(names.contains(&expected.to_string()), "missing {expected}");
+        }
+
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+
+        let find_metric = |name: &str| -> &opentelemetry_sdk::metrics::data::Metric {
+            collected
+                .scope_metrics()
+                .flat_map(|scope| scope.metrics())
+                .find(|metric| metric.name() == name)
+                .unwrap_or_else(|| panic!("metric {name} was not exported"))
+        };
+        let expected_run_attrs: std::collections::BTreeMap<String, String> = [
+            ("turbo.run.id", "run-1"),
+            ("turbo.run.exit_code", "1"),
+            ("turbo.version", "2.0.0"),
+            ("turbo.scm.branch", "main"),
+            ("turbo.scm.revision", "abc123"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+
+        let run_duration = find_metric("turbo.run.duration_ms");
+        let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = run_duration.data() else {
+            panic!("run duration is a histogram");
+        };
+        let points: Vec<_> = histogram.data_points().collect();
+        assert_eq!(points.len(), 1, "one run point");
+        assert_eq!(points[0].sum(), 1500.0);
+        assert_eq!(kv_map(points[0].attributes()), expected_run_attrs);
+
+        for (name, expected) in [
+            ("turbo.run.tasks.attempted", 3u64),
+            ("turbo.run.tasks.failed", 1),
+            ("turbo.run.tasks.cached", 1),
+        ] {
+            let metric = find_metric(name);
+            let AggregatedMetrics::U64(MetricData::Sum(sum)) = metric.data() else {
+                panic!("{name} is a sum");
+            };
+            let points: Vec<_> = sum.data_points().collect();
+            assert_eq!(points.len(), 1, "one point for {name}");
+            assert_eq!(points[0].value(), expected);
+            assert_eq!(kv_map(points[0].attributes()), expected_run_attrs);
+        }
+
+        let task_duration = find_metric("turbo.task.duration_ms");
+        let AggregatedMetrics::F64(MetricData::Histogram(histogram)) = task_duration.data() else {
+            panic!("task duration is a histogram");
+        };
+        let points: Vec<_> = histogram.data_points().collect();
+        assert_eq!(points.len(), 1, "only the executed task has a duration");
+        assert_eq!(points[0].sum(), 20.0);
+        let mut expected_task_attrs = expected_run_attrs.clone();
+        expected_task_attrs.extend([
+            ("turbo.task.name".to_string(), "build".to_string()),
+            ("turbo.task.package".to_string(), "pkg".to_string()),
+            ("turbo.task.command".to_string(), "echo build".to_string()),
+            ("turbo.task.id".to_string(), "pkg#build".to_string()),
+            ("turbo.task.hash".to_string(), "task-hash".to_string()),
+            (
+                "turbo.task.external_inputs_hash".to_string(),
+                "deps-hash".to_string(),
+            ),
+            ("turbo.task.cache_status".to_string(), "hit".to_string()),
+            ("turbo.task.cache_source".to_string(), "LOCAL".to_string()),
+            ("turbo.task.exit_code".to_string(), "0".to_string()),
+        ]);
+        assert_eq!(kv_map(points[0].attributes()), expected_task_attrs);
+
+        let task_cache = find_metric("turbo.task.cache.events");
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = task_cache.data() else {
+            panic!("task cache events is a sum");
+        };
+        let points: Vec<_> = sum.data_points().collect();
+        assert_eq!(points.len(), 2, "one point per task cache status");
+        let hit = points
+            .iter()
+            .find(|point| {
+                kv_map(point.attributes()).get("turbo.task.name") == Some(&"build".to_string())
+            })
+            .expect("hit task point");
+        assert_eq!(hit.value(), 1);
+        assert_eq!(kv_map(hit.attributes()), expected_task_attrs);
+        let miss = points
+            .iter()
+            .find(|point| {
+                kv_map(point.attributes()).get("turbo.task.name") == Some(&"test".to_string())
+            })
+            .expect("miss task point");
+        assert_eq!(miss.value(), 1);
+        let mut expected_miss_attrs = expected_run_attrs;
+        expected_miss_attrs.extend([
+            ("turbo.task.name".to_string(), "test".to_string()),
+            ("turbo.task.package".to_string(), "pkg".to_string()),
+            ("turbo.task.command".to_string(), "echo test".to_string()),
+            ("turbo.task.id".to_string(), "pkg#test".to_string()),
+            ("turbo.task.hash".to_string(), "test-hash".to_string()),
+            (
+                "turbo.task.external_inputs_hash".to_string(),
+                "deps-hash".to_string(),
+            ),
+            ("turbo.task.cache_status".to_string(), "miss".to_string()),
+        ]);
+        assert_eq!(kv_map(miss.attributes()), expected_miss_attrs);
+
+        drop(handle);
     }
 }

@@ -9,7 +9,6 @@ concept = "The command-line grammar, dispatch, and one thin adapter per command.
 
 [features]
 # Allows configuring a specific tls backend for reqwest.
-# See top level Cargo.toml for more details.
 default = ["rustls-tls"]
 native-tls = [
   "turborepo-api-client/native-tls",
@@ -43,6 +42,7 @@ itertools = { workspace = true }
 nix = { workspace = true, features = ["signal"] }
 portable-pty = { workspace = true }
 pretty_assertions = { workspace = true }
+rand = { workspace = true }
 serial_test = { workspace = true }
 tar = { workspace = true }
 test-case = { workspace = true }
@@ -76,7 +76,6 @@ itertools = { workspace = true }
 libc = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
 pidlock = { path = "../turborepo-pidlock" }
-rand = { workspace = true }
 rayon = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json"] }
 same-file = { workspace = true }

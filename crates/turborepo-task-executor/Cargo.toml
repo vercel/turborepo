@@ -47,15 +47,11 @@ turborepo-task-hash = { workspace = true }
 # Repository state the visitor reads
 turborepo-run-context = { workspace = true }
 
-# CI detection for output
-
 # Run summary for TaskTracker
 turborepo-run-summary = { path = "../turborepo-run-summary" }
 
 # Telemetry
 turborepo-telemetry = { path = "../turborepo-telemetry" }
-
-# Used for output types
 
 # Async runtime
 tokio = { workspace = true, features = ["sync", "rt"] }
@@ -79,8 +75,6 @@ chrono = { workspace = true }
 
 # Binary lookup
 which = { workspace = true }
-
-# Case conversion for error codes
 
 [dev-dependencies]
 insta = { workspace = true }

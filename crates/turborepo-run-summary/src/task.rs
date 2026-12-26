@@ -157,14 +157,6 @@ impl TaskCacheSummary {
         self.source
     }
 
-    // Used in observability/otel.rs to populate TaskMetricsPayload.cache_source
-    pub(crate) fn cache_source_label(&self) -> Option<&'static str> {
-        self.source.map(|source| match source {
-            CacheSource::Local => "LOCAL",
-            CacheSource::Remote => "REMOTE",
-        })
-    }
-
     pub fn cache_miss() -> Self {
         Self {
             local: false,
