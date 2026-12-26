@@ -23,9 +23,9 @@ use turborepo_watch::WatchClient;
 use crate::{
     cli::error::print_potential_tasks,
     commands::{
-        ConfigCtx, RepoCtx, RunCtx, bin, boundaries, config, daemon, devtools, docs, exec,
-        generate, get_mfe_port, hook, info, link, login, logout, ls, managed, prune, query, run,
-        scan, setup, telemetry, trace, unlink,
+        ConfigCtx, RepoCtx, ResolvedConfigCtx, RunCtx, bin, boundaries, config, daemon, devtools,
+        docs, exec, generate, get_mfe_port, hook, info, link, login, logout, ls, managed, prune,
+        query, run, scan, setup, telemetry, trace, unlink,
     },
     env::Env,
     get_version,
@@ -802,17 +802,15 @@ async fn dispatch_command(
         }
         Command::Scan => dispatch(scan::Scan, root_telemetry, || Ok(())).await,
         Command::Config => {
-            CommandEventBuilder::new("config")
-                .with_parent(root_telemetry)
-                .track_call();
-            let configuration = resolve_configuration_once(resolved, &repo_root, cli_args, env)?;
-            config::run(
-                repo_root,
-                &configuration.config,
-                configuration.root_config.as_ref(),
-            )
-            .await?;
-            Ok(0)
+            dispatch(config::Config, root_telemetry, || {
+                let configuration =
+                    resolve_configuration_once(resolved, &repo_root, cli_args, env)?;
+                Ok(ResolvedConfigCtx {
+                    repo_root,
+                    config: configuration.config.clone(),
+                })
+            })
+            .await
         }
         Command::Ls {
             packages, output, ..

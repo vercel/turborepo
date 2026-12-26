@@ -46,6 +46,13 @@ pub struct RepoCtx {
     pub repo_root: AbsoluteSystemPathBuf,
 }
 
+/// The repository and resolved configuration read by `turbo config`.
+#[derive(Debug, Clone)]
+pub struct ResolvedConfigCtx {
+    pub repo_root: AbsoluteSystemPathBuf,
+    pub config: ResolvedConfig,
+}
+
 /// The repository and resolved configuration shared by commands that do not
 /// resolve the options of `turbo run`.
 #[derive(Debug, Clone)]
