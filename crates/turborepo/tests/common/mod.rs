@@ -5,8 +5,9 @@
     any(target_os = "linux", target_os = "macos")
 ))]
 pub mod docs_upstream;
-pub mod process;
-pub mod process_launcher;
+#[cfg(windows)]
+pub use turborepo_testkit::windows_arm64_host;
+pub use turborepo_testkit::{combined_output, process, process_launcher};
 pub mod setup;
 
 use std::{
@@ -15,25 +16,6 @@ use std::{
     process::Output,
     sync::{Once, OnceLock},
 };
-
-/// A Windows arm64 host, read from the system environment, which x64
-/// emulation does not rewrite (unlike this process's PROCESSOR_ARCHITECTURE).
-/// Independent of turbo's own host probe.
-#[allow(clippy::disallowed_methods)]
-pub fn windows_arm64_host() -> bool {
-    let Some(root) = std::env::var_os("SystemRoot") else {
-        return false;
-    };
-    std::process::Command::new(Path::new(&root).join(r"System32\reg.exe"))
-        .args([
-            "query",
-            r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-            "/v",
-            "PROCESSOR_ARCHITECTURE",
-        ])
-        .output()
-        .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("ARM64"))
-}
 
 /// Prefer the runtime env var, which cargo sets when it runs the tests. Fall
 /// back to the compile-time value for a test binary that is started directly.
@@ -131,7 +113,7 @@ pub fn run_turbo(test_dir: &Path, args: &[&str]) -> Output {
 
 /// Run turbo with standard env var suppression plus additional env overrides.
 pub fn run_turbo_with_env(test_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-    turborepo_testkit::run_turbo_with_env(test_dir, args, env).expect("failed to execute turbo")
+    turborepo_testkit::run_turbo_with_env(test_dir, args, env)
 }
 
 /// Run a git command in the given directory, failing with its output on error.
@@ -143,15 +125,6 @@ pub fn git(dir: &Path, args: &[&str]) {
 pub fn git_commit_staged_if_changed(dir: &Path, message: &str) {
     turborepo_testkit::git_commit_staged_if_changed(dir, message)
         .unwrap_or_else(|err| panic!("{err}"));
-}
-
-/// Combine stdout and stderr into a single string.
-pub fn combined_output(output: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    )
 }
 
 /// Copy a turbo-config JSON into the test directory as `turbo.json` and commit.
@@ -424,89 +397,6 @@ pub fn set_find_turbo_link(dir: &Path, turbo_path: &Path) {
                 std::os::windows::fs::symlink_file(turbo_path, &path).unwrap();
             }
         }
-    }
-}
-
-/// Executes a command and snapshots the output as JSON.
-///
-/// Takes fixture, package manager, and command, and sets of arguments.
-/// Creates a snapshot file for each set of arguments.
-/// Note that the command must return valid JSON.
-/// Defaults to skipping dependency installation; use `@install` when module
-/// resolution requires `node_modules`.
-#[macro_export]
-macro_rules! check_json_output {
-    (@with_install $install:expr, $fixture:expr, $package_manager:expr, $command:expr, $($name:expr => [$($query:expr),*$(,)?] $(; $status:expr)?,)*) => {
-        {
-            let repo = turborepo_testkit::TestRepo::builder()
-                .fixture($fixture)
-                .package_manager($package_manager)
-                .install_deps($install)
-                .build()?;
-            $(
-                let mut command = repo.turbo()?;
-                command.arg($command);
-
-                $(
-                    command.arg($query);
-                )*
-
-                let output = command.output()?;
-
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let expected_status = 0 $(+ $status)?;
-                assert_eq!(
-                    output.status.code(),
-                    Some(expected_status),
-                    "turbo {} returned status {}; expected {}\nstdout:\n{}\nstderr:\n{}",
-                    $command,
-                    output.status,
-                    expected_status,
-                    stdout,
-                    stderr,
-                );
-
-                let mut query_output: serde_json::Value = serde_json::from_str(&stdout)?;
-                // `turbo query` embeds the CLI version as the first key. Verify
-                // it, then drop it so snapshots stay stable across releases.
-                if $command == "query" {
-                    let object = query_output
-                        .as_object_mut()
-                        .expect("turbo query output should be a JSON object");
-                    assert_eq!(
-                        object.keys().next().map(String::as_str),
-                        Some("version"),
-                        "turbo query output should start with a version key:\n{}",
-                        stdout,
-                    );
-                    let version = object.shift_remove("version").unwrap();
-                    assert!(
-                        version.as_str().is_some_and(|v| !v.is_empty()),
-                        "version should be a non-empty string: {version}"
-                    );
-                }
-                let test_name = format!(
-                    "{}_{}_({})",
-                    $fixture,
-                    $name.replace(' ', "_"),
-                    $package_manager
-                );
-
-                insta::with_settings!({ filters => vec![(r"\\\\", "/")]}, {
-                    insta::assert_json_snapshot!(
-                        format!("{}", test_name),
-                        query_output
-                    )
-                });
-            )*
-        }
-    };
-    (@install $fixture:expr, $package_manager:expr, $command:expr, $($name:expr => [$($query:expr),*$(,)?] $(; $status:expr)?,)*) => {
-        $crate::check_json_output!(@with_install true, $fixture, $package_manager, $command, $($name => [$($query),*] $(; $status)?,)*)
-    };
-    ($fixture:expr, $package_manager:expr, $command:expr, $($name:expr => [$($query:expr),*$(,)?] $(; $status:expr)?,)*) => {
-        $crate::check_json_output!(@with_install false, $fixture, $package_manager, $command, $($name => [$($query),*] $(; $status)?,)*)
     }
 }
 

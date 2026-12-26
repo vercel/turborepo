@@ -163,7 +163,7 @@ impl Journey {
 
     fn command(&self, dir: &str, args: &[&str], env: &[(&str, &str)]) -> Command {
         let home = self.owned.home();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_turbo"));
+        let mut command = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"));
         command
             .current_dir(self.root().join(dir))
             .args(args)
@@ -331,9 +331,12 @@ impl Journey {
             format!(r#"{{"version":"{version}"}}"#),
         )
         .unwrap();
-        let (turbo, pin) = (env!("CARGO_BIN_EXE_turbo"), package.join("bin/turbo"));
-        fs::hard_link(turbo, &pin)
-            .or_else(|_| fs::copy(turbo, &pin).map(drop))
+        let (turbo, pin) = (
+            turborepo_testkit::turbo_binary().expect("turbo binary"),
+            package.join("bin/turbo"),
+        );
+        fs::hard_link(&turbo, &pin)
+            .or_else(|_| fs::copy(&turbo, &pin).map(drop))
             .unwrap();
         let flags = ["--ui=stream", "--verbosity=2"];
         let args: Vec<_> = ["run"].iter().chain(tasks).chain(&flags).copied().collect();

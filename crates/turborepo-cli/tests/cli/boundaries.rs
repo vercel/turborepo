@@ -2,6 +2,12 @@
 
 use crate::check_json_output;
 
+fn turbo_command(dir: &std::path::Path) -> assert_cmd::Command {
+    assert_cmd::Command::from_std(
+        turborepo_testkit::turbo_command(dir).expect("turbo binary not found"),
+    )
+}
+
 #[test]
 fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow::Error> {
     let directory = tempfile::tempdir()?;
@@ -44,10 +50,12 @@ fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow
         root.join("packages/demo/package.json"),
         r#"{"name": "demo", "version": "1.0.0", "private": true}"#,
     )?;
-    let bin_dir = std::path::Path::new(env!("CARGO_BIN_EXE_turbo"))
+    let turbo = turborepo_testkit::turbo_binary().expect("turbo binary");
+    let turbo_display = turbo.display().to_string();
+    let bin_dir = turbo
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Turbo binary has no parent directory"))?;
-    let path = crate::common::setup::prepend_to_path(bin_dir);
+    let path = turborepo_testkit::setup::prepend_to_path(bin_dir);
     // Each check spawns turbo -> npm -> turbo, which is slow on Windows. Run
     // them as one parallel invocation; the bound only catches real hangs.
     let timeout = std::time::Duration::from_secs(if cfg!(windows) { 120 } else { 60 });
@@ -58,7 +66,7 @@ fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow
         ("query", "\"demo\""),
         ("ls", "\"demo\""),
         ("info", "Package manager: npm"),
-        ("bin", env!("CARGO_BIN_EXE_turbo")),
+        ("bin", turbo_display.as_str()),
         ("help", "Usage: turbo"),
         ("short-help", "Usage: turbo"),
         ("version", version),
@@ -79,14 +87,14 @@ fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow
         root.join("turbo.json"),
         serde_json::to_vec(&serde_json::json!({"tasks": tasks}))?,
     )?;
-    let output = crate::common::turbo_command(root)
+    let output = turbo_command(root)
         .env("PATH", &path)
         .arg("run")
         .args(checks.iter().map(|(task, _)| *task))
         .args(["--filter=//", "--skip-infer", "--continue"])
         .timeout(timeout)
         .output()?;
-    let combined = crate::common::combined_output(&output);
+    let combined = turborepo_testkit::combined_output(&output);
     assert!(
         output.status.success(),
         "exited with {:?}: {combined}",
@@ -106,12 +114,12 @@ fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow
     // The child would only produce a dry run if accidentally dispatched, so a
     // broken guard cannot start an unbounded recursive process tree in CI.
     for task in ["recursive", "wrapper-script"] {
-        let output = crate::common::turbo_command(root)
+        let output = turbo_command(root)
             .env("PATH", &path)
             .args(["run", task, "--filter=//", "--skip-infer"])
             .timeout(timeout)
             .output()?;
-        let combined = crate::common::combined_output(&output);
+        let combined = turborepo_testkit::combined_output(&output);
         assert!(
             !output.status.success(),
             "{task} exited with {:?}: {combined}",
@@ -243,7 +251,7 @@ fn run_boundaries(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> std::process::Output {
-    let mut command = crate::common::turbo_command(dir);
+    let mut command = turbo_command(dir);
     command.args(["--skip-infer", "boundaries"]).args(args);
     for (key, value) in env {
         command.env(key, value);
@@ -399,13 +407,13 @@ fn boundaries_command_returns_before_running_on_invalid_concurrency() {
 fn boundaries_does_not_open_cache_when_task_access_is_off() -> Result<(), anyhow::Error> {
     let tempdir = tempfile::tempdir()?;
     let dir = tempdir.path();
-    crate::common::setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false)?;
+    turborepo_testkit::setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false)?;
 
-    let output = crate::common::run_turbo(dir, &["boundaries"]);
+    let output = turborepo_testkit::run_turbo(dir, &["boundaries"]);
     assert!(
         output.status.success(),
         "{}",
-        crate::common::combined_output(&output)
+        turborepo_testkit::combined_output(&output)
     );
     assert!(
         !dir.join(".turbo/cache").exists(),

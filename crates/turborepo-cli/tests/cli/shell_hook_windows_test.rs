@@ -14,9 +14,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+use turborepo_testkit as common;
 use turborepo_tool_install::Tool;
-
-use crate::common;
 
 // A duplicate entry proves the hook removes only what it added, and a
 // non-ASCII entry that a console code page cannot corrupt it.
@@ -133,7 +132,7 @@ fn journey(shell: &str) {
     repo(&temp.join("off"), false, Some(&store));
     fs::create_dir(temp.join("plain")).unwrap();
 
-    let turbo = assert_cmd::cargo::cargo_bin("turbo");
+    let turbo = turborepo_testkit::turbo_binary().expect("turbo binary");
     let mut script = format!(
         "{SHOW}\nInvoke-Expression (& '{}' hook powershell | Out-String)\n$null = prompt\n",
         turbo.display()
@@ -225,7 +224,7 @@ fn powershell_7_hook_activates_only_trusted_set_up_repositories() {
 
 #[test]
 fn posix_shell_hooks_are_unsupported_on_native_windows() {
-    let turbo = assert_cmd::cargo::cargo_bin("turbo");
+    let turbo = turborepo_testkit::turbo_binary().expect("turbo binary");
     for shell in ["bash", "zsh", "fish"] {
         let output = Command::new(&turbo).args(["hook", shell]).output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

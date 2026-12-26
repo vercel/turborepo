@@ -53,6 +53,12 @@ crossterm = "0.27"
 turborepo-process = { workspace = true }
 
 [dev-dependencies]
+assert_cmd = { workspace = true }
+nix = { workspace = true, features = ["signal"] }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+turborepo-cli = { workspace = true, features = ["rustls-tls", "test-support"] }
+turborepo-setup = { path = "../turborepo-setup" }
+turborepo-testkit = { workspace = true, features = ["rustls-tls"] }
+turborepo-tool-install = { workspace = true }

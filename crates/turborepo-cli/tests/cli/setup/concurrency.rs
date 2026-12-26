@@ -72,7 +72,7 @@ fn published(repo: &Repo) -> (usize, usize) {
 
 fn assert_ready(repo: &Repo) {
     assert!(repo.inventory().is_some());
-    let installed = crate::common::setup::installed(&repo.root, &repo.store()).unwrap();
+    let installed = turborepo_testkit::setup::installed(&repo.root, &repo.store()).unwrap();
     assert!(
         installed.bin.starts_with(repo.store()),
         "{:?}",
@@ -142,7 +142,7 @@ fn cancelled_writer_releases_waiters_while_another_repository_shares_the_store()
     }
     assert_eq!(first.inventory().map(|_| ()), Some(()));
     let env = |repo: &Repo| {
-        crate::common::setup::installed(&repo.root, &repo.store())
+        turborepo_testkit::setup::installed(&repo.root, &repo.store())
             .unwrap()
             .bin
     };

@@ -54,7 +54,7 @@ impl Repo {
         ] {
             fs::write(root.join(name), contents).unwrap();
         }
-        crate::common::git(&root, &["init", "--quiet"]);
+        turborepo_testkit::git(&root, &["init", "--quiet"]).unwrap();
         let git = which::which("git").unwrap();
         let mut dirs = vec![bin, git.parent().unwrap().to_owned()];
         if let Some(system) = std::env::var_os("SystemRoot") {
@@ -120,7 +120,11 @@ impl Repo {
                     // The managed pnpm launcher runs managed Node, which
                     // echoes the pnpm entry point and arguments it received.
                     if tool.id == "node" {
-                        fs::copy(env!("CARGO_BIN_EXE_echo_args"), &target).map_err(|source| {
+                        fs::copy(
+                            turborepo_testkit::echo_args_binary().expect("echo_args binary"),
+                            &target,
+                        )
+                        .map_err(|source| {
                             turborepo_tool_install::Error::Io {
                                 operation: "new",
                                 source,
@@ -157,7 +161,7 @@ impl Repo {
         let (local, roaming) = (home.join("AppData/Local"), home.join("AppData/Roaming"));
         fs::create_dir_all(&local).unwrap();
         fs::create_dir_all(&roaming).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_turbo"));
+        let mut command = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"));
         command
             .env_clear()
             .current_dir(self.root.join("apps/web"))
@@ -189,7 +193,7 @@ impl Repo {
         }
         command.envs(env.iter().copied());
         let output = command.output().unwrap();
-        let text = crate::common::combined_output(&output);
+        let text = turborepo_testkit::combined_output(&output);
         (output.status.code().unwrap_or(-1), text)
     }
 
@@ -260,7 +264,12 @@ fn managed_run_keeps_compatible_local_turbo_and_refuses_incompatible_pins() {
         ("stderr", "does not report managed-run support"),
         (lacking.as_str(), "lacks managed-run support for pnpm"),
     ] {
-        let pinned = repo.pin(Path::new(env!("CARGO_BIN_EXE_echo_args")), "9.9.9");
+        let pinned = repo.pin(
+            turborepo_testkit::echo_args_binary()
+                .expect("echo_args binary")
+                .as_path(),
+            "9.9.9",
+        );
         fs::write(pinned.with_file_name("capability-peer.txt"), report).unwrap();
         let (code, text) = repo.turbo(&build);
         assert_ne!(code, 0, "{text}");
@@ -284,7 +293,12 @@ fn managed_run_keeps_compatible_local_turbo_and_refuses_incompatible_pins() {
         .lines()
         .next()
         .unwrap();
-    repo.pin(Path::new(env!("CARGO_BIN_EXE_turbo")), version);
+    repo.pin(
+        turborepo_testkit::turbo_binary()
+            .expect("turbo binary")
+            .as_path(),
+        version,
+    );
     let (code, text) = repo.turbo(&build);
     assert_eq!(code, 0, "{text}");
     let handoff = text

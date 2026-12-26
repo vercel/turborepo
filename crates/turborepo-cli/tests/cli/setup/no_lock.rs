@@ -14,7 +14,7 @@ use super::*;
 
 /// The fixture's tool store, where `turbo` below locates it.
 fn store(f: &OwnedSetupFixture) -> PathBuf {
-    crate::common::setup::user_tool_store(f.home(), Some(&f.home().join("data")))
+    turborepo_testkit::setup::user_tool_store(f.home(), Some(&f.home().join("data")))
 }
 
 /// Node/pnpm installed and recorded with their clone-local selection, as
@@ -55,7 +55,7 @@ fn seeded(script: &str) -> (OwnedSetupFixture, Lock, RecordedInstallation) {
     )
     .unwrap();
     let guard = sources.guard().unwrap();
-    let before = crate::common::setup::install_tools(
+    let before = turborepo_testkit::setup::install_tools(
         root,
         &store(&f),
         vec![node.inventory_tool().clone(), pnpm.inventory_tool().clone()],
@@ -100,7 +100,7 @@ fn seeded(script: &str) -> (OwnedSetupFixture, Lock, RecordedInstallation) {
 }
 
 fn turbo(f: &OwnedSetupFixture, cwd: &str, words: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_turbo"));
+    let mut command = Command::new(turborepo_testkit::turbo_binary().expect("turbo binary"));
     command
         .env_clear()
         .current_dir(f.root().join(cwd))
@@ -158,7 +158,7 @@ fn production_no_lock_ci_healthy_repeat_has_positive_pins_record_and_no_traffic(
                     && !text.contains("No tasks run")
                     && text.contains("turbo run uses these tools in this clone only")
             );
-            let after = crate::common::setup::installed(root, &store(&f)).unwrap();
+            let after = turborepo_testkit::setup::installed(root, &store(&f)).unwrap();
             assert_eq!(after.bin, before.bin);
             assert_eq!(snapshot(root), original);
             assert_eq!(root.join("turbo.lock").exists(), existing);
@@ -229,9 +229,12 @@ fn production_exec_uses_the_clone_local_selection_and_drift_runs_nothing() {
         format!(r#"{{"version":"{version}"}}"#),
     )
     .unwrap();
-    let (turbo_bin, pin) = (env!("CARGO_BIN_EXE_turbo"), package.join("bin/turbo"));
-    fs::hard_link(turbo_bin, &pin)
-        .or_else(|_| fs::copy(turbo_bin, &pin).map(drop))
+    let (turbo_bin, pin) = (
+        turborepo_testkit::turbo_binary().expect("turbo binary"),
+        package.join("bin/turbo"),
+    );
+    fs::hard_link(&turbo_bin, &pin)
+        .or_else(|_| fs::copy(&turbo_bin, &pin).map(drop))
         .unwrap();
     let verbose = ["--verbosity=2", "exec", "--", "node", "--version"];
     let output = turbo(&f, "apps/web/src", &verbose).output().unwrap();

@@ -1,3 +1,6 @@
+//! Process lifetime helpers used by the test harness and its callers.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::new_without_default)]
+
 use std::{
     process::{Child, ExitStatus},
     thread,

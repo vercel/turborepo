@@ -36,6 +36,9 @@ xxhash-rust = { workspace = true, features = ["xxh3"] }
 # for the tests.
 insta = { workspace = true }
 tempfile = { workspace = true }
+turborepo-repository = { workspace = true }
+turborepo-testkit = { workspace = true, features = ["rustls-tls"] }
+turborepo-trace = { workspace = true }
 turborepo-trace-frameworks = { workspace = true, features = ["go", "rust"] }
 turborepo-trace-tasks = { path = ".", features = ["python"] }
 turborepo-trace-testkit = { workspace = true }

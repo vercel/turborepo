@@ -1,4 +1,6 @@
 //! Offline package-shaped entrypoints; no TURBO_BINARY_PATH escape hatch.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::new_without_default)]
+
 use std::{
     fs,
     io::Read,
@@ -14,7 +16,7 @@ use tempfile::TempDir;
 
 #[cfg(unix)]
 use super::process::unix::TaskTreeGuard;
-use super::{ambient_turbo_env_keys, manifest_dir, process::wait_for_process_exit};
+use super::{ambient_turbo_env_keys, process::wait_for_process_exit};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Entrypoint {
@@ -39,7 +41,7 @@ impl ProcessLauncher {
             .prefix("turbo installed wrapper ")
             .tempdir()
             .unwrap();
-        let standalone = assert_cmd::cargo::cargo_bin("turbo");
+        let standalone = crate::turbo_binary().expect("turbo binary");
         let (wrapper, packaged_binary) = Self::install_package(install.path(), &standalone);
         Self {
             install,
@@ -54,7 +56,9 @@ impl ProcessLauncher {
     /// package. Copies (not symlinks) ensure native local handoff is
     /// exercised too.
     pub fn install_package(root: &Path, binary: &Path) -> (PathBuf, PathBuf) {
-        let source = manifest_dir().join("../../packages/turbo");
+        let source = crate::workspace_root()
+            .expect("workspace root")
+            .join("packages/turbo");
         let manifest: Value =
             serde_json::from_slice(&fs::read(source.join("package.json")).unwrap()).unwrap();
         let os = match std::env::consts::OS {

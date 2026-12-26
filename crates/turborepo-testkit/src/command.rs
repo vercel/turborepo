@@ -4,11 +4,12 @@ use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::Mutex,
 };
 
 use anyhow::{Context, Result};
 
-use crate::setup::{corepack_dir_for_test_dir, corepack_home, prepend_to_path};
+use crate::setup::{corepack_dir_for_test_dir, corepack_home, prepend_to_path, workspace_root};
 
 pub(crate) fn is_ambient_turbo_env_key(key: &OsStr) -> bool {
     let key = key.to_string_lossy();
@@ -30,26 +31,92 @@ pub fn ambient_turbo_env_keys() -> Vec<OsString> {
         .collect()
 }
 
+static BINARY_BUILD: Mutex<()> = Mutex::new(());
+
+fn next_to_current_exe(name: &str) -> Result<PathBuf> {
+    let mut dir = std::env::current_exe().context("resolve current test executable")?;
+    dir.pop();
+    if dir.ends_with("deps") {
+        dir.pop();
+    }
+    Ok(dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+}
+
+fn build_turbo_binary(name: &str) -> Result<PathBuf> {
+    let root = workspace_root()?;
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let output = Command::new(cargo)
+        .current_dir(&root)
+        .args([
+            "build",
+            "--locked",
+            "--package",
+            "turbo",
+            "--bin",
+            name,
+            "--message-format=json-render-diagnostics",
+        ])
+        .output()
+        .with_context(|| format!("build turbo binary `{name}`"))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "cargo build --package turbo --bin {name} failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Ok(message) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if message["reason"] != "compiler-artifact" || message["target"]["name"] != name {
+            continue;
+        }
+        if let Some(executable) = message["executable"].as_str() {
+            let path = PathBuf::from(executable);
+            if path.is_file() {
+                return Ok(path);
+            }
+        }
+    }
+    anyhow::bail!("cargo build did not report an executable for turbo binary `{name}`")
+}
+
+fn workspace_binary(name: &str, env_var: &str) -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os(env_var).filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    let sibling = next_to_current_exe(name)?;
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    let _guard = BINARY_BUILD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    build_turbo_binary(name)
+}
+
 /// Locates the `turbo` binary built for the current Cargo target directory.
 ///
 /// Prefers `CARGO_BIN_EXE_turbo` when set and non-empty, otherwise looks next
-/// to the current test executable (stepping out of `deps/` when needed).
+/// to the current test executable (stepping out of `deps/` when needed), and
+/// builds the workspace `turbo` binary on demand when neither exists.
 pub fn turbo_binary() -> Result<PathBuf> {
-    let path = match std::env::var_os("CARGO_BIN_EXE_turbo").filter(|v| !v.is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => {
-            let mut dir = std::env::current_exe().context("resolve current test executable")?;
-            dir.pop();
-            if dir.ends_with("deps") {
-                dir.pop();
-            }
-            dir.join(format!("turbo{}", std::env::consts::EXE_SUFFIX))
-        }
-    };
-    if !path.is_file() {
-        anyhow::bail!("turbo binary not found at {}", path.display());
-    }
-    Ok(path)
+    workspace_binary("turbo", "CARGO_BIN_EXE_turbo")
+}
+
+/// Locates the workspace `echo_args` test peer binary.
+///
+/// Prefers `CARGO_BIN_EXE_echo_args` when set and non-empty, otherwise looks
+/// next to the current test executable, and builds it on demand when neither
+/// exists.
+pub fn echo_args_binary() -> Result<PathBuf> {
+    workspace_binary("echo_args", "CARGO_BIN_EXE_echo_args")
 }
 
 /// Builds a [`Command`] for the workspace `turbo` binary pointed at `test_dir`
@@ -131,18 +198,34 @@ fn apply_turbo_env(
     cmd.current_dir(test_dir);
 }
 
+/// Combines a command's stdout and stderr into one string.
+pub fn combined_output(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+/// Runs `turbo` with standard environment isolation.
+pub fn run_turbo(test_dir: &Path, args: &[&str]) -> Output {
+    run_turbo_with_env(test_dir, args, &[])
+}
+
 /// Runs `turbo` in `test_dir` with standard environment isolation, a fresh
 /// temporary `TURBO_CONFIG_DIR_PATH`, and any caller-supplied `env` overrides.
-pub fn run_turbo_with_env(test_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Output> {
-    let config_dir = tempfile::tempdir().context("create turbo config tempdir")?;
-    let mut cmd = turbo_command(test_dir)?;
+#[allow(clippy::expect_used)]
+pub fn run_turbo_with_env(test_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let config_dir = tempfile::tempdir().expect("create turbo config tempdir");
+    let mut cmd = turbo_command(test_dir).expect("turbo binary not found");
     cmd.env("TURBO_CONFIG_DIR_PATH", config_dir.path());
     for (key, value) in env {
         cmd.env(key, value);
     }
     cmd.args(args);
-    cmd.output()
-        .with_context(|| format!("failed to execute turbo in {}", test_dir.display()))
+    cmd.output().unwrap_or_else(|error| {
+        panic!("failed to execute turbo in {}: {error}", test_dir.display())
+    })
 }
 
 #[cfg(test)]
