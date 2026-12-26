@@ -234,12 +234,13 @@ impl TaskPlan {
                 // package-count policy decides whether one is worth building.
                 let hashing_scm = match repo_index {
                     Some(index) => self.scm().clone().with_repo_index(index),
-                    None => self
-                        .scm()
-                        .build_repo_index(self.pkg_dep_graph().len())
-                        .map(Arc::new)
-                        .map(|index| self.scm().clone().with_repo_index(index))
-                        .unwrap_or_else(|| self.scm().clone()),
+                    None => turborepo_rayon_compat::block_in_place(|| {
+                        self.scm()
+                            .build_repo_index(self.pkg_dep_graph().len())
+                            .map(Arc::new)
+                            .map(|index| self.scm().clone().with_repo_index(index))
+                            .unwrap_or_else(|| self.scm().clone())
+                    }),
                 };
 
                 let is_monorepo = !self.opts.run_opts.single_package;
