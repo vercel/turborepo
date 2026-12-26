@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use globwalk::{Matcher, PackageInput, ValidatedGlob};
+use globwalk::{PackageInput, ValidatedGlob};
 use rayon::prelude::*;
 use tracing::info;
 use turbopath::{
@@ -15,6 +15,80 @@ use turbopath::{
 };
 
 use crate::{Error, GitHashes, OidHash, SlowestFiles, source_view::SourceView};
+
+/// One authored input resolved against its package directory.
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedInput {
+    raw: String,
+    glob: ValidatedGlob,
+    is_exclusion: bool,
+    is_literal: bool,
+    reaches_outside_package: bool,
+    escapes_repo_root: bool,
+}
+
+impl ResolvedInput {
+    pub(crate) fn raw(&self) -> &str {
+        &self.raw
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.glob.as_str()
+    }
+
+    pub(crate) fn glob(&self) -> &ValidatedGlob {
+        &self.glob
+    }
+
+    pub(crate) fn is_exclusion(&self) -> bool {
+        self.is_exclusion
+    }
+
+    pub(crate) fn is_literal(&self) -> bool {
+        self.is_literal
+    }
+
+    pub(crate) fn reaches_outside_package(&self) -> bool {
+        self.reaches_outside_package
+    }
+
+    pub(crate) fn escapes_repo_root(&self) -> bool {
+        self.escapes_repo_root
+    }
+}
+
+/// An input pattern that could not be resolved against its package.
+#[derive(Debug)]
+pub(crate) struct InputGlobError {
+    pub(crate) glob: String,
+    pub(crate) source: globwalk::GlobError,
+}
+
+impl InputGlobError {
+    fn new(raw: &str, source: globwalk::GlobError) -> Self {
+        Self {
+            glob: raw.to_owned(),
+            source,
+        }
+    }
+
+    pub(crate) fn into_error(self) -> Error {
+        Error::from(self.source)
+    }
+}
+
+fn resolve_input(package_unix_path: &str, raw: &str) -> Result<ResolvedInput, InputGlobError> {
+    let input = PackageInput::resolve(package_unix_path, raw)
+        .map_err(|error| InputGlobError::new(raw, error))?;
+    Ok(ResolvedInput {
+        raw: raw.to_owned(),
+        is_exclusion: input.is_exclusion(),
+        is_literal: input.is_literal(),
+        reaches_outside_package: input.reaches_outside_package(),
+        escapes_repo_root: input.escapes_repo_root(),
+        glob: input.into_glob(),
+    })
+}
 
 /// A task's parsed inputs for one package.
 #[derive(Clone)]
@@ -25,17 +99,22 @@ pub struct InputSpec {
 }
 
 #[derive(Clone)]
-enum InputSpecKind {
+pub(crate) enum InputSpecKind {
     /// Explicitly listed inputs and the exclusions they carry.
     Listed {
-        inclusions: Vec<ValidatedGlob>,
-        exclusions: Vec<ValidatedGlob>,
-        exact_exclusions: Option<Matcher>,
+        inclusions: Vec<ResolvedInput>,
+        exclusions: Vec<ResolvedInput>,
+    },
+    /// Authored inputs whose exclusions remove literal inclusions and
+    /// directory trees.
+    Exact {
+        inclusions: Vec<ResolvedInput>,
+        exclusions: Vec<ResolvedInput>,
     },
     /// Explicitly listed inputs combined with the package's default files.
     InputsAndDefaults {
-        inclusions: Vec<ValidatedGlob>,
-        exclusions: Vec<ValidatedGlob>,
+        inclusions: Vec<ResolvedInput>,
+        exclusions: Vec<ResolvedInput>,
     },
     /// The package's default files, as reported by the source view.
     DefaultFiles,
@@ -51,12 +130,22 @@ impl InputSpec {
         inputs: &[S],
         include_default_files: bool,
     ) -> Result<Self, Error> {
+        Self::for_package_checked(turbo_root, package_path, inputs, include_default_files)
+            .map_err(InputGlobError::into_error)
+    }
+
+    pub(crate) fn for_package_checked<S: AsRef<str>>(
+        turbo_root: &AbsoluteSystemPath,
+        package_path: &AnchoredSystemPath,
+        inputs: &[S],
+        include_default_files: bool,
+    ) -> Result<Self, InputGlobError> {
         if inputs.is_empty() {
             Ok(Self::default_files(turbo_root, package_path))
         } else if include_default_files {
-            Self::inputs_and_default_files(turbo_root, package_path, inputs)
+            Self::inputs_and_default_files_checked(turbo_root, package_path, inputs)
         } else {
-            Self::inputs_only(turbo_root, package_path, inputs)
+            Self::inputs_only_checked(turbo_root, package_path, inputs)
         }
     }
 
@@ -80,9 +169,16 @@ impl InputSpec {
         &self.package_path
     }
 
+    pub(crate) fn kind(&self) -> &InputSpecKind {
+        &self.kind
+    }
+
     /// Whether selection asks the view for the package's default files.
     pub(crate) fn uses_default_files(&self) -> bool {
-        !matches!(self.kind, InputSpecKind::Listed { .. })
+        matches!(
+            self.kind,
+            InputSpecKind::DefaultFiles | InputSpecKind::InputsAndDefaults { .. }
+        )
     }
 
     /// Parse the inputs listed without the package's default files.
@@ -94,6 +190,15 @@ impl InputSpec {
         package_path: &AnchoredSystemPath,
         inputs: &[S],
     ) -> Result<Self, Error> {
+        Self::inputs_only_checked(turbo_root, package_path, inputs)
+            .map_err(InputGlobError::into_error)
+    }
+
+    pub(crate) fn inputs_only_checked<S: AsRef<str>>(
+        turbo_root: &AbsoluteSystemPath,
+        package_path: &AnchoredSystemPath,
+        inputs: &[S],
+    ) -> Result<Self, InputGlobError> {
         Self::parse(turbo_root, package_path, inputs, true, false)
     }
 
@@ -104,6 +209,14 @@ impl InputSpec {
         package_path: &AnchoredSystemPath,
         inputs: &[S],
     ) -> Result<Self, Error> {
+        Self::exact_checked(turbo_root, package_path, inputs).map_err(InputGlobError::into_error)
+    }
+
+    pub(crate) fn exact_checked<S: AsRef<str>>(
+        turbo_root: &AbsoluteSystemPath,
+        package_path: &AnchoredSystemPath,
+        inputs: &[S],
+    ) -> Result<Self, InputGlobError> {
         Self::parse(turbo_root, package_path, inputs, false, true)
     }
 
@@ -113,23 +226,31 @@ impl InputSpec {
         package_path: &AnchoredSystemPath,
         inputs: &[S],
     ) -> Result<Self, Error> {
+        Self::inputs_and_default_files_checked(turbo_root, package_path, inputs)
+            .map_err(InputGlobError::into_error)
+    }
+
+    pub(crate) fn inputs_and_default_files_checked<S: AsRef<str>>(
+        turbo_root: &AbsoluteSystemPath,
+        package_path: &AnchoredSystemPath,
+        inputs: &[S],
+    ) -> Result<Self, InputGlobError> {
         let package_unix_path = package_path.to_unix();
         let mut inclusions = Vec::new();
         let mut exclusions = Vec::new();
         for raw in inputs {
-            let input = PackageInput::resolve(package_unix_path.as_str(), raw.as_ref())?;
+            let input = resolve_input(package_unix_path.as_str(), raw.as_ref())?;
             if input.is_exclusion() {
-                exclusions.push(input.into_glob());
+                exclusions.push(input);
             } else {
-                inclusions.push(input.into_glob());
+                inclusions.push(input);
             }
         }
         // Config files join an explicit input walk. Default files already
         // include them in the view's selection.
         if !inclusions.is_empty() {
             for name in globwalk::PACKAGE_CONFIG_INPUTS {
-                inclusions
-                    .push(PackageInput::resolve(package_unix_path.as_str(), name)?.into_glob());
+                inclusions.push(resolve_input(package_unix_path.as_str(), name)?);
             }
         }
 
@@ -149,7 +270,7 @@ impl InputSpec {
         inputs: &[S],
         include_config_files: bool,
         exact: bool,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, InputGlobError> {
         let package_unix_path = package_path.to_unix();
         let config_inputs: &[&str] = if include_config_files {
             &globwalk::PACKAGE_CONFIG_INPUTS
@@ -164,28 +285,30 @@ impl InputSpec {
         let mut inclusions = Vec::new();
         let mut exclusions = Vec::new();
         for raw in all_inputs {
-            let input = PackageInput::resolve(package_unix_path.as_str(), raw)?;
+            let input = resolve_input(package_unix_path.as_str(), raw)?;
             if input.is_exclusion() {
-                exclusions.push(input.into_glob());
+                exclusions.push(input);
             } else {
-                inclusions.push(input.into_glob());
+                inclusions.push(input);
             }
         }
 
-        let exact_exclusions = if exact {
-            crate::package_deps::exclusion_matcher(exclusions.iter().map(ValidatedGlob::as_str))?
+        let kind = if exact {
+            InputSpecKind::Exact {
+                inclusions,
+                exclusions,
+            }
         } else {
-            None
+            InputSpecKind::Listed {
+                inclusions,
+                exclusions,
+            }
         };
 
         Ok(Self {
             turbo_root: turbo_root.to_owned(),
             package_path: package_path.to_owned(),
-            kind: InputSpecKind::Listed {
-                inclusions,
-                exclusions,
-                exact_exclusions,
-            },
+            kind,
         })
     }
 }
@@ -255,28 +378,25 @@ pub fn select(spec: &InputSpec, view: &dyn SourceView) -> Result<SelectedFiles, 
         InputSpecKind::Listed {
             inclusions,
             exclusions,
-            exact_exclusions,
-        } => {
-            let files = globwalk::globwalk_with_settings(
-                &spec.turbo_root,
-                inclusions,
-                exclusions,
-                globwalk::WalkType::Files,
-                globwalk::Settings::default().follow_links_within_base(),
-            )?;
-            let mut selected = Vec::with_capacity(files.len());
-            for entry in files {
-                if let Some(exact_exclusions) = exact_exclusions.as_ref() {
-                    let root_relative =
-                        AnchoredSystemPathBuf::relative_path_between(&spec.turbo_root, &entry);
-                    if exact_exclusions.is_excluded(&root_relative) {
-                        continue;
-                    }
-                }
-                selected.push(selected_file(view_root, &full_package_path, entry));
-            }
-            selected
-        }
+        } => select_listed(
+            spec,
+            view_root,
+            &full_package_path,
+            inclusions,
+            exclusions,
+            false,
+        )?,
+        InputSpecKind::Exact {
+            inclusions,
+            exclusions,
+        } => select_listed(
+            spec,
+            view_root,
+            &full_package_path,
+            inclusions,
+            exclusions,
+            true,
+        )?,
         InputSpecKind::InputsAndDefaults {
             inclusions,
             exclusions,
@@ -288,9 +408,13 @@ pub fn select(spec: &InputSpec, view: &dyn SourceView) -> Result<SelectedFiles, 
             inclusions,
             exclusions,
         )?,
-        InputSpecKind::DefaultFiles => {
-            select_default_files(spec, view, view_root, &full_package_path, &[])?
-        }
+        InputSpecKind::DefaultFiles => select_default_files(
+            spec,
+            view,
+            view_root,
+            &full_package_path,
+            &[] as &[ValidatedGlob],
+        )?,
     };
     selected.sort_by(|left, right| left.package_relative.cmp(&right.package_relative));
     selected.dedup_by(|left, right| left.package_relative == right.package_relative);
@@ -299,6 +423,46 @@ pub fn select(spec: &InputSpec, view: &dyn SourceView) -> Result<SelectedFiles, 
         package_path: spec.package_path.clone(),
         files: selected,
     })
+}
+
+fn resolved_globs(inputs: &[ResolvedInput]) -> Vec<ValidatedGlob> {
+    inputs.iter().map(|input| input.glob().clone()).collect()
+}
+
+fn select_listed(
+    spec: &InputSpec,
+    view_root: &AbsoluteSystemPath,
+    full_package_path: &AbsoluteSystemPath,
+    inclusions: &[ResolvedInput],
+    exclusions: &[ResolvedInput],
+    exact: bool,
+) -> Result<Vec<SelectedFile>, Error> {
+    let exact_exclusions = if exact {
+        crate::package_deps::exclusion_matcher(exclusions.iter().map(ResolvedInput::as_str))?
+    } else {
+        None
+    };
+    let inclusion_globs = resolved_globs(inclusions);
+    let exclusion_globs = resolved_globs(exclusions);
+    let files = globwalk::globwalk_with_settings(
+        &spec.turbo_root,
+        &inclusion_globs,
+        &exclusion_globs,
+        globwalk::WalkType::Files,
+        globwalk::Settings::default().follow_links_within_base(),
+    )?;
+    let mut selected = Vec::with_capacity(files.len());
+    for entry in files {
+        if let Some(exact_exclusions) = exact_exclusions.as_ref() {
+            let root_relative =
+                AnchoredSystemPathBuf::relative_path_between(&spec.turbo_root, &entry);
+            if exact_exclusions.is_excluded(&root_relative) {
+                continue;
+            }
+        }
+        selected.push(selected_file(view_root, full_package_path, entry));
+    }
+    Ok(selected)
 }
 
 fn selected_file(
@@ -321,15 +485,18 @@ fn select_inputs_and_default_files(
     view: &dyn SourceView,
     view_root: &AbsoluteSystemPath,
     full_package_path: &AbsoluteSystemPath,
-    inclusions: &[ValidatedGlob],
-    exclusions: &[ValidatedGlob],
+    inclusions: &[ResolvedInput],
+    exclusions: &[ResolvedInput],
 ) -> Result<Vec<SelectedFile>, Error> {
-    let mut selected = select_default_files(spec, view, view_root, full_package_path, exclusions)?;
-    if !inclusions.is_empty() {
+    let inclusion_globs = resolved_globs(inclusions);
+    let exclusion_globs = resolved_globs(exclusions);
+    let mut selected =
+        select_default_files(spec, view, view_root, full_package_path, &exclusion_globs)?;
+    if !inclusion_globs.is_empty() {
         let files = globwalk::globwalk_with_settings(
             &spec.turbo_root,
-            inclusions,
-            exclusions,
+            &inclusion_globs,
+            &exclusion_globs,
             globwalk::WalkType::Files,
             globwalk::Settings::default().follow_links_within_base(),
         )?;
@@ -340,7 +507,7 @@ fn select_inputs_and_default_files(
     }
 
     let exclude_matcher =
-        crate::package_deps::exclusion_matcher(exclusions.iter().map(ValidatedGlob::as_str))?;
+        crate::package_deps::exclusion_matcher(exclusions.iter().map(ResolvedInput::as_str))?;
     if let Some(exclude_matcher) = exclude_matcher {
         let package_unix_path = spec.package_path.to_unix();
         selected.retain(|file| {

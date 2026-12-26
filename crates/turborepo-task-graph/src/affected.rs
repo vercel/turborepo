@@ -10,10 +10,10 @@
 use std::collections::HashMap;
 
 use turborepo_repository::package_graph::{PackageGraph, PackageName};
+use turborepo_scm::input_matching::{CompiledEffectiveInputs, GlobCache};
 use turborepo_task_id::TaskId;
 use turborepo_types::{
     EffectiveTaskInputs, TaskDefinition, TaskInputChanges, TaskInputs, TaskOutputs,
-    task_input_matching::{CompiledEffectiveInputs, GlobCache},
 };
 
 use crate::{Built, TaskGraph};
@@ -103,12 +103,17 @@ pub fn match_tasks_against_changed_files(
 
         let cache_key = (pkg_str.clone(), inputs);
         if !compiled_cache.contains_key(&cache_key) {
-            let compiled = CompiledEffectiveInputs::compile(inputs, &pkg_str, &mut glob_cache)
-                .map_err(|error| AffectednessError::InvalidGlob {
-                    task: task_id.clone(),
-                    glob: error.glob,
-                    error: error.error.to_string(),
-                })?;
+            let compiled = CompiledEffectiveInputs::compile(
+                inputs,
+                pkg_dep_graph.repo_root(),
+                pkg_dir,
+                &mut glob_cache,
+            )
+            .map_err(|error| AffectednessError::InvalidGlob {
+                task: task_id.clone(),
+                glob: error.glob,
+                error: error.error.to_string(),
+            })?;
             compiled_cache.insert(cache_key.clone(), compiled);
         }
         let compiled = &compiled_cache[&cache_key];
@@ -197,7 +202,7 @@ mod tests {
 
     // Single-file matching (default inputs, exclusions, explicit globs,
     // $TURBO_ROOT$ traversal) is thoroughly tested in
-    // `turborepo_types::task_input_matching::tests`. The tests below only
+    // `turborepo_scm::input_matching::tests`. The tests below only
     // cover behavior unique to `match_tasks_against_changed_files`:
     // multi-task iteration, the DEFAULT_TASK_INPUTS fallback, and the
     // cross-package $TURBO_ROOT$ scenario that motivated this module.

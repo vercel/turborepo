@@ -13,7 +13,6 @@
 //! - [`HashTrackerInfo`]: Provides access to task hash information
 
 pub mod output_plan;
-pub mod task_input_matching;
 
 use std::{fmt, str::FromStr, sync::Arc};
 

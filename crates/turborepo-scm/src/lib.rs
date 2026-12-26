@@ -34,6 +34,7 @@ mod git_cli;
 mod git_state;
 mod hash_object;
 mod ignore_snapshot;
+pub mod input_matching;
 pub mod input_selection;
 mod ls_tree;
 pub mod manual;
