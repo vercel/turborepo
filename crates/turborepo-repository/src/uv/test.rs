@@ -1145,7 +1145,12 @@ async fn observed_uv_workspace_builds_native_graph_and_quality_plan_without_uv()
         .iter()
         .map(|package| package.name().unwrap())
         .collect::<std::collections::HashSet<_>>();
-    assert_eq!(names, ["py-app", "py-lib", "acme"].into());
+    assert_eq!(
+        names,
+        ["py-app", "py-lib", "acme"]
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+    );
 
     let graph = crate::package_graph::PackageGraph::builder_optional(&root, None)
         .with_package_jsons(Some(HashMap::new()))
