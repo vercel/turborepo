@@ -71,29 +71,64 @@ pub fn turbo_command_with_binary(binary: &Path, test_dir: &Path) -> Command {
     cmd
 }
 
+/// Every environment edit a test run makes, in order, for both the spawned
+/// `turbo` binary and an in-process run.
+///
+/// `None` removes the variable. Ambient keys come first, so the suppression
+/// values below win over any of them that happen to name the same variable.
+pub(crate) fn test_env_edits(
+    test_dir: &Path,
+    ambient_keys: impl IntoIterator<Item = OsString>,
+) -> Vec<(OsString, Option<OsString>)> {
+    let mut edits: Vec<(OsString, Option<OsString>)> =
+        ambient_keys.into_iter().map(|key| (key, None)).collect();
+
+    if let Ok(corepack_dir) = corepack_dir_for_test_dir(test_dir)
+        && corepack_dir.exists()
+    {
+        edits.push((
+            OsString::from("PATH"),
+            Some(OsString::from(prepend_to_path(&corepack_dir))),
+        ));
+        edits.push((
+            OsString::from("COREPACK_HOME"),
+            Some(corepack_home().into_os_string()),
+        ));
+    }
+
+    for (key, value) in [
+        ("TURBO_GLOBAL_WARNING_DISABLED", "1"),
+        ("TURBO_PRINT_VERSION_DISABLED", "1"),
+        ("DO_NOT_TRACK", "1"),
+        ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+        // Safety net against interactive Corepack prompts if the pre-warmed cache is cold.
+        ("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0"),
+    ] {
+        edits.push((OsString::from(key), Some(OsString::from(value))));
+    }
+    for key in ["CI", "GITHUB_ACTIONS"] {
+        edits.push((OsString::from(key), None));
+    }
+
+    edits
+}
+
 fn apply_turbo_env(
     cmd: &mut Command,
     test_dir: &Path,
     ambient_keys: impl IntoIterator<Item = OsString>,
 ) {
-    if let Ok(corepack_dir) = corepack_dir_for_test_dir(test_dir)
-        && corepack_dir.exists()
-    {
-        cmd.env("PATH", prepend_to_path(&corepack_dir))
-            .env("COREPACK_HOME", corepack_home());
+    for (key, value) in test_env_edits(test_dir, ambient_keys) {
+        match value {
+            Some(value) => {
+                cmd.env(key, value);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
     }
-    for key in ambient_keys {
-        cmd.env_remove(&key);
-    }
-    cmd.env("TURBO_GLOBAL_WARNING_DISABLED", "1")
-        .env("TURBO_PRINT_VERSION_DISABLED", "1")
-        .env("DO_NOT_TRACK", "1")
-        .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
-        // Safety net against interactive Corepack prompts if the pre-warmed cache is cold.
-        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
-        .env_remove("CI")
-        .env_remove("GITHUB_ACTIONS")
-        .current_dir(test_dir);
+    cmd.current_dir(test_dir);
 }
 
 /// Runs `turbo` in `test_dir` with standard environment isolation, a fresh
@@ -119,7 +154,7 @@ mod tests {
         process::Command,
     };
 
-    use super::{apply_turbo_env, is_ambient_turbo_env_key};
+    use super::{apply_turbo_env, is_ambient_turbo_env_key, test_env_edits};
 
     #[test]
     fn classifies_ambient_turbo_env_keys() {
@@ -143,6 +178,31 @@ mod tests {
                 "expected {key} not to be classified as ambient turbo env"
             );
         }
+    }
+
+    #[test]
+    fn in_process_edits_match_the_spawned_command_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let ambient = [
+            "TURBO_TEAM",
+            "TURBO_GLOBAL_WARNING_DISABLED",
+            "RUSTC_WRAPPER",
+        ]
+        .into_iter()
+        .map(OsString::from);
+        let mut cmd = Command::new(Path::new("fake-turbo"));
+        apply_turbo_env(&mut cmd, dir.path(), ambient.clone());
+        let command_envs: HashMap<OsString, Option<OsString>> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(ToOwned::to_owned)))
+            .collect();
+
+        let mut run_envs: HashMap<OsString, Option<OsString>> = HashMap::new();
+        for (key, value) in test_env_edits(dir.path(), ambient) {
+            run_envs.insert(key, value);
+        }
+
+        assert_eq!(command_envs, run_envs);
     }
 
     #[test]

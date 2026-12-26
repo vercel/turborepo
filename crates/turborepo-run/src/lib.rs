@@ -53,7 +53,9 @@ use turborepo_query_api::{QueryTaskHash, QueryTaskId, TaskHashError};
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageNode};
 pub use turborepo_run_cache::RunCache;
 pub use turborepo_run_context::Workspace;
-use turborepo_run_summary::{GlobalEnvVarSummary, GlobalHashSummary, RunTracker, SummaryConfig};
+use turborepo_run_summary::{
+    GlobalEnvVarSummary, GlobalHashSummary, RunReport as SummaryReport, RunTracker, SummaryConfig,
+};
 use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_scope::Selection;
 use turborepo_signals::SignalHandler;
@@ -157,6 +159,10 @@ pub struct Run {
     session: RunSession,
     remote_cache_status: RemoteCacheStatus,
     services: RunServices,
+    /// Whether the caller asked for a typed report of the finished run.
+    report_requested: bool,
+    /// The report from the most recent visit, when one was requested.
+    report: Arc<std::sync::Mutex<Option<SummaryReport>>>,
 }
 
 /// Task hashes keyed by task identity, as a dry-run summary reports them.
@@ -428,6 +434,12 @@ impl Run {
     /// The remote cache status resolved for this session.
     pub fn remote_cache_status(&self) -> RemoteCacheStatus {
         self.remote_cache_status
+    }
+
+    /// The typed report of the run that finished, when the caller asked for one
+    /// with [`builder::RunBuilder::with_report`].
+    pub fn report(&self) -> Option<turborepo_run_summary::RunReport> {
+        self.report.lock().ok().and_then(|slot| slot.clone())
     }
 
     /// Emit run prelude through `turborepo_log`. In stream mode,
@@ -728,7 +740,8 @@ impl Run {
             Vendor::get_user(),
             self.session.observability_handle().cloned(),
         )
-        .with_scm_state_prefetch(scm_state_prefetch);
+        .with_scm_state_prefetch(scm_state_prefetch)
+        .with_report(self.report_requested);
 
         let run_opts = &self.plan.opts.run_opts;
         // The task graph reads execution settings from a plain struct the run
@@ -820,7 +833,7 @@ impl Run {
             self.services.processes.stop().await;
         }
 
-        visitor
+        let report = visitor
             .finish(
                 exit_code,
                 &self.plan.filtered_pkgs,
@@ -830,6 +843,9 @@ impl Run {
                 self.plan.opts.scope_opts.pkg_inference_root.as_deref(),
             )
             .await?;
+        if let Ok(mut slot) = self.report.lock() {
+            *slot = report;
+        }
 
         debug!("visitor.finish() completed, run cleanup done");
 

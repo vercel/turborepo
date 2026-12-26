@@ -14,7 +14,8 @@ use anyhow::{Context, Result};
 
 use crate::repo::GitSetup;
 
-fn workspace_root() -> Result<PathBuf> {
+/// The canonical path to the Cargo workspace this testkit is built in.
+pub fn workspace_root() -> Result<PathBuf> {
     let root = match std::env::var_os("CARGO_WORKSPACE_DIR").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
