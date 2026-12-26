@@ -1,0 +1,3441 @@
+use std::collections::{HashMap, HashSet};
+
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, IntoUnix};
+
+use super::{
+    contributor::*, layout::*, metadata::*, resolution::*, static_manifest::*, tasks::*, *,
+};
+use crate::{
+    external_resolution::{ExternalResolutionData, ResolutionCompleteness},
+    package_json::DependencyKind,
+    relationships::Relationship,
+    task_contracts::TaskContract,
+    toolchain::{
+        self, DiscoveredPackage, ProbeEnv, RepositoryContributor, ToolchainId, WorkspaceRoot,
+    },
+};
+
+#[test]
+fn full_metadata_discovers_only_workspace_members() {
+    let (_temp, root) = tempdir_root();
+    let member_manifest = root.join_components(&["crates", "member", CARGO_TOML]);
+    let metadata = Metadata {
+        packages: vec![
+            MetadataPackage {
+                id: "member 0.1.0 (path+file:///repo/crates/member)".to_string(),
+                name: "member".to_string(),
+                source: None,
+                manifest_path: member_manifest.to_string(),
+                dependencies: Vec::new(),
+                targets: Vec::new(),
+            },
+            MetadataPackage {
+                id: "registry 1.0.0 (registry+https://example.com/index)".to_string(),
+                name: "registry".to_string(),
+                source: Some("registry+https://example.com/index".to_string()),
+                manifest_path: "/registry/registry-1.0.0/Cargo.toml".to_string(),
+                dependencies: Vec::new(),
+                targets: Vec::new(),
+            },
+        ],
+        workspace_members: HashSet::from([
+            "member 0.1.0 (path+file:///repo/crates/member)".to_string()
+        ]),
+        target_directory: root.join_component("target").to_string(),
+        metadata: serde_json::json!({ "name": "workspace" }),
+        resolve: None,
+    };
+
+    let workspace = workspace_from_metadata(&root, &metadata).unwrap();
+    assert!(workspace.has_packages);
+    assert_eq!(workspace.crates.len(), 1);
+    assert_eq!(workspace.crates[0].name, "member");
+}
+
+/// Cargo's metadata is a toolchain observation; graph interpretation is
+/// deterministic and can be tested without running cargo or the CLI.
+#[test]
+fn metadata_relationships_keep_cycle_closing_dev_inputs_without_task_cycles() {
+    let (_temp, root) = tempdir_root();
+    let crate_at = |name: &str, dependencies: Vec<(&str, DependencyKind)>| ParsedCrate {
+        name: name.to_string(),
+        manifest_path: root.join_components(&["crates", name, CARGO_TOML]),
+        dependencies: dependencies
+            .into_iter()
+            .map(|(target, kind)| ResolvedDep {
+                target: target.to_string(),
+                kind,
+            })
+            .collect(),
+        deliverables: Vec::new(),
+        manifest_alters_output_layout: false,
+    };
+    let crates = connect_crates(vec![
+        crate_at("app", vec![("lib", DependencyKind::Production)]),
+        crate_at("lib", vec![("test-util", DependencyKind::Development)]),
+        crate_at("test-util", vec![("lib", DependencyKind::Production)]),
+    ]);
+    let relation = |name: &str| {
+        &crates
+            .iter()
+            .find(|item| item.name == name)
+            .unwrap()
+            .relationships
+    };
+    assert_eq!(
+        relation("app"),
+        &vec![Relationship::internal("lib", DependencyKind::Production)]
+    );
+    assert_eq!(
+        relation("lib"),
+        &vec![Relationship::internal_input(
+            "test-util",
+            DependencyKind::Development
+        )]
+    );
+    assert_eq!(
+        relation("test-util"),
+        &vec![Relationship::internal("lib", DependencyKind::Production)]
+    );
+}
+
+/// A registry dependency redirected to a workspace member by a local
+/// `[patch]` has no declared `path`: only Cargo's resolved graph relates
+/// the two crates.
+#[test]
+fn resolved_graph_relates_a_registry_dependency_patched_to_a_member() {
+    let (_temp, root) = tempdir_root();
+    let app_id = "path+file:///repo/crates/app#0.1.0".to_string();
+    let lib_id = "path+file:///repo/crates/lib#0.1.0".to_string();
+    let metadata = Metadata {
+        packages: vec![
+            MetadataPackage {
+                id: app_id.clone(),
+                name: "app".to_string(),
+                source: None,
+                manifest_path: root
+                    .join_components(&["crates", "app", CARGO_TOML])
+                    .to_string(),
+                dependencies: vec![MetadataDependency {
+                    path: None,
+                    kind: None,
+                    optional: false,
+                }],
+                targets: Vec::new(),
+            },
+            MetadataPackage {
+                id: lib_id.clone(),
+                name: "lib".to_string(),
+                source: None,
+                manifest_path: root
+                    .join_components(&["crates", "lib", CARGO_TOML])
+                    .to_string(),
+                dependencies: Vec::new(),
+                targets: Vec::new(),
+            },
+        ],
+        workspace_members: HashSet::from([app_id.clone(), lib_id.clone()]),
+        target_directory: root.join_component("target").to_string(),
+        metadata: serde_json::json!({ "name": "workspace" }),
+        resolve: Some(MetadataResolve {
+            nodes: vec![
+                MetadataResolveNode {
+                    id: app_id,
+                    deps: vec![MetadataResolveDep {
+                        pkg: lib_id.clone(),
+                        dep_kinds: vec![MetadataResolveDependencyKind { kind: None }],
+                    }],
+                },
+                MetadataResolveNode {
+                    id: lib_id,
+                    deps: Vec::new(),
+                },
+            ],
+        }),
+    };
+
+    let workspace = workspace_from_metadata(&root, &metadata).unwrap();
+    assert!(
+        workspace.internal_relationships_resolved,
+        "a resolved graph establishes local relationships"
+    );
+    let app = workspace
+        .crates
+        .iter()
+        .find(|cargo_crate| cargo_crate.name == "app")
+        .unwrap();
+    assert_eq!(
+        app.relationships,
+        vec![Relationship::internal("lib", DependencyKind::Production)]
+    );
+}
+
+/// Resolved edges keep their dependency kinds and drop packages outside
+/// the workspace, which the lockfile closure hashes instead.
+#[test]
+fn resolved_graph_preserves_dependency_kinds_and_skips_external_packages() {
+    let (_temp, root) = tempdir_root();
+    let app_id = "path+file:///repo/crates/app#0.1.0".to_string();
+    let lib_id = "path+file:///repo/crates/lib#0.1.0".to_string();
+    let test_util_id = "path+file:///repo/crates/test-util#0.1.0".to_string();
+    let registry_id = "registry+https://github.com/rust-lang/crates.io-index#registry@1.0.0";
+    let member = |id: &str, name: &str| MetadataPackage {
+        id: id.to_string(),
+        name: name.to_string(),
+        source: None,
+        manifest_path: root
+            .join_components(&["crates", name, CARGO_TOML])
+            .to_string(),
+        dependencies: Vec::new(),
+        targets: Vec::new(),
+    };
+    let metadata = Metadata {
+        packages: vec![
+            member(&app_id, "app"),
+            member(&lib_id, "lib"),
+            member(&test_util_id, "test-util"),
+            MetadataPackage {
+                id: registry_id.to_string(),
+                name: "registry".to_string(),
+                source: Some("registry+https://github.com/rust-lang/crates.io-index".to_string()),
+                manifest_path: "/registry/registry-1.0.0/Cargo.toml".to_string(),
+                dependencies: Vec::new(),
+                targets: Vec::new(),
+            },
+        ],
+        workspace_members: HashSet::from([app_id.clone(), lib_id.clone(), test_util_id.clone()]),
+        target_directory: root.join_component("target").to_string(),
+        metadata: serde_json::json!({ "name": "workspace" }),
+        resolve: Some(MetadataResolve {
+            nodes: vec![
+                MetadataResolveNode {
+                    id: app_id,
+                    deps: vec![
+                        MetadataResolveDep {
+                            pkg: lib_id.clone(),
+                            dep_kinds: vec![MetadataResolveDependencyKind { kind: None }],
+                        },
+                        MetadataResolveDep {
+                            pkg: test_util_id.clone(),
+                            dep_kinds: vec![MetadataResolveDependencyKind {
+                                kind: Some("dev".to_string()),
+                            }],
+                        },
+                        MetadataResolveDep {
+                            pkg: registry_id.to_string(),
+                            dep_kinds: vec![MetadataResolveDependencyKind { kind: None }],
+                        },
+                    ],
+                },
+                MetadataResolveNode {
+                    id: lib_id,
+                    deps: Vec::new(),
+                },
+                MetadataResolveNode {
+                    id: test_util_id,
+                    deps: Vec::new(),
+                },
+            ],
+        }),
+    };
+
+    let workspace = workspace_from_metadata(&root, &metadata).unwrap();
+    let app = workspace
+        .crates
+        .iter()
+        .find(|cargo_crate| cargo_crate.name == "app")
+        .unwrap();
+    assert_eq!(
+        app.relationships,
+        vec![
+            Relationship::internal("lib", DependencyKind::Production),
+            Relationship::internal("test-util", DependencyKind::Development),
+        ]
+    );
+}
+
+/// Without a resolved graph, manifest-only discovery keeps declared path
+/// dependencies and reports the relationships as unresolved.
+#[test]
+fn unresolved_metadata_falls_back_to_declared_paths() {
+    let (_temp, root) = tempdir_root();
+    let app_manifest = root.join_components(&["crates", "app", CARGO_TOML]);
+    let lib_manifest = root.join_components(&["crates", "lib", CARGO_TOML]);
+    let metadata = Metadata {
+        packages: vec![
+            MetadataPackage {
+                id: "path+file:///repo/crates/app#0.1.0".to_string(),
+                name: "app".to_string(),
+                source: None,
+                manifest_path: app_manifest.to_string(),
+                dependencies: vec![MetadataDependency {
+                    path: Some(root.join_components(&["crates", "lib"]).to_string()),
+                    kind: None,
+                    optional: false,
+                }],
+                targets: Vec::new(),
+            },
+            MetadataPackage {
+                id: "path+file:///repo/crates/lib#0.1.0".to_string(),
+                name: "lib".to_string(),
+                source: None,
+                manifest_path: lib_manifest.to_string(),
+                dependencies: Vec::new(),
+                targets: Vec::new(),
+            },
+        ],
+        workspace_members: HashSet::from([
+            "path+file:///repo/crates/app#0.1.0".to_string(),
+            "path+file:///repo/crates/lib#0.1.0".to_string(),
+        ]),
+        target_directory: root.join_component("target").to_string(),
+        metadata: serde_json::json!({ "name": "workspace" }),
+        resolve: None,
+    };
+
+    let workspace = workspace_from_metadata(&root, &metadata).unwrap();
+    assert!(!workspace.internal_relationships_resolved);
+    let app = workspace
+        .crates
+        .iter()
+        .find(|cargo_crate| cargo_crate.name == "app")
+        .unwrap();
+    assert_eq!(
+        app.relationships,
+        vec![Relationship::internal("lib", DependencyKind::Production)]
+    );
+}
+
+/// A member missing from the resolved graph leaves local relationships
+/// unverified even when a graph was reported.
+#[test]
+fn member_missing_from_resolved_graph_is_unresolved() {
+    let (_temp, root) = tempdir_root();
+    let app_id = "path+file:///repo/crates/app#0.1.0".to_string();
+    let lib_id = "path+file:///repo/crates/lib#0.1.0".to_string();
+    let metadata = Metadata {
+        packages: vec![
+            MetadataPackage {
+                id: app_id.clone(),
+                name: "app".to_string(),
+                source: None,
+                manifest_path: root
+                    .join_components(&["crates", "app", CARGO_TOML])
+                    .to_string(),
+                dependencies: Vec::new(),
+                targets: Vec::new(),
+            },
+            MetadataPackage {
+                id: lib_id.clone(),
+                name: "lib".to_string(),
+                source: None,
+                manifest_path: root
+                    .join_components(&["crates", "lib", CARGO_TOML])
+                    .to_string(),
+                dependencies: Vec::new(),
+                targets: Vec::new(),
+            },
+        ],
+        workspace_members: HashSet::from([app_id.clone(), lib_id.clone()]),
+        target_directory: root.join_component("target").to_string(),
+        metadata: serde_json::json!({ "name": "workspace" }),
+        resolve: Some(MetadataResolve {
+            nodes: vec![MetadataResolveNode {
+                id: app_id,
+                deps: Vec::new(),
+            }],
+        }),
+    };
+
+    let workspace = workspace_from_metadata(&root, &metadata).unwrap();
+    assert!(!workspace.internal_relationships_resolved);
+}
+
+#[test]
+fn crates_register_scoped_tasks() {
+    let details = |kind, deliverables| CargoPackageDetails {
+        kind,
+        deliverables,
+        manifest_alters_output_layout: false,
+    };
+    let deliverable = |name: &str, kind| Deliverable {
+        name: name.to_string(),
+        kind,
+    };
+    let verification = ["test", "check", "lint", "format"];
+
+    for entrypoint in [
+        details(
+            CargoPackageKind::Entrypoint,
+            vec![deliverable("ffi", DeliverableKind::Cdylib)],
+        ),
+        details(
+            CargoPackageKind::Entrypoint,
+            vec![
+                deliverable("one", DeliverableKind::Bin),
+                deliverable("two", DeliverableKind::Bin),
+            ],
+        ),
+    ] {
+        let tasks = registered_tasks(&entrypoint);
+        assert_eq!(
+            tasks,
+            ["build"]
+                .into_iter()
+                .chain(verification)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    let binary = details(
+        CargoPackageKind::Entrypoint,
+        vec![deliverable("app", DeliverableKind::Bin)],
+    );
+    assert_eq!(
+        registered_tasks(&binary),
+        ["build", "run", "dev"]
+            .into_iter()
+            .chain(verification)
+            .collect::<Vec<_>>()
+    );
+
+    let library = details(CargoPackageKind::Library, Vec::new());
+    assert_eq!(
+        registered_tasks(&library),
+        ["build"]
+            .into_iter()
+            .chain(verification)
+            .collect::<Vec<_>>()
+    );
+}
+
+fn tempdir_root() -> (tempfile::TempDir, AbsoluteSystemPathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    // dunce: `cargo metadata` reports plain (non-verbatim) paths on
+    // Windows, so the fixture root must be plain too.
+    let root = AbsoluteSystemPathBuf::new(
+        dunce::canonicalize(tmp.path())
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+    )
+    .unwrap();
+    (tmp, root)
+}
+
+fn write(root: &AbsoluteSystemPathBuf, rel: &[&str], contents: &str) {
+    let path = root.join_components(rel);
+    std::fs::create_dir_all(path.parent().unwrap().as_std_path()).unwrap();
+    std::fs::write(path.as_std_path(), contents).unwrap();
+}
+
+fn generate_lockfile(root: &AbsoluteSystemPath) {
+    let output = std::process::Command::new("cargo")
+        .arg("generate-lockfile")
+        .current_dir(root.as_std_path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "failed to generate fixture lockfile: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn write_local_dependency_workspace(
+    root: &AbsoluteSystemPathBuf,
+    dependency_table: &str,
+    exclude_local: bool,
+) {
+    let exclude = if exclude_local {
+        "exclude = [\"crates/local\"]\n"
+    } else {
+        ""
+    };
+    write(
+        root,
+        &["Cargo.toml"],
+        &format!("[workspace]\nmembers = [\"crates/app\"]\n{exclude}resolver = \"2\"\n"),
+    );
+    write(
+        root,
+        &["crates", "app", "Cargo.toml"],
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n{dependency_table}"
+        ),
+    );
+    write(root, &["crates", "app", "src", "main.rs"], "fn main() {}\n");
+    write(
+        root,
+        &["crates", "local", "Cargo.toml"],
+        "[package]\nname = \"local\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(root, &["crates", "local", "src", "lib.rs"], "");
+    generate_lockfile(root);
+}
+
+/// Write a small workspace: `app` (bin) depends on `lib-a` (lib), plus a
+/// dev-dep cycle between `lib-a` and `lib-a-test-util`.
+fn write_fixture_workspace(root: &AbsoluteSystemPathBuf) {
+    write(
+        root,
+        &["Cargo.toml"],
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.metadata]\nname = \
+         \"fixture-ws\"\n",
+    );
+    write(
+        root,
+        &["crates", "app", "Cargo.toml"],
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nlib-a = { path = \"../lib-a\" }\n",
+    );
+    write(root, &["crates", "app", "src", "main.rs"], "fn main() {}\n");
+    write(
+        root,
+        &["crates", "lib-a", "Cargo.toml"],
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dev-dependencies]\nlib-a-test-util = { path = \"../lib-a-test-util\" }\n",
+    );
+    write(root, &["crates", "lib-a", "src", "lib.rs"], "");
+    write(
+        root,
+        &["crates", "lib-a-test-util", "Cargo.toml"],
+        "[package]\nname = \"lib-a-test-util\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nlib-a = { path = \"../lib-a\" }\n",
+    );
+    write(root, &["crates", "lib-a-test-util", "src", "lib.rs"], "");
+    // The lockfile must match the manifests exactly: discovery validates
+    // it with `cargo metadata --locked` before computing closures.
+    write(
+        root,
+        &["Cargo.lock"],
+        r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["lib-a"]
+
+[[package]]
+name = "lib-a"
+version = "0.1.0"
+dependencies = ["lib-a-test-util"]
+
+[[package]]
+name = "lib-a-test-util"
+version = "0.1.0"
+dependencies = ["lib-a"]
+"#,
+    );
+}
+
+#[test]
+fn test_validate_lockfile_rejects_missing_and_stale_files() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+    let lock_path = root.join_component(CARGO_LOCK);
+    let original_lock = lock_path.read_to_string().unwrap();
+
+    validate_lockfile(&root).unwrap();
+    assert_eq!(lock_path.read_to_string().unwrap(), original_lock);
+
+    write(
+        &root,
+        &["crates", "app", "Cargo.toml"],
+        "[package]\nname = \"app\"\nversion = \"0.2.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nlib-a = { path = \"../lib-a\" }\n",
+    );
+    let error = validate_lockfile(&root).unwrap_err();
+    assert!(matches!(error, Error::InvalidLockfile { .. }));
+    assert_eq!(lock_path.read_to_string().unwrap(), original_lock);
+
+    std::fs::remove_file(lock_path.as_std_path()).unwrap();
+    let error = validate_lockfile(&root).unwrap_err();
+    assert!(matches!(error, Error::MissingLockfile));
+}
+
+#[test]
+fn test_validate_lockfile_accepts_automatic_path_member() {
+    let (_tmp, root) = tempdir_root();
+    write_local_dependency_workspace(
+        &root,
+        "[dependencies]\nlocal = { path = \"../local\" }\n",
+        false,
+    );
+
+    validate_lockfile(&root).unwrap();
+}
+
+#[test]
+fn test_validate_lockfile_rejects_nonmember_path_dependency_kinds() {
+    for dependency_table in [
+        "[dependencies]\nlocal = { path = \"../local\" }\n",
+        "[build-dependencies]\nlocal = { path = \"../local\" }\n",
+        "[dev-dependencies]\nlocal = { path = \"../local\" }\n",
+        "[target.'cfg(target_os = \"none\")'.dependencies]\nlocal = { path = \"../local\" }\n",
+        "[dependencies]\nlocal = { path = \"../local\", optional = true }\n",
+    ] {
+        let (_tmp, root) = tempdir_root();
+        write_local_dependency_workspace(&root, dependency_table, true);
+
+        let error = validate_lockfile(&root).unwrap_err();
+        assert!(
+            matches!(error, Error::NonMemberLocalPackage { ref name, .. } if name == "local"),
+            "unexpected validation result for {dependency_table:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn test_validate_lockfile_rejects_outside_repository_path_dependency() {
+    let (_tmp, root) = tempdir_root();
+    let repo = root.join_component("repo");
+    let outside = root.join_component("outside");
+    write(
+        &repo,
+        &["Cargo.toml"],
+        "[workspace]\nmembers = [\"crates/app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &repo,
+        &["crates", "app", "Cargo.toml"],
+        &format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
+             \"2021\"\n\n[dependencies]\noutside = {{ path = '{}' }}\n",
+            outside.as_str().into_unix()
+        ),
+    );
+    write(
+        &repo,
+        &["crates", "app", "src", "main.rs"],
+        "fn main() {}\n",
+    );
+    write(
+        &outside,
+        &["Cargo.toml"],
+        "[package]\nname = \"outside\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&outside, &["src", "lib.rs"], "");
+    generate_lockfile(&repo);
+
+    let error = validate_lockfile(&repo).unwrap_err();
+    assert!(
+        matches!(error, Error::OutsideRepositoryLocalPackage { ref name, .. } if name == "outside"),
+        "unexpected validation result: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_toolchain_accepts_root_package() {
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &["Cargo.toml"],
+        "[package]\nname = \"root-package\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[workspace]\nmembers = []\nresolver = \"2\"\n\n[workspace.metadata]\nname = \
+         \"root-workspace\"\n",
+    );
+    write(&root, &["src", "lib.rs"], "");
+    generate_lockfile(&root);
+
+    let discovered = CargoContributor::new(root)
+        .discover_packages()
+        .await
+        .unwrap();
+    let names: Vec<_> = discovered
+        .packages()
+        .iter()
+        .filter_map(|package| package.clone().into_parts().name)
+        .collect();
+    assert_eq!(names, ["root-package", "root-workspace"]);
+}
+
+fn output_test_workspace(root: &AbsoluteSystemPath) -> CargoWorkspaceDetails {
+    CargoWorkspaceDetails {
+        target_directory: root.join_component(TARGET_DIR),
+        host_target: Some("x86_64-unknown-linux-gnu".to_string()),
+        supported_targets: HashSet::from([
+            "x86_64-unknown-linux-gnu".to_string(),
+            "aarch64-apple-darwin".to_string(),
+            "x86_64-pc-windows-msvc".to_string(),
+        ]),
+        compiler_identified: true,
+        repository_config_alters_output_layout: false,
+        repository_config_untracked: false,
+        external_config_present: false,
+        manifest_alters_profile_dirs: false,
+        internal_relationships_resolved: true,
+    }
+}
+
+fn output_test_package() -> CargoPackageDetails {
+    CargoPackageDetails {
+        kind: CargoPackageKind::Entrypoint,
+        deliverables: vec![Deliverable {
+            name: "app".to_string(),
+            kind: DeliverableKind::Bin,
+        }],
+        manifest_alters_output_layout: false,
+    }
+}
+
+fn workspace_with_config_influence(
+    root: &AbsoluteSystemPathBuf,
+    influence: &CargoConfigInfluence,
+) -> CargoWorkspaceDetails {
+    let mut workspace = output_test_workspace(root);
+    workspace.repository_config_alters_output_layout = influence.repository_alters_output_layout;
+    workspace.repository_config_untracked = influence.repository_config_untracked;
+    workspace.external_config_present = influence.external_present;
+    workspace
+}
+
+fn derived_build_io(
+    root: &AbsoluteSystemPathBuf,
+    workspace: CargoWorkspaceDetails,
+    environment: &toolchain::TaskIOEnvironment,
+) -> toolchain::DerivedTaskIO {
+    let contributor = CargoContributor::new(root.clone());
+    let package = task_context(&contributor, root, "app", "crates/app");
+    let contract = CargoTaskContract::new(root.clone(), output_test_package(), Some(workspace));
+    let args: [String; 0] = [];
+    contract
+        .derived_task_io(
+            &package,
+            "build",
+            "../..",
+            &[],
+            true,
+            &toolchain::TaskIOContext {
+                task_args: Some(&args),
+                environment,
+            },
+        )
+        .unwrap()
+}
+
+fn assert_untracked_repository_config_io(
+    root: &AbsoluteSystemPathBuf,
+    influence: &CargoConfigInfluence,
+) {
+    let io = derived_build_io(
+        root,
+        workspace_with_config_influence(root, influence),
+        &toolchain::TaskIOEnvironment::default(),
+    );
+    assert_eq!(io.input_safety, toolchain::DerivedInputSafety::Untracked);
+    assert_eq!(io.outputs, toolchain::DerivedOutputs::Unavailable);
+    assert_eq!(
+        io.cache_reason.as_deref(),
+        Some("repository Cargo configuration cannot be hashed safely")
+    );
+    assert!(
+        io.input_globs.iter().all(|input| {
+            !input.ends_with(".cargo/config.toml") && !input.ends_with(".cargo/config")
+        }),
+        "unsafe repository config must not be a hash input: {:?}",
+        io.input_globs
+    );
+}
+
+#[test]
+fn test_location_only_environment_is_projected_but_not_hashed_verbatim() {
+    for variable in [
+        "CARGO_BUILD_ARTIFACT_DIR",
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_HOME",
+        "CARGO_TARGET_DIR",
+        "RUSTUP_HOME",
+    ] {
+        assert!(!HASHED_ENV_VARS.contains(&variable));
+        assert!(TASK_IO_ENV_VARS.contains(&variable));
+    }
+}
+
+#[test]
+fn test_rustup_selector_and_location_environment_are_classified() {
+    assert!(HASHED_ENV_VARS.contains(&"RUSTUP_TOOLCHAIN"));
+    assert!(TASK_IO_ENV_VARS.contains(&"RUSTUP_TOOLCHAIN"));
+    assert!(!HASHED_ENV_VARS.contains(&"RUSTUP_HOME"));
+    assert!(TASK_IO_ENV_VARS.contains(&"RUSTUP_HOME"));
+    assert!(!HASHED_ENV_VARS.contains(&"RUSTUP_DIST_SERVER"));
+    assert!(!TASK_IO_ENV_VARS.contains(&"RUSTUP_UPDATE_ROOT"));
+}
+
+#[test]
+fn test_cargo_output_arguments_resolve_profiles_and_selectors() {
+    for (args, expected) in [
+        (vec![], Some("debug")),
+        (vec!["--release"], Some("release")),
+        (vec!["-r"], Some("release")),
+        (vec!["--profile", "dev"], Some("debug")),
+        (vec!["--profile=test"], Some("debug")),
+        (vec!["--profile=release"], Some("release")),
+        (vec!["--profile", "bench"], Some("release")),
+        (vec!["--profile=ci"], Some("ci")),
+    ] {
+        let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            cargo_output_arguments(&args)
+                .map(|arguments| arguments.profile)
+                .as_deref(),
+            expected
+        );
+    }
+    let selectors = [
+        "--target=aarch64-apple-darwin".to_string(),
+        "--target-dir".to_string(),
+        "build-target".to_string(),
+    ];
+    assert_eq!(
+        cargo_output_arguments(&selectors),
+        Some(CargoOutputArguments {
+            profile: "debug".to_string(),
+            target: Some("aarch64-apple-darwin".to_string()),
+            target_directory: Some("build-target".to_string()),
+        })
+    );
+    for args in [
+        vec!["--release", "--profile=ci"],
+        vec!["--profile=ci", "--profile=dev"],
+        vec!["--release", "--release"],
+        vec!["--profile=../release"],
+        vec!["--target=one", "--target=two"],
+        vec!["--target-dir=one", "--target-dir=two"],
+    ] {
+        let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(cargo_output_arguments(&args), None);
+    }
+}
+
+#[test]
+fn test_cargo_output_arguments_accept_only_known_neutral_flags() {
+    let neutral = [
+        "--all-features",
+        "--features=one,two",
+        "-vv",
+        "--jobs=2",
+        "--message-format=json",
+        "--timings=html",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+    assert_eq!(
+        cargo_output_arguments(&neutral)
+            .map(|arguments| arguments.profile)
+            .as_deref(),
+        Some("debug")
+    );
+    assert_eq!(
+        cargo_output_arguments(&["--future-layout-control".to_string()]),
+        None
+    );
+}
+
+#[test]
+fn test_cargo_deliverable_basenames_are_platform_exact() {
+    let deliverable = |kind| Deliverable {
+        name: "app".to_string(),
+        kind,
+    };
+    for (kind, platform, expected) in [
+        (DeliverableKind::Bin, CargoTargetPlatform::Unix, "app"),
+        (DeliverableKind::Bin, CargoTargetPlatform::Apple, "app"),
+        (
+            DeliverableKind::Bin,
+            CargoTargetPlatform::WindowsMsvc,
+            "app.exe",
+        ),
+        (
+            DeliverableKind::Bin,
+            CargoTargetPlatform::WindowsGnu,
+            "app.exe",
+        ),
+        (
+            DeliverableKind::Cdylib,
+            CargoTargetPlatform::Unix,
+            "libapp.so",
+        ),
+        (
+            DeliverableKind::Cdylib,
+            CargoTargetPlatform::Apple,
+            "libapp.dylib",
+        ),
+        (
+            DeliverableKind::Cdylib,
+            CargoTargetPlatform::WindowsMsvc,
+            "app.dll",
+        ),
+        (
+            DeliverableKind::Cdylib,
+            CargoTargetPlatform::WindowsGnu,
+            "app.dll",
+        ),
+        (
+            DeliverableKind::Staticlib,
+            CargoTargetPlatform::Unix,
+            "libapp.a",
+        ),
+        (
+            DeliverableKind::Staticlib,
+            CargoTargetPlatform::Apple,
+            "libapp.a",
+        ),
+        (
+            DeliverableKind::Staticlib,
+            CargoTargetPlatform::WindowsMsvc,
+            "app.lib",
+        ),
+        (
+            DeliverableKind::Staticlib,
+            CargoTargetPlatform::WindowsGnu,
+            "libapp.a",
+        ),
+    ] {
+        assert_eq!(deliverable_basename(&deliverable(kind), platform), expected);
+    }
+    assert_eq!(
+        target_platform("x86_64-unknown-linux-gnu"),
+        Some(CargoTargetPlatform::Unix)
+    );
+    assert_eq!(
+        target_platform("aarch64-apple-darwin"),
+        Some(CargoTargetPlatform::Apple)
+    );
+    assert_eq!(
+        target_platform("x86_64-pc-windows-msvc"),
+        Some(CargoTargetPlatform::WindowsMsvc)
+    );
+    assert_eq!(
+        target_platform("x86_64-pc-windows-gnu"),
+        Some(CargoTargetPlatform::WindowsGnu)
+    );
+    assert_eq!(target_platform("custom-target.json"), None);
+    assert_eq!(target_platform("thumbv7em-none-eabihf"), None);
+}
+
+#[test]
+fn test_cargo_output_paths_are_exact_and_have_no_wildcards() {
+    let outputs = deliverable_output_paths(
+        "../../target",
+        None,
+        "release",
+        CargoTargetPlatform::Unix,
+        &[Deliverable {
+            name: "app".to_string(),
+            kind: DeliverableKind::Bin,
+        }],
+    );
+    assert_eq!(outputs, ["../../target/release/app"]);
+    assert!(outputs.iter().all(|output| !output.contains('*')));
+    let targeted = deliverable_output_paths(
+        "../../artifacts",
+        Some("x86_64-pc-windows-msvc"),
+        "debug",
+        CargoTargetPlatform::WindowsMsvc,
+        &[Deliverable {
+            name: "app".to_string(),
+            kind: DeliverableKind::Bin,
+        }],
+    );
+    assert_eq!(
+        targeted,
+        ["../../artifacts/x86_64-pc-windows-msvc/debug/app.exe"]
+    );
+    assert!(targeted.iter().all(|output| !output.contains('*')));
+}
+
+#[test]
+fn test_cargo_output_layout_resolves_target_and_directory_precedence() {
+    let (_tmp, root) = tempdir_root();
+    let workspace = output_test_workspace(&root);
+    let package = output_test_package();
+    let empty_environment = toolchain::TaskIOEnvironment::default();
+    let default_args = ["--release".to_string()];
+    let default_context = toolchain::TaskIOContext {
+        task_args: Some(&default_args),
+        environment: &empty_environment,
+    };
+    assert_eq!(
+        cargo_output_layout(&root, &workspace, &package, &default_context),
+        Some(CargoOutputLayout {
+            profile: "release".to_string(),
+            target: None,
+            target_directory: root.join_component(TARGET_DIR),
+        })
+    );
+
+    let environment = toolchain::TaskIOEnvironment::new(HashMap::from([
+        (
+            "CARGO_BUILD_TARGET".to_string(),
+            "aarch64-apple-darwin".to_string(),
+        ),
+        ("CARGO_TARGET_DIR".to_string(), "env-target".to_string()),
+    ]));
+    let environment_context = toolchain::TaskIOContext {
+        task_args: None,
+        environment: &environment,
+    };
+    assert_eq!(
+        cargo_output_layout(&root, &workspace, &package, &environment_context),
+        Some(CargoOutputLayout {
+            profile: "debug".to_string(),
+            target: Some("aarch64-apple-darwin".to_string()),
+            target_directory: root.join_component("env-target"),
+        })
+    );
+
+    let absolute_target_environment = toolchain::TaskIOEnvironment::new(HashMap::from([
+        (
+            "CARGO_BUILD_TARGET".to_string(),
+            "aarch64-apple-darwin".to_string(),
+        ),
+        (
+            "CARGO_TARGET_DIR".to_string(),
+            root.join_component("env-target").to_string(),
+        ),
+    ]));
+    assert_eq!(
+        cargo_output_layout(
+            &root,
+            &workspace,
+            &package,
+            &toolchain::TaskIOContext {
+                task_args: None,
+                environment: &absolute_target_environment,
+            },
+        ),
+        cargo_output_layout(&root, &workspace, &package, &environment_context),
+        "equivalent target directories project the same output path",
+    );
+
+    let cli_args = [
+        "--release".to_string(),
+        "--target=x86_64-pc-windows-msvc".to_string(),
+        "--target-dir=cli-target".to_string(),
+    ];
+    let cli_context = toolchain::TaskIOContext {
+        task_args: Some(&cli_args),
+        environment: &environment,
+    };
+    assert_eq!(
+        cargo_output_layout(&root, &workspace, &package, &cli_context),
+        Some(CargoOutputLayout {
+            profile: "release".to_string(),
+            target: Some("x86_64-pc-windows-msvc".to_string()),
+            target_directory: root.join_component("cli-target"),
+        })
+    );
+}
+
+#[test]
+fn test_cargo_output_contract_projects_profiles_targets_and_directory_precedence() {
+    let (_tmp, root) = tempdir_root();
+    let contributor = CargoContributor::new(root.clone());
+    let package_context = task_context(&contributor, &root, "app", "crates/app");
+    let mut workspace = output_test_workspace(&root);
+    workspace.target_directory = root.join_component("config-target");
+    let contract = CargoTaskContract::new(root.clone(), output_test_package(), Some(workspace));
+
+    for (args, env, expected) in [
+        (vec![], vec![], "../../config-target/debug/app"),
+        (vec!["--release"], vec![], "../../config-target/release/app"),
+        (
+            vec!["--profile=test"],
+            vec![],
+            "../../config-target/debug/app",
+        ),
+        (
+            vec!["--profile=bench"],
+            vec![],
+            "../../config-target/release/app",
+        ),
+        (vec!["--profile=ci"], vec![], "../../config-target/ci/app"),
+        (
+            vec![],
+            vec![("CARGO_TARGET_DIR", "env-target")],
+            "../../env-target/debug/app",
+        ),
+        (
+            vec!["--target-dir=cli-target"],
+            vec![("CARGO_TARGET_DIR", "env-target")],
+            "../../cli-target/debug/app",
+        ),
+        (
+            vec![],
+            vec![("CARGO_BUILD_TARGET", "aarch64-apple-darwin")],
+            "../../config-target/aarch64-apple-darwin/debug/app",
+        ),
+        (
+            vec!["--target=x86_64-pc-windows-msvc"],
+            vec![("CARGO_BUILD_TARGET", "aarch64-apple-darwin")],
+            "../../config-target/x86_64-pc-windows-msvc/debug/app.exe",
+        ),
+    ] {
+        let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
+        let environment = toolchain::TaskIOEnvironment::new(
+            env.into_iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+        );
+        let io = contract
+            .derived_task_io(
+                &package_context,
+                "build",
+                "../..",
+                &[],
+                true,
+                &toolchain::TaskIOContext {
+                    task_args: Some(&args),
+                    environment: &environment,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            io.outputs,
+            toolchain::DerivedOutputs::Resolved(vec![expected.to_string()]),
+            "args={args:?}, environment={environment:?}",
+        );
+    }
+}
+
+#[test]
+fn test_cargo_output_layout_fails_closed_for_unsupported_controls() {
+    let (_tmp, root) = tempdir_root();
+    let workspace = output_test_workspace(&root);
+    let package = output_test_package();
+    let empty_environment = toolchain::TaskIOEnvironment::default();
+
+    for name in [
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_ARTIFACT_DIR",
+        "RUSTC",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_PROFILE_CI_DIR_NAME",
+    ] {
+        let environment = toolchain::TaskIOEnvironment::new(HashMap::from([(
+            name.to_string(),
+            "configured".to_string(),
+        )]));
+        let context = toolchain::TaskIOContext {
+            task_args: None,
+            environment: &environment,
+        };
+        assert_eq!(
+            cargo_output_layout(&root, &workspace, &package, &context),
+            None
+        );
+    }
+
+    // The same in-memory observations flow through the native task contract:
+    // automatic caching cannot be enabled without restorable outputs.
+    let contributor = CargoContributor::new(root.clone());
+    let package_context = task_context(&contributor, &root, "app", "crates/app");
+    let contract = CargoTaskContract::new(root.clone(), package.clone(), Some(workspace.clone()));
+    for name in [
+        "CARGO_BUILD_TARGET_DIR",
+        "CARGO_BUILD_ARTIFACT_DIR",
+        "RUSTC",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_PROFILE_CI_DIR_NAME",
+    ] {
+        let environment = toolchain::TaskIOEnvironment::new(HashMap::from([(
+            name.to_string(),
+            "configured".to_string(),
+        )]));
+        let io = contract
+            .derived_task_io(
+                &package_context,
+                "build",
+                "../..",
+                &[],
+                true,
+                &toolchain::TaskIOContext {
+                    task_args: None,
+                    environment: &environment,
+                },
+            )
+            .unwrap();
+        assert_eq!(io.outputs, toolchain::DerivedOutputs::Unavailable, "{name}");
+    }
+
+    for args in [
+        vec!["--target=thumbv7em-none-eabihf".to_string()],
+        vec!["--target=custom-target.json".to_string()],
+        vec!["--target-dir=../outside".to_string()],
+        vec!["--config=build.target-dir='other'".to_string()],
+        vec!["--future-layout-control".to_string()],
+    ] {
+        let context = toolchain::TaskIOContext {
+            task_args: Some(&args),
+            environment: &empty_environment,
+        };
+        assert_eq!(
+            cargo_output_layout(&root, &workspace, &package, &context),
+            None
+        );
+    }
+
+    let mut unsafe_workspace = workspace.clone();
+    unsafe_workspace.repository_config_untracked = true;
+    let context = toolchain::TaskIOContext {
+        task_args: None,
+        environment: &empty_environment,
+    };
+    assert_eq!(
+        cargo_output_layout(&root, &unsafe_workspace, &package, &context),
+        None
+    );
+}
+
+#[test]
+fn test_target_directory_containment_rejects_absolute_and_lexical_escapes() {
+    let (_tmp, root) = tempdir_root();
+    assert!(target_directory_within_repo(
+        &root,
+        &root.join_components(&["new", "target"])
+    ));
+
+    let outside = tempfile::tempdir().unwrap();
+    let outside_path = AbsoluteSystemPathBuf::new(
+        dunce::canonicalize(outside.path())
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+    )
+    .unwrap();
+    assert!(!target_directory_within_repo(&root, &outside_path));
+
+    #[cfg(unix)]
+    {
+        let alias = root.join_component("root-alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let aliased_target = alias.join_components(&["new", "target"]);
+        assert_eq!(
+            normalize_target_directory(&root, &aliased_target),
+            Some(root.join_components(&["new", "target"]))
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        let other_drive = if root
+            .as_str()
+            .get(..2)
+            .is_some_and(|drive| drive.eq_ignore_ascii_case("C:"))
+        {
+            "D:"
+        } else {
+            "C:"
+        };
+        let other_root = AbsoluteSystemPathBuf::new(format!(r"{other_drive}\outside")).unwrap();
+        assert!(!target_directory_within_repo(&root, &other_root));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_target_directory_containment_rejects_symlink_escapes() {
+    let (_tmp, root) = tempdir_root();
+    let outside = tempfile::tempdir().unwrap();
+    let escape = root.join_component("escape");
+    std::os::unix::fs::symlink(outside.path(), escape.as_std_path()).unwrap();
+    assert!(!target_directory_within_repo(
+        &root,
+        &escape.join_component("target")
+    ));
+    let environment = toolchain::TaskIOEnvironment::new(HashMap::from([(
+        "CARGO_TARGET_DIR".to_string(),
+        "escape/build".to_string(),
+    )]));
+    let io = derived_build_io(&root, output_test_workspace(&root), &environment);
+    assert_eq!(io.outputs, toolchain::DerivedOutputs::Unavailable);
+    assert_eq!(io.input_safety, toolchain::DerivedInputSafety::Tracked);
+
+    let contained = root.join_component("contained");
+    std::fs::create_dir_all(contained.as_std_path()).unwrap();
+    let link = root.join_component("contained-link");
+    std::os::unix::fs::symlink(contained.as_std_path(), link.as_std_path()).unwrap();
+    assert!(target_directory_within_repo(
+        &root,
+        &link.join_component("target")
+    ));
+}
+
+/// Without Cargo's resolved package graph, a registry dependency patched
+/// to a local member cannot be discovered, so automatic caching must not
+/// assume the dependency closure is complete.
+#[test]
+fn test_unresolved_internal_relationships_disable_automatic_caching() {
+    let (_tmp, root) = tempdir_root();
+    let mut workspace = output_test_workspace(&root);
+    workspace.internal_relationships_resolved = false;
+    let io = derived_build_io(&root, workspace, &toolchain::TaskIOEnvironment::default());
+    assert_eq!(io.input_safety, toolchain::DerivedInputSafety::Untracked);
+    assert_eq!(
+        io.cache_reason.as_deref(),
+        Some(
+            "Cargo's resolved package graph is unavailable, so local crate dependencies cannot be \
+             verified"
+        )
+    );
+    assert_eq!(
+        io.outputs,
+        toolchain::DerivedOutputs::Resolved(vec!["../../target/debug/app".to_string()])
+    );
+}
+
+#[test]
+fn test_manifest_layout_controls_are_detected() {
+    let (_tmp, root) = tempdir_root();
+    let manifest = root.join_component(CARGO_TOML);
+    for contents in [
+        "cargo-features = [\"different-binary-name\"]\n\n[[bin]]\nname = \"app\"\nfilename = \
+         \"renamed\"\n",
+        "cargo-features = [\"per-package-target\"]\n\n[package]\nname = \"app\"\nversion = \
+         \"0.1.0\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\ndefault-target = \"host\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nforced-target = \"host\"\n",
+    ] {
+        write(&root, &[CARGO_TOML], contents);
+        assert!(manifest_alters_output_layout(&manifest));
+    }
+    write(
+        &root,
+        &[CARGO_TOML],
+        "[workspace]\nmembers = []\n\n[profile.ci]\ninherits = \"dev\"\ndir-name = \"ci-output\"\n",
+    );
+    assert!(manifest_alters_profile_dirs(&root));
+}
+
+#[test]
+fn test_cargo_output_contract_fails_closed_for_config_and_manifest_layout() {
+    let (_tmp, root) = tempdir_root();
+    let contributor = CargoContributor::new(root.clone());
+    let package_context = task_context(&contributor, &root, "app", "crates/app");
+    let environment = toolchain::TaskIOEnvironment::default();
+    let assert_unavailable = |workspace: CargoWorkspaceDetails, package: CargoPackageDetails| {
+        let io = CargoTaskContract::new(root.clone(), package, Some(workspace))
+            .derived_task_io(
+                &package_context,
+                "build",
+                "../..",
+                &[],
+                true,
+                &toolchain::TaskIOContext {
+                    task_args: None,
+                    environment: &environment,
+                },
+            )
+            .unwrap();
+        assert_eq!(io.outputs, toolchain::DerivedOutputs::Unavailable);
+        assert_eq!(io.input_safety, toolchain::DerivedInputSafety::Tracked);
+        assert!(
+            io.input_globs
+                .iter()
+                .any(|input| input.ends_with(".cargo/config.toml")),
+            "tracked output-layout config must remain a task input: {:?}",
+            io.input_globs
+        );
+    };
+
+    for config in [
+        "[build]\ntarget = \"x86_64-unknown-linux-gnu\"\n",
+        "[build]\nartifact-dir = \"artifact-copy\"\n",
+        "[profile.ci]\ninherits = \"dev\"\ndir-name = \"profile-output\"\n",
+    ] {
+        write(&root, &[".cargo", "config.toml"], config);
+        let influence = cargo_config_influence(&root, &CargoHomeEnvironment::default());
+        assert!(influence.repository_alters_output_layout, "{config}");
+        let mut workspace = output_test_workspace(&root);
+        workspace.repository_config_alters_output_layout =
+            influence.repository_alters_output_layout;
+        assert_unavailable(workspace, output_test_package());
+    }
+
+    for manifest in [
+        "cargo-features = [\"per-package-target\"]\n[package]\nname = \"app\"\ndefault-target = \
+         \"x86_64-unknown-linux-gnu\"\n",
+        "cargo-features = [\"different-binary-name\"]\n[[bin]]\nname = \"app\"\nfilename = \
+         \"renamed-app\"\n",
+    ] {
+        write(&root, &["crates", "app", CARGO_TOML], manifest);
+        let mut package = output_test_package();
+        package.manifest_alters_output_layout =
+            manifest_alters_output_layout(&root.join_components(&["crates", "app", CARGO_TOML]));
+        assert!(package.manifest_alters_output_layout, "{manifest}");
+        assert_unavailable(output_test_workspace(&root), package);
+    }
+    write(
+        &root,
+        &[CARGO_TOML],
+        "[workspace]\nmembers = []\n[profile.ci]\ninherits = \"dev\"\ndir-name = \
+         \"profile-output\"\n",
+    );
+    let mut workspace = output_test_workspace(&root);
+    workspace.manifest_alters_profile_dirs = manifest_alters_profile_dirs(&root);
+    assert!(workspace.manifest_alters_profile_dirs);
+    assert_unavailable(workspace, output_test_package());
+}
+
+#[test]
+fn test_repository_and_external_config_influence_is_detected() {
+    let (_tmp, root) = tempdir_root();
+    let repo = root.join_component("repo");
+    std::fs::create_dir_all(repo.as_std_path()).unwrap();
+    write(
+        &repo,
+        &[".cargo", "config.toml"],
+        "[build]\ntarget-dir = \"configured-target\"\n",
+    );
+    assert!(
+        !cargo_config_influence(&repo, &CargoHomeEnvironment::default())
+            .repository_alters_output_layout
+    );
+    write(
+        &repo,
+        &[".cargo", "config.toml"],
+        "[build]\ntarget = \"x86_64-unknown-linux-gnu\"\n",
+    );
+    assert!(
+        cargo_config_influence(&repo, &CargoHomeEnvironment::default())
+            .repository_alters_output_layout
+    );
+    write(
+        &repo,
+        &[".cargo", "config.toml"],
+        "include = \"other-config.toml\"\n",
+    );
+    let influence = cargo_config_influence(&repo, &CargoHomeEnvironment::default());
+    assert!(influence.repository_config_untracked);
+    assert_untracked_repository_config_io(&repo, &influence);
+    write(&root, &[".cargo", "config.toml"], "[net]\nretry = 2\n");
+    assert!(cargo_config_influence(&repo, &CargoHomeEnvironment::default()).external_present);
+}
+
+#[test]
+fn cargo_home_config_marks_derived_inputs_untracked() {
+    let (_tmp, root) = tempdir_root();
+    let repo = root.join_component("repo");
+    let cargo_home = root.join_component("external-cargo-home");
+    std::fs::create_dir_all(repo.as_std_path()).unwrap();
+    std::fs::create_dir_all(cargo_home.as_std_path()).unwrap();
+    cargo_home
+        .join_component("config.toml")
+        .create_with_contents("[build]\ntarget-dir = \"cargo-home-target\"\n")
+        .unwrap();
+
+    let cargo_home_environment = CargoHomeEnvironment {
+        cargo_home: Some(cargo_home.as_std_path().as_os_str().to_owned()),
+        ..Default::default()
+    };
+    let influence = cargo_config_influence(&repo, &cargo_home_environment);
+    assert!(influence.external_present);
+    let task_environment = toolchain::TaskIOEnvironment::new(HashMap::from([(
+        "CARGO_HOME".to_string(),
+        cargo_home.to_string(),
+    )]));
+    let io = derived_build_io(
+        &repo,
+        workspace_with_config_influence(&repo, &influence),
+        &task_environment,
+    );
+
+    assert_eq!(io.input_safety, toolchain::DerivedInputSafety::Untracked);
+    assert_eq!(io.outputs, toolchain::DerivedOutputs::Unavailable);
+    assert_eq!(
+        io.cache_reason.as_deref(),
+        Some("Cargo configuration outside the repository is not included in the task hash")
+    );
+    assert!(
+        io.input_globs
+            .iter()
+            .all(|input| !input.contains(cargo_home.as_str()))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_escaping_repository_config_is_detected() {
+    let (_tmp, root) = tempdir_root();
+    let repo = root.join_component("repo");
+    std::fs::create_dir_all(repo.join_component(".cargo").as_std_path()).unwrap();
+    let outside = root.join_component("outside.toml");
+    outside
+        .create_with_contents("[build]\ntarget = \"host\"\n")
+        .unwrap();
+    std::os::unix::fs::symlink(
+        outside.as_std_path(),
+        repo.join_components(&[".cargo", "config.toml"])
+            .as_std_path(),
+    )
+    .unwrap();
+    let influence = cargo_config_influence(&repo, &CargoHomeEnvironment::default());
+    assert!(influence.repository_alters_output_layout);
+    assert!(influence.repository_config_untracked);
+    assert_untracked_repository_config_io(&repo, &influence);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_internal_repository_config_symlink_is_untracked() {
+    let (_tmp, root) = tempdir_root();
+    let repo = root.join_component("repo");
+    std::fs::create_dir_all(repo.join_component(".cargo").as_std_path()).unwrap();
+    let target = repo.join_component("cargo-config.toml");
+    target.create_with_contents("[net]\nretry = 2\n").unwrap();
+    std::os::unix::fs::symlink(
+        target.as_std_path(),
+        repo.join_components(&[".cargo", "config.toml"])
+            .as_std_path(),
+    )
+    .unwrap();
+
+    let influence = cargo_config_influence(&repo, &CargoHomeEnvironment::default());
+    assert!(!influence.repository_alters_output_layout);
+    assert!(influence.repository_config_untracked);
+    assert_untracked_repository_config_io(&repo, &influence);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_config_beneath_symlinked_cargo_directory_is_untracked() {
+    let (_tmp, root) = tempdir_root();
+    let repo = root.join_component("repo");
+    std::fs::create_dir_all(repo.as_std_path()).unwrap();
+    let cargo_target = repo.join_component("cargo-config");
+    std::fs::create_dir_all(cargo_target.as_std_path()).unwrap();
+    cargo_target
+        .join_component("config.toml")
+        .create_with_contents("[net]\nretry = 2\n")
+        .unwrap();
+    std::os::unix::fs::symlink(
+        cargo_target.as_std_path(),
+        repo.join_component(".cargo").as_std_path(),
+    )
+    .unwrap();
+
+    let influence = cargo_config_influence(&repo, &CargoHomeEnvironment::default());
+    assert!(!influence.repository_alters_output_layout);
+    assert!(influence.repository_config_untracked);
+    assert_untracked_repository_config_io(&repo, &influence);
+}
+
+#[test]
+fn test_cargo_home_reads_managed_probe_env_before_process_env() {
+    let (_tmp, root) = tempdir_root();
+    let repo = root.join_component("repo");
+    let managed_cargo_home = root.join_component("managed-cargo");
+    std::fs::create_dir_all(repo.as_std_path()).unwrap();
+    std::fs::create_dir_all(managed_cargo_home.as_std_path()).unwrap();
+
+    let probe_env = ProbeEnv::from_managed_overrides([(
+        "CARGO_HOME".to_string(),
+        managed_cargo_home.to_string(),
+    )]);
+    let startup = CargoHomeEnvironment::from_probe_env(&probe_env);
+    assert_eq!(
+        startup.cargo_home.as_deref(),
+        Some(managed_cargo_home.as_std_path().as_os_str())
+    );
+    assert!(!cargo_config_influence(&repo, &startup).external_present);
+
+    managed_cargo_home
+        .join_component("config.toml")
+        .create_with_contents("[net]\nretry = 2\n")
+        .unwrap();
+    assert!(cargo_config_influence(&repo, &startup).external_present);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_non_utf8_cargo_home_path_is_preserved() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let (_tmp, root) = tempdir_root();
+    let relative = std::ffi::OsString::from_vec(b"cargo-\xff".to_vec());
+    let environment = CargoHomeEnvironment {
+        cargo_home: Some(relative.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        cargo_home_candidates(&root, &environment, false),
+        [root.as_std_path().join(relative)]
+    );
+}
+
+#[test]
+fn test_parse_rustc_identity_includes_host() {
+    let identity = parse_rustc_identity(
+        b"rustc 1.96.0-nightly (f5eca4fcf 2026-04-09)\n\
+binary: rustc\n\
+commit-hash: f5eca4fcf\n\
+host: aarch64-apple-darwin\n\
+release: 1.96.0-nightly\n",
+    )
+    .unwrap();
+
+    assert_eq!(identity.key, "rustc");
+    assert_eq!(
+        identity.version,
+        concat!(
+            "rustc 1.96.0-nightly (f5eca4fcf 2026-04-09)\n",
+            "binary: rustc\n",
+            "commit-hash: f5eca4fcf\n",
+            "host: aarch64-apple-darwin\n",
+            "release: 1.96.0-nightly"
+        )
+    );
+}
+
+#[test]
+fn test_parse_rustc_identity_changes_with_host() {
+    let macos = parse_rustc_identity(b"rustc 1.85.0 (abc 2025-01-01)\nhost: x86_64-apple-darwin\n")
+        .unwrap();
+    let linux =
+        parse_rustc_identity(b"rustc 1.85.0 (abc 2025-01-01)\nhost: x86_64-unknown-linux-gnu\n")
+            .unwrap();
+
+    assert_ne!(macos, linux);
+}
+
+#[test]
+fn test_parse_rustc_identity_requires_host() {
+    let error =
+        parse_rustc_identity(b"rustc 1.85.0 (abc 2025-01-01)\nrelease: 1.85.0\n").unwrap_err();
+
+    assert!(matches!(
+        error,
+        Error::InvalidRustcOutput {
+            reason: "missing host triple"
+        }
+    ));
+}
+
+#[test]
+fn test_discover_crates_via_metadata() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+
+    let mut crates = discover_crates(&root).unwrap().crates;
+    crates.sort_by(|a, b| a.name.cmp(&b.name));
+
+    assert_eq!(
+        crates.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["app", "lib-a", "lib-a-test-util"]
+    );
+
+    let app = &crates[0];
+    assert!(app.is_entrypoint(), "bin crate should be an entrypoint");
+    assert_eq!(
+        app.deliverables,
+        vec![Deliverable {
+            name: "app".to_string(),
+            kind: DeliverableKind::Bin,
+        }]
+    );
+    assert_eq!(
+        app.relationships,
+        vec![Relationship::internal("lib-a", DependencyKind::Production)]
+    );
+
+    let lib_a = &crates[1];
+    assert!(
+        !lib_a.is_entrypoint(),
+        "plain lib crate is not an entrypoint"
+    );
+    assert!(lib_a.deliverables.is_empty());
+    // The dev-dep edge lib-a -> lib-a-test-util closes a cycle with the
+    // normal edge lib-a-test-util -> lib-a, so it remains an input without
+    // ordering tasks.
+    assert_eq!(
+        lib_a.relationships,
+        vec![Relationship::internal_input(
+            "lib-a-test-util",
+            DependencyKind::Development
+        )]
+    );
+
+    let test_util = &crates[2];
+    assert_eq!(
+        test_util.relationships,
+        vec![Relationship::internal("lib-a", DependencyKind::Production)]
+    );
+}
+
+#[test]
+fn test_discover_crates_preserves_relationship_kinds() {
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &["Cargo.toml"],
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &root,
+        &["crates", "app", "Cargo.toml"],
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\noptional-lib = { path = \"../optional-lib\", optional = true \
+         }\n\n[build-dependencies]\nbuild-lib = { path = \"../build-lib\" \
+         }\n\n[target.'cfg(target_os = \"none\")'.dependencies]\ntarget-lib = { path = \
+         \"../target-lib\" }\n",
+    );
+    write(&root, &["crates", "app", "src", "lib.rs"], "");
+    for name in ["optional-lib", "build-lib", "target-lib"] {
+        write(
+            &root,
+            &["crates", name, "Cargo.toml"],
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+        write(&root, &["crates", name, "src", "lib.rs"], "");
+    }
+
+    let workspace = discover_crates(&root).unwrap();
+    let app = workspace
+        .crates
+        .iter()
+        .find(|cargo_crate| cargo_crate.name == "app")
+        .unwrap();
+
+    assert_eq!(
+        app.relationships,
+        vec![
+            Relationship::internal("build-lib", DependencyKind::Production),
+            Relationship::internal("optional-lib", DependencyKind::Optional),
+            Relationship::internal("target-lib", DependencyKind::Production),
+        ]
+    );
+}
+
+#[test]
+fn test_discover_crates_not_a_workspace() {
+    let (_tmp, root) = tempdir_root();
+    let workspace = discover_crates(&root).unwrap();
+    assert!(workspace.crates.is_empty());
+    assert!(workspace.name.is_none());
+}
+
+#[test]
+fn test_workspace_name_discovered_and_validated() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+
+    let workspace = discover_crates(&root).unwrap();
+    assert_eq!(workspace.name.as_deref(), Some("fixture-ws"));
+
+    // A name colliding with a crate is an error naming the crate's
+    // location, not a silent skip.
+    write(
+        &root,
+        &["Cargo.toml"],
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.metadata]\nname = \
+         \"lib-a\"\n",
+    );
+    let err = discover_crates(&root).unwrap_err();
+    assert!(
+        matches!(err, Error::WorkspaceNameCollision { ref name, .. } if name == "lib-a"),
+        "expected collision error, got: {err}"
+    );
+
+    // Shape rules match crate names: `#` can never appear in a task key.
+    write(
+        &root,
+        &["Cargo.toml"],
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.metadata]\nname = \
+         \"bad#name\"\n",
+    );
+    assert!(matches!(
+        discover_crates(&root).unwrap_err(),
+        Error::InvalidWorkspaceName { .. }
+    ));
+
+    // A non-string name is rejected rather than coerced.
+    write(
+        &root,
+        &["Cargo.toml"],
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.metadata]\nname = \
+         42\n",
+    );
+    assert!(matches!(
+        discover_crates(&root).unwrap_err(),
+        Error::InvalidWorkspaceName { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_missing_workspace_name_is_an_error() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+    // Remove the name: crates exist, so the workspace package would be
+    // synthesized — and every package must have a name.
+    write(
+        &root,
+        &["Cargo.toml"],
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    );
+
+    let toolchain = CargoContributor::new(root.clone());
+    let err = toolchain.discover_packages().await.unwrap_err();
+    assert!(
+        err.to_string().contains("[workspace.metadata]"),
+        "the error must show the fix, got: {err}"
+    );
+
+    std::fs::remove_file(root.join_component(CARGO_LOCK)).unwrap();
+    let err = CargoContributor::new(root.clone())
+        .discover_packages()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("[workspace.metadata]"),
+        "workspace naming must be validated before the lockfile, got: {err}"
+    );
+
+    // Crate discovery itself still works: the name is only mandatory
+    // for package synthesis.
+    assert_eq!(discover_crates(&root).unwrap().crates.len(), 3);
+}
+
+#[test]
+fn test_discover_crates_malformed_root_errors() {
+    let (_tmp, root) = tempdir_root();
+    write(&root, &["Cargo.toml"], "[workspace\nmembers = [");
+    assert!(
+        discover_crates(&root).is_err(),
+        "a broken root manifest should surface an error, not silently discover nothing"
+    );
+}
+
+#[test]
+fn test_discover_crates_includes_root_crate() {
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &["Cargo.toml"],
+        "[package]\nname = \"root-crate\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[workspace]\nmembers = [\"crates/*\"]\n",
+    );
+    write(&root, &["src", "lib.rs"], "");
+    write(
+        &root,
+        &["crates", "member", "Cargo.toml"],
+        "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&root, &["crates", "member", "src", "lib.rs"], "");
+
+    let crates = discover_crates(&root).unwrap().crates;
+    assert_eq!(
+        crates.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["member", "root-crate"]
+    );
+}
+
+#[test]
+fn test_discover_crates_auto_includes_path_dependency_members() {
+    // `tools/helper` matches no `members` glob but is a path dependency
+    // of a member; Cargo treats it as an automatic workspace member and
+    // so must we (via `cargo metadata`).
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &["Cargo.toml"],
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &root,
+        &["crates", "app", "Cargo.toml"],
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nhelper = { path = \"../../tools/helper\" }\n",
+    );
+    write(&root, &["crates", "app", "src", "lib.rs"], "");
+    write(
+        &root,
+        &["tools", "helper", "Cargo.toml"],
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&root, &["tools", "helper", "src", "lib.rs"], "");
+
+    let mut crates = discover_crates(&root).unwrap().crates;
+    crates.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(
+        crates.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        vec!["app", "helper"]
+    );
+    assert_eq!(
+        crates[0].relationships,
+        vec![Relationship::internal("helper", DependencyKind::Production)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_toolchain_falls_back_without_lockfile() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+    std::fs::remove_file(root.join_component(CARGO_LOCK).as_std_path()).unwrap();
+    let (packages, _, resolutions, _, prune_domains) = CargoContributor::new(root)
+        .discover_packages()
+        .await
+        .unwrap()
+        .into_parts();
+    assert_eq!(packages.len(), 4);
+    let ExternalResolutionData::Resolved {
+        completeness: ResolutionCompleteness::Partial(reason),
+        packages: resolved,
+    } = resolutions[0].data()
+    else {
+        panic!("missing Cargo.lock should produce partial resolution")
+    };
+    assert_eq!(reason.code(), "cargo-lockfile-unavailable");
+    assert_eq!(resolved.len(), 4);
+    assert!(
+        resolutions[0]
+            .fallback_inputs()
+            .iter()
+            .any(|path| path.as_str().ends_with(CARGO_TOML))
+    );
+    assert!(
+        prune_domains[0]
+            .plan(
+                &["app".to_string()],
+                &crate::prune_knowledge::PruneOptions::default()
+            )
+            .is_err()
+    );
+}
+
+async fn assert_cargo_lockfile_fallback(root: &AbsoluteSystemPathBuf, original_lock: &str) {
+    let (packages, _, resolutions, _, _) = CargoContributor::new(root.clone())
+        .discover_packages()
+        .await
+        .unwrap()
+        .into_parts();
+    assert_eq!(packages.len(), 4);
+    let ExternalResolutionData::Resolved {
+        completeness: ResolutionCompleteness::Partial(reason),
+        packages: resolved,
+    } = resolutions[0].data()
+    else {
+        panic!("unusable Cargo.lock should produce partial resolution")
+    };
+    assert_eq!(reason.code(), "cargo-lockfile-unavailable");
+    assert_eq!(resolved.len(), 4);
+    assert!(
+        resolutions[0]
+            .fallback_inputs()
+            .iter()
+            .any(|path| path.as_str().ends_with(CARGO_TOML))
+    );
+    assert_eq!(
+        root.join_component(CARGO_LOCK).read_to_string().unwrap(),
+        original_lock,
+        "fallback discovery must not rewrite Cargo.lock"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_toolchain_falls_back_with_stale_lockfile() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+    let lockfile = root.join_component(CARGO_LOCK).read_to_string().unwrap();
+    write(
+        &root,
+        &["crates", "app", CARGO_TOML],
+        "[package]\nname = \"app\"\nversion = \"0.2.0\"\nedition = \
+         \"2021\"\n\n[dependencies]\nlib-a = { path = \"../lib-a\" }\n",
+    );
+
+    assert_cargo_lockfile_fallback(&root, &lockfile).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_toolchain_falls_back_with_unparsable_lockfile() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+    let lockfile = "not valid lockfile TOML";
+    write(&root, &[CARGO_LOCK], lockfile);
+
+    assert_cargo_lockfile_fallback(&root, lockfile).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_toolchain_rejects_excluded_path_dependency() {
+    let (_tmp, root) = tempdir_root();
+    write_local_dependency_workspace(
+        &root,
+        "[dependencies]\nlocal = { path = \"../local\" }\n",
+        true,
+    );
+    let root_manifest = root.join_component(CARGO_TOML);
+    let manifest = root_manifest.read_to_string().unwrap();
+    root_manifest
+        .create_with_contents(format!(
+            "{manifest}\n[workspace.metadata]\nname = \"fixture-ws\"\n"
+        ))
+        .unwrap();
+
+    let error = CargoContributor::new(root.clone())
+        .discover_packages()
+        .await
+        .unwrap_err();
+    let error = error.to_string().replace('\\', "/");
+    assert!(error.contains("local"), "{error}");
+    assert!(error.contains("not a workspace member"), "{error}");
+    assert!(error.contains("crates/local/Cargo.toml"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_toolchain_emits_native_relationships() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+
+    let toolchain = CargoContributor::new(root.clone());
+    assert_eq!(toolchain.id(), ToolchainId::RUST);
+
+    let (packages, roots, resolutions, changes, prune_domains) =
+        toolchain.discover_packages().await.unwrap().into_parts();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].kind(), "cargo");
+    assert_eq!(roots[0].path(), root.as_ref());
+    assert_eq!(resolutions.len(), 1);
+    assert_eq!(resolutions[0].toolchain(), &ToolchainId::RUST);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(prune_domains.len(), 1);
+    let prune_plan = prune_domains[0]
+        .plan(
+            &["app".to_string()],
+            &crate::prune_knowledge::PruneOptions::default(),
+        )
+        .unwrap()
+        .expect("a retained Cargo crate produces a prune plan");
+    assert_eq!(
+        prune_plan
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        [CARGO_LOCK, CARGO_TOML]
+    );
+    assert!(
+        prune_plan
+            .copies
+            .iter()
+            .any(|copy| copy.path == ".cargo/config")
+    );
+    assert_eq!(resolutions[0].definition_sources()[0].as_str(), CARGO_LOCK);
+    let ExternalResolutionData::Resolved {
+        completeness,
+        packages: resolution_packages,
+    } = resolutions[0].data()
+    else {
+        panic!("Cargo resolution must be complete")
+    };
+    assert_eq!(completeness, &ResolutionCompleteness::Complete);
+    assert_eq!(resolution_packages.len(), 4);
+    // Producers supply normalized identities; generation construction owns
+    // byte-compatible package fingerprints.
+    assert!(
+        resolution_packages
+            .iter()
+            .all(|package| package.fingerprint().is_none())
+    );
+    assert!(resolution_packages.iter().all(|package| {
+        package
+            .identities()
+            .iter()
+            .any(|identity| identity.key() == "rustc")
+    }));
+    assert!(
+        resolution_packages
+            .iter()
+            .all(|package| package.identities().len() == 1),
+        "the all-local fixture should expose only compiler identities"
+    );
+    let mut packages: Vec<_> = packages
+        .into_iter()
+        .map(DiscoveredPackage::into_parts)
+        .collect();
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let names: Vec<&str> = packages
+        .iter()
+        .map(|package| package.name.as_deref().unwrap())
+        .collect();
+    assert_eq!(names, vec!["app", "fixture-ws", "lib-a", "lib-a-test-util"]);
+
+    let app = &packages[0];
+    assert_eq!(
+        app.native_relationships,
+        [Relationship::internal("lib-a", DependencyKind::Production)]
+    );
+    assert_eq!(
+        app.manifest_path,
+        root.join_components(&["crates", "app", "Cargo.toml"])
+    );
+
+    // The workspace aggregate is anchored at the root manifest
+    // and depends on every crate.
+    let workspace = &packages[1];
+    assert_eq!(workspace.manifest_path, root.join_component(CARGO_TOML));
+    let workspace_relationships = &workspace.native_relationships;
+    assert_eq!(workspace_relationships.len(), 3);
+    assert_eq!(
+        workspace_relationships,
+        &[
+            Relationship::internal("app", DependencyKind::Production),
+            Relationship::internal("lib-a", DependencyKind::Production),
+            Relationship::internal("lib-a-test-util", DependencyKind::Production),
+        ]
+    );
+}
+
+/// A registry dependency redirected to a workspace member by a local
+/// `[patch]` is not declared with a `path`; discovery must still relate
+/// the crates so the member's sources are consumer cache inputs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_toolchain_relates_patched_registry_dependency_to_member() {
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &["Cargo.toml"],
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n\n[workspace.metadata]\n name = \
+         \"fixture-ws\"\n\n[patch.crates-io]\nlib-a = { path = \"crates/lib-a\" }\n",
+    );
+    write(
+        &root,
+        &["crates", "app", "Cargo.toml"],
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n \
+         lib-a = \"0.1.0\"\n",
+    );
+    write(
+        &root,
+        &["crates", "app", "src", "main.rs"],
+        "fn main() {}\n",
+    );
+    write(
+        &root,
+        &["crates", "lib-a", "Cargo.toml"],
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&root, &["crates", "lib-a", "src", "lib.rs"], "");
+    write(
+        &root,
+        &[CARGO_LOCK],
+        r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "lib-a",
+]
+
+[[package]]
+name = "lib-a"
+version = "0.1.0"
+"#,
+    );
+
+    let (packages, _, resolutions, _, _) = CargoContributor::new(root.clone())
+        .discover_packages()
+        .await
+        .unwrap()
+        .into_parts();
+    let app = packages
+        .into_iter()
+        .map(DiscoveredPackage::into_parts)
+        .find(|package| package.name.as_deref() == Some("app"))
+        .unwrap();
+    assert_eq!(
+        app.native_relationships,
+        [Relationship::internal("lib-a", DependencyKind::Production)]
+    );
+    let ExternalResolutionData::Resolved { completeness, .. } = resolutions[0].data() else {
+        panic!("a patched workspace resolves through the lockfile");
+    };
+    assert_eq!(completeness, &ResolutionCompleteness::Complete);
+
+    // `--no-deps` discovery has no resolved graph and cannot see the
+    // patch, which is why its relationships are reported as unresolved.
+    let workspace = discover_crates(&root).unwrap();
+    assert!(!workspace.internal_relationships_resolved);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_toolchain_empty_without_manifest() {
+    let (_tmp, root) = tempdir_root();
+    let toolchain = CargoContributor::new(root);
+    let (packages, roots, resolutions, changes, prune_domains) =
+        toolchain.discover_packages().await.unwrap().into_parts();
+    assert!(packages.is_empty());
+    assert!(roots.is_empty());
+    assert!(resolutions.is_empty());
+    assert!(changes.is_empty());
+    assert!(prune_domains.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_toolchain_empty_for_memberless_workspace() {
+    let (_tmp, root) = tempdir_root();
+    write(&root, &["Cargo.toml"], "[workspace]\nmembers = []\n");
+
+    let toolchain = CargoContributor::new(root);
+    let (packages, roots, resolutions, changes, prune_domains) =
+        toolchain.discover_packages().await.unwrap().into_parts();
+    assert!(packages.is_empty());
+    assert_eq!(roots.len(), 1);
+    assert!(resolutions.is_empty());
+    assert!(changes.is_empty());
+    assert!(prune_domains.is_empty());
+}
+
+#[rustfmt::skip]
+fn task_context<'a>(
+    _toolchain: &CargoContributor,
+    root: &'a AbsoluteSystemPath,
+    name: &str,
+    directory: &'a str,
+) -> crate::package_graph::PackageTaskContext<'a> {
+    let kind = if directory.is_empty() {
+        crate::package_graph::PackageTaskContextKind::Aggregate
+    } else {
+        crate::package_graph::PackageTaskContextKind::Package
+    };
+    let cargo_kind = if directory.is_empty() {
+        CargoPackageKind::Workspace
+    } else if name == "app" {
+        CargoPackageKind::Entrypoint
+    } else {
+        CargoPackageKind::Library
+    };
+    let deliverables = if cargo_kind == CargoPackageKind::Entrypoint {
+        vec![Deliverable {
+            name: name.to_string(),
+            kind: DeliverableKind::Bin,
+        }]
+    } else {
+        Vec::new()
+    };
+    let details = CargoPackageDetails {
+        kind: cargo_kind,
+        deliverables,
+        manifest_alters_output_layout: false,
+    };
+    let native_tasks = Some(native_tasks_for_package(&details, name));
+    let task_contract = (kind == crate::package_graph::PackageTaskContextKind::Package).then(|| {
+        crate::task_contracts::ScopeTaskContract::derived(
+            ToolchainId::RUST,
+            None,
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+        )
+        .with_dependency_source_inputs(
+            crate::task_contracts::DependencySourceInputs::Include,
+        )
+    });
+    crate::package_graph::PackageTaskContext::new_for_test_with_native_tasks(
+        name.into(),
+        root,
+        turbopath::AnchoredSystemPath::new(directory).unwrap(),
+        kind,
+        Some(&ToolchainId::RUST),
+        native_tasks,
+        task_contract,
+    )
+}
+
+fn os_args(args: &[&str]) -> Vec<std::ffi::OsString> {
+    args.iter().map(std::ffi::OsString::from).collect()
+}
+
+fn resolve_cargo_cmd(
+    context: &crate::package_graph::PackageTaskContext<'_>,
+    task: &str,
+    pass_through_args: Option<&[String]>,
+    override_command: Option<&[String]>,
+) -> Option<crate::toolchain::TaskCommand> {
+    let cargo_binary = override_command
+        .is_none()
+        .then(|| which::which("cargo").ok())
+        .flatten();
+    if let Some(native_task) = context.native_tasks().get(task) {
+        return crate::native_tasks::resolve_task_command(
+            context,
+            native_task,
+            None,
+            None,
+            cargo_binary.as_deref(),
+            pass_through_args,
+            override_command,
+        )
+        .unwrap();
+    }
+    let override_command = override_command?;
+    let serial_group = (override_command.first().map(String::as_str) == Some("cargo"))
+        .then(|| "cargo".to_string());
+    crate::toolchain::override_task_command(
+        context,
+        override_command,
+        pass_through_args,
+        serial_group,
+    )
+}
+
+#[rustfmt::skip]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_task_commands() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+
+    let toolchain = CargoContributor::new(root.clone());
+    let app_context = task_context(&toolchain, &root, "app", "crates/app");
+    let lib_a_context = task_context(&toolchain, &root, "lib-a", "crates/lib-a");
+    let workspace_context = task_context(&toolchain, &root, "fixture-ws", "");
+
+    // Entrypoint build: scoped to the crate, serialized on the cargo
+    // group, run from the workspace root.
+    let cmd = resolve_cargo_cmd(&app_context, "build", None, None)
+        .expect("entrypoint build resolves");
+    assert_eq!(cmd.args, os_args(&["build", "--package=app", "--locked"]));
+    assert_eq!(cmd.cwd, root);
+    assert_eq!(cmd.serial_group.as_deref(), Some("cargo"));
+
+    // `run` is exempt from the serial group and forwards pass-through
+    // args to the binary after `--`.
+    let cmd = resolve_cargo_cmd(&app_context, "dev", Some(&["--port".to_string()]), None).expect("entrypoint dev resolves to cargo run");
+    assert_eq!(
+        cmd.args,
+        os_args(&["run", "--package=app", "--locked", "--", "--port"])
+    );
+    assert_eq!(cmd.serial_group, None);
+
+    // Other subcommands attach pass-through args as cargo flags, no
+    // separator.
+    let cmd = resolve_cargo_cmd(
+            &app_context,
+            "build",
+            Some(&["--release".to_string()]),
+            None,
+        ).expect("entrypoint build resolves");
+    assert_eq!(
+        cmd.args,
+        os_args(&["build", "--package=app", "--locked", "--release"])
+    );
+
+    // A filtered library build resolves directly to that package.
+    let cmd = resolve_cargo_cmd(&lib_a_context, "build", None, None)
+        .expect("library build resolves");
+    assert_eq!(cmd.args, os_args(&["build", "--package=lib-a", "--locked"]));
+    let cmd = resolve_cargo_cmd(&lib_a_context, "test", None, None)
+        .expect("library test resolves");
+    assert_eq!(cmd.args, os_args(&["test", "--package=lib-a", "--locked"]));
+    let cmd = resolve_cargo_cmd(&app_context, "check", None, None)
+        .expect("entrypoint check resolves");
+    assert_eq!(cmd.args, os_args(&["check", "--package=app", "--locked"]));
+    let cmd = resolve_cargo_cmd(
+            &lib_a_context,
+            "format",
+            Some(&["--check".to_string()]),
+            None,
+        ).expect("library format resolves");
+    assert_eq!(cmd.args, os_args(&["fmt", "--package=lib-a", "--", "--check"]));
+    assert_eq!(cmd.serial_group, None);
+
+    // The workspace package runs verification verbs at workspace scope.
+    let cmd = resolve_cargo_cmd(&workspace_context, "lint", None, None)
+        .expect("workspace lint resolves to clippy");
+    assert_eq!(cmd.args, os_args(&["clippy", "--workspace", "--locked"]));
+    assert_eq!(cmd.serial_group.as_deref(), Some("cargo"));
+    let cmd = resolve_cargo_cmd(&workspace_context, "format", None, None)
+        .expect("workspace format resolves");
+    assert_eq!(cmd.args, os_args(&["fmt", "--all"]));
+    assert_eq!(cmd.serial_group, None);
+
+    // Harness-forwarding subcommands separate pass-through args with
+    // `--`; e.g. `turbo test -- --nocapture` reaches the test harness.
+    let cmd = resolve_cargo_cmd(
+            &workspace_context,
+            "test",
+            Some(&["--nocapture".to_string()]),
+            None,
+        ).expect("workspace test resolves");
+    assert_eq!(
+        cmd.args,
+        os_args(&["test", "--workspace", "--locked", "--", "--nocapture"])
+    );
+    assert!(
+        resolve_cargo_cmd(&workspace_context, "build", None, None)
+            .is_none(),
+        "workspace-wide build would duplicate entrypoint builds"
+    );
+
+    // Display strings derive from the same tables.
+    assert_eq!(app_context.native_tasks().get("build").and_then(|t| t.display()), Some("cargo build --package=app --locked"));
+    assert_eq!(workspace_context.native_tasks().get("test").and_then(|t| t.display()), Some("cargo test --workspace --locked"));
+    assert_eq!(lib_a_context.native_tasks().get("test").and_then(|t| t.display()), Some("cargo test --package=lib-a --locked"));
+    assert_eq!(workspace_context.native_tasks().get("format").and_then(|t| t.display()), Some("cargo fmt --all"));
+    assert_eq!(lib_a_context.native_tasks().get("format").and_then(|t| t.display()), Some("cargo fmt --package=lib-a"));
+    assert_eq!(
+        lib_a_context.native_tasks().get("build").and_then(|t| t.display()),
+        Some("cargo build --package=lib-a --locked")
+    );
+
+    let app_build = app_context.native_tasks().get("build").unwrap().contract();
+    let library_build = lib_a_context.native_tasks().get("build").unwrap().contract();
+    let workspace_build = workspace_context.native_tasks().get("build").unwrap().contract();
+    assert_eq!(app_context.native_tasks().get("run").unwrap().contract().defaults().cache, Some(false));
+    assert_eq!(app_context.native_tasks().get("dev").unwrap().contract().defaults().cache, Some(false));
+    assert_eq!(app_build.defaults().cache, None);
+    assert_eq!(workspace_context.native_tasks().get("test").unwrap().contract().defaults().cache, None);
+    assert_eq!(lib_a_context.native_tasks().get("test").unwrap().contract().defaults().cache, None);
+    assert_eq!(workspace_context.native_tasks().get("format").unwrap().contract().defaults().cache, Some(false));
+    assert_eq!(lib_a_context.native_tasks().get("format").unwrap().contract().defaults().cache, Some(false));
+    assert_eq!(library_build.defaults().cache, Some(false));
+    assert!(app_build.derives_io());
+    assert_eq!(
+        app_context
+            .native_tasks()
+            .override_serial_group(&["cargo".to_string(), "fuzz".to_string()]),
+        Some("cargo".to_string())
+    );
+    assert_eq!(
+        app_context
+            .native_tasks()
+            .override_serial_group(&["./script".to_string()]),
+        None
+    );
+
+    assert_eq!(
+        app_build.entrypoint(),
+        Some(crate::task_contracts::TaskEntrypoint::Preferred)
+    );
+    assert_eq!(
+        library_build.entrypoint(),
+        Some(crate::task_contracts::TaskEntrypoint::Candidate)
+    );
+    assert_eq!(
+        workspace_build.entrypoint(),
+        Some(crate::task_contracts::TaskEntrypoint::Excluded)
+    );
+    assert_eq!(
+        workspace_context.native_tasks().get("test").unwrap().contract().entrypoint(),
+        Some(crate::task_contracts::TaskEntrypoint::PreferredOnly)
+    );
+    assert_eq!(
+        workspace_context.native_tasks().get("format").unwrap().contract().entrypoint(),
+        Some(crate::task_contracts::TaskEntrypoint::PreferredOnly)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_command_override_frame() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+
+    let toolchain = CargoContributor::new(root.clone());
+    toolchain.discover_packages().await.unwrap();
+
+    let lib_a_context = task_context(&toolchain, &root, "lib-a", "crates/lib-a");
+    let workspace_context = task_context(&toolchain, &root, "fixture-ws", "");
+
+    // An override applies to any crate and any task. cwd is the package's
+    // directory, and an argv still invoking cargo keeps the serial group
+    // (the group
+    // exists because of cargo's build-directory lock).
+    let override_argv = vec!["cargo".to_string(), "fuzz".to_string(), "run".to_string()];
+    let cmd = resolve_cargo_cmd(&lib_a_context, "fuzz", None, Some(&override_argv))
+        .expect("override defines the task for a library crate");
+    assert_eq!(cmd.program, std::ffi::OsString::from("cargo"));
+    assert_eq!(cmd.args, os_args(&["fuzz", "run"]));
+    assert_eq!(cmd.cwd, root.join_components(&["crates", "lib-a"]));
+    assert_eq!(cmd.serial_group.as_deref(), Some("cargo"));
+
+    // A non-cargo argv drops the group; pass-through args append
+    // verbatim (no separator injection). Overrides must not require the
+    // cargo binary, even for tasks present in the native catalog.
+    let override_argv = vec!["./scripts/test.sh".to_string()];
+    let cmd = resolve_cargo_cmd(
+        &workspace_context,
+        "test",
+        Some(&["--fast".to_string()]),
+        Some(&override_argv),
+    )
+    .expect("override resolves");
+    assert_eq!(cmd.program, std::ffi::OsString::from("./scripts/test.sh"));
+    assert_eq!(cmd.args, os_args(&["--fast"]));
+    // The workspace package's directory is the repo root.
+    assert_eq!(cmd.cwd, root);
+    assert_eq!(cmd.serial_group, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_lint_and_format_inputs_include_tool_config_above_crates() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+    let toolchain = CargoContributor::new(root.clone());
+    let discovered = toolchain.discover_packages().await.unwrap();
+    let contracts: HashMap<_, _> = discovered
+        .packages()
+        .iter()
+        .cloned()
+        .filter_map(|package| {
+            let parts = package.into_parts();
+            Some((parts.name?, parts.task_contract?))
+        })
+        .collect();
+    let app_ctx = task_context(&toolchain, &root, "app", "crates/app");
+    let lib_ctx = task_context(&toolchain, &root, "lib-a", "crates/lib-a");
+    let workspace_ctx = task_context(&toolchain, &root, "fixture-ws", "");
+    let environment = toolchain::TaskIOEnvironment::default();
+    let context = toolchain::TaskIOContext {
+        task_args: None,
+        environment: &environment,
+    };
+
+    let lint = contracts["app"]
+        .derived_task_io(
+            &app_ctx,
+            "lint",
+            "../..",
+            std::slice::from_ref(&lib_ctx),
+            true,
+            &context,
+        )
+        .unwrap();
+    for glob in [
+        "../../clippy.toml",
+        "../../.clippy.toml",
+        "../../crates/clippy.toml",
+        "../../crates/.clippy.toml",
+    ] {
+        assert!(lint.input_globs.contains(&glob.to_string()), "{glob}");
+    }
+    assert!(lint.env.contains(&"CLIPPY_CONF_DIR".to_string()));
+    assert!(
+        !lint.input_globs.iter().any(|glob| glob.contains("rustfmt")),
+        "{:?}",
+        lint.input_globs
+    );
+
+    let workspace_lint = contracts["fixture-ws"]
+        .derived_task_io(
+            &workspace_ctx,
+            "lint",
+            "",
+            &[app_ctx.clone(), lib_ctx.clone()],
+            true,
+            &context,
+        )
+        .unwrap();
+    for glob in ["clippy.toml", "crates/clippy.toml", "crates/.clippy.toml"] {
+        assert!(
+            workspace_lint.input_globs.contains(&glob.to_string()),
+            "{glob}"
+        );
+    }
+
+    let format = contracts["app"]
+        .derived_task_io(&app_ctx, "format", "../..", &[], true, &context)
+        .unwrap();
+    for glob in ["../../rustfmt.toml", "../../crates/.rustfmt.toml"] {
+        assert!(format.input_globs.contains(&glob.to_string()), "{glob}");
+    }
+
+    // Clippy lints local dependencies too, so configuration above a
+    // dependency in another subtree applies; rustfmt formats only the crate.
+    let distant_dependency = task_context(&toolchain, &root, "lib-a", "libs/lib-a");
+    let lint = contracts["app"]
+        .derived_task_io(
+            &app_ctx,
+            "lint",
+            "../..",
+            std::slice::from_ref(&distant_dependency),
+            true,
+            &context,
+        )
+        .unwrap();
+    assert!(
+        lint.input_globs
+            .contains(&"../../libs/clippy.toml".to_string()),
+        "{:?}",
+        lint.input_globs
+    );
+    let format = contracts["app"]
+        .derived_task_io(
+            &app_ctx,
+            "format",
+            "../..",
+            std::slice::from_ref(&distant_dependency),
+            true,
+            &context,
+        )
+        .unwrap();
+    assert!(
+        !format
+            .input_globs
+            .iter()
+            .any(|glob| glob.starts_with("../../libs/") && glob.ends_with("rustfmt.toml")),
+        "{:?}",
+        format.input_globs
+    );
+
+    let build = contracts["app"]
+        .derived_task_io(&app_ctx, "build", "../..", &[lib_ctx], true, &context)
+        .unwrap();
+    assert!(
+        !build
+            .input_globs
+            .iter()
+            .any(|glob| glob.contains("clippy") || glob.contains("rustfmt")),
+        "{:?}",
+        build.input_globs
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cargo_derived_task_io() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+
+    let toolchain = CargoContributor::new(root.clone());
+    let discovered = toolchain.discover_packages().await.unwrap();
+    let contracts: HashMap<_, _> = discovered
+        .packages()
+        .iter()
+        .cloned()
+        .filter_map(|package| {
+            let parts = package.into_parts();
+            Some((parts.name?, parts.task_contract?))
+        })
+        .collect();
+    let app_contract = &contracts["app"];
+    let library_contract = &contracts["lib-a"];
+    let workspace_contract = &contracts["fixture-ws"];
+
+    let app_ctx = task_context(&toolchain, &root, "app", "crates/app");
+    let lib_ctx = task_context(&toolchain, &root, "lib-a", "crates/lib-a");
+    let test_util_ctx = task_context(
+        &toolchain,
+        &root,
+        "lib-a-test-util",
+        "crates/lib-a-test-util",
+    );
+    let workspace_ctx = task_context(&toolchain, &root, "fixture-ws", "");
+    let environment = toolchain::TaskIOEnvironment::default();
+    let context = toolchain::TaskIOContext {
+        task_args: None,
+        environment: &environment,
+    };
+
+    // defines_task mirrors the verb tables.
+    assert!(app_ctx.native_tasks().defines("build"));
+    assert!(app_ctx.native_tasks().defines("test"));
+    assert!(lib_ctx.native_tasks().defines("test"));
+    assert!(lib_ctx.native_tasks().defines("build"));
+    assert!(workspace_ctx.native_tasks().defines("test"));
+
+    // Entrypoint build with automatic inputs: workspace files + the
+    // dependency crate closure as inputs (own sources via default
+    // hashing), deliverables as outputs.
+    let deps = [lib_ctx.clone()];
+    let io = app_contract
+        .derived_task_io(&app_ctx, "build", "../..", &deps, true, &context)
+        .expect("entrypoint build derives IO");
+    let mut unidentified_workspace = output_test_workspace(&root);
+    unidentified_workspace.compiler_identified = false;
+    unidentified_workspace.host_target = None;
+    unidentified_workspace.supported_targets.clear();
+    let unidentified_contract = CargoTaskContract::new(
+        root.clone(),
+        output_test_package(),
+        Some(unidentified_workspace),
+    );
+    let unidentified_io = unidentified_contract
+        .derived_task_io(&app_ctx, "build", "../..", &deps, true, &context)
+        .expect("entrypoint build remains runnable without compiler identity");
+    assert_eq!(
+        unidentified_io.input_safety,
+        toolchain::DerivedInputSafety::Untracked
+    );
+    assert_eq!(
+        unidentified_io.cache_reason.as_deref(),
+        Some("Turborepo could not identify the Rust compiler")
+    );
+    assert_eq!(
+        unidentified_io.outputs,
+        toolchain::DerivedOutputs::Unavailable
+    );
+    assert!(
+        !io.input_globs
+            .iter()
+            .any(|glob| glob.contains("Cargo.lock")),
+        "Cargo.lock is hashed via per-crate closures, not as a raw input: {:?}",
+        io.input_globs
+    );
+    assert!(
+        io.input_globs
+            .contains(&"../../rust-toolchain.toml".to_string())
+    );
+    assert!(
+        io.input_globs
+            .contains(&"../../crates/lib-a/**".to_string()),
+        "dependency crate sources are inputs, got {:?}",
+        io.input_globs
+    );
+    assert!(
+        io.input_globs
+            .contains(&"!../../crates/lib-a/.turbo/**".to_string()),
+        "dependency crate task logs are excluded, got {:?}",
+        io.input_globs
+    );
+    for exclusion in [
+        "!../../crates/lib-a/.git/**",
+        "!../../crates/lib-a/**/node_modules/**",
+    ] {
+        assert!(
+            io.input_globs.contains(&exclusion.to_string()),
+            "tool-managed directories in dependency crates are excluded, got {:?}",
+            io.input_globs
+        );
+    }
+    assert_eq!(io.package_default_inputs, Some(true));
+    assert!(io.env.contains(&"RUSTC_WRAPPER".to_string()));
+    assert!(!io.env.contains(&"RUSTUP_HOME".to_string()));
+    assert!(io.env.contains(&"RUSTUP_TOOLCHAIN".to_string()));
+    assert!(io.env.contains(&"CARGO_ENCODED_RUSTFLAGS".to_string()));
+    assert!(io.env.contains(&"CARGO_PROFILE_*".to_string()));
+    assert!(io.env.contains(&"CARGO_TARGET_*_*".to_string()));
+    assert!(io.env.contains(&"CC_*".to_string()));
+    assert!(io.env.contains(&"TARGET_CFLAGS".to_string()));
+
+    let custom_toolchain = ToolchainId::new("custom-cargo-producer");
+    let custom_dependency =
+        crate::package_graph::PackageTaskContext::new_for_test_with_native_tasks(
+            "custom-dep".into(),
+            &root,
+            turbopath::AnchoredSystemPath::new("crates/custom-dep").unwrap(),
+            crate::package_graph::PackageTaskContextKind::Package,
+            Some(&custom_toolchain),
+            None,
+            Some(
+                crate::task_contracts::ScopeTaskContract::derived(
+                    custom_toolchain.clone(),
+                    None,
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                )
+                .with_dependency_source_inputs(
+                    crate::task_contracts::DependencySourceInputs::Include,
+                ),
+            ),
+        );
+    let unclassified_rust_dependency =
+        crate::package_graph::PackageTaskContext::new_for_test_with_native_tasks(
+            "rust-by-id-only".into(),
+            &root,
+            turbopath::AnchoredSystemPath::new("crates/rust-by-id-only").unwrap(),
+            crate::package_graph::PackageTaskContextKind::Package,
+            Some(&ToolchainId::RUST),
+            None,
+            None,
+        );
+    let capability_io = app_contract
+        .derived_task_io(
+            &app_ctx,
+            "build",
+            "../..",
+            &[custom_dependency, unclassified_rust_dependency],
+            true,
+            &context,
+        )
+        .unwrap();
+    assert!(
+        capability_io
+            .input_globs
+            .contains(&"../../crates/custom-dep/**".to_string())
+    );
+    assert!(
+        !capability_io
+            .input_globs
+            .iter()
+            .any(|glob| glob.contains("rust-by-id-only"))
+    );
+    assert_eq!(
+        capability_io.input_safety,
+        toolchain::DerivedInputSafety::Untracked
+    );
+    let excluded_dependency =
+        crate::package_graph::PackageTaskContext::new_for_test_with_native_tasks(
+            "generated-scope".into(),
+            &root,
+            turbopath::AnchoredSystemPath::new("generated/scope").unwrap(),
+            crate::package_graph::PackageTaskContextKind::Package,
+            Some(&custom_toolchain),
+            None,
+            Some(
+                crate::task_contracts::ScopeTaskContract::derived(
+                    custom_toolchain.clone(),
+                    None,
+                    std::collections::BTreeMap::new(),
+                    std::collections::BTreeMap::new(),
+                )
+                .with_dependency_source_inputs(
+                    crate::task_contracts::DependencySourceInputs::Exclude,
+                ),
+            ),
+        );
+    let excluded_io = app_contract
+        .derived_task_io(
+            &app_ctx,
+            "build",
+            "../..",
+            &[excluded_dependency],
+            true,
+            &context,
+        )
+        .unwrap();
+    assert!(
+        !excluded_io
+            .input_globs
+            .iter()
+            .any(|glob| glob.contains("generated/scope"))
+    );
+    assert_eq!(
+        excluded_io.input_safety,
+        toolchain::DerivedInputSafety::Tracked
+    );
+    let toolchain::DerivedOutputs::Resolved(outputs) = &io.outputs else {
+        panic!("Cargo host outputs must remain resolved");
+    };
+    let (_, host_target) = rustc_info(&root, &ProbeEnv::default()).unwrap();
+    let platform = target_platform(&host_target).unwrap();
+    let basename = deliverable_basename(
+        &Deliverable {
+            name: "app".to_string(),
+            kind: DeliverableKind::Bin,
+        },
+        platform,
+    );
+    assert_eq!(outputs, &[format!("../../target/debug/{basename}")]);
+    assert!(outputs.iter().all(|output| !output.contains('*')));
+
+    let unsupported_target = ["--target=thumbv7em-none-eabihf".to_string()];
+    let unsupported_context = toolchain::TaskIOContext {
+        task_args: Some(&unsupported_target),
+        environment: &environment,
+    };
+    let unsupported = app_contract
+        .derived_task_io(
+            &app_ctx,
+            "build",
+            "../..",
+            &deps,
+            true,
+            &unsupported_context,
+        )
+        .expect("entrypoint build derives IO");
+    assert_eq!(unsupported.outputs, toolchain::DerivedOutputs::Unavailable);
+
+    // Explicit inputs without $TURBO_DEFAULT$: workspace files still
+    // apply, but no closure globs and no default-hashing override.
+    let io = app_contract
+        .derived_task_io(&app_ctx, "build", "../..", &deps, false, &context)
+        .expect("entrypoint build derives IO");
+    assert!(io.input_globs.contains(&"../../Cargo.toml".to_string()));
+    assert!(!io.input_globs.iter().any(|glob| glob.contains("lib-a")));
+    assert_eq!(io.package_default_inputs, None);
+
+    // Non-build entrypoint verbs cache no deliverables.
+    let io = app_contract
+        .derived_task_io(&app_ctx, "dev", "../..", &deps, true, &context)
+        .expect("entrypoint dev derives IO");
+    assert_eq!(io.outputs, toolchain::DerivedOutputs::Resolved(Vec::new()));
+
+    // The workspace package hashes crate directories instead of the
+    // repo root's default file set.
+    let deps = [app_ctx.clone(), lib_ctx.clone()];
+    let io = workspace_contract
+        .derived_task_io(&workspace_ctx, "test", "", &deps, true, &context)
+        .expect("workspace test derives IO");
+    assert_eq!(io.package_default_inputs, Some(false));
+    assert!(io.input_globs.contains(&"crates/app/**".to_string()));
+    assert!(io.input_globs.contains(&"crates/lib-a/**".to_string()));
+    assert!(io.input_globs.contains(&"Cargo.toml".to_string()));
+    assert_eq!(io.outputs, toolchain::DerivedOutputs::Resolved(Vec::new()));
+
+    // Library verification hashes dev dependencies even when their cycle
+    // prevents them from appearing in the package graph.
+    let cycle_inputs = [test_util_ctx];
+    let io = library_contract
+        .derived_task_io(&lib_ctx, "test", "../..", &cycle_inputs, true, &context)
+        .expect("library test derives IO");
+    assert_eq!(io.package_default_inputs, Some(true));
+    assert!(
+        io.input_globs
+            .contains(&"../../crates/lib-a-test-util/**".to_string()),
+        "dev-dependency sources are inputs, got {:?}",
+        io.input_globs
+    );
+    assert_eq!(io.outputs, toolchain::DerivedOutputs::Resolved(Vec::new()));
+
+    // Library build artifacts are Cargo-internal and cannot be restored as
+    // stable Turborepo outputs, so implicit caching fails closed.
+    let io = library_contract
+        .derived_task_io(&lib_ctx, "build", "../..", &cycle_inputs, true, &context)
+        .expect("library build derives IO");
+    assert_eq!(io.package_default_inputs, Some(true));
+    assert_eq!(io.outputs, toolchain::DerivedOutputs::Unavailable);
+}
+
+#[test]
+fn static_manifest_discovery_expands_members_excludes_and_path_members() {
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &[CARGO_TOML],
+        r#"
+[package]
+name = "root-package"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+members = ["crates/*"]
+exclude = ["crates/excluded", "support/excluded"]
+
+[workspace.metadata]
+name = "cargo-workspace"
+"#,
+    );
+    write(&root, &["src", "lib.rs"], "");
+    write(
+        &root,
+        &["crates", "app", CARGO_TOML],
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+automatic = { path = "../../support/automatic" }
+"#,
+    );
+    write(&root, &["crates", "app", "src", "lib.rs"], "");
+    write(
+        &root,
+        &["support", "automatic", CARGO_TOML],
+        r#"
+[package]
+name = "automatic"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+transitive = { path = "../transitive" }
+excluded = { path = "../excluded" }
+"#,
+    );
+    write(&root, &["support", "automatic", "src", "lib.rs"], "");
+    write(
+        &root,
+        &["support", "transitive", CARGO_TOML],
+        "[package]\nname = \"transitive\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&root, &["support", "transitive", "src", "lib.rs"], "");
+    write(
+        &root,
+        &["support", "excluded", CARGO_TOML],
+        "[package]\nname = \"excluded\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&root, &["support", "excluded", "src", "lib.rs"], "");
+    write(
+        &root,
+        &["crates", "excluded", CARGO_TOML],
+        "[package]\nname = \"glob-excluded\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&root, &["crates", "excluded", "src", "lib.rs"], "");
+
+    let workspace = discover_crates_from_manifests(&root).unwrap();
+    assert_eq!(workspace.name.as_deref(), Some("cargo-workspace"));
+    assert!(workspace.has_packages);
+    let mut names = workspace
+        .crates
+        .iter()
+        .map(|cargo_crate| cargo_crate.name.as_str())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["app", "automatic", "root-package", "transitive"]);
+    assert!(
+        workspace
+            .crates
+            .iter()
+            .all(|cargo_crate| cargo_crate.name != "excluded"),
+        "an excluded automatic path dependency must not become a member"
+    );
+    let app = workspace
+        .crates
+        .iter()
+        .find(|cargo_crate| cargo_crate.name == "app")
+        .unwrap();
+    assert_eq!(
+        app.relationships,
+        [Relationship::internal(
+            "automatic",
+            DependencyKind::Production
+        )]
+    );
+    let automatic = workspace
+        .crates
+        .iter()
+        .find(|cargo_crate| cargo_crate.name == "automatic")
+        .unwrap();
+    assert_eq!(
+        automatic.relationships,
+        [Relationship::internal(
+            "transitive",
+            DependencyKind::Production
+        )]
+    );
+    assert!(
+        workspace
+            .crates
+            .iter()
+            .any(|cargo_crate| cargo_crate.manifest_path == root.join_component(CARGO_TOML))
+    );
+}
+
+#[test]
+fn static_manifest_dependencies_use_workspace_paths_renames_and_target_kinds() {
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &[CARGO_TOML],
+        r#"
+[workspace]
+members = ["crates/app"]
+
+[workspace.dependencies]
+renamed = { package = "actual", path = "crates/actual" }
+
+[workspace.metadata]
+name = "cargo-workspace"
+"#,
+    );
+    write(
+        &root,
+        &["crates", "app", CARGO_TOML],
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+renamed = { workspace = true }
+
+[build-dependencies]
+build-dependency = { path = "../build-dependency" }
+
+[target.'cfg(unix)'.dependencies]
+target-production = { path = "../target-production" }
+target-optional = { path = "../target-optional", optional = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+target-development = { path = "../target-development" }
+"#,
+    );
+    for name in [
+        "actual",
+        "build-dependency",
+        "target-production",
+        "target-optional",
+        "target-development",
+    ] {
+        write(
+            &root,
+            &["crates", name, CARGO_TOML],
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+        write(&root, &["crates", name, "src", "lib.rs"], "");
+    }
+
+    let workspace = discover_crates_from_manifests(&root).unwrap();
+    let app = workspace
+        .crates
+        .iter()
+        .find(|cargo_crate| cargo_crate.name == "app")
+        .unwrap();
+    assert_eq!(
+        app.relationships,
+        [
+            Relationship::internal("actual", DependencyKind::Production),
+            Relationship::internal("build-dependency", DependencyKind::Production),
+            Relationship::internal("target-development", DependencyKind::Development),
+            Relationship::internal("target-optional", DependencyKind::Optional),
+            Relationship::internal("target-production", DependencyKind::Production),
+        ]
+    );
+}
+
+/// Cargo accepts every dependency table in two spellings: a `[table]`
+/// section or an inline `key = { ... }` table. Both spellings of the same
+/// manifests must discover identically, and the expectations are pinned
+/// explicitly so a regression that breaks both spellings equally cannot
+/// pass the parity comparison silently.
+#[test]
+fn static_manifest_dependencies_match_inline_and_table_workspace_and_member_forms() {
+    let (_tmp, root) = tempdir_root();
+    let write_root_and_member = |root_manifest: &str, app_manifest: &str| {
+        write(&root, &[CARGO_TOML], root_manifest);
+        write(&root, &["crates", "app", CARGO_TOML], app_manifest);
+    };
+    write_root_and_member(
+        r#"
+[workspace]
+members = ["crates/app"]
+
+[workspace.dependencies]
+renamed = { package = "actual", path = "crates/actual" }
+
+[workspace.metadata]
+name = "cargo-workspace"
+
+[package]
+name = "root-package"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+root-normal = { path = "crates/root-normal" }
+
+[dev-dependencies]
+root-dev = { path = "crates/root-dev" }
+
+[build-dependencies]
+root-build = { path = "crates/root-build" }
+"#,
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+renamed = { workspace = true }
+app-normal = { path = "../app-normal" }
+
+[dev-dependencies]
+app-dev = { path = "../app-dev" }
+
+[build-dependencies]
+app-build = { path = "../app-build" }
+"#,
+    );
+    for name in [
+        "actual",
+        "app-build",
+        "app-dev",
+        "app-normal",
+        "root-build",
+        "root-dev",
+        "root-normal",
+    ] {
+        write(
+            &root,
+            &["crates", name, CARGO_TOML],
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+        write(&root, &["crates", name, "src", "lib.rs"], "");
+    }
+    write(&root, &["crates", "app", "src", "lib.rs"], "");
+
+    let assert_expected = |workspace: &DiscoveredWorkspace| {
+        assert_eq!(workspace.name.as_deref(), Some("cargo-workspace"));
+        assert!(workspace.has_packages);
+        let mut names = workspace
+            .crates
+            .iter()
+            .map(|cargo_crate| cargo_crate.name.as_str())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "actual",
+                "app",
+                "app-build",
+                "app-dev",
+                "app-normal",
+                "root-build",
+                "root-dev",
+                "root-normal",
+                "root-package",
+            ]
+        );
+        let app = workspace
+            .crates
+            .iter()
+            .find(|cargo_crate| cargo_crate.name == "app")
+            .unwrap();
+        assert_eq!(
+            app.relationships,
+            [
+                Relationship::internal("actual", DependencyKind::Production),
+                Relationship::internal("app-build", DependencyKind::Production),
+                Relationship::internal("app-dev", DependencyKind::Development),
+                Relationship::internal("app-normal", DependencyKind::Production),
+            ]
+        );
+        let root_package = workspace
+            .crates
+            .iter()
+            .find(|cargo_crate| cargo_crate.name == "root-package")
+            .unwrap();
+        assert_eq!(
+            root_package.relationships,
+            [
+                Relationship::internal("root-build", DependencyKind::Production),
+                Relationship::internal("root-dev", DependencyKind::Development),
+                Relationship::internal("root-normal", DependencyKind::Production),
+            ]
+        );
+    };
+
+    let table_form = discover_crates_from_manifests(&root).unwrap();
+    assert_expected(&table_form);
+
+    // Rewrite the same manifest paths with the inline spellings: the
+    // workspace dependency view, the root member's dependency tables, and
+    // the member's dependency tables all become inline tables.
+    write_root_and_member(
+        r#"
+dependencies = { root-normal = { path = "crates/root-normal" } }
+dev-dependencies = { root-dev = { path = "crates/root-dev" } }
+build-dependencies = { root-build = { path = "crates/root-build" } }
+
+[workspace]
+members = ["crates/app"]
+dependencies = { renamed = { package = "actual", path = "crates/actual" } }
+
+[workspace.metadata]
+name = "cargo-workspace"
+
+[package]
+name = "root-package"
+version = "0.1.0"
+edition = "2021"
+"#,
+        r#"
+dependencies = { renamed = { workspace = true }, app-normal = { path = "../app-normal" } }
+dev-dependencies = { app-dev = { path = "../app-dev" } }
+build-dependencies = { app-build = { path = "../app-build" } }
+
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    let inline_form = discover_crates_from_manifests(&root).unwrap();
+    assert_expected(&inline_form);
+
+    assert_eq!(inline_form.crates, table_form.crates);
+}
+
+/// The target-conditional tables nest three levels deep (`target`, each
+/// selector, the selector's dependency tables), and every level accepts
+/// the inline spelling. Both spellings must discover identically.
+#[test]
+fn static_manifest_dependencies_match_inline_and_table_target_forms() {
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &[CARGO_TOML],
+        r#"
+[workspace]
+members = ["crates/app"]
+
+[workspace.metadata]
+name = "cargo-workspace"
+"#,
+    );
+    let write_app = |manifest: &str| {
+        write(&root, &["crates", "app", CARGO_TOML], manifest);
+    };
+    write_app(
+        r#"
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[target.'cfg(unix)'.dependencies]
+target-normal = { path = "../target-normal" }
+target-optional = { path = "../target-optional", optional = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+target-dev = { path = "../target-dev" }
+
+[target.'cfg(windows)'.build-dependencies]
+target-build = { path = "../target-build" }
+"#,
+    );
+    for name in [
+        "target-build",
+        "target-dev",
+        "target-normal",
+        "target-optional",
+    ] {
+        write(
+            &root,
+            &["crates", name, CARGO_TOML],
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        );
+        write(&root, &["crates", name, "src", "lib.rs"], "");
+    }
+    let assert_expected = |workspace: &DiscoveredWorkspace| {
+        assert_eq!(workspace.name.as_deref(), Some("cargo-workspace"));
+        assert!(workspace.has_packages);
+        let mut names = workspace
+            .crates
+            .iter()
+            .map(|cargo_crate| cargo_crate.name.as_str())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "app",
+                "target-build",
+                "target-dev",
+                "target-normal",
+                "target-optional"
+            ]
+        );
+        let app = workspace
+            .crates
+            .iter()
+            .find(|cargo_crate| cargo_crate.name == "app")
+            .unwrap();
+        assert_eq!(
+            app.relationships,
+            [
+                Relationship::internal("target-build", DependencyKind::Production),
+                Relationship::internal("target-dev", DependencyKind::Development),
+                Relationship::internal("target-normal", DependencyKind::Production),
+                Relationship::internal("target-optional", DependencyKind::Optional),
+            ]
+        );
+    };
+
+    let table_form = discover_crates_from_manifests(&root).unwrap();
+    assert_expected(&table_form);
+
+    // Inline tables cannot span lines in TOML, so the entire `target`
+    // nesting is a single key: the outer table, each selector's view, and
+    // the selector's dependency tables are all inline tables.
+    write_app(
+        r#"
+target = { 'cfg(unix)' = { dependencies = { target-normal = { path = "../target-normal" }, target-optional = { path = "../target-optional", optional = true } } }, 'cfg(windows)' = { dev-dependencies = { target-dev = { path = "../target-dev" } }, build-dependencies = { target-build = { path = "../target-build" } } } }
+
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+"#,
+    );
+    let inline_form = discover_crates_from_manifests(&root).unwrap();
+    assert_expected(&inline_form);
+
+    assert_eq!(inline_form.crates, table_form.crates);
+}
+
+/// The inventory reports scope identity only: member names, their
+/// manifests, and the aggregate. Manifest parsing only — no Cargo, rustc,
+/// or `which` subprocess.
+#[test]
+fn test_package_scope_inventory_reports_members_and_aggregate() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+
+    let (members, aggregate) = package_scope_inventory(&root)
+        .expect("the inventory must not require cargo or rustc")
+        .expect("a workspace with crates has an aggregate scope");
+    // The inventory's member order follows manifest paths, which is not a
+    // public invariant; compare the names as a sorted set.
+    let mut names = members
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["app", "lib-a", "lib-a-test-util"]);
+    assert_eq!(aggregate, "fixture-ws");
+    for (name, manifest_path) in &members {
+        assert_eq!(
+            manifest_path,
+            &root
+                .join_components(&["crates", name.as_str()])
+                .join_component(CARGO_TOML)
+        );
+    }
+}
+
+#[test]
+fn test_package_scope_inventory_without_manifest_is_empty() {
+    let (_tmp, root) = tempdir_root();
+
+    assert!(package_scope_inventory(&root).unwrap().is_none());
+}
+
+#[test]
+fn test_package_scope_inventory_requires_workspace_name() {
+    let (_tmp, root) = tempdir_root();
+    write(
+        &root,
+        &[CARGO_TOML],
+        "[workspace]\nmembers = [\"crates/app\"]\n",
+    );
+    write(
+        &root,
+        &["crates", "app", CARGO_TOML],
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+
+    // Crates without a `[workspace.metadata]` name leave the aggregate
+    // scope unnamed; the inventory fails exactly like full discovery.
+    assert!(matches!(
+        package_scope_inventory(&root),
+        Err(Error::MissingWorkspaceName)
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_discover_package_scopes_reports_roots_and_aggregate() {
+    let (_tmp, root) = tempdir_root();
+    write_fixture_workspace(&root);
+
+    let (scopes, workspace_roots) = CargoContributor::new(root.clone())
+        .discover_package_scopes()
+        .await
+        .expect("the inventory must not require cargo or rustc")
+        .into_parts();
+    assert_eq!(
+        workspace_roots,
+        vec![WorkspaceRoot::new("cargo", root.clone())]
+    );
+    // One scope per crate plus the workspace aggregate, which is anchored
+    // at the root manifest like full discovery's synthetic package.
+    assert_eq!(scopes.len(), 4);
+    let aggregate = scopes.last().unwrap();
+    assert_eq!(aggregate.name(), Some("fixture-ws"));
+    assert_eq!(
+        aggregate.manifest_path().as_str(),
+        root.join_component(CARGO_TOML).as_str()
+    );
+    assert!(matches!(
+        aggregate.scope_kind(),
+        toolchain::DiscoveredScopeKind::Aggregate
+    ));
+}
