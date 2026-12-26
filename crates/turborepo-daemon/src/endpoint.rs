@@ -264,7 +264,9 @@ mod windows_security {
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
 
-    pub fn ensure_current_user_owns_path(path: &AbsoluteSystemPath) -> Result<(), std::io::Error> {
+    pub(crate) fn ensure_current_user_owns_path(
+        path: &AbsoluteSystemPath,
+    ) -> Result<(), std::io::Error> {
         let current_user = current_user_sid()?;
         let owner = path_owner_sid(path)?;
 
@@ -278,7 +280,7 @@ mod windows_security {
         }
     }
 
-    pub fn set_owner_only_dacl(
+    pub(crate) fn set_owner_only_dacl(
         path: &AbsoluteSystemPath,
         inherit_to_children: bool,
     ) -> Result<(), std::io::Error> {
