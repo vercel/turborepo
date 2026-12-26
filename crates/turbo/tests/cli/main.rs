@@ -1,6 +1,6 @@
 //! Integration tests for the `turbo` CLI, compiled as one program.
 //!
-//! `crates/turborepo/Cargo.toml` sets `autotests = false` and registers this
+//! `crates/turbo/Cargo.toml` sets `autotests = false` and registers this
 //! file as the `cli` target. A test that needs its own process gets an explicit
 //! `[[test]]` entry there instead of living in this program.
 

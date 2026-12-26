@@ -150,7 +150,7 @@ test("skips the test matrices only for known documentation paths", () => {
     runRust: false
   });
   for (const file of [
-    "crates/turborepo/README.md",
+    "crates/turbo/README.md",
     "turborepo-tests/integration/fixtures/test.json",
     "packages/turbo-types/src/json/frameworks.json",
     "packages/turbo-repository/rust/src/lib.rs",

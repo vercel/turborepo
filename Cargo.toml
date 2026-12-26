@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 
-members = ["crates/turborepo*", "crates/globwalk", "crates/pidlock", "packages/turbo-repository/rust"]
+members = ["crates/turborepo*", "crates/globwalk", "crates/pidlock", "crates/turbo", "packages/turbo-repository/rust"]
 
 [workspace.package]
 edition = "2024"
@@ -15,7 +15,7 @@ name = "turborepo-crates"
 # Only the libraries, does not include the turborepo binary.
 # That way we don't have to build the Go code
 turborepo-libraries = ["path:crates/turborepo-*", "path:crates/globwalk", "path:crates/pidlock"]
-turborepo = ["path:crates/turborepo*"]
+turborepo = ["path:crates/*"]
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assert)'] }

@@ -66,7 +66,7 @@ not become independent roots merely by containing `package.json`.
 3. Full contributor discovery owns tasks, dependencies, and tool execution.
    Identity-only consumers must not load those facts merely to list packages.
 4. Run the shared bootstrap/inference tests and extend the CLI contract matrix in
-   `crates/turborepo/tests/cli/repository_bootstrap_test.rs`. Cover roots without
+   `crates/turbo/tests/cli/repository_bootstrap_test.rs`. Cover roots without
    JavaScript manifests, incidental root metadata, members with JavaScript
    manifests, custom configs, disabled adapters, and invalid definitions.
 5. Preserve the fake fourth-ecosystem tests: another adapter must work through

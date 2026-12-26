@@ -38,15 +38,15 @@ fn git(dir: &Path, args: &[&str]) {
 
 const CA: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../turborepo/tests/fixtures/setup_upstream/ca.pem"
+    "/../turbo/tests/fixtures/setup_upstream/ca.pem"
 ));
 const CERT: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../turborepo/tests/fixtures/setup_upstream/server.pem"
+    "/../turbo/tests/fixtures/setup_upstream/server.pem"
 ));
 const KEY: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../turborepo/tests/fixtures/setup_upstream/server-key.pem"
+    "/../turbo/tests/fixtures/setup_upstream/server-key.pem"
 ));
 const ORIGINS: [&str; 2] = ["nodejs.org:443", "registry.npmjs.org:443"];
 const TOOLS_ONLY: &[&str] = &["setup", "--tools-only"];
