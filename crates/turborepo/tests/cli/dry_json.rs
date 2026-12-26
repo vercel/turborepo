@@ -75,7 +75,7 @@ fn test_monorepo_my_app_build_task() -> Result<(), anyhow::Error> {
         .expect("my-app#build task not found")
         .clone();
 
-    insta::with_settings!({ filters => vec![(r"\\\\", "/")] }, {
+    insta::with_settings!({ filters => vec![(r"\\\\", "/"), (r#""hash": "[0-9a-f]{16}""#, r#""hash": "[HASH]""#)] }, {
         insta::assert_json_snapshot!(
             "monorepo_my_app_build_task",
             task,
@@ -98,7 +98,7 @@ fn test_monorepo_util_build_task() -> Result<(), anyhow::Error> {
         .expect("util#build task not found")
         .clone();
 
-    insta::with_settings!({ filters => vec![(r"\\\\", "/")] }, {
+    insta::with_settings!({ filters => vec![(r"\\\\", "/"), (r#""hash": "[0-9a-f]{16}""#, r#""hash": "[HASH]""#)] }, {
         insta::assert_json_snapshot!(
             "monorepo_util_build_task",
             task,
@@ -179,7 +179,7 @@ fn test_single_package_dry_json() -> Result<(), anyhow::Error> {
     setup::setup_integration_test(tempdir.path(), "single_package", "npm@10.5.0", false)?;
     let json = turbo_dry_json(tempdir.path(), &["run", "build", "--dry=json"])?;
 
-    insta::with_settings!({ filters => vec![(r"\\\\", "/")] }, {
+    insta::with_settings!({ filters => vec![(r"\\\\", "/"), (r#""hash": "[0-9a-f]{16}""#, r#""hash": "[HASH]""#)] }, {
         insta::assert_json_snapshot!(
             "single_package_dry_json",
             json,
@@ -226,7 +226,7 @@ fn test_single_package_no_config() -> Result<(), anyhow::Error> {
 
     let json = turbo_dry_json(tempdir.path(), &["run", "build", "--dry=json"])?;
 
-    insta::with_settings!({ filters => vec![(r"\\\\", "/")] }, {
+    insta::with_settings!({ filters => vec![(r"\\\\", "/"), (r#""hash": "[0-9a-f]{16}""#, r#""hash": "[HASH]""#)] }, {
         insta::assert_json_snapshot!(
             "single_package_no_config",
             json,
@@ -250,7 +250,7 @@ fn test_single_package_with_deps() -> Result<(), anyhow::Error> {
     setup::setup_integration_test(tempdir.path(), "single_package", "npm@10.5.0", false)?;
     let json = turbo_dry_json(tempdir.path(), &["run", "test", "--dry=json"])?;
 
-    insta::with_settings!({ filters => vec![(r"\\\\", "/")] }, {
+    insta::with_settings!({ filters => vec![(r"\\\\", "/"), (r#""hash": "[0-9a-f]{16}""#, r#""hash": "[HASH]""#)] }, {
         insta::assert_json_snapshot!(
             "single_package_with_deps",
             json,

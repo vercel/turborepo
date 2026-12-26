@@ -542,14 +542,23 @@ done
     }
 
     fn wait_for_pid_file(path: &Path, timeout: Duration) -> i32 {
-        let start = Instant::now();
-        loop {
-            match read_pid_file(path) {
-                Ok(pid) => return pid,
-                Err(_) if start.elapsed() <= timeout => thread::sleep(Duration::from_millis(100)),
-                Err(err) => panic!("timed out waiting for pid file {}: {err}", path.display()),
-            }
-        }
+        let mut last_error = None;
+        let pid =
+            crate::common::wait_until(timeout, Duration::from_millis(100), || match read_pid_file(
+                path,
+            ) {
+                Ok(pid) => Some(pid),
+                Err(err) => {
+                    last_error = Some(err);
+                    None
+                }
+            });
+        pid.unwrap_or_else(|| {
+            panic!(
+                "timed out waiting for pid file {}: {last_error:?}",
+                path.display()
+            )
+        })
     }
 
     fn send_signal(pid: i32, signal_kind: Signal) {

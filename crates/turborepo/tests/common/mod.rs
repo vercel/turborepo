@@ -7,7 +7,9 @@
 pub(crate) mod docs_upstream;
 #[cfg(windows)]
 pub(crate) use turborepo_testkit::windows_arm64_host;
-pub(crate) use turborepo_testkit::{combined_output, process, process_launcher};
+pub(crate) use turborepo_testkit::{
+    combined_output, process, process_launcher, require_tool, wait_until,
+};
 pub(crate) mod setup;
 
 use std::{
@@ -73,15 +75,22 @@ pub(crate) fn cargo_toolchain_build_dir() -> &'static Path {
         .path()
 }
 
-/// Insta filters that normalize non-deterministic parts of turbo's stdout:
+/// Insta filters that normalize non-deterministic parts of turbo's captured
+/// output:
 /// - Path separators (backslash → forward slash for Windows)
 /// - Timing lines (e.g. "Time:    1.234s" → "Time:    [TIME]")
 /// - Binary name (turbo.exe → turbo on Windows)
+/// - Task hashes in dry-run and cache-miss output ([HASH])
 pub(crate) fn turbo_output_filters() -> Vec<(&'static str, &'static str)> {
     vec![
         (r"\\", "/"),
         (r"Time:\s*[\.0-9]+m?s", "Time:    [TIME]"),
         (r"turbo\.exe", "turbo"),
+        (r"(?m)^(\s*Hash\s+= )[0-9a-f]{16}$", "${1}[HASH]"),
+        (
+            r"cache miss, executing [0-9a-f]{16}",
+            "cache miss, executing [HASH]",
+        ),
     ]
 }
 
@@ -180,7 +189,7 @@ pub(crate) fn setup_lockfile_test(dir: &Path, pm_name: &str) {
     let base_fixture =
         repo_root.join("turborepo-tests/integration/fixtures/lockfile_aware_caching");
     let pm_overlay = repo_root.join(format!(
-        "turborepo-tests/integration/tests/lockfile-aware-caching/{pm_name}"
+        "turborepo-tests/integration/fixtures/lockfile_aware_caching_overlays/{pm_name}"
     ));
 
     setup::copy_dir_all(&base_fixture, dir).unwrap();

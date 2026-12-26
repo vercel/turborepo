@@ -48,17 +48,11 @@ fn wait_for_prefixed_markers(
     expected: usize,
     timeout: Duration,
 ) -> usize {
-    let start = Instant::now();
-    loop {
+    crate::common::wait_until(timeout, Duration::from_millis(200), || {
         let count = prefixed_marker_count(test_dir, pkg, prefix);
-        if count >= expected {
-            return count;
-        }
-        if start.elapsed() > timeout {
-            return count;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        (count >= expected).then_some(count)
+    })
+    .unwrap_or_else(|| prefixed_marker_count(test_dir, pkg, prefix))
 }
 
 /// Read the timestamp from a marker file. Returns None if the file doesn't
@@ -75,17 +69,11 @@ fn read_marker_timestamp(test_dir: &Path, pkg: &str, marker_name: &str) -> Optio
 /// Wait until the marker count for a package reaches at least `expected`,
 /// or timeout. Returns the final marker count.
 fn wait_for_markers(test_dir: &Path, pkg: &str, expected: usize, timeout: Duration) -> usize {
-    let start = Instant::now();
-    loop {
+    crate::common::wait_until(timeout, Duration::from_millis(200), || {
         let count = marker_count(test_dir, pkg);
-        if count >= expected {
-            return count;
-        }
-        if start.elapsed() > timeout {
-            return count;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        (count >= expected).then_some(count)
+    })
+    .unwrap_or_else(|| marker_count(test_dir, pkg))
 }
 
 /// Spawn `turbo watch` with the given tasks as a child process.
@@ -170,17 +158,13 @@ fn stop_watch(mut child: Child) {
 }
 
 fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
-    let start = Instant::now();
-    loop {
+    crate::common::wait_until(timeout, Duration::from_millis(100), || {
         match child.try_wait() {
-            Ok(Some(_)) => return true,
-            Ok(None) if start.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Ok(None) => return false,
-            Err(_) => return true,
+            Ok(Some(_)) | Err(_) => Some(()),
+            Ok(None) => None,
         }
-    }
+    })
+    .is_some()
 }
 
 /// RAII guard that ensures `stop_watch` runs even if a test panics.

@@ -4,14 +4,18 @@ export const JOBS = [
   "release-pr",
   "js_tests",
   "rust_test",
+  "ignored_rust_test",
   "js_native_packages"
 ];
 
 const RELEASE_TEST_JOBS = new Set([
   "js_tests",
   "rust_test",
+  "ignored_rust_test",
   "js_native_packages"
 ]);
+
+export const NON_GATING_JOBS = new Set(["ignored_rust_test"]);
 const PR_ONLY_JOBS = new Set(["js_tests"]);
 
 export function validateSummary(needs, eventName) {
@@ -44,12 +48,13 @@ export function validateSummary(needs, eventName) {
 
   const failures = [];
   for (const job of JOBS) {
+    if (NON_GATING_JOBS.has(job)) continue;
     const result = needs[job]?.result;
     const allowedSkip =
       (release === "true" && RELEASE_TEST_JOBS.has(job)) ||
       (eventName === "push" && PR_ONLY_JOBS.has(job)) ||
       (eventName === "pull_request" &&
-        job === "rust_test" &&
+        (job === "rust_test" || job === "ignored_rust_test") &&
         runRust === "false") ||
       (eventName === "pull_request" &&
         job === "js_tests" &&

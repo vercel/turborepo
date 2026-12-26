@@ -2369,7 +2369,7 @@ mod test {
         );
         copy_dir_all(
             &root.join(format!(
-                "turborepo-tests/integration/tests/lockfile-aware-caching/{pm_name}"
+                "turborepo-tests/integration/fixtures/lockfile_aware_caching_overlays/{pm_name}"
             )),
             dir,
         );

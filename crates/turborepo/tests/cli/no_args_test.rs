@@ -114,7 +114,7 @@ mod picker_pty_tests {
         path::Path,
         sync::{Arc, Mutex},
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use nix::{
@@ -194,17 +194,14 @@ mod picker_pty_tests {
     }
 
     fn wait_for_output(output: &Arc<Mutex<Vec<u8>>>, needle: &str, timeout: Duration) {
-        let start = Instant::now();
-        loop {
+        let found = crate::common::wait_until(timeout, Duration::from_millis(25), || {
+            let output = output.lock().unwrap();
+            let text = String::from_utf8_lossy(&output);
+            text.contains(needle).then_some(())
+        });
+        if found.is_none() {
             let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-            if text.contains(needle) {
-                return;
-            }
-            assert!(
-                start.elapsed() < timeout,
-                "timed out waiting for {needle:?} in PTY output:\n{text}"
-            );
-            thread::sleep(Duration::from_millis(25));
+            panic!("timed out waiting for {needle:?} in PTY output:\n{text}");
         }
     }
 
@@ -213,18 +210,15 @@ mod picker_pty_tests {
         output: &Arc<Mutex<Vec<u8>>>,
         timeout: Duration,
     ) -> portable_pty::ExitStatus {
-        let start = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait().expect("failed polling pty child") {
-                return status;
-            }
-            assert!(
-                start.elapsed() < timeout,
+        let status = crate::common::wait_until(timeout, Duration::from_millis(25), || {
+            child.try_wait().expect("failed polling pty child")
+        });
+        status.unwrap_or_else(|| {
+            panic!(
                 "timed out waiting for picker to exit; PTY output:\n{}",
                 String::from_utf8_lossy(&output.lock().unwrap())
-            );
-            thread::sleep(Duration::from_millis(25));
-        }
+            )
+        })
     }
 
     #[test]

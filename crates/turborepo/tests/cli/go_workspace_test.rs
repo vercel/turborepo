@@ -50,14 +50,6 @@ const AMBIENT_GO_ENV: &[&str] = &[
     "PKG_CONFIG",
 ];
 
-fn go_available() -> bool {
-    let available = which::which("go").is_ok();
-    if !available {
-        eprintln!("skipping: go is not on PATH");
-    }
-    available
-}
-
 fn setup_go_pure_workspace(dir: &Path) {
     setup::copy_fixture("go_pure_workspace", dir).unwrap();
     setup::setup_git(dir).unwrap();
@@ -136,7 +128,7 @@ fn run_go_with_caches(dir: &Path, args: &[&str], caches: &Path) -> std::process:
 
 #[test]
 fn test_go_compilation_caches_are_shared_unless_cold_requested() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -289,31 +281,30 @@ impl GoWatchGuard {
     }
 
     fn wait_for_path(&mut self, path: &Path, timeout: Duration) -> Result<(), String> {
-        let started = std::time::Instant::now();
-        loop {
+        crate::common::wait_until(timeout, Duration::from_millis(100), || {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
-                    return Err(format!(
+                    return Some(Err(format!(
                         "watch exited with {status} while waiting for {path:?}\n{}",
                         self.output()
-                    ));
+                    )));
                 }
                 Err(error) => {
-                    return Err(format!("polling watch failed: {error}\n{}", self.output()));
+                    return Some(Err(format!(
+                        "polling watch failed: {error}\n{}",
+                        self.output()
+                    )));
                 }
                 Ok(None) => {}
             }
-            if path.exists() {
-                return Ok(());
-            }
-            if started.elapsed() >= timeout {
-                return Err(format!(
-                    "timed out after {timeout:?} waiting for {path:?}\n{}",
-                    self.output()
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+            path.exists().then_some(Ok(()))
+        })
+        .unwrap_or_else(|| {
+            Err(format!(
+                "timed out after {timeout:?} waiting for {path:?}\n{}",
+                self.output()
+            ))
+        })
     }
 }
 
@@ -523,7 +514,7 @@ fn test_go_build_dependencies_and_hash_with_task_filtering() {
 }
 
 fn assert_go_build_dependencies_and_hash_do_not_depend_on_entrypoint(filter_using_tasks: bool) {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -556,7 +547,7 @@ fn assert_go_build_dependencies_and_hash_do_not_depend_on_entrypoint(filter_usin
 
 #[test]
 fn test_mixed_workspace_executes_and_caches_javascript_and_go_builds() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
 
@@ -589,7 +580,7 @@ fn test_mixed_workspace_executes_and_caches_javascript_and_go_builds() {
 
 #[test]
 fn test_go_workspace_query_reports_internal_dependencies() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
 
@@ -615,7 +606,7 @@ fn test_go_workspace_query_reports_internal_dependencies() {
 
 #[test]
 fn test_go_prune_produces_minimal_valid_workspace() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -704,7 +695,7 @@ fn test_go_prune_produces_minimal_valid_workspace() {
 
 #[test]
 fn test_go_package_names_preserve_major_versions_without_aliases() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
 
@@ -812,7 +803,7 @@ fn test_enabled_go_workspace_reports_missing_go_executable() {
 
 #[test]
 fn test_pure_go_workspace_has_no_package_json() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
 
@@ -829,7 +820,7 @@ fn test_pure_go_workspace_has_no_package_json() {
 
 #[test]
 fn test_go_native_tasks_and_workspace_aggregate() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
 
@@ -956,7 +947,7 @@ fn test_go_native_tasks_and_workspace_aggregate() {
 
 #[test]
 fn test_go_verification_reuses_cache_across_filtered_and_unfiltered_runs() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -989,7 +980,7 @@ fn test_go_verification_reuses_cache_across_filtered_and_unfiltered_runs() {
 
 #[test]
 fn test_go_verification_hash_changes_only_for_module_and_dependents() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1025,7 +1016,7 @@ fn test_go_verification_hash_changes_only_for_module_and_dependents() {
 
 #[test]
 fn test_go_hash_ignores_checkout_path_and_root_siblings() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let first = tempfile::tempdir().unwrap();
@@ -1041,7 +1032,7 @@ fn test_go_hash_ignores_checkout_path_and_root_siblings() {
 
 #[test]
 fn test_go_cache_invalidates_on_dependency_source_and_build_environment() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
 
@@ -1077,7 +1068,7 @@ fn test_go_cache_invalidates_on_dependency_source_and_build_environment() {
 
 #[test]
 fn test_go_resolution_sums_invalidate_dependent_task_hashes() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1111,7 +1102,7 @@ fn test_go_resolution_sums_invalidate_dependent_task_hashes() {
 
 #[test]
 fn test_affected_colocated_packages_include_both_dependency_chains() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1184,7 +1175,7 @@ fn test_affected_colocated_packages_include_both_dependency_chains() {
 
 #[test]
 fn test_affected_go_tasks_do_not_cross_independent_modules() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1268,7 +1259,7 @@ fn test_affected_go_tasks_do_not_cross_independent_modules() {
 #[cfg(unix)]
 #[test]
 fn test_go_watch_rediscovers_workspace_members_with_repository_local_caches() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1320,7 +1311,7 @@ fn test_go_watch_rediscovers_workspace_members_with_repository_local_caches() {
 
 #[test]
 fn test_go_native_tasks_are_overrideable_and_excludable() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
 
@@ -1375,7 +1366,7 @@ fn test_go_native_tasks_are_overrideable_and_excludable() {
 
 #[test]
 fn test_native_go_tasks_execute_cache_restore_and_pass_through_args() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
 
@@ -1443,7 +1434,7 @@ fn test_native_go_tasks_execute_cache_restore_and_pass_through_args() {
 
 #[test]
 fn test_go_versioned_default_binaries_match_go_and_do_not_hash_into_dependents() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
 
@@ -1570,7 +1561,7 @@ fn test_go_versioned_default_binaries_match_go_and_do_not_hash_into_dependents()
 
 #[test]
 fn test_go_explicit_build_command_preserves_authored_output_and_cache_restore() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
 
@@ -1624,7 +1615,7 @@ fn test_go_explicit_build_command_preserves_authored_output_and_cache_restore() 
 
 #[test]
 fn test_go_format_selection_uncached_override_and_failure_propagation() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
 
@@ -1765,7 +1756,7 @@ fn test_go_format_selection_uncached_override_and_failure_propagation() {
 
 #[test]
 fn test_go_summarized_execution_writes_portable_task_facts() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1815,7 +1806,7 @@ fn test_go_summarized_execution_writes_portable_task_facts() {
 
 #[test]
 fn test_mixed_resolution_domains_cli_wiring_smoke() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1849,7 +1840,7 @@ fn test_mixed_resolution_domains_cli_wiring_smoke() {
 
 #[test]
 fn test_go_regression_profile_outputs_are_not_log_only_cache_hits() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -1875,7 +1866,7 @@ fn test_go_regression_profile_outputs_are_not_log_only_cache_hits() {
 
 #[test]
 fn test_go_regression_strict_execution_preserves_goenv_and_godebug() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -1916,7 +1907,7 @@ func TestMissingGoenv(t *testing.T) { t.Fatal("GOENV settings were dropped") }
 
 #[test]
 fn test_go_regression_native_output_and_test_argument_placement() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -1973,7 +1964,7 @@ func TestCustom(t *testing.T) {
 
 #[test]
 fn test_go_regression_goflags_and_explicit_outputs_do_not_hide_untracked_inputs() {
-    if !go_available() {
+    if !crate::common::require_tool("go") {
         return;
     }
     let root = tempfile::tempdir().unwrap();

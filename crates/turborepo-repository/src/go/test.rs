@@ -9,10 +9,6 @@ use crate::{
     test_support::StaticPackageDiscovery,
 };
 
-fn go_available() -> bool {
-    which::which("go").is_ok()
-}
-
 #[test]
 fn package_names_preserve_valid_major_versions_and_final_components() {
     for (module_path, expected) in [
@@ -114,7 +110,7 @@ fn write_workspace(root: &AbsoluteSystemPath, layout: &[(&str, &str, &str)]) {
 
 #[test]
 fn selected_replacements_respect_workspace_precedence_and_versions() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     for (member_replacements, workspace_replacements) in [
@@ -165,7 +161,7 @@ fn selected_replacements_respect_workspace_precedence_and_versions() {
 
 #[test]
 fn local_replacement_requires_the_actual_member_source_directory() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -244,7 +240,7 @@ fn external_resolution_traverses_mvs_selected_versions() {
 
 #[test]
 fn discovers_multiple_modules() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
 
@@ -283,7 +279,7 @@ fn discovers_multiple_modules() {
 /// serial per-member probe instead of by a full round trip per member.
 #[test]
 fn discovery_probes_members_concurrently() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     if rayon::current_num_threads() < 2 {
@@ -372,7 +368,7 @@ fn discovery_probes_members_concurrently() {
 
 #[test]
 fn rejects_duplicate_module_identity() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
 
@@ -395,7 +391,7 @@ fn rejects_duplicate_module_identity() {
 
 #[test]
 fn rejects_member_outside_repository() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
 
@@ -417,7 +413,7 @@ fn rejects_member_outside_repository() {
 fn rejects_member_symlink_outside_repository() {
     use std::os::unix::fs::symlink;
 
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -439,7 +435,7 @@ fn rejects_member_symlink_outside_repository() {
 
 #[test]
 fn rejects_unnamed_reserved_root_and_vendored_modules() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
 
@@ -490,7 +486,7 @@ fn rejects_unnamed_reserved_root_and_vendored_modules() {
 
 #[test]
 fn rejects_secondary_workspace() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -507,7 +503,7 @@ fn rejects_secondary_workspace() {
 
 #[test]
 fn rejects_secondary_workspace_above_member() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -523,7 +519,7 @@ fn rejects_secondary_workspace_above_member() {
 
 #[test]
 fn ignores_workspaces_go_never_reads_for_members() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -548,7 +544,7 @@ fn ignores_workspaces_go_never_reads_for_members() {
 
 #[test]
 fn models_internal_relationships() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
 
@@ -719,7 +715,7 @@ fn prune_plan_expands_dependencies_and_renders_workspace_deterministically() {
 
 #[test]
 fn rejects_outside_repository_go_work_replacement() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -1914,7 +1910,7 @@ fn go_hash_inputs_follow_dependency_edges_manifests_and_checksums() {
 
 #[test]
 fn embedded_binary_names_remain_own_and_dependency_source_inputs() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     for (file, package, pattern, nested_main) in [
@@ -2005,7 +2001,7 @@ fn embedded_binary_names_remain_own_and_dependency_source_inputs() {
 
 #[test]
 fn tracked_binary_names_remain_sources_even_when_missing_or_mutated() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -2056,7 +2052,7 @@ fn tracked_binary_names_remain_sources_even_when_missing_or_mutated() {
 
 #[test]
 fn untracked_artifact_exclusions_are_stable_when_absent_warm_or_mutated() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -2103,7 +2099,7 @@ fn untracked_artifact_exclusions_are_stable_when_absent_warm_or_mutated() {
 
 #[test]
 fn unavailable_index_knowledge_does_not_exclude_potential_sources() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -2135,7 +2131,7 @@ fn unavailable_index_knowledge_does_not_exclude_potential_sources() {
 
 #[test]
 fn embed_patterns_preserve_not_yet_created_binary_names() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -2176,7 +2172,7 @@ fn embed_patterns_preserve_not_yet_created_binary_names() {
 
 #[test]
 fn ambiguous_main_packages_do_not_register_dev_default() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
 
@@ -2240,7 +2236,7 @@ fn ambiguous_main_packages_do_not_register_dev_default() {
 
 #[test]
 fn sole_main_target_is_selected_even_with_other_library_packages() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -2271,7 +2267,7 @@ fn sole_main_target_is_selected_even_with_other_library_packages() {
 #[cfg(unix)]
 #[test]
 fn module_inputs_resolve_through_a_symlinked_repository_path() {
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
@@ -2372,7 +2368,7 @@ fn case_only_member_spelling_preserves_the_runnable_target() {
         return;
     }
     assert!(!member_resolves_elsewhere(&root, &member));
-    if !go_available() {
+    if !turborepo_testkit::require_tool("go") {
         return;
     }
     root.join_component(GO_WORK)

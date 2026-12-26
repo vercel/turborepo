@@ -90,7 +90,7 @@ mod tests {
             &AbsoluteSystemPathBuf::try_from(repo_root.path()).unwrap(),
         );
         let actual: HashSet<_> = pruned.patched_dependencies.unwrap().into_values().collect();
-        assert_eq!(actual, patches.into_iter().collect());
+        assert_eq!(actual, patches.into_iter().collect::<HashSet<_>>());
         assert_eq!(package_json.patched_dependencies.unwrap().len(), 2);
     }
 

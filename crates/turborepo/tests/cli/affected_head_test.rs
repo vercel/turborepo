@@ -282,9 +282,7 @@ wheels = [
 /// manager; it runs offline from an inline lockfile.
 #[test]
 fn explicit_head_scopes_lockfile_changes_without_javascript_package_manager() {
-    let available = which::which("uv").is_ok();
-    if !available {
-        eprintln!("skipping: uv is not on PATH");
+    if !crate::common::require_tool("uv") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();

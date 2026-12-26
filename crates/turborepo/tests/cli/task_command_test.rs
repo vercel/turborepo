@@ -271,8 +271,7 @@ fn test_command_change_invalidates_cache() {
 /// unscoped per-toolchain `command` map against its own toolchain.
 #[test]
 fn test_per_toolchain_map_resolves_each_members_own_toolchain() {
-    if which::which("go").is_err() {
-        eprintln!("skipping: go is not on PATH");
+    if !crate::common::require_tool("go") {
         return;
     }
     let tempdir = tempfile::tempdir().unwrap();
