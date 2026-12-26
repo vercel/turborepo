@@ -12,13 +12,13 @@ use std::{
 };
 
 use tokio::{pin, select};
-use tracing::debug;
+use tracing::{debug, info, warn};
 use turborepo_process::ProcessManager;
 use turborepo_run_cache::RunCache;
 use turborepo_signals::ShutdownReason;
 use turborepo_style::LIGHT_GREY;
 
-use crate::Run;
+use crate::{Run, microfrontends_proxy::ProxyInterrupt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForceShutdownReason {
@@ -240,154 +240,199 @@ impl Run {
 }
 
 impl Run {
-    pub(crate) fn setup_cache_shutdown_handler(&self) {
-        let skip_cache_writes = self.plan.opts.cache_opts.cache.skip_writes();
-        if skip_cache_writes {
-            return;
-        }
-
-        let Some(subscriber) = self.services.signal_handler.subscribe() else {
+    pub(crate) fn setup_shutdown_handler(&self, proxy: Option<ProxyInterrupt>) {
+        let signal_handler = self.services.signal_handler.clone();
+        let Some(subscriber) = signal_handler.subscribe() else {
+            if proxy.is_some() {
+                warn!("Could not subscribe to signal handler for proxy shutdown");
+            }
             return;
         };
 
+        let skip_cache_writes = self.plan.opts.cache_opts.cache.skip_writes();
         let run_cache = self.session.run_cache().clone();
-        let signal_handler = self.services.signal_handler.clone();
+        let process_manager = self.services.processes.clone();
         let force_shutdown_timeout = Self::force_shutdown_timeout();
         let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
         let color_config = self.color_config();
         let use_tui = self.plan.opts.run_opts.output.presenter.use_tui();
+        let process_signals = signal_handler.subscribe_signals();
+        let cache_signals = signal_handler.subscribe_signals();
+        if proxy.is_some() {
+            info!("Proxy signal handler registered and waiting");
+        }
+
         tokio::spawn(async move {
             let Ok(guard) = subscriber.listen().await else {
-                tracing::debug!(
-                    "signal handler exited before cache shutdown subscriber was notified"
-                );
+                debug!("signal handler exited before shutdown subscriber was notified");
                 return;
             };
-            let shutdown_reason = guard.signal().map(|_| ShutdownReason::Signal);
-
-            if shutdown_reason == Some(ShutdownReason::Signal) {
+            let signal = guard.signal();
+            if signal.is_some() {
                 Self::emit_shutdown_started_once(
                     shutdown_started_emitted.as_ref(),
                     force_shutdown_timeout,
                 );
             }
 
-            let spinner = (!use_tui).then(|| {
-                turborepo_style::start_spinner(&color_config, "...Finishing writing to cache...")
-            });
-            if use_tui {
-                turborepo_log::info(
-                    turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
-                    "Finishing writing to cache...",
-                )
-                .emit();
-            }
-
-            if let Ok((status, closed)) = run_cache.shutdown_cache().await {
-                let fut = async {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-
-                        let (bytes_per_second, bytes_uploaded, bytes_total) = {
-                            let status = status
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            let total_bps: f64 =
-                                status.values().filter_map(|task| task.average_bps()).sum();
-                            let bytes_uploaded: usize =
-                                status.values().filter_map(|task| task.bytes()).sum();
-                            let bytes_total: usize = status
-                                .iter()
-                                .filter(|(_hash, task)| !task.done())
-                                .filter_map(|(_hash, task)| task.size())
-                                .sum();
-                            (total_bps, bytes_uploaded, bytes_total)
-                        };
-
-                        if bytes_total == 0 {
-                            continue;
-                        }
-
-                        let mut formatter = human_format::Formatter::new();
-                        let formatter = formatter.with_decimals(2).with_separator("");
-                        let bytes_per_second = formatter.with_units("B/s").format(bytes_per_second);
-                        let bytes_remaining = formatter
-                            .with_units("B")
-                            .format(bytes_total.saturating_sub(bytes_uploaded) as f64);
-
-                        if let Some(spinner) = spinner.as_ref() {
-                            spinner.set_message(format!(
-                                "...Finishing writing to cache... ({bytes_remaining} remaining, \
-                                 {bytes_per_second})"
-                            ));
-                        }
-                    }
+            let proxy_shutdown = async move {
+                let Some(proxy) = proxy else {
+                    return;
                 };
-
-                if Self::wait_for_cache_shutdown(
-                    shutdown_reason,
-                    force_shutdown_timeout,
-                    Some(signal_handler.subscribe_signals()),
-                    async {
-                        let _ = closed.await;
-                    },
-                    fut,
-                )
-                .await
-                    == CacheShutdownOutcome::ForcedShutdown
-                {
-                    tracing::debug!("received force shutdown while flushing cache, exiting");
+                if signal.is_none() {
+                    let _ = proxy.shutdown_handle.send(());
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(1000),
+                        proxy.shutdown_complete_rx,
+                    )
+                    .await;
+                    return;
                 }
-            } else {
-                tracing::warn!("could not start shutdown, exiting");
-            }
-            if let Some(spinner) = spinner {
-                spinner.finish_and_clear();
-            }
-        });
-    }
 
-    pub(crate) fn setup_process_manager_shutdown_handler(&self) {
-        let Some(subscriber) = self.services.signal_handler.subscribe() else {
-            return;
-        };
+                info!("Signal received! Shutting down proxy BEFORE process manager stops");
+                let _ = proxy.shutdown_handle.send(());
+                debug!("Proxy shutdown signal sent, waiting for shutdown completion notification");
 
-        let signal_handler = self.services.signal_handler.clone();
-        let process_manager = self.services.processes.clone();
-        let force_shutdown_timeout = Self::force_shutdown_timeout();
-        let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
-        tokio::spawn(async move {
-            let Ok(guard) = subscriber.listen().await else {
-                debug!("signal handler exited before process manager subscriber was notified");
-                return;
+                match tokio::time::timeout(Duration::from_millis(1000), proxy.shutdown_complete_rx)
+                    .await
+                {
+                    Ok(Ok(())) => {
+                        info!("Proxy websocket close complete, now stopping child processes");
+                    }
+                    Ok(Err(_)) => {
+                        warn!("Proxy shutdown notification channel closed unexpectedly");
+                    }
+                    Err(_) => {
+                        info!("Proxy shutdown notification timed out after 1000 milliseconds");
+                    }
+                }
             };
 
-            if guard.signal().is_none() {
-                process_manager.stop().await;
+            let process_shutdown = async move {
+                if signal.is_none() {
+                    process_manager.stop().await;
+                    debug!("Child processes stopped");
+                    return;
+                }
+
+                debug!("Signal received, stopping child processes");
+                let graceful_process_manager = process_manager.clone();
+                let graceful_shutdown = async move {
+                    graceful_process_manager.shutdown(None).await;
+                };
+                Self::wait_for_process_manager_shutdown(
+                    process_manager.clone(),
+                    force_shutdown_timeout,
+                    Some(process_signals),
+                    graceful_shutdown,
+                )
+                .await;
+
                 debug!("Child processes stopped");
-                return;
-            }
-
-            Self::emit_shutdown_started_once(
-                shutdown_started_emitted.as_ref(),
-                force_shutdown_timeout,
-            );
-            debug!("Signal received, stopping child processes");
-            let graceful_process_manager = process_manager.clone();
-            let graceful_shutdown = async move {
-                graceful_process_manager.shutdown(None).await;
             };
-            Self::wait_for_process_manager_shutdown(
-                process_manager.clone(),
-                force_shutdown_timeout,
-                Some(signal_handler.subscribe_signals()),
-                graceful_shutdown,
-            )
-            .await;
 
-            debug!("Child processes stopped");
+            let cache_shutdown = async move {
+                if skip_cache_writes {
+                    return;
+                }
+
+                let shutdown_reason = signal.map(|_| ShutdownReason::Signal);
+                let spinner = (!use_tui).then(|| {
+                    turborepo_style::start_spinner(
+                        &color_config,
+                        "...Finishing writing to cache...",
+                    )
+                });
+                if use_tui {
+                    turborepo_log::info(
+                        turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
+                        "Finishing writing to cache...",
+                    )
+                    .emit();
+                }
+
+                if let Ok((status, closed)) = run_cache.shutdown_cache().await {
+                    let fut = async {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+                            let (bytes_per_second, bytes_uploaded, bytes_total) = {
+                                let status = status
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let total_bps: f64 =
+                                    status.values().filter_map(|task| task.average_bps()).sum();
+                                let bytes_uploaded: usize =
+                                    status.values().filter_map(|task| task.bytes()).sum();
+                                let bytes_total: usize = status
+                                    .iter()
+                                    .filter(|(_hash, task)| !task.done())
+                                    .filter_map(|(_hash, task)| task.size())
+                                    .sum();
+                                (total_bps, bytes_uploaded, bytes_total)
+                            };
+
+                            if bytes_total == 0 {
+                                continue;
+                            }
+
+                            let mut formatter = human_format::Formatter::new();
+                            let formatter = formatter.with_decimals(2).with_separator("");
+                            let bytes_per_second =
+                                formatter.with_units("B/s").format(bytes_per_second);
+                            let bytes_remaining = formatter
+                                .with_units("B")
+                                .format(bytes_total.saturating_sub(bytes_uploaded) as f64);
+
+                            if let Some(spinner) = spinner.as_ref() {
+                                spinner.set_message(format!(
+                                    "...Finishing writing to cache... ({bytes_remaining} \
+                                     remaining, {bytes_per_second})"
+                                ));
+                            }
+                        }
+                    };
+
+                    if Self::wait_for_cache_shutdown(
+                        shutdown_reason,
+                        force_shutdown_timeout,
+                        Some(cache_signals),
+                        async {
+                            let _ = closed.await;
+                        },
+                        fut,
+                    )
+                    .await
+                        == CacheShutdownOutcome::ForcedShutdown
+                    {
+                        tracing::debug!("received force shutdown while flushing cache, exiting");
+                    }
+                } else {
+                    tracing::warn!("could not start shutdown, exiting");
+                }
+                if let Some(spinner) = spinner {
+                    spinner.finish_and_clear();
+                }
+            };
+
+            run_shutdown_plan(proxy_shutdown, process_shutdown, cache_shutdown).await;
         });
     }
+}
+
+/// Runs a run's shutdown steps in order: proxy, task processes, then cache.
+async fn run_shutdown_plan<Proxy, Processes, Cache>(
+    proxy: Proxy,
+    processes: Processes,
+    cache: Cache,
+) where
+    Proxy: Future<Output = ()>,
+    Processes: Future<Output = ()>,
+    Cache: Future<Output = ()>,
+{
+    proxy.await;
+    processes.await;
+    cache.await;
 }
 
 #[derive(Clone)]
@@ -461,7 +506,7 @@ mod tests {
 
     use turborepo_signals::ShutdownReason;
 
-    use super::{CacheShutdownOutcome, ForceShutdownReason, Run};
+    use super::{CacheShutdownOutcome, ForceShutdownReason, Run, run_shutdown_plan};
 
     #[tokio::test]
     async fn cache_shutdown_close_does_not_arm_force_timeout() {
@@ -522,5 +567,31 @@ mod tests {
         .await;
 
         assert_eq!(result, CacheShutdownOutcome::ForcedShutdown);
+    }
+
+    #[tokio::test]
+    async fn shutdown_plan_runs_proxy_then_processes_then_cache() {
+        use std::sync::{Arc, Mutex};
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let proxy_order = order.clone();
+        let process_order = order.clone();
+        let cache_order = order.clone();
+
+        run_shutdown_plan(
+            async move {
+                proxy_order.lock().unwrap().push("proxy start");
+                tokio::task::yield_now().await;
+                proxy_order.lock().unwrap().push("proxy done");
+            },
+            async move { process_order.lock().unwrap().push("processes") },
+            async move { cache_order.lock().unwrap().push("cache") },
+        )
+        .await;
+
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["proxy start", "proxy done", "processes", "cache"]
+        );
     }
 }

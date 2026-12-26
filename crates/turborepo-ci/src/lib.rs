@@ -1,25 +1,19 @@
-//! CI/CD vendor detection and vendor-specific behavior
+//! CI/CD vendor detection
 //! Detects CI vendors and provides:
 //! - Env var containing current commit SHA
 //! - Env var containing current branch
 //! - Env var containing current user
-//! - Any vendor specific behavior for producing well formatted logs
 
 #![allow(clippy::disallowed_macros)]
 
-mod vendor_behavior;
 mod vendors;
 
 use std::{env, sync::OnceLock};
 
-use crate::vendors::get_vendors;
-pub use crate::{
-    vendor_behavior::{GroupPrefixFn, VendorBehavior},
-    vendors::Vendor,
-};
+pub use crate::vendors::Vendor;
 
 static IS_CI: OnceLock<bool> = OnceLock::new();
-static VENDOR: OnceLock<Option<&'static Vendor>> = OnceLock::new();
+static VENDOR: OnceLock<Option<Vendor>> = OnceLock::new();
 
 const CI_ENV_VARS: &[&str] = [
     "BUILD_ID",
@@ -53,62 +47,37 @@ pub fn is_ci_in(lookup: impl Fn(&str) -> Option<String>) -> bool {
 impl Vendor {
     // Returns info about a CI vendor
     #[allow(clippy::disallowed_methods)]
-    pub fn infer() -> Option<&'static Vendor> {
+    pub fn infer() -> Option<Vendor> {
         *VENDOR.get_or_init(|| Self::infer_in(|name| env::var(name).ok()))
     }
 
     /// Infers the CI vendor from `lookup`, matching the same rules as
     /// [`Vendor::infer`] without reading the process environment.
-    pub fn infer_in(lookup: impl Fn(&str) -> Option<String>) -> Option<&'static Vendor> {
-        for env in get_vendors() {
-            if let Some(eval_env) = &env.eval_env {
-                for (name, expected_value) in eval_env {
-                    if lookup(name).as_deref() == Some(*expected_value) {
-                        return Some(env);
-                    }
-                }
-            } else if !env.env.any.is_empty() {
-                for env_var in &env.env.any {
-                    if lookup(env_var).is_some_and(|v| !v.is_empty()) {
-                        return Some(env);
-                    }
-                }
-            } else if !env.env.all.is_empty() {
-                let all = env
-                    .env
-                    .all
-                    .iter()
-                    .all(|env_var| lookup(env_var).is_some_and(|v| !v.is_empty()));
-
-                if all {
-                    return Some(env);
-                }
-            }
-        }
-
-        None
+    pub fn infer_in(lookup: impl Fn(&str) -> Option<String>) -> Option<Vendor> {
+        Vendor::ALL
+            .iter()
+            .find(|vendor| vendor.matches(&lookup))
+            .copied()
     }
 
     /// Gets user from CI environment variables
     #[allow(clippy::disallowed_methods)]
     pub fn get_user() -> Option<String> {
-        let vendor = Vendor::infer();
-
-        vendor
-            .and_then(|v| v.username_env_var)
+        Vendor::infer()
+            .and_then(|v| v.username_env_var())
             .and_then(|v| env::var(v).ok())
     }
 
     pub fn get_name() -> Option<&'static str> {
-        Self::infer().map(|v| v.name)
+        Self::infer().map(Self::name)
     }
 
     pub fn is(name: &str) -> bool {
-        Self::infer().is_some_and(|v| v.name == name)
+        Self::infer().is_some_and(|v| v.name() == name)
     }
 
     pub fn get_constant() -> Option<&'static str> {
-        Self::infer().map(|v| v.constant)
+        Self::infer().map(Self::constant)
     }
 }
 
@@ -119,13 +88,20 @@ mod tests {
     use super::*;
 
     fn get_vendor(name: &str) -> Vendor {
-        for v in get_vendors() {
-            if v.name == name {
-                return v.clone();
-            }
-        }
+        Vendor::ALL
+            .iter()
+            .copied()
+            .find(|v| v.name() == name)
+            .unwrap_or_else(|| unreachable!("vendor {name} not found"))
+    }
 
-        unreachable!("vendor not found")
+    fn infer_from(pairs: &[(&str, &str)]) -> Option<Vendor> {
+        Vendor::infer_in(|name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        })
     }
 
     struct TestCase {
@@ -153,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn vendor_infer_in_matches_any_all_and_eval_env_rules() {
+    fn vendor_infer_in_matches_any_all_and_equals_rules() {
         let lookup = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
                 pairs
@@ -166,7 +142,7 @@ mod tests {
         assert!(Vendor::infer_in(lookup(&[])).is_none());
         assert!(Vendor::infer_in(lookup(&[("GITHUB_ACTIONS", "")])).is_none());
         assert_eq!(
-            Vendor::infer_in(lookup(&[("GITHUB_ACTIONS", "true")])).map(|v| v.constant),
+            Vendor::infer_in(lookup(&[("GITHUB_ACTIONS", "true")])).map(|v| v.constant()),
             Some("GITHUB_ACTIONS")
         );
         assert!(Vendor::infer_in(lookup(&[("BUILD_ID", "1")])).is_none());
@@ -175,12 +151,12 @@ mod tests {
                 ("BUILD_ID", "1"),
                 ("JENKINS_URL", "https://ci.example")
             ]))
-            .map(|v| v.constant),
+            .map(|v| v.constant()),
             Some("JENKINS")
         );
         assert!(Vendor::infer_in(lookup(&[("CI_NAME", "other")])).is_none());
         assert_eq!(
-            Vendor::infer_in(lookup(&[("CI_NAME", "codeship")])).map(|v| v.constant),
+            Vendor::infer_in(lookup(&[("CI_NAME", "codeship")])).map(|v| v.constant()),
             Some("CODESHIP")
         );
     }
@@ -258,8 +234,8 @@ mod tests {
             }
 
             assert_eq!(
-                Vendor::infer_in(|name| env::var(name).ok()).map(|v| v.name),
-                want.as_ref().map(|v| v.name)
+                Vendor::infer_in(|name| env::var(name).ok()).map(|v| v.name()),
+                want.map(|v| v.name())
             );
 
             if Vendor::get_name() == Some("GitHub Actions") {
@@ -279,36 +255,515 @@ mod tests {
     }
 
     #[test]
-    fn test_gitlab_ci_group_name_sanitization() {
-        use chrono::DateTime;
+    fn vendor_table_preserves_names_constants_metadata_and_rules() {
+        enum EnvCase {
+            Any(&'static [&'static str]),
+            All(&'static [&'static str]),
+            Equals(&'static str, &'static str),
+        }
 
-        let gitlab_vendor = get_vendor("GitLab CI");
-        let behavior = gitlab_vendor.behavior.as_ref().unwrap();
+        struct VendorCase {
+            vendor: Vendor,
+            name: &'static str,
+            constant: &'static str,
+            env: EnvCase,
+            sha_env_var: Option<&'static str>,
+            branch_env_var: Option<&'static str>,
+            username_env_var: Option<&'static str>,
+        }
 
-        // Test with a package name containing @ and /
-        let group_name = "@organisation/package:build".to_string();
-        let start_time = DateTime::from_timestamp(1234567890, 0).unwrap();
-        let end_time = DateTime::from_timestamp(1234567900, 0).unwrap();
+        let cases = [
+            VendorCase {
+                vendor: Vendor::Appcircle,
+                name: "Appcircle",
+                constant: "APPCIRCLE",
+                env: EnvCase::Any(&["AC_APPCIRCLE"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::AppVeyor,
+                name: "AppVeyor",
+                constant: "APPVEYOR",
+                env: EnvCase::Any(&["APPVEYOR"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::AwsCodeBuild,
+                name: "AWS CodeBuild",
+                constant: "CODEBUILD",
+                env: EnvCase::Any(&["CODEBUILD_BUILD_ARN"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::AzurePipelines,
+                name: "Azure Pipelines",
+                constant: "AZURE_PIPELINES",
+                env: EnvCase::Any(&["SYSTEM_TEAMFOUNDATIONCOLLECTIONURI", "TF_BUILD"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Bamboo,
+                name: "Bamboo",
+                constant: "BAMBOO",
+                env: EnvCase::Any(&["bamboo_planKey"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::BitbucketPipelines,
+                name: "Bitbucket Pipelines",
+                constant: "BITBUCKET",
+                env: EnvCase::Any(&["BITBUCKET_COMMIT"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Bitrise,
+                name: "Bitrise",
+                constant: "BITRISE",
+                env: EnvCase::Any(&["BITRISE_IO"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Buddy,
+                name: "Buddy",
+                constant: "BUDDY",
+                env: EnvCase::Any(&["BUDDY_WORKSPACE_ID"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Buildkite,
+                name: "Buildkite",
+                constant: "BUILDKITE",
+                env: EnvCase::Any(&["BUILDKITE"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::CircleCi,
+                name: "CircleCI",
+                constant: "CIRCLE",
+                env: EnvCase::Any(&["CIRCLECI"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::CirrusCi,
+                name: "Cirrus CI",
+                constant: "CIRRUS",
+                env: EnvCase::Any(&["CIRRUS_CI"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Codefresh,
+                name: "Codefresh",
+                constant: "CODEFRESH",
+                env: EnvCase::Any(&["CF_BUILD_ID"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Codemagic,
+                name: "Codemagic",
+                constant: "CODEMAGIC",
+                env: EnvCase::Any(&["CM_BUILD_ID"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Codeship,
+                name: "Codeship",
+                constant: "CODESHIP",
+                env: EnvCase::Equals("CI_NAME", "codeship"),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Drone,
+                name: "Drone",
+                constant: "DRONE",
+                env: EnvCase::Any(&["DRONE"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Dsari,
+                name: "dsari",
+                constant: "DSARI",
+                env: EnvCase::Any(&["DSARI"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::ExpoApplicationServices,
+                name: "Expo Application Services",
+                constant: "EAS",
+                env: EnvCase::Any(&["EAS_BUILD"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::GitHubActions,
+                name: "GitHub Actions",
+                constant: "GITHUB_ACTIONS",
+                env: EnvCase::Any(&["GITHUB_ACTIONS"]),
+                sha_env_var: Some("GITHUB_SHA"),
+                branch_env_var: Some("GITHUB_REF_NAME"),
+                username_env_var: Some("GITHUB_ACTOR"),
+            },
+            VendorCase {
+                vendor: Vendor::GitLabCi,
+                name: "GitLab CI",
+                constant: "GITLAB",
+                env: EnvCase::Any(&["GITLAB_CI"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::GoCd,
+                name: "GoCD",
+                constant: "GOCD",
+                env: EnvCase::Any(&["GO_PIPELINE_LABEL"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::GoogleCloudBuild,
+                name: "Google Cloud Build",
+                constant: "GOOGLE_CLOUD_BUILD",
+                env: EnvCase::Any(&["BUILDER_OUTPUT"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::LayerCi,
+                name: "LayerCI",
+                constant: "LAYERCI",
+                env: EnvCase::Any(&["LAYERCI"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Gerrit,
+                name: "Gerrit",
+                constant: "GERRIT",
+                env: EnvCase::Any(&["GERRIT_PROJECT"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Hudson,
+                name: "Hudson",
+                constant: "HUDSON",
+                env: EnvCase::Any(&["HUDSON"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Jenkins,
+                name: "Jenkins",
+                constant: "JENKINS",
+                env: EnvCase::All(&["JENKINS_URL", "BUILD_ID"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::MagnumCi,
+                name: "Magnum CI",
+                constant: "MAGNUM",
+                env: EnvCase::Any(&["MAGNUM"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::NetlifyCi,
+                name: "Netlify CI",
+                constant: "NETLIFY",
+                env: EnvCase::Any(&["NETLIFY"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Nevercode,
+                name: "Nevercode",
+                constant: "NEVERCODE",
+                env: EnvCase::Any(&["NEVERCODE"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::ReleaseHub,
+                name: "ReleaseHub",
+                constant: "RELEASEHUB",
+                env: EnvCase::Any(&["RELEASE_BUILD_ID"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Render,
+                name: "Render",
+                constant: "RENDER",
+                env: EnvCase::Any(&["RENDER"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::SailCi,
+                name: "Sail CI",
+                constant: "SAIL",
+                env: EnvCase::Any(&["SAILCI"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Screwdriver,
+                name: "Screwdriver",
+                constant: "SCREWDRIVER",
+                env: EnvCase::Any(&["SCREWDRIVER"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Semaphore,
+                name: "Semaphore",
+                constant: "SEMAPHORE",
+                env: EnvCase::Any(&["SEMAPHORE"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Shippable,
+                name: "Shippable",
+                constant: "SHIPPABLE",
+                env: EnvCase::Any(&["SHIPPABLE"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::SolanoCi,
+                name: "Solano CI",
+                constant: "SOLANO",
+                env: EnvCase::Any(&["TDDIUM"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Sourcehut,
+                name: "Sourcehut",
+                constant: "SOURCEHUT",
+                env: EnvCase::Equals("CI_NAME", "sourcehut"),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::StriderCd,
+                name: "Strider CD",
+                constant: "STRIDER",
+                env: EnvCase::Any(&["STRIDER"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::TaskCluster,
+                name: "TaskCluster",
+                constant: "TASKCLUSTER",
+                env: EnvCase::Any(&["TASK_ID", "RUN_ID"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::TeamCity,
+                name: "TeamCity",
+                constant: "TEAMCITY",
+                env: EnvCase::Any(&["TEAMCITY_VERSION"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::TravisCi,
+                name: "Travis CI",
+                constant: "TRAVIS",
+                env: EnvCase::Any(&["TRAVIS"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Vercel,
+                name: "Vercel",
+                constant: "VERCEL",
+                env: EnvCase::Any(&["NOW_BUILDER", "VERCEL"]),
+                sha_env_var: Some("VERCEL_GIT_COMMIT_SHA"),
+                branch_env_var: Some("VERCEL_GIT_COMMIT_REF"),
+                username_env_var: Some("VERCEL_GIT_COMMIT_AUTHOR_LOGIN"),
+            },
+            VendorCase {
+                vendor: Vendor::VisualStudioAppCenter,
+                name: "Visual Studio App Center",
+                constant: "APPCENTER",
+                env: EnvCase::Any(&["APPCENTER"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::Woodpecker,
+                name: "Woodpecker",
+                constant: "WOODPECKER",
+                env: EnvCase::Equals("CI", "woodpecker"),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::XcodeCloud,
+                name: "Xcode Cloud",
+                constant: "XCODE_CLOUD",
+                env: EnvCase::Any(&["CI_XCODE_PROJECT"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+            VendorCase {
+                vendor: Vendor::XcodeServer,
+                name: "Xcode Server",
+                constant: "XCODE_SERVER",
+                env: EnvCase::Any(&["XCS"]),
+                sha_env_var: None,
+                branch_env_var: None,
+                username_env_var: None,
+            },
+        ];
 
-        let start_fn = (behavior.group_prefix)(group_name.clone());
-        let end_fn = (behavior.group_suffix)(group_name.clone());
+        assert_eq!(
+            cases.len(),
+            Vendor::ALL.len(),
+            "the regression table covers every vendor"
+        );
 
-        let start_output = start_fn(start_time);
-        let end_output = end_fn(end_time);
+        for case in cases {
+            assert_eq!(case.vendor.name(), case.name);
+            assert_eq!(case.vendor.constant(), case.constant);
+            assert_eq!(case.vendor.sha_env_var(), case.sha_env_var);
+            assert_eq!(case.vendor.branch_env_var(), case.branch_env_var);
+            assert_eq!(case.vendor.username_env_var(), case.username_env_var);
 
-        // The section identifier should be sanitized (@ -> at, / -> -)
-        assert!(start_output.contains("section_start:1234567890:at-organisation-package:build"));
-        assert!(end_output.contains("section_end:1234567900:at-organisation-package:build"));
+            match case.env {
+                EnvCase::Any(vars) => {
+                    for var in vars {
+                        assert_eq!(
+                            infer_from(&[(var, "1")]),
+                            Some(case.vendor),
+                            "{var} should infer {}",
+                            case.name
+                        );
+                    }
+                }
+                EnvCase::All(vars) => {
+                    let all: Vec<(&str, &str)> = vars.iter().map(|var| (*var, "1")).collect();
+                    assert_eq!(
+                        infer_from(&all),
+                        Some(case.vendor),
+                        "{} needs every variable",
+                        case.name
+                    );
+                    for omitted in vars {
+                        let rest: Vec<(&str, &str)> = vars
+                            .iter()
+                            .filter(|var| *var != omitted)
+                            .map(|var| (*var, "1"))
+                            .collect();
+                        assert_ne!(
+                            infer_from(&rest),
+                            Some(case.vendor),
+                            "{} needs {omitted}",
+                            case.name
+                        );
+                    }
+                }
+                EnvCase::Equals(var, value) => {
+                    assert_eq!(
+                        infer_from(&[(var, value)]),
+                        Some(case.vendor),
+                        "{var}={value} should infer {}",
+                        case.name
+                    );
+                    assert_ne!(
+                        infer_from(&[(var, "other")]),
+                        Some(case.vendor),
+                        "{var} must equal {value}"
+                    );
+                }
+            }
+        }
+    }
 
-        // The description should contain the original group name
-        assert!(start_output.contains("@organisation/package:build"));
-
-        // Test with a simple package name (should work unchanged)
-        let simple_group_name = "simple-package:build".to_string();
-        let simple_start_fn = (behavior.group_prefix)(simple_group_name.clone());
-        let simple_start_output = simple_start_fn(start_time);
-
-        assert!(simple_start_output.contains("section_start:1234567890:simple-package:build"));
-        assert!(simple_start_output.contains("simple-package:build"));
+    #[test]
+    fn vendor_infer_in_keeps_declaration_order_when_rules_overlap() {
+        assert_eq!(
+            infer_from(&[("CI_NAME", "codeship"), ("GITHUB_ACTIONS", "true")]),
+            Some(Vendor::Codeship)
+        );
+        assert_eq!(
+            infer_from(&[
+                ("HUDSON", "1"),
+                ("JENKINS_URL", "https://ci.example"),
+                ("BUILD_ID", "1")
+            ]),
+            Some(Vendor::Hudson)
+        );
+        assert_eq!(
+            infer_from(&[("CI", "woodpecker"), ("GITHUB_ACTIONS", "true")]),
+            Some(Vendor::GitHubActions)
+        );
+        assert_eq!(
+            infer_from(&[("CI_NAME", "sourcehut"), ("TRAVIS", "true")]),
+            Some(Vendor::Sourcehut)
+        );
     }
 }

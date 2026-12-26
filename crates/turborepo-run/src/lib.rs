@@ -703,10 +703,7 @@ impl Run {
         &self,
         ui_sender: Option<TuiSender>,
         is_watch: bool,
-        proxy_shutdown: Option<(
-            tokio::sync::broadcast::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
-        )>,
+        proxy_shutdown: Option<microfrontends_proxy::ProxyShutdown>,
     ) -> Result<i32, Error> {
         // Dry runs start resolving the summary's SCM state (a git subprocess)
         // during repo discovery. Hand it to the tracker so the summary
@@ -853,16 +850,12 @@ impl Run {
 
     #[instrument(skip_all)]
     pub async fn run(&self, ui_sender: Option<TuiSender>, is_watch: bool) -> Result<i32, Error> {
-        let proxy_shutdown = self.start_proxy_if_needed(!is_watch).await?;
+        let mut proxy_shutdown = self.start_proxy_if_needed(!is_watch).await?;
         if !is_watch {
-            self.setup_cache_shutdown_handler();
-        }
-
-        // If there's no proxy, we need a fallback signal handler for the process
-        // manager When a proxy is present, register_proxy_signal_handler
-        // handles process manager shutdown
-        if proxy_shutdown.is_none() && !is_watch {
-            self.setup_process_manager_shutdown_handler();
+            let proxy_interrupt = proxy_shutdown
+                .as_mut()
+                .and_then(microfrontends_proxy::ProxyShutdown::take_interrupt);
+            self.setup_shutdown_handler(proxy_interrupt);
         }
 
         self.execute_visitor(ui_sender, is_watch, proxy_shutdown)
