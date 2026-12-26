@@ -1197,7 +1197,7 @@ impl JavaScriptContributor {
             return Some(lockfile);
         }
         let read = match pending {
-            Some(handle) => turborepo_rayon_compat::block_in_place(|| {
+            Some(handle) => turborepo_blocking::block_in_place(|| {
                 handle
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -1262,7 +1262,7 @@ impl JavaScriptContributor {
                 crate::package_graph::javascript::ResolutionError::from(error.to_string())
             })?;
         let lockfile = self.lockfile();
-        turborepo_rayon_compat::block_in_place(|| {
+        turborepo_blocking::block_in_place(|| {
             crate::package_graph::javascript::knowledge_resolution_domain(
                 &self.repo_root,
                 knowledge,
@@ -1388,7 +1388,7 @@ impl JavaScriptContributor {
                 (path, package_json, contents)
             })
             .collect();
-        let packages = turborepo_rayon_compat::block_in_place(|| {
+        let packages = turborepo_blocking::block_in_place(|| {
             self.packages_from_manifests(&package_manager, manifests)
         });
         Ok(self.finish_observation(&package_manager, packages, pending_lockfile))
@@ -1568,7 +1568,7 @@ impl RepositoryContributor for JavaScriptContributor {
             // every woken worker also allocates in its own memory region.
             let packages = {
                 let _span = tracing::info_span!("manifest_parse").entered();
-                turborepo_rayon_compat::block_in_place(|| {
+                turborepo_blocking::block_in_place(|| {
                     let parse = |workspace: discovery::WorkspaceData| -> Result<_, Error> {
                         let (package_json, _) = workspace.into_paths();
                         let (descriptor, contents) =

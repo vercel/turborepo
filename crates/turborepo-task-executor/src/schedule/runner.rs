@@ -47,7 +47,7 @@ impl TaskRunner {
         engine: &TaskGraph,
         telemetry: &GenericEventBuilder,
     ) -> Result<ComputedHashes, TaskHashError> {
-        turborepo_rayon_compat::block_in_place(|| {
+        turborepo_blocking::block_in_place(|| {
             let _span = tracing::info_span!("precompute_task_hashes").entered();
             hash_plan.compute(engine, telemetry, self.dry)
         })

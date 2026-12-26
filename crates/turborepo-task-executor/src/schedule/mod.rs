@@ -309,7 +309,7 @@ impl<'a> Scheduler<'a> {
             // them here if not.
             match external_deps_hashes {
                 Some(cache) => task_hasher.set_external_deps_hash_cache(cache),
-                None => turborepo_rayon_compat::block_in_place(|| {
+                None => turborepo_blocking::block_in_place(|| {
                     task_hasher.precompute_external_deps_hashes(&repo.pkg_dep_graph)
                 })?,
             }
