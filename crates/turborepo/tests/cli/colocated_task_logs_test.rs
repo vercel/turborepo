@@ -281,8 +281,7 @@ fn remove_logs(dir: &Path, summary: &Value) {
 
 #[test]
 fn colocated_task_logs_are_isolated_and_restored_with_stable_hashes() {
-    if which::which("go").is_err() {
-        eprintln!("skipping: go is not on PATH");
+    if !crate::common::require_tool("go") {
         return;
     }
     let repo = tempfile::tempdir().unwrap();

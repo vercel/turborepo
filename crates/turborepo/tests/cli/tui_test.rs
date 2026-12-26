@@ -99,17 +99,26 @@ fn wait_for_screen(
     timeout: Duration,
     mut predicate: impl FnMut(&str, &Frame) -> bool,
 ) -> Result<Shot> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let shot = capture(session)?;
+    let mut capture_error = None;
+    let mut last_text = String::new();
+    let shot = crate::common::wait_until(timeout, Duration::from_millis(10), || {
+        let shot = match capture(session) {
+            Ok(shot) => shot,
+            Err(err) => {
+                capture_error = Some(err);
+                return Some(None);
+            }
+        };
         let text = shot.frame.text();
-        if predicate(&text, &shot.frame) {
-            return Ok(shot);
-        }
-        if Instant::now() >= deadline {
-            bail!("{description}\n\nVisible screen:\n{text}");
-        }
-        thread::sleep(Duration::from_millis(10));
+        last_text = text.clone();
+        predicate(&text, &shot.frame).then_some(Some(shot))
+    });
+    if let Some(err) = capture_error {
+        return Err(err);
+    }
+    match shot {
+        Some(Some(shot)) => Ok(shot),
+        _ => bail!("{description}\n\nVisible screen:\n{last_text}"),
     }
 }
 

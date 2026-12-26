@@ -7,8 +7,7 @@ mod unix {
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
         process::{Child, Stdio},
-        thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
 
     use crate::{
@@ -80,10 +79,9 @@ while :; do sleep 0.05; done
         }
 
         fn wait_for_marker(&mut self, path: &Path, timeout: Duration) {
-            let start = Instant::now();
-            loop {
+            let found = crate::common::wait_until(timeout, Duration::from_millis(25), || {
                 if path.exists() {
-                    return;
+                    return Some(());
                 }
                 if let Some(status) = self.child().try_wait().expect("turbo wait") {
                     panic!(
@@ -91,11 +89,9 @@ while :; do sleep 0.05; done
                         path.display()
                     );
                 }
-                if start.elapsed() > timeout {
-                    panic!("timed out waiting for {}", path.display());
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
+                None
+            });
+            assert!(found.is_some(), "timed out waiting for {}", path.display());
         }
 
         fn interrupt(&mut self) {

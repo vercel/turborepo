@@ -7,7 +7,9 @@
 pub(crate) mod docs_upstream;
 #[cfg(windows)]
 pub(crate) use turborepo_testkit::windows_arm64_host;
-pub(crate) use turborepo_testkit::{combined_output, process, process_launcher};
+pub(crate) use turborepo_testkit::{
+    combined_output, process, process_launcher, require_tool, wait_until,
+};
 pub(crate) mod setup;
 
 use std::{
