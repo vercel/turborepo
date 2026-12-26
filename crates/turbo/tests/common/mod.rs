@@ -57,7 +57,7 @@ fn new_toolchain_cache(toolchain: &str) -> tempfile::TempDir {
         .expect("create integration toolchain cache directory")
 }
 
-/// Go's build and module caches. `crates/turborepo` compiles its integration
+/// Go's build and module caches. `crates/turbo` compiles its integration
 /// tests into the single `cli` program, so one directory per process reaches
 /// every test and nothing needs a second process. A test that needs a cache to
 /// itself passes its own directory in, as the cold-cache cases do.

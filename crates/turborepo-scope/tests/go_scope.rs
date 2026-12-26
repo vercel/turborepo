@@ -4,7 +4,7 @@
 //! (`RepositoryContributor` plus the discovery/manifest seams), so no test here
 //! invokes `go` or the assembled `turbo` binary. End-to-end coverage for real
 //! Go execution, caching, pruning, pass-through arguments, and process
-//! behaviour lives in `crates/turborepo/tests/go_workspace_test.rs`.
+//! behaviour lives in `crates/turbo/tests/go_workspace_test.rs`.
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 

@@ -1,7 +1,14 @@
 [workspace]
 resolver = "3"
 
-members = ["crates/turborepo*", "packages/turbo-repository/rust"]
+members = [
+  "crates/turborepo*",
+  "crates/globwalk",
+  "crates/pidlock",
+  "crates/turbo",
+  "crates/turbo-updater",
+  "packages/turbo-repository/rust",
+]
 
 [workspace.package]
 edition = "2024"
@@ -14,8 +21,13 @@ name = "turborepo-crates"
 [workspace.metadata.groups]
 # Only the libraries, does not include the turborepo binary.
 # That way we don't have to build the Go code
-turborepo-libraries = ["path:crates/turborepo-*"]
-turborepo = ["path:crates/turborepo*"]
+turborepo-libraries = [
+  "path:crates/turborepo-*",
+  "path:crates/globwalk",
+  "path:crates/pidlock",
+  "path:crates/turbo-updater",
+]
+turborepo = ["path:crates/*"]
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assert)'] }
@@ -81,7 +93,7 @@ opt-level = "s"
 usage = { package = "usage-rs", version = "=6.5.0" }
 miette = { version = "7.5.0", features = ["fancy"] }
 
-turbo-updater = { path = "crates/turborepo-updater" }
+turbo-updater = { path = "crates/turbo-updater" }
 turbopath = { path = "crates/turborepo-paths" }
 turborepo-analytics = { path = "crates/turborepo-analytics" }
 turborepo-archive = { path = "crates/turborepo-archive" }

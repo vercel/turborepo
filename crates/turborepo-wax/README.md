@@ -13,7 +13,7 @@ turborepo-wax
     └── Directory tree walking with glob filters
 ```
 
-Used by `turborepo-globwalk` to provide the underlying glob semantics. The glob syntax emphasizes component boundaries - `*` never crosses path separators, only `**` does.
+Used by `globwalk` to provide the underlying glob semantics. The glob syntax emphasizes component boundaries - `*` never crosses path separators, only `**` does.
 
 Key features:
 - Forward slash `/` is the only separator (portable)

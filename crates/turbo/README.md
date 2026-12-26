@@ -1,4 +1,4 @@
-# turborepo
+# turbo
 
 ## Purpose
 
@@ -7,7 +7,7 @@ The main Turborepo binary crate. This is a thin wrapper that sets up panic handl
 ## Architecture
 
 ```
-turborepo (binary)
+turbo (binary)
     └── turborepo-cli (all CLI logic)
 ```
 
