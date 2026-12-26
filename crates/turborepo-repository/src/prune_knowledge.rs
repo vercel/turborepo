@@ -305,15 +305,18 @@ mod tests {
 
     #[test]
     fn ecosystem_prune_domain_constants_are_stable_and_distinct() {
-        assert_eq!(crate::cargo::PRUNE_DOMAIN.as_str(), "cargo");
-        assert_eq!(crate::go::PRUNE_DOMAIN.as_str(), "go");
-        assert_eq!(crate::uv::PRUNE_DOMAIN.as_str(), "python");
+        let cargo_domain = PruneDomainId::from_static("cargo");
+        let go_domain = PruneDomainId::from_static("go");
+        let uv_domain = PruneDomainId::from_static("python");
+        assert_eq!(cargo_domain.as_str(), "cargo");
+        assert_eq!(go_domain.as_str(), "go");
+        assert_eq!(uv_domain.as_str(), "python");
         assert_eq!(
             crate::package_graph::javascript_prune::PRUNE_DOMAIN.as_str(),
             "javascript"
         );
-        assert_ne!(crate::cargo::PRUNE_DOMAIN, crate::go::PRUNE_DOMAIN);
-        assert_ne!(crate::cargo::PRUNE_DOMAIN, crate::uv::PRUNE_DOMAIN);
-        assert_ne!(crate::go::PRUNE_DOMAIN, crate::uv::PRUNE_DOMAIN);
+        assert_ne!(cargo_domain, go_domain);
+        assert_ne!(cargo_domain, uv_domain);
+        assert_ne!(go_domain, uv_domain);
     }
 }

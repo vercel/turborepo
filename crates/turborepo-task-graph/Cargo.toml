@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 convert_case = { workspace = true }
 futures = { workspace = true }
-globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
+globwalk = { version = "0.1.0", path = "../globwalk" }
 itertools = { workspace = true }
 layout-rs = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
@@ -40,6 +40,7 @@ insta = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+turborepo-ecosystems = { workspace = true }
 turborepo-lockfiles = { path = "../turborepo-lockfiles" }
 turborepo-repository = { path = "../turborepo-repository", features = [
   "test-support",

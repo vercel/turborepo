@@ -1,7 +1,7 @@
 use camino::Utf8Path;
 use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_repository::repository_loader::{LoadOptions, RepositoryLoader};
+use turborepo_ecosystems::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_types::{EnvMode, UIMode};
 

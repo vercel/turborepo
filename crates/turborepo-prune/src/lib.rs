@@ -845,12 +845,12 @@ impl Prune {
         }
 
         let features =
-            turborepo_repository::repository_loader::RepositoryLoader::new(&input.future_flags);
+            turborepo_ecosystems::repository_loader::RepositoryLoader::new(&input.future_flags);
         let observation = features.observe_root(&input.repo_root)?;
         let package_graph = features
             .load(
                 observation,
-                turborepo_repository::repository_loader::LoadOptions::new()
+                turborepo_ecosystems::repository_loader::LoadOptions::new()
                     .with_allow_no_package_manager(input.allow_missing_package_manager),
             )
             .await?;
@@ -1481,8 +1481,9 @@ mod tests {
 
     use serde_json::json;
     use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_cargo as cargo;
+    use turborepo_go as go;
     use turborepo_repository::{
-        cargo, go,
         native_tasks::{
             NativeCommandArguments, NativeCommandProgram, NativeTask, WorkingDirectoryPolicy,
         },
@@ -1498,9 +1499,9 @@ mod tests {
             DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
             WorkspaceRoot,
         },
-        uv,
     };
     use turborepo_spanned::Spanned;
+    use turborepo_uv as uv;
 
     use super::{
         ADDITIONAL_FILES, ColorConfig, CommandEventBuilder, Error, FutureFlags, Prune, PruneInput,

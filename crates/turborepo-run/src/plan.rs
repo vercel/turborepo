@@ -11,9 +11,9 @@ use std::{
 };
 
 use turbopath::AbsoluteSystemPath;
+use turborepo_ecosystems::{EcosystemDescriptor, ecosystem_descriptors};
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_repository::{
-    bootstrap::{EcosystemDescriptor, Registry, ecosystem_descriptors},
     change_mapper::PackageInclusionReason,
     package_graph::{LazyPlan, PackageGraph, PackageName, TaskEntrypointPreference},
     repo_files::RepoFiles,
@@ -273,6 +273,7 @@ struct SettleInput<'a> {
 }
 
 pub(crate) struct TaskPlanningInput<'a> {
+    pub(crate) unexpanded_tasks: HashSet<TaskId<'static>>,
     pub(crate) repo_root: &'a AbsoluteSystemPath,
     pub(crate) opts: &'a Opts,
     pub(crate) filter_selectors: &'a [TargetSelector],
@@ -297,6 +298,7 @@ pub(crate) struct PlannedTasks {
 }
 
 struct TaskPlanner<'a> {
+    unexpanded_tasks: HashSet<TaskId<'static>>,
     repo_root: &'a AbsoluteSystemPath,
     opts: &'a Opts,
     filter_selectors: &'a [TargetSelector],
@@ -310,6 +312,7 @@ struct TaskPlanner<'a> {
 
 pub(crate) async fn plan_tasks(input: TaskPlanningInput<'_>) -> Result<PlannedTasks, Error> {
     let TaskPlanningInput {
+        unexpanded_tasks,
         repo_root,
         opts,
         filter_selectors,
@@ -334,6 +337,7 @@ pub(crate) async fn plan_tasks(input: TaskPlanningInput<'_>) -> Result<PlannedTa
         add_all_tasks,
     );
     let planner = TaskPlanner {
+        unexpanded_tasks,
         repo_root,
         opts,
         filter_selectors,
@@ -900,7 +904,7 @@ fn disabled_ecosystem_error(
     future_flags: &FutureFlags,
     name: &str,
 ) -> Option<SelectionError> {
-    let enabled = Registry::from_flags(future_flags);
+    let enabled = turborepo_ecosystems::registry_from_flags(future_flags);
     ecosystem_descriptors()
         .iter()
         .find(|descriptor| {
@@ -1526,6 +1530,7 @@ impl<'a> TaskPlanner<'a> {
         )
         .with_root_tasks(root_turbo_json.tasks.keys().cloned())
         .with_tasks_only(self.opts.run_opts.only)
+        .with_unexpanded_tasks(&self.unexpanded_tasks)
         .with_entrypoint_exclusions(entrypoint_exclusions.clone())
         .with_workspaces(filtered_pkgs.cloned().collect())
         .with_future_flags(self.opts.future_flags)

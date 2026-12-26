@@ -3,7 +3,9 @@
 //! A [`RepositoryContributor`] discovers ecosystem packages and contributes
 //! immutable observations. JavaScript is the first implementation
 //! ([`JavaScriptContributor`]); additional producers (e.g. Cargo) register
-//! alongside it during package-graph construction.
+//! alongside it during package-graph construction. A [`PackageManifest`]
+//! declares the manifest files through which file-oriented consumers assign
+//! files to the same ecosystem's packages.
 //!
 //! # Design rules
 //!
@@ -85,20 +87,20 @@ impl ToolchainId {
     pub const JAVASCRIPT: ToolchainId = ToolchainId(Cow::Borrowed("javascript"));
 
     /// The Rust toolchain: crates discovered from a Cargo workspace (see
-    /// [`crate::cargo`]). Named for the language — the public axis users
+    /// `turborepo-cargo`). Named for the language — the public axis users
     /// think in — while the implementation is Cargo-specific.
     /// Experimental, gated behind `futureFlags.experimentalCargoWorkspaces`.
     pub const RUST: ToolchainId = ToolchainId(Cow::Borrowed("rust"));
 
     /// The Python toolchain: packages discovered from a uv workspace (see
-    /// [`crate::uv`]). Named for the language, like [`ToolchainId::RUST`],
+    /// `turborepo-uv`). Named for the language, like [`ToolchainId::RUST`],
     /// while the implementation is uv-specific — uv is the only supported
     /// Python package manager. Experimental, gated behind
     /// `futureFlags.experimentalPythonWorkspaces`.
     pub const PYTHON: ToolchainId = ToolchainId(Cow::Borrowed("python"));
 
     /// The Go toolchain: modules discovered from a `go.work` workspace (see
-    /// [`crate::go`]). Experimental, gated behind
+    /// `turborepo-go`). Experimental, gated behind
     /// `futureFlags.experimentalGoWorkspaces`.
     pub const GO: ToolchainId = ToolchainId(Cow::Borrowed("go"));
 
@@ -176,7 +178,7 @@ struct ProbeEnvInner {
 impl ProbeEnv {
     /// Builds a probe environment from revalidated managed-tool overrides.
     /// The first entry of `PATH` (when present) is the authorized managed bin
-    /// directory that [`crate::uv`] trusts even when it lives inside the
+    /// directory that `turborepo-uv` trusts even when it lives inside the
     /// repository.
     pub fn from_managed_overrides(overrides: impl IntoIterator<Item = (String, String)>) -> Self {
         let vars: BTreeMap<String, String> = overrides.into_iter().collect();
@@ -308,12 +310,12 @@ pub struct DiscoveredPackage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DiscoveredScopeKind {
+pub enum DiscoveredScopeKind {
     Package,
     Aggregate,
 }
 
-pub(crate) struct DiscoveredPackageParts {
+pub struct DiscoveredPackageParts {
     pub name: Option<String>,
     pub name_source: Option<Spanned<()>>,
     pub scope_kind: DiscoveredScopeKind,
@@ -497,11 +499,11 @@ impl DiscoveredPackage {
         &self.manifest_path
     }
 
-    pub(crate) fn scope_kind(&self) -> DiscoveredScopeKind {
+    pub fn scope_kind(&self) -> DiscoveredScopeKind {
         self.scope_kind
     }
 
-    pub(crate) fn into_parts(self) -> DiscoveredPackageParts {
+    pub fn into_parts(self) -> DiscoveredPackageParts {
         let Self {
             name,
             name_source,
@@ -583,7 +585,7 @@ impl DiscoveredPackageScope {
 
     /// Converts this scope into an execution-only aggregate, matching a
     /// [`DiscoveredPackage::aggregate`] observation from full discovery.
-    pub(crate) fn into_aggregate(mut self) -> Self {
+    pub fn into_aggregate(mut self) -> Self {
         self.scope_kind = DiscoveredScopeKind::Aggregate;
         self
     }
@@ -599,7 +601,7 @@ impl DiscoveredPackageScope {
         &self.manifest_path
     }
 
-    pub(crate) fn scope_kind(&self) -> DiscoveredScopeKind {
+    pub fn scope_kind(&self) -> DiscoveredScopeKind {
         self.scope_kind
     }
 
@@ -733,6 +735,55 @@ pub fn override_task_command(
         cwd: context.repository_root().resolve(context.directory()),
         serial_group,
     })
+}
+
+/// One manifest file an ecosystem declares as a package boundary.
+///
+/// File-oriented repository consumers assign files to packages through these
+/// declarations instead of matching ecosystem manifests themselves.
+#[derive(Clone, Copy)]
+pub struct PackageManifest {
+    file_name: &'static str,
+    precedence: u8,
+    namespace: &'static str,
+    name: fn(&str, &str) -> Option<String>,
+}
+
+impl PackageManifest {
+    pub const fn new(
+        file_name: &'static str,
+        precedence: u8,
+        namespace: &'static str,
+        name: fn(&str, &str) -> Option<String>,
+    ) -> Self {
+        Self {
+            file_name,
+            precedence,
+            namespace,
+            name,
+        }
+    }
+
+    pub fn file_name(&self) -> &'static str {
+        self.file_name
+    }
+
+    /// The package `contents` define at repository-relative `dir`, named in
+    /// this ecosystem's namespace.
+    pub fn package(&self, contents: &str, dir: &str) -> Option<PackageBoundary> {
+        (self.name)(contents, dir).map(|name| PackageBoundary {
+            name: format!("{}:{name}", self.namespace),
+            precedence: self.precedence,
+        })
+    }
+}
+
+/// One package a manifest declares, with its precedence among manifests in the
+/// same directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageBoundary {
+    pub name: String,
+    pub precedence: u8,
 }
 
 /// A language ecosystem that contributes packages to the repository.
@@ -945,7 +996,7 @@ pub struct DerivedTaskIO {
 /// package managers inside the directory are excluded. Otherwise a
 /// dependency's task logs or `node_modules` would change its dependents'
 /// hashes.
-pub(crate) fn directory_source_globs(directory: &str) -> [String; 4] {
+pub fn directory_source_globs(directory: &str) -> [String; 4] {
     [
         format!("{directory}/**"),
         format!("!{directory}/.git/**"),

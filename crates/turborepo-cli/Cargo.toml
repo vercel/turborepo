@@ -75,7 +75,7 @@ humantime = { workspace = true }
 itertools = { workspace = true }
 libc = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
-pidlock = { path = "../turborepo-pidlock" }
+pidlock = { path = "../pidlock" }
 rayon = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["json"] }
 same-file = { workspace = true }
@@ -84,6 +84,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 shared_child = { workspace = true }
+turborepo-cargo = { workspace = true }
+turborepo-ecosystems = { workspace = true }
 
 sysinfo = { workspace = true }
 tempfile = { workspace = true }
@@ -118,7 +120,6 @@ turborepo-platform = { workspace = true }
 turborepo-process = { workspace = true }
 turborepo-profile-md = { workspace = true }
 turborepo-prune = { workspace = true }
-turborepo-query = { workspace = true }
 turborepo-query-api = { workspace = true }
 turborepo-rayon-compat = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository" }

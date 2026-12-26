@@ -1,0 +1,32 @@
+[package]
+name = "turborepo-cargo"
+version = "0.1.0"
+edition = { workspace = true }
+license = "MIT"
+
+[package.metadata]
+concept = "The Cargo ecosystem: Rust crates as Turborepo packages, behind the repository traits."
+
+[lints]
+workspace = true
+
+[dependencies]
+dunce = { workspace = true }
+either = { workspace = true }
+glob = "0.3.3"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+toml_edit = { workspace = true }
+tracing = { workspace = true }
+turbopath = { workspace = true }
+turborepo-lockfiles = { workspace = true }
+turborepo-rayon-compat = { workspace = true }
+turborepo-repository = { workspace = true }
+which = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }

@@ -1,10 +1,15 @@
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::fmt;
+#[cfg(test)]
+use std::{collections::HashMap, sync::Arc};
 
 use chrono::{DateTime, Local};
 use serde::Serialize;
+#[cfg(test)]
 use tokio::sync::mpsc;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath};
-use turborepo_log::{LogEvent, LogSink, RunEvent, RunEventSender, SinkRegistration, TaskOutcome};
+#[cfg(test)]
+use turborepo_log::{LogEvent, LogSink, SinkRegistration};
+use turborepo_log::{RunEvent, RunEventSender, TaskOutcome};
 use turborepo_style::{BOLD, BOLD_GREEN, BOLD_RED, ColorConfig, color};
 use turborepo_task_id::TaskId;
 
@@ -12,13 +17,15 @@ use crate::{TurboDuration, task::TaskExecutionSummary};
 
 // Should *not* be exposed outside of run summary module
 /// Spawns task trackers and records the final state of all tasks
-pub struct ExecutionTracker {
+#[cfg(test)]
+struct ExecutionTracker {
     // this thread handles the state management
     state_thread: tokio::task::JoinHandle<SummaryState>,
     sender: mpsc::UnboundedSender<TrackerMessage>,
     registration: Option<SinkRegistration>,
 }
 
+#[cfg(test)]
 impl fmt::Debug for ExecutionTracker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ExecutionTracker")
@@ -236,6 +243,7 @@ pub struct TaskTracker<T> {
     task_id: TaskId<'static>,
 }
 
+#[cfg(test)]
 enum TrackerMessage {
     Started {
         task_id: TaskId<'static>,
@@ -248,10 +256,12 @@ enum TrackerMessage {
     },
 }
 
+#[cfg(test)]
 struct ExecutionSink {
     sender: mpsc::UnboundedSender<TrackerMessage>,
 }
 
+#[cfg(test)]
 impl LogSink for ExecutionSink {
     fn emit(&self, _event: &LogEvent) {}
 
@@ -281,14 +291,16 @@ impl LogSink for ExecutionSink {
     }
 }
 
+#[cfg(test)]
 impl Default for ExecutionTracker {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl ExecutionTracker {
-    pub fn new() -> Self {
+    fn new() -> Self {
         let (sender, mut receiver) = mpsc::unbounded_channel::<TrackerMessage>();
         let state_thread = tokio::spawn(async move {
             let mut state = SummaryState::default();
@@ -365,7 +377,7 @@ impl ExecutionTracker {
         }
     }
 
-    pub(crate) fn attach(&mut self, events: &RunEventSender) {
+    fn attach(&mut self, events: &RunEventSender) {
         if self.registration.is_some() {
             return;
         }
@@ -375,7 +387,7 @@ impl ExecutionTracker {
         self.registration = Some(events.add_sink(sink));
     }
 
-    pub async fn finish(self) -> Result<SummaryState, tokio::task::JoinError> {
+    async fn finish(self) -> Result<SummaryState, tokio::task::JoinError> {
         let Self {
             state_thread,
             sender,

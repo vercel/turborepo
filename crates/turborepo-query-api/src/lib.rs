@@ -255,12 +255,48 @@ pub struct QueryResult {
 /// The standard GraphQL introspection query used by `turbo query --schema`.
 pub const SCHEMA_QUERY: &str = include_str!("schema_query.graphql");
 
+/// A package as the typed package queries report it to `turbo ls`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryPackage {
+    pub name: String,
+    pub path: String,
+}
+
+/// One task of a package in the typed `turbo ls <package>` result.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryPackageTask {
+    pub name: String,
+    pub command: Option<String>,
+}
+
+/// Task and relationship details for one package in `turbo ls <package>`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueryPackageDetail {
+    pub name: String,
+    pub path: String,
+    pub tasks: Vec<QueryPackageTask>,
+    pub all_dependencies: Vec<String>,
+    pub all_dependents: Vec<String>,
+}
+
+/// Inputs for the typed `turbo query affected` collections.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AffectedQueryRequest {
+    pub base: Option<String>,
+    pub head: Option<String>,
+    pub packages: Vec<String>,
+    pub tasks: Vec<String>,
+}
+
 /// Abstraction over the query execution layer.
 ///
 /// `turborepo-run` uses this trait to dispatch query operations without
 /// depending on `turborepo-query` directly. The concrete implementation
 /// lives in the binary crate, which depends on `turborepo-cli`,
 /// `turborepo-run`, and `turborepo-query`.
+///
+/// [`QueryServer::execute_query`] answers GraphQL documents supplied by the
+/// user, while the typed methods answer the CLI's built-in query commands.
 pub trait QueryServer: Send + Sync {
     /// Execute a single GraphQL query and return the result as JSON.
     ///
@@ -280,6 +316,30 @@ pub trait QueryServer: Send + Sync {
         run: Arc<dyn QueryRun>,
         signal: turborepo_signals::SignalHandler,
     ) -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send + '_>>;
+
+    /// Answer `turbo query affected --packages` from the resolved run.
+    fn affected_packages(
+        &self,
+        run: Arc<dyn QueryRun>,
+        request: AffectedQueryRequest,
+    ) -> Result<QueryResult, Error>;
+
+    /// Answer `turbo query affected` tasks from the resolved run.
+    fn affected_tasks(
+        &self,
+        run: Arc<dyn QueryRun>,
+        request: AffectedQueryRequest,
+    ) -> Result<QueryResult, Error>;
+
+    /// List every queryable package for `turbo ls`.
+    fn list_packages(&self, run: Arc<dyn QueryRun>) -> Result<Vec<QueryPackage>, Error>;
+
+    /// Return task and relationship details for the named packages, in order.
+    fn package_details(
+        &self,
+        run: Arc<dyn QueryRun>,
+        packages: Vec<String>,
+    ) -> Result<Vec<QueryPackageDetail>, Error>;
 }
 
 // Compile-time assertions that both traits remain object-safe.

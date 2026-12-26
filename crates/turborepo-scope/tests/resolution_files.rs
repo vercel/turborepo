@@ -10,7 +10,7 @@ use std::{collections::HashMap, path::Path, sync::Arc};
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_repository::{
-    bootstrap::{ContributorOptions, Registry, RepositoryBootstrap},
+    bootstrap::{ContributorOptions, RepositoryBootstrap},
     change_knowledge::ChangeObservation,
     change_mapper::PackageInclusionReason,
     external_resolution::{
@@ -149,7 +149,7 @@ fn mixed_repository(dir: &Path) {
 async fn build_mixed_graph(root: &AbsoluteSystemPath) -> PackageGraph {
     // Cargo contributes membership from its manifests alone; this test is about
     // change detection, not about running `cargo metadata`.
-    let observation = RepositoryBootstrap::new(Registry::new([ToolchainId::RUST]))
+    let observation = RepositoryBootstrap::new(turborepo_ecosystems::registry([ToolchainId::RUST]))
         .observe(root)
         .unwrap();
     let (root_package_json, plan) = observation.into_graph_parts().unwrap();
@@ -586,7 +586,7 @@ impl RepositoryContributor for GoWithoutComparison {
                 })
                 .collect();
             let resolution = ExternalResolutionDomain::new(
-                turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                turborepo_go::RESOLUTION_DOMAIN.clone(),
                 ToolchainId::GO,
                 turbopath::AnchoredSystemPathBuf::default(),
                 members.map(String::from),
@@ -597,21 +597,18 @@ impl RepositoryContributor for GoWithoutComparison {
                 },
             );
             let observation = ChangeObservation::new()
-                .with_resolution_file(
-                    "go.work.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
-                )
+                .with_resolution_file("go.work.sum", turborepo_go::RESOLUTION_DOMAIN.clone())
                 .with_resolution_file(
                     "packages/api/go.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                    turborepo_go::RESOLUTION_DOMAIN.clone(),
                 )
                 .with_resolution_file(
                     "packages/consumer/go.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                    turborepo_go::RESOLUTION_DOMAIN.clone(),
                 )
                 .with_resolution_file(
                     "packages/independent/go.sum",
-                    turborepo_repository::go::RESOLUTION_DOMAIN.clone(),
+                    turborepo_go::RESOLUTION_DOMAIN.clone(),
                 );
             let mut packages = go_packages;
             packages.push(aggregate);

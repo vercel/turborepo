@@ -6,15 +6,17 @@ use std::{
 use napi::Status;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPathBuf, PathError};
+use turborepo_ecosystems::{
+    inference::{self, RepoMode as WorkspaceType, RepoState as WorkspaceState},
+    repository_loader::{LoadOptions, RepositoryLoader},
+};
 use turborepo_lockfiles::Lockfile;
 use turborepo_repository::{
     bootstrap::javascript::{JavaScriptWorkspace, PackageManagerFallback},
-    inference::{self, RepoMode as WorkspaceType, RepoState as WorkspaceState},
     package_graph::{PackageGraph, lockfile_closure},
     package_json::{DependencyKind, PackageJson},
     package_manager::{self, JsPackageManager, LockfileFormat},
     repo_files::RepoFiles,
-    repository_loader::{LoadOptions, RepositoryLoader},
 };
 use turborepo_turbo_json::{TurboJson, TurboJsonPath, TurboJsonReader, load_from_path};
 

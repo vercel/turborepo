@@ -255,7 +255,7 @@ impl NativeTask {
 
     /// Give an inferred command a set of independently addressable variants.
     /// The original template remains the fallback for unsplittable requests.
-    pub(crate) fn expand_command(
+    pub fn expand_command(
         &mut self,
         variants: impl IntoIterator<Item = (String, Vec<String>)>,
     ) -> Vec<Self> {

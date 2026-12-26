@@ -715,12 +715,14 @@ mod tests {
         }
 
         fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+            use turborepo_go::{
+                self as go, GoModule, native_tasks_for_module, native_tasks_for_workspace,
+            };
             use turborepo_repository::{
                 external_resolution::{
                     ExternalPackageIdentity, ExternalResolutionData, ExternalResolutionDomain,
                     PackageResolution, ResolutionCompleteness,
                 },
-                go::{self, GoModule, native_tasks_for_module, native_tasks_for_workspace},
                 relationships::{DependencyKind, Relationship},
                 toolchain::{DiscoveredPackage, DiscoveredPackages, ToolchainId, WorkspaceRoot},
             };
@@ -1991,6 +1993,38 @@ mod tests {
         > {
             Box::pin(async { unreachable!("recording fake never starts a network server") })
         }
+
+        fn affected_packages(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _request: turborepo_query_api::AffectedQueryRequest,
+        ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn affected_tasks(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _request: turborepo_query_api::AffectedQueryRequest,
+        ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn list_packages(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+        ) -> Result<Vec<turborepo_query_api::QueryPackage>, turborepo_query_api::Error> {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
+
+        fn package_details(
+            &self,
+            _run: std::sync::Arc<dyn turborepo_query_api::QueryRun>,
+            _packages: Vec<String>,
+        ) -> Result<Vec<turborepo_query_api::QueryPackageDetail>, turborepo_query_api::Error>
+        {
+            unreachable!("recording fake only serves GraphQL documents")
+        }
     }
 
     #[tokio::test]
@@ -2164,12 +2198,12 @@ mod tests {
         }
 
         fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
-            use turborepo_repository::{
-                cargo::{
-                    CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
-                    native_tasks_for_package,
-                },
-                toolchain::{DiscoveredPackage, DiscoveredPackages, WorkspaceRoot},
+            use turborepo_cargo::{
+                CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
+                native_tasks_for_package,
+            };
+            use turborepo_repository::toolchain::{
+                DiscoveredPackage, DiscoveredPackages, WorkspaceRoot,
             };
 
             Box::pin(async move {

@@ -11,7 +11,7 @@ concept = "The cache key of a task and of a run, computed from their inputs."
 [dependencies]
 dashmap = { workspace = true }
 either = { workspace = true }
-globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
+globwalk = { version = "0.1.0", path = "../globwalk" }
 itertools = { workspace = true }
 petgraph = { workspace = true }
 rayon = { workspace = true }
@@ -37,9 +37,11 @@ tokio = { workspace = true, features = ["time", "rt"] }
 dunce = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+turborepo-cargo = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository", features = [
   "test-support",
 ] }
+turborepo-uv = { workspace = true }
 
 [features]
 default = []

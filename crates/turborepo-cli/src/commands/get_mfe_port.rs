@@ -1,13 +1,11 @@
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_ecosystems::repository_loader::{LoadOptions, RepositoryLoader};
 use turborepo_microfrontends_config::{
     MicrofrontendsConfigs,
     port::{PortResolutionError, resolve_port_for_directory},
 };
-use turborepo_repository::{
-    package_graph::PackageGraph,
-    repository_loader::{LoadOptions, RepositoryLoader},
-};
+use turborepo_repository::package_graph::PackageGraph;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{

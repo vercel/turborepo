@@ -165,7 +165,7 @@ fn infer(
         let Ok(serde_json::Value::Object(serialized_flags)) = serde_json::to_value(flags) else {
             unreachable!("FutureFlags serializes to a JSON object");
         };
-        let registry = Registry::from_flags(&serialized_flags);
+        let registry = turborepo_ecosystems::registry_from_flags(&serialized_flags);
         // Root recognition shares graph/inference diagnostics, but setup still
         // rejects nested markers rather than borrowing another root's tools.
         let root_workspaces = registry.probe(&path)?;

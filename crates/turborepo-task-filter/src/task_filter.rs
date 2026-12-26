@@ -686,7 +686,6 @@ mod tests {
 
     use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
     use turborepo_repository::{
-        bootstrap::Registry,
         package_graph::{PackageGraph, PackageName},
         package_json::PackageJson,
         package_manager::JsPackageManager,
@@ -1043,7 +1042,7 @@ version = "0.1.0""#
                     ..Default::default()
                 },
             )])))
-            .with_bootstrap_registry(&Registry::new([ToolchainId::RUST]))
+            .with_bootstrap_registry(&turborepo_ecosystems::registry([ToolchainId::RUST]))
             .build_lazy()
             .await
             .unwrap();

@@ -26,7 +26,7 @@ pub fn global_inputs_changed(patterns: &[String], files: &[String]) -> bool {
 
 use crate::package_graph::{PackageGraph, PackageName};
 
-pub(crate) fn ancestor_configuration_paths(
+pub fn ancestor_configuration_paths(
     root: &turbopath::AbsoluteSystemPath,
     manifest: &turbopath::AbsoluteSystemPath,
     files: &[&str],
