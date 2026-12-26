@@ -108,16 +108,18 @@ impl Workspace {
                 Some((d, n)) => (d, n),
                 None => ("", f.as_str()),
             };
-            if !dir
-                .split('/')
-                .any(|c| c == "vendor" || c == "testdata" || c == "node_modules")
+            let host_manifest = model.is_package_manifest(file);
+            if (host_manifest || default_package_manifest(file))
+                && !dir
+                    .split('/')
+                    .any(|c| c == "vendor" || c == "testdata" || c == "node_modules")
             {
                 let bytes = cache.read(&root.join(f));
                 let text = bytes
                     .as_deref()
                     .and_then(|b| std::str::from_utf8(b).ok())
                     .unwrap_or_default();
-                let package = if model.is_package_manifest(file) {
+                let package = if host_manifest {
                     model.ecosystem_package(file, text, dir)
                 } else {
                     fallback_package(file, text, dir)
@@ -264,6 +266,13 @@ impl PartialEq for Members {
 
 impl Eq for Members {}
 
+fn default_package_manifest(file: &str) -> bool {
+    matches!(
+        file,
+        "pyproject.toml" | "setup.py" | "go.mod" | "Cargo.toml"
+    )
+}
+
 /// Package declarations for the default host model, which carries no
 /// ecosystem configuration.
 fn fallback_package(file: &str, text: &str, dir: &str) -> Option<(String, u8)> {
@@ -332,7 +341,15 @@ fn toml_field(text: &str, sections: &[&str], key: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn listed(root: &Path, js: &[&str]) -> ListedMembers {
+    fn listed(js: &[&str]) -> ListedMembers {
+        ListedMembers {
+            js: js.iter().map(|s| (*s).to_owned()).collect(),
+            cargo: None,
+            model: Model::default(),
+        }
+    }
+
+    fn listed_with_ecosystems(root: &Path, js: &[&str]) -> ListedMembers {
         ListedMembers {
             js: js.iter().map(|s| (*s).to_owned()).collect(),
             cargo: None,
@@ -374,7 +391,7 @@ mod tests {
         std::fs::write(r.join("package.json"), r#"{"workspaces":["web"]}"#).unwrap();
         let mut names: Vec<String> = files.iter().map(|(f, _)| f.to_string()).collect();
         names.push("package.json".into());
-        let w = discover(r, &names, &listed(r, &["web"]));
+        let w = discover(r, &names, &listed(&["web"]));
         let roots: Vec<_> = w
             .packages
             .iter()
@@ -392,13 +409,22 @@ mod tests {
         );
         assert_eq!(w.owner("svc/internal/x.go"), 3);
         assert_eq!(w.owner("svc/vendor/x/y.go"), 3);
+        let hosted = discover(r, &names, &listed_with_ecosystems(r, &["web"]));
+        let hosted_roots: Vec<_> = hosted
+            .packages
+            .iter()
+            .map(|p| (p.root.as_str(), p.name.as_str()))
+            .collect();
+        assert_eq!(roots, hosted_roots);
 
         // Without a root package.json the root takes the language manifest's name.
         std::fs::remove_file(r.join("package.json")).unwrap();
         names.pop();
-        let w = discover(r, &names, &listed(r, &["web"]));
+        let w = discover(r, &names, &listed(&["web"]));
         assert_eq!(w.packages[0].name, "pypi:my-app");
         assert_eq!(w.packages[0].manifest.as_deref(), Some("pyproject.toml"));
+        let hosted = discover(r, &names, &listed_with_ecosystems(r, &["web"]));
+        assert_eq!(hosted.packages[0].name, "pypi:my-app");
     }
 
     #[test]
@@ -414,19 +440,18 @@ mod tests {
             "module example.com/ok\nignore (\n\t./a\n\t./b\n)\n",
         )
         .unwrap();
-        let w = discover(
-            r,
-            &["svc/go.mod".into(), "ok/go.mod".into()],
-            &listed(r, &[]),
-        );
-        let name = |root: &str| {
-            w.packages
-                .iter()
-                .find(|p| p.root == root)
-                .map(|p| p.name.as_str())
-        };
-        assert_eq!(name("svc"), Some("go:svc"));
-        assert_eq!(name("ok"), Some("go:example.com/ok"));
+        let files = ["svc/go.mod".to_owned(), "ok/go.mod".to_owned()];
+        for members in [listed(&[]), listed_with_ecosystems(r, &[])] {
+            let w = discover(r, &files, &members);
+            let name = |root: &str| {
+                w.packages
+                    .iter()
+                    .find(|p| p.root == root)
+                    .map(|p| p.name.as_str())
+            };
+            assert_eq!(name("svc"), Some("go:svc"));
+            assert_eq!(name("ok"), Some("go:example.com/ok"));
+        }
     }
 
     #[test]
@@ -450,7 +475,7 @@ mod tests {
         std::fs::write(r.join("apps/web/package.json"), r#"{"name":"web"}"#).unwrap();
         std::fs::write(r.join("packages/x/package.json"), r#"{"name":"web"}"#).unwrap();
         let files: Vec<String> = files.iter().map(|s| s.to_string()).collect();
-        let w = discover(r, &files, &listed(r, &["apps/web", "packages/x", "tests"]));
+        let w = discover(r, &files, &listed(&["apps/web", "packages/x", "tests"]));
         let roots: Vec<_> = w
             .packages
             .iter()
