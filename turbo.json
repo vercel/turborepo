@@ -66,6 +66,50 @@
       ],
       "tags": ["!ci"]
     },
+    // Graph experiment: keep test:ci as the control. Only publish the two
+    // executables, not Cargo's dependency graph or incremental build state.
+    "turborepo-crates#probe:compile": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "Cargo.lock",
+        "rust-toolchain.toml",
+        ".cargo/config.toml"
+      ],
+      "env": ["VERCEL_CI", "RUSTFLAGS"],
+      "outputs": [
+        "target/probe/turborepo_process",
+        "target/probe/turborepo_setup_catalog"
+      ],
+      "command": [
+        "bash",
+        "-eo",
+        "pipefail",
+        "-c",
+        "cargo test --locked --lib --no-run -p turborepo-process -p turborepo-setup-catalog --features turborepo-setup-catalog/test-support --target-dir target/probe --message-format=json-render-diagnostics | node -e 'const fs = require(\"node:fs\"); for (const {executable, target} of fs.readFileSync(0, \"utf8\").trim().split(\"\\n\").map(JSON.parse)) if (executable) fs.copyFileSync(executable, `target/probe/${target.name}`)'"
+      ],
+      "tags": ["ci", "ci:cpus:16", "ci:os:ubuntu"]
+    },
+    "turborepo-crates#probe:process": {
+      "dependsOn": ["probe:compile"],
+      "cache": false,
+      "command": [
+        "bash",
+        "-ec",
+        "cd crates/turborepo-process && exec ../../target/probe/turborepo_process"
+      ],
+      "tags": ["ci", "ci:cpus:8", "ci:os:ubuntu"]
+    },
+    "turborepo-crates#probe:catalog": {
+      "dependsOn": ["probe:compile"],
+      "cache": false,
+      "command": [
+        "bash",
+        "-ec",
+        "cd crates/turborepo-setup-catalog && exec ../../target/probe/turborepo_setup_catalog"
+      ],
+      "tags": ["ci", "ci:cpus:8", "ci:os:ubuntu"]
+    },
     // Use the same temporary trace exclusions as GitHub Actions. Keep the
     // inferred test task above available for local runs and CI selection.
     "turborepo-crates#test:ci": {
