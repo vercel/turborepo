@@ -11,7 +11,6 @@ concept = "The background process: its protocol, server, client, and start and s
 workspace = true
 
 [dependencies]
-turborepo-ecosystems = { workspace = true }
 command-group = { version = "2.1.0", features = ["with-tokio"] }
 futures = { workspace = true }
 futures-core = "0.3.30"
@@ -33,6 +32,7 @@ tonic = { workspace = true, default-features = true, features = ["transport"] }
 tonic-prost = "0.14"
 tower = "0.5"
 tracing = { workspace = true }
+turborepo-ecosystems = { workspace = true }
 turborepo-stdio = { workspace = true }
 which = { workspace = true }
 

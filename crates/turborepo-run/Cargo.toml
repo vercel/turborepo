@@ -24,7 +24,6 @@ rustls-tls = [
 workspace = true
 
 [dependencies]
-turborepo-ecosystems = { workspace = true }
 camino = { workspace = true, features = ["serde1"] }
 chrono = { workspace = true }
 futures = { workspace = true }
@@ -47,6 +46,7 @@ turborepo-cache = { workspace = true }
 turborepo-ci = { workspace = true }
 turborepo-config = { workspace = true }
 turborepo-dirs = { path = "../turborepo-dirs" }
+turborepo-ecosystems = { workspace = true }
 turborepo-env = { workspace = true }
 turborepo-log = { workspace = true }
 turborepo-microfrontends = { workspace = true }

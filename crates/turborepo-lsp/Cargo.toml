@@ -13,7 +13,6 @@ concept = "The language server that gives editors completions and diagnostics fo
 workspace = true
 
 [dependencies]
-turborepo-ecosystems = { workspace = true }
 crop = "0.4.0"
 globwalk = { version = "0.1.0", path = "../turborepo-globwalk" }
 go-parse-duration = { workspace = true }
@@ -30,6 +29,7 @@ tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 turbopath = { version = "0.1.0", path = "../turborepo-paths" }
 turborepo-daemon = { workspace = true }
+turborepo-ecosystems = { workspace = true }
 turborepo-repository = { version = "0.1.0", path = "../turborepo-repository" }
 turborepo-stdio = { workspace = true }
 usage = { workspace = true }

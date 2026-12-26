@@ -26,10 +26,10 @@ turborepo-scm = { workspace = true }
 turborepo-types = { workspace = true }
 
 [dev-dependencies]
-turborepo-ecosystems = { workspace = true }
 pretty_assertions = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+turborepo-ecosystems = { workspace = true }
 turborepo-repository = { workspace = true, features = ["test-support"] }
 turborepo-spanned = { workspace = true }

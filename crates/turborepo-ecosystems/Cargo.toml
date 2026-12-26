@@ -15,19 +15,19 @@ biome_json_parser = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
 toml_edit = { workspace = true }
+tracing = { workspace = true }
 turbopath = { workspace = true }
-turborepo-lockfiles = { workspace = true }
 turborepo-cargo = { workspace = true }
+turborepo-lockfiles = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-spanned = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-tokio = { workspace = true }
 dunce = { workspace = true }
-turborepo-repository = { workspace = true, features = ["test-support"] }
-test-case = { workspace = true }
 tempfile = { workspace = true }
+test-case = { workspace = true }
+tokio = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }
 turborepo-turbo-json = { workspace = true }

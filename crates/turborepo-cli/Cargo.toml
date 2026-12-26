@@ -63,8 +63,6 @@ turborepo-vercel-api-mock = { workspace = true }
 workspace = true
 
 [dependencies]
-turborepo-cargo = { workspace = true }
-turborepo-ecosystems = { workspace = true }
 camino = { workspace = true }
 console = { workspace = true }
 dhat = { workspace = true, optional = true }
@@ -86,6 +84,8 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 shared_child = { workspace = true }
+turborepo-cargo = { workspace = true }
+turborepo-ecosystems = { workspace = true }
 
 sysinfo = { workspace = true }
 tempfile = { workspace = true }

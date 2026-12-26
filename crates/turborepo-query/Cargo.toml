@@ -38,8 +38,8 @@ turborepo-types = { workspace = true }
 webbrowser = { workspace = true }
 
 [dev-dependencies]
-turborepo-cargo = { workspace = true }
 tempfile = { workspace = true }
+turborepo-cargo = { workspace = true }
 turborepo-microfrontends-config = { workspace = true }
 turborepo-repository = { path = "../turborepo-repository", features = [
   "test-support",
