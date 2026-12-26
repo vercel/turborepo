@@ -68,6 +68,7 @@ pub use metadata::{
 };
 pub use prune::prune_root_manifest;
 pub use resolution::{CargoResolutionDiff, validate_lockfile};
+pub use static_manifest::manifest_package_name;
 #[allow(unused_imports)]
 pub(crate) use tasks::TASK_IO_ENV_VARS;
 pub use tasks::{

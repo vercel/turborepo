@@ -208,7 +208,7 @@ fn emit_graphviz_warning() -> Result<(), io::Error> {
 impl TaskPlan {
     /// The run's pre-execution hash inputs, computed on first use.
     ///
-    /// Execution hands them to the visitor; a query hashes tasks from them.
+    /// Execution hands them to the scheduler; a query hashes tasks from them.
     /// Both need the same expensive inputs, so they are computed once per run
     /// instead of per consumer.
     pub(crate) async fn hash_inputs(&self) -> Result<&RunHashInputs, TaskHashError> {

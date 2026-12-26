@@ -3,7 +3,9 @@
 //! A [`RepositoryContributor`] discovers ecosystem packages and contributes
 //! immutable observations. JavaScript is the first implementation
 //! ([`JavaScriptContributor`]); additional producers (e.g. Cargo) register
-//! alongside it during package-graph construction.
+//! alongside it during package-graph construction. A [`PackageManifest`]
+//! declares the manifest files through which file-oriented consumers assign
+//! files to the same ecosystem's packages.
 //!
 //! # Design rules
 //!
@@ -733,6 +735,55 @@ pub fn override_task_command(
         cwd: context.repository_root().resolve(context.directory()),
         serial_group,
     })
+}
+
+/// One manifest file an ecosystem declares as a package boundary.
+///
+/// File-oriented repository consumers assign files to packages through these
+/// declarations instead of matching ecosystem manifests themselves.
+#[derive(Clone, Copy)]
+pub struct PackageManifest {
+    file_name: &'static str,
+    precedence: u8,
+    namespace: &'static str,
+    name: fn(&str, &str) -> Option<String>,
+}
+
+impl PackageManifest {
+    pub const fn new(
+        file_name: &'static str,
+        precedence: u8,
+        namespace: &'static str,
+        name: fn(&str, &str) -> Option<String>,
+    ) -> Self {
+        Self {
+            file_name,
+            precedence,
+            namespace,
+            name,
+        }
+    }
+
+    pub fn file_name(&self) -> &'static str {
+        self.file_name
+    }
+
+    /// The package `contents` define at repository-relative `dir`, named in
+    /// this ecosystem's namespace.
+    pub fn package(&self, contents: &str, dir: &str) -> Option<PackageBoundary> {
+        (self.name)(contents, dir).map(|name| PackageBoundary {
+            name: format!("{}:{name}", self.namespace),
+            precedence: self.precedence,
+        })
+    }
+}
+
+/// One package a manifest declares, with its precedence among manifests in the
+/// same directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageBoundary {
+    pub name: String,
+    pub precedence: u8,
 }
 
 /// A language ecosystem that contributes packages to the repository.

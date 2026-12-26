@@ -125,6 +125,10 @@ impl RepositoryTask {
         })
     }
 
+    pub(crate) fn full_name_string(&self) -> String {
+        format!("{}#{}", self.package.get_name(), self.name)
+    }
+
     pub fn get_tags(&self) -> Vec<String> {
         self.package
             .run()
@@ -243,7 +247,7 @@ impl RepositoryTask {
     }
 
     async fn full_name(&self) -> String {
-        format!("{}#{}", self.package.get_name(), self.name)
+        self.full_name_string()
     }
 
     /// This task's resolved labels, excluding package labels. Package labels

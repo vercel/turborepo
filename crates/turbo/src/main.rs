@@ -67,6 +67,37 @@ impl turborepo_query_api::QueryServer for TurboQueryServer {
     ) -> Pin<Box<dyn Future<Output = Result<(), turborepo_query_api::Error>> + Send + '_>> {
         Box::pin(async move { turborepo_query::run_query_server(run, signal).await })
     }
+
+    fn affected_packages(
+        &self,
+        run: Arc<dyn turborepo_query_api::QueryRun>,
+        request: turborepo_query_api::AffectedQueryRequest,
+    ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+        turborepo_query::execute_affected_packages(run, request)
+    }
+
+    fn affected_tasks(
+        &self,
+        run: Arc<dyn turborepo_query_api::QueryRun>,
+        request: turborepo_query_api::AffectedQueryRequest,
+    ) -> Result<turborepo_query_api::QueryResult, turborepo_query_api::Error> {
+        turborepo_query::execute_affected_tasks(run, request)
+    }
+
+    fn list_packages(
+        &self,
+        run: Arc<dyn turborepo_query_api::QueryRun>,
+    ) -> Result<Vec<turborepo_query_api::QueryPackage>, turborepo_query_api::Error> {
+        turborepo_query::list_packages(run)
+    }
+
+    fn package_details(
+        &self,
+        run: Arc<dyn turborepo_query_api::QueryRun>,
+        packages: Vec<String>,
+    ) -> Result<Vec<turborepo_query_api::QueryPackageDetail>, turborepo_query_api::Error> {
+        turborepo_query::package_details(run, packages)
+    }
 }
 
 // This function should not expanded. Please add any logic to

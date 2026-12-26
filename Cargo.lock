@@ -8127,7 +8127,6 @@ dependencies = [
  "turborepo-process",
  "turborepo-profile-md",
  "turborepo-prune",
- "turborepo-query",
  "turborepo-query-api",
  "turborepo-repository",
  "turborepo-repository-watcher",
@@ -8385,7 +8384,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "turbopath",
- "turborepo-rayon-compat",
+ "turborepo-blocking",
  "turborepo-repository",
  "turborepo-testkit",
 ]
@@ -9259,6 +9258,7 @@ dependencies = [
  "turborepo-cache",
  "turborepo-ecosystems",
  "turborepo-env",
+ "turborepo-graph-utils",
  "turborepo-hash",
  "turborepo-log",
  "turborepo-microfrontends",
@@ -9303,7 +9303,6 @@ name = "turborepo-task-graph"
 version = "0.1.0"
 dependencies = [
  "convert_case 0.6.0",
- "futures",
  "globwalk",
  "insta",
  "itertools 0.14.0",
@@ -9475,6 +9474,7 @@ dependencies = [
  "turborepo-cache",
  "turborepo-ci",
  "turborepo-dirs",
+ "turborepo-ecosystems",
  "turborepo-lockfiles",
  "turborepo-microfrontends-config",
  "turborepo-repository",
@@ -9691,6 +9691,7 @@ dependencies = [
  "insta",
  "serde_json",
  "tempfile",
+ "turborepo-ecosystems",
  "turborepo-trace-core",
 ]
 
@@ -9826,8 +9827,8 @@ dependencies = [
  "toml_edit 0.22.15",
  "tracing",
  "turbopath",
+ "turborepo-blocking",
  "turborepo-lockfiles",
- "turborepo-rayon-compat",
  "turborepo-repository",
  "which",
 ]
