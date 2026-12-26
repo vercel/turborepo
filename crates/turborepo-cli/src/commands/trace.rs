@@ -7,7 +7,7 @@
 //! environment variable, and not a task-hash input.
 #![allow(clippy::disallowed_methods)]
 
-use std::{env, io::Write, time::Instant};
+use std::{env, io::Write};
 
 use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
@@ -15,7 +15,7 @@ use turborepo_run::builder::RunBuilder;
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_trace::{
     AffectedRequest, AffectedTest, AffectedTests, Changes, Framework, LintRequest, Packages, Repo,
-    UncoveredTask, WhyRequest, transport,
+    Session, UncoveredTask, WhyRequest,
 };
 
 use crate::{
@@ -276,15 +276,12 @@ async fn run_inner(
 
     // What the library needs of the plan. The plan itself (the package graph,
     // the lockfile, the task graph) is dropped before the trace's heavy phase;
-    // the cache handle stays for the graph's transport.
+    // the cache handle stays for the session's graph transport.
     let root = run.repo_root().to_owned();
     let packages = Packages::new(run.pkg_dep_graph());
     let scm = run.scm().clone();
-    let cache_config = run.opts().cache_opts.cache;
-    let cache_dir =
-        AbsoluteSystemPathBuf::from_unknown(&root, run.opts().cache_opts.cache_dir.clone());
-    let cache_max_age = run.opts().cache_opts.cache_max_age;
-    let cache_max_size = run.opts().cache_opts.cache_max_size;
+    let cache_opts = run.opts().cache_opts.clone();
+    let cache_dir = AbsoluteSystemPathBuf::from_unknown(&root, cache_opts.cache_dir.clone());
     let root_turbo_json = run.opts().repo_opts.root_turbo_json_path.clone();
     // `--filter` narrows the output only: selection always sees the whole
     // repository.
@@ -310,107 +307,75 @@ async fn run_inner(
     // `affected` starts from the graph of a nearby commit in turbo's cache when
     // the repository has none, and CI puts the graph it built back
     // (`turborepo_trace::transport`). Neither can fail the command.
-    let cache = cache_handle.async_cache();
-    let transport = match &command {
+    let session = Session::new(repo).with_cache(cache_handle.async_cache(), &cache_opts);
+    let changes = match &command {
         TraceCommand::Affected(args) => {
             Some(affected_request(args, None, scm_base.as_deref(), scm_head.as_deref())?.changes)
         }
         _ => None,
     };
-    if let Some(changes) = &transport
-        && (cache_config.local.read || cache_config.remote.read)
-    {
-        let candidates = transport::candidates(&root, &scm, changes);
-        match transport::restore(&root, cache, &candidates).await {
-            Ok(Some(restored)) => turborepo_stdio::stderrln!("turbo trace: {restored}"),
-            Ok(None) => {}
-            Err(error) => {
-                turborepo_stdio::stderrln!("turbo trace: {error}; building the graph from scratch")
-            }
-        }
-    }
-    let started = Instant::now();
 
     // The library is synchronous and CPU-bound (rayon inside). It borrows what
     // was taken from the run, so it runs in place on this worker, which tokio
     // replaces meanwhile.
-    let code = turborepo_rayon_compat::block_in_place(|| -> Result<i32, cli::Error> {
-        let mut out = turborepo_stdio::stdout().lock();
-        match command {
-            TraceCommand::Affected(args) => {
-                let request = affected_request(
-                    &args,
-                    filtered_packages,
-                    scm_base.as_deref(),
-                    scm_head.as_deref(),
-                )?;
-                if !args.explain.is_empty() {
-                    turborepo_trace::explain(&repo, &request, &args.explain, &mut out)?;
+    let code = session
+        .select(changes.as_ref(), |session| -> Result<i32, cli::Error> {
+            let mut out = turborepo_stdio::stdout().lock();
+            match command {
+                TraceCommand::Affected(args) => {
+                    let request = affected_request(
+                        &args,
+                        filtered_packages,
+                        scm_base.as_deref(),
+                        scm_head.as_deref(),
+                    )?;
+                    if !args.explain.is_empty() {
+                        session.explain(&request, &args.explain, &mut out)?;
+                        out.flush().map_err(|source| turborepo_trace::Error::Io {
+                            operation: "trace_command",
+                            source,
+                        })?;
+                        return Ok(0);
+                    }
+                    let tests = session.affected(&request)?;
+                    let rendered = if args.json {
+                        affected_json(&tests)?
+                    } else if args.for_runners {
+                        runners_json(&tests)?
+                    } else {
+                        turborepo_stdio::stderr!("{}", uncovered_text(&tests));
+                        affected_text(&tests)
+                    };
+                    out.write_all(rendered.as_bytes())
+                        .and_then(|()| out.flush())
+                        .map_err(|source| turborepo_trace::Error::Io {
+                            operation: "trace_command",
+                            source,
+                        })?;
+                    Ok(if args.exit_code { tests.exit_code() } else { 0 })
+                }
+                TraceCommand::Why(args) => {
+                    let code = session.why(
+                        &why_request(&args, scm_base.as_deref(), scm_head.as_deref())?,
+                        &mut out,
+                    )?;
                     out.flush().map_err(|source| turborepo_trace::Error::Io {
                         operation: "trace_command",
                         source,
                     })?;
-                    return Ok(0);
+                    Ok(code)
                 }
-                let tests = turborepo_trace::affected(&repo, &request)?;
-                let rendered = if args.json {
-                    affected_json(&tests)?
-                } else if args.for_runners {
-                    runners_json(&tests)?
-                } else {
-                    turborepo_stdio::stderr!("{}", uncovered_text(&tests));
-                    affected_text(&tests)
-                };
-                out.write_all(rendered.as_bytes())
-                    .and_then(|()| out.flush())
-                    .map_err(|source| turborepo_trace::Error::Io {
+                TraceCommand::Lint { json } => {
+                    let code = session.lint(&LintRequest { json }, &mut out)?;
+                    out.flush().map_err(|source| turborepo_trace::Error::Io {
                         operation: "trace_command",
                         source,
                     })?;
-                Ok(if args.exit_code { tests.exit_code() } else { 0 })
+                    Ok(code)
+                }
             }
-            TraceCommand::Why(args) => {
-                let code = turborepo_trace::why(
-                    &repo,
-                    &why_request(&args, scm_base.as_deref(), scm_head.as_deref())?,
-                    &mut out,
-                )?;
-                out.flush().map_err(|source| turborepo_trace::Error::Io {
-                    operation: "trace_command",
-                    source,
-                })?;
-                Ok(code)
-            }
-            TraceCommand::Lint { json } => {
-                let code = turborepo_trace::lint(&repo, &LintRequest { json }, &mut out)?;
-                out.flush().map_err(|source| turborepo_trace::Error::Io {
-                    operation: "trace_command",
-                    source,
-                })?;
-                Ok(code)
-            }
-        }
-    })?;
-    if transport.is_some()
-        && (cache_config.local.write || cache_config.remote.write)
-        && transport::should_save()
-        && let Some(sha) = transport::head(&root)
-    {
-        let duration = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        match transport::save(&root, cache, &sha, duration).await {
-            Ok(true) => {
-                turborepo_stdio::stderrln!("turbo trace: put the graph of {sha} into the cache")
-            }
-            Ok(false) => {}
-            Err(error) => turborepo_stdio::stderrln!("turbo trace: {error}"),
-        }
-    }
-    // The graph directory follows `cacheMaxAge` and `cacheMaxSize` as the task
-    // cache does: the store is cleaned (`gc`) and the limits are applied to the
-    // rest. A store that holds exactly the snapshot costs nothing.
-    if cache_max_age.is_some() || cache_max_size.is_some() {
-        turborepo_trace::evict_graph(root.as_std_path(), cache_max_age, cache_max_size);
-    }
+        })
+        .await?;
     Ok(code)
 }
 

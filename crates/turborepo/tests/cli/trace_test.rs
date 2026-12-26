@@ -2762,6 +2762,56 @@ fn the_graph_is_in_dot_turbo_and_its_caches_are_not() {
     assert!(named.trim_end().ends_with(".turbo/trace"), "{named}");
 }
 
+/// `cacheMaxSize` applies to the graph directory's per-machine caches through
+/// the session, as it does to the task cache: the cache files go, the graph
+/// snapshot stays.
+#[cfg(unix)]
+#[test]
+fn the_graph_caches_follow_cache_max_size() {
+    let dir = fixture("trace_jest");
+    let selected = affected(dir.path(), &["--changed", "packages/math/src/add.js"]);
+    assert_selects(&selected, &[JEST_ADD, JEST_TOTAL], &[]);
+    let mut cache_files = Vec::new();
+    walk_files(&machine_cache(dir.path()), &mut cache_files);
+    assert!(
+        cache_files.iter().any(|name| name != "graph-dir"),
+        "the first run wrote no graph caches: {cache_files:?}"
+    );
+
+    let output = trace_with_env(
+        dir.path(),
+        &["affected", "--changed", "packages/math/src/add.js"],
+        &[("TURBO_CACHE_MAX_SIZE", "1B")],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(dir.path().join(".turbo/trace/graph.json").is_file());
+    let mut remaining = Vec::new();
+    walk_files(&machine_cache(dir.path()), &mut remaining);
+    let remaining: Vec<String> = remaining
+        .into_iter()
+        .filter(|name| name != "graph-dir")
+        .collect();
+    assert!(
+        remaining.is_empty(),
+        "cache files survived cacheMaxSize: {remaining:?}"
+    );
+}
+
+#[cfg(unix)]
+fn walk_files(dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            walk_files(&entry.path(), out);
+        } else {
+            out.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn dot_turbo_restored_into_a_second_checkout_selects_as_a_cold_build() {

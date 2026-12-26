@@ -11,12 +11,15 @@
 //! changed files from turbo's [`SCM`](turborepo_scm::SCM) ([`Repo`]).
 //!
 //! The typed API ([`affected`], [`explain`], [`why`], [`lint`]) is what `turbo
-//! trace` calls. `why` explains a selection with the selection's own results
+//! trace` and `turbo run`'s test narrowing call, through a [`Session`] that
+//! restores, saves, and evicts the graph through turbo's cache around the
+//! selection. `why` explains a selection with the selection's own results
 //! (`witness`). `commands` (hidden) has the option set of `affected`, `lint`,
 //! and `graph build`, for the crate's tests (`src/bin/trace_test_harness.rs`).
 //!
-//! Everything here is synchronous and CPU-bound (rayon inside): async callers
-//! use `spawn_blocking`.
+//! The selection is synchronous and CPU-bound (rayon inside):
+//! [`Session::select`] runs it in place on the async worker, between the
+//! graph's cache transport steps.
 
 // Every public item is documented.
 #![warn(missing_docs)]
@@ -50,6 +53,7 @@ mod nextconfigdiff;
 mod rustnames;
 mod selection;
 mod services;
+mod session;
 mod steering;
 mod task_entries;
 pub mod transport;
@@ -69,6 +73,7 @@ pub use api::{
 pub use error::Error;
 pub use graph::evict_graph;
 pub use host::DiskModel;
+pub use session::Session;
 
 /// The exit code of a command: `0` success; `affected --exit-code` and `lint`
 /// give `1` and `2` their meanings.
