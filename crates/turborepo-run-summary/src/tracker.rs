@@ -144,6 +144,88 @@ impl<'a> Serialize for RunSummary<'a> {
     }
 }
 
+/// Owned, typed facts about one finished run.
+///
+/// [`RunSummary`] borrows the run's inputs while it prints or saves; this is
+/// the same data with no borrows, and nothing is printed or saved for it.
+#[derive(Debug, Clone)]
+pub struct RunReport {
+    exit_code: i32,
+    attempted: usize,
+    cached: usize,
+    success: usize,
+    failed: usize,
+    full_turbo: bool,
+    packages: Vec<PackageName>,
+    tasks: Vec<TaskSummary>,
+}
+
+impl RunReport {
+    fn from_summary(summary: &RunSummary<'_>) -> Self {
+        let execution = summary.execution.as_ref();
+        let mut tasks = summary.tasks.clone();
+        tasks.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+        Self {
+            exit_code: execution.map_or(0, |execution| execution.exit_code),
+            attempted: execution.map_or(0, |execution| execution.attempted()),
+            cached: execution.map_or(0, |execution| execution.cached()),
+            success: execution.map_or(0, |execution| execution.success()),
+            failed: execution.map_or(0, |execution| execution.failed()),
+            full_turbo: execution.is_some_and(|execution| execution.is_full_turbo()),
+            packages: summary.packages.iter().map(|pkg| (*pkg).clone()).collect(),
+            tasks,
+        }
+    }
+
+    /// The exit code the run reports.
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
+    /// How many tasks the run attempted.
+    pub fn attempted(&self) -> usize {
+        self.attempted
+    }
+
+    /// How many attempted tasks came from the cache.
+    pub fn cached(&self) -> usize {
+        self.cached
+    }
+
+    /// How many tasks succeeded without a cache hit.
+    pub fn success(&self) -> usize {
+        self.success
+    }
+
+    /// How many tasks failed.
+    pub fn failed(&self) -> usize {
+        self.failed
+    }
+
+    /// Whether every attempted task came from the cache.
+    pub fn full_turbo(&self) -> bool {
+        self.full_turbo
+    }
+
+    /// The packages in scope, sorted by name.
+    pub fn packages(&self) -> &[PackageName] {
+        &self.packages
+    }
+
+    /// The task summaries, sorted by task id.
+    pub fn tasks(&self) -> &[TaskSummary] {
+        &self.tasks
+    }
+
+    /// The summary of the task with this `package#task` identifier, when the
+    /// run planned it.
+    pub fn task(&self, task_id: &str) -> Option<&TaskSummary> {
+        self.tasks
+            .iter()
+            .find(|task| task.task_id.to_string() == task_id)
+    }
+}
+
 /// We use this to track the run, so it's constructed before the run.
 #[derive(Debug)]
 pub struct RunTracker {
@@ -154,6 +236,7 @@ pub struct RunTracker {
     synthesized_command: String,
     observability_handle: Option<ObservabilityHandle>,
     scm_state: Option<ScmStatePrefetch>,
+    want_report: bool,
 }
 
 /// The run summary's SCM state, resolved in the background. See
@@ -192,7 +275,14 @@ impl RunTracker {
             synthesized_command,
             observability_handle,
             scm_state: None,
+            want_report: false,
         }
+    }
+
+    /// Also return the run's [`RunReport`] when the run finishes.
+    pub fn with_report(mut self, want_report: bool) -> Self {
+        self.want_report = want_report;
+        self
     }
 
     /// Use an SCM state resolved ahead of time instead of resolving it when
@@ -324,18 +414,22 @@ impl RunTracker {
         scm: &SCM,
         is_watch: bool,
         external_deps_hashes: Option<&HashMap<String, String>>,
-    ) -> Result<(), Error>
+    ) -> Result<Option<RunReport>, Error>
     where
         E: EngineInfo + Sync,
         H: HashTrackerInfo + Sync,
     {
         let end_time = Local::now();
 
-        // For the common case (no --dry, no --summarize, no observability),
-        // skip the expensive TaskSummary construction, SCMState::get (a git
-        // subprocess), and full RunSummary assembly. We only need execution
-        // stats and failed task identification for terminal output.
-        if summary.dry_run.is_none() && !summary.should_save && self.observability_handle.is_none()
+        // For the common case (no --dry, no --summarize, no observability, no
+        // requested report), skip the expensive TaskSummary construction,
+        // SCMState::get (a git subprocess), and full RunSummary assembly. We
+        // only need execution stats and failed task identification for
+        // terminal output.
+        if !self.want_report
+            && summary.dry_run.is_none()
+            && !summary.should_save
+            && self.observability_handle.is_none()
         {
             let summary_state = self.execution_tracker.finish().await?;
 
@@ -363,9 +457,10 @@ impl RunTracker {
                 execution.print(ui, path, failed_tasks.iter().collect());
             }
 
-            return Ok(());
+            return Ok(None);
         }
 
+        let want_report = self.want_report;
         let task_factory = TaskSummaryFactory::new(
             pkg_dep_graph,
             engine,
@@ -392,9 +487,11 @@ impl RunTracker {
             )
             .await?;
 
+        let report = want_report.then(|| RunReport::from_summary(&run_summary));
         run_summary
             .finish(end_time, exit_code, pkg_dep_graph, ui, is_watch)
-            .await
+            .await?;
+        Ok(report)
     }
 
     pub fn track_task(&self, task_id: TaskId<'static>) -> TaskTracker<()> {

@@ -9,10 +9,24 @@ publish = false
 [package.metadata]
 concept = "How a test builds a throwaway repository and runs `turbo` against it with an isolated environment."
 
+[features]
+default = ["rustls-tls"]
+native-tls = ["turborepo-cli/native-tls", "turborepo-run/native-tls"]
+rustls-tls = ["turborepo-cli/rustls-tls", "turborepo-run/rustls-tls"]
+
 [dependencies]
 anyhow = { workspace = true }
+futures = { workspace = true }
 serde_json = { workspace = true }
+temp-env = { workspace = true }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+turborepo-cli = { workspace = true, features = ["test-support"] }
+turborepo-run = { workspace = true }
+turborepo-run-summary = { workspace = true }
+turborepo-signals = { workspace = true }
+turborepo-task-id = { workspace = true }
+turborepo-telemetry = { workspace = true }
 which = { workspace = true }
 
 [lints]

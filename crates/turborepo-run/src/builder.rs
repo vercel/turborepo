@@ -168,6 +168,8 @@ pub struct RunBuilder {
     root_config: Option<RootConfig>,
     /// The `--filter` selectors, parsed once at construction.
     filter_selectors: Arc<[TargetSelector]>,
+    /// Whether the finished run should keep a typed report for the caller.
+    report_requested: bool,
 }
 
 impl RunBuilder {
@@ -225,7 +227,14 @@ impl RunBuilder {
             repo_files: RepoFiles::new(),
             root_config,
             filter_selectors,
+            report_requested: false,
         })
+    }
+
+    /// Keep the finished run's typed report on [`Run::report`].
+    pub fn with_report(mut self) -> Self {
+        self.report_requested = true;
+        self
     }
 
     /// What narrows the inferred test tasks of the run to the tests a change
@@ -1172,6 +1181,7 @@ impl RunBuilder {
         start_at: chrono::DateTime<Local>,
         cache: Option<&CacheHandle>,
         observability_enabled: bool,
+        report_requested: bool,
         probe_env: &turborepo_repository::toolchain::ProbeEnv,
     ) -> Result<TaskPlan, Error> {
         let RepoDiscovery {
@@ -1244,6 +1254,7 @@ impl RunBuilder {
             hash_inputs: Arc::new(tokio::sync::OnceCell::new()),
             start_at,
             observability_enabled,
+            report_requested,
             held_cache: None,
         })
     }
@@ -1254,6 +1265,7 @@ impl RunBuilder {
     pub async fn plan(self, telemetry: CommandEventBuilder) -> Result<TaskPlan, Error> {
         let start_at = Local::now();
         let (builder, discovery, probe_env) = self.discover_resolved(&telemetry).await?;
+        let report_requested = builder.report_requested;
         let mut cache = if discovery.task_access_enabled {
             Some(
                 CacheHandle::open(
@@ -1268,7 +1280,14 @@ impl RunBuilder {
             None
         };
         let mut plan = builder
-            .finish_plan(discovery, start_at, cache.as_ref(), false, &probe_env)
+            .finish_plan(
+                discovery,
+                start_at,
+                cache.as_ref(),
+                false,
+                report_requested,
+                &probe_env,
+            )
             .await?;
         if let Some(cache) = &mut cache {
             let _ = cache.resolve_remote_cache_status().await;
@@ -1303,6 +1322,7 @@ impl RunBuilder {
         telemetry: CommandEventBuilder,
     ) -> Result<Run, Error> {
         let start_at = Local::now();
+        let report_requested = self.report_requested;
         let probe_env = match &self.managed_environment {
             Some(tools) => tools.probe_env().map_err(Error::ManagedTools)?,
             None => turborepo_repository::toolchain::ProbeEnv::default(),
@@ -1392,6 +1412,7 @@ impl RunBuilder {
                 start_at,
                 Some(session.cache()),
                 session.observability_handle().is_some(),
+                report_requested,
                 &probe_env,
             )
             .await?;
@@ -1406,6 +1427,8 @@ impl RunBuilder {
                 query_server,
                 shutdown_started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
+            report_requested,
+            report: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -1418,6 +1441,7 @@ impl RunBuilder {
     ) -> Result<(TaskPlan, CacheHandle), Error> {
         let start_at = Local::now();
         let (builder, discovery, probe_env) = self.discover_resolved(&telemetry).await?;
+        let report_requested = builder.report_requested;
         let mut cache = CacheHandle::open(
             discovery.workspace.as_ref(),
             &builder.opts,
@@ -1426,7 +1450,14 @@ impl RunBuilder {
         )
         .await?;
         let plan = builder
-            .finish_plan(discovery, start_at, Some(&cache), false, &probe_env)
+            .finish_plan(
+                discovery,
+                start_at,
+                Some(&cache),
+                false,
+                report_requested,
+                &probe_env,
+            )
             .await?;
         let _ = cache.resolve_remote_cache_status().await;
         Ok((plan, cache))
@@ -1449,6 +1480,7 @@ impl RunBuilder {
             TurboState::platform_name(),
         );
         let start_at = Local::now();
+        let report_requested = self.report_requested;
         let (builder, discovery, probe_env) = self.discover_resolved(&telemetry).await?;
 
         let capture_scm_state =
@@ -1476,6 +1508,7 @@ impl RunBuilder {
                 start_at,
                 Some(session.cache()),
                 observability_enabled,
+                report_requested,
                 &probe_env,
             )
             .await?;
@@ -1492,6 +1525,8 @@ impl RunBuilder {
                     query_server,
                     shutdown_started_emitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
+                report_requested,
+                report: Arc::new(std::sync::Mutex::new(None)),
             },
             analytics_handle,
         ))

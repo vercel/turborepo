@@ -182,7 +182,7 @@ pub struct RunCtx {
 }
 
 impl RunCtx {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[tracing::instrument(skip_all)]
     pub fn new(
         args: &Args,

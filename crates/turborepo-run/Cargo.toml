@@ -9,8 +9,16 @@ concept = "One `turbo run`, from resolved options to exit code."
 
 [features]
 default = ["rustls-tls"]
-native-tls = ["turborepo-api-client/native-tls", "turborepo-cache/native-tls"]
-rustls-tls = ["turborepo-api-client/rustls-tls", "turborepo-cache/rustls-tls"]
+native-tls = [
+  "turborepo-api-client/native-tls",
+  "turborepo-cache/native-tls",
+  "turborepo-testkit/native-tls",
+]
+rustls-tls = [
+  "turborepo-api-client/rustls-tls",
+  "turborepo-cache/rustls-tls",
+  "turborepo-testkit/rustls-tls",
+]
 
 [lints]
 workspace = true
@@ -85,3 +93,4 @@ tempfile = { workspace = true }
 test-case = { workspace = true }
 turborepo-hash = { workspace = true }
 turborepo-repository = { workspace = true, features = ["test-support"] }
+turborepo-testkit = { workspace = true }

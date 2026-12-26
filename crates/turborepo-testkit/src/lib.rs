@@ -7,12 +7,14 @@
 //! Calling [`TestRepo::turbo`] returns a [`std::process::Command`] pointed at
 //! the repository with an isolated `TURBO_CONFIG_DIR_PATH`, ambient turbo and
 //! CI variables stripped, update/version noise suppressed, and Corepack wired
-//! when present.
+//! when present. [`TestRepo::run`] runs the command in the test's own process
+//! and returns a typed [`RunOutcome`].
 
 #![warn(missing_docs)]
 
 mod command;
 mod repo;
+mod run;
 mod setup;
 
 pub use command::{
@@ -20,8 +22,9 @@ pub use command::{
     turbo_command_with_binary,
 };
 pub use repo::{GitSetup, TestRepo, TestRepoBuilder};
+pub use run::RunOutcome;
 pub use setup::{
     copy_dir_all, copy_fixture, corepack_dir_for_test_dir, corepack_home, git,
     git_commit_if_changed, git_commit_staged_if_changed, prepare_corepack_from_package_json,
-    prepend_to_path, setup_git, setup_package_manager,
+    prepend_to_path, setup_git, setup_package_manager, workspace_root,
 };

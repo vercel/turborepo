@@ -30,6 +30,34 @@ pub mod test_support {
         RecordedInstallation, frozen_tools_for_tests, install_tools_for_tests,
         recorded_installation_for_tests, setup_for_tests,
     };
+
+    /// Resolves a `turbo run` invocation the way the CLI does and returns the
+    /// input a [`turborepo_run::builder::RunBuilder`] takes, including the
+    /// managed tool selection the run command applies.
+    ///
+    /// `args` is a full argument line, program name first, as
+    /// `Args::parse_args` takes it. The run reads `repo_root` as its
+    /// repository root.
+    pub fn run_builder_input_for_tests(
+        args: &[std::ffi::OsString],
+        repo_root: &std::path::Path,
+        color: bool,
+        env: &crate::Env,
+    ) -> Result<turborepo_run::RunBuilderInput, String> {
+        let args = crate::Args::parse_args(args.to_vec()).map_err(|error| error.to_string())?;
+        let repo_root = turbopath::AbsoluteSystemPathBuf::try_from(repo_root)
+            .map_err(|error| error.to_string())?;
+        let ctx = crate::commands::RunCtx::new(
+            &args,
+            repo_root,
+            crate::get_version(),
+            turborepo_style::ColorConfig::new(color),
+            env,
+        )
+        .map_err(|error| error.to_string())?;
+        ctx.managed_builder_input()
+            .map_err(|error| error.to_string())
+    }
 }
 
 // Re-export daemon types from the new crate location

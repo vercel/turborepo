@@ -28,7 +28,7 @@ use turborepo_repository::package_graph::{PackageName, PackageTaskContext, ROOT_
 use turborepo_run_cache::{RunCache, TaskCacheContext};
 use turborepo_run_context::Workspace;
 use turborepo_run_summary::{
-    self as summary, GlobalHashSummary, RunTracker, SummaryConfig, TaskTracker,
+    self as summary, GlobalHashSummary, RunReport, RunTracker, SummaryConfig, TaskTracker,
 };
 use turborepo_scm::OidHash;
 use turborepo_spanned::TURBO_SITE;
@@ -764,7 +764,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
         engine: &TaskGraph,
         env_at_execution_start: &EnvironmentVariableMap,
         pkg_inference_root: Option<&AnchoredSystemPath>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<RunReport>, Error> {
         let Self {
             repo,
             summary,
@@ -795,8 +795,7 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
             }
         }
 
-        Ok(self
-            .run_tracker
+        self.run_tracker
             .finish(
                 exit_code,
                 &repo.pkg_dep_graph,
@@ -814,7 +813,8 @@ impl<'a, A: TaskAccessProvider> Visitor<'a, A> {
                 is_watch,
                 Some(hash_plan.hasher().external_deps_hash_cache()),
             )
-            .await?)
+            .await
+            .map_err(Error::from)
     }
 
     pub(crate) fn prefix<'b>(&self, task_id: &'b TaskId) -> Cow<'b, str> {

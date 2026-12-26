@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use miette::Report;
 use turborepo_cli::Invocation;
 
@@ -106,7 +106,7 @@ fn main() -> Result<()> {
                 1
             })
         })
-        .expect("spawn turbo worker");
+        .context("failed to spawn turbo worker")?;
     let exit_code = worker
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));

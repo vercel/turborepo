@@ -120,6 +120,42 @@ test("CI pauses experimental trace suites before partitioning, not query or boun
   assert.equal(cargoShardArgs({ crates: ["wax"], shard: 2, total: 3 }), SKIP);
 });
 
+test("Windows splits only the CLI suite, keeping other tests and features", () => {
+  const shards = (options = {}) =>
+    [1, 2, 3, 4].map((shard) =>
+      cargoShardArgs({
+        platform: "win32",
+        shard,
+        total: 4,
+        crates: ["turbo", "a", "b"],
+        features: new Map([["turbo", ["--features=turbo/rustls-tls"]]]),
+        ...options
+      })
+    );
+  const [first, second, third, fourth] = shards();
+  const pkg = "-p turbo --features=turbo/rustls-tls";
+  const filters = second
+    .slice(`${pkg} --test cli ${CLI_FILTER} `.length)
+    .split(" ");
+  assert.ok(second.startsWith(`${pkg} --test cli ${CLI_FILTER} `));
+  assert.ok(filters.includes("cargo_workspace_test::"));
+  assert.equal(
+    first,
+    `${pkg} ${CLI_FILTER} --skip ${filters.join(" --skip ")}`
+  );
+  assert.deepEqual([third, fourth], ["-p a", "-p b"]);
+  const selected = shards({ binaries: { turbo: ["cli", "other"] } });
+  assert.ok(selected[0].includes("--test cli --test other"));
+  assert.equal(selected[1], second);
+  assert.deepEqual(shards({ binaries: { turbo: ["other"] } }), [
+    `${pkg} --test other`,
+    "-p a",
+    "-p b",
+    SKIP
+  ]);
+  assert.deepEqual(shards({ crates: ["a"] }), ["-p a", SKIP, SKIP, SKIP]);
+});
+
 test("only passes the integration targets owned by this shard", () => {
   const task = {
     taskId: "turborepo-crates#test",
