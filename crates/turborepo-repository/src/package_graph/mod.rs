@@ -136,20 +136,18 @@ impl JavaScriptFacts {
 pub struct PackageGraph {
     graph: petgraph::Graph<PackageNode, DependencyKind>,
     root_workspace_index: NodeIndex,
-    #[allow(dead_code)]
     node_lookup: HashMap<PackageNode, petgraph::graph::NodeIndex>,
     javascript: JavaScriptFacts,
     knowledge: Arc<RepositoryKnowledge>,
     /// The exact normalized relationship generation projected into `graph` and
     /// unresolved external declaration maps.
-    #[allow(dead_code)]
     relationship_knowledge: Arc<RelationshipKnowledge>,
     external_declarations: OnceLock<ExternalDeclarations>,
     relationship_projections: OnceLock<projections::RelationshipProjections>,
     /// The sole owner of external-resolution terminal knowledge across
     /// toolchains. Resolution is complete when the package graph is returned
     /// from construction.
-    external_resolution: Mutex<ExternalResolutionKnowledge>,
+    external_resolution: ExternalResolutionKnowledge,
     /// Unique external identities from the resolution generation, collected
     /// without the reverse dependents index.
     external_package_identities: OnceLock<Vec<ExternalPackageIdentity>>,
@@ -1284,10 +1282,7 @@ impl PackageGraph {
         };
 
         let changes = {
-            let resolution = self
-                .external_resolution
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let resolution = &self.external_resolution;
             let domain = resolution
                 .generation
                 .as_deref()
@@ -1326,10 +1321,7 @@ impl PackageGraph {
         domain: &ExternalResolutionDomainId,
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
         let members = {
-            let resolution = self
-                .external_resolution
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let resolution = &self.external_resolution;
             resolution
                 .generation
                 .as_deref()
@@ -1352,10 +1344,7 @@ impl PackageGraph {
     }
 
     pub fn package_resolution_states(&self) -> HashMap<String, PackageResolutionState> {
-        let resolution = self
-            .external_resolution
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let resolution = &self.external_resolution;
         // One conservative fingerprint per unresolved domain, computed once
         // per call: consumer-scoping comes from routing it through each
         // member's task hash, so only tasks that (transitively) consume a
@@ -1479,19 +1468,12 @@ impl PackageGraph {
     pub(crate) fn external_resolution_generation(
         &self,
     ) -> Option<Arc<ExternalResolutionGeneration>> {
-        self.external_resolution
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .generation
-            .clone()
+        self.external_resolution.generation.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn remove_external_resolution_for_test(&mut self) {
-        self.external_resolution
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .generation = None;
+        self.external_resolution.generation = None;
     }
 
     pub fn package_dir(&self, package: &PackageName) -> Option<&AnchoredSystemPath> {
@@ -1575,7 +1557,6 @@ impl PackageGraph {
     /// a -> b -> c
     ///
     /// immediate_ancestors(c) -> {b}
-    #[allow(dead_code)]
     #[expect(clippy::expect_used, reason = "neighbor indexes refer to graph nodes")]
     pub fn immediate_ancestors(&self, package: &PackageNode) -> Option<HashSet<&PackageNode>> {
         let index = self.node_lookup.get(package)?;
@@ -1602,7 +1583,6 @@ impl PackageGraph {
     ///
     /// If the package graph contains cycles, the returned set will include
     /// all members of any cycle reachable from `node`.
-    #[allow(dead_code)]
     pub fn dependencies<'a>(&'a self, node: &PackageNode) -> HashSet<&'a PackageNode> {
         let mut dependencies = turborepo_graph_utils::transitive_closure(
             &self.graph,
@@ -2171,11 +2151,7 @@ impl PackageGraph {
     }
 
     fn resolution_generation(&self) -> Option<Arc<ExternalResolutionGeneration>> {
-        self.external_resolution
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .generation
-            .clone()
+        self.external_resolution.generation.clone()
     }
 
     fn build_external_dependency_index(&self) -> ExternalDependencyIndex {
