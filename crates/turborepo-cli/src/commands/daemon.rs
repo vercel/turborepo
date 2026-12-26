@@ -2,12 +2,12 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use serde_json::json;
-use tokio::signal::ctrl_c;
 use turborepo_daemon::{
     CloseReason, DaemonError, DaemonLifecycleCommand, DaemonLifecycleOutput, Paths, clean_daemon,
     follow_daemon_logs, serve,
 };
 use turborepo_repository_watcher::package_changes_watcher::PackageChangesWatcher;
+use turborepo_signals::Interrupts;
 use turborepo_style::{BOLD_GREEN, BOLD_RED, GREY, color};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 use turborepo_tracing::TurboSubscriber;
@@ -212,7 +212,7 @@ pub async fn daemon_server(
         .map_err(|_| DaemonError::InvalidTimeout(idle_time.to_owned()))
         .map(|d| Duration::from_nanos(d as u64))?;
 
-    let exit_signal = ctrl_c().map(|result| {
+    let exit_signal = Interrupts::ctrl_c().map(|result| {
         if let Err(e) = result {
             tracing::error!("Error with signal handling: {}", e);
         }

@@ -16,6 +16,9 @@ tokio = { workspace = true, features = ["full", "time"] }
 [target.'cfg(unix)'.dependencies]
 signal-hook-registry = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }
+
 [dev-dependencies]
 serial_test = { workspace = true }
 

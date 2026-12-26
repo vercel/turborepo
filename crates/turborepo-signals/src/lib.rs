@@ -4,6 +4,7 @@
 //! A crate for registering listeners for a given signal
 
 pub mod foreground;
+pub mod interrupts;
 pub mod listeners;
 pub mod signals;
 
@@ -17,6 +18,7 @@ use std::{
 
 pub use foreground::{ForegroundChild, foreground_child};
 use futures::{Stream, StreamExt, stream::FuturesUnordered};
+pub use interrupts::{ConsoleInterruptGuard, Interrupts};
 use signals::Signal;
 use tokio::{
     pin,
