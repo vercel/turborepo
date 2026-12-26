@@ -661,6 +661,44 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn inputs_and_defaults_excludes_a_linked_directory_before_target_dedup() {
+        let (_tmp, root) = test_utils::tmp_dir();
+        test_utils::init_repo(&root);
+        write(&root, "packages/a/package.json", "{}");
+        write(&root, "payload/file.txt", "payload");
+        root.join_component("shared").create_dir_all().unwrap();
+        for linked in ["a", "b"] {
+            std::os::unix::fs::symlink(
+                "../payload",
+                root.join_unix_path(
+                    RelativeUnixPathBuf::new(format!("shared/{linked}").as_str()).unwrap(),
+                )
+                .as_std_path(),
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink(
+            "../../shared",
+            root.join_unix_path(RelativeUnixPathBuf::new("packages/a/vendor").unwrap())
+                .as_std_path(),
+        )
+        .unwrap();
+        test_utils::commit_all(&root);
+
+        let package = package();
+        let scm = SCM::new(&root);
+        let index = scm.build_repo_index(16).unwrap();
+        let spec =
+            InputSpec::inputs_and_default_files(&root, &package, &["$TURBO_DEFAULT$", "!vendor/a"])
+                .unwrap();
+        assert_eq!(
+            select(&spec, &index).unwrap().package_relative_paths(),
+            vec!["package.json", "vendor", "vendor/b/file.txt"]
+        );
+    }
+
     #[test]
     fn inputs_only_preserves_literal_inclusions_that_exclusions_match() {
         let (_tmp, root) = test_utils::tmp_dir();
