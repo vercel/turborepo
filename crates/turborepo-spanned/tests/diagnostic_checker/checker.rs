@@ -13,7 +13,7 @@ use syn::{
 const MAX_RESOLVE_DEPTH: usize = 16;
 
 #[derive(Debug, Clone)]
-pub struct SourceFile {
+pub(crate) struct SourceFile {
     pub crate_name: String,
     pub file: String,
     pub module_path: Vec<String>,
@@ -21,7 +21,7 @@ pub struct SourceFile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct TypeKey {
+pub(crate) struct TypeKey {
     pub crate_name: String,
     pub module_path: Vec<String>,
     pub type_name: String,
@@ -38,14 +38,14 @@ impl fmt::Display for TypeKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum DiagnosticDataKind {
+pub(crate) enum DiagnosticDataKind {
     Own,
     Forwarded,
     None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiagnosticTypeInfo {
+pub(crate) struct DiagnosticTypeInfo {
     pub key: TypeKey,
     pub file: String,
     pub is_pub: bool,
@@ -54,7 +54,7 @@ pub struct DiagnosticTypeInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MissingDiagnosticForwarding {
+pub(crate) struct MissingDiagnosticForwarding {
     pub file: String,
     pub enum_key: TypeKey,
     pub variant: String,
@@ -63,7 +63,7 @@ pub struct MissingDiagnosticForwarding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NontransparentWrapper {
+pub(crate) struct NontransparentWrapper {
     pub file: String,
     pub enum_key: TypeKey,
     pub variant: String,
@@ -73,21 +73,21 @@ pub struct NontransparentWrapper {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BareIoErrorFrom {
+pub(crate) struct BareIoErrorFrom {
     pub file: String,
     pub enum_key: TypeKey,
     pub variant: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CheckPolicy {
+pub(crate) struct CheckPolicy {
     pub enforce_missing_diagnostic_forwarding: bool,
     pub enforce_diagnostic_without_data: bool,
     pub enforce_bare_io_from: bool,
 }
 
 impl CheckPolicy {
-    pub const fn report_only() -> Self {
+    pub(crate) const fn report_only() -> Self {
         Self {
             enforce_missing_diagnostic_forwarding: false,
             enforce_diagnostic_without_data: false,
@@ -97,7 +97,7 @@ impl CheckPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiagnosticReport {
+pub(crate) struct DiagnosticReport {
     pub files_scanned: usize,
     pub pub_error_diagnostic_enums: usize,
     pub diagnostic_types: Vec<DiagnosticTypeInfo>,
@@ -109,14 +109,14 @@ pub struct DiagnosticReport {
 }
 
 impl DiagnosticReport {
-    pub fn missing_forwarding_to_diagnostic(&self) -> Vec<&MissingDiagnosticForwarding> {
+    pub(crate) fn missing_forwarding_to_diagnostic(&self) -> Vec<&MissingDiagnosticForwarding> {
         self.missing_diagnostic_forwarding
             .iter()
             .filter(|finding| finding.resolved_diagnostic.is_some())
             .collect()
     }
 
-    pub fn missing_forwarding_dropping_data(&self) -> Vec<&MissingDiagnosticForwarding> {
+    pub(crate) fn missing_forwarding_dropping_data(&self) -> Vec<&MissingDiagnosticForwarding> {
         self.missing_diagnostic_forwarding
             .iter()
             .filter(|finding| {
@@ -128,7 +128,7 @@ impl DiagnosticReport {
             .collect()
     }
 
-    pub fn missing_forwarding_empty_diagnostic(&self) -> Vec<&MissingDiagnosticForwarding> {
+    pub(crate) fn missing_forwarding_empty_diagnostic(&self) -> Vec<&MissingDiagnosticForwarding> {
         self.missing_diagnostic_forwarding
             .iter()
             .filter(|finding| {
@@ -140,7 +140,9 @@ impl DiagnosticReport {
             .collect()
     }
 
-    pub fn nontransparent_wrappers_dropping_diagnostics(&self) -> Vec<&NontransparentWrapper> {
+    pub(crate) fn nontransparent_wrappers_dropping_diagnostics(
+        &self,
+    ) -> Vec<&NontransparentWrapper> {
         self.nontransparent_wrappers
             .iter()
             .filter(|wrapper| {
@@ -153,21 +155,23 @@ impl DiagnosticReport {
             .collect()
     }
 
-    pub fn nontransparent_wrappers_forwarding_diagnostics(&self) -> Vec<&NontransparentWrapper> {
+    pub(crate) fn nontransparent_wrappers_forwarding_diagnostics(
+        &self,
+    ) -> Vec<&NontransparentWrapper> {
         self.nontransparent_wrappers
             .iter()
             .filter(|wrapper| wrapper.has_diagnostic_transparent)
             .collect()
     }
 
-    pub fn diagnostic_types_without_data(&self) -> Vec<&DiagnosticTypeInfo> {
+    pub(crate) fn diagnostic_types_without_data(&self) -> Vec<&DiagnosticTypeInfo> {
         self.diagnostic_types
             .iter()
             .filter(|info| info.is_pub && info.data_kind == DiagnosticDataKind::None)
             .collect()
     }
 
-    pub fn evaluate(&self, policy: CheckPolicy) -> Result<(), String> {
+    pub(crate) fn evaluate(&self, policy: CheckPolicy) -> Result<(), String> {
         let mut violations = Vec::new();
 
         if policy.enforce_missing_diagnostic_forwarding {
@@ -212,7 +216,7 @@ impl DiagnosticReport {
         }
     }
 
-    pub fn format_summary(&self) -> String {
+    pub(crate) fn format_summary(&self) -> String {
         let mut out = String::new();
         let own_count = self
             .diagnostic_types
@@ -371,7 +375,7 @@ impl DiagnosticReport {
     }
 }
 
-pub fn check_workspace(workspace_root: &Path) -> Result<DiagnosticReport, String> {
+pub(crate) fn check_workspace(workspace_root: &Path) -> Result<DiagnosticReport, String> {
     let members = discover_workspace_members(workspace_root)?;
     let mut parsed_sources = Vec::new();
 
@@ -441,7 +445,7 @@ pub fn check_workspace(workspace_root: &Path) -> Result<DiagnosticReport, String
     Ok(check_parsed_sources(&parsed_sources))
 }
 
-pub fn check_sources(sources: &[SourceFile]) -> Result<DiagnosticReport, String> {
+pub(crate) fn check_sources(sources: &[SourceFile]) -> Result<DiagnosticReport, String> {
     let mut parsed_sources = Vec::with_capacity(sources.len());
     for src in sources {
         let ast = syn::parse_file(&src.source)

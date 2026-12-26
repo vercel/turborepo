@@ -104,7 +104,7 @@ struct PackageDetailsList {
     packages: Vec<PackageDetailsDisplay>,
 }
 
-pub async fn run(
+pub(crate) async fn run(
     base: RunCtx,
     packages: Vec<String>,
     telemetry: CommandEventBuilder,

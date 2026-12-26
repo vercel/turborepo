@@ -35,7 +35,7 @@ const SUPPORTED_GRAPH_FILE_EXTENSIONS: [&str; 8] =
 )]
 #[usage(arg_required_else_help = true)]
 #[usage(name = "turbo")]
-pub struct Args {
+pub(crate) struct Args {
     #[usage(long, global = true)]
     pub version: bool,
     #[usage(long, global = true)]
@@ -178,7 +178,7 @@ impl From<CompletionShell> for usage::complete::Shell {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HookShell {
+pub(crate) enum HookShell {
     Bash,
     Zsh,
     Fish,
@@ -224,7 +224,7 @@ impl From<NonEmptyPath> for Utf8PathBuf {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GraphOutput(pub(crate) String);
+pub(crate) struct GraphOutput(pub(crate) String);
 impl FromStr for GraphOutput {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -252,7 +252,7 @@ impl std::ops::Deref for GraphOutput {
 }
 
 #[derive(Subcommands, Copy, Clone, Debug, PartialEq)]
-pub enum DaemonCommand {
+pub(crate) enum DaemonCommand {
     /// Restarts the turbo daemon
     Restart,
     /// Ensures that the turbo daemon is running
@@ -278,7 +278,7 @@ pub enum DaemonCommand {
 
 #[derive(Copy, Clone, Debug, Default, ValueEnum, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub enum OutputFormat {
+pub(crate) enum OutputFormat {
     /// Output in a human-readable format
     #[default]
     Pretty,
@@ -317,7 +317,7 @@ impl FromStr for BoundariesIgnore {
 }
 
 #[derive(Subcommands, Copy, Clone, Debug, PartialEq)]
-pub enum TelemetryCommand {
+pub(crate) enum TelemetryCommand {
     /// Enables anonymous telemetry
     Enable,
     /// Disables anonymous telemetry
@@ -550,7 +550,7 @@ impl Args {
     }
 
     #[tracing::instrument(skip_all)]
-    pub fn new(os_args: Vec<OsString>) -> Self {
+    pub(crate) fn new(os_args: Vec<OsString>) -> Self {
         let os_args = Self::trace_is_a_task_without_the_gate(os_args);
         let outcome: Result<Args, ParseExit> = if os_args.len() == 1 {
             let help_args = [OsString::from("--help")];
@@ -871,7 +871,7 @@ impl Args {
         Ok(())
     }
 
-    pub fn track(&self, tel: &GenericEventBuilder) {
+    pub(crate) fn track(&self, tel: &GenericEventBuilder) {
         self.track_root_config_flags(tel);
 
         // track usage only
@@ -954,7 +954,7 @@ impl Args {
     }
 
     /// Fetch the run args supplied to the command
-    pub fn run_args(&self) -> Option<&RunArgs> {
+    pub(crate) fn run_args(&self) -> Option<&RunArgs> {
         match &self.command {
             Some(Command::Run { run_args, .. }) => Some(run_args),
             Some(Command::Config) => self.config_run_args.as_ref(),
@@ -963,7 +963,7 @@ impl Args {
     }
 
     /// The arguments of `turbo trace affected`, if that is the command.
-    pub fn trace_affected_args(&self) -> Option<&TraceAffectedArgs> {
+    pub(crate) fn trace_affected_args(&self) -> Option<&TraceAffectedArgs> {
         match &self.command {
             Some(Command::Trace {
                 command: Some(TraceCommand::Affected(affected)),
@@ -973,7 +973,7 @@ impl Args {
     }
 
     /// Fetch the execution args supplied to the command
-    pub fn execution_args(&self) -> Option<&ExecutionArgs> {
+    pub(crate) fn execution_args(&self) -> Option<&ExecutionArgs> {
         match &self.command {
             Some(Command::Run { execution_args, .. }) => Some(execution_args),
             Some(Command::Watch { execution_args, .. }) => Some(execution_args),
@@ -1019,7 +1019,7 @@ impl Args {
 
 /// Controls for repository provisioning, deliberately separate from task args.
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
-pub struct SetupArgs {
+pub(crate) struct SetupArgs {
     /// Report setup without changing the repository or installing tools
     #[usage(long, conflicts = "check")]
     pub plan: bool,
@@ -1056,7 +1056,7 @@ pub struct SetupArgs {
 
 /// Defines the subcommandsds for CLI
 #[derive(Subcommands, Clone, Debug, PartialEq)]
-pub enum Command {
+pub(crate) enum Command {
     /// Get the path to the Turbo binary
     Bin,
     /// Get the port assigned to the current microfrontend
@@ -1329,7 +1329,7 @@ pub enum Command {
 
 /// How `turbo exec --print-env` prints the managed environment.
 #[derive(Copy, Clone, Debug, ValueEnum, Serialize, Eq, PartialEq)]
-pub enum PrintEnv {
+pub(crate) enum PrintEnv {
     /// A stable path to the repository's managed bin directory, or the current
     /// environment's bin directory, which changes with the tools, where setup
     /// could not link it
@@ -1345,7 +1345,7 @@ pub enum PrintEnv {
 }
 
 #[derive(Copy, Clone, Debug, Default, ValueEnum, Serialize, Eq, PartialEq)]
-pub enum BoundariesIgnore {
+pub(crate) enum BoundariesIgnore {
     /// Adds a `@boundaries-ignore` comment everywhere possible
     All,
     /// Prompts user if they want to add `@boundaries-ignore` comment
@@ -1354,7 +1354,7 @@ pub enum BoundariesIgnore {
 }
 
 #[derive(UsageArgs, Clone, Debug, Default, Serialize, PartialEq)]
-pub struct GenerateWorkspaceArgs {
+pub(crate) struct GenerateWorkspaceArgs {
     /// Name for the new workspace
     #[usage(short = 'n', long)]
     pub name: Option<String>,
@@ -1387,7 +1387,7 @@ pub struct GenerateWorkspaceArgs {
 }
 
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq, Serialize)]
-pub struct GeneratorCustomArgs {
+pub(crate) struct GeneratorCustomArgs {
     /// The name of the generator to run
     pub(super) generator_name: Option<String>,
     /// Generator configuration file
@@ -1403,7 +1403,7 @@ pub struct GeneratorCustomArgs {
 }
 
 #[derive(Subcommands, Clone, Debug, PartialEq)]
-pub enum GenerateCommand {
+pub(crate) enum GenerateCommand {
     /// Add a new package or app to your project
     #[usage(name = "workspace", alias = "w")]
     Workspace(GenerateWorkspaceArgs),
@@ -1412,7 +1412,7 @@ pub enum GenerateCommand {
 }
 
 #[derive(Subcommands, Clone, Debug, PartialEq)]
-pub enum QuerySubcommand {
+pub(crate) enum QuerySubcommand {
     /// Check which packages or tasks are affected by changes between two git
     /// refs
     Affected(AffectedArgs),
@@ -1421,7 +1421,7 @@ pub enum QuerySubcommand {
 }
 
 #[derive(UsageArgs, Clone, Debug, PartialEq)]
-pub struct LsArgs {
+pub(crate) struct LsArgs {
     /// Show only packages that are affected by changes between
     /// the current branch and `main`
     #[usage(long)]
@@ -1441,7 +1441,7 @@ pub struct LsArgs {
 }
 
 #[derive(Subcommands, Clone, Debug, PartialEq)]
-pub enum TraceCommand {
+pub(crate) enum TraceCommand {
     /// List the tests that the changes between two git refs, or the given
     /// files, can affect
     Affected(TraceAffectedArgs),
@@ -1458,7 +1458,7 @@ pub enum TraceCommand {
 }
 
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
-pub struct TraceWhyArgs {
+pub(crate) struct TraceWhyArgs {
     /// The test file
     pub test: Option<String>,
     /// A file to take as the only change (default: the changes that
@@ -1493,7 +1493,7 @@ pub struct TraceWhyArgs {
 }
 
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
-pub struct TraceAffectedArgs {
+pub(crate) struct TraceAffectedArgs {
     /// Base git ref for comparison (default: TURBO_SCM_BASE, else the merge
     /// base with `main`)
     #[usage(long, conflicts = "changed")]
@@ -1543,7 +1543,7 @@ pub struct TraceAffectedArgs {
 }
 
 #[derive(UsageArgs, Clone, Debug, PartialEq)]
-pub struct AffectedArgs {
+pub(crate) struct AffectedArgs {
     /// Return affected packages instead of tasks. Optionally filter by name.
     /// When combined with --tasks, returns affected tasks that match both
     /// the task name and package filters.
@@ -1679,7 +1679,7 @@ impl From<&ExecutionArgs> for RunInvocation {
 
 #[derive(UsageArgs, Clone, Debug, PartialEq)]
 #[usage(args_override_self = false, group("daemon-group"))]
-pub struct RunArgs {
+pub(crate) struct RunArgs {
     /// Set the cache behavior for this run. Pass a list of comma-separated key,
     /// value pairs to enable reading and writing to either the local or
     /// remote cache.
@@ -1771,7 +1771,7 @@ impl RunArgs {
     /// Some(true) means force the daemon
     /// Some(false) means force no daemon
     /// None means use the default detection
-    pub fn daemon(&self) -> Option<bool> {
+    pub(crate) fn daemon(&self) -> Option<bool> {
         match (self.daemon, self.no_daemon) {
             (true, false) => Some(true),
             (false, true) => Some(false),
@@ -1780,7 +1780,7 @@ impl RunArgs {
         }
     }
 
-    pub fn track(&self, telemetry: &CommandEventBuilder) {
+    pub(crate) fn track(&self, telemetry: &CommandEventBuilder) {
         // default to true
         track_usage!(telemetry, self.no_cache, |val| val);
         track_usage!(telemetry, self.daemon, |val| val);

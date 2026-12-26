@@ -11,7 +11,7 @@ const CALL_TREE_THRESHOLD_PERCENT: f64 = 0.4;
 /// Minimum self-time percentage to get a Function Details section.
 const DETAIL_THRESHOLD_PERCENT: f64 = 0.5;
 
-pub fn format_markdown(analysis: &ProfileAnalysis) -> String {
+pub(crate) fn format_markdown(analysis: &ProfileAnalysis) -> String {
     let mut out = String::with_capacity(8192);
 
     write_header(&mut out, analysis);

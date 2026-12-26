@@ -1,9 +1,9 @@
-pub use turborepo_prune::{DEFAULT_OUTPUT_DIR, Error};
+pub(crate) use turborepo_prune::{DEFAULT_OUTPUT_DIR, Error};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use super::RunCtx;
 
-pub async fn prune(
+pub(crate) async fn prune(
     base: &RunCtx,
     scope: &[String],
     docker: bool,

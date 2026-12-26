@@ -9,14 +9,14 @@ use super::{
 };
 
 impl Graph<'_, '_> {
-    pub fn base_keys(&self) -> Vec<String> {
+    pub(crate) fn base_keys(&self) -> Vec<String> {
         let patches = Patches::of(self);
         (0..self.keys.len())
             .map(|sid| format!("{}{}", self.keys[sid], patches.group(self, sid)))
             .collect()
     }
 
-    pub fn keys(&self, base_keys: &[String]) -> Vec<String> {
+    pub(crate) fn keys(&self, base_keys: &[String]) -> Vec<String> {
         let settings = &self.doc.settings;
         let max_length = settings.peers_suffix_max_length;
         if settings.dedupe_peers {
@@ -111,7 +111,7 @@ impl Graph<'_, '_> {
         levels
     }
 
-    pub fn providers_first(&self) -> tarjan::Components {
+    pub(crate) fn providers_first(&self) -> tarjan::Components {
         tarjan::components(
             self.keys.len(),
             |sid| {
@@ -127,7 +127,7 @@ impl Graph<'_, '_> {
         )
     }
 
-    pub fn cyclic_peer_names(&self) -> HashSet<String> {
+    pub(crate) fn cyclic_peer_names(&self) -> HashSet<String> {
         let mut names: Vec<String> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut edges: Vec<HashSet<usize>> = Vec::new();

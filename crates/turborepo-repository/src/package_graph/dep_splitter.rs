@@ -19,7 +19,7 @@ use crate::{
 /// Non-package.json scopes are excluded: JS `workspace:`/`file:` path
 /// specifiers can never target them, and a Cargo aggregate at the repo root
 /// would otherwise collide with the Root package's path.
-pub struct WorkspacePathIndex<'a>(HashMap<&'a AnchoredSystemPath, PackageName>);
+pub(crate) struct WorkspacePathIndex<'a>(HashMap<&'a AnchoredSystemPath, PackageName>);
 
 impl<'a> WorkspacePathIndex<'a> {
     /// Builds the production index from authoritative package definitions
@@ -50,7 +50,7 @@ impl<'a> WorkspacePathIndex<'a> {
 ///
 /// The root sentinel is excluded: its `//` key is an internal encoding detail,
 /// not a name that a dependency specifier can target.
-pub struct WorkspaceNameIndex<'a>(HashMap<&'a str, (PackageName, Option<&'a PackageJson>)>);
+pub(crate) struct WorkspaceNameIndex<'a>(HashMap<&'a str, (PackageName, Option<&'a PackageJson>)>);
 
 impl<'a> WorkspaceNameIndex<'a> {
     /// Native package names must not capture npm dependencies with the same
@@ -94,7 +94,7 @@ impl<'a> WorkspaceNameIndex<'a> {
     }
 }
 
-pub struct DependencySplitter<'a> {
+pub(crate) struct DependencySplitter<'a> {
     repo_root: &'a AbsoluteSystemPath,
     workspace_dir: &'a AbsoluteSystemPath,
     workspaces: &'a HashMap<PackageName, PackageJson>,
@@ -105,7 +105,7 @@ pub struct DependencySplitter<'a> {
 }
 
 impl<'a> DependencySplitter<'a> {
-    pub fn new(
+    pub(crate) fn new(
         repo_root: &'a AbsoluteSystemPath,
         workspace_dir: &'a AbsoluteSystemPath,
         workspaces: &'a HashMap<PackageName, PackageJson>,
@@ -125,7 +125,7 @@ impl<'a> DependencySplitter<'a> {
         }
     }
 
-    pub fn is_internal(&self, name: &str, version: &str) -> Option<&PackageName> {
+    pub(crate) fn is_internal(&self, name: &str, version: &str) -> Option<&PackageName> {
         // Resolve catalog: specifiers to their actual version strings
         let resolved;
         let version = if version.starts_with("catalog:") {

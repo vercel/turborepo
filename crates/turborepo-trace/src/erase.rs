@@ -81,7 +81,7 @@ use turborepo_trace_lang_js::{
 
 /// How a version was reduced.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Mode {
+pub(crate) enum Mode {
     /// Types erased with the TypeScript transform.
     Erased,
     /// Tokens and line breaks (types have runtime meaning here).
@@ -92,7 +92,7 @@ pub enum Mode {
 
 /// The runtime-relevant content of one version of a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Canonical {
+pub(crate) struct Canonical {
     /// How it was reduced.
     pub mode: Mode,
     /// The canonical code.
@@ -338,7 +338,7 @@ fn raw_tokens(path: &str, src: &str, comments: &[(u32, u32)]) -> Option<String> 
 }
 
 /// The canonical form of one version of `path`, or why it has none.
-pub fn canonical(path: &str, src: &str) -> Result<Canonical, &'static str> {
+pub(crate) fn canonical(path: &str, src: &str) -> Result<Canonical, &'static str> {
     let st = SourceType::from_path(path).map_err(|_| "not a JS or TS file")?;
     let alloc = Allocator::default();
     let ret = Parser::new(&alloc, src, st).parse();
@@ -400,7 +400,7 @@ pub fn canonical(path: &str, src: &str) -> Result<Canonical, &'static str> {
 
 /// Whether the base and head versions of `path` have the same runtime
 /// JavaScript; the error says why not (or why that cannot be shown).
-pub fn erased_equal(path: &str, base: &str, head: &str) -> Result<(), String> {
+pub(crate) fn erased_equal(path: &str, base: &str, head: &str) -> Result<(), String> {
     if base == head {
         return Ok(());
     }

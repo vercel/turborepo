@@ -114,7 +114,7 @@ const DEP_MAPS: &[&str] = &[
 
 /// What changed between two versions of a `package.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ManifestDelta {
+pub(crate) struct ManifestDelta {
     /// Every changed field, for display: top-level names, `scripts.<name>`,
     /// `<dependency map>.<name>`. Sorted.
     pub fields: Vec<String>,
@@ -142,7 +142,7 @@ pub struct ManifestDelta {
 impl ManifestDelta {
     /// Whether the change needs no whole-file treatment (no field of class
     /// "other").
-    pub fn is_field_level(&self) -> bool {
+    pub(crate) fn is_field_level(&self) -> bool {
         self.other.is_empty()
     }
 }
@@ -181,7 +181,7 @@ fn diff_entries<'a>(
 
 /// The field-level difference of two `package.json` texts; `None` if either is
 /// not a JSON object.
-pub fn manifest_delta(old: &str, new: &str) -> Option<ManifestDelta> {
+pub(crate) fn manifest_delta(old: &str, new: &str) -> Option<ManifestDelta> {
     let (old_doc, new_doc) = (Json::parse_object(old)?, Json::parse_object(new)?);
     let old: Value = serde_json::from_str(old).ok()?;
     let new: Value = serde_json::from_str(new).ok()?;
@@ -253,7 +253,7 @@ pub fn manifest_delta(old: &str, new: &str) -> Option<ManifestDelta> {
 
 /// The package a module specifier names: `@scope/name/sub` → `@scope/name`,
 /// `name/sub` → `name`; `None` for relative, absolute and `#` specifiers.
-pub fn package_of_spec(spec: &str) -> Option<&str> {
+pub(crate) fn package_of_spec(spec: &str) -> Option<&str> {
     if spec.is_empty() || spec.starts_with(['.', '/', '#']) || spec.contains(':') {
         return None;
     }
@@ -296,7 +296,7 @@ fn spec_target(spec: &str) -> (Option<&str>, &str) {
 
 /// How an edge into a config file uses it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Use {
+pub(crate) enum Use {
     /// Reads the file as data (an import of the JSON, a read by a resolved
     /// path, a task's declared input): whole-file semantics.
     Data,
@@ -330,7 +330,7 @@ fn fw_request(target: &str) -> &str {
 /// module next to it, the config file is one of those: a resolution use, like
 /// the manifest edge of a plain import. Alone, it is what the request
 /// loaded, or it stands for a package that did not resolve.
-pub fn classify_use(
+pub(crate) fn classify_use(
     kind: turborepo_trace_graph::RefKind,
     spec: Option<&str>,
     src_lang: Option<&str>,
@@ -388,7 +388,7 @@ pub fn classify_use(
 /// How one changed config file was applied, for `--stats`, `--explain` and
 /// JSON.
 #[derive(Clone, Debug, serde::Serialize)]
-pub struct Report {
+pub(crate) struct Report {
     /// The file.
     pub path: String,
     /// Its kind (`package.json`).
@@ -429,7 +429,7 @@ pub struct Report {
 
 /// Everything derived from field-level config changes.
 #[derive(Debug, Default)]
-pub struct Effects {
+pub(crate) struct Effects {
     /// File changes that are applied through `seeds` instead.
     pub drop: BTreeSet<String>,
     /// The nodes to seed, each caused by its config file.
@@ -497,7 +497,7 @@ fn loader_view_rule() -> bool {
 
 /// Whether the field-level treatment is on (`TURBO_TRACE_DEBUG_CONFIG_FIELDS=0`
 /// turns it off, for A/B measurements and as an escape hatch).
-pub fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     turborepo_trace_core::debug::var_os("CONFIG_FIELDS").is_none_or(|v| v != "0")
 }
 
@@ -528,7 +528,7 @@ fn dependency_fields() -> bool {
 /// imports reaches the config through its edge and is not an input change for
 /// those tests (`crates/turborepo-trace-frameworks/src/jest.rs`: the config's
 /// own imports reach through the application).
-pub fn config_imports(strict: bool) -> bool {
+pub(crate) fn config_imports(strict: bool) -> bool {
     strict || turborepo_trace_core::debug::var_os("CONFIG_IMPORTS").is_none_or(|v| v != "0")
 }
 
@@ -593,7 +593,7 @@ fn config_linkers(
 /// (`ChangeSet::scoped`), and a config among them counts for the nodes that
 /// read its values too. Returns the seeds; the sentences go to
 /// [`Effects::notes`].
-pub fn package_links(
+pub(crate) fn package_links(
     engine: &Engine<'_, View<'_>>,
     packages: &[(PackageId, &[PackageId], &str)],
     strict: bool,
@@ -1044,7 +1044,7 @@ fn named_by_field(file: &str, src: &[u8], needles: &[&str], links: bool) -> Opti
 /// Who consumes a package that a config of a known tool names (see
 /// [`crate::confignames`], which decides it).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Named {
+pub(crate) enum Named {
     /// Only the nodes that load the package. The fields that name it, for
     /// display (empty: only comments, or imports of a config that is an
     /// importer, name it).
@@ -1437,7 +1437,7 @@ fn uses_of(
 /// Applies the changed `package.json` files of `changes` field by field (see
 /// the module docs). `skip` names changes that are handled elsewhere (steering
 /// files).
-pub fn effects(
+pub(crate) fn effects(
     engine: &Engine<'_, View<'_>>,
     changes: &[Change],
     base: Option<&GitBase>,

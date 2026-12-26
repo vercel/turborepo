@@ -1,16 +1,16 @@
 const SPINNER_FRAMES: &[&str] = ["»"].as_slice();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpinnerState {
+pub(crate) struct SpinnerState {
     frame: usize,
 }
 
 impl SpinnerState {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { frame: 0 }
     }
 
-    pub fn current(&self) -> &'static str {
+    pub(crate) fn current(&self) -> &'static str {
         SPINNER_FRAMES[self.frame]
     }
 }

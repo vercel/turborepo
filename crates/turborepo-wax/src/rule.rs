@@ -66,7 +66,7 @@ enum Adjacency<T> {
 }
 
 impl<T> Adjacency<T> {
-    pub fn into_tuple(self) -> (Option<T>, T, Option<T>) {
+    pub(crate) fn into_tuple(self) -> (Option<T>, T, Option<T>) {
         match self {
             Adjacency::Only { item } => (None, item, None),
             Adjacency::First { item, right } => (None, item, Some(right)),
@@ -155,7 +155,7 @@ enum Terminals<T> {
 }
 
 impl<T> Terminals<T> {
-    pub fn map<U, F>(self, mut f: F) -> Terminals<U>
+    pub(crate) fn map<U, F>(self, mut f: F) -> Terminals<U>
     where
         F: FnMut(T) -> U,
     {
@@ -360,7 +360,7 @@ impl<'t> TryFrom<&'t str> for Checked<Tokenized<'t>> {
     }
 }
 
-pub fn check(tokenized: Tokenized) -> Result<Checked<Tokenized>, RuleError> {
+pub(crate) fn check(tokenized: Tokenized) -> Result<Checked<Tokenized>, RuleError> {
     boundary(&tokenized)?;
     bounds(&tokenized)?;
     group(&tokenized)?;
@@ -426,7 +426,11 @@ fn group<'t>(tokenized: &Tokenized<'t>) -> Result<(), RuleError<'t>> {
     }
 
     impl<'i, 't> Outer<'i, 't> {
-        pub fn push(self, left: Option<&'i Token<'t>>, right: Option<&'i Token<'t>>) -> Self {
+        pub(crate) fn push(
+            self,
+            left: Option<&'i Token<'t>>,
+            right: Option<&'i Token<'t>>,
+        ) -> Self {
             Outer {
                 left: left.or(self.left),
                 right: right.or(self.right),

@@ -59,11 +59,11 @@ use crate::{
 /// (`crate::graph::derived`: per-test working directories, hints, cross-file
 /// binding), as `affected` and `uncertainty` evaluate it. Node ids are those of
 /// the stored graph.
-pub type Derived<'g> = Patched<'g, Graph>;
+pub(crate) type Derived<'g> = Patched<'g, Graph>;
 
 /// How a rule's findings count.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Severity {
+pub(crate) enum Severity {
     /// The rule does not run.
     Off,
     /// Findings are reported and never fail the check.
@@ -74,7 +74,7 @@ pub enum Severity {
 
 impl Severity {
     /// `off`, `warn` or `error`.
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Severity::Off => "off",
             Severity::Warn => "warn",
@@ -83,7 +83,7 @@ impl Severity {
     }
 
     /// Parses `off`, `warn` or `error`.
-    pub fn parse(s: &str) -> Option<Severity> {
+    pub(crate) fn parse(s: &str) -> Option<Severity> {
         match s {
             "off" => Some(Severity::Off),
             "warn" => Some(Severity::Warn),
@@ -95,7 +95,7 @@ impl Severity {
 
 /// The tests a finding holds on the uncertainty floor.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct Cost {
+pub(crate) struct Cost {
     /// Tests that reach the finding's file: selected on every change while it
     /// is open.
     pub reached: usize,
@@ -111,7 +111,7 @@ pub struct Cost {
 
 /// One violation of a rule.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Finding {
+pub(crate) struct Finding {
     /// The name of the rule that produced it ([`Rule::name`]).
     pub rule: &'static str,
     /// The file, relative to the repository root.
@@ -132,7 +132,7 @@ pub struct Finding {
 }
 
 /// A lint rule.
-pub struct Rule {
+pub(crate) struct Rule {
     /// The name used in `--rule`, `[lint.rules]`, suppression comments and the
     /// baseline: lowercase words joined by `-`.
     pub name: &'static str,
@@ -147,7 +147,7 @@ pub struct Rule {
 }
 
 /// Every rule, in the order they run and are documented. Add new rules here.
-pub const RULES: &[Rule] = &[
+pub(crate) const RULES: &[Rule] = &[
     Rule {
         name: "unconstrained-load",
         default: Severity::Error,
@@ -202,18 +202,18 @@ pub const RULES: &[Rule] = &[
 
 /// A suppression comment without a reason, without a rule, or naming an unknown
 /// rule. Always an error; not in the baseline.
-pub const INVALID_SUPPRESSION: &str = "invalid-suppression";
+pub(crate) const INVALID_SUPPRESSION: &str = "invalid-suppression";
 /// A suppression comment that matches no finding of an enabled rule. Always a
 /// warning; not in the baseline.
-pub const UNUSED_SUPPRESSION: &str = "unused-suppression";
+pub(crate) const UNUSED_SUPPRESSION: &str = "unused-suppression";
 
 /// The rule called `name`.
-pub fn rule(name: &str) -> Option<&'static Rule> {
+pub(crate) fn rule(name: &str) -> Option<&'static Rule> {
     RULES.iter().find(|r| r.name == name)
 }
 
 /// The known rule names, for error messages.
-pub fn rule_names() -> String {
+pub(crate) fn rule_names() -> String {
     RULES.iter().map(|r| r.name).collect::<Vec<_>>().join(", ")
 }
 
@@ -221,7 +221,7 @@ pub fn rule_names() -> String {
 /// not pay for them.
 // Not every part has a rule that reads it yet: this is the interface for new rules.
 #[allow(dead_code)]
-pub struct Ctx<'a, 'g> {
+pub(crate) struct Ctx<'a, 'g> {
     /// The repository root (absolute, canonical).
     pub root: &'a Path,
     /// The stored graph, without the derived layer.
@@ -250,7 +250,7 @@ impl Ctx<'_, '_> {
     /// The uncertainty floor of the entries: every first-party file with open
     /// records ([`FloorReport::sites`]) and the entries that reach it.
     /// Computed on first use and shared by the rules.
-    pub fn floor(&self) -> &FloorReport {
+    pub(crate) fn floor(&self) -> &FloorReport {
         self.floor.get_or_init(|| {
             let t = Instant::now();
             let report = self.engine.floor_for_runners(
@@ -271,7 +271,7 @@ impl Ctx<'_, '_> {
     /// with an unknown target are sites of this report, with the tests that
     /// reach them. The same report as [`Ctx::floor`] where that bound does
     /// not apply.
-    pub fn floor_without_bounds(&self) -> &FloorReport {
+    pub(crate) fn floor_without_bounds(&self) -> &FloorReport {
         if !self.options.loads_declared {
             return self.floor();
         }
@@ -292,14 +292,14 @@ impl Ctx<'_, '_> {
 
     /// What every first-party package declares, as what one load from it can
     /// reach (`crate::loads::reach`, read from the manifests).
-    pub fn reach(&self) -> &LoadReach {
+    pub(crate) fn reach(&self) -> &LoadReach {
         self.reach
             .get_or_init(|| crate::loads::reach(self.derived, self.root).0)
     }
 
     /// The module loads that the declared packages bound, with the packages of
     /// the tests that reach each one.
-    pub fn bounded_loads(&self) -> &BoundedSites {
+    pub(crate) fn bounded_loads(&self) -> &BoundedSites {
         self.bounded.get_or_init(|| {
             self.engine.bounded_sites(
                 self.reach(),
@@ -346,7 +346,7 @@ pub(crate) fn load_costs<'g>(
 
 /// What became of a finding.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Status {
+pub(crate) enum Status {
     /// Not in the baseline: fails the check when its severity is `error`.
     New,
     /// Accepted by a baseline entry.
@@ -367,7 +367,7 @@ impl Status {
 
 /// A finding with its severity and status.
 #[derive(Clone, Debug)]
-pub struct Item {
+pub(crate) struct Item {
     /// The finding.
     pub finding: Finding,
     /// The severity of its rule.
@@ -378,7 +378,7 @@ pub struct Item {
 
 /// A baseline entry (or part of its count) without a finding.
 #[derive(Clone, Debug)]
-pub struct Stale {
+pub(crate) struct Stale {
     /// Rule name.
     pub rule: String,
     /// Repo-relative file.
@@ -392,7 +392,7 @@ pub struct Stale {
 }
 
 /// Everything the output formats print.
-pub struct Report {
+pub(crate) struct Report {
     /// Every finding: by file, line, rule and key.
     pub items: Vec<Item>,
     /// Baseline entries without a finding.
@@ -413,7 +413,7 @@ impl Report {
 
     /// Whether the check fails: a new error-level finding (invalid suppressions
     /// are such findings) or a stale entry of an error-level rule.
-    pub fn failed(&self) -> bool {
+    pub(crate) fn failed(&self) -> bool {
         self.items
             .iter()
             .any(|i| i.status == Status::New && i.severity == Severity::Error)
@@ -592,7 +592,7 @@ fn settings(cmd: &LintCmd, root: &Path, cwd: &Path) -> Result<Settings> {
 // Invariant: `Baseline::matches` answers once per key, and the keys are the
 // open findings in this order.
 #[allow(clippy::expect_used)]
-pub fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
+pub(crate) fn cmd_lint(cmd: LintCmd, out: &mut dyn Write) -> Result<ExitCode> {
     let t0 = Instant::now();
     let (root, _) = cmd.loc.resolve()?;
     let root = std::fs::canonicalize(&root).unwrap_or(root);

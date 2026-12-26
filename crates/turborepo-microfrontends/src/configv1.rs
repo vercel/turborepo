@@ -9,14 +9,14 @@ use crate::{
     port::{generate_port_from_name, parse_port_from_host},
 };
 
-pub enum ParseResult {
+pub(crate) enum ParseResult {
     Actual(ConfigV1),
     Reference(String),
 }
 
 /// Which fields the parser accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Strictness {
+pub(crate) enum Strictness {
     /// Accepts only the fields Turborepo's native proxy reads.
     Strict,
     /// Accepts the full schema, including fields owned by
@@ -30,7 +30,7 @@ const STRICT_DEVELOPMENT_KEYS: &[&str] = &["local", "fallback"];
 const STRICT_PATH_GROUP_KEYS: &[&str] = &["paths", "group"];
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserializable, Default, Clone)]
-pub struct ConfigV1 {
+pub(crate) struct ConfigV1 {
     #[serde(rename = "$schema", skip)]
     schema: Option<String>,
     version: Option<String>,
@@ -136,7 +136,7 @@ impl biome_deserialize::Deserializable for LocalHost {
 }
 
 impl ConfigV1 {
-    pub fn from_str(
+    pub(crate) fn from_str(
         input: &str,
         source: &str,
         strictness: Strictness,
@@ -237,7 +237,7 @@ impl ConfigV1 {
         errors
     }
 
-    pub fn development_tasks(&self) -> impl Iterator<Item = DevelopmentTask<'_>> {
+    pub(crate) fn development_tasks(&self) -> impl Iterator<Item = DevelopmentTask<'_>> {
         self.applications
             .iter()
             .map(|(application, config)| DevelopmentTask {
@@ -247,7 +247,7 @@ impl ConfigV1 {
             })
     }
 
-    pub fn applications(&self) -> impl Iterator<Item = crate::Application<'_>> {
+    pub(crate) fn applications(&self) -> impl Iterator<Item = crate::Application<'_>> {
         self.applications
             .iter()
             .map(|(application, config)| crate::Application {
@@ -273,12 +273,12 @@ impl ConfigV1 {
     /// Looks up `name` first as a config map key, then falls back to
     /// scanning by `packageName`. When no explicit port is configured,
     /// a deterministic port is generated from the config map key.
-    pub fn port(&self, name: &str) -> Option<u16> {
+    pub(crate) fn port(&self, name: &str) -> Option<u16> {
         let (key, app) = self.find_application(name)?;
         Some(app.port(key))
     }
 
-    pub fn local_proxy_port(&self) -> Option<u16> {
+    pub(crate) fn local_proxy_port(&self) -> Option<u16> {
         self.options.as_ref()?.local_proxy_port
     }
 
@@ -286,7 +286,7 @@ impl ConfigV1 {
     ///
     /// Looks up `name` first as a config map key, then falls back to
     /// scanning by `packageName`.
-    pub fn routing(&self, app_name: &str) -> Option<&[PathGroup]> {
+    pub(crate) fn routing(&self, app_name: &str) -> Option<&[PathGroup]> {
         let (_, app) = self.find_application(app_name)?;
         app.routing.as_deref()
     }
@@ -295,7 +295,7 @@ impl ConfigV1 {
     ///
     /// Looks up `name` first as a config map key, then falls back to
     /// scanning by `packageName`.
-    pub fn fallback(&self, name: &str) -> Option<&str> {
+    pub(crate) fn fallback(&self, name: &str) -> Option<&str> {
         let (_, app) = self.find_application(name)?;
         app.fallback()
     }

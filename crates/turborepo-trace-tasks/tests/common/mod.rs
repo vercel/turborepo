@@ -8,7 +8,7 @@ use turborepo_trace_tasks::sources::Workspace;
 
 /// The fixture repository's workspace, from the member directories its
 /// manifests declare.
-pub fn workspace(root: &Path) -> Workspace {
+pub(crate) fn workspace(root: &Path) -> Workspace {
     let mut ws =
         Workspace::from_roots(root, turborepo_trace_testkit::declared_workspace_dirs(root));
     ws.model = turborepo_trace_testkit::repo_model(root);

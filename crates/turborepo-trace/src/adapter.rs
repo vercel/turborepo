@@ -259,7 +259,7 @@ fn queries(base: Option<&str>, head: Option<&str>, merge_base: bool) -> Vec<Quer
 /// the changes from `base` to `head` at `root`, for `SCM::prefetch_changes`
 /// (through `RunBuilder::prefetch_changed_files`): started before turbo's
 /// package graph is built, they overlap it.
-pub fn prefetch_requests(
+pub(crate) fn prefetch_requests(
     root: &AbsoluteSystemPath,
     base: Option<&str>,
     head: Option<&str>,

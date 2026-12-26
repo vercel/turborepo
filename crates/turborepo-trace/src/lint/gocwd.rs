@@ -26,7 +26,7 @@ use super::{Ctx, Finding};
 const RULE: &str = "go-working-directory";
 
 /// The findings of `go-working-directory`.
-pub fn changes(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+pub(crate) fn changes(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     #[cfg(not(feature = "go"))]
     {
         let _ = ctx;

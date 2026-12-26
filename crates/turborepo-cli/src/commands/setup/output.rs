@@ -107,7 +107,7 @@ impl ResolvedTool {
 }
 
 impl ToolReport {
-    pub fn installed(&self) -> usize {
+    pub(crate) fn installed(&self) -> usize {
         self.rows
             .iter()
             .filter(|row| row.outcome == ToolOutcome::Installed)
@@ -115,7 +115,7 @@ impl ToolReport {
     }
 
     /// Bundled tools came with their owner, so they count as neither.
-    pub fn reused(&self) -> usize {
+    pub(crate) fn reused(&self) -> usize {
         self.rows
             .iter()
             .filter(|row| {
@@ -224,7 +224,7 @@ pub(super) struct DependencyReport {
 }
 
 impl DependencyReport {
-    pub fn exit_code(&self) -> i32 {
+    pub(crate) fn exit_code(&self) -> i32 {
         self.failures().next().map_or(0, |(_, code)| code)
     }
 
@@ -269,7 +269,7 @@ pub(super) enum Completed {
 }
 
 impl Completed {
-    pub fn exit_code(&self) -> i32 {
+    pub(crate) fn exit_code(&self) -> i32 {
         match self {
             Self::Reported(code) => *code,
             Self::Provisioned { deps, .. } => deps.exit_code(),
@@ -566,7 +566,7 @@ impl RunningInstalls {
 }
 
 impl Console {
-    pub fn new(style: Style) -> Self {
+    pub(crate) fn new(style: Style) -> Self {
         Self {
             style,
             spinner: style.mode == Mode::Interactive,
@@ -581,7 +581,7 @@ impl Console {
 
     /// Both streams into buffers the test reads back; never a spinner.
     #[cfg(test)]
-    pub fn capture(mode: Mode) -> (Self, Captured) {
+    pub(crate) fn capture(mode: Mode) -> (Self, Captured) {
         let captured = Captured {
             out: Arc::default(),
             err: Arc::default(),
@@ -638,17 +638,17 @@ impl Console {
         self.installs().spinner.suspend(write)
     }
 
-    pub fn tools(&self, report: &ToolReport) -> io::Result<()> {
+    pub(crate) fn tools(&self, report: &ToolReport) -> io::Result<()> {
         self.out(&render_tools(report, self.style, self.width))
     }
 
-    pub fn skips(&self, report: &DependencyReport) -> io::Result<()> {
+    pub(crate) fn skips(&self, report: &DependencyReport) -> io::Result<()> {
         self.out(&render_skips(report, self.style))
     }
 
     /// Prints the final line of a provisioning run, set apart by blank lines,
     /// and returns its exit code.
-    pub fn final_line(&self, completed: &Completed, elapsed: Duration) -> io::Result<i32> {
+    pub(crate) fn final_line(&self, completed: &Completed, elapsed: Duration) -> io::Result<i32> {
         if let Completed::Provisioned { deps, lock } = completed {
             self.out(&format!("\n{}", render_final(deps, elapsed, self.style)))?;
             if let Some(lock) = lock {
@@ -660,7 +660,7 @@ impl Console {
 
     /// For error paths that skip the final line: turbo.lock still needs a
     /// commit.
-    pub fn lock_reminder(&self, lock: Option<&LockReminder>) -> io::Result<()> {
+    pub(crate) fn lock_reminder(&self, lock: Option<&LockReminder>) -> io::Result<()> {
         lock.map_or(Ok(()), |lock| {
             self.out(&render_lock_reminder(lock, self.style))
         })
@@ -668,7 +668,7 @@ impl Console {
 
     /// A spinner on stderr until the returned guard drops; none outside
     /// Interactive.
-    pub fn spinner(&self, message: &str) -> Spinner {
+    pub(crate) fn spinner(&self, message: &str) -> Spinner {
         Spinner(self.spinner.then(|| {
             let spinner = turborepo_style::start_spinner(&self.style.color, message);
             let (messages, suspends) = (spinner.clone(), spinner.clone());
@@ -682,7 +682,7 @@ impl Console {
 
     /// Starts one dependency install. The child keeps setup's stdio unless
     /// the runner takes `InstallStep::stdio`.
-    pub fn step(
+    pub(crate) fn step(
         &self,
         toolchain: ToolchainId,
         program: &'static str,
@@ -771,12 +771,12 @@ pub(super) struct Captured {
 
 #[cfg(test)]
 impl Captured {
-    pub fn out(&self) -> String {
+    pub(crate) fn out(&self) -> String {
         String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
     }
 
     #[cfg(unix)]
-    pub fn err(&self) -> String {
+    pub(crate) fn err(&self) -> String {
         String::from_utf8_lossy(&self.err.lock().unwrap()).into_owned()
     }
 }
@@ -803,7 +803,7 @@ pub(super) struct ChildStdio {
 }
 
 impl ChildStdio {
-    pub fn apply(self, command: &mut Command) -> &mut Command {
+    pub(crate) fn apply(self, command: &mut Command) -> &mut Command {
         command.stdout(self.stdout).stderr(self.stderr)
     }
 }
@@ -872,13 +872,13 @@ impl InstallStep<'_> {
     }
 
     /// A spinner for a runner that captures its child's output itself.
-    pub fn spin(&mut self) {
+    pub(crate) fn spin(&mut self) {
         self.start();
     }
 
     /// Output a runner captured itself, shown as piped output is: streamed
     /// in Plain, replayed only on failure in Interactive.
-    pub fn output(&mut self, bytes: &[u8]) {
+    pub(crate) fn output(&mut self, bytes: &[u8]) {
         let mut sink = self.sink();
         sink.write(bytes);
         self.captured = Some(sink);
@@ -887,7 +887,7 @@ impl InstallStep<'_> {
     /// Pipes the child's output into this step. Call once, right before
     /// spawning; the write ends then live only in the `Command`, so EOF
     /// arrives once the child and the `Command` are gone.
-    pub fn stdio(&mut self) -> io::Result<ChildStdio> {
+    pub(crate) fn stdio(&mut self) -> io::Result<ChildStdio> {
         let (mut reader, writer) = io::pipe()?;
         let stdio = ChildStdio {
             stdout: writer.try_clone()?.into(),
@@ -922,7 +922,7 @@ impl InstallStep<'_> {
 
     /// `exit` is `None` on success, else the installer's exit code. Writes
     /// the step line and, on failure, replays buffered output first.
-    pub fn finish(mut self, exit: Option<i32>) -> io::Result<StepOutcome> {
+    pub(crate) fn finish(mut self, exit: Option<i32>) -> io::Result<StepOutcome> {
         let elapsed = self.started.elapsed();
         let sink = self.stop();
         let command = std::mem::take(&mut self.command);

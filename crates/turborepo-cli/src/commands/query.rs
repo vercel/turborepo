@@ -170,7 +170,7 @@ fn affected_query_input(
     }
 }
 
-pub async fn run(
+pub(crate) async fn run(
     base: RunCtx,
     telemetry: CommandEventBuilder,
     subcommand: Option<QuerySubcommand>,

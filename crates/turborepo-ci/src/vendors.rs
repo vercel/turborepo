@@ -7,7 +7,7 @@ use std::{
 use crate::vendor_behavior::VendorBehavior;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct VendorEnvs {
+pub(crate) struct VendorEnvs {
     pub(crate) any: Vec<&'static str>,
     pub(crate) all: Vec<&'static str>,
 }

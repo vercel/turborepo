@@ -20,7 +20,7 @@ fn loads(kind: RefKind, flags: RefFlags) -> bool {
 
 /// For each of `files`: whether the node is on a cycle of static, non-type-only
 /// module loads (an iterative Tarjan over what the files reach).
-pub fn on_cycle<G: GraphView>(g: &G, files: &[NodeId]) -> Vec<bool> {
+pub(crate) fn on_cycle<G: GraphView>(g: &G, files: &[NodeId]) -> Vec<bool> {
     const UNSEEN: u32 = u32::MAX;
     let n = g.node_count() as usize;
     let mut index = vec![UNSEEN; n];

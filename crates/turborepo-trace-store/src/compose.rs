@@ -69,16 +69,16 @@ use crate::{
     shard::{self, ArchivedTargetRec, LoadedShard, kind},
 };
 
-pub mod bind;
+pub(crate) mod bind;
 mod cache;
 pub(crate) mod cwd;
 pub use cwd::cwd_edge_site;
 mod derived;
 pub use derived::Kept;
-pub mod env;
+pub(crate) mod env;
 mod facts;
 mod gogen;
-pub mod hints;
+pub(crate) mod hints;
 mod keyobs;
 mod listed;
 pub(crate) mod mocks;

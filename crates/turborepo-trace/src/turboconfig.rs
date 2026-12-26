@@ -45,7 +45,7 @@ fn task_values<'a>(v: &'a Value, name: &str) -> Vec<(&'a String, &'a Value)> {
 /// not known). Formatting and comments don't count. Without both versions, or
 /// when one does not parse, only [`GLOBAL_SECTION`] is returned: every task the
 /// config governs depends on it.
-pub fn changed_sections(old: Option<&str>, new: Option<&str>) -> Vec<String> {
+pub(crate) fn changed_sections(old: Option<&str>, new: Option<&str>) -> Vec<String> {
     let parsed = |s: Option<&str>| s.and_then(turborepo_trace_core::jsonc::parse);
     let (Some(old), Some(new)) = (parsed(old), parsed(new)) else {
         return vec![GLOBAL_SECTION.to_string()];

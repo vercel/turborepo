@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-pub use error::Error;
+pub(crate) use error::Error;
 use tracing::warn;
 use turborepo_api_client::{CacheClient, Client, TokenClient, is_vercel_url};
 use turborepo_secret::Credential;

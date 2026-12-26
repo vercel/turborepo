@@ -29,7 +29,7 @@ impl StoreTier {
     }
 }
 
-pub struct CacheMultiplexer {
+pub(crate) struct CacheMultiplexer {
     stores: Vec<StoreTier>,
     local: Option<(Arc<FSCache>, CacheActions)>,
     remote: Option<(Arc<HTTPCache>, CacheActions)>,
@@ -37,7 +37,7 @@ pub struct CacheMultiplexer {
 
 impl CacheMultiplexer {
     #[tracing::instrument(skip_all)]
-    pub fn new(
+    pub(crate) fn new(
         opts: &CacheOpts,
         repo_root: &AbsoluteSystemPath,
         api_client: Option<APIClient>,
@@ -123,7 +123,7 @@ impl CacheMultiplexer {
     /// Treats the remote cache as read-only for the rest of the run, as if
     /// `remote:r` had been configured. Reads are unaffected, and a run that
     /// already skips remote writes is left unchanged.
-    pub fn disable_remote_writes(&self) {
+    pub(crate) fn disable_remote_writes(&self) {
         if let Some((http, actions)) = &self.remote
             && actions.write
         {
@@ -131,7 +131,7 @@ impl CacheMultiplexer {
         }
     }
 
-    pub fn requests(&self) -> Option<Arc<Mutex<UploadMap>>> {
+    pub(crate) fn requests(&self) -> Option<Arc<Mutex<UploadMap>>> {
         self.remote.as_ref().map(|(http, _)| http.requests())
     }
 
@@ -140,7 +140,7 @@ impl CacheMultiplexer {
     /// resolve Git state itself.
     #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub async fn put(
+    pub(crate) async fn put(
         &self,
         anchor: &AbsoluteSystemPath,
         key: &str,
@@ -163,7 +163,7 @@ impl CacheMultiplexer {
 
     #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(skip_all)]
-    pub async fn put_with_remap(
+    pub(crate) async fn put_with_remap(
         &self,
         anchor: &AbsoluteSystemPath,
         key: &str,
@@ -233,7 +233,7 @@ impl CacheMultiplexer {
 
     #[cfg(test)]
     #[tracing::instrument(skip_all)]
-    pub async fn fetch(
+    pub(crate) async fn fetch(
         &self,
         anchor: &AbsoluteSystemPath,
         key: &str,
@@ -243,7 +243,7 @@ impl CacheMultiplexer {
     }
 
     #[tracing::instrument(skip_all)]
-    pub async fn fetch_with_remap(
+    pub(crate) async fn fetch_with_remap(
         &self,
         anchor: &AbsoluteSystemPath,
         key: &str,
@@ -336,7 +336,7 @@ impl CacheMultiplexer {
     /// of waiting for each task's dependencies. `keys` is only called when the
     /// remote cache is readable. Keys with a local cache entry are skipped,
     /// since `fetch` restores those locally.
-    pub fn prefetch_remote(&self, keys: impl FnOnce() -> Vec<String>, concurrency: usize) {
+    pub(crate) fn prefetch_remote(&self, keys: impl FnOnce() -> Vec<String>, concurrency: usize) {
         let Some((http, actions)) = &self.remote else {
             return;
         };
@@ -360,7 +360,7 @@ impl CacheMultiplexer {
             .any(|tier| tier.availability().can_read() && tier.store.supports_batch_exists())
     }
 
-    pub async fn batch_exists(&self, keys: &[String]) -> Vec<Option<CacheHitMetadata>> {
+    pub(crate) async fn batch_exists(&self, keys: &[String]) -> Vec<Option<CacheHitMetadata>> {
         let mut hits = vec![None; keys.len()];
         let mut remaining: Vec<(usize, String)> = keys
             .iter()
@@ -430,7 +430,7 @@ impl CacheMultiplexer {
     }
 
     #[tracing::instrument(skip_all)]
-    pub async fn exists(&self, key: &str) -> Result<Option<CacheHitMetadata>, CacheError> {
+    pub(crate) async fn exists(&self, key: &str) -> Result<Option<CacheHitMetadata>, CacheError> {
         for tier in &self.stores {
             if !tier.availability().can_read() {
                 continue;

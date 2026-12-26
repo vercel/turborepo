@@ -28,7 +28,7 @@ enum TeamIdentifier<T> {
 }
 
 /// Manually write a turborepo token, API url, teamid
-pub async fn login_manual(base: &ConfigCtx, force: bool) -> Result<(), Error> {
+pub(crate) async fn login_manual(base: &ConfigCtx, force: bool) -> Result<(), Error> {
     let manual_login_opts = force
         .then(ManualLoginOptions::default)
         .unwrap_or_else(|| ManualLoginOptions::from(base.api_client_opts()));

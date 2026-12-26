@@ -19,14 +19,14 @@ use crate::{
     },
 };
 
-pub type Annotation = Span;
+pub(crate) type Annotation = Span;
 
 type Expression<'i> = Located<'i, str>;
 type Input<'i> = Stateful<Expression<'i>, ParserState>;
 type ErrorStack<'i> = NomError<Input<'i>>;
 type ErrorMode<'i> = nom::Err<ErrorStack<'i>>;
 
-pub const ROOT_SEPARATOR_EXPRESSION: &str = "/";
+pub(crate) const ROOT_SEPARATOR_EXPRESSION: &str = "/";
 
 /// Maximum nesting depth of a glob expression, counting the outermost
 /// expression as one level.
@@ -191,7 +191,7 @@ enum FlagToggle {
     CaseInsensitive(bool),
 }
 
-pub fn parse(expression: &str) -> Result<Tokenized<'_>, ParseError<'_>> {
+pub(crate) fn parse(expression: &str) -> Result<Tokenized<'_>, ParseError<'_>> {
     use nom::{
         IResult, Parser, branch, bytes::complete as bytes, character::complete as character,
         combinator, error, multi, sequence,

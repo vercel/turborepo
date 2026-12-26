@@ -127,7 +127,7 @@ fn pairs(v: Vec<u32>) -> Option<Vec<(u32, u32)>> {
 
 impl Composed {
     /// Encodes the composed parts of `g` under `key`.
-    pub fn encode(g: &Graph, key: u128) -> Vec<u8> {
+    pub(crate) fn encode(g: &Graph, key: u128) -> Vec<u8> {
         let mut e = Enc(Vec::with_capacity(
             64 + g.paths.len()
                 + 4 * (g.path_end.len() * 6 + g.edge_to.len() * 2 + g.fwd.edge_count() * 2),
@@ -186,7 +186,7 @@ impl Composed {
     /// Decodes parts encoded under `key`; `None` for another key, a corrupt
     /// file, or parts that do not fit `shard_files` (files per shard of the
     /// manifest).
-    pub fn decode(b: &[u8], key: u128, shard_files: &[usize]) -> Option<Composed> {
+    pub(crate) fn decode(b: &[u8], key: u128, shard_files: &[usize]) -> Option<Composed> {
         if b.len() < 32 || &b[..8] != MAGIC || b[8..24] != key.to_le_bytes() {
             return None;
         }

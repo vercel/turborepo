@@ -15,7 +15,7 @@ use itertools::Itertools as _;
 
 #[cfg(test)]
 pub(crate) use crate::token::parse::MAX_GLOB_DEPTH;
-pub use crate::token::{
+pub(crate) use crate::token::{
     parse::{Annotation, ParseError, ROOT_SEPARATOR_EXPRESSION, parse},
     variance::{
         Boundedness, InvariantSize, InvariantText, Variance, invariant_text_prefix, is_exhaustive,
@@ -925,14 +925,14 @@ where
 }
 
 #[derive(Clone, Debug)]
-pub struct LiteralSequence<'i, 't>(Vec<&'i Literal<'t>>);
+pub(crate) struct LiteralSequence<'i, 't>(Vec<&'i Literal<'t>>);
 
 impl<'i, 't> LiteralSequence<'i, 't> {
-    pub fn literals(&self) -> &[&'i Literal<'t>] {
+    pub(crate) fn literals(&self) -> &[&'i Literal<'t>] {
         self.0.as_ref()
     }
 
-    pub fn text(&self) -> Cow<'t, str> {
+    pub(crate) fn text(&self) -> Cow<'t, str> {
         match self.literals() {
             [literal] => literal.text.clone(),
             literals => literals.iter().map(|literal| &literal.text).join("").into(),
@@ -940,7 +940,7 @@ impl<'i, 't> LiteralSequence<'i, 't> {
     }
 
     #[cfg(any(unix, windows))]
-    pub fn is_semantic_literal(&self) -> bool {
+    pub(crate) fn is_semantic_literal(&self) -> bool {
         matches!(self.text().as_ref(), "." | "..")
     }
 
@@ -951,14 +951,14 @@ impl<'i, 't> LiteralSequence<'i, 't> {
 }
 
 #[derive(Debug)]
-pub struct Component<'i, 't, A = ()>(Vec<&'i Token<'t, A>>);
+pub(crate) struct Component<'i, 't, A = ()>(Vec<&'i Token<'t, A>>);
 
 impl<'i, 't, A> Component<'i, 't, A> {
-    pub fn tokens(&self) -> &[&'i Token<'t, A>] {
+    pub(crate) fn tokens(&self) -> &[&'i Token<'t, A>] {
         self.0.as_ref()
     }
 
-    pub fn literal(&self) -> Option<LiteralSequence<'i, 't>> {
+    pub(crate) fn literal(&self) -> Option<LiteralSequence<'i, 't>> {
         if self.0.is_empty() {
             None
         } else {
@@ -979,7 +979,7 @@ impl<'i, 't, A> Component<'i, 't, A> {
         }
     }
 
-    pub fn variance<T>(&self) -> Variance<T>
+    pub(crate) fn variance<T>(&self) -> Variance<T>
     where
         T: Invariance,
         &'i Token<'t, A>: UnitVariance<T>,
@@ -987,7 +987,7 @@ impl<'i, 't, A> Component<'i, 't, A> {
         self.0.iter().copied().conjunctive_variance()
     }
 
-    pub fn depth(&self) -> Boundedness {
+    pub(crate) fn depth(&self) -> Boundedness {
         self.0.iter().copied().composite_depth()
     }
 }
@@ -998,7 +998,7 @@ impl<'i, 't, A> Clone for Component<'i, 't, A> {
     }
 }
 
-pub fn any<'t, A, I>(tokens: I) -> Token<'t, ()>
+pub(crate) fn any<'t, A, I>(tokens: I) -> Token<'t, ()>
 where
     I: IntoIterator,
     I::Item: IntoIterator<Item = Token<'t, A>>,
@@ -1015,7 +1015,7 @@ where
     }
 }
 
-pub fn components<'i, 't, A, I>(tokens: I) -> impl Iterator<Item = Component<'i, 't, A>>
+pub(crate) fn components<'i, 't, A, I>(tokens: I) -> impl Iterator<Item = Component<'i, 't, A>>
 where
     't: 'i,
     A: 't,
@@ -1039,7 +1039,7 @@ where
 }
 
 // TODO: This implementation allocates many `Vec`s.
-pub fn literals<'i, 't, A, I>(
+pub(crate) fn literals<'i, 't, A, I>(
     tokens: I,
 ) -> impl Iterator<Item = (Component<'i, 't, A>, LiteralSequence<'i, 't>)>
 where

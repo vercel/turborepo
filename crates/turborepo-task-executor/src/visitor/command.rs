@@ -1,9 +1,9 @@
 use super::Error;
 
 // The command factory the visitor builds, reporting failures as visitor errors.
-pub type CommandFactory<'a> = crate::command::CommandFactory<'a, Error>;
+pub(crate) type CommandFactory<'a> = crate::command::CommandFactory<'a, Error>;
 
-pub use crate::command::{MicroFrontendProxyProvider, ToolchainCommandProvider};
+pub(crate) use crate::command::{MicroFrontendProxyProvider, ToolchainCommandProvider};
 
 #[cfg(test)]
 mod test {

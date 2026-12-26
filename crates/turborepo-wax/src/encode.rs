@@ -143,7 +143,7 @@ impl Grouping {
     }
 }
 
-pub fn case_folded_eq(left: &str, right: &str) -> bool {
+pub(crate) fn case_folded_eq(left: &str, right: &str) -> bool {
     let Ok(regex) = Regex::new(&format!("(?i){}", regex::escape(left))) else {
         return false;
     };
@@ -164,7 +164,7 @@ fn class_matches_anything(pattern: &str) -> bool {
     )
 }
 
-pub fn compile<'t, A, T>(tokens: impl IntoIterator<Item = T>) -> Result<Regex, CompileError>
+pub(crate) fn compile<'t, A, T>(tokens: impl IntoIterator<Item = T>) -> Result<Regex, CompileError>
 where
     T: Borrow<Token<'t, A>>,
 {

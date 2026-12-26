@@ -104,7 +104,7 @@ fn is_package_manifest(fs: &Fsx, path: &Path) -> bool {
 
 /// Minimal check for `[package]` without pulling a TOML parser into this crate.
 mod toml_lite {
-    pub struct Table {
+    pub(crate) struct Table {
         pub has_package: bool,
     }
     impl std::str::FromStr for Table {

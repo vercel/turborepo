@@ -31,7 +31,7 @@ pub enum Error {
     TurboJsonParse(#[from] turborepo_turbo_json::parser::BiomeParseError),
 }
 
-pub async fn login(
+pub(crate) async fn login(
     base: &ConfigCtx,
     telemetry: CommandEventBuilder,
     sso_team: Option<&str>,

@@ -9,7 +9,7 @@ use turbopath::{
 use super::Error;
 use crate::cache_archive::restore_directory::{CachedDirTree, realpath_existing_prefix};
 
-pub fn restore_symlink(
+pub(crate) fn restore_symlink(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &tar::Entry<impl Read>,
@@ -52,7 +52,7 @@ pub fn restore_symlink(
     Ok(processed_name)
 }
 
-pub fn restore_symlink_allow_missing_target(
+pub(crate) fn restore_symlink_allow_missing_target(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &tar::Entry<impl Read>,
@@ -207,7 +207,7 @@ fn actually_restore_symlink<'a>(
 
 // canonicalize_linkname determines (lexically) what the resolved path on the
 // system will be when linkname is restored verbatim.
-pub fn canonicalize_linkname(
+pub(crate) fn canonicalize_linkname(
     anchor: &AbsoluteSystemPath,
     processed_name: &AnchoredSystemPathBuf,
     linkname: &std::path::Path,

@@ -45,7 +45,7 @@ use oxc_span::{GetSpan, SourceType};
 
 /// What is blanked of a named property.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum What {
+pub(crate) enum What {
     /// The body of a function value (other values are not sites).
     FunctionBodies,
     /// The whole value.
@@ -54,7 +54,7 @@ pub enum What {
 
 /// Which parts of a module are sites.
 #[derive(Copy, Clone, Debug)]
-pub struct Sites {
+pub(crate) struct Sites {
     /// The property names.
     pub props: &'static [&'static str],
     /// What is blanked of such a property.
@@ -66,7 +66,7 @@ pub struct Sites {
 
 /// One revision with its sites blanked.
 #[derive(Debug, Default)]
-pub struct Blanked {
+pub(crate) struct Blanked {
     /// The source with every site replaced by a placeholder.
     pub code: String,
     /// The names that have a site.
@@ -285,7 +285,7 @@ fn reflective_callee(callee: &Expression<'_>) -> bool {
 
 /// `src` with its sites blanked; the error says why the revision has no such
 /// form.
-pub fn blanked(path: &str, src: &str, sites: Sites) -> Result<Blanked, String> {
+pub(crate) fn blanked(path: &str, src: &str, sites: Sites) -> Result<Blanked, String> {
     let st = SourceType::from_path(path).map_err(|_| "not a JS or TS file".to_owned())?;
     let alloc = Allocator::default();
     let ret = Parser::new(&alloc, src, st).parse();
@@ -348,7 +348,7 @@ pub fn blanked(path: &str, src: &str, sites: Sites) -> Result<Blanked, String> {
 
 /// `src` without the import declarations for which `drop(module, declaration
 /// text)` holds.
-pub fn without_imports(
+pub(crate) fn without_imports(
     path: &str,
     src: &str,
     drop: &dyn Fn(&str, &str) -> bool,
@@ -385,7 +385,7 @@ pub fn without_imports(
 /// Whether the base and head revisions of the module at `path` have the same
 /// runtime JavaScript outside their sites (see the module docs): both revisions
 /// blanked, base first. The error says why not, or why that cannot be shown.
-pub fn equal_outside(
+pub(crate) fn equal_outside(
     path: &str,
     base: &str,
     head: &str,

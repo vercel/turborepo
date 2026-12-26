@@ -19,7 +19,7 @@ pub enum Error {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct DepPath<'a> {
+pub(crate) struct DepPath<'a> {
     // todo we possibly keep the full string here for 0-cost serialization
     pub name: &'a str,
     pub version: &'a str,
@@ -28,7 +28,7 @@ pub struct DepPath<'a> {
 }
 
 impl<'a> DepPath<'a> {
-    pub fn new(name: &'a str, version: &'a str) -> Self {
+    pub(crate) fn new(name: &'a str, version: &'a str) -> Self {
         Self {
             name,
             version,
@@ -37,7 +37,7 @@ impl<'a> DepPath<'a> {
         }
     }
 
-    pub fn parse(version: SupportedLockfileVersion, input: &'a str) -> Result<Self, Error> {
+    pub(crate) fn parse(version: SupportedLockfileVersion, input: &'a str) -> Result<Self, Error> {
         match version {
             SupportedLockfileVersion::V7AndV9 => parse_dep_path_v9(input),
             SupportedLockfileVersion::V5 | SupportedLockfileVersion::V6 => {
@@ -47,17 +47,17 @@ impl<'a> DepPath<'a> {
         }
     }
 
-    pub fn with_host(mut self, host: Option<&'a str>) -> Self {
+    pub(crate) fn with_host(mut self, host: Option<&'a str>) -> Self {
         self.host = host;
         self
     }
 
-    pub fn with_peer_suffix(mut self, peer_suffix: Option<&'a str>) -> Self {
+    pub(crate) fn with_peer_suffix(mut self, peer_suffix: Option<&'a str>) -> Self {
         self.peer_suffix = peer_suffix;
         self
     }
 
-    pub fn patch_hash(&self) -> Option<&str> {
+    pub(crate) fn patch_hash(&self) -> Option<&str> {
         self.peer_suffix.and_then(|s| {
             if s.starts_with('(') {
                 let (_, suffixes) = parse_v6_suffixes(s).ok()?;

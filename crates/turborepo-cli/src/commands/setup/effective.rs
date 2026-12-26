@@ -103,7 +103,7 @@ impl Toolchain {
 pub(super) struct Plan(Vec<Toolchain>, bool);
 
 impl Plan {
-    pub fn new(
+    pub(crate) fn new(
         policy: &SetupPolicy,
         eligible: impl IntoIterator<Item = ToolchainId>,
         tools_only: bool,
@@ -122,28 +122,28 @@ impl Plan {
         )
     }
 
-    pub fn toolchain(&self, id: &ToolchainId) -> Option<&Toolchain> {
+    pub(crate) fn toolchain(&self, id: &ToolchainId) -> Option<&Toolchain> {
         self.0.iter().find(|toolchain| toolchain.id == *id)
     }
 
-    pub fn toolchains(&self) -> &[Toolchain] {
+    pub(crate) fn toolchains(&self) -> &[Toolchain] {
         &self.0
     }
 
     /// Whether every eligible toolchain skips dependency setup.
-    pub fn tools_only(&self) -> bool {
+    pub(crate) fn tools_only(&self) -> bool {
         self.0
             .iter()
             .all(|toolchain| toolchain.dependencies.0 == DependencyPolicy::Skip)
     }
 
-    pub fn all_tools_skipped(&self) -> bool {
+    pub(crate) fn all_tools_skipped(&self) -> bool {
         self.0
             .iter()
             .all(|toolchain| toolchain.tools.0 == ToolPolicy::Skip)
     }
 
-    pub fn report(&self) -> Vec<String> {
+    pub(crate) fn report(&self) -> Vec<String> {
         if !self.1 {
             // Keep established check/plan output unchanged when setup has no
             // explicit repository decisions, even with --tools-only.

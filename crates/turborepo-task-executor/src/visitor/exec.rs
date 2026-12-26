@@ -20,7 +20,7 @@ use crate::{DryRunExecutor, TaskAccessProvider, TaskErrorCollector, TaskExecutor
 ///
 /// This struct wraps the visitor and provides methods to create TaskExecutor
 /// and DryRunExecutor instances.
-pub struct ExecContextFactory<'a, A> {
+pub(crate) struct ExecContextFactory<'a, A> {
     visitor: &'a Visitor<'a, A>,
     errors: TaskErrorCollector,
     manager: ProcessManager,
@@ -28,7 +28,7 @@ pub struct ExecContextFactory<'a, A> {
 }
 
 impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
-    pub fn new(
+    pub(crate) fn new(
         visitor: &'a Visitor<'a, A>,
         errors: TaskErrorCollector,
         manager: ProcessManager,
@@ -91,11 +91,11 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
     /// restore) for `task_id`. Answered from the repository, not a run: which
     /// provider handles a task does not depend on the environment, so nothing
     /// is resolved and no managed selection is revalidated.
-    pub fn has_command(&self, task_id: &TaskId<'static>) -> bool {
+    pub(crate) fn has_command(&self, task_id: &TaskId<'static>) -> bool {
         self.command_factory.has_command(task_id)
     }
 
-    pub fn exec_context(
+    pub(crate) fn exec_context(
         &self,
         task_id: TaskId<'static>,
         task_hash: String,
@@ -134,7 +134,7 @@ impl<'a, A: TaskAccessProvider> ExecContextFactory<'a, A> {
         }))
     }
 
-    pub fn dry_run_exec_context(
+    pub(crate) fn dry_run_exec_context(
         &self,
         task_id: TaskId<'static>,
         task_cache: TaskCache,

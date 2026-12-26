@@ -108,14 +108,14 @@ pub enum Error {
 
 const MAX_CHARS_PER_TASK_LINE: usize = 100;
 
-pub struct DiscoveredTasks {
+pub(crate) struct DiscoveredTasks {
     pub tasks: BTreeMap<String, Vec<String>>,
     pub potential_tasks: BTreeMap<String, Vec<String>>,
     pub root_tasks: BTreeSet<String>,
     pub single_package: bool,
 }
 
-pub async fn discover_picker_tasks(
+pub(crate) async fn discover_picker_tasks(
     base: &RunCtx,
     telemetry: CommandEventBuilder,
 ) -> Result<DiscoveredTasks, Error> {
@@ -156,7 +156,7 @@ pub async fn discover_picker_tasks(
     })
 }
 
-pub async fn potential_tasks(
+pub(crate) async fn potential_tasks(
     base: &RunCtx,
     telemetry: CommandEventBuilder,
 ) -> Result<BTreeMap<String, Vec<String>>, Error> {
@@ -165,7 +165,7 @@ pub async fn potential_tasks(
     Ok(run.get_potential_tasks()?)
 }
 
-pub fn print_potential_tasks(
+pub(crate) fn print_potential_tasks(
     potential_tasks: std::collections::BTreeMap<String, Vec<String>>,
     color_config: turborepo_style::ColorConfig,
 ) {

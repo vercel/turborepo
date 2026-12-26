@@ -106,7 +106,7 @@ struct DepIndexEntry {
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(untagged)]
-pub enum PatchFile {
+pub(crate) enum PatchFile {
     PathAndHash {
         // This should be a RelativeUnixPathBuf, but since that might cause unnecessary
         // parse failures we wait until access to validate.
@@ -133,7 +133,7 @@ impl PatchFile {
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct ProjectSnapshot {
+pub(crate) struct ProjectSnapshot {
     #[serde(flatten)]
     dependencies: DependencyInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -167,7 +167,7 @@ impl ProjectSnapshot {
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase", untagged)]
-pub enum DependencyInfo {
+pub(crate) enum DependencyInfo {
     #[serde(rename_all = "camelCase")]
     PreV6 {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -191,7 +191,7 @@ pub enum DependencyInfo {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
-pub struct Dependency {
+pub(crate) struct Dependency {
     specifier: String,
     version: String,
 }
@@ -234,7 +234,7 @@ fn root_section<T>(
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct PackageSnapshot {
+pub(crate) struct PackageSnapshot {
     resolution: PackageResolution,
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
@@ -258,7 +258,7 @@ pub struct PackageSnapshot {
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct PackageSnapshotV7 {
+pub(crate) struct PackageSnapshotV7 {
     #[serde(skip_serializing_if = "is_false", default)]
     optional: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,7 +274,7 @@ fn is_false(val: &bool) -> bool {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
-pub struct DependenciesMeta {
+pub(crate) struct DependenciesMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     injected: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -284,7 +284,7 @@ pub struct DependenciesMeta {
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
-pub struct PackageResolution {
+pub(crate) struct PackageResolution {
     // Type field, cannot use serde(tag) due to tarball having an empty type field
     // tarball -> none
     // directory -> 'directory'
@@ -1622,7 +1622,7 @@ impl crate::TransitiveEdgeResolver for PnpmEdgeResolver<'_> {
 impl DependencyInfo {
     // Given a dependency will find the specifier and resolved version that
     // appear in the importer object
-    pub fn find_resolution(&self, dependency: &str) -> Option<(&str, &str)> {
+    pub(crate) fn find_resolution(&self, dependency: &str) -> Option<(&str, &str)> {
         match self {
             DependencyInfo::PreV6 {
                 specifiers,
@@ -1695,7 +1695,7 @@ impl Dependency {
 }
 
 impl PackageSnapshotV7 {
-    pub fn dependencies(&self) -> BTreeMap<String, String> {
+    pub(crate) fn dependencies(&self) -> BTreeMap<String, String> {
         let mut combined = BTreeMap::new();
 
         if let Some(dependencies) = &self.dependencies {

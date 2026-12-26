@@ -55,11 +55,17 @@ pub(super) struct Transports {
 impl Transports {
     /// Official sources, unless `TURBO_SETUP_*` variables or the root
     /// `setup.mirrors` policy select a mirror, in that order.
-    pub fn official(policy: &ToolDownloadPolicy, mirrors: &SetupMirrors) -> Result<Self, Error> {
+    pub(crate) fn official(
+        policy: &ToolDownloadPolicy,
+        mirrors: &SetupMirrors,
+    ) -> Result<Self, Error> {
         Self::configured(policy, &Mirrors::configured(mirrors)?)
     }
 
-    pub fn configured(policy: &ToolDownloadPolicy, mirrors: &Mirrors) -> Result<Self, Error> {
+    pub(crate) fn configured(
+        policy: &ToolDownloadPolicy,
+        mirrors: &Mirrors,
+    ) -> Result<Self, Error> {
         let registry = || match &mirrors.registry {
             Some(mirror) => PnpmTransport::mirrored(policy, mirror),
             None => PnpmTransport::official(policy),

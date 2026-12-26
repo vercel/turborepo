@@ -2565,7 +2565,7 @@ struct SinglePackageTestCase {
 }
 
 impl SinglePackageTestCase {
-    pub const fn new<const N: usize>(args: &'static [&'static str; N]) -> Self {
+    pub(crate) const fn new<const N: usize>(args: &'static [&'static str; N]) -> Self {
         let args = args.as_slice();
         Self {
             args,
@@ -2574,17 +2574,20 @@ impl SinglePackageTestCase {
         }
     }
 
-    pub const fn expected<const N: usize>(mut self, expected: &'static [&'static str; N]) -> Self {
+    pub(crate) const fn expected<const N: usize>(
+        mut self,
+        expected: &'static [&'static str; N],
+    ) -> Self {
         self.expected_is_single = true;
         self.expected = expected.as_slice();
         self
     }
 
-    pub fn os_args(&self) -> Vec<OsString> {
+    pub(crate) fn os_args(&self) -> Vec<OsString> {
         self.args.iter().map(|s| OsString::from(*s)).collect()
     }
 
-    pub fn assert_actual(&self, actual: (bool, impl Iterator<Item = OsString>)) {
+    pub(crate) fn assert_actual(&self, actual: (bool, impl Iterator<Item = OsString>)) {
         let (is_single, args) = actual;
         assert_eq!(is_single, self.expected_is_single);
         assert_eq!(

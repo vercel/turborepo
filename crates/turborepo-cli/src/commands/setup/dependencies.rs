@@ -294,7 +294,7 @@ impl Dependencies {
     /// Decided before any download, so a missing lockfile, an undeclared
     /// package manager, or an installer that cannot be kept offline fails
     /// before setup changes anything.
-    pub fn select(
+    pub(crate) fn select(
         discovery: &Discovery,
         plan: &effective::Plan,
         snapshot: &Snapshot,
@@ -366,7 +366,7 @@ impl Dependencies {
     }
 
     /// Whether no eligible toolchain installs dependencies.
-    pub fn skipped(&self) -> bool {
+    pub(crate) fn skipped(&self) -> bool {
         self.steps
             .iter()
             .all(|(_, step)| matches!(step, Step::Skip(_)))
@@ -381,7 +381,7 @@ impl Dependencies {
 
     /// `--tools-only` for a JavaScript repository, for direct plan tests.
     #[cfg(all(test, unix))]
-    pub fn tools_only() -> Self {
+    pub(crate) fn tools_only() -> Self {
         Self {
             steps: vec![(
                 ToolchainId::JAVASCRIPT,
@@ -392,7 +392,7 @@ impl Dependencies {
         }
     }
 
-    pub fn plan(&self, root: &Path, lock: &Lock) -> Result<Vec<String>, Error> {
+    pub(crate) fn plan(&self, root: &Path, lock: &Lock) -> Result<Vec<String>, Error> {
         if self.skipped() {
             let requested = self.steps.iter().all(
                 |(_, step)| matches!(step, Step::Skip(reason) if reason == effective::TOOLS_ONLY),
@@ -412,7 +412,7 @@ impl Dependencies {
 
     /// `--check` lines. The initial adapters keep no readiness evidence, so
     /// dependencies are never reported ready.
-    pub fn check(&self, root: &Path, lock: &Lock) -> Result<Vec<String>, Error> {
+    pub(crate) fn check(&self, root: &Path, lock: &Lock) -> Result<Vec<String>, Error> {
         if self.skipped() {
             return Ok(vec![format!(
                 "Dependencies skipped ({}); dependency readiness was not checked.",
@@ -456,7 +456,7 @@ impl Dependencies {
         Ok(steps)
     }
 
-    pub fn install(
+    pub(crate) fn install(
         &self,
         root: &Path,
         ecosystems: Ecosystems,

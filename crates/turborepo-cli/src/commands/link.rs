@@ -168,7 +168,7 @@ pub(crate) async fn verify_caching_enabled<'a>(
     }
 }
 
-pub async fn link(
+pub(crate) async fn link(
     base: &ConfigCtx,
     scope: Option<String>,
     modify_gitignore: bool,

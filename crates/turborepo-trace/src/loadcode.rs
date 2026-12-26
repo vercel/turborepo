@@ -65,7 +65,7 @@ use oxc_span::{GetSpan, SourceType};
 
 /// The load-time code of one module.
 #[derive(Clone, Debug)]
-pub struct LoadCode {
+pub(crate) struct LoadCode {
     /// Why the top level is not inert, if it is not.
     pub not_inert: Option<String>,
     /// The specifiers of the modules the top level loads: `import`, `export ...
@@ -282,7 +282,7 @@ impl<'a> Visit<'a> for Scan<'_> {
 }
 
 /// Whether `spec` names a Node built-in module.
-pub fn is_builtin(spec: &str) -> bool {
+pub(crate) fn is_builtin(spec: &str) -> bool {
     const BUILTINS: &[&str] = &[
         "assert",
         "buffer",
@@ -303,7 +303,7 @@ pub fn is_builtin(spec: &str) -> bool {
 
 /// Scans the module `src` at `path` (the extension says how to parse it).
 /// `None` when it does not parse.
-pub fn scan(path: &str, src: &str) -> Option<LoadCode> {
+pub(crate) fn scan(path: &str, src: &str) -> Option<LoadCode> {
     let st = SourceType::from_path(path).ok()?;
     let alloc = Allocator::default();
     let ret = Parser::new(&alloc, src, st).parse();
@@ -393,7 +393,7 @@ pub fn scan(path: &str, src: &str) -> Option<LoadCode> {
 
 /// Whether the revisions `base` and `head` of the module at `path` run the same
 /// code when they load (module docs). `false` when it cannot be shown.
-pub fn same_load(path: &str, base: &str, head: &str) -> bool {
+pub(crate) fn same_load(path: &str, base: &str, head: &str) -> bool {
     let (Some(b), Some(h)) = (scan(path, base), scan(path, head)) else {
         return false;
     };

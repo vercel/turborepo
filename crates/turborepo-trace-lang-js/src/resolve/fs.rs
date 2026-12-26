@@ -322,7 +322,7 @@ impl FileSystem for CachedFs {
 
 /// The virtual, empty tsconfig that stands in for an `extends` base from a
 /// package that is not installed.
-pub const MISSING_BASE: &str = "/__turbotrace__/missing-tsconfig-base.json";
+pub(crate) const MISSING_BASE: &str = "/__turbotrace__/missing-tsconfig-base.json";
 
 /// Rewrites the `extends` entries of the tsconfig text `text` (at `path`) that
 /// name a package which is installed nowhere above the config: each becomes
@@ -347,7 +347,7 @@ pub const MISSING_BASE: &str = "/__turbotrace__/missing-tsconfig-base.json";
 /// One forward pass: unchanged segments and replacements are appended to a new
 /// buffer. `Err` is a recoverable diagnostic when the text or the number of
 /// `extends` entries exceeds the budget (the caller must not keep rewriting).
-pub fn redirect_missing_bases(
+pub(crate) fn redirect_missing_bases(
     fs: &DirCache,
     path: &Path,
     text: &str,

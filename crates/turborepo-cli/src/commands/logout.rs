@@ -3,7 +3,7 @@ use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{cli::Error, commands::ConfigCtx};
 
-pub async fn logout(
+pub(crate) async fn logout(
     base: &ConfigCtx,
     invalidate: bool,
     _telemetry: CommandEventBuilder,

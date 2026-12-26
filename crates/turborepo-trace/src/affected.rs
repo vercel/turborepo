@@ -695,7 +695,7 @@ fn write_notes_once(
     Ok(())
 }
 
-pub fn cmd_affected<H: HarnessOptions + ?Sized>(
+pub(crate) fn cmd_affected<H: HarnessOptions + ?Sized>(
     cmd: AffectedCmd,
     harness: &H,
     out: &mut dyn Write,

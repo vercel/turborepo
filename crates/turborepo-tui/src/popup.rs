@@ -8,7 +8,7 @@ use ratatui::{
 
 use super::keymap;
 
-pub fn popup_area(area: Rect) -> Rect {
+pub(crate) fn popup_area(area: Rect) -> Rect {
     let lines = keymap::help_lines();
     let screen_width = area.width;
     let screen_height = area.height;
@@ -38,7 +38,7 @@ pub fn popup_area(area: Rect) -> Rect {
     area
 }
 
-pub fn popup(area: Rect) -> List<'static> {
+pub(crate) fn popup(area: Rect) -> List<'static> {
     let lines = keymap::help_lines();
     let available_height = area.height.saturating_sub(4) as usize;
 

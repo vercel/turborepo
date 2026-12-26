@@ -296,7 +296,7 @@ type TurboGrpcServiceInnerInit<W> = Result<
 // watching package hasher also uses watching package discovery as well as
 // falling back to a local package hasher
 impl<W: PackageChangesWatcher + 'static> TurboGrpcServiceInner<W> {
-    pub fn new<F>(
+    pub(crate) fn new<F>(
         repo_root: AbsoluteSystemPathBuf,
         trigger_shutdown: mpsc::Sender<()>,
         log_file: AbsoluteSystemPathBuf,

@@ -20,7 +20,7 @@ const MANIFEST_VERSION: u32 = 2;
 /// subsequent restores of the same hash, and to skip the restore entirely
 /// when every recorded entry still matches.
 #[derive(Debug, Serialize, Deserialize)]
-pub struct RestoreManifest {
+pub(crate) struct RestoreManifest {
     #[serde(default)]
     version: u32,
     /// symlink path (relative to anchor) -> link target, in unix form, for
@@ -42,10 +42,10 @@ pub struct RestoreManifest {
 /// Returned by [`RestoreManifest::read_at_most`] for a manifest over the
 /// caller's size limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ManifestTooLarge;
+pub(crate) struct ManifestTooLarge;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FileEntry {
+pub(crate) struct FileEntry {
     pub size: u64,
     pub mtime_nanos: i128,
     pub mode: u32,
@@ -69,14 +69,14 @@ impl Default for RestoreManifest {
 }
 
 impl RestoreManifest {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Records every entry in `paths` (relative to `anchor`) as it currently
     /// is on disk: regular files, directories, and symlinks.
     #[cfg(test)]
-    pub fn from_disk(anchor: &AbsoluteSystemPath, paths: &[AnchoredSystemPathBuf]) -> Self {
+    pub(crate) fn from_disk(anchor: &AbsoluteSystemPath, paths: &[AnchoredSystemPathBuf]) -> Self {
         let mut manifest = Self::new();
         for path in paths {
             let disk_path = anchor.resolve(path);
@@ -101,7 +101,7 @@ impl RestoreManifest {
     /// Returns true only if the file exists and has the expected size,
     /// mtime, and permissions matching what we recorded when we last
     /// wrote it.
-    pub fn file_matches(&self, path: &str, disk_path: &AbsoluteSystemPath) -> bool {
+    pub(crate) fn file_matches(&self, path: &str, disk_path: &AbsoluteSystemPath) -> bool {
         let Some(expected) = self.files.get(path) else {
             return false;
         };
@@ -152,7 +152,7 @@ impl RestoreManifest {
     }
 
     /// Record a file that was just written to disk.
-    pub fn record_file(
+    pub(crate) fn record_file(
         &mut self,
         path: String,
         disk_path: &AbsoluteSystemPath,
@@ -162,7 +162,7 @@ impl RestoreManifest {
 
     /// Record a file that was just written to disk, using metadata already
     /// obtained for it (e.g. from the open file handle after the last write).
-    pub fn record_file_metadata(
+    pub(crate) fn record_file_metadata(
         &mut self,
         path: String,
         meta: &std::fs::Metadata,
@@ -201,7 +201,7 @@ impl RestoreManifest {
     }
 
     /// Record a directory entry in the manifest.
-    pub fn record_dir(&mut self, path: String) {
+    pub(crate) fn record_dir(&mut self, path: String) {
         self.order.push(path.clone());
         self.files.insert(
             path,
@@ -216,7 +216,7 @@ impl RestoreManifest {
     }
 
     /// Record a symlink entry and its target in the manifest.
-    pub fn record_symlink(&mut self, path: String, target: &str) {
+    pub(crate) fn record_symlink(&mut self, path: String, target: &str) {
         self.link_targets
             .insert(path.clone(), target.into_unix().into_string());
         self.order.push(path.clone());
@@ -232,7 +232,7 @@ impl RestoreManifest {
         );
     }
 
-    pub fn record_remap(&mut self, archive_unix: String, disk_unix: String) {
+    pub(crate) fn record_remap(&mut self, archive_unix: String, disk_unix: String) {
         self.applied_remaps.insert(archive_unix, disk_unix);
     }
 
@@ -241,7 +241,7 @@ impl RestoreManifest {
     /// without opening the tar). Returns None if any file is stale, if
     /// the manifest predates recording every kind of entry, or if its
     /// recorded remaps do not match `remap`.
-    pub fn validate_all(
+    pub(crate) fn validate_all(
         &self,
         anchor: &AbsoluteSystemPath,
         remap: &ArchivePathRemap,
@@ -290,14 +290,14 @@ impl RestoreManifest {
     }
 
     #[cfg(test)]
-    pub fn read(path: &AbsoluteSystemPath) -> Option<Self> {
+    pub(crate) fn read(path: &AbsoluteSystemPath) -> Option<Self> {
         let contents = std::fs::read_to_string(path.as_path()).ok()?;
         serde_json::from_str(&contents).ok()
     }
 
     /// Like [`Self::read`], but returns `Err(ManifestTooLarge)` without
     /// reading the file when it is larger than `max_bytes`.
-    pub fn read_at_most(
+    pub(crate) fn read_at_most(
         path: &AbsoluteSystemPath,
         max_bytes: u64,
     ) -> Result<Option<Self>, ManifestTooLarge> {
@@ -318,7 +318,7 @@ impl RestoreManifest {
         Ok(serde_json::from_slice(&contents).ok())
     }
 
-    pub fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), Error> {
+    pub(crate) fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), Error> {
         // A restored archive can leave a link in the cache directory, naming
         // Git metadata as its target. A fresh name, created exclusively, is
         // what keeps this write off that link.

@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 /// Whether two `go.sum` texts list the same module hashes: the same set of
 /// lines after trimming, ignoring blank lines and order. A missing side equals
 /// an empty file.
-pub fn same_lines(old: Option<&str>, new: Option<&str>) -> bool {
+pub(crate) fn same_lines(old: Option<&str>, new: Option<&str>) -> bool {
     let lines = |t: Option<&str>| -> BTreeSet<String> {
         t.unwrap_or("")
             .lines()

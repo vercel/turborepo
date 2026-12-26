@@ -52,20 +52,20 @@ fn env_u64(name: &str) -> Option<u64> {
 }
 
 /// The base seed (`TURBO_TRACE_DEBUG_TESTKIT_SEED`, default fixed).
-pub fn seed() -> u64 {
+pub(crate) fn seed() -> u64 {
     env_u64("TURBO_TRACE_DEBUG_TESTKIT_SEED").unwrap_or(0x7a5c_2026_1103_0001)
 }
 
 /// Random commands per declared program (`TURBO_TRACE_DEBUG_TESTKIT_ITERS`,
 /// default `default`).
-pub fn iters(default: usize) -> usize {
+pub(crate) fn iters(default: usize) -> usize {
     env_u64("TURBO_TRACE_DEBUG_TESTKIT_ITERS").map_or(default, |n| n as usize)
 }
 
 /// Time budget for one recognizer call (`TURBO_TRACE_DEBUG_TESTKIT_MAX_MS`,
 /// default 2 s: generous for debug builds and noisy CI machines; a hang or a
 /// quadratic blow-up on a huge argument still trips it).
-pub fn max_call_time() -> Duration {
+pub(crate) fn max_call_time() -> Duration {
     Duration::from_millis(env_u64("TURBO_TRACE_DEBUG_TESTKIT_MAX_MS").unwrap_or(2000))
 }
 
@@ -73,11 +73,11 @@ pub fn max_call_time() -> Duration {
 
 /// xorshift64* (deterministic, not cryptographic).
 #[derive(Clone, Debug)]
-pub struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
     /// A generator for `seed` (zero is replaced by a constant).
-    pub fn new(seed: u64) -> Rng {
+    pub(crate) fn new(seed: u64) -> Rng {
         Rng(if seed == 0 {
             0x9E37_79B9_7F4A_7C15
         } else {
@@ -85,7 +85,7 @@ impl Rng {
         })
     }
     /// Next 64 bits.
-    pub fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -94,7 +94,7 @@ impl Rng {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
     /// A value in `0..n` (0 for `n == 0`).
-    pub fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         if n == 0 {
             0
         } else {
@@ -102,17 +102,17 @@ impl Rng {
         }
     }
     /// `true` with probability `1/n`.
-    pub fn one_in(&mut self, n: usize) -> bool {
+    pub(crate) fn one_in(&mut self, n: usize) -> bool {
         self.below(n) == 0
     }
     /// A random element.
-    pub fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+    pub(crate) fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         &items[self.below(items.len())]
     }
 }
 
 /// FNV-1a, for per-recognizer seeds.
-pub fn fnv1a(s: &str) -> u64 {
+pub(crate) fn fnv1a(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
         h ^= u64::from(b);
@@ -316,11 +316,11 @@ const DECOYS: &[(&str, &str)] = &[
 ];
 
 /// Package roots of the synthetic repository, repo-relative.
-pub const PACKAGES: &[&str] = &["", "apps/web", "packages/first-party"];
+pub(crate) const PACKAGES: &[&str] = &["", "apps/web", "packages/first-party"];
 
 /// Command working directories, repo-relative (each inside one of
 /// [`PACKAGES`]).
-pub const CWDS: &[(&str, &str)] = &[
+pub(crate) const CWDS: &[(&str, &str)] = &[
     ("", ""),
     ("src", ""),
     ("prisma", ""),
@@ -330,7 +330,7 @@ pub const CWDS: &[(&str, &str)] = &[
 ];
 
 /// A throwaway repository on disk, removed on drop.
-pub struct SyntheticRepo {
+pub(crate) struct SyntheticRepo {
     /// The repository root (canonical, absolute).
     pub root: PathBuf,
     tmp: PathBuf,
@@ -341,7 +341,7 @@ pub struct SyntheticRepo {
 
 impl SyntheticRepo {
     /// Writes the repository to a fresh temporary directory.
-    pub fn new() -> SyntheticRepo {
+    pub(crate) fn new() -> SyntheticRepo {
         static N: AtomicU64 = AtomicU64::new(0);
         let tmp = std::env::temp_dir().join(format!(
             "turbotrace-tasks-testkit-{}-{}",
@@ -391,7 +391,7 @@ impl Drop for SyntheticRepo {
 // ------------------------------------------------------------------------
 
 /// Option-looking words recognizers commonly parse.
-pub const FLAGS: &[&str] = &[
+pub(crate) const FLAGS: &[&str] = &[
     "-p",
     "--project",
     "-c",
@@ -472,7 +472,7 @@ pub const FLAGS: &[&str] = &[
 ];
 
 /// Subcommand-looking words.
-pub const SUBCOMMANDS: &[&str] = &[
+pub(crate) const SUBCOMMANDS: &[&str] = &[
     "run", "build", "generate", "test", "exec", "tool", "dev", "start", "serve", "preview",
     "watch", "migrate", "push", "pull", "install", "x", "dlx", "lint", "format", "check",
     "compile", "bundle", "codegen", "vet", "fmt", "mod", "init", "db", "deploy", "clean", "all",
@@ -481,7 +481,7 @@ pub const SUBCOMMANDS: &[&str] = &[
 ];
 
 /// Relative paths (inside the repository; none climbs out).
-pub const PATHS: &[&str] = &[
+pub(crate) const PATHS: &[&str] = &[
     ".",
     "src",
     "src/index.ts",
@@ -532,7 +532,7 @@ pub const PATHS: &[&str] = &[
 ];
 
 /// Paths that leave the repository (explicitly written by the command).
-pub const OUTSIDE_PATHS: &[&str] = &[
+pub(crate) const OUTSIDE_PATHS: &[&str] = &[
     "..",
     "../x",
     "../../etc/passwd",
@@ -551,7 +551,7 @@ pub const OUTSIDE_PATHS: &[&str] = &[
 /// words, vertical tab, form feed, NBSP, U+2028/U+2029 line and paragraph
 /// separators, BOM, NUL, ANSI escapes, combining marks, bidi overrides, astral
 /// characters, shell metacharacters.
-pub const NASTY: &[&str] = &[
+pub(crate) const NASTY: &[&str] = &[
     "",
     " ",
     "\u{0B}",
@@ -612,7 +612,7 @@ pub const NASTY: &[&str] = &[
 ];
 
 /// The regression characters every recognizer must survive anywhere in a word.
-pub const REGRESSION_CHARS: &[char] = &['\u{0B}', '\u{0C}', '\u{A0}', '\u{2028}'];
+pub(crate) const REGRESSION_CHARS: &[char] = &['\u{0B}', '\u{0C}', '\u{A0}', '\u{2028}'];
 
 const CHAR_POOL: &[char] = &[
     'a',
@@ -700,7 +700,7 @@ fn confine(w: String) -> String {
 
 /// How words are generated.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum Mode {
+pub(crate) enum Mode {
     /// Every path-like word stays inside the repository: any emitted path
     /// outside the root is a bug (unless flagged with an `outside_base`
     /// uncertainty).
@@ -716,7 +716,7 @@ pub enum Mode {
 
 /// One generated command with its context.
 #[derive(Clone, Debug)]
-pub struct Case {
+pub(crate) struct Case {
     /// The command.
     pub cmd: Command,
     /// Package root (absolute).
@@ -727,7 +727,7 @@ pub struct Case {
 
 impl Case {
     /// The argv, escaped, for failure messages.
-    pub fn show(&self) -> String {
+    pub(crate) fn show(&self) -> String {
         let argv: Vec<String> = self
             .cmd
             .argv
@@ -782,7 +782,7 @@ impl Case {
 }
 
 /// Seeded command generator over a [`SyntheticRepo`].
-pub struct Gen<'a> {
+pub(crate) struct Gen<'a> {
     /// The repository.
     pub repo: &'a SyntheticRepo,
     /// The RNG.
@@ -792,7 +792,7 @@ pub struct Gen<'a> {
 
 impl<'a> Gen<'a> {
     /// A generator seeded with `seed`.
-    pub fn new(repo: &'a SyntheticRepo, seed: u64) -> Gen<'a> {
+    pub(crate) fn new(repo: &'a SyntheticRepo, seed: u64) -> Gen<'a> {
         let mut programs: Vec<&'static str> = registry()
             .recognizers()
             .iter()
@@ -825,7 +825,7 @@ impl<'a> Gen<'a> {
     }
 
     /// One argument word's text.
-    pub fn word_text(&mut self, mode: Mode) -> String {
+    pub(crate) fn word_text(&mut self, mode: Mode) -> String {
         let w = match self.rng.below(16) {
             0..=2 => (*self.rng.pick(FLAGS)).to_string(),
             3 => format!("{}={}", self.rng.pick(FLAGS), self.rng.pick(PATHS)),
@@ -880,7 +880,7 @@ impl<'a> Gen<'a> {
     }
 
     /// A random command whose program is `program`.
-    pub fn case(&mut self, program: &str, mode: Mode) -> Case {
+    pub(crate) fn case(&mut self, program: &str, mode: Mode) -> Case {
         let (cwd, pkg) = *self.rng.pick(CWDS);
         let cwd = self.repo.root.join(cwd);
         let package_root = self.repo.root.join(pkg);
@@ -987,7 +987,7 @@ impl<'a> Gen<'a> {
 
 /// Which invariant failed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Prop {
+pub(crate) enum Prop {
     /// A call panicked.
     NoPanic,
     /// A call took longer than [`max_call_time`].
@@ -1007,7 +1007,7 @@ pub enum Prop {
 
 /// One invariant violation.
 #[derive(Clone, Debug)]
-pub struct Failure {
+pub(crate) struct Failure {
     /// The invariant.
     pub prop: Prop,
     /// The recognizer under test (or `registry`).
@@ -1017,7 +1017,7 @@ pub struct Failure {
 }
 
 /// Every path of `spec` with what it is.
-pub fn spec_paths(spec: &TaskSpec) -> Vec<(&'static str, &Path)> {
+pub(crate) fn spec_paths(spec: &TaskSpec) -> Vec<(&'static str, &Path)> {
     let mut v: Vec<(&'static str, &Path)> = Vec::new();
     v.extend(spec.inputs.iter().map(|p| ("input", p.as_path())));
     v.extend(spec.configs.iter().map(|p| ("config", p.as_path())));
@@ -1033,7 +1033,7 @@ pub fn spec_paths(spec: &TaskSpec) -> Vec<(&'static str, &Path)> {
 
 /// Whether `p` is absolute with no `.` or `..` component (lexically
 /// normalized).
-pub fn is_normalized_absolute(p: &Path) -> bool {
+pub(crate) fn is_normalized_absolute(p: &Path) -> bool {
     if !p.is_absolute() {
         return false;
     }
@@ -1051,7 +1051,7 @@ pub fn is_normalized_absolute(p: &Path) -> bool {
 /// Checks the path invariants of `spec` (normalized absolute paths; inside
 /// `root` unless `confined` is false or the spec flags an `outside_base`
 /// uncertainty).
-pub fn check_paths(spec: &TaskSpec, root: &Path, confined: bool) -> Vec<(Prop, String)> {
+pub(crate) fn check_paths(spec: &TaskSpec, root: &Path, confined: bool) -> Vec<(Prop, String)> {
     let mut out = Vec::new();
     let flagged = spec
         .uncertainties
@@ -1074,7 +1074,7 @@ pub fn check_paths(spec: &TaskSpec, root: &Path, confined: bool) -> Vec<(Prop, S
 }
 
 /// Checks `Recognition::Full` against the spec's uncertainties.
-pub fn check_full(rec: Recognition, spec: &TaskSpec) -> Option<String> {
+pub(crate) fn check_full(rec: Recognition, spec: &TaskSpec) -> Option<String> {
     (rec == Recognition::Full)
         .then(|| {
             spec.uncertainties
@@ -1098,7 +1098,7 @@ fn timed<T>(f: impl FnOnce() -> T) -> (Result<T, String>, Duration) {
 
 /// Runs `cmd` through `r` directly (when it matches) and through the registry,
 /// twice each, and returns every invariant violation.
-pub fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<Failure> {
+pub(crate) fn check_case(r: &dyn Recognizer, case: &Case, repo: &SyntheticRepo) -> Vec<Failure> {
     let env = BTreeMap::new();
     let __ws_1099 =
         turborepo_trace_tasks::sources::Workspace::from_roots(&repo.root, Vec::<String>::new());
@@ -1250,7 +1250,7 @@ fn json(spec: &TaskSpec) -> String {
 }
 
 /// A program name close to `p` that is (usually) not declared by anyone.
-pub fn near_miss(p: &str, rng: &mut Rng) -> String {
+pub(crate) fn near_miss(p: &str, rng: &mut Rng) -> String {
     match rng.below(9) {
         0 => format!("{p}3.11"),
         1 => format!("{p}.{}", rng.below(20)),
@@ -1270,7 +1270,7 @@ pub fn near_miss(p: &str, rng: &mut Rng) -> String {
 /// Generates `per_program` cases in `mode` for every declared program of every
 /// registered recognizer and checks them. Returns the violations (deduplicated
 /// per recognizer and property, first input kept) and the number of cases run.
-pub fn run_registry(mode: Mode, per_program: usize) -> (Vec<Failure>, usize) {
+pub(crate) fn run_registry(mode: Mode, per_program: usize) -> (Vec<Failure>, usize) {
     let repo = SyntheticRepo::new();
     let mut fails: Vec<Failure> = Vec::new();
     let mut n = 0;
@@ -1305,7 +1305,7 @@ pub fn run_registry(mode: Mode, per_program: usize) -> (Vec<Failure>, usize) {
 }
 
 /// Panics with a readable report when `fails` is not empty.
-pub fn assert_no_failures(what: &str, fails: &[Failure], cases: usize) {
+pub(crate) fn assert_no_failures(what: &str, fails: &[Failure], cases: usize) {
     if fails.is_empty() {
         return;
     }
@@ -1330,7 +1330,7 @@ fn rel(s: String, root: &Path) -> String {
 }
 
 /// Commands of `<dir>/commands.txt` (blank lines and `#` comments skipped).
-pub fn commands_file(dir: &str) -> Vec<String> {
+pub(crate) fn commands_file(dir: &str) -> Vec<String> {
     let p = Path::new(dir).join("commands.txt");
     std::fs::read_to_string(&p)
         .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
@@ -1345,7 +1345,7 @@ pub fn commands_file(dir: &str) -> Vec<String> {
 /// `TaskSpec`s with paths relative to the fixture. Checks the invariants
 /// (absolute normalized paths, `Full` without unknown commands, deterministic)
 /// on every line and panics on a violation.
-pub fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
+pub(crate) fn fixture_text<S: AsRef<str>>(dir: &str, commands: &[S]) -> String {
     let root = Path::new(dir);
     let root = root
         .canonicalize()

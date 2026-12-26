@@ -13,7 +13,7 @@ use url::Url;
 use crate::Error;
 
 const DEFAULT_VERCEL_ISSUER: &str = "https://vercel.com";
-pub const TURBOREPO_CLIENT_ID: &str = "cl_kyUx2zVvA4MGptBohkmtYHJly2XltXzD";
+pub(crate) const TURBOREPO_CLIENT_ID: &str = "cl_kyUx2zVvA4MGptBohkmtYHJly2XltXzD";
 const DEVICE_FLOW_SCOPE: &str = "openid profile email offline_access";
 // Per-request timeout for token polling. If the server doesn't respond
 // within this window, we back off (doubling the interval).
@@ -24,7 +24,7 @@ const MAX_POLL_INTERVAL: Duration = Duration::from_secs(60);
 /// Fetched from the issuer's `.well-known/openid-configuration` endpoint.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct AuthorizationServerMetadata {
+pub(crate) struct AuthorizationServerMetadata {
     pub issuer: String,
     pub device_authorization_endpoint: String,
     pub token_endpoint: String,
@@ -35,7 +35,7 @@ pub struct AuthorizationServerMetadata {
 /// Response from the device authorization endpoint (RFC 8628 §3.2).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub struct DeviceAuthorizationResponse {
+pub(crate) struct DeviceAuthorizationResponse {
     pub device_code: String,
     /// The short code the user must confirm at the verification URI.
     /// Per RFC 8628 §3.3 the user code MUST be displayed so users can verify
@@ -184,7 +184,7 @@ fn validate_endpoint_origins(metadata: &AuthorizationServerMetadata) -> Result<(
 ///
 /// The issuer is derived from `login_url`: Vercel-hosted URLs use
 /// `https://vercel.com`, other URLs use their own scheme + host.
-pub async fn discover(
+pub(crate) async fn discover(
     client: &reqwest::Client,
     login_url: &str,
 ) -> Result<AuthorizationServerMetadata, Error> {
@@ -226,7 +226,7 @@ pub async fn discover(
 }
 
 /// Request device authorization (RFC 8628 §3.1).
-pub async fn device_authorization_request(
+pub(crate) async fn device_authorization_request(
     client: &reqwest::Client,
     metadata: &AuthorizationServerMetadata,
 ) -> Result<DeviceAuthorizationResponse, Error> {
@@ -265,7 +265,7 @@ pub async fn device_authorization_request(
 /// expires, or the user denies access. The polling interval is increased
 /// on `slow_down` errors (+5s per RFC) and doubled on connection timeouts,
 /// capped at [`MAX_POLL_INTERVAL`].
-pub async fn poll_for_token(
+pub(crate) async fn poll_for_token(
     client: &reqwest::Client,
     metadata: &AuthorizationServerMetadata,
     device_code: &str,

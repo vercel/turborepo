@@ -932,11 +932,13 @@ mod kind_serde {
     use serde::{Deserialize, Deserializer, Serializer};
     use turborepo_trace_core::UncertaintyKind;
 
-    pub fn serialize<S: Serializer>(k: &UncertaintyKind, s: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(k: &UncertaintyKind, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(k.as_str())
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<UncertaintyKind, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<UncertaintyKind, D::Error> {
         let s = String::deserialize(d)?;
         crate::spec::parse_kind(&s)
             .ok_or_else(|| serde::de::Error::custom(format!("unknown kind {s}")))

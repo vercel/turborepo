@@ -60,7 +60,7 @@ fn runner_level(r: &FloorRecord) -> bool {
 }
 
 /// `unconstrained-load`.
-pub fn loads(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+pub(crate) fn loads(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     let mut out = open_records(ctx, ctx.floor(), LOAD, is_load);
     if ctx.options.loads_declared {
         out.extend(bounded_loads(ctx));
@@ -126,7 +126,7 @@ fn at_configs(findings: Vec<Finding>) -> Vec<Finding> {
 }
 
 /// `unconstrained-read`.
-pub fn reads(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+pub(crate) fn reads(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     Ok(open_records(ctx, ctx.floor(), "unconstrained-read", |r| {
         r.class.effect == Effect::Read && !unresolved(r)
     }))
@@ -136,7 +136,7 @@ pub fn reads(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
 /// nothing and that nothing stands for. It is not a computed target (the code
 /// says what it means), so it is a rule of its own; in JavaScript such a
 /// reference is covered by the paths its resolution probed and never open.
-pub fn unresolved_references(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
+pub(crate) fn unresolved_references(ctx: &Ctx<'_, '_>) -> Result<Vec<Finding>> {
     Ok(open_records(
         ctx,
         ctx.floor(),

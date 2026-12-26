@@ -115,7 +115,7 @@ fn block(i: &Item, out: &mut dyn Write) -> io::Result<()> {
 
 /// The readable report: new findings (errors, then warnings), stale baseline
 /// entries, the baselined findings as a list by cost, and the summary line.
-pub fn text(r: &Report, out: &mut dyn Write) -> io::Result<()> {
+pub(crate) fn text(r: &Report, out: &mut dyn Write) -> io::Result<()> {
     let new = |sev: Severity| {
         r.items
             .iter()
@@ -199,7 +199,7 @@ pub fn text(r: &Report, out: &mut dyn Write) -> io::Result<()> {
 /// Findings are ordered by file, line, rule and key. A suppressed finding has
 /// `reason`. `cost` is null for a rule that does not compute it; `tests` and
 /// `floor` are null when no rule computed the floor.
-pub fn json(r: &Report, out: &mut dyn Write) -> io::Result<()> {
+pub(crate) fn json(r: &Report, out: &mut dyn Write) -> io::Result<()> {
     let new = |sev: Severity| {
         r.items
             .iter()
@@ -293,7 +293,7 @@ fn gh_command(sev: Severity) -> &'static str {
 /// ```text
 /// ::error file=src/load.js,line=3,title=turbo trace unconstrained-load::<message>. Holds 3 tests. Fix: <first fix line>
 /// ```
-pub fn github(r: &Report, out: &mut dyn Write) -> io::Result<()> {
+pub(crate) fn github(r: &Report, out: &mut dyn Write) -> io::Result<()> {
     for i in r.items.iter().filter(|i| i.status == Status::New) {
         let f = &i.finding;
         let mut props = format!("file={}", gh_property(&f.file));
