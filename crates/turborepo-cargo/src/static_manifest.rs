@@ -146,6 +146,17 @@ pub(super) struct StaticPathDependency {
     optional: bool,
 }
 
+/// The `[package].name` a `Cargo.toml` manifest declares. Virtual workspace
+/// manifests declare no package and return `None`.
+pub fn manifest_package_name(contents: &str) -> Option<String> {
+    let document: toml_edit::DocumentMut = contents.parse().ok()?;
+    document
+        .get("package")?
+        .get("name")?
+        .as_str()
+        .map(str::to_owned)
+}
+
 pub(super) fn static_manifest_document(
     manifest_path: &AbsoluteSystemPath,
 ) -> Result<toml_edit::DocumentMut, Error> {

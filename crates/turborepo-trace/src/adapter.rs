@@ -479,6 +479,30 @@ mod tests {
         out
     }
 
+    #[test]
+    fn default_packages_keep_native_package_boundaries() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        write(r, "svc/go.mod", "module example.com/svc\n\ngo 1.22\n");
+        write(r, "svc/main.go", "package main\n");
+        let packages = crate::Packages::default();
+        let members = super::members(&packages);
+        let files = vec!["svc/go.mod".to_owned(), "svc/main.go".to_owned()];
+        let workspace = turborepo_trace_store::workspace::Workspace::discover_with(
+            r,
+            &files,
+            &turborepo_trace_store::smallfiles::SmallFiles::in_memory(),
+            &*members.0,
+        );
+        let svc = workspace
+            .packages
+            .iter()
+            .position(|package| package.root == "svc")
+            .expect("Go module package");
+        assert_eq!(workspace.packages[svc].name, "go:example.com/svc");
+        assert_eq!(workspace.owner("svc/main.go"), svc);
+    }
+
     /// The JavaScript workspace members of turbo's package graph are the
     /// packages the crate's own discovery finds, on every repository of the
     /// fixtures.

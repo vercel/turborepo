@@ -1,4 +1,5 @@
-//! The implementation of [`RepoModel`] over Turborepo's loaders.
+//! The implementation of [`RepoModel`] over Turborepo's loaders and ecosystem
+//! package declarations.
 
 use std::{
     cell::RefCell,
@@ -14,8 +15,9 @@ use turbopath::{
 use turborepo_microfrontends_config::{CONFIG_NAMES, MICROFRONTENDS_PACKAGE, load_config};
 use turborepo_repository::package_graph::{PackageGraph, PackageGraphNodeKind, PackageName};
 use turborepo_trace_core::repo::{
-    MicrofrontendsApplication, MicrofrontendsConfig, MicrofrontendsGroup, Model, PackageQuery,
-    RepoModel, TurboConfig, TurboFutureFlags, TurboGlobals, TurboRoot, TurboRootEntry, TurboTask,
+    EcosystemPackage, MicrofrontendsApplication, MicrofrontendsConfig, MicrofrontendsGroup, Model,
+    PackageQuery, RepoModel, TurboConfig, TurboFutureFlags, TurboGlobals, TurboRoot,
+    TurboRootEntry, TurboTask,
 };
 use turborepo_turbo_json::{
     AmbiguousExtends, ChainLoader, ConfigResolver, FutureFlags, HasConfigBeyondExtends,
@@ -640,6 +642,24 @@ fn raw_dependencies(
 }
 
 impl RepoModel for DiskModel {
+    fn is_package_manifest(&self, file_name: &str) -> bool {
+        turborepo_ecosystems::is_package_manifest(file_name)
+    }
+
+    fn ecosystem_package(
+        &self,
+        manifest: &str,
+        contents: &str,
+        dir: &str,
+    ) -> Option<EcosystemPackage> {
+        turborepo_ecosystems::package_for_manifest(manifest, contents, dir).map(|package| {
+            EcosystemPackage {
+                name: package.name,
+                precedence: package.precedence,
+            }
+        })
+    }
+
     fn turbo_package(&self, root: &Path, query: &PackageQuery<'_>) -> TurboConfig {
         let key = PackageKey {
             root: root.to_path_buf(),

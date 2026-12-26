@@ -9,14 +9,19 @@
 //! bootstrap contracts the adapters implement.
 
 pub mod inference;
+mod packages;
 mod registry;
 pub mod repository_loader;
 
+pub use packages::{is_package_manifest, package_for_manifest};
 pub use registry::{
     ecosystem_descriptors, registry, registry_from_flags, registry_from_root_manifests,
 };
-pub use turborepo_repository::bootstrap::{
-    BootstrapError, BootstrapWorkspace, ContributorOptions, ContributorPlan, EcosystemDeclaration,
-    EcosystemDescriptor, Registry, RepositoryBootstrap, RootObservation, RootObservationError,
-    ToolchainBootstrap,
+pub use turborepo_repository::{
+    bootstrap::{
+        BootstrapError, BootstrapWorkspace, ContributorOptions, ContributorPlan,
+        EcosystemDeclaration, EcosystemDescriptor, Registry, RepositoryBootstrap, RootObservation,
+        RootObservationError, ToolchainBootstrap,
+    },
+    toolchain::{PackageBoundary, PackageManifest},
 };

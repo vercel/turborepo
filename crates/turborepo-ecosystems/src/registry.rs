@@ -35,7 +35,8 @@ pub fn ecosystem_descriptors() -> &'static [EcosystemDescriptor] {
                     member_noun: "Rust crates",
                 }),
                 Arc::new(RustBootstrap),
-            ),
+            )
+            .with_package_manifests(crate::packages::RUST_MANIFESTS),
             EcosystemDescriptor::new(
                 ToolchainId::PYTHON,
                 Some(EcosystemDeclaration {
@@ -46,7 +47,8 @@ pub fn ecosystem_descriptors() -> &'static [EcosystemDescriptor] {
                     member_noun: "uv workspace members",
                 }),
                 Arc::new(PythonBootstrap),
-            ),
+            )
+            .with_package_manifests(crate::packages::PYTHON_MANIFESTS),
             EcosystemDescriptor::new(
                 ToolchainId::GO,
                 Some(EcosystemDeclaration {
@@ -57,7 +59,8 @@ pub fn ecosystem_descriptors() -> &'static [EcosystemDescriptor] {
                     member_noun: "Go modules",
                 }),
                 Arc::new(GoBootstrap),
-            ),
+            )
+            .with_package_manifests(crate::packages::GO_MANIFESTS),
         ]
     })
 }

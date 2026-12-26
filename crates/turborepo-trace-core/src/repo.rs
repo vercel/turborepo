@@ -1,7 +1,8 @@
-//! The repository configuration model the host supplies to the trace engine.
+//! The repository model the host supplies to the trace engine: configuration
+//! and the package boundaries its ecosystems declare.
 //!
 //! The trace crates do not depend on Turborepo's crates: `turborepo-trace`
-//! implements [`RepoModel`] over the `turbo.json` and microfrontends loaders.
+//! implements [`RepoModel`] over Turborepo's loaders and ecosystem descriptors.
 //! Everything here is a value the engine owns, so no Turborepo type crosses
 //! the port.
 
@@ -149,8 +150,34 @@ pub struct PackageQuery<'a> {
     pub native_name: Option<&'a str>,
 }
 
+/// One package an ecosystem manifest defines for a file-oriented model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EcosystemPackage {
+    /// The package identity, namespaced by ecosystem (for example
+    /// `go:example.com/api` or `crates:serde`).
+    pub name: String,
+    /// Precedence among manifests in the same directory; lower wins.
+    pub precedence: u8,
+}
+
 /// The host's repository configuration model.
 pub trait RepoModel: Send + Sync + fmt::Debug {
+    /// Whether `file_name` can define a package boundary in any ecosystem.
+    fn is_package_manifest(&self, _file_name: &str) -> bool {
+        false
+    }
+
+    /// The package `manifest` defines at repository-relative `dir`, when its
+    /// ecosystem recognizes it.
+    fn ecosystem_package(
+        &self,
+        _manifest: &str,
+        _contents: &str,
+        _dir: &str,
+    ) -> Option<EcosystemPackage> {
+        None
+    }
+
     /// The resolved task definitions of `package` and the files read.
     fn turbo_package(&self, root: &Path, package: &PackageQuery<'_>) -> TurboConfig;
 
