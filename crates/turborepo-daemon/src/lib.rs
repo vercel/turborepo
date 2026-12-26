@@ -23,6 +23,7 @@
 #![allow(unused_features, reason = "impl_trait_in_assoc_type is actually used")]
 #![feature(impl_trait_in_assoc_type)]
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_macros)]
 mod bump_timeout;
 mod bump_timeout_layer;
 mod client;

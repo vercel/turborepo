@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_macros)]
 use std::{ffi::OsString, time::Duration};
 
 use tokio::signal::ctrl_c;

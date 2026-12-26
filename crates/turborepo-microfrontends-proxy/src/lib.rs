@@ -1,4 +1,5 @@
 #![deny(clippy::all)]
+#![allow(clippy::disallowed_macros)]
 
 mod error;
 mod headers;

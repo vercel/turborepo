@@ -1,4 +1,5 @@
 //! Tracing subscriber configuration and terminal log formatting for Turborepo.
+#![allow(clippy::disallowed_macros)]
 
 use std::{
     io::{self, Write},

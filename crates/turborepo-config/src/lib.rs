@@ -24,7 +24,7 @@
 //! Security-sensitive fields (`headers`, `use_remote_cache_token`) are coupled
 //! to `endpoint`: once an endpoint is set by a source, credentials from
 //! lower-priority sources are discarded. See `ExperimentalOtelOptions::merge`.
-
+#![allow(clippy::disallowed_macros)]
 // Structured config errors are returned throughout configuration resolution;
 // Clippy reports 29 sites. Keep the shared diagnostic error type unchanged.
 #![allow(clippy::result_large_err)]

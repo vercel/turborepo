@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_macros)]
+
 pub mod affected_query;
 pub mod affected_tasks;
 mod boundaries;

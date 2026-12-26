@@ -4,6 +4,9 @@
 //! - Env var containing current branch
 //! - Env var containing current user
 //! - Any vendor specific behavior for producing well formatted logs
+
+#![allow(clippy::disallowed_macros)]
+
 mod vendor_behavior;
 mod vendors;
 

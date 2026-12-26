@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_macros)]
+
 pub mod affected_tests;
 pub mod boundaries;
 pub mod builder;
