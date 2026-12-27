@@ -659,31 +659,59 @@ impl<L: Lockfile + ?Sized> ClosureContext<'_, L> {
         ignore_missing_packages: bool,
         is_workspace_root_deps: bool,
     ) -> Result<(), Error> {
+        // Explicit work stack: a deep dependency chain must not consume the
+        // native stack. Push in reverse order so traversal matches the
+        // recursive depth-first walk exactly.
+        enum Step {
+            Resolve(Arc<BTreeMap<String, String>>),
+            Visit(u32, Arc<Package>),
+        }
+
+        let mut stack = Vec::new();
         let newly_resolved = self.resolve_deps(
             unresolved_deps,
             ignore_missing_packages,
             is_workspace_root_deps,
         )?;
+        stack.extend(
+            newly_resolved
+                .into_iter()
+                .rev()
+                .map(|(id, pkg)| Step::Visit(id, pkg)),
+        );
 
-        for (id, pkg) in newly_resolved {
-            if !visited.insert(id) {
-                continue;
-            }
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Resolve(deps) => {
+                    let newly_resolved = self.resolve_deps(&deps, false, false)?;
+                    stack.extend(
+                        newly_resolved
+                            .into_iter()
+                            .rev()
+                            .map(|(id, pkg)| Step::Visit(id, pkg)),
+                    );
+                }
+                Step::Visit(id, pkg) => {
+                    if !visited.insert(id) {
+                        continue;
+                    }
 
-            let all_deps = if let Some(cached) = self.deps_cache.get(&id) {
-                cached.clone()
-            } else {
-                let deps = self
-                    .lockfile
-                    .all_dependencies(&pkg.key)?
-                    .map(|cow| Arc::new(cow.into_owned()));
-                self.deps_cache.insert(id, deps.clone());
-                deps
-            };
+                    let all_deps = if let Some(cached) = self.deps_cache.get(&id) {
+                        cached.clone()
+                    } else {
+                        let deps = self
+                            .lockfile
+                            .all_dependencies(&pkg.key)?
+                            .map(|cow| Arc::new(cow.into_owned()));
+                        self.deps_cache.insert(id, deps.clone());
+                        deps
+                    };
 
-            resolved_deps.insert((*pkg).clone());
-            if let Some(deps) = all_deps {
-                self.walk(&deps, resolved_deps, visited, false, false)?;
+                    resolved_deps.insert((*pkg).clone());
+                    if let Some(deps) = all_deps {
+                        stack.push(Step::Resolve(deps));
+                    }
+                }
             }
         }
 
