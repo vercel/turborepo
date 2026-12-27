@@ -1063,6 +1063,17 @@ mod tests {
             );
         }
 
+        let detector = GlobalDepsPackageChangeMapper::new(&graph, ["patches/**"].into_iter())?;
+        let global_mapper = ChangeMapper::new(&graph, Vec::new(), detector);
+        let changes =
+            global_mapper.changed_packages([patch.clone()].into(), LockfileContents::Unchanged)?;
+        assert_eq!(
+            changes,
+            PackageChanges::All(AllPackageChangeReason::GlobalDepsChanged {
+                file: patch.clone()
+            })
+        );
+
         let unreferenced = AnchoredSystemPathBuf::try_from("patches/unused.patch")?;
         let PackageChanges::Some(packages) =
             mapper.changed_packages([unreferenced].into(), LockfileContents::Unchanged)?

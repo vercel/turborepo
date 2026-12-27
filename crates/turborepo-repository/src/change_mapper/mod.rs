@@ -377,9 +377,9 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
         for file in files {
             let mapping = self.package_detector.detect_package(file);
             let mapping = match (mapping, self.external_file_inputs.get(file)) {
-                (PackageMapping::All(_), Some(external)) => {
-                    PackageMapping::Packages(external_packages(file, external, Vec::new()))
-                }
+                // A global file (for example a patch listed in
+                // globalDependencies) still invalidates every package.
+                (PackageMapping::All(reason), _) => PackageMapping::All(reason),
                 (PackageMapping::Packages(packages), Some(external)) => {
                     PackageMapping::Packages(external_packages(file, external, packages))
                 }
