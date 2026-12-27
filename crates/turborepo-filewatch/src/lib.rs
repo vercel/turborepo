@@ -24,7 +24,7 @@ use notify::Event;
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::debug;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathRelation};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 
 mod backend;
 pub mod cookies;
@@ -527,11 +527,7 @@ impl FileSystemWatcher {
     ) -> Result<Self, WatchError> {
         tracing::debug!("initing file-system watcher");
 
-        if root.relation_to_path(&cookie_dir) != PathRelation::Parent {
-            return Err(WatchError::Setup(format!(
-                "Invalid cookie directory: {root} does not contain {cookie_dir}"
-            )));
-        }
+        backend::validate_cookie_dir(root, &cookie_dir)?;
 
         let (exit_ch, exit_signal) = tokio::sync::oneshot::channel();
         let (ready_tx, ready_rx) = watch::channel(SourceState::Starting);
@@ -1057,7 +1053,7 @@ mod test {
         let repository_ignore: Arc<dyn super::WatchIgnore> =
             TestIgnore::new(repo_root.as_std_path());
         let registry = Arc::new(super::SubscriptionRegistry::new(None));
-        crate::backend::prepare_cookie_dir(&cookie_dir)
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
             .await
             .unwrap();
         let _started = crate::backend::active::start_attempt(
@@ -2015,6 +2011,81 @@ mod test {
         assert!(matches!(err, super::WatchError::Setup(_)), "{err}");
     }
 
+    #[tokio::test]
+    async fn cookie_dir_symlink_is_rejected_without_touching_external_directory() {
+        for cookies_is_symlink in [false, true] {
+            let (outer, _tmp) = temp_dir();
+            let outer = outer.to_realpath().unwrap();
+            let repo_root = outer.join_component("repo");
+            let external = outer.join_component("external");
+            repo_root.create_dir_all().unwrap();
+            external.create_dir_all().unwrap();
+            let external_cookies = external.join_component("cookies");
+            external_cookies.create_dir_all().unwrap();
+            let sentinel = external_cookies.join_component("keep.txt");
+            sentinel.create_with_contents("keep").unwrap();
+
+            if cookies_is_symlink {
+                repo_root.join_component(".turbo").create_dir_all().unwrap();
+                repo_root
+                    .join_components(&[".turbo", "cookies"])
+                    .symlink_to_dir(external_cookies.as_str())
+                    .unwrap();
+            } else {
+                repo_root
+                    .join_component(".turbo")
+                    .symlink_to_dir(external.as_str())
+                    .unwrap();
+            }
+
+            let err = match FileSystemWatcher::new_with_default_cookie_dir(
+                &repo_root,
+                TestIgnore::new(repo_root.as_std_path()),
+            ) {
+                Ok(watcher) => {
+                    let _ = watcher.source().ready().await;
+                    panic!(
+                        "expected symlink rejection (sentinel exists: {})",
+                        sentinel.exists()
+                    )
+                }
+                Err(err) => err,
+            };
+            assert!(matches!(err, super::WatchError::Setup(_)), "{err}");
+            assert!(sentinel.exists(), "external file was removed");
+            assert!(external_cookies.exists(), "external directory was removed");
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_cookie_dir_preserves_unrelated_files_and_clears_cookies() {
+        let (outer, _tmp) = temp_dir();
+        let outer = outer.to_realpath().unwrap();
+        let repo_root = outer.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        cookie_dir.create_dir_all().unwrap();
+        let stale_cookie = cookie_dir.join_component("1.cookie");
+        let stale_readiness = cookie_dir.join_component(".turbo-cookie");
+        let unrelated = cookie_dir.join_component("keep.txt");
+        let nested = cookie_dir.join_component("nested");
+        let nested_file = nested.join_component("keep.txt");
+        stale_cookie.create_with_contents("stale").unwrap();
+        stale_readiness.create_with_contents("stale").unwrap();
+        unrelated.create_with_contents("keep").unwrap();
+        nested.create_dir_all().unwrap();
+        nested_file.create_with_contents("keep").unwrap();
+
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
+            .await
+            .unwrap();
+
+        assert!(!stale_cookie.exists());
+        assert!(!stale_readiness.exists());
+        assert!(unrelated.exists());
+        assert!(nested_file.exists());
+    }
+
     #[test]
     fn control_watch_policy_handles_in_root_and_filter() {
         let temp = tempfile::tempdir().unwrap();
@@ -2121,7 +2192,7 @@ mod test {
         let repo_root = outer.join_component("repo");
         repo_root.create_dir_all().unwrap();
         let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
-        crate::backend::prepare_cookie_dir(&cookie_dir)
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
             .await
             .unwrap();
         let cookie_path = cookie_dir.join_component(".turbo-cookie");
@@ -2153,7 +2224,7 @@ mod test {
         };
         assert!(strict_err.to_string().contains("initial scan failed"));
 
-        crate::backend::prepare_cookie_dir(&cookie_dir)
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
             .await
             .unwrap();
         let recorded = Arc::new(Mutex::new(Vec::new()));
