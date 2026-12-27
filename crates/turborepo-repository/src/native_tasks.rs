@@ -310,6 +310,14 @@ impl NativeTask {
         }
     }
 
+    /// Mark this named variant as expanding from `parent` so a direct run
+    /// resolves the parent's defaults.
+    pub fn set_expansion_parent(&mut self, parent: impl Into<String>) {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.expansion_parent = Some(parent.into());
+        }
+    }
+
     /// Register both directions so a direct invocation can resolve its
     /// parent's settings without scanning every task in the scope.
     pub fn set_expansion(&mut self, children: &mut [Self]) {

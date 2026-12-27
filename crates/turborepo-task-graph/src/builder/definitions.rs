@@ -339,12 +339,27 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 processed_task_definition = defaults;
             }
         }
+        // An expanded command is an alternative to executing the original,
+        // not extra work. Keep that command if its configuration or arguments
+        // would be lost by moving execution to independently resolved tasks.
+        let task_args = TaskArgs::new(&self.pass_through_args, &self.requested_tasks);
+        let pass_through = task_args.args_for_task(task_id.as_inner());
+        let can_expand = !self.tasks_only
+            && !keep_command
+            && pass_through.is_none()
+            && matches!(&native_execution, NativeTaskExecution::Command(command) if command.expansion().is_some())
+            && can_distribute(&processed_task_definition);
         // A batch combines several named target tasks into one Cargo
         // invocation. If any member has its own configuration (dependencies,
         // environment, opt-out), run the named members separately so those
-        // settings are not lost inside the batch.
+        // settings are not lost inside the batch. Direct --only or
+        // pass-through invocations keep the batch command because dependencies
+        // are filtered out or arguments cannot be distributed.
         let mut batch_members = None;
-        if let NativeTaskExecution::Command(command) = &native_execution
+        if !self.tasks_only
+            && !keep_command
+            && pass_through.is_none()
+            && let NativeTaskExecution::Command(command) = &native_execution
             && !command.batch_members().is_empty()
         {
             for member in command.batch_members() {
@@ -368,16 +383,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 }
             }
         }
-        // An expanded command is an alternative to executing the original,
-        // not extra work. Keep that command if its configuration or arguments
-        // would be lost by moving execution to independently resolved tasks.
-        let task_args = TaskArgs::new(&self.pass_through_args, &self.requested_tasks);
-        let pass_through = task_args.args_for_task(task_id.as_inner());
-        let can_expand = !self.tasks_only
-            && !keep_command
-            && pass_through.is_none()
-            && matches!(&native_execution, NativeTaskExecution::Command(command) if command.expansion().is_some())
-            && can_distribute(&processed_task_definition);
         let had_explicit_cache = processed_task_definition.cache.is_some();
         if let Some(context) = package_context.as_ref() {
             let defaults = native_contract
