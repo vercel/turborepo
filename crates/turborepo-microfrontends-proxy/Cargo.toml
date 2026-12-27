@@ -32,7 +32,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros"] }
 tokio-tungstenite = "0.26.2"
 tracing = { workspace = true }
-turborepo-microfrontends = { path = "../turborepo-microfrontends" }
+turborepo-microfrontends = { workspace = true }
 url = "2.2.2"
 
 [dev-dependencies]

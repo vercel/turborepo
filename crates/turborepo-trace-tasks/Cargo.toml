@@ -43,7 +43,7 @@ turborepo-repository = { workspace = true }
 turborepo-testkit = { workspace = true }
 turborepo-trace = { workspace = true }
 turborepo-trace-frameworks = { workspace = true, features = ["go", "rust"] }
-turborepo-trace-tasks = { path = ".", features = ["python"] }
+turborepo-trace-tasks = { workspace = true, features = ["python"] }
 turborepo-trace-testkit = { workspace = true }
 
 [lints]

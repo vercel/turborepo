@@ -26,7 +26,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["net", "rt", "time"] }
 turborepo-http = { workspace = true }
-turborepo-repository = { path = "../turborepo-repository" }
+turborepo-repository = { workspace = true }
 turborepo-stdio = { workspace = true }
 update-informer = { git = "https://github.com/nicholaslyang/update-informer.git", default-features = false }
 

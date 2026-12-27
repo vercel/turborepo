@@ -3448,3 +3448,70 @@ async fn test_discover_package_scopes_reports_roots_and_aggregate() {
         toolchain::DiscoveredScopeKind::Aggregate
     ));
 }
+
+#[test]
+fn workspace_members_inherit_internal_dependencies_from_workspace() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root: toml::Value =
+        toml::from_str(&std::fs::read_to_string(repo_root.join(CARGO_TOML)).unwrap()).unwrap();
+    let workspace_dependencies = root["workspace"]["dependencies"].as_table().unwrap();
+
+    let mut member_manifests = Vec::new();
+    let mut member_names = HashSet::new();
+    for entry in std::fs::read_dir(repo_root.join("crates")).unwrap() {
+        let manifest_path = entry.unwrap().path().join(CARGO_TOML);
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let manifest: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let Some(package) = manifest.get("package") else {
+            continue;
+        };
+        member_names.insert(package["name"].as_str().unwrap().to_string());
+        member_manifests.push((manifest_path, manifest));
+    }
+
+    for (manifest_path, manifest) in member_manifests {
+        let mut tables = Vec::new();
+        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
+                tables.push((section.to_string(), table));
+            }
+        }
+        if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+            for (target, value) in targets {
+                for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                    if let Some(table) = value.get(section).and_then(toml::Value::as_table) {
+                        tables.push((format!("target.{target}.{section}"), table));
+                    }
+                }
+            }
+        }
+
+        for (section, table) in tables {
+            for (name, spec) in table {
+                if !member_names.contains(name) {
+                    continue;
+                }
+                let spec = spec.as_table().unwrap();
+                assert_eq!(
+                    spec.get("workspace").and_then(toml::Value::as_bool),
+                    Some(true),
+                    "{manifest_path:?} [{section}] {name} must inherit from workspace.dependencies"
+                );
+                assert!(
+                    !spec.contains_key("path") && !spec.contains_key("version"),
+                    "{manifest_path:?} [{section}] {name} must not declare its own path or version"
+                );
+                assert!(
+                    workspace_dependencies
+                        .get(name)
+                        .and_then(|value| value.get("path"))
+                        .is_some(),
+                    "workspace.dependencies must declare a path for {name}"
+                );
+            }
+        }
+    }
+}

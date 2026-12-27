@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 biome_deserialize = { workspace = true }
 biome_deserialize_macros = { workspace = true }
-globwalk = { version = "0.1.0", path = "../globwalk" }
+globwalk = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
