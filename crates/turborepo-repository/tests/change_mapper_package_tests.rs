@@ -970,4 +970,113 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn bun_patch_file_maps_to_consuming_packages() -> Result<(), anyhow::Error> {
+        let repo_root = tempdir()?;
+        let root = AbsoluteSystemPath::from_std_path(repo_root.path())?;
+        let write = |relative: &str, contents: &str| -> Result<(), anyhow::Error> {
+            let components: Vec<&str> = relative.split('/').collect();
+            let path = root.join_components(&components);
+            path.ensure_dir()?;
+            path.create_with_contents(contents)?;
+            Ok(())
+        };
+        write("patches/dep.patch", "patch")?;
+        write(
+            "package.json",
+            r#"{"name":"root","private":true,"packageManager":"bun@1.4.2","workspaces":["packages/*"],"patchedDependencies":{"dep@1.0.0":"patches/dep.patch"}}"#,
+        )?;
+        write(
+            "bun.lock",
+            r#"{
+              "lockfileVersion": 1,
+              "workspaces": {
+                "": {"name":"root"},
+                "packages/a": {"name":"a","dependencies":{"dep":"1.0.0"}},
+                "packages/b": {"name":"b"}
+              },
+              "packages": {
+                "a": ["a@workspace:packages/a"],
+                "b": ["b@workspace:packages/b"],
+                "dep": ["dep@1.0.0", "", {}, "sha512-dep"]
+              },
+              "patchedDependencies": {"dep@1.0.0":"patches/dep.patch"}
+            }"#,
+        )?;
+        write(
+            "packages/a/package.json",
+            r#"{"name":"a","dependencies":{"dep":"1.0.0"}}"#,
+        )?;
+        write("packages/b/package.json", r#"{"name":"b"}"#)?;
+
+        let manifests = [
+            root.join_components(&["packages", "a", "package.json"]),
+            root.join_components(&["packages", "b", "package.json"]),
+        ];
+        let graph = turborepo_javascript::graph_builder(
+            root,
+            PackageJson::load(&root.join_component("package.json"))?,
+        )
+        .with_package_manager(JsPackageManager::bun())
+        .with_package_discovery(StaticPackageDiscovery::from_workspace_paths(
+            JsPackageManager::bun(),
+            manifests,
+        )?)
+        .build()
+        .await?;
+
+        let patch = AnchoredSystemPathBuf::try_from("patches/dep.patch")?;
+        assert_eq!(
+            graph
+                .external_file_input_packages()
+                .get(&patch)
+                .map(|packages| {
+                    packages
+                        .iter()
+                        .map(|package| package.name.to_string())
+                        .collect::<Vec<_>>()
+                }),
+            Some(vec!["a".to_string()])
+        );
+
+        let detector = GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>())?;
+        let mapper = ChangeMapper::new(&graph, Vec::new(), detector);
+        let PackageChanges::Some(packages) =
+            mapper.changed_packages([patch.clone()].into(), LockfileContents::Unchanged)?
+        else {
+            panic!("expected the consuming package to change");
+        };
+        assert_eq!(
+            packages
+                .keys()
+                .map(|package| package.name.to_string())
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from(["//".to_string(), "a".to_string()])
+        );
+        for package in packages.values() {
+            assert_eq!(
+                package,
+                &PackageInclusionReason::FileChanged {
+                    file: patch.clone()
+                }
+            );
+        }
+
+        let unreferenced = AnchoredSystemPathBuf::try_from("patches/unused.patch")?;
+        let PackageChanges::Some(packages) =
+            mapper.changed_packages([unreferenced].into(), LockfileContents::Unchanged)?
+        else {
+            panic!("expected an unreferenced root file to map to the root package");
+        };
+        assert_eq!(
+            packages
+                .keys()
+                .map(|package| package.name.to_string())
+                .collect::<Vec<_>>(),
+            vec!["//"]
+        );
+
+        Ok(())
+    }
 }

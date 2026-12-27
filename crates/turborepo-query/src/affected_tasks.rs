@@ -262,6 +262,34 @@ pub(crate) fn calculate_affected_tasks_with_packages(
         .map(|(task_id, file_path)| (task_id, TaskChangeReason::FileChanged { file_path }))
         .collect();
 
+    let external_file_owners = run
+        .workspace()
+        .pkg_dep_graph()
+        .external_file_input_packages();
+    if !external_file_owners.is_empty() {
+        let mut changed_packages: HashMap<&str, String> = HashMap::new();
+        for file in &changed_files.files {
+            if let Some(packages) = external_file_owners.get(file) {
+                for package in packages {
+                    changed_packages
+                        .entry(package.name.as_str())
+                        .or_insert_with(|| file.to_string());
+                }
+            }
+        }
+        if !changed_packages.is_empty() {
+            for task_id in run.task_ids() {
+                if let Some(file_path) = changed_packages.get(task_id.package.as_str()) {
+                    affected
+                        .entry(task_id)
+                        .or_insert_with(|| TaskChangeReason::FileChanged {
+                            file_path: file_path.clone(),
+                        });
+                }
+            }
+        }
+    }
+
     // Discarding the global-input reason also discarded the root dependency
     // projection the mapper never reached, so a package that inherits the root's
     // dependencies is selected here instead of dropping a task whose hash

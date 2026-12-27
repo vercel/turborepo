@@ -195,6 +195,12 @@ pub fn affected_task_ids_with_managed_setup(
             }
         };
 
+    let external_file_packages =
+        external_file_changed_packages(&changed_files.files, pkg_dep_graph);
+    if !external_file_packages.is_empty() {
+        affected.extend(engine.task_ids_for_packages(&external_file_packages));
+    }
+
     if resolution_file_changed(&changed_files.files, pkg_dep_graph) {
         match lockfile_changed_packages(pkg_dep_graph, lockfile_contents()) {
             Some(packages) => affected.extend(engine.task_ids_for_packages(&packages)),
@@ -244,6 +250,20 @@ fn resolution_file_changed(
         .resolution_files()
         .iter()
         .any(|file| changed_files.contains(file.path()))
+}
+
+/// Packages whose external resolution fingerprints include one of the changed
+/// files, such as a Bun patch consumed by the workspace's dependencies.
+fn external_file_changed_packages(
+    changed_files: &HashSet<AnchoredSystemPathBuf>,
+    pkg_dep_graph: &PackageGraph,
+) -> HashSet<PackageName> {
+    let owners = pkg_dep_graph.external_file_input_packages();
+    changed_files
+        .iter()
+        .filter_map(|file| owners.get(file))
+        .flat_map(|packages| packages.iter().map(|package| package.name.clone()))
+        .collect()
 }
 
 /// Returns `None` when every package must be treated as changed.
