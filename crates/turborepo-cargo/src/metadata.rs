@@ -136,6 +136,7 @@ impl TestFilters {
 pub struct DiscoveredWorkspace {
     pub(super) member_ids: HashMap<String, String>,
     pub(super) test_filters: TestFilters,
+    pub(super) test_sources: crate::test_inputs::Sources,
     pub(super) test_targets: Vec<TestTarget>,
     /// Whether internal crate relationships were read from Cargo's resolved
     /// package graph rather than from declared manifest paths.
@@ -181,6 +182,7 @@ pub(super) fn discover_crates_with_env(
         return Ok(DiscoveredWorkspace {
             member_ids: HashMap::new(),
             test_filters: TestFilters::default(),
+            test_sources: Default::default(),
             test_targets: Vec::new(),
             internal_relationships_resolved: false,
             name: None,
@@ -231,6 +233,7 @@ pub(super) fn workspace_from_metadata(
         .map(|p| (p.id.clone(), p.name.clone()))
         .collect();
     let test_filters = TestFilters::from_metadata(metadata)?;
+    let test_sources = crate::test_inputs::Sources::from_packages(repo_root, &packages);
     let test_targets = test_targets(
         packages
             .iter()
@@ -259,6 +262,7 @@ pub(super) fn workspace_from_metadata(
     Ok(DiscoveredWorkspace {
         member_ids,
         test_filters,
+        test_sources,
         test_targets,
         internal_relationships_resolved,
         name,
@@ -707,6 +711,7 @@ pub(super) struct MetadataDependency {
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct MetadataTarget {
+    pub(super) src_path: Option<String>,
     pub(super) name: String,
     pub(super) kind: Vec<String>,
     test: Option<bool>,

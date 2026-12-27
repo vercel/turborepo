@@ -8,6 +8,7 @@ use turborepo_repository::{
     task_contracts::{
         DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
         TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+        VariantInputExclusions,
     },
     toolchain::{self, ToolchainId},
 };
@@ -568,6 +569,7 @@ pub struct CargoTaskContract {
     /// opaque: join them to the unit graph, never parse them as URLs.
     pub(crate) members: Option<Arc<HashMap<String, String>>>,
     pub(crate) excluded_tests: Vec<String>,
+    pub(super) test_sources: crate::test_inputs::Sources,
     repo_root: AbsoluteSystemPathBuf,
     package: CargoPackageDetails,
     workspace: Option<CargoWorkspaceDetails>,
@@ -582,6 +584,7 @@ impl CargoTaskContract {
         Self {
             members: None,
             excluded_tests: Vec::new(),
+            test_sources: Default::default(),
             repo_root,
             package,
             workspace,
@@ -629,6 +632,14 @@ impl TaskContract for CargoTaskContract {
         } else {
             DependencySourceInputs::Include
         }
+    }
+
+    fn variant_input_exclusions(
+        &self,
+        package: &turborepo_repository::package_graph::PackageTaskContext<'_>,
+    ) -> VariantInputExclusions {
+        self.test_sources
+            .exclusions(self.repo_root.as_std_path(), package.native_tasks())
     }
 
     fn derived_task_io(

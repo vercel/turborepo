@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use turborepo_repository::{
     native_tasks::{NativeTaskContract, NativeTaskExecution},
     package_graph::{PackageGraph, PackageName, PackageNode},
+    task_contracts::VariantInputExclusions,
     toolchain::ToolchainId,
 };
 use turborepo_spanned::Spanned;
@@ -200,6 +201,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
         def_memo: &mut HashMap<TaskDefMemoKey, TaskDefinition>,
+        variant_inputs: &mut HashMap<PackageName, VariantInputExclusions>,
     ) -> Result<TaskDefinition, BuilderError> {
         let package_name = PackageName::from(task_id.package());
         let turbo_json_chain = chains.chain(&package_name)?;
@@ -373,6 +375,17 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                         && dependency.task() == child
                         && dependency.package().is_none_or(|pkg| pkg == package))
                 });
+            }
+            // Direct aliases inherit the batch's inputs and environment,
+            // but only expansion children should be selected by its tags.
+            let direct_child = package_context
+                .as_ref()
+                .and_then(|context| context.native_tasks().get(parent))
+                .and_then(|task| task.command())
+                .and_then(|command| command.expansion())
+                .is_some_and(|children| children.iter().any(|name| name == task_id.task()));
+            if !direct_child {
+                defaults.tags = None;
             }
             defaults.merge(processed_task_definition);
             processed_task_definition = defaults;
@@ -569,6 +582,21 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 wants_automatic_inputs,
                 &context,
             ) {
+                // A replacement command can read more than the inferred variant.
+                if wants_automatic_inputs
+                    && pass_through.is_none()
+                    && task_def.command.is_none()
+                    && matches!(&native_execution, NativeTaskExecution::Command(command) if command.expansion_parent.is_some())
+                {
+                    let exclusions = variant_inputs.entry(package).or_insert_with(|| {
+                        package_context
+                            .task_contract()
+                            .variant_input_exclusions(package_context)
+                    });
+                    if let Some(globs) = exclusions.get(task_id.task()) {
+                        derived.input_globs.extend_from_slice(globs);
+                    }
+                }
                 validate_forbidden_outputs(task_id.as_inner(), &task_def, &derived)?;
                 if task_io_env_exclusion_conflict(
                     &task_def.env,

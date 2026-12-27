@@ -121,6 +121,8 @@ Configure an inferred target like any other task. This example disables caching 
 - With multiple integration test names, `test:integration` runs them together. You can still request an individual `test:integration:<name>` or `test:bin:<name>` directly.
 - `test:doc` runs doctests. `test:examples` builds examples with Cargo's test profile without running them.
 
+Turborepo hashes separate Rust source files by test group when it can identify their owners. For example, editing an integration test module doesn't invalidate the unit, doctest, or example groups. A separate `#[cfg(test)] mod checks;` file belongs to the unit group. Inline tests still share a file with production code, so editing them invalidates every group. Manifests, fixtures, and files with unknown owners stay in every group's default inputs.
+
 Each group invokes Cargo independently. Compilation artifacts are not shared across machines.
 
 ```bash title="Terminal"

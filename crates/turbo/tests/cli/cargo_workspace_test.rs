@@ -2015,6 +2015,149 @@ fn workspace_targets_keep_unified_features_and_run_shared_names_once() {
 }
 
 #[test]
+fn workspace_test_inputs_follow_harnesses() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    for path in ["examples", "tests/smoke", "src/bin"] {
+        fs::create_dir_all(app.join(path)).unwrap();
+    }
+    fs::write(app.join("src/bin/helper.rs"), "fn main() {}").unwrap();
+    fs::write(app.join("tests/smoke/main.rs"), "mod cases;").unwrap();
+    fs::write(app.join("tests/shared.rs"), "#[test] fn shared() {}").unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        r#"#[cfg(test)] mod checks;
+        fn main() { let _ = include_str!("../tests/shared.rs"); }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags": {"experimentalCargoWorkspaces": true},
+        "tasks": {"acme#test": {"tags":["ci"]}}
+    }"#,
+    )
+    .unwrap();
+    let cases = [
+        ("tests/smoke/cases.rs", "integration"),
+        ("examples/demo.rs", "examples"),
+        ("src/checks.rs", "unit"),
+        ("tests/shared.rs", "all"),
+        ("src/main.rs", "all"),
+        ("tests/fixture.txt", "all"),
+    ];
+    for (path, _) in cases {
+        if !app.join(path).exists() {
+            fs::write(app.join(path), "fn main() {}\n").unwrap();
+        }
+    }
+    commit_changes(dir);
+    let args = [
+        "run",
+        "acme#test:unit",
+        "acme#test:integration",
+        "acme#test:examples",
+        "acme#test:doc",
+        "--dry=json",
+    ];
+    let before = dry_run_task_hashes(dir, &args);
+    for (path, owner) in cases {
+        let file = app.join(path);
+        let original = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("{original}\n// edit\n")).unwrap();
+        let after = dry_run_task_hashes(dir, &args);
+        for group in ["unit", "integration", "examples", "doc"] {
+            assert_hash_change(
+                &before,
+                &after,
+                &format!("acme#test:{group}"),
+                owner == "all" || owner == group || (group == "doc" && path.ends_with(".rs")),
+                path,
+            );
+        }
+        if owner == "integration" {
+            let query = run_turbo(
+                dir,
+                &[
+                    "query",
+                    r#"query { affectedTasks(base: "HEAD", taskFilter: {has: {field: TAG, value: "ci"}}) { withDependencies { items { fullName } } } }"#,
+                ],
+            );
+            assert_command_success(&query, "query affected test groups");
+            let result: serde_json::Value = serde_json::from_slice(&query.stdout).unwrap();
+            let mut names: Vec<_> = result["data"]["affectedTasks"]["withDependencies"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["fullName"].as_str().unwrap())
+                .collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                ["acme#test:doc", "acme#test:integration"],
+                "{result}"
+            );
+        }
+        fs::write(file, original).unwrap();
+    }
+}
+
+#[test]
+fn workspace_test_inputs_preserve_explicit_and_build_script_reads() {
+    let temp = cargo_tempdir();
+    let dir = temp.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    fs::create_dir_all(app.join("tests")).unwrap();
+    for file in ["smoke", "data"] {
+        fs::write(app.join(format!("tests/{file}.rs")), "#[test] fn case() {}").unwrap();
+    }
+    fs::write(
+        app.join("build.rs"),
+        r#"fn main() { println!("cargo:rerun-if-changed=tests/data.rs"); }"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        r#"{
+        "futureFlags": {"experimentalCargoWorkspaces": true, "experimentalTaskCommand": true},
+        "tasks": {
+            "acme#test:lib": {"inputs":["$TURBO_DEFAULT$", "crates/app/tests/smoke.rs"]},
+            "acme#test:bin:app": {"command":["cargo", "test", "--workspace"]}
+        }
+    }"#,
+    )
+    .unwrap();
+    commit_changes(dir);
+    let graph = cargo_test_graph(
+        dir,
+        &[
+            "run",
+            "acme#test:lib",
+            "acme#test:doc",
+            "acme#test:bin:app",
+            "--dry=json",
+        ],
+    );
+    assert_eq!(graph.len(), 3);
+    for task in graph {
+        let inputs = &task["inputs"];
+        assert!(
+            inputs["crates/app/tests/data.rs"].is_string(),
+            "{}",
+            task["taskId"]
+        );
+        assert!(
+            inputs["crates/app/tests/smoke.rs"].is_string(),
+            "{}",
+            task["taskId"]
+        );
+    }
+}
+
+#[test]
 fn workspace_test_batches_share_settings_and_preserve_build_only_examples() {
     let temp = cargo_tempdir();
     let dir = temp.path();
@@ -2072,20 +2215,15 @@ fn workspace_test_batches_share_settings_and_preserve_build_only_examples() {
     let items = result["data"]["package"]["tasks"]["items"]
         .as_array()
         .unwrap();
-    assert_eq!(items.len(), 10);
+    // The batch aliases are directly runnable, but tagging both the batch and
+    // its members would schedule each test twice on independent workers.
+    assert_eq!(items.len(), graph.len());
     for item in items {
         let id = item["fullName"].as_str().unwrap();
         if id == "acme#test" {
             assert!(item["command"].is_null());
-        } else if let Some(expected) = graph.iter().find(|item| item["taskId"] == id) {
-            assert_eq!(expected["command"], item["command"]);
         } else {
-            assert!(
-                item["command"]
-                    .as_str()
-                    .is_some_and(|command| command.starts_with("cargo test")),
-                "{item}"
-            );
+            assert_eq!(task(id)["command"], item["command"]);
         }
     }
     let output = run_turbo(dir, &["run", "test", "--force", "--log-order=grouped"]);
