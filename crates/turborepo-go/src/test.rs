@@ -2662,6 +2662,10 @@ fn symlinked_member_does_not_fail_large_workspace_discovery() {
             })
             .collect::<Vec<_>>(),
     );
+    target
+        .join_component("main.go")
+        .create_with_contents("package main\n\nimport _ \"bad path\"\nfunc main() {}\n")
+        .unwrap();
 
     let workspace = discover_workspace(&root).expect("symlinked member discovery succeeds");
     assert_eq!(workspace.modules.len(), 65);
@@ -2672,6 +2676,12 @@ fn symlinked_member_does_not_fail_large_workspace_discovery() {
         .expect("linked module");
     assert_eq!(linked.runnable_target, None);
     assert!(linked.root_source_inputs.is_none());
+    assert!(
+        workspace
+            .modules
+            .iter()
+            .any(|module| module.module_path == "example.com/svc0")
+    );
 }
 
 #[test]

@@ -897,6 +897,7 @@ pub(super) fn relationships_from_mod_graph(
 /// One member's Go command output, gathered outside the validation loop so
 /// members can be probed at once.
 pub(super) enum ImportsProbe {
+    Skipped,
     Incomplete,
     Complete(ModuleImports),
 }
@@ -922,7 +923,10 @@ impl MemberProbe {
         let package_inputs = probeable.then(|| module_package_inputs(member_dir, probe_env));
         let imports = match module_imports(member_dir, probe_env) {
             Some(imports) => ImportsProbe::Complete(imports),
-            None => ImportsProbe::Incomplete,
+            // A member whose sources are already skipped for inference must
+            // not fail authoritative discovery when its imports are invalid.
+            None if probeable => ImportsProbe::Incomplete,
+            None => ImportsProbe::Skipped,
         };
         Self {
             manifest: go_mod_edit_json(repo_root, member_dir, probe_env),
@@ -1185,7 +1189,7 @@ pub(super) fn discover_workspace_with_env(
     });
     for index in module_order {
         let module = &mut modules[index];
-        let imports = std::mem::replace(&mut module_import_sets[index], ImportsProbe::Incomplete);
+        let imports = std::mem::replace(&mut module_import_sets[index], ImportsProbe::Skipped);
         let source = module.package_name().to_string();
         let mut relationships = std::mem::take(&mut module.relationships);
         let mut seen = relationships
@@ -1261,6 +1265,7 @@ pub(super) fn discover_workspace_with_env(
                     }
                 }
             }
+            ImportsProbe::Skipped => {}
             ImportsProbe::Incomplete => {
                 if member_paths.len() > 64 {
                     return Err(Error::IncompleteModuleImports {
