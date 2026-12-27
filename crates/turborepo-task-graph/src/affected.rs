@@ -964,6 +964,85 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn explicit_node_modules_symlink_matches_target_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(
+            root.join_components(&["packages", "app", "node_modules", "data"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["shared", "schema.json"])
+                .as_std_path(),
+            "{}",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../../../shared/schema.json",
+            root.join_components(&["packages", "app", "node_modules", "data", "schema.json"])
+                .as_std_path(),
+        )
+        .unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let task = TaskId::new("app", "build");
+        let engine = make_engine(&[(
+            task.clone(),
+            def_with_inputs(&["node_modules/data/schema.json"], false),
+        )]);
+        let result = match_tasks_against_changed_files(
+            &engine,
+            &pkg_graph,
+            &changed(&["shared/schema.json"]),
+        )
+        .unwrap();
+        assert!(
+            result.contains_key(&task),
+            "explicit node_modules link must match its target: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn intermediary_retargeted_outside_repo_keeps_consumers() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("index.ts"), "outside input").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "app"]).as_std_path()).unwrap();
+        std::fs::create_dir_all(root.join_component("old").as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["old", "index.ts"]).as_std_path(),
+            "old input",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        let mid = root.join_components(&["shared", "mid"]);
+        std::os::unix::fs::symlink("../old", mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            "../../shared/mid",
+            root.join_components(&["packages", "app", "vendor"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::fs::remove_file(mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(outside.path(), mid.as_std_path()).unwrap();
+
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let task = TaskId::new("app", "build");
+        let engine = make_engine(&[(task.clone(), def_with_inputs(&["vendor/**/*.ts"], false))]);
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]))
+                .unwrap();
+        assert!(
+            result.contains_key(&task),
+            "retargeting an intermediary outside the repo must keep consumers: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn non_utf8_link_intermediary_requests_conservative_fallback() {
         use std::os::unix::ffi::OsStrExt;
 

@@ -103,16 +103,13 @@ impl SymlinkIndex {
         builder
             .hidden(false)
             .ignore(false)
-            .git_ignore(true)
-            .git_exclude(true)
+            .git_ignore(false)
+            .git_exclude(false)
             .git_global(false)
             .parents(false)
             .require_git(false)
             .follow_links(false);
-        builder.filter_entry(|entry| {
-            let name = entry.file_name();
-            name != OsStr::new(".git") && name != OsStr::new("node_modules")
-        });
+        builder.filter_entry(|entry| entry.file_name() != OsStr::new(".git"));
         for entry in builder.build() {
             let Ok(entry) = entry else {
                 continue;
@@ -129,32 +126,31 @@ impl SymlinkIndex {
                 index.ambiguous = true;
                 continue;
             };
-            match resolve_symlink_target(
+            let mut intermediates = Vec::new();
+            let resolved = resolve_symlink_target(
                 root.as_std_path(),
                 &canonical_root,
                 &link_rel,
                 MAX_SYMLINK_HOPS,
-            ) {
-                Ok(Some(target)) => {
-                    index.link_paths.insert(link_rel.clone());
-                    if target.lexical {
-                        index.lexical_targets.insert(target.path.clone());
-                    }
-                    for intermediate in &target.intermediates {
-                        let parts: Vec<&str> = intermediate.split('/').collect();
-                        for split in 1..=parts.len() {
-                            index
-                                .conservative_links
-                                .entry(parts[..split].join("/"))
-                                .or_default()
-                                .push(link_rel.clone());
-                        }
-                    }
+                &mut intermediates,
+            );
+            for intermediate in &intermediates {
+                let parts: Vec<&str> = intermediate.split('/').collect();
+                for split in 1..=parts.len() {
                     index
-                        .by_target
-                        .entry(target.path)
+                        .conservative_links
+                        .entry(parts[..split].join("/"))
                         .or_default()
-                        .push(link_rel);
+                        .push(link_rel.clone());
+                }
+            }
+            match resolved {
+                Ok(Some((target, lexical))) => {
+                    index.link_paths.insert(link_rel.clone());
+                    if lexical {
+                        index.lexical_targets.insert(target.clone());
+                    }
+                    index.by_target.entry(target).or_default().push(link_rel);
                 }
                 Ok(None) => {}
                 Err(()) => index.ambiguous = true,
@@ -752,50 +748,78 @@ fn component_matches(pattern: &str, text: &str) -> bool {
 /// Whether a resolved inclusion glob could match some path below `dir`.
 fn pattern_may_match_under(pattern: &str, dir: &str) -> bool {
     let normalized = globwalk::fix_glob_pattern(pattern);
-    let Some(expanded) = expand_braces(&normalized) else {
+    if normalized.contains('[') || normalized.contains(']') || normalized.contains('\\') {
         return true;
-    };
-    expanded
-        .iter()
-        .any(|pattern| pattern_components_may_match_under(pattern, dir))
+    }
+    let mut budget = 256usize;
+    brace_may_match_under(&normalized, dir, &mut budget).unwrap_or(true)
 }
 
-fn expand_braces(pattern: &str) -> Option<Vec<String>> {
-    let Some(open) = pattern.find('{') else {
-        return Some(vec![pattern.to_owned()]);
-    };
-    let mut depth = 0;
-    let mut close = None;
-    let mut alternatives = Vec::new();
-    let mut start = open + 1;
-    for (index, ch) in pattern.char_indices().filter(|(index, _)| *index > open) {
-        match ch {
-            '{' => depth += 1,
-            '}' if depth == 0 => {
-                close = Some(index);
-                break;
+fn brace_may_match_under(pattern: &str, dir: &str, budget: &mut usize) -> Option<bool> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    match split_brace_group(pattern) {
+        Err(()) => None,
+        Ok(None) => Some(pattern_components_may_match_under(pattern, dir)),
+        Ok(Some((prefix, alternatives, suffix))) => {
+            for alternative in alternatives {
+                let combined = format!("{prefix}{alternative}{suffix}");
+                match brace_may_match_under(&combined, dir, budget) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => return None,
+                }
             }
-            '}' => depth -= 1,
-            ',' if depth == 0 => {
-                alternatives.push(&pattern[start..index]);
+            Some(false)
+        }
+    }
+}
+
+fn split_brace_group(pattern: &str) -> Result<Option<(String, Vec<String>, String)>, ()> {
+    let mut open = None;
+    let mut depth = 0usize;
+    let mut alternatives = Vec::new();
+    let mut start = 0usize;
+    for (index, ch) in pattern.char_indices() {
+        match ch {
+            '{' => {
+                if open.is_none() {
+                    open = Some(index);
+                    depth = 0;
+                    start = index + 1;
+                    alternatives.clear();
+                } else {
+                    depth += 1;
+                }
+            }
+            ',' if open.is_some() && depth == 0 => {
+                alternatives.push(pattern[start..index].to_owned());
                 start = index + 1;
+            }
+            '}' if open.is_some() => {
+                if depth == 0 {
+                    if alternatives.is_empty() {
+                        return Err(());
+                    }
+                    alternatives.push(pattern[start..index].to_owned());
+                    let open = open.unwrap();
+                    return Ok(Some((
+                        pattern[..open].to_owned(),
+                        alternatives,
+                        pattern[index + 1..].to_owned(),
+                    )));
+                }
+                depth -= 1;
             }
             _ => {}
         }
     }
-    let close = close?;
-    if alternatives.is_empty() {
-        return None;
+    if open.is_some() {
+        return Err(());
     }
-    alternatives.push(&pattern[start..close]);
-    let prefix = &pattern[..open];
-    let suffix = &pattern[close + 1..];
-    let mut expanded = Vec::new();
-    for alternative in alternatives {
-        let combined = format!("{prefix}{alternative}{suffix}");
-        expanded.extend(expand_braces(&combined)?);
-    }
-    Some(expanded)
+    Ok(None)
 }
 
 fn pattern_components_may_match_under(pattern: &str, dir: &str) -> bool {
@@ -993,26 +1017,16 @@ fn prepend_components(pending: &mut VecDeque<String>, path: &Path) -> Result<(),
     Ok(())
 }
 
-struct ResolvedSymlinkTarget {
-    path: String,
-    /// Resolution continued lexically past a missing or non-directory
-    /// component, so exact or ancestor changes cannot enumerate the logical
-    /// descendants behind the link.
-    lexical: bool,
-    /// Intermediate symlinks traversed while resolving the target.
-    intermediates: Vec<String>,
-}
-
 fn resolve_symlink_target(
     root: &Path,
     canonical_root: &Path,
     link_rel: &str,
     max_hops: usize,
-) -> Result<Option<ResolvedSymlinkTarget>, ()> {
+    intermediates: &mut Vec<String>,
+) -> Result<Option<(String, bool)>, ()> {
     let link = root.join(link_rel);
     let target = std::fs::read_link(&link).map_err(|_| ())?;
     let mut lexical = false;
-    let mut intermediates = Vec::new();
     let mut resolved: Vec<String> = Vec::new();
     let mut pending: VecDeque<String> = VecDeque::with_capacity(8);
     if target.is_absolute() {
@@ -1096,11 +1110,7 @@ fn resolve_symlink_target(
     {
         return Ok(None);
     }
-    Ok(Some(ResolvedSymlinkTarget {
-        path: resolved.join("/"),
-        lexical,
-        intermediates,
-    }))
+    Ok(Some((resolved.join("/"), lexical)))
 }
 
 #[cfg(test)]
@@ -2367,5 +2377,11 @@ mod tests {
             "packages/app/src/**/*.ts",
             "packages/app/vendor"
         ));
+        assert!(pattern_may_match_under(
+            r"packages/app/\{vendor,other\}/**/*.ts",
+            "packages/app/{vendor,other}"
+        ));
+        let many_groups = format!("{}/**/*.ts", "{a,b}/".repeat(30));
+        assert!(pattern_may_match_under(&many_groups, "a/a/a"));
     }
 }
