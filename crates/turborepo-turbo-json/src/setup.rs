@@ -24,8 +24,8 @@ pub use self::{
     },
     mirrors::{RawSetupMirrors, SetupMirrors, mirror_url},
     registries::{
-        BUILTIN_REGISTRY, BuiltinRegistry, RawSetupRegistry, RawSetupRegistryDeclaration,
-        SetupRegistry, registry_package,
+        BUILTIN_REGISTRY, BuiltinRegistry, MAX_PACKAGE_ID_BYTES, RawSetupRegistry,
+        RawSetupRegistryDeclaration, SetupRegistry, registry_package,
     },
 };
 use crate::{error::Error, future_flags::FutureFlags};

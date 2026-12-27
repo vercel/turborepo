@@ -59,10 +59,11 @@ pub use resolver::{
 };
 pub use setup::{
     AdditionalTool, AdditionalToolSource, ArtifactFormat, ArtifactPlatform, BUILTIN_REGISTRY,
-    BuiltinRegistry, DependencyPolicy, RawAdditionalTool, RawAdditionalToolArtifact,
-    RawAdditionalToolDeclaration, RawSetupMirrors, RawSetupPolicy, RawSetupRegistry,
-    RawSetupRegistryDeclaration, RawToolchainSetupPolicy, SetupMirrors, SetupPolicy, SetupRegistry,
-    ToolPolicy, ToolchainSetupPolicy, command_name, derived_artifact_violation, registry_package,
+    BuiltinRegistry, DependencyPolicy, MAX_PACKAGE_ID_BYTES, RawAdditionalTool,
+    RawAdditionalToolArtifact, RawAdditionalToolDeclaration, RawSetupMirrors, RawSetupPolicy,
+    RawSetupRegistry, RawSetupRegistryDeclaration, RawToolchainSetupPolicy, SetupMirrors,
+    SetupPolicy, SetupRegistry, ToolPolicy, ToolchainSetupPolicy, command_name,
+    derived_artifact_violation, registry_package,
 };
 pub use task_fields::{DependsOnEntry, EnvPattern, Glob};
 pub use validator::{TOPOLOGICAL_PIPELINE_DELIMITER, Validator};

@@ -22,6 +22,8 @@ use crate::error::Error;
 /// The name of the registry built into `turbo`.
 pub const BUILTIN_REGISTRY: &str = "aqua";
 const MAX_REGISTRIES: usize = 64;
+/// The largest package ID that `from` and `turbo.lock` can record.
+pub const MAX_PACKAGE_ID_BYTES: usize = 256;
 
 /// The registry built into `turbo`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserializable, JsonSchema)]
@@ -103,8 +105,8 @@ impl SetupRegistry {
 /// Splits a tool's source, written as `<registry>:<package ID>`, into its
 /// registry name and package ID. The registry follows the registry-name rule.
 /// The package ID is one or more `/`-separated segments of ASCII letters,
-/// digits, `.`, `_`, and `-`, at most 256 bytes. `from` and `turbo.lock` share
-/// this spelling.
+/// digits, `.`, `_`, and `-`, at most [`MAX_PACKAGE_ID_BYTES`] bytes. `from`
+/// and `turbo.lock` share this spelling.
 pub fn registry_package(source: &str) -> Option<(&str, &str)> {
     let (registry, package) = source.split_once(':')?;
     let segment = |segment: &str| {
@@ -113,8 +115,10 @@ pub fn registry_package(source: &str) -> Option<(&str, &str)> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
     };
-    (identifier(registry) && package.len() <= 256 && package.split('/').all(segment))
-        .then_some((registry, package))
+    (identifier(registry)
+        && package.len() <= MAX_PACKAGE_ID_BYTES
+        && package.split('/').all(segment))
+    .then_some((registry, package))
 }
 
 pub(super) fn validate(raw: &[Spanned<RawSetupRegistry>]) -> Result<Vec<SetupRegistry>, Error> {
