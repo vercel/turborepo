@@ -4600,10 +4600,12 @@ fn default_of(v: ConfigVal, d: ConfigVal) -> ConfigVal {
 fn clone_loaded(r: &Result<ConfigModule, String>) -> Result<ConfigModule, String> {
     match r {
         Ok(m) => {
+            let has_values = m.cjs.is_some() || m.esm_default.is_some() || !m.named.is_empty();
+            if has_values && value_budget_hit() {
+                return Err("helper value budget".into());
+            }
             let cloned = m.clone();
-            if value_budget_hit()
-                && (m.cjs.is_some() || m.esm_default.is_some() || !m.named.is_empty())
-            {
+            if has_values && value_budget_hit() {
                 return Err("helper value budget".into());
             }
             Ok(cloned)
