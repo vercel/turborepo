@@ -138,7 +138,9 @@ pub fn match_tasks_against_changed_files(
             idx
         };
         if has_explicit_inputs {
-            const GLOB_CHARS: [char; 8] = ['*', '?', '[', '{', '<', '>', '(', ')'];
+            const GLOB_CHARS: [char; 13] = [
+                '?', '*', '$', ':', '<', '>', '(', ')', '[', ']', '{', '}', ',',
+            ];
             for pattern in compiled_inputs[compiled_idx].explicit_probe_patterns() {
                 if pattern.contains(GLOB_CHARS) {
                     if let Some(root) =
@@ -266,7 +268,10 @@ pub fn match_tasks_against_changed_files(
 }
 
 fn scan_root_for_pattern(root: &std::path::Path, pattern: &str) -> Option<String> {
-    const GLOB_CHARS: [char; 8] = ['*', '?', '[', '{', '<', '>', '(', ')'];
+    const GLOB_CHARS: [char; 13] = [
+        '?', '*', '$', ':', '<', '>', '(', ')', '[', ']', '{', '}', ',',
+    ];
+    let pattern = unescape_literal_path(pattern);
     let cut = pattern.find(GLOB_CHARS).unwrap_or(pattern.len());
     let prefix = &pattern[..cut];
     let ends_component = cut == pattern.len() || prefix.ends_with('/');
