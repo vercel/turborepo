@@ -2,7 +2,9 @@
 //! installation is current, otherwise locked provisioning from trees already
 //! in the tool store. Repository inventory alone never authorizes reuse. No
 //! resolver or download. Only explicitly requested host tools need discovery.
-use turborepo_setup::{host_tools::HostToolConfig, source_policy::ToolDownloadPolicy};
+use turborepo_setup::{
+    SetupSession, host_tools::HostToolConfig, source_policy::ToolDownloadPolicy,
+};
 
 use super::{
     Error as SetupError, Unsupported,
@@ -136,6 +138,7 @@ pub(super) fn run(
     host_config: &HostToolConfig,
     transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, SetupError>,
+    _setup: &SetupSession,
 ) -> Result<ToolReport, SetupError> {
     if let Some(rows) = inspect(
         discovery,

@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Instant};
 
 use turborepo_repository::toolchain::ToolchainId;
 use turborepo_setup::{
-    AdapterId,
+    AdapterId, SetupSession,
     git::{Git, GitCli},
     host_tools::HostToolConfig,
     source_policy::ToolDownloadPolicy,
@@ -86,7 +86,13 @@ pub(crate) fn run_with_telemetry(
                 })
         },
     );
-    telemetry::record(&report, &result, started.elapsed(), color_config);
+    telemetry::record(
+        &SetupSession::new(),
+        &report,
+        &result,
+        started.elapsed(),
+        color_config,
+    );
     result
 }
 
@@ -425,9 +431,17 @@ fn run_reporting_with_host(
             &host_config,
             transports,
             preflight,
+            &SetupSession::new(),
         )
     } else if request.lock == LockMode::NoLock {
-        no_lock::run(&discovery, snapshot, &host_config, transports, preflight)
+        no_lock::run(
+            &discovery,
+            snapshot,
+            &host_config,
+            transports,
+            preflight,
+            &SetupSession::new(),
+        )
     } else {
         provision::run(
             &discovery,

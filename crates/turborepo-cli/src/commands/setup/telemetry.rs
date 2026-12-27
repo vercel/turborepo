@@ -1,11 +1,12 @@
 //! Standard opt-out telemetry for setup outcomes. It starts only after the
-//! command finished and only when the experimental gate passed, on its own
-//! small runtime, so it can never block, fail, or change setup output or exit
-//! status. Events carry closed categories and counters only; see
+//! command finished and only when the experimental gate passed, best effort so
+//! it can never block, fail, or change setup output or exit status. Events
+//! carry closed categories and counters only; see
 //! `turborepo_telemetry::events::setup`.
 
 use std::time::Duration;
 
+use turborepo_setup::SetupSession;
 use turborepo_style::ColorConfig;
 use turborepo_telemetry::events::{
     EventBuilder,
@@ -210,6 +211,7 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
 
 /// Best effort: every failure here is swallowed after a debug log.
 pub(super) fn record(
+    setup: &SetupSession,
     report: &Report,
     result: &Result<i32, Error>,
     elapsed: Duration,
@@ -220,18 +222,7 @@ pub(super) fn record(
     if !report.gated {
         return;
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            tracing::debug!("setup telemetry unavailable: {error}");
-            return;
-        }
-    };
-    runtime.block_on(async {
+    if let Err(error) = setup.block_on(async {
         let (handle, telemetry) = crate::cli::initialize_deferred_telemetry_client(
             turborepo_api_client::SharedHttpClient::new(),
             color_config,
@@ -262,9 +253,9 @@ pub(super) fn record(
         };
         root.track_end();
         handle.close_with_timeout().await;
-    });
-    // Like every other command, never wait for in-flight telemetry requests.
-    runtime.shutdown_background();
+    }) {
+        tracing::debug!("setup telemetry unavailable: {error}");
+    }
 }
 
 #[cfg(test)]

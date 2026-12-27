@@ -6,13 +6,34 @@ use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 use turborepo_trace_frameworks::jsconfig;
 use turborepo_trace_lang_js::extract::config::ConfigVal;
 
-use crate::spec::{Command, EntryLang, Membership, TaskSpec};
+use crate::spec::{Command, EntryLang, Membership, TaskSpec, Word};
+
+/// How [`Args`] treats a `--` word.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum DoubleDash {
+    /// `--` ends option scanning: every following word is positional.
+    #[default]
+    Rest,
+    /// `--` is an ordinary option word and scanning continues.
+    Word,
+    /// `--` ends the scan, leaving every following word unscanned.
+    Stop,
+}
 
 /// Simple argv option scanner: knows which options take a value.
+#[derive(Clone)]
 pub struct Args<'a> {
-    words: Vec<&'a str>,
+    words: &'a [Word],
+    /// argv index of `words[0]`.
+    start: usize,
     i: usize,
     with_value: &'a [&'a str],
+    prefix: &'a [&'a str],
+    dash: DoubleDash,
+    colon: bool,
+    lone_dash_flag: bool,
+    rest: bool,
+    last_at: usize,
 }
 
 /// One scanned item.
@@ -25,47 +46,211 @@ pub enum Arg<'a> {
     Pos(&'a str),
 }
 
+/// One scanned word with its [`Word`] (its glob and dynamic flags).
+#[derive(Clone, Debug)]
+pub enum WordArg<'a> {
+    /// An option word, with its value when known.
+    Opt {
+        /// argv index of the option word.
+        at: usize,
+        /// The option name, with its dashes.
+        name: &'a str,
+        /// The option's value, when known.
+        value: Option<&'a str>,
+        /// The option word itself.
+        word: &'a Word,
+    },
+    /// A positional word.
+    Pos {
+        /// argv index of the word.
+        at: usize,
+        /// The word itself.
+        word: &'a Word,
+    },
+}
+
 impl<'a> Args<'a> {
     /// Scans the arguments of `cmd` from index `skip` (0 = first argument after
     /// the program). `with_value` lists options that take a separate value
     /// (`-p`, `--config`).
     pub fn new(cmd: &'a Command, skip: usize, with_value: &'a [&'a str]) -> Args<'a> {
+        let start = 1 + skip;
+        let words = cmd.argv.get(start..).unwrap_or(&[]);
         Args {
-            words: cmd.args().skip(skip).collect(),
+            words,
+            start,
             i: 0,
             with_value,
+            prefix: &[],
+            dash: DoubleDash::Rest,
+            colon: false,
+            lone_dash_flag: false,
+            rest: false,
+            last_at: start,
+        }
+    }
+
+    /// How the scanner treats `--` (default: [`DoubleDash::Rest`]).
+    pub fn double_dash(mut self, mode: DoubleDash) -> Self {
+        self.dash = mode;
+        self
+    }
+
+    /// Also split an option at its first `:` when it has no `=`.
+    pub fn split_colon(mut self) -> Self {
+        self.colon = true;
+        self
+    }
+
+    /// Options whose value is attached to the option name (`-Ifoo`).
+    pub fn prefix_flags(mut self, prefix: &'a [&'a str]) -> Self {
+        self.prefix = prefix;
+        self
+    }
+
+    /// Whether a lone `-` is an option word rather than a positional.
+    pub fn lone_dash_flag(mut self) -> Self {
+        self.lone_dash_flag = true;
+        self
+    }
+
+    /// The next item.
+    pub fn next_arg(&mut self) -> Option<Arg<'a>> {
+        self.next_scanned().map(|(_, a, _)| a)
+    }
+
+    /// The next item without consuming it.
+    pub fn peek_arg(&self) -> Option<Arg<'a>> {
+        self.clone().next_arg()
+    }
+
+    /// The next item with its [`Word`].
+    pub fn next_word_arg(&mut self) -> Option<WordArg<'a>> {
+        let (at, arg, word) = self.next_scanned()?;
+        Some(match arg {
+            Arg::Opt(name, value) => WordArg::Opt {
+                at,
+                name,
+                value,
+                word,
+            },
+            Arg::Pos(_) => WordArg::Pos { at, word },
+        })
+    }
+
+    /// The argv index of the word the last item started at.
+    pub fn last_at(&self) -> usize {
+        self.last_at
+    }
+
+    /// Whether a `--` word has switched the scanner to positional words.
+    pub fn after_double_dash(&self) -> bool {
+        self.rest
+    }
+
+    /// The words left unscanned.
+    pub fn remaining_words(&self) -> &'a [Word] {
+        self.words.get(self.i..).unwrap_or(&[])
+    }
+
+    /// Takes the next raw word, without scanning it as an option or a
+    /// positional.
+    pub fn take_word(&mut self) -> Option<&'a Word> {
+        let w = self.words.get(self.i)?;
+        self.i += 1;
+        self.last_at = self.start + self.i - 1;
+        Some(w)
+    }
+
+    fn next_scanned(&mut self) -> Option<(usize, Arg<'a>, &'a Word)> {
+        loop {
+            let words = self.words;
+            let w = words.get(self.i)?;
+            let at = self.start + self.i;
+            self.i += 1;
+            let text = w.text.as_str();
+            if self.rest {
+                self.last_at = at;
+                return Some((at, Arg::Pos(text), w));
+            }
+            if text == "--" {
+                match self.dash {
+                    DoubleDash::Rest => {
+                        self.rest = true;
+                        continue;
+                    }
+                    DoubleDash::Word => {
+                        self.last_at = at;
+                        return Some((at, Arg::Opt(text, None), w));
+                    }
+                    DoubleDash::Stop => {
+                        self.i = self.words.len();
+                        return None;
+                    }
+                }
+            }
+            if (text.starts_with('-') && text.len() > 1) || (self.lone_dash_flag && text == "-") {
+                let arg = if self.with_value.contains(&text) {
+                    let v = self.words.get(self.i).map(|w| w.text.as_str());
+                    self.i += 1;
+                    Arg::Opt(text, v)
+                } else if let Some(prefix) = self
+                    .prefix
+                    .iter()
+                    .find(|p| text.starts_with(**p) && text.len() > p.len())
+                {
+                    let v = &text[prefix.len()..];
+                    Arg::Opt(prefix, Some(v.trim_start_matches('=')))
+                } else {
+                    let sep = text.split_once('=').or_else(|| {
+                        if self.colon {
+                            text.split_once(':')
+                        } else {
+                            None
+                        }
+                    });
+                    match sep {
+                        Some((n, v)) => Arg::Opt(n, Some(v)),
+                        None => Arg::Opt(text, None),
+                    }
+                };
+                self.last_at = at;
+                return Some((at, arg, w));
+            }
+            self.last_at = at;
+            return Some((at, Arg::Pos(text), w));
         }
     }
 
     /// All items.
     pub fn collect_all(mut self) -> Vec<Arg<'a>> {
         let mut out = Vec::new();
-        let mut rest = false;
-        while let Some(w) = self.words.get(self.i).copied() {
-            self.i += 1;
-            if rest {
-                out.push(Arg::Pos(w));
-                continue;
-            }
-            if w == "--" {
-                rest = true;
-                continue;
-            }
-            if w.starts_with('-') && w.len() > 1 {
-                if let Some((n, v)) = w.split_once('=') {
-                    out.push(Arg::Opt(n, Some(v)));
-                } else if self.with_value.contains(&w) {
-                    let v = self.words.get(self.i).copied();
-                    self.i += 1;
-                    out.push(Arg::Opt(w, v));
-                } else {
-                    out.push(Arg::Opt(w, None));
-                }
-            } else {
-                out.push(Arg::Pos(w));
-            }
+        while let Some(a) = self.next_arg() {
+            out.push(a);
         }
         out
+    }
+
+    /// All items with their [`Word`]s.
+    pub fn collect_words(mut self) -> Vec<WordArg<'a>> {
+        let mut out = Vec::new();
+        while let Some(a) = self.next_word_arg() {
+            out.push(a);
+        }
+        out
+    }
+
+    /// The options up to the first positional argument, and that positional
+    /// with its argv index.
+    pub fn collect_until_pos(mut self) -> (Vec<Arg<'a>>, Option<(usize, &'a str)>) {
+        let mut out = Vec::new();
+        while let Some((at, a, _)) = self.next_scanned() {
+            match a {
+                Arg::Pos(p) => return (out, Some((at, p))),
+                opt => out.push(opt),
+            }
+        }
+        (out, None)
     }
 }
 
@@ -351,6 +536,83 @@ pub fn is_pathish(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn argv(args: &[&str]) -> Command {
+        let mut argv = vec![Word::lit("tool")];
+        argv.extend(args.iter().map(|a| Word::lit(*a)));
+        Command {
+            argv,
+            ..Command::default()
+        }
+    }
+
+    #[test]
+    fn args_keeps_each_command_line_shape() {
+        let c = argv(&["--filter", "pkg", "-x", "a", "--", "-y"]);
+        assert_eq!(
+            Args::new(&c, 0, &["--filter"]).collect_all(),
+            [
+                Arg::Opt("--filter", Some("pkg")),
+                Arg::Opt("-x", None),
+                Arg::Pos("a"),
+                Arg::Pos("-y"),
+            ]
+        );
+        assert_eq!(
+            Args::new(&c, 0, &["--filter"])
+                .double_dash(DoubleDash::Word)
+                .collect_all(),
+            [
+                Arg::Opt("--filter", Some("pkg")),
+                Arg::Opt("-x", None),
+                Arg::Pos("a"),
+                Arg::Opt("--", None),
+                Arg::Opt("-y", None),
+            ]
+        );
+        assert_eq!(
+            Args::new(&c, 0, &["--filter"])
+                .double_dash(DoubleDash::Stop)
+                .collect_all(),
+            [
+                Arg::Opt("--filter", Some("pkg")),
+                Arg::Opt("-x", None),
+                Arg::Pos("a"),
+            ]
+        );
+    }
+
+    #[test]
+    fn args_reads_attached_values_and_a_lone_dash() {
+        let c = argv(&["-Ifoo=bar", "-I=baz", "-I", "qux", "--out:x", "-", "a"]);
+        assert_eq!(
+            Args::new(&c, 0, &["-I"])
+                .prefix_flags(&["-I"])
+                .split_colon()
+                .lone_dash_flag()
+                .collect_all(),
+            [
+                Arg::Opt("-I", Some("foo=bar")),
+                Arg::Opt("-I", Some("baz")),
+                Arg::Opt("-I", Some("qux")),
+                Arg::Opt("--out", Some("x")),
+                Arg::Opt("-", None),
+                Arg::Pos("a"),
+            ]
+        );
+    }
+
+    #[test]
+    fn args_keeps_word_metadata_and_stops_at_the_first_positional() {
+        let mut c = argv(&["-x", "v", "file.go", "-y"]);
+        c.argv[2].dynamic = true;
+        let (opts, pos) = Args::new(&c, 0, &[]).collect_until_pos();
+        assert_eq!(opts, [Arg::Opt("-x", None)]);
+        assert_eq!(pos, Some((2, "v")));
+        let words = Args::new(&c, 0, &[]).collect_words();
+        assert!(matches!(words[1], WordArg::Pos { word, .. } if word.text == "v"));
+        assert!(matches!(words[1], WordArg::Pos { word, .. } if word.dynamic));
+    }
 
     fn excludes(out: &TaskSpec) -> usize {
         out.memberships.iter().map(|m| m.exclude.len()).sum()

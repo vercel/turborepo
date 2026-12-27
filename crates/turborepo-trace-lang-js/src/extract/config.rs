@@ -1122,22 +1122,20 @@ fn eval_module_bounded(
 /// The closer index for each opener (`(`, `[`, `{`, template head), `u32::MAX`
 /// otherwise.
 fn match_brackets(toks: &[Token]) -> Vec<u32> {
-    let mut close = vec![u32::MAX; toks.len()];
-    let mut stack: Vec<usize> = Vec::new();
-    for (i, t) in toks.iter().enumerate() {
-        match t.kind {
-            TokKind::LParen | TokKind::LBracket | TokKind::LBrace | TokKind::TemplateHead => {
-                stack.push(i)
+    let brackets = &crate::lexer::DEPTH_BRACKETS;
+    let mates = brackets
+        .mates(toks.len(), |i| toks[i].kind)
+        .unwrap_or_else(|| vec![None; toks.len()]);
+    toks.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            if brackets.is_open(t.kind) {
+                mates[i].map_or(u32::MAX, |x| x as u32)
+            } else {
+                u32::MAX
             }
-            TokKind::RParen | TokKind::RBracket | TokKind::RBrace | TokKind::TemplateTail => {
-                if let Some(o) = stack.pop() {
-                    close[o] = i as u32;
-                }
-            }
-            _ => {}
-        }
-    }
-    close
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]

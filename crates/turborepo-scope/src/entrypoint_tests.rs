@@ -12,9 +12,8 @@ use turborepo_repository::{
     package_manager::JsPackageManager,
     relationships::{DependencyKind, Relationship},
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+        ToolchainId, WorkspaceRoot,
     },
 };
 use turborepo_spanned::Spanned;
@@ -243,75 +242,79 @@ impl RepositoryContributor for MatrixContributor {
         self.toolchain.clone()
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let (app, lib, aggregate, app_manifest, lib_manifest, root_manifest) =
-                match self.toolchain.as_str() {
-                    "rust" => (
-                        "cargo-app",
-                        "cargo-lib",
-                        "cargo-workspace",
-                        "crates/app/Cargo.toml",
-                        "crates/lib/Cargo.toml",
-                        "Cargo.toml",
-                    ),
-                    "go" => (
-                        "go-app",
-                        "go-lib",
-                        "go-workspace",
-                        "apps/go/go.mod",
-                        "packages/go/go.mod",
-                        "go.work",
-                    ),
-                    "python" => (
-                        "py-app",
-                        "py-lib",
-                        "py-workspace",
-                        "packages/py-app/pyproject.toml",
-                        "packages/py-lib/pyproject.toml",
-                        "pyproject.toml",
-                    ),
-                    _ => unreachable!("fixture includes native toolchains only"),
-                };
-            let path = |manifest: &str| {
-                self.root
-                    .join_components(&manifest.split('/').collect::<Vec<_>>())
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let (app, lib, aggregate, app_manifest, lib_manifest, root_manifest) =
+            match self.toolchain.as_str() {
+                "rust" => (
+                    "cargo-app",
+                    "cargo-lib",
+                    "cargo-workspace",
+                    "crates/app/Cargo.toml",
+                    "crates/lib/Cargo.toml",
+                    "Cargo.toml",
+                ),
+                "go" => (
+                    "go-app",
+                    "go-lib",
+                    "go-workspace",
+                    "apps/go/go.mod",
+                    "packages/go/go.mod",
+                    "go.work",
+                ),
+                "python" => (
+                    "py-app",
+                    "py-lib",
+                    "py-workspace",
+                    "packages/py-app/pyproject.toml",
+                    "packages/py-lib/pyproject.toml",
+                    "pyproject.toml",
+                ),
+                _ => unreachable!("fixture includes native toolchains only"),
             };
-            Ok(DiscoveredPackages::new(
-                vec![
-                    DiscoveredPackage::package(Some(app.into()), path(app_manifest))
-                        .with_native_relationships(vec![Relationship::internal(
-                            lib,
-                            DependencyKind::Production,
-                        )]),
-                    DiscoveredPackage::package(Some(lib.into()), path(lib_manifest))
-                        .with_native_relationships(Vec::new()),
-                    DiscoveredPackage::aggregate(aggregate.into(), path(root_manifest))
-                        .with_native_relationships(
-                            [app, lib]
-                                .into_iter()
-                                .map(|name| {
-                                    Relationship::internal(name, DependencyKind::Production)
-                                })
-                                .collect(),
-                        ),
-                ],
-                vec![WorkspaceRoot::new(
-                    self.toolchain.as_str(),
-                    self.root.clone(),
-                )],
-            ))
-        })
+        let path = |manifest: &str| {
+            self.root
+                .join_components(&manifest.split('/').collect::<Vec<_>>())
+        };
+        Ok(DiscoveredPackages::new(
+            vec![
+                DiscoveredPackage::package(Some(app.into()), path(app_manifest))
+                    .with_native_relationships(vec![Relationship::internal(
+                        lib,
+                        DependencyKind::Production,
+                    )]),
+                DiscoveredPackage::package(Some(lib.into()), path(lib_manifest))
+                    .with_native_relationships(Vec::new()),
+                DiscoveredPackage::aggregate(aggregate.into(), path(root_manifest))
+                    .with_native_relationships(
+                        [app, lib]
+                            .into_iter()
+                            .map(|name| Relationship::internal(name, DependencyKind::Production))
+                            .collect(),
+                    ),
+            ],
+            vec![WorkspaceRoot::new(
+                self.toolchain.as_str(),
+                self.root.clone(),
+            )],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let observed = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                observed.packages(),
-                observed.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let observed = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            observed.packages(),
+            observed.workspace_roots(),
+        ))
     }
 }
 

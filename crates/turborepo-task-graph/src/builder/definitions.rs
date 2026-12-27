@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use turborepo_repository::{
     native_tasks::{NativeTaskContract, NativeTaskExecution},
     package_graph::{PackageGraph, PackageName, PackageNode},
+    task_contracts::VariantInputExclusions,
     toolchain::ToolchainId,
 };
 use turborepo_spanned::Spanned;
@@ -18,6 +19,29 @@ use crate::{
     BuilderError, MissingPackageTaskError, MissingRootTaskInTurboJsonError, TurboJsonLoader,
     loader::ChainLoaderAdapter,
 };
+
+/// Only propagate settings that describe each invocation independently.
+/// Shared outputs, ordering, overrides and execution controls keep the
+/// original command intact.
+fn can_distribute(config: &TaskConfig) -> bool {
+    let mut remainder = config.clone();
+    remainder.tags = None;
+    remainder.inputs = None;
+    remainder.description = None;
+    remainder.env = None;
+    remainder.pass_through_env = None;
+    remainder == TaskConfig::default()
+}
+
+/// Execution controls that cannot be inherited by independently executed
+/// children; cache, outputs, inputs, environment, and validation dependencies
+/// still carry.
+fn inheritable_defaults(mut config: TaskConfig) -> TaskConfig {
+    config.persistent = None;
+    config.interruptible = None;
+    config.interactive = None;
+    config
+}
 
 /// Memo key for resolved task definitions: the turbo.json chain (by
 /// address; loader-owned for the duration of a build), the task name, and
@@ -177,6 +201,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
         def_memo: &mut HashMap<TaskDefMemoKey, TaskDefinition>,
+        variant_inputs: &mut HashMap<PackageName, VariantInputExclusions>,
     ) -> Result<TaskDefinition, BuilderError> {
         let package_name = PackageName::from(task_id.package());
         let turbo_json_chain = chains.chain(&package_name)?;
@@ -261,7 +286,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         }
 
         let chain_definitions = Self::resolve_task_definitions_from_chain(
-            turbo_json_chain,
+            &turbo_json_chain,
             task_id,
             task_name,
             &keys,
@@ -300,6 +325,71 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 .into_iter()
                 .map(|(definition, _)| definition),
         );
+        // Resolve the same defaults when running a variant directly (e.g. on
+        // a separate CI worker) as when reaching it through the aggregate.
+        if let NativeTaskExecution::Command(command) = &native_execution
+            && let Some(parent) = command.expansion_parent.as_deref()
+        {
+            let parent_id = Spanned::new(TaskId::new(task_id.package(), parent));
+            let parent_keys = TaskKeys::new(
+                &parent_id,
+                self.package_graph.package_selectors(&package_name),
+            );
+            let definitions = Self::resolve_task_definitions_from_chain(
+                &turbo_json_chain,
+                &parent_id,
+                &TaskName::from(parent),
+                &parent_keys,
+                self.is_single,
+                self.should_validate_engine,
+                true,
+            )?;
+            let mut defaults =
+                TaskConfig::from_iter(definitions.into_iter().map(|(config, _)| config));
+            if let Some(batch) = command.batch_parent() {
+                let batch_id = Spanned::new(TaskId::new(task_id.package(), batch));
+                let batch_keys = TaskKeys::new(
+                    &batch_id,
+                    self.package_graph.package_selectors(&package_name),
+                );
+                let definitions = Self::resolve_task_definitions_from_chain(
+                    &turbo_json_chain,
+                    &batch_id,
+                    &TaskName::from(batch),
+                    &batch_keys,
+                    self.is_single,
+                    self.should_validate_engine,
+                    true,
+                )?;
+                let batch_defaults =
+                    TaskConfig::from_iter(definitions.into_iter().map(|(config, _)| config));
+                defaults.merge(batch_defaults);
+            }
+            let mut defaults = inheritable_defaults(defaults);
+            if let Some(depends_on) = defaults.depends_on.as_mut() {
+                let child = task_id.task();
+                let package = task_id.package();
+                depends_on.value.retain(|entry| {
+                    let dependency = entry.task();
+                    !(!entry.is_topological()
+                        && dependency.task() == child
+                        && dependency.package().is_none_or(|pkg| pkg == package))
+                });
+            }
+            // Direct aliases inherit the batch's inputs and environment,
+            // but only expansion children should be selected by its tags.
+            let direct_child = package_context
+                .as_ref()
+                .and_then(|context| context.native_tasks().get(parent))
+                .and_then(|task| task.command())
+                .and_then(|command| command.expansion())
+                .is_some_and(|children| children.iter().any(|name| name == task_id.task()));
+            if !direct_child {
+                defaults.tags = None;
+            }
+            defaults.merge(processed_task_definition);
+            processed_task_definition = defaults;
+        }
         // An expanded command is an alternative to executing the original,
         // not extra work. Keep that command if its configuration or arguments
         // would be lost by moving execution to independently resolved tasks.
@@ -308,7 +398,42 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let can_expand = !self.tasks_only
             && !keep_command
             && pass_through.is_none()
-            && processed_task_definition == TaskConfig::default();
+            && matches!(&native_execution, NativeTaskExecution::Command(command) if command.expansion().is_some())
+            && can_distribute(&processed_task_definition);
+        // A batch combines several named target tasks into one Cargo
+        // invocation. If any member has its own configuration (dependencies,
+        // environment, opt-out), run the named members separately so those
+        // settings are not lost inside the batch. Direct --only or
+        // pass-through invocations keep the batch command because dependencies
+        // are filtered out or arguments cannot be distributed.
+        let mut fallback_members = None;
+        if !self.tasks_only
+            && !keep_command
+            && pass_through.is_none()
+            && let NativeTaskExecution::Command(command) = &native_execution
+            && !command.batch_members().is_empty()
+        {
+            for member in command.batch_members() {
+                let member_id = Spanned::new(TaskId::new(task_id.package(), member.as_str()));
+                let member_keys = TaskKeys::new(
+                    &member_id,
+                    self.package_graph.package_selectors(&package_name),
+                );
+                let definitions = Self::resolve_task_definitions_from_chain(
+                    &turbo_json_chain,
+                    &member_id,
+                    &TaskName::from(member.as_str()),
+                    &member_keys,
+                    self.is_single,
+                    self.should_validate_engine,
+                    true,
+                )?;
+                if !definitions.is_empty() {
+                    fallback_members = Some(command.batch_members().to_vec());
+                    break;
+                }
+            }
+        }
         let had_explicit_cache = processed_task_definition.cache.is_some();
         if let Some(context) = package_context.as_ref() {
             let defaults = native_contract
@@ -334,7 +459,15 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
         let dependencies = match (&task_def.command, &native_execution) {
             (None, NativeTaskExecution::Aggregate(dependencies)) => Some(dependencies.as_ref()),
-            (None, NativeTaskExecution::Command(command)) if can_expand => command.expansion(),
+            (None, NativeTaskExecution::Command(command)) => {
+                if let Some(members) = fallback_members.as_deref() {
+                    Some(members)
+                } else if can_expand {
+                    command.expansion()
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         if let Some(dependencies) = dependencies {
@@ -449,6 +582,21 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 wants_automatic_inputs,
                 &context,
             ) {
+                // A replacement command can read more than the inferred variant.
+                if wants_automatic_inputs
+                    && pass_through.is_none()
+                    && task_def.command.is_none()
+                    && matches!(&native_execution, NativeTaskExecution::Command(command) if command.expansion_parent.is_some())
+                {
+                    let exclusions = variant_inputs.entry(package).or_insert_with(|| {
+                        package_context
+                            .task_contract()
+                            .variant_input_exclusions(package_context)
+                    });
+                    if let Some(globs) = exclusions.get(task_id.task()) {
+                        derived.input_globs.extend_from_slice(globs);
+                    }
+                }
                 validate_forbidden_outputs(task_id.as_inner(), &task_def, &derived)?;
                 if task_io_env_exclusion_conflict(
                     &task_def.env,
@@ -504,7 +652,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let selectors = self.package_graph.package_selectors(&package_name);
         let keys = TaskKeys::new(task_id, selectors);
         Ok(Self::resolve_task_definitions_from_chain(
-            turbo_json_chain,
+            &turbo_json_chain,
             task_id,
             task_name,
             &keys,
@@ -526,7 +674,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     /// (the file scopes it). The tag drives `command` precedence (see
     /// [`resolve_command_override`]).
     fn resolve_task_definitions_from_chain(
-        turbo_json_chain: Vec<&TurboJson>,
+        turbo_json_chain: &[&TurboJson],
         task_id: &Spanned<TaskId>,
         task_name: &TaskName,
         keys: &TaskKeys,
@@ -538,7 +686,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
         // Walk from most to least specific so an inheritance reset also
         // skips overridden definitions within the same file.
-        for (index, config) in turbo_json_chain.into_iter().enumerate().rev() {
+        for (index, config) in turbo_json_chain.iter().enumerate().rev() {
             for (raw, scoped) in keys.matches(config, true).rev() {
                 let definition = TaskConfig::from_raw(raw.clone(), &config.future_flags)?;
                 let reset = raw

@@ -64,6 +64,7 @@ use self::{
     parse::{Db, push_issue},
 };
 use crate::{
+    recognizers::util::{Args, DoubleDash, WordArg},
     registry::{Recognition, RecognizeCx, Recognizer},
     sources::{DiscoveredTask, SourceCx, TaskSource, Workspace},
     spec::{Command, OutputKind, TaskId, TaskRef, TaskSpec},
@@ -1022,33 +1023,57 @@ impl Recognizer for MakeRun {
             cx.whole_package(out, "make with computed arguments");
             return Recognition::Partial;
         }
+        const MAKE_VALUE_FLAGS: &[&str] = &[
+            "-C",
+            "--directory",
+            "-f",
+            "--file",
+            "--makefile",
+            "-o",
+            "-W",
+            "-I",
+            "--old-file",
+            "--assume-old",
+            "--what-if",
+            "--new-file",
+            "--assume-new",
+            "--include-dir",
+            "-O",
+        ];
         let mut dir = cmd.cwd.clone();
         let mut file: Option<String> = None;
         let mut targets = Vec::new();
-        let words: Vec<&str> = cmd.args().collect();
-        let mut i = 0;
-        while i < words.len() {
-            let w = words[i];
-            i += 1;
-            let take = |i: &mut usize| -> Option<String> {
-                let v = words.get(*i).map(|s| s.to_string());
-                *i += 1;
-                v
+        let mut args = Args::new(cmd, 0, MAKE_VALUE_FLAGS).double_dash(DoubleDash::Word);
+        while let Some(arg) = args.next_word_arg() {
+            let (word, value) = match arg {
+                WordArg::Opt { word, value, .. } => (word, value),
+                WordArg::Pos { word, .. } => (word, None),
+            };
+            let w = word.text.as_str();
+            let take = |args: &mut Args<'_>, value: Option<&str>| -> Option<String> {
+                if let Some(v) = value {
+                    return Some(v.to_string());
+                }
+                args.take_word().map(|w| w.text.clone())
             };
             match w {
                 "-C" | "--directory" => {
-                    if let Some(d) = take(&mut i) {
+                    if let Some(d) = take(&mut args, value) {
                         dir = fsx::join(&dir, &d);
                     }
                 }
-                "-f" | "--file" | "--makefile" => file = take(&mut i),
+                "-f" | "--file" | "--makefile" => file = take(&mut args, value),
                 "-o" | "-W" | "-I" | "--old-file" | "--assume-old" | "--what-if" | "--new-file"
                 | "--assume-new" | "--include-dir" | "-O" => {
-                    let _ = take(&mut i);
+                    let _ = take(&mut args, value);
                 }
                 "-j" | "--jobs" | "-l" | "--load-average" | "--max-load" => {
-                    if words.get(i).is_some_and(|n| n.parse::<f64>().is_ok()) {
-                        i += 1;
+                    if args
+                        .remaining_words()
+                        .first()
+                        .is_some_and(|n| n.text.parse::<f64>().is_ok())
+                    {
+                        let _ = args.take_word();
                     }
                 }
                 "-n" | "--dry-run" | "--just-print" | "--recon" | "-q" | "--question" | "-p"

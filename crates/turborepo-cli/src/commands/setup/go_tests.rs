@@ -151,6 +151,7 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
                 rust: eligible.cargo(),
             },
         )?;
+        let session = turborepo_setup::SetupSession::new();
         report = Some(plan::report(
             &discovery,
             snapshot,
@@ -172,6 +173,7 @@ fn proposed(f: &Fixture, upstream: &LoopbackServer, flags: &[&str]) -> Result<St
             &catalog::Resolver,
             || Ok(f.owned.policy_at(&root.join("apps/web/src"))?),
             &|_| {},
+            &session,
         )?);
         Ok(0)
     })

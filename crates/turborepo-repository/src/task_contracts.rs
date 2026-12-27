@@ -13,6 +13,9 @@ use std::{any::Any, borrow::Cow, collections::BTreeMap, fmt::Debug, sync::Arc};
 pub use crate::native_tasks::TaskEntrypoint;
 use crate::toolchain::{TaskDefaults, ToolchainId};
 
+/// Variants in the same batch share one list of excluded file globs.
+pub type VariantInputExclusions = BTreeMap<String, Arc<[String]>>;
+
 /// Groups scopes whose preferred entrypoints compete with one another.
 /// Deliberately independent from ecosystem provenance.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -107,6 +110,15 @@ pub trait TaskContract: TaskContractEq + Debug + Send + Sync + 'static {
     /// per-task [`crate::native_tasks::NativeTaskContract`].
     fn derives_task_io(&self, _task: &str) -> bool {
         false
+    }
+
+    /// Source exclusions specific to inferred variants. Computed once per
+    /// scope and plan, not stored in repository knowledge across watch runs.
+    fn variant_input_exclusions(
+        &self,
+        _package: &crate::package_graph::PackageTaskContext<'_>,
+    ) -> VariantInputExclusions {
+        BTreeMap::new()
     }
 
     /// Derives task-specific hash wiring for `task`.
@@ -374,6 +386,16 @@ impl ScopeTaskContract {
                 .dynamic
                 .as_deref()
                 .is_some_and(|contract| contract.derives_task_io(task))
+    }
+
+    pub fn variant_input_exclusions(
+        &self,
+        package: &crate::package_graph::PackageTaskContext<'_>,
+    ) -> VariantInputExclusions {
+        self.dynamic
+            .as_deref()
+            .map(|contract| contract.variant_input_exclusions(package))
+            .unwrap_or_default()
     }
 
     pub fn derived_task_io(
@@ -788,9 +810,8 @@ mod tests {
             package_json::DependencyKind,
             relationships::Relationship,
             toolchain::{
-                DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-                DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, TaskIOContext,
-                TaskIOEnvironment, WorkspaceRoot,
+                DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
+                RepositoryContributor, TaskIOContext, TaskIOEnvironment, WorkspaceRoot,
             },
         };
 
@@ -803,65 +824,66 @@ mod tests {
                 ToolchainId::new("gleam")
             }
 
-            fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-                Box::pin(async move {
-                    let env = TaskEnvironmentRequirement::new(
-                        TaskEnvironmentDomain::new("gleam-task-io"),
-                        vec!["GLEAM_ENV"],
-                    );
-                    let app_contract = ScopeTaskContract::dynamic(
-                        ToolchainId::new("gleam"),
-                        Some(env.clone()),
-                        Arc::new(StubTaskContract {
-                            tag: "app",
-                            participation: DependencySourceInputs::Include,
-                            exclusions: Vec::new(),
-                        }),
-                    )
-                    .with_entrypoint_domain(TaskEntrypointDomain::new("gleam"));
-                    let lib_contract = ScopeTaskContract::dynamic(
-                        ToolchainId::new("gleam"),
-                        Some(env),
-                        Arc::new(StubTaskContract {
-                            tag: "lib",
-                            participation: DependencySourceInputs::Include,
-                            exclusions: vec!["build".to_string()],
-                        }),
-                    )
-                    .with_entrypoint_domain(TaskEntrypointDomain::new("gleam"));
+            fn discover_packages(
+                &self,
+            ) -> Result<crate::toolchain::DiscoveredPackages, crate::toolchain::Error> {
+                let env = TaskEnvironmentRequirement::new(
+                    TaskEnvironmentDomain::new("gleam-task-io"),
+                    vec!["GLEAM_ENV"],
+                );
+                let app_contract = ScopeTaskContract::dynamic(
+                    ToolchainId::new("gleam"),
+                    Some(env.clone()),
+                    Arc::new(StubTaskContract {
+                        tag: "app",
+                        participation: DependencySourceInputs::Include,
+                        exclusions: Vec::new(),
+                    }),
+                )
+                .with_entrypoint_domain(TaskEntrypointDomain::new("gleam"));
+                let lib_contract = ScopeTaskContract::dynamic(
+                    ToolchainId::new("gleam"),
+                    Some(env),
+                    Arc::new(StubTaskContract {
+                        tag: "lib",
+                        participation: DependencySourceInputs::Include,
+                        exclusions: vec!["build".to_string()],
+                    }),
+                )
+                .with_entrypoint_domain(TaskEntrypointDomain::new("gleam"));
 
-                    let app = DiscoveredPackage::package(
-                        Some("gleam-app".to_string()),
-                        self.root.join_components(&["apps", "app", "gleam.toml"]),
-                    )
-                    .with_native_relationships(vec![Relationship::internal(
-                        "gleam-lib",
-                        DependencyKind::Production,
-                    )])
-                    .with_task_contract(app_contract);
-                    let lib = DiscoveredPackage::package(
-                        Some("gleam-lib".to_string()),
-                        self.root
-                            .join_components(&["packages", "lib", "gleam.toml"]),
-                    )
-                    .with_native_relationships(Vec::new())
-                    .with_task_contract(lib_contract);
+                let app = DiscoveredPackage::package(
+                    Some("gleam-app".to_string()),
+                    self.root.join_components(&["apps", "app", "gleam.toml"]),
+                )
+                .with_native_relationships(vec![Relationship::internal(
+                    "gleam-lib",
+                    DependencyKind::Production,
+                )])
+                .with_task_contract(app_contract);
+                let lib = DiscoveredPackage::package(
+                    Some("gleam-lib".to_string()),
+                    self.root
+                        .join_components(&["packages", "lib", "gleam.toml"]),
+                )
+                .with_native_relationships(Vec::new())
+                .with_task_contract(lib_contract);
 
-                    Ok(DiscoveredPackages::new(
-                        vec![app, lib],
-                        vec![WorkspaceRoot::new("gleam", self.root.clone())],
-                    ))
-                })
+                Ok(DiscoveredPackages::new(
+                    vec![app, lib],
+                    vec![WorkspaceRoot::new("gleam", self.root.clone())],
+                ))
             }
 
-            fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-                Box::pin(async move {
-                    let discovered = self.discover_packages().await?;
-                    Ok(DiscoveredPackageScopes::from_full_observation(
-                        discovered.packages(),
-                        discovered.workspace_roots(),
-                    ))
-                })
+            fn discover_package_scopes(
+                &self,
+            ) -> Result<crate::toolchain::DiscoveredPackageScopes, crate::toolchain::Error>
+            {
+                let discovered = self.discover_packages()?;
+                Ok(DiscoveredPackageScopes::from_full_observation(
+                    discovered.packages(),
+                    discovered.workspace_roots(),
+                ))
             }
         }
 

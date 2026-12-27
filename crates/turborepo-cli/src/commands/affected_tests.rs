@@ -27,7 +27,7 @@ impl AffectedTests for CargoAffectedTests {
         Box::pin(async move {
             let cargo: Vec<&InferredCommand<'_>> = tasks
                 .iter()
-                .filter(|task| is_cargo_workspace_test(&task.argv))
+                .filter(|task| task.id.task() == "test" && is_cargo_workspace_test(&task.argv))
                 .collect();
             if cargo.is_empty() {
                 return HashMap::new();
@@ -63,20 +63,22 @@ impl AffectedTests for CargoAffectedTests {
                             else {
                                 continue;
                             };
-                            let Some(members) = context
-                                .task_contract()
-                                .contract::<CargoTaskContract>()
-                                .and_then(CargoTaskContract::workspace_members)
+                            let Some(contract) =
+                                context.task_contract().contract::<CargoTaskContract>()
                             else {
+                                continue;
+                            };
+                            let Some(members) = contract.workspace_members() else {
                                 continue;
                             };
                             let selection = session.affected_cargo_packages(
                                 members,
+                                contract.excluded_tests(),
                                 cx.scm_base.map(str::to_owned),
                                 cx.scm_head.map(str::to_owned),
                                 cx.probe_env,
                             );
-                            let selected = match selection {
+                            let mut selected = match selection {
                                 Ok(Some(selected)) => {
                                     selected_any = true;
                                     selected
@@ -87,8 +89,25 @@ impl AffectedTests for CargoAffectedTests {
                                     continue;
                                 }
                             };
-                            let crates = members.values().cloned().collect();
+                            let crates: BTreeSet<String> = members
+                                .values()
+                                .filter(|name| contract.includes_tests(name))
+                                .cloned()
+                                .collect();
+                            selected
+                                .packages
+                                .retain(|name, _| contract.includes_tests(name));
+                            selected.features.retain(|feature| {
+                                feature
+                                    .split_once('/')
+                                    .is_some_and(|(name, _)| contract.includes_tests(name))
+                            });
                             let result = narrow_cargo_test(&crates, &selected);
+                            // A full selection has nothing to replace. Keep the
+                            // same graph and hashes as a clean workspace run.
+                            if matches!(&result, Narrowed::Args(args) if args.is_empty()) {
+                                continue;
+                            }
                             match &result {
                                 Narrowed::Args(_) | Narrowed::Cargo { .. } => note(format!(
                                     "affected tests: {} runs the tests of {} of {} crates",
@@ -123,7 +142,7 @@ fn note(message: String) {
 /// Whether `argv` is the inferred command that runs the tests of a whole
 /// Cargo workspace.
 fn is_cargo_workspace_test(argv: &[String]) -> bool {
-    argv == ["cargo", "test", "--workspace", "--locked"]
+    matches!(argv, [cargo, test, scope, locked, ..] if cargo == "cargo" && test == "test" && scope == "--workspace" && locked == "--locked")
 }
 
 /// Cargo applies `--test` to every package in one invocation. Keep the

@@ -804,8 +804,8 @@ mod test {
         relationships::{DependencyKind, Relationship, RelationshipTarget},
         test_support::StaticPackageDiscovery,
         toolchain::{
-            DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackages, RepositoryContributor,
-            ToolchainId, WorkspaceRoot,
+            DiscoveredPackage, DiscoveredPackages, RepositoryContributor, ToolchainId,
+            WorkspaceRoot,
         },
     };
     use turborepo_spanned::Spanned;
@@ -856,35 +856,39 @@ mod test {
             ToolchainId::new("aggregate-test")
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                let root = self
-                    .definition_path
-                    .parent()
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| self.definition_path.clone());
-                Ok(DiscoveredPackages::new(
-                    vec![DiscoveredPackage::aggregate(
-                        "cargo-workspace".to_string(),
-                        self.definition_path.clone(),
-                    )],
-                    vec![WorkspaceRoot::new("cargo", root)],
-                ))
-            })
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            let root = self
+                .definition_path
+                .parent()
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| self.definition_path.clone());
+            Ok(DiscoveredPackages::new(
+                vec![DiscoveredPackage::aggregate(
+                    "cargo-workspace".to_string(),
+                    self.definition_path.clone(),
+                )],
+                vec![WorkspaceRoot::new("cargo", root)],
+            ))
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let output = self.discover_packages().await?;
-                Ok(
-                    turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
-                        output.packages(),
-                        output.workspace_roots(),
-                    ),
-                )
-            })
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            let output = self.discover_packages()?;
+            Ok(
+                turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
+                    output.packages(),
+                    output.workspace_roots(),
+                ),
+            )
         }
     }
 
@@ -1869,21 +1873,27 @@ mod test {
             self.id.clone()
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async { Ok(self.output.clone()) })
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
+            Ok(self.output.clone())
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async {
-                Ok(
-                    turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
-                        self.output.packages(),
-                        self.output.workspace_roots(),
-                    ),
-                )
-            })
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            Ok(
+                turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
+                    self.output.packages(),
+                    self.output.workspace_roots(),
+                ),
+            )
         }
     }
 

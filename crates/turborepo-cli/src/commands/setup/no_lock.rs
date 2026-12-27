@@ -4,7 +4,7 @@
 use std::{io, path::Path};
 
 use turborepo_setup::{
-    Preparation, ephemeral_reconcile,
+    Preparation, SetupSession, ephemeral_reconcile,
     host_tools::HostToolConfig,
     lock::{Installation, Snapshot, reconcile},
     native_baseline::NativeRecord,
@@ -25,6 +25,7 @@ pub(super) fn run(
     host_config: &HostToolConfig,
     transports: Option<provision::Transports>,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
+    setup: &SetupSession,
 ) -> Result<ToolReport, Error> {
     let platform = provision::platform()?;
     // Name what is missing or unsupported instead of the record's generic
@@ -74,12 +75,6 @@ pub(super) fn run(
     let sources = transports.map(Ok).unwrap_or_else(|| {
         provision::Transports::official(&policy, discovery.policy().mirrors())
     })?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|source| {
-            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
-        })?;
     // Fixed order, retained through discovery/policy checks and atomic selection.
     let guard = snapshot.guard()?;
     check()?;
@@ -116,12 +111,15 @@ pub(super) fn run(
             false,
             |request| {
                 checked().map_err(|e| reconcile::Error::Resolution(e.to_string()))?;
-                runtime
+                setup
                     .block_on(turborepo_setup::js_resolution::resolve(
                         request,
                         &sources.node,
                         &sources.registry,
                     ))
+                    .map_err(|source| {
+                        reconcile::Error::Resolution(format!("setup runtime: {source}"))
+                    })?
                     .map_err(|e| reconcile::Error::Resolution(e.to_string()))
             },
             checked,
@@ -169,34 +167,38 @@ pub(super) fn run(
     }
     desired.extend(pnpm.as_ref().map(|plan| plan.inventory_tool().clone()));
     desired.extend(npm.as_ref().map(|plan| plan.inventory_tool().clone()));
-    let (prepared_node, prepared_manager) = runtime.block_on(async {
-        let node = match &node {
-            Some(node) => {
-                node.prepare(&session, &desired, &sources.node, Preparation::IfNeeded)
-                    .await?
+    let (prepared_node, prepared_manager) = setup
+        .block_on(async {
+            let node = match &node {
+                Some(node) => {
+                    node.prepare(&session, &desired, &sources.node, Preparation::IfNeeded)
+                        .await?
+                }
+                None => None,
+            };
+            checked().map_err(|source| {
+                crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+            })?;
+            if let Some(staged) = &staged {
+                staged.check(&snapshot)?;
             }
-            None => None,
-        };
-        checked().map_err(|source| {
+            // npm and pnpm share the exact, integrity-verified registry transport.
+            let manager = match (&pnpm, &npm) {
+                (Some(plan), _) => {
+                    plan.prepare(&session, &desired, &sources.pnpm, Preparation::IfNeeded)
+                        .await?
+                }
+                (_, Some(plan)) => {
+                    plan.prepare(&session, &desired, &sources.pnpm, Preparation::IfNeeded)
+                        .await?
+                }
+                _ => None,
+            };
+            Ok::<_, Error>((node, manager))
+        })
+        .map_err(|source| {
             crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
-        })?;
-        if let Some(staged) = &staged {
-            staged.check(&snapshot)?;
-        }
-        // npm and pnpm share the exact, integrity-verified registry transport.
-        let manager = match (&pnpm, &npm) {
-            (Some(plan), _) => {
-                plan.prepare(&session, &desired, &sources.pnpm, Preparation::IfNeeded)
-                    .await?
-            }
-            (_, Some(plan)) => {
-                plan.prepare(&session, &desired, &sources.pnpm, Preparation::IfNeeded)
-                    .await?
-            }
-            _ => None,
-        };
-        Ok::<_, Error>((node, manager))
-    })?;
+        })??;
     checked().map_err(|source| {
         crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
     })?;

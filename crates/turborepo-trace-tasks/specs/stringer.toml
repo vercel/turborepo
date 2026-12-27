@@ -1,0 +1,36 @@
+# `stringer` / `enumer`: `stringer -type T[-output f] [-trimprefix x ...] [dir|files]`.
+# The package is the first positional directory (a `.go` file names its
+# directory), else the cwd. `-output` is the output, else `-type`'s first name
+# (lower-cased) plus the tool's suffix in the package. `enumer` has its own
+# suffix and toolchain.
+id = "stringer"
+programs = ["stringer", "enumer"]
+flags = ["-type", "-output", "-trimprefix", "-tags", "-transform", "-addprefix", "-comment"]
+
+[values]
+type_name = { flag = "-type", one = true, first_sep = ",", lowercase = true }
+dir = { pos = 0, dir_if = ".go", absolute = true, default = "." }
+out_stringer = { flag = "-output", one = true, default = "${dir}/${type_name}_string.go" }
+out_enumer = { flag = "-output", one = true, default = "${dir}/${type_name}_enumer.go" }
+
+[[variant]]
+when = ["@program=stringer"]
+rules = [
+  { tool = "go:golang.org/x/tools/cmd/stringer" },
+  { go_module = "@cwd" },
+  { output = "out_stringer", raw = true, when = ["@present=out_stringer"] },
+  { go_package = "dir", when = ["@present=out_stringer"] },
+  { input = "@args", suffix = ".go", when = ["@present=out_stringer"] },
+  { uncertain = "parse_incomplete", detail = "`stringer` without -type", on = "dir", when = ["@empty=out_stringer"] },
+]
+
+[[variant]]
+when = ["@program=enumer"]
+rules = [
+  { tool = "go:github.com/dmarkham/enumer" },
+  { go_module = "@cwd" },
+  { output = "out_enumer", raw = true, when = ["@present=out_enumer"] },
+  { go_package = "dir", when = ["@present=out_enumer"] },
+  { input = "@args", suffix = ".go", when = ["@present=out_enumer"] },
+  { uncertain = "parse_incomplete", detail = "`enumer` without -type", on = "dir", when = ["@empty=out_enumer"] },
+]

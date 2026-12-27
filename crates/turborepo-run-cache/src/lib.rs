@@ -812,22 +812,24 @@ impl TaskCache {
         let (mut user_files, followed_outputs) = if validated_inclusions.is_empty() {
             (HashSet::new(), HashSet::new())
         } else {
-            let files_to_be_cached = globwalk::globwalk(
-                &self.run_cache.repo_root,
-                &validated_inclusions,
-                &validated_exclusions,
-                globwalk::WalkType::All,
-            )?;
-            let followed_outputs = expand_symlinked_output_roots(
-                &self.run_cache.repo_root,
-                &validated_inclusions,
-                &validated_exclusions,
-            )?;
-            let merged = files_to_be_cached
-                .into_iter()
-                .chain(followed_outputs.iter().cloned())
-                .collect::<HashSet<_>>();
-            (merged, followed_outputs)
+            turborepo_blocking::block_in_place(|| {
+                let files_to_be_cached = globwalk::globwalk(
+                    &self.run_cache.repo_root,
+                    &validated_inclusions,
+                    &validated_exclusions,
+                    globwalk::WalkType::All,
+                )?;
+                let followed_outputs = expand_symlinked_output_roots(
+                    &self.run_cache.repo_root,
+                    &validated_inclusions,
+                    &validated_exclusions,
+                )?;
+                let merged = files_to_be_cached
+                    .into_iter()
+                    .chain(followed_outputs.iter().cloned())
+                    .collect::<HashSet<_>>();
+                Ok::<_, Error>((merged, followed_outputs))
+            })?
         };
 
         if !user_files.is_empty() {
@@ -2231,6 +2233,28 @@ mod test {
         ))
         .unwrap();
 
+        assert!(task_cache.expanded_outputs().contains(&expected));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_outputs_walks_outputs_on_a_multi_thread_runtime() {
+        let temp = tempdir().unwrap();
+        let repo_dir = temp.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join("dist")).unwrap();
+        std::fs::write(repo_dir.join("dist/output.txt"), b"output").unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.as_path()).unwrap();
+        let mut task_cache = task_cache_for_outputs(&repo_root, vec!["dist/**".to_string()]);
+
+        task_cache
+            .save_outputs(Duration::from_millis(10))
+            .await
+            .unwrap();
+
+        let expected = AnchoredSystemPathBuf::try_from(format!(
+            "dist{}output.txt",
+            std::path::MAIN_SEPARATOR_STR
+        ))
+        .unwrap();
         assert!(task_cache.expanded_outputs().contains(&expected));
     }
 

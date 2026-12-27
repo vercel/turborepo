@@ -17,8 +17,8 @@ use crate::{
     recognizers::{
         run::package_name,
         util::{
-            Args, add_code_config, add_glob, add_path_input, find_config, find_up, flag,
-            load_js_config, opt, opts, positionals, resolve_js_file, strings,
+            Arg, Args, DoubleDash, WordArg, add_code_config, add_glob, add_path_input, find_config,
+            find_up, flag, load_js_config, opt, opts, positionals, resolve_js_file, strings,
         },
     },
     registry::{Recognition, RecognizeCx, Recognizer},
@@ -1324,41 +1324,44 @@ impl Recognizer for Esbuild {
         out.tool("npm", "esbuild");
         let mut any = false;
         let mut partial = false;
-        for w in cmd.arg_words() {
-            let a = w.text.as_str();
-            if let Some(opt) = a.strip_prefix("--") {
-                let (k, v) = match opt.split_once('=') {
-                    Some((k, v)) => (k, Some(v)),
-                    None => match opt.split_once(':') {
-                        Some((k, v)) => (k, Some(v)),
-                        None => (opt, None),
-                    },
-                };
-                match (k, v) {
-                    ("outfile" | "outdir" | "metafile", Some(v)) => out.output(cmd.path(v)),
-                    ("tsconfig", Some(v)) => out.config(cmd.path(v)),
-                    ("inject", Some(v)) => {
-                        out.entry(resolve_js_file(cx.fs, &cmd.cwd, v), EntryLang::Js)
+        let args = Args::new(cmd, 0, &[])
+            .double_dash(DoubleDash::Word)
+            .split_colon()
+            .collect_words();
+        for arg in args {
+            match arg {
+                WordArg::Opt { name, value, .. } => {
+                    let Some(opt) = name.strip_prefix("--") else {
+                        continue;
+                    };
+                    match (opt, value) {
+                        ("outfile" | "outdir" | "metafile", Some(v)) => out.output(cmd.path(v)),
+                        ("tsconfig", Some(v)) => out.config(cmd.path(v)),
+                        ("inject", Some(v)) => {
+                            out.entry(resolve_js_file(cx.fs, &cmd.cwd, v), EntryLang::Js)
+                        }
+                        ("alias", Some(_)) | ("external", Some(_)) => {}
+                        _ => {}
                     }
-                    ("alias", Some(_)) | ("external", Some(_)) => {}
-                    _ => {}
                 }
-                continue;
-            }
-            if a.starts_with('-') {
-                continue;
-            }
-            any = true;
-            if w.dynamic {
-                partial = true;
-                continue;
-            }
-            // `out=in` entry syntax.
-            let src = a.split_once('=').map_or(a, |(_, s)| s);
-            if w.glob || crate::glob::is_glob(src) {
-                add_glob(cx.fs, &cmd.cwd, src, "esbuild entry glob", out);
-            } else {
-                out.entry(cmd.path(src), EntryLang::of(Path::new(src)));
+                WordArg::Pos { word, .. } => {
+                    let a = word.text.as_str();
+                    if a.starts_with('-') {
+                        continue;
+                    }
+                    any = true;
+                    if word.dynamic {
+                        partial = true;
+                        continue;
+                    }
+                    // `out=in` entry syntax.
+                    let src = a.split_once('=').map_or(a, |(_, s)| s);
+                    if word.glob || crate::glob::is_glob(src) {
+                        add_glob(cx.fs, &cmd.cwd, src, "esbuild entry glob", out);
+                    } else {
+                        out.entry(cmd.path(src), EntryLang::of(Path::new(src)));
+                    }
+                }
             }
         }
         if let Some(t) = find_up(cx.fs, &cmd.cwd, "tsconfig.json", Some(cx.repo_root)) {
@@ -1397,31 +1400,53 @@ impl Recognizer for Rollup {
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("npm", "rollup");
-        let words: Vec<&str> = cmd.args().collect();
+        const ROLLUP_VALUE_FLAGS: &[&str] = &[
+            "-i",
+            "--input",
+            "-o",
+            "--file",
+            "-d",
+            "--dir",
+            "-p",
+            "--plugin",
+            "-f",
+            "--format",
+            "-n",
+            "--name",
+            "-g",
+            "--globals",
+            "-e",
+            "--external",
+            "--environment",
+        ];
         let mut config: Option<PathBuf> = None;
         let mut use_config = false;
         let mut inputs = Vec::new();
-        let mut i = 0;
-        while i < words.len() {
-            let w = words[i];
-            i += 1;
-            let (k, inline) = match w.split_once('=') {
-                Some((k, v)) if k.starts_with('-') => (k, Some(v)),
-                _ => (w, None),
+        let mut args = Args::new(cmd, 0, ROLLUP_VALUE_FLAGS).double_dash(DoubleDash::Word);
+        while let Some(arg) = args.next_arg() {
+            let (k, inline) = match arg {
+                Arg::Pos("-") => continue,
+                Arg::Pos(p) => {
+                    inputs.push(p.to_string());
+                    continue;
+                }
+                Arg::Opt(k, v) => (k, v),
             };
             match k {
                 "-c" | "--config" => {
                     use_config = true;
                     let v = inline.or_else(|| {
-                        words
-                            .get(i)
-                            .copied()
-                            .filter(|n| !n.starts_with('-') && (n.contains('.') || n.contains('/')))
+                        args.peek_arg().and_then(|a| match a {
+                            Arg::Pos(n)
+                                if !n.starts_with('-') && (n.contains('.') || n.contains('/')) =>
+                            {
+                                args.next_arg();
+                                Some(n)
+                            }
+                            _ => None,
+                        })
                     });
                     if let Some(v) = v {
-                        if inline.is_none() {
-                            i += 1;
-                        }
                         // `-c node:pkg` loads a package config.
                         if let Some(pkg) = v.strip_prefix("node:") {
                             out.tool("npm", pkg);
@@ -1431,28 +1456,17 @@ impl Recognizer for Rollup {
                     }
                 }
                 "-i" | "--input" => {
-                    if let Some(v) = inline.or_else(|| words.get(i).copied()) {
-                        if inline.is_none() {
-                            i += 1;
-                        }
+                    if let Some(v) = inline {
                         inputs.push(v.to_string());
                     }
                 }
                 "-o" | "--file" | "-d" | "--dir" => {
-                    if let Some(v) = inline.or_else(|| words.get(i).copied()) {
-                        if inline.is_none() {
-                            i += 1;
-                        }
+                    if let Some(v) = inline {
                         out.output(cmd.path(v));
                     }
                 }
                 "-p" | "--plugin" | "-f" | "--format" | "-n" | "--name" | "-g" | "--globals"
-                | "-e" | "--external" | "--environment" => {
-                    if inline.is_none() {
-                        i += 1;
-                    }
-                }
-                p if !p.starts_with('-') => inputs.push(p.to_string()),
+                | "-e" | "--external" | "--environment" => {}
                 _ => {}
             }
         }

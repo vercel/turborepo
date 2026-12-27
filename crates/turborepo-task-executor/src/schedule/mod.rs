@@ -1799,6 +1799,23 @@ mod scheduler_tests {
             ))
         }
 
+        #[cfg(windows)]
+        fn ready_then_wait_command(marker: &AbsoluteSystemPathBuf) -> TaskCommandOverride {
+            let script = marker.parent().unwrap().join_component("ready-marker.bat");
+            std::fs::write(
+                script.as_std_path(),
+                "@echo ready>>\"%~1\"\r\n:loop\r\ngoto loop\r\n",
+            )
+            .unwrap();
+            TaskCommandOverride::Argv(vec![
+                "cmd.exe".to_string(),
+                "/C".to_string(),
+                script.as_str().to_owned(),
+                marker.as_str().to_owned(),
+            ])
+        }
+
+        #[cfg(not(windows))]
         fn ready_then_wait_command(marker: &AbsoluteSystemPathBuf) -> TaskCommandOverride {
             let node = which::which("node").expect("node is needed for the task executor tests");
             let marker = marker.as_str().replace('\\', "\\\\");

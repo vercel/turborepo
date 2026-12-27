@@ -14,7 +14,7 @@ use std::path::Path;
 use turborepo_trace_core::{Fsx, UncertaintyKind, fsx};
 
 use crate::{
-    recognizers::util::{Args, add_glob, find_up, opt, positionals},
+    recognizers::util::{Arg, Args, DoubleDash, add_glob, find_up, opt, positionals},
     registry::{Recognition, RecognizeCx, Recognizer},
     spec::{Command, EntryLang, TaskRef, TaskSpec},
 };
@@ -120,45 +120,31 @@ pub fn node_like(
     if !matches!(prog.as_str(), "node" | "nodejs" | "bun") {
         out.tool("npm", npm_package_of(&prog));
     }
-    let mut words: Vec<&str> = cmd.args().skip(skip).collect();
     // `tsx watch x`, `nodemon --exec`, `vite-node --watch`
-    if matches!(words.first(), Some(&"watch")) && prog == "tsx" {
-        words.remove(0);
-    }
+    let skip = match cmd.args().nth(skip) {
+        Some("watch") if prog == "tsx" => skip + 1,
+        _ => skip,
+    };
+    let mut args = Args::new(cmd, skip, NODE_VALUE_OPTS).double_dash(DoubleDash::Word);
     let mut result = Recognition::Full;
-    let mut i = 0;
     let mut test_mode = false;
     let mut script: Option<&str> = None;
-    while i < words.len() {
-        let w = words[i];
-        i += 1;
-        if w == "--" {
-            continue;
-        }
-        if !w.starts_with('-') || w == "-" {
-            script = Some(w);
-            break;
-        }
-        let (name, inline) = match w.split_once('=') {
-            Some((n, v)) => (n, Some(v)),
-            None => (w, None),
+    while let Some(arg) = args.next_arg() {
+        let (name, value) = match arg {
+            Arg::Pos(w) => {
+                script = Some(w);
+                break;
+            }
+            Arg::Opt(name, value) => (name, value),
         };
-        let value = if inline.is_some() {
-            inline
-        } else if NODE_VALUE_OPTS.contains(&name) {
-            let Some(v) = words.get(i).copied() else {
-                // The value is not there: the invocation is malformed, so what it
-                // runs is unknown. The scan stays inside the argument vector.
-                let why = format!("`{prog} {name}` without a value");
-                out.uncertain(UncertaintyKind::UnknownCommand, why.clone());
-                cx.whole_package(out, &why);
-                return Recognition::Partial;
-            };
-            i += 1;
-            Some(v)
-        } else {
-            None
-        };
+        if NODE_VALUE_OPTS.contains(&name) && value.is_none() {
+            // The value is not there: the invocation is malformed, so what it
+            // runs is unknown. The scan stays inside the argument vector.
+            let why = format!("`{prog} {name}` without a value");
+            out.uncertain(UncertaintyKind::UnknownCommand, why.clone());
+            cx.whole_package(out, &why);
+            return Recognition::Partial;
+        }
         match name {
             "--test" => test_mode = true,
             "-e" | "--eval" | "-p" | "--print" => {
@@ -189,6 +175,11 @@ pub fn node_like(
             _ => {}
         }
     }
+    let tail: Vec<&str> = args
+        .remaining_words()
+        .iter()
+        .map(|w| w.text.as_str())
+        .collect();
     if matches!(
         prog.as_str(),
         "ts-node" | "ts-node-esm" | "ts-node-dev" | "tsnd" | "tsx"
@@ -198,10 +189,7 @@ pub fn node_like(
     }
     if test_mode {
         // node --test [files|globs]; default: test files under the cwd.
-        let rest: Vec<&str> = script
-            .into_iter()
-            .chain(words[i..].iter().copied())
-            .collect();
+        let rest: Vec<&str> = script.into_iter().chain(tail.iter().copied()).collect();
         if rest.is_empty() {
             add_glob(
                 cx.fs,
@@ -246,7 +234,7 @@ pub fn node_like(
     out.entry(p, EntryLang::Js);
     // Arguments of the script that name files: inputs (a generator's schema
     // argument).
-    crate::recognizers::util::add_existing_files(cx.fs, cmd, &words[i..], out);
+    crate::recognizers::util::add_existing_files(cx.fs, cmd, &tail, out);
     result
 }
 
@@ -432,27 +420,11 @@ impl Recognizer for Python {
     }
     fn recognize(&self, cmd: &Command, cx: &RecognizeCx<'_>, out: &mut TaskSpec) -> Recognition {
         out.tool("system", "python");
-        let words: Vec<&str> = cmd.args().collect();
-        let mut i = 0;
-        while i < words.len() {
-            let w = words[i];
-            i += 1;
-            match w {
-                "-c" => {
-                    out.uncertain(UncertaintyKind::EvalLike, "`python -c` inline code");
-                    cx.whole_package(out, "`python -c` inline code");
-                    return Recognition::Partial;
-                }
-                "-m" => {
-                    let Some(m) = words.get(i) else {
-                        return Recognition::Partial;
-                    };
-                    let rest = cmd.shifted(i + 2);
-                    return python_module(cmd, m, &rest, cx, out);
-                }
-                // `python - args <<'EOF'`: the program is read from standard input; the words
-                // after `-` are its arguments, not a script.
-                "-" => {
+        let mut args = Args::new(cmd, 0, &["-W", "-X", "--check-hash-based-pycs"])
+            .double_dash(DoubleDash::Word);
+        while let Some(arg) = args.next_arg() {
+            match arg {
+                Arg::Pos("-") => {
                     out.uncertain(
                         UncertaintyKind::EvalLike,
                         "`python -` program from standard input",
@@ -460,14 +432,31 @@ impl Recognizer for Python {
                     cx.whole_package(out, "`python -` program from standard input");
                     return Recognition::Partial;
                 }
-                "-W" | "-X" | "--check-hash-based-pycs" => i += 1,
-                w if w.starts_with('-') => {}
-                f => {
+                Arg::Pos(f) => {
                     let p = cmd.path(f);
                     out.entry(p, EntryLang::Python);
-                    crate::recognizers::util::add_existing_files(cx.fs, cmd, &words[i..], out);
+                    let tail: Vec<&str> = args
+                        .remaining_words()
+                        .iter()
+                        .map(|w| w.text.as_str())
+                        .collect();
+                    crate::recognizers::util::add_existing_files(cx.fs, cmd, &tail, out);
                     return Recognition::Full;
                 }
+                Arg::Opt("-c", None) => {
+                    out.uncertain(UncertaintyKind::EvalLike, "`python -c` inline code");
+                    cx.whole_package(out, "`python -c` inline code");
+                    return Recognition::Partial;
+                }
+                Arg::Opt("-m", None) => {
+                    let at = args.last_at();
+                    let Some(m) = args.take_word().map(|w| w.text.as_str()) else {
+                        return Recognition::Partial;
+                    };
+                    let rest = cmd.shifted(at + 2);
+                    return python_module(cmd, m, &rest, cx, out);
+                }
+                _ => {}
             }
         }
         out.uncertain(UncertaintyKind::UnknownCommand, "`python` without a script");

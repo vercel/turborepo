@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use turborepo_repository::toolchain::{
-    DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-    DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId, WorkspaceRoot,
+    DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+    ToolchainId, WorkspaceRoot,
 };
 
 use super::*;
@@ -20,27 +20,33 @@ impl RepositoryContributor for Contributor {
         self.id.clone()
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async {
-            Ok(DiscoveredPackages::new(
-                vec![DiscoveredPackage::package(
-                    Some(self.name.to_string()),
-                    self.root
-                        .join_components(&["packages", self.directory, self.manifest]),
-                )],
-                vec![WorkspaceRoot::new(self.id.as_str(), self.root.clone())],
-            ))
-        })
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        Ok(DiscoveredPackages::new(
+            vec![DiscoveredPackage::package(
+                Some(self.name.to_string()),
+                self.root
+                    .join_components(&["packages", self.directory, self.manifest]),
+            )],
+            vec![WorkspaceRoot::new(self.id.as_str(), self.root.clone())],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async {
-            let full = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                full.packages(),
-                full.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let full = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            full.packages(),
+            full.workspace_roots(),
+        ))
     }
 }
 

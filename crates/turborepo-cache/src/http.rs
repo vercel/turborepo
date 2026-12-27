@@ -15,9 +15,10 @@ use tracing::debug;
 use turbopath::AbsoluteSystemPath;
 #[cfg(test)]
 use turbopath::AnchoredSystemPathBuf;
-use turborepo_api_client::{APIAuth, APIClient, CacheClient, CredentialProvider, Response};
+use turborepo_api_client::{
+    APIAuth, APIClient, ApiSession, Attempt, CacheClient, Response, SessionOutcome,
+};
 use turborepo_log::{CacheOutcome, RunEvent, RunEventSender};
-use turborepo_secret::Credential;
 use turborepo_vercel_api::ArtifactHeaders;
 
 use crate::{
@@ -211,21 +212,10 @@ struct PrefetchSlot {
     result: tokio::sync::oneshot::Receiver<(DownloadResult, tokio::sync::OwnedSemaphorePermit)>,
 }
 
-fn replace_api_auth_token(api_auth: &mut APIAuth, token: Credential) -> bool {
-    if api_auth.token == token {
-        return false;
-    }
-
-    api_auth.token = token;
-    true
-}
-
 pub(crate) struct HTTPCache {
     client: APIClient,
     signer_verifier: Option<ArtifactSignatureAuthenticator>,
-    api_auth: Arc<Mutex<APIAuth>>,
-    credential_provider: Arc<dyn CredentialProvider>,
-    recovery_lock: tokio::sync::Mutex<()>,
+    session: ApiSession,
     availability: RemoteAvailability,
     outage_breaker: crate::outage_breaker::OutageBreaker,
     run_events: Option<RunEventSender>,
@@ -238,8 +228,7 @@ impl HTTPCache {
     pub(crate) fn new(
         client: APIClient,
         opts: &CacheOpts,
-        api_auth: APIAuth,
-        credential_provider: Arc<dyn CredentialProvider>,
+        session: ApiSession,
         run_events: Option<RunEventSender>,
     ) -> Result<HTTPCache, Error> {
         let remote_cache_opts = opts.remote_cache_opts.as_ref();
@@ -248,9 +237,9 @@ impl HTTPCache {
             remote_cache_opts.is_some_and(|o| o.enforce_signature_key_length());
 
         let signer_verifier = if wants_signature {
+            let auth = session.auth();
             let authenticator = ArtifactSignatureAuthenticator::from_env(
-                api_auth
-                    .team_id
+                auth.team_id
                     .as_deref()
                     .unwrap_or_default()
                     .as_bytes()
@@ -283,9 +272,7 @@ impl HTTPCache {
             client,
             signer_verifier,
             uploads: Arc::new(Mutex::new(HashMap::new())),
-            api_auth: Arc::new(Mutex::new(api_auth)),
-            credential_provider,
-            recovery_lock: tokio::sync::Mutex::new(()),
+            session,
             availability: RemoteAvailability::new(),
             outage_breaker: Default::default(),
             run_events,
@@ -381,59 +368,6 @@ impl HTTPCache {
         }
     }
 
-    /// Only one operation may recover a rejected token. Waiters whose request
-    /// used that token retry with the replacement instead of recovering again.
-    async fn try_refresh_token(&self, access: RemoteAccess, rejected_token: &Credential) -> bool {
-        let _recovery_guard = self.recovery_lock.lock().await;
-        if self.is_disabled_for(access) {
-            return false;
-        }
-
-        // Drop the std mutex guard before awaiting recovery.
-        let current_token = {
-            self.api_auth
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .token
-                .clone()
-        };
-        if current_token != *rejected_token {
-            return true;
-        }
-
-        let recovered = match self
-            .credential_provider
-            .recover_after_forbidden(&current_token)
-            .await
-        {
-            Ok(Some(new_token)) => {
-                let mut auth = self
-                    .api_auth
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if replace_api_auth_token(&mut auth, new_token) {
-                    debug!("Successfully recovered auth token for cache operations");
-                    true
-                } else {
-                    debug!("Recovered auth token matched the current token; skipping retry");
-                    false
-                }
-            }
-            Ok(None) => {
-                debug!("No replacement token available after forbidden response");
-                false
-            }
-            Err(e) => {
-                debug!("Failed to recover token after forbidden response: {e:?}");
-                false
-            }
-        };
-        if !recovered {
-            self.disable_after_forbidden_for(access);
-        }
-        recovered
-    }
-
     /// Helper method to execute a cache operation with automatic token refresh
     /// on 403 errors.
     async fn execute_with_token_refresh<T, F, Fut>(
@@ -473,42 +407,44 @@ impl HTTPCache {
         if self.is_disabled_for(access) {
             return Err(Error::ForbiddenRemoteCacheWrite);
         }
-        let api_auth = self
-            .api_auth
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let rejected_token = api_auth.token.clone();
-        match operation(api_auth).await {
-            Ok(result) => Ok(result),
-            Err(err) if err.is_auth_rejection() => {
-                if self.try_refresh_token(access, &rejected_token).await {
-                    let refreshed_auth = self
-                        .api_auth
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    match operation(refreshed_auth).await {
-                        Err(err) if err.is_auth_rejection() => {
-                            self.disable_after_forbidden_for(access);
-                            Err(Error::ForbiddenRemoteCacheWrite)
+        let outcome = self
+            .session
+            .run_with_guard(
+                |auth| {
+                    let future = operation(auth);
+                    async move {
+                        match future.await {
+                            Ok(value) => Attempt::Done(value),
+                            Err(err) if err.is_auth_rejection() => Attempt::Rejected(err),
+                            Err(err) => Attempt::Failed(err),
                         }
-                        Err(err @ turborepo_api_client::Error::CacheDisabled { .. }) => {
-                            self.disable_after_cache_disabled();
-                            Err(Self::convert_api_error(hash, err))
-                        }
-                        result => result.map_err(|err| Self::convert_api_error(hash, err)),
                     }
-                } else {
-                    self.disable_after_forbidden_for(access);
-                    Err(Error::ForbiddenRemoteCacheWrite)
-                }
+                },
+                || !self.is_disabled_for(access),
+                || self.disable_after_forbidden_for(access),
+            )
+            .await;
+        match outcome {
+            SessionOutcome::Done(value) => Ok(value),
+            SessionOutcome::Recovered(value) => {
+                debug!("Successfully recovered auth token for cache operations");
+                Ok(value)
             }
-            Err(err @ turborepo_api_client::Error::CacheDisabled { .. }) => {
-                self.disable_after_cache_disabled();
+            SessionOutcome::Failed(err) => {
+                if matches!(err, turborepo_api_client::Error::CacheDisabled { .. }) {
+                    self.disable_after_cache_disabled();
+                }
                 Err(Self::convert_api_error(hash, err))
             }
-            Err(e) => Err(Self::convert_api_error(hash, e)),
+            SessionOutcome::Rejected(_) => {
+                self.disable_after_forbidden_for(access);
+                Err(Error::ForbiddenRemoteCacheWrite)
+            }
+            SessionOutcome::RecoveryFailed { error, .. } => {
+                debug!("Failed to recover token after forbidden response: {error:?}");
+                self.disable_after_forbidden_for(access);
+                Err(Error::ForbiddenRemoteCacheWrite)
+            }
         }
     }
 
@@ -1117,8 +1053,8 @@ mod test {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
     use turborepo_analytics::{AnalyticsSink, start_analytics};
     use turborepo_api_client::{
-        APIClient, CredentialProvider, CredentialRecoveryFuture, StaticCredentialProvider,
-        analytics,
+        APIClient, ApiSession, CredentialProvider, CredentialRecoveryFuture,
+        StaticCredentialProvider, analytics,
     };
     use turborepo_log::{Logger, RunEventSender};
     use turborepo_secret::Credential;
@@ -1228,7 +1164,13 @@ mod test {
             team_slug: None,
         };
 
-        HTTPCache::new(api_client, &opts, api_auth, credential_provider, None).unwrap()
+        HTTPCache::new(
+            api_client,
+            &opts,
+            ApiSession::new(api_auth, credential_provider),
+            None,
+        )
+        .unwrap()
     }
 
     fn cache_with_token(token: &str) -> HTTPCache {
@@ -1267,8 +1209,7 @@ mod test {
         HTTPCache::new(
             APIClient::new(base_url, None, None, "2.0.0", false).unwrap(),
             &opts,
-            api_auth,
-            static_credentials(),
+            ApiSession::new(api_auth, static_credentials()),
             None,
         )
         .unwrap()
@@ -1418,12 +1359,14 @@ mod test {
                 cache_max_age: None,
                 cache_max_size: None,
             },
-            APIAuth {
-                team_id: Some("my-team".to_string()),
-                token: Credential::from("my-token".to_string()),
-                team_slug: None,
-            },
-            credential_provider,
+            ApiSession::new(
+                APIAuth {
+                    team_id: Some("my-team".to_string()),
+                    token: Credential::from("my-token".to_string()),
+                    team_slug: None,
+                },
+                credential_provider,
+            ),
             None,
         )?);
 
@@ -1603,8 +1546,7 @@ mod test {
         let cache = HTTPCache::new(
             api_client,
             &opts,
-            api_auth,
-            static_credentials(),
+            ApiSession::new(api_auth, static_credentials()),
             Some(run_events),
         )
         .unwrap();
@@ -1697,8 +1639,7 @@ mod test {
                 )
                 .unwrap(),
                 &opts,
-                api_auth.clone(),
-                static_credentials(),
+                ApiSession::new(api_auth.clone(), static_credentials()),
                 None,
             )
             .unwrap()
@@ -1769,8 +1710,13 @@ mod test {
             team_slug: None,
         };
 
-        let cache =
-            HTTPCache::new(api_client, &opts, api_auth, static_credentials(), None).unwrap();
+        let cache = HTTPCache::new(
+            api_client,
+            &opts,
+            ApiSession::new(api_auth, static_credentials()),
+            None,
+        )
+        .unwrap();
 
         let anchored_files: Vec<_> = test_case
             .files
@@ -1843,8 +1789,13 @@ mod test {
         };
 
         // No SCM state available
-        let cache =
-            HTTPCache::new(api_client, &opts, api_auth, static_credentials(), None).unwrap();
+        let cache = HTTPCache::new(
+            api_client,
+            &opts,
+            ApiSession::new(api_auth, static_credentials()),
+            None,
+        )
+        .unwrap();
 
         let anchored_files: Vec<_> = test_case
             .files
@@ -2024,10 +1975,7 @@ mod test {
 
         assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(!cache.is_disabled());
-        assert_eq!(
-            cache.api_auth.lock().unwrap().token.expose(),
-            "expired-token"
-        );
+        assert_eq!(cache.session.token().expose(), "expired-token");
         assert!(
             !matches!(error, super::Error::ForbiddenRemoteCacheWrite),
             "{error:?}"
@@ -2200,10 +2148,7 @@ mod test {
             result = &mut operation => panic!("operation finished before token changed: {result:?}"),
             result = old_attempted => result.unwrap(),
         }
-        super::replace_api_auth_token(
-            &mut cache.api_auth.lock().unwrap(),
-            Credential::from("new-token"),
-        );
+        cache.session.set_token(Credential::from("new-token"));
         release.send(()).unwrap();
         assert_eq!(operation.await.unwrap(), "retried");
         assert!(!cache.is_disabled());
@@ -2244,7 +2189,7 @@ mod test {
             assert_eq!(result, replacement);
         }
         assert_eq!(recoveries.load(Ordering::SeqCst), 2);
-        assert_eq!(cache.api_auth.lock().unwrap().token.expose(), "third-token");
+        assert_eq!(cache.session.token().expose(), "third-token");
         assert!(!cache.is_disabled());
     }
 
@@ -2288,10 +2233,7 @@ mod test {
             *attempted_tokens.lock().unwrap(),
             ["expired-token", "refreshed-token"]
         );
-        assert_eq!(
-            cache.api_auth.lock().unwrap().token.expose(),
-            "refreshed-token"
-        );
+        assert_eq!(cache.session.token().expose(), "refreshed-token");
     }
 
     #[tokio::test]
@@ -2332,10 +2274,7 @@ mod test {
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(cache.is_disabled());
-        assert_eq!(
-            cache.api_auth.lock().unwrap().token.expose(),
-            "expired-token"
-        );
+        assert_eq!(cache.session.token().expose(), "expired-token");
 
         // Once disabled, neither the operation nor recovery is attempted again.
         let later_attempts = std::sync::atomic::AtomicUsize::new(0);
@@ -2401,7 +2340,7 @@ mod test {
         ));
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(cache.is_disabled());
-        assert_eq!(cache.api_auth.lock().unwrap().token.expose(), "new-token");
+        assert_eq!(cache.session.token().expose(), "new-token");
     }
 
     async fn successful_read(cache: &HTTPCache) -> Result<&'static str, crate::http::Error> {
@@ -2678,7 +2617,13 @@ mod test {
         };
 
         let cache = Arc::new(
-            HTTPCache::new(api_client, &opts, api_auth, static_credentials(), None).unwrap(),
+            HTTPCache::new(
+                api_client,
+                &opts,
+                ApiSession::new(api_auth, static_credentials()),
+                None,
+            )
+            .unwrap(),
         );
 
         // Test concurrent access to the auth mutex
@@ -2686,7 +2631,7 @@ mod test {
             .map(|i| {
                 let cache_clone = Arc::clone(&cache);
                 thread::spawn(move || {
-                    let auth = cache_clone.api_auth.lock().unwrap();
+                    let auth = cache_clone.session.auth();
                     assert_eq!(auth.token.expose(), "thread-test-token");
                     assert_eq!(auth.team_id, Some("my-team".to_string()));
                     // Simulate some work
@@ -2705,23 +2650,20 @@ mod test {
 
     #[test]
     fn test_replace_api_auth_token_requires_a_new_token() {
-        let mut api_auth = APIAuth {
-            team_id: Some("my-team".to_string()),
-            token: Credential::from("initial-token".to_string()),
-            team_slug: None,
-        };
+        let session = ApiSession::new(
+            APIAuth {
+                team_id: Some("my-team".to_string()),
+                token: Credential::from("initial-token".to_string()),
+                team_slug: None,
+            },
+            static_credentials(),
+        );
 
-        assert!(!super::replace_api_auth_token(
-            &mut api_auth,
-            Credential::from("initial-token".to_string())
-        ));
-        assert_eq!(api_auth.token.expose(), "initial-token");
+        assert!(!session.set_token(Credential::from("initial-token".to_string())));
+        assert_eq!(session.token().expose(), "initial-token");
 
-        assert!(super::replace_api_auth_token(
-            &mut api_auth,
-            Credential::from("replacement-token".to_string())
-        ));
-        assert_eq!(api_auth.token.expose(), "replacement-token");
+        assert!(session.set_token(Credential::from("replacement-token".to_string())));
+        assert_eq!(session.token().expose(), "replacement-token");
     }
 
     /// Serializes tests in this binary that mutate
@@ -2796,7 +2738,12 @@ mod test {
             team_slug: None,
         };
 
-        let result = HTTPCache::new(api_client, &opts, api_auth, static_credentials(), None);
+        let result = HTTPCache::new(
+            api_client,
+            &opts,
+            ApiSession::new(api_auth, static_credentials()),
+            None,
+        );
 
         let err = result.err().expect("expected an error for short key");
         assert_snapshot!(err.to_string(), @"artifact signature error");
@@ -2840,7 +2787,12 @@ mod test {
         };
 
         let collector = log_collector();
-        let result = HTTPCache::new(api_client, &opts, api_auth, static_credentials(), None);
+        let result = HTTPCache::new(
+            api_client,
+            &opts,
+            ApiSession::new(api_auth, static_credentials()),
+            None,
+        );
 
         assert!(result.is_ok());
         let events = collector.events();
@@ -2888,7 +2840,12 @@ mod test {
             team_slug: None,
         };
 
-        let result = HTTPCache::new(api_client, &opts, api_auth, static_credentials(), None);
+        let result = HTTPCache::new(
+            api_client,
+            &opts,
+            ApiSession::new(api_auth, static_credentials()),
+            None,
+        );
 
         assert!(result.is_ok());
     }
@@ -2923,7 +2880,12 @@ mod test {
             team_slug: None,
         };
 
-        let result = HTTPCache::new(api_client, &opts, api_auth, static_credentials(), None);
+        let result = HTTPCache::new(
+            api_client,
+            &opts,
+            ApiSession::new(api_auth, static_credentials()),
+            None,
+        );
 
         // The flag should not force an error when no key exists at all.
         // It only enforces minimum length on keys that ARE set.
@@ -2945,12 +2907,14 @@ mod test {
                 cache_max_age: None,
                 cache_max_size: None,
             },
-            APIAuth {
-                team_id: Some("my-team".to_string()),
-                token: Credential::from("my-token".to_string()),
-                team_slug: None,
-            },
-            static_credentials(),
+            ApiSession::new(
+                APIAuth {
+                    team_id: Some("my-team".to_string()),
+                    token: Credential::from("my-token".to_string()),
+                    team_slug: None,
+                },
+                static_credentials(),
+            ),
             None,
         )
         .unwrap()
@@ -3121,25 +3085,27 @@ mod test {
                 cache_max_age: None,
                 cache_max_size: None,
             },
-            APIAuth {
-                team_id: Some("my-team".to_string()),
-                token: Credential::from("expired-token"),
-                team_slug: None,
-            },
-            provider_fn(move |token| {
-                let recoveries = provider_recoveries.clone();
-                let signal = signal.clone();
-                async move {
-                    assert_eq!(token.expose(), "expired-token");
-                    recoveries.fetch_add(1, Ordering::SeqCst);
-                    let gate = signal.lock().unwrap().take();
-                    if let Some((started, release)) = gate {
-                        started.send(()).unwrap();
-                        release.await.unwrap();
+            ApiSession::new(
+                APIAuth {
+                    team_id: Some("my-team".to_string()),
+                    token: Credential::from("expired-token"),
+                    team_slug: None,
+                },
+                provider_fn(move |token| {
+                    let recoveries = provider_recoveries.clone();
+                    let signal = signal.clone();
+                    async move {
+                        assert_eq!(token.expose(), "expired-token");
+                        recoveries.fetch_add(1, Ordering::SeqCst);
+                        let gate = signal.lock().unwrap().take();
+                        if let Some((started, release)) = gate {
+                            started.send(()).unwrap();
+                            release.await.unwrap();
+                        }
+                        Ok(Some(Credential::from("fresh-token")))
                     }
-                    Ok(Some(Credential::from("fresh-token")))
-                }
-            }),
+                }),
+            ),
             None,
         )?);
 
@@ -3207,18 +3173,20 @@ mod test {
                 cache_max_age: None,
                 cache_max_size: None,
             },
-            APIAuth {
-                team_id: Some("my-team".to_string()),
-                token: Credential::from("stale-token"),
-                team_slug: None,
-            },
-            provider_fn(move |token| {
-                let recoveries = provider_recoveries.clone();
-                async move {
-                    recoveries.fetch_add(1, Ordering::SeqCst);
-                    Ok(Some(token))
-                }
-            }),
+            ApiSession::new(
+                APIAuth {
+                    team_id: Some("my-team".to_string()),
+                    token: Credential::from("stale-token"),
+                    team_slug: None,
+                },
+                provider_fn(move |token| {
+                    let recoveries = provider_recoveries.clone();
+                    async move {
+                        recoveries.fetch_add(1, Ordering::SeqCst);
+                        Ok(Some(token))
+                    }
+                }),
+            ),
             None,
         )?;
 
