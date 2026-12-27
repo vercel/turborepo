@@ -445,23 +445,33 @@ fn literal_request(src: &[u8], toks: &[Token], j: usize) -> Option<(String, usiz
 /// `Known` is a mock API called at `paren`. `Hazard` is a computed access on a
 /// runner object whose key is not a literal spelling of a mock API: the
 /// replacement must not be assumed to hold.
-enum Bracket<'a> {
+pub enum Bracket<'a> {
+    /// A known mock API called at `paren`.
     Known {
+        /// The API.
         api: &'a MockApi,
+        /// The index of the `(` that opens the arguments.
         paren: usize,
     },
     /// A known method on a receiver this scan does not name
-    /// (`helper['requireActual']`).
+    /// (`helper['requireActual']`), called at `paren` when it is a call.
     Loose {
+        /// The method name.
         name: String,
-        paren: usize,
+        /// The index of the `(` that opens the arguments, if it is a call.
+        paren: Option<usize>,
     },
+    /// A computed access on a runner object whose key or call is not known:
+    /// the replacement must not be assumed to hold.
     Hazard,
+    /// A literal method on a runner object that is not a mock API.
+    UnknownLiteral,
+    /// Not a computed access this scan reads.
     No,
 }
 
 /// `toks[i]` is an identifier. A following `[` is a computed property.
-fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
+pub fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
     let mut j = i + 1;
     if toks.get(j).is_some_and(|t| t.kind == TokKind::OptChain) {
         j += 1;
@@ -477,9 +487,9 @@ fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
     if close.is_none_or(|t| t.kind != TokKind::RBracket) {
         return Bracket::Hazard;
     }
-    let method = key
-        .literal_content(src)
-        .and_then(|raw| decode(raw, EscapeRules::JS).ok());
+    let raw_literal = key.literal_content(src);
+    let escaped = raw_literal.is_some_and(|raw| raw.contains(&b'\\'));
+    let method = raw_literal.and_then(|raw| decode(raw, EscapeRules::JS).ok());
     let Some(method) = method else {
         // `jest[name]` and `jest[obj.method]` are not a known API.
         return if is_object(toks[i].text(src)) {
@@ -495,6 +505,10 @@ fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
     {
         return match call_paren(toks, j + 3) {
             Some(paren) => Bracket::Known { api, paren },
+            None if distinctive(api.method.as_bytes()) => Bracket::Loose {
+                name: api.method.to_owned(),
+                paren: None,
+            },
             None => Bracket::No,
         };
     }
@@ -502,13 +516,24 @@ fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
         if let Some(paren) = call_paren(toks, j + 3) {
             return Bracket::Loose {
                 name: api.method.to_owned(),
-                paren,
+                paren: Some(paren),
             };
         }
-        return Bracket::No;
+        return if distinctive(api.method.as_bytes()) {
+            Bracket::Loose {
+                name: api.method.to_owned(),
+                paren: None,
+            }
+        } else {
+            Bracket::No
+        };
     }
     if is_object(toks[i].text(src)) && call_paren(toks, j + 3).is_some() {
-        return Bracket::Hazard;
+        return if escaped {
+            Bracket::Hazard
+        } else {
+            Bracket::UnknownLiteral
+        };
     }
     Bracket::No
 }
@@ -724,8 +749,9 @@ pub fn scan(src: &[u8], dialect: Dialect) -> MockScan {
                     }
                     continue;
                 }
-                Bracket::Loose { name, paren: lp } => {
-                    let request = literal_request(src, &toks, lp + 1).map(|(r, _)| r);
+                Bracket::Loose { name, paren } => {
+                    let request =
+                        paren.and_then(|lp| literal_request(src, &toks, lp + 1).map(|(r, _)| r));
                     out.loose.push(LooseUse {
                         name,
                         request,
@@ -741,7 +767,7 @@ pub fn scan(src: &[u8], dialect: Dialect) -> MockScan {
                     });
                     continue;
                 }
-                Bracket::No => {}
+                Bracket::UnknownLiteral | Bracket::No => {}
             }
             // `<object>.<method>(`.
             let (Some(d), Some(m)) = (toks.get(i + 1), toks.get(i + 2)) else {
@@ -969,6 +995,28 @@ mod tests {
             "{:?}",
             s.loose
         );
+    }
+
+    #[test]
+    fn bare_bracket_access_of_a_mock_api_is_a_loose_use() {
+        let src =
+            "const real = jest['requireActual'];\nconst undo = helper['unmock'];\njest['mock'];\n";
+        let s = scan(src.as_bytes(), Dialect::TS);
+        assert!(s.calls.is_empty(), "{:?}", s.calls);
+        let loose: Vec<(&str, Option<&str>)> = s
+            .loose
+            .iter()
+            .map(|l| (l.name.as_str(), l.request.as_deref()))
+            .collect();
+        assert_eq!(loose, [("requireActual", None), ("unmock", None)]);
+    }
+
+    #[test]
+    fn literal_runner_utilities_are_not_mock_uses() {
+        let src = "jest.mock('./a', () => ({}));\njest['fn']();\nvi['spyOn'](obj, 'method');\n";
+        let s = scan(src.as_bytes(), Dialect::TS);
+        assert_eq!(s.calls.len(), 1, "{:?}", s.calls);
+        assert!(s.loose.is_empty(), "{:?}", s.loose);
     }
 
     #[test]

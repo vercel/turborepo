@@ -1722,6 +1722,62 @@ mod tests {
     }
 
     #[test]
+    fn bracket_access_is_read_as_a_runner_call() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::write(root.join("m.ts"), "export const v = 1;\n").unwrap();
+        let test = root.join("a.test.ts");
+        let project = Project {
+            root_dir: root.to_path_buf(),
+            ..Project::default()
+        };
+        let inputs = |src: &[u8]| {
+            Jest.test_inputs(
+                &project,
+                &test,
+                src,
+                &crate::SimpleResolver::default(),
+                &fs(),
+            )
+        };
+        let t = inputs(
+            b"import { v } from './m';\njest.mock('./m', () => ({ v: 2 }));\njest['requireActual']('./m');\n",
+        );
+        assert!(t.replaced.is_empty(), "{:?}", t.replaced);
+        assert!(
+            t.entries.iter().any(|e| {
+                e.role == InputRole::RequireActual
+                    && matches!(&e.target, Target::Module { request, .. } if request == "./m")
+            }),
+            "{:?}",
+            t.entries
+        );
+        let t = inputs(b"jest['requireActual']('./m');\n");
+        assert!(
+            t.entries.iter().any(|e| e.role == InputRole::RequireActual),
+            "{:?}",
+            t.entries
+        );
+        let t = inputs(b"jest.mock('./m', () => ({}));\njest[name]('./m');\n");
+        assert!(
+            t.uncertainties
+                .iter()
+                .any(|u| u.kind == UncertaintyKind::ComputedSpecifier),
+            "{:?}",
+            t.uncertainties
+        );
+        let t = inputs(b"jest['fn']();\nvi['spyOn'](obj, 'method');\n");
+        assert!(
+            t.uncertainties
+                .iter()
+                .all(|u| u.kind != UncertaintyKind::ComputedSpecifier),
+            "{:?}",
+            t.uncertainties
+        );
+        assert!(t.mock_hazards.is_empty(), "{:?}", t.mock_hazards);
+    }
+
+    #[test]
     fn first_manual_mock_name_wins() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
