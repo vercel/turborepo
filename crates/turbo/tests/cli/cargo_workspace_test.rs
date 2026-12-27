@@ -2062,6 +2062,28 @@ fn workspace_test_inputs_follow_harnesses() {
         "acme#test:doc",
         "--dry=json",
     ];
+    // Compiler flags can make the unit-only module part of integration builds.
+    for (key, flags) in [
+        ("RUSTFLAGS", "--cfg test"),
+        ("CARGO_ENCODED_RUSTFLAGS", "--cfg\x1ftest"),
+        ("CARGO_BUILD_RUSTFLAGS", "--cfg=test"),
+        (
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "--cfg test",
+        ),
+    ] {
+        let output = run_turbo_with_env(
+            dir,
+            &["run", "acme#test:integration", "--dry=json"],
+            &[(key, flags)],
+        );
+        assert_command_success(&output, key);
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            result["tasks"][0]["inputs"]["crates/app/src/checks.rs"].is_string(),
+            "{key}"
+        );
+    }
     let before = dry_run_task_hashes(dir, &args);
     for (path, owner) in cases {
         let file = app.join(path);

@@ -20,7 +20,7 @@ use tokio::{
 };
 use tracing::debug;
 use turborepo_api_client::{
-    ApiSession, Attempt,
+    ApiSession,
     analytics::AnalyticsClient,
     batching::{BatchPolicy, BatchSender, BatchWorker, CloseDrain},
 };
