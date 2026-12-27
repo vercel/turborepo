@@ -47,6 +47,7 @@ mod regular_file;
 pub use regular_file::{
     MAX_CONFIG_FILE_BYTES, MAX_METADATA_FILE_BYTES, MAX_TRACE_ARTIFACT_BYTES, open_regular_file,
     read_regular_file_bounded, read_regular_file_bounded_bytes, write_regular_file_replacing,
+    write_regular_file_replacing_under,
 };
 mod relative_unix_path;
 mod relative_unix_path_buf;

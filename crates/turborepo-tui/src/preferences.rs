@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use tracing::debug;
-use turbopath::{AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
+use turbopath::{AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES, write_regular_file_replacing_under};
 
 const TUI_PREFERENCES_PATH_COMPONENTS: &[&str] = &[".turbo", "preferences", "tui.json"];
 
@@ -13,7 +13,7 @@ pub enum Error {
 }
 
 pub(crate) struct PreferenceLoader {
-    file_path: AbsoluteSystemPathBuf,
+    repo_root: AbsoluteSystemPathBuf,
     config: Preferences,
 }
 
@@ -33,7 +33,10 @@ impl PreferenceLoader {
             .flatten()
             .unwrap_or_default();
 
-        Self { file_path, config }
+        Self {
+            repo_root: repo_root.clone(),
+            config,
+        }
     }
 
     pub(crate) fn is_task_list_visible(&self) -> bool {
@@ -54,14 +57,14 @@ impl PreferenceLoader {
     }
 
     pub(crate) fn flush_to_disk(&self) -> Result<(), Error> {
-        self.file_path.ensure_dir().map_err(|source| {
+        write_regular_file_replacing_under(
+            self.repo_root.as_std_path(),
+            TUI_PREFERENCES_PATH_COMPONENTS,
+            serde_json::to_string_pretty(&self.config)?,
+        )
+        .map_err(|source| {
             crate::preferences::Error::Io(turbopath::IoError::new("flush_to_disk", source))
         })?;
-        self.file_path
-            .create_with_contents(serde_json::to_string_pretty(&self.config)?)
-            .map_err(|source| {
-                crate::preferences::Error::Io(turbopath::IoError::new("flush_to_disk", source))
-            })?;
 
         Ok(())
     }
@@ -128,10 +131,9 @@ mod test {
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
-        let loader = create_loader(repo_root.clone());
+        let preference_path = repo_root.join_components(TUI_PREFERENCES_PATH_COMPONENTS);
 
-        loader
-            .file_path
+        preference_path
             .ensure_dir()
             .expect("Failed to create directory");
 
@@ -140,8 +142,7 @@ mod test {
             is_task_list_visible: Some(false),
         };
 
-        loader
-            .file_path
+        preference_path
             .create_with_contents(
                 serde_json::to_string_pretty(&preferences)
                     .expect("Failed to serialize preferences"),
@@ -158,10 +159,9 @@ mod test {
         let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
             .expect("Failed to create AbsoluteSystemPathBuf");
 
-        let loader = create_loader(repo_root.clone());
+        let preference_path = repo_root.join_components(TUI_PREFERENCES_PATH_COMPONENTS);
 
-        loader
-            .file_path
+        preference_path
             .ensure_dir()
             .expect("Failed to create directory");
 
@@ -170,8 +170,7 @@ mod test {
             is_task_list_visible: Some(false),
         };
 
-        loader
-            .file_path
+        preference_path
             .create_with_contents(
                 serde_json::to_string_pretty(&preferences)
                     .expect("Failed to serialize preferences"),
@@ -195,5 +194,101 @@ mod test {
 
         let loader = create_loader(repo_root);
         assert!(loader.active_task().is_none());
+    }
+
+    #[test]
+    fn flush_creates_preferences_directory_and_persists() {
+        let repo_root_tmp = tempdir().expect("Failed to create tempdir");
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
+            .expect("Failed to create AbsoluteSystemPathBuf");
+        let mut loader = create_loader(repo_root.clone());
+        loader.set_active_task(Some("web#dev".to_owned()));
+        loader.set_is_task_list_visible(Some(false));
+
+        loader.flush_to_disk().expect("Failed to flush preferences");
+
+        let reloaded = create_loader(repo_root);
+        assert_eq!(reloaded.active_task(), Some("web#dev"));
+        assert!(!reloaded.is_task_list_visible());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_replaces_symlinked_preferences_file_without_touching_target() {
+        let repo_root_tmp = tempdir().expect("Failed to create tempdir");
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
+            .expect("Failed to create AbsoluteSystemPathBuf");
+        let preference_path = repo_root.join_components(TUI_PREFERENCES_PATH_COMPONENTS);
+        preference_path.ensure_dir().unwrap();
+        let host_file = repo_root_tmp.path().join("host.txt");
+        std::fs::write(&host_file, "do not overwrite").unwrap();
+        std::os::unix::fs::symlink(&host_file, preference_path.as_std_path()).unwrap();
+
+        let mut loader = create_loader(repo_root.clone());
+        loader.set_active_task(Some("web#dev".to_owned()));
+        loader.flush_to_disk().expect("Failed to flush preferences");
+
+        assert_eq!(
+            std::fs::read_to_string(&host_file).unwrap(),
+            "do not overwrite"
+        );
+        let metadata = std::fs::symlink_metadata(preference_path.as_std_path()).unwrap();
+        assert!(!metadata.file_type().is_symlink());
+        let reloaded = create_loader(repo_root);
+        assert_eq!(reloaded.active_task(), Some("web#dev"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_refuses_symlinked_preferences_directory_without_touching_target() {
+        let repo_root_tmp = tempdir().expect("Failed to create tempdir");
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
+            .expect("Failed to create AbsoluteSystemPathBuf");
+        let outside_dir = repo_root_tmp.path().join("outside");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let host_file = outside_dir.join("tui.json");
+        std::fs::write(&host_file, "do not overwrite").unwrap();
+        let turbo_dir = repo_root.join_component(".turbo");
+        std::fs::create_dir(turbo_dir.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            &outside_dir,
+            turbo_dir.join_component("preferences").as_std_path(),
+        )
+        .unwrap();
+
+        let mut loader = create_loader(repo_root);
+        loader.set_active_task(Some("web#dev".to_owned()));
+        assert!(loader.flush_to_disk().is_err());
+
+        assert_eq!(
+            std::fs::read_to_string(&host_file).unwrap(),
+            "do not overwrite"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flush_refuses_symlinked_turbo_directory_without_touching_target() {
+        let repo_root_tmp = tempdir().expect("Failed to create tempdir");
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp.path())
+            .expect("Failed to create AbsoluteSystemPathBuf");
+        let outside_dir = repo_root_tmp.path().join("outside");
+        std::fs::create_dir(&outside_dir).unwrap();
+        let host_file = outside_dir.join("tui.json");
+        std::fs::write(&host_file, "do not overwrite").unwrap();
+        std::os::unix::fs::symlink(
+            &outside_dir,
+            repo_root.join_component(".turbo").as_std_path(),
+        )
+        .unwrap();
+
+        let mut loader = create_loader(repo_root);
+        loader.set_active_task(Some("web#dev".to_owned()));
+        assert!(loader.flush_to_disk().is_err());
+
+        assert_eq!(
+            std::fs::read_to_string(&host_file).unwrap(),
+            "do not overwrite"
+        );
     }
 }
