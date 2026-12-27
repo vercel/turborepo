@@ -367,31 +367,17 @@ impl<'s> Walk<'s> {
             at = t.span.end as usize;
             toks.push(t);
         }
-        let mut mate = vec![NONE; toks.len()];
-        let mut stack: Vec<usize> = Vec::new();
-        for (i, t) in toks.iter().enumerate() {
-            if t.kind != Kind::Punct {
-                continue;
-            }
-            match src[t.span.start as usize] {
-                b'(' | b'[' | b'{' => stack.push(i),
-                c @ (b')' | b']' | b'}') => {
-                    let open = match c {
-                        b')' => b'(',
-                        b']' => b'[',
-                        _ => b'{',
-                    };
-                    if let Some(&o) = stack.last()
-                        && src[toks[o].span.start as usize] == open
-                    {
-                        stack.pop();
-                        mate[o] = i;
-                        mate[i] = o;
-                    }
+        let mate = crate::lex::BRACKETS
+            .mates(toks.len(), |i| {
+                let t = toks[i];
+                if t.kind == Kind::Punct {
+                    src[t.span.start as usize]
+                } else {
+                    0
                 }
-                _ => {}
-            }
-        }
+            })
+            .map(|m| m.into_iter().map(|m| m.unwrap_or(NONE)).collect::<Vec<_>>())
+            .unwrap_or_else(|| vec![NONE; toks.len()]);
         Walk {
             src,
             toks,
@@ -479,28 +465,13 @@ impl<'s> Walk<'s> {
 
     /// The top-level elements of the bracket `open`: token ranges.
     fn elements(&self, open: usize) -> Vec<(usize, usize)> {
-        let close = self.mate[open];
-        let mut out = Vec::new();
-        if close == NONE {
-            return out;
-        }
-        let mut start = open + 1;
-        let mut k = open + 1;
-        while k < close {
-            if self.opener(k) && self.mate[k] != NONE {
-                k = self.mate[k] + 1;
-                continue;
-            }
-            if self.p(k, b',') {
-                out.push((start, k));
-                start = k + 1;
-            }
-            k += 1;
-        }
-        if start < close {
-            out.push((start, close));
-        }
-        out
+        turborepo_trace_core::lexkit::brackets::elements(
+            &self.mate,
+            NONE,
+            open,
+            |k| self.opener(k),
+            |k| self.p(k, b','),
+        )
     }
 
     /// The names of a parameter or result list.
