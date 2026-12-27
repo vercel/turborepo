@@ -187,6 +187,115 @@ impl AbsoluteSystemPath {
         Ok(())
     }
 
+    /// Like [`Self::create_dir_all_with_permissions`], but resolves every
+    /// component below `root` without following symlinks. Use this when
+    /// untrusted users can modify entries inside `root`.
+    pub fn create_dir_all_with_permissions_under(
+        &self,
+        root: &AbsoluteSystemPath,
+        permissions: Permissions,
+    ) -> Result<(), io::Error> {
+        if !root.contains(self) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("directory {self} is outside root {root}"),
+            ));
+        }
+        let (create, change_perms) = match fs::symlink_metadata(&self.0) {
+            Ok(info) if info.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to use symlink as directory: {self}"),
+                ));
+            }
+            Ok(info) if info.is_dir() && info.permissions() == permissions => (false, false),
+            Ok(info) if info.is_dir() => (false, true),
+            Ok(_) => {
+                self.remove_file()?;
+                (true, true)
+            }
+            Err(_) => (true, true),
+        };
+        if create {
+            // Create the directory without following symlinks below `root`.
+            root.create_dir_all()?;
+            let relative = root
+                .anchor(self)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let mut cursor = root.to_owned();
+            for component in relative.components() {
+                let piece = component.as_os_str().to_string_lossy();
+                if !matches!(component, Utf8Component::Normal(_)) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid directory path: {self}"),
+                    ));
+                }
+                cursor = cursor.join_component(&piece);
+                match std::fs::create_dir(cursor.as_std_path()) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                let metadata = std::fs::symlink_metadata(cursor.as_std_path())?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("refusing to use symlink as directory: {cursor}"),
+                    ));
+                }
+            }
+        }
+        if change_perms {
+            self.set_dir_permissions_under(root, permissions)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn open_chain_from_dir(
+        start: std::os::fd::RawFd,
+        relative: &Path,
+        flags: libc::c_int,
+    ) -> Result<Option<std::os::fd::OwnedFd>, io::Error> {
+        use std::{
+            ffi::CString,
+            os::{
+                fd::{AsRawFd, FromRawFd, OwnedFd},
+                unix::ffi::OsStrExt,
+            },
+        };
+
+        let mut current: Option<OwnedFd> = None;
+        for component in relative.components() {
+            let std::path::Component::Normal(part) = component else {
+                if matches!(component, std::path::Component::CurDir) {
+                    continue;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid directory path: {}", relative.display()),
+                ));
+            };
+            let Ok(part) = CString::new(part.as_bytes()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path contains a null byte",
+                ));
+            };
+            let parent = current.as_ref().map_or(start, |fd| fd.as_raw_fd());
+            // SAFETY: `parent` is an open directory descriptor and `part` is a
+            // valid NUL-terminated component.
+            let next = unsafe { libc::openat(parent, part.as_ptr(), flags) };
+            if next < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `next` is a freshly opened descriptor.
+            current = Some(unsafe { OwnedFd::from_raw_fd(next) });
+        }
+        Ok(current)
+    }
+
     #[cfg(target_os = "macos")]
     fn set_dir_permissions(&self, permissions: Permissions) -> Result<(), io::Error> {
         use std::{
@@ -194,13 +303,10 @@ impl AbsoluteSystemPath {
             os::unix::{ffi::OsStrExt, io::FromRawFd},
         };
 
-        // O_EXEC opens a directory for search without requiring read access,
-        // and O_NOFOLLOW refuses to follow a symlink at the target path.
         let path = CString::new(self.0.as_os_str().as_bytes()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "path contains a null byte")
         })?;
-        // SAFETY: `path` is a valid NUL-terminated path and flags are
-        // constants; `open` returns a descriptor or -1.
+        // SAFETY: `path` is valid and flags are constants.
         let fd = unsafe {
             libc::open(
                 path.as_ptr(),
@@ -211,8 +317,7 @@ impl AbsoluteSystemPath {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: `fd` is a freshly opened descriptor owned by this File.
-        let dir = unsafe { File::from_raw_fd(fd) };
-        dir.set_permissions(permissions)
+        unsafe { File::from_raw_fd(fd) }.set_permissions(permissions)
     }
 
     #[cfg(target_os = "linux")]
@@ -231,16 +336,10 @@ impl AbsoluteSystemPath {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
             Err(error) => return Err(error),
         }
-
-        // An unreadable directory (for example mode 0300) cannot be opened
-        // read-only. Pin its inode with O_PATH + O_DIRECTORY + O_NOFOLLOW, then
-        // chmod through the pinned descriptor so a concurrent path swap cannot
-        // redirect the operation.
         let path = CString::new(self.0.as_os_str().as_bytes()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "path contains a null byte")
         })?;
-        // SAFETY: `path` is a valid NUL-terminated path and flags are
-        // constants; `open` returns a descriptor or -1.
+        // SAFETY: `path` is valid and flags are constants.
         let fd = unsafe {
             libc::open(
                 path.as_ptr(),
@@ -251,11 +350,61 @@ impl AbsoluteSystemPath {
             return Err(io::Error::last_os_error());
         }
         let result = fs::set_permissions(format!("/proc/self/fd/{fd}"), permissions);
-        // SAFETY: `fd` is an open descriptor and is not used afterwards.
+        // SAFETY: `fd` is open and not used afterwards.
         unsafe {
             libc::close(fd);
         }
         result
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn set_dir_permissions_under(
+        &self,
+        root: &AbsoluteSystemPath,
+        permissions: Permissions,
+    ) -> Result<(), io::Error> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+        let root_dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root.as_std_path())?;
+        let relative = root
+            .anchor(self)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_EXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        #[cfg(target_os = "linux")]
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+        #[cfg(target_os = "linux")]
+        let (fd, fallback) =
+            match Self::open_chain_from_dir(root_dir.as_raw_fd(), relative.as_path(), flags) {
+                Ok(fd) => (fd, false),
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => (
+                    Self::open_chain_from_dir(
+                        root_dir.as_raw_fd(),
+                        relative.as_path(),
+                        libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                    )?,
+                    true,
+                ),
+                Err(error) => return Err(error),
+            };
+        #[cfg(target_os = "macos")]
+        let (fd, _fallback) = (
+            Self::open_chain_from_dir(root_dir.as_raw_fd(), relative.as_path(), flags)?,
+            false,
+        );
+
+        match fd {
+            #[cfg(target_os = "linux")]
+            Some(fd) if fallback => {
+                fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), permissions)
+            }
+            Some(fd) => File::from(fd).set_permissions(permissions),
+            None => root_dir.set_permissions(permissions),
+        }
     }
 
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
@@ -272,6 +421,15 @@ impl AbsoluteSystemPath {
     #[cfg(not(unix))]
     fn set_dir_permissions(&self, permissions: Permissions) -> Result<(), io::Error> {
         fs::set_permissions(&self.0, permissions)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn set_dir_permissions_under(
+        &self,
+        _root: &AbsoluteSystemPath,
+        permissions: Permissions,
+    ) -> Result<(), io::Error> {
+        self.set_dir_permissions(permissions)
     }
 
     /// Creates or truncates a file, then write the

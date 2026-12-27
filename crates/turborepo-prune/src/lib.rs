@@ -1152,7 +1152,7 @@ impl Prune {
         let target_dir = self.full_directory.resolve(package_directory);
         verify_output_destination(&self.full_directory, &target_dir)?;
         target_dir
-            .create_dir_all_with_permissions(metadata.permissions())
+            .create_dir_all_with_permissions_under(&self.full_directory, metadata.permissions())
             .map_err(|source| crate::Error::Io {
                 operation: "copy_package_dir",
                 source,
@@ -1211,7 +1211,7 @@ impl Prune {
         let target_dir = self.full_directory.resolve(workspace_directory);
         verify_output_destination(&self.full_directory, &target_dir)?;
         target_dir
-            .create_dir_all_with_permissions(metadata.permissions())
+            .create_dir_all_with_permissions_under(&self.full_directory, metadata.permissions())
             .map_err(|source| crate::Error::Io {
                 operation: "copy_workspace",
                 source,
