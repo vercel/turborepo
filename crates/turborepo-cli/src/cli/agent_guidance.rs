@@ -31,6 +31,8 @@ pub(super) enum MaintenanceStatus {
     Locked,
     /// `AGENTS.md` is a symlink whose target is outside the repository root.
     OutsideRepository,
+    /// `AGENTS.md` resolves inside a Git administrative directory.
+    GitMetadata,
 }
 
 /// Update the managed guidance only when an agent is detected and the root
@@ -119,6 +121,10 @@ fn upsert(repo_root: &Path) -> io::Result<MaintenanceStatus> {
     if !agents_path.starts_with(&repo_root) {
         return Ok(MaintenanceStatus::OutsideRepository);
     }
+    // Never overwrite clone-private Git state such as `.git/config`.
+    if is_git_metadata_path(&repo_root, &agents_path) {
+        return Ok(MaintenanceStatus::GitMetadata);
+    }
     let original = match fs::read_to_string(&agents_path) {
         Ok(contents) => Some(contents),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -146,6 +152,21 @@ fn upsert(repo_root: &Path) -> io::Result<MaintenanceStatus> {
             Err(error)
         }
     }
+}
+
+fn is_git_metadata_path(repo_root: &Path, path: &Path) -> bool {
+    let has_git_component = path.strip_prefix(repo_root).ok().is_some_and(|relative| {
+        relative.components().any(|component| {
+            matches!(
+                component,
+                Component::Normal(name) if name.to_string_lossy().eq_ignore_ascii_case(".git")
+            )
+        })
+    });
+    if has_git_component {
+        return true;
+    }
+    fs::canonicalize(repo_root.join(".git")).is_ok_and(|git_dir| path.starts_with(git_dir))
 }
 
 /// Removes `.` and resolves `..` components without touching the filesystem,
@@ -601,6 +622,66 @@ mod tests {
                 .unwrap()
                 .contains(MANAGED_BLOCK)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_git_metadata_untouched_through_a_symlink() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        let git = root.join(".git");
+        fs::create_dir_all(&git).unwrap();
+        let config = git.join("config");
+        let original = "[core]\n\trepositoryformatversion = 0\n";
+        fs::write(&config, original).unwrap();
+        let agents = root.join("AGENTS.md");
+        std::os::unix::fs::symlink(".git/config", &agents).unwrap();
+
+        assert_eq!(upsert(&root).unwrap(), MaintenanceStatus::GitMetadata);
+        assert!(fs::symlink_metadata(&agents).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        assert!(!fs::read_dir(&git).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_worktree_git_file_untouched_through_a_symlink() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let git_file = root.join(".git");
+        let original = "gitdir: /somewhere/else\n";
+        fs::write(&git_file, original).unwrap();
+        let agents = root.join("AGENTS.md");
+        std::os::unix::fs::symlink(".git", &agents).unwrap();
+
+        assert_eq!(upsert(&root).unwrap(), MaintenanceStatus::GitMetadata);
+        assert_eq!(fs::read_to_string(&git_file).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_git_metadata_untouched_when_git_directory_is_a_link() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let git = root.join("git-admin");
+        fs::create_dir(&git).unwrap();
+        let config = git.join("config");
+        let original = "[core]\n\trepositoryformatversion = 0\n";
+        fs::write(&config, original).unwrap();
+        std::os::unix::fs::symlink("git-admin", root.join(".git")).unwrap();
+        let agents = root.join("AGENTS.md");
+        std::os::unix::fs::symlink(".git/config", &agents).unwrap();
+
+        assert_eq!(upsert(&root).unwrap(), MaintenanceStatus::GitMetadata);
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
     }
 
     #[cfg(unix)]

@@ -339,6 +339,12 @@ fn maintain_agent_guidance(
                 "Skipped AGENTS.md update because it is a symlink to a path outside the repository"
             );
         }
+        Ok(agent_guidance::MaintenanceStatus::GitMetadata) => {
+            warn!(
+                "Skipped AGENTS.md update because it resolves inside a Git administrative \
+                 directory"
+            );
+        }
         Err(error) => {
             warn!(
                 "Could not update AGENTS.md: {error}; continuing without changing the command \
