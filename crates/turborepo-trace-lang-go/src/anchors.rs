@@ -1463,6 +1463,8 @@ pub fn follow(src: &[u8]) -> Option<Followed> {
 
 #[cfg(test)]
 mod tests {
+    use turborepo_trace_core::Fact;
+
     use super::*;
 
     /// The entries of the body of a test function that has the file's directory

@@ -110,7 +110,7 @@ impl<'a> Session<'a> {
     ) -> Result<T, E> {
         self.restore(changes).await;
         let started = Instant::now();
-        let (selected, save) = turborepo_rayon_compat::block_in_place(|| select(self))?;
+        let (selected, save) = turborepo_blocking::block_in_place(|| select(self))?;
         if save {
             self.save(changes, started).await;
         }

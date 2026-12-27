@@ -32,6 +32,7 @@ use std::{
 use tokio::task::JoinHandle;
 use tracing::{Instrument, debug, instrument};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_api_client::CredentialProvider;
 
 #[derive(Clone)]
 pub struct RunBuilderInput {
@@ -44,6 +45,9 @@ pub struct RunBuilderInput {
     /// The parsed root `turbo.json` carried down from configuration resolution
     /// so the task loader reuses it instead of re-reading the file.
     pub root_config: Option<turborepo_turbo_json::RootConfig>,
+    /// Supplies replacement credentials when the remote cache rejects the
+    /// current token. Absent for runs that use static credentials only.
+    pub credential_provider: Option<Arc<dyn CredentialProvider>>,
 }
 
 use turborepo_ci::Vendor;
@@ -245,7 +249,7 @@ impl RunHashInputs {
 
         // Query reports the hashes a dry-run summary reports: a task whose
         // hash waits for a dependency is deferred with its reason.
-        let mut computed = turborepo_rayon_compat::block_in_place(|| {
+        let mut computed = turborepo_blocking::block_in_place(|| {
             let _span = tracing::info_span!("precompute_task_hashes").entered();
             hash_plan.compute(engine, &plan.run_telemetry, true)
         })?;

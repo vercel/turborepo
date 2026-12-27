@@ -1916,7 +1916,7 @@ impl<'a> ResolvedWorkspaces<'a> {
             None
         };
 
-        let relationship_knowledge = turborepo_rayon_compat::block_in_place(|| {
+        let relationship_knowledge = turborepo_blocking::block_in_place(|| {
             self.connect_internal_dependencies(package_manager.as_ref(), lockfile.as_deref())
         })?;
 

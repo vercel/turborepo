@@ -1313,7 +1313,7 @@ impl PackageGraph {
         self.javascript()
             .package_manager()
             .ok_or(ChangedPackagesError::NoLockfile)?;
-        let previous_resolution = turborepo_rayon_compat::block_in_place(|| {
+        let previous_resolution = turborepo_blocking::block_in_place(|| {
             lockfile_identity_resolution(
                 &self.knowledge,
                 previous_lockfile,

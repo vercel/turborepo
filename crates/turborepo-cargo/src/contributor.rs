@@ -202,7 +202,7 @@ pub(super) fn validate_contributor_metadata(
 impl RepositoryContributor for CargoContributor {
     fn discover_static_dependencies(&self) -> toolchain::DiscoverStaticDependenciesFuture<'_> {
         Box::pin(async move {
-            turborepo_rayon_compat::block_in_place(|| static_package_dependencies(&self.repo_root))
+            turborepo_blocking::block_in_place(|| static_package_dependencies(&self.repo_root))
                 .map(Some)
                 .map_err(|error| toolchain::Error::Failed(Box::new(error)))
         })
@@ -245,7 +245,7 @@ impl RepositoryContributor for CargoContributor {
         Box::pin(async move {
             // Discovery spawns `cargo metadata` synchronously, so keep it off
             // the async runtime like the JavaScript manifest-parsing path.
-            let (workspace, metadata) = turborepo_rayon_compat::block_in_place(|| {
+            let (workspace, metadata) = turborepo_blocking::block_in_place(|| {
                 if self.resolve_external_dependencies {
                     let probe = match self.take_prefetched() {
                         Some(prefetched) => prefetched
@@ -273,7 +273,7 @@ impl RepositoryContributor for CargoContributor {
 
             if crates.is_empty() {
                 if workspace.has_packages {
-                    turborepo_rayon_compat::block_in_place(|| {
+                    turborepo_blocking::block_in_place(|| {
                         validate_contributor_metadata(&self.repo_root, metadata)
                     })
                     .map_err(|err| toolchain::Error::Failed(Box::new(err)))?;
@@ -297,7 +297,7 @@ impl RepositoryContributor for CargoContributor {
             // package graph and let the generic resolution-domain fallback
             // hash manifests plus raw Cargo.lock bytes conservatively.
             let all_names: Vec<String> = crates.iter().map(|c| c.name.clone()).collect();
-            let resolution_result = turborepo_rayon_compat::block_in_place(|| {
+            let resolution_result = turborepo_blocking::block_in_place(|| {
                 let lockfile = metadata
                     .lockfile()
                     .map(str::to_string)
@@ -336,9 +336,8 @@ impl RepositoryContributor for CargoContributor {
             )
             .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
 
-            let compiler_identity = turborepo_rayon_compat::block_in_place(|| {
-                rustc_info(&self.repo_root, &self.probe_env)
-            });
+            let compiler_identity =
+                turborepo_blocking::block_in_place(|| rustc_info(&self.repo_root, &self.probe_env));
             if let Err(reason) = &compiler_identity {
                 tracing::warn!(
                     "Cargo task caching is disabled because Turborepo could not identify the Rust \
@@ -509,7 +508,7 @@ impl RepositoryContributor for CargoContributor {
     fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
         Box::pin(async move {
             let inventory =
-                turborepo_rayon_compat::block_in_place(|| package_scope_inventory(&self.repo_root))
+                turborepo_blocking::block_in_place(|| package_scope_inventory(&self.repo_root))
                     .map_err(|error| toolchain::Error::Failed(Box::new(error)))?;
             let workspace_roots = self.workspace_roots();
             let Some((members, aggregate)) = inventory else {

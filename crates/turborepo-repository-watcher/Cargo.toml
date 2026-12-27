@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 futures = { workspace = true }
-globwalk = { version = "0.1.0", path = "../globwalk" }
+globwalk = { workspace = true }
 notify = { workspace = true }
 radix_trie = { workspace = true }
 thiserror = { workspace = true }
@@ -22,7 +22,7 @@ tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-config = { workspace = true }
 turborepo-ecosystems = { workspace = true }
-turborepo-filewatch = { path = "../turborepo-filewatch" }
+turborepo-filewatch = { workspace = true }
 turborepo-repository = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-turbo-json = { workspace = true }

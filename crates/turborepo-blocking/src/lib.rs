@@ -1,3 +1,11 @@
+//! Guard rails for threads and blocking.
+//!
+//! Synchronous work stays synchronous. When synchronous, CPU-bound, or
+//! borrowed work runs inside an async function, wrap it in [`block_in_place`];
+//! when it is owned and `'static`, [`spawn_blocking`] runs it on tokio's
+//! blocking pool instead. Both are safe outside tokio and on current-thread
+//! runtimes.
+
 /// Safe ceiling for rayon's global thread pool.
 ///
 /// Rayon has a known initialization race condition that can deadlock
@@ -30,6 +38,23 @@ where
     match Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
         _ => f(),
+    }
+}
+
+/// Run a blocking closure on tokio's blocking thread pool when a runtime is
+/// present.
+///
+/// On current-thread and multi-threaded tokio runtimes this calls
+/// `tokio::task::spawn_blocking`, keeping the async worker free. Outside of
+/// tokio the closure runs directly and its result is `Ok`.
+pub async fn spawn_blocking<F, R>(f: F) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.spawn_blocking(f).await,
+        Err(_) => Ok(f()),
     }
 }
 
@@ -84,5 +109,44 @@ mod tests {
             (0..1000).into_par_iter().map(|i| i * 2).sum::<i64>()
         });
         assert_eq!(result, 999_000);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_in_place_works_inside_blocking_task() {
+        let result = tokio::task::spawn_blocking(|| block_in_place(|| 42)).await;
+        assert_eq!(result.ok(), Some(42));
+    }
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::task::{Context, Poll, Waker};
+        let waker = Waker::noop();
+        let mut context = Context::from_waker(waker);
+        let mut future = std::pin::pin!(future);
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+        }
+    }
+
+    #[test]
+    fn spawn_blocking_works_outside_runtime() {
+        let current = std::thread::current().id();
+        let worker = block_on(spawn_blocking(|| std::thread::current().id()));
+        assert_eq!(worker.ok(), Some(current));
+    }
+
+    #[tokio::test]
+    async fn spawn_blocking_works_on_current_thread_runtime() {
+        let current = std::thread::current().id();
+        let worker = spawn_blocking(|| std::thread::current().id()).await.ok();
+        assert!(worker.is_some());
+        assert_ne!(worker, Some(current));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawn_blocking_works_on_multi_thread_runtime() {
+        let result = spawn_blocking(|| 42).await;
+        assert_eq!(result.ok(), Some(42));
     }
 }
