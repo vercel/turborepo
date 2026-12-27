@@ -258,6 +258,7 @@ pub(crate) struct TestPlan {
     // The same source can be built in several modes. Keep ordinary and
     // test-only dependencies distinct even when the source paths coincide.
     deps: BTreeMap<String, BTreeSet<(String, bool)>>,
+    excluded: Vec<String>,
 }
 
 impl TestPlan {
@@ -387,6 +388,7 @@ impl TestPlan {
             roots,
             deps,
             features,
+            excluded: excluded.to_vec(),
         })
     }
 
