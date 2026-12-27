@@ -886,6 +886,79 @@ fn a_version_prefix_is_a_release_name_prefix() {
 }
 
 #[test]
+fn package_ids_are_bounded_before_the_alias_index_is_built() {
+    use turborepo_turbo_json::MAX_PACKAGE_ID_BYTES;
+
+    let registry = |name: &str| {
+        format!(
+            "packages:\n  - name: {name}\n    type: http\n    url: https://e.test/tool\n    \
+             format: raw\n    aliases:\n      - name: old\n"
+        )
+    };
+    let longest = "a".repeat(MAX_PACKAGE_ID_BYTES);
+    let accepted = registry(&longest);
+    let accepted = declared(accepted.as_bytes());
+    assert!(accepted.recipes().is_ok());
+
+    let too_long = "a".repeat(MAX_PACKAGE_ID_BYTES + 1);
+    let rejected = registry(&too_long);
+    assert_eq!(
+        problem(rejected.as_bytes()),
+        Problem::Limit {
+            limit: Limit::PackageIdTooLong,
+            at: None,
+        }
+    );
+
+    // A repository ID is the owner and name that the recipe reader joins.
+    let repository = format!(
+        "packages:\n  - type: http\n    repo_owner: {}\n    repo_name: {}\n    url: https://e.test/tool\n    format: raw\n",
+        "o".repeat(200),
+        "n".repeat(100),
+    );
+    assert_eq!(
+        problem(repository.as_bytes()),
+        Problem::Limit {
+            limit: Limit::PackageIdTooLong,
+            at: None,
+        }
+    );
+}
+
+#[test]
+fn a_registry_has_at_most_4096_aliases() {
+    let aliases = |count: usize| {
+        let entries: String = (0..count)
+            .map(|i| format!("      - name: a{i}\n"))
+            .collect();
+        format!(
+            "packages:\n  - name: tool\n    type: http\n    url: https://e.test/tool\n    format: \
+             raw\n    aliases:\n{entries}"
+        )
+    };
+    assert_eq!(limit(&aliases(4097)), Limit::AliasesTooMany);
+    let accepted = aliases(4096);
+    let accepted = declared(accepted.as_bytes());
+    assert!(accepted.recipes().is_ok());
+}
+
+#[test]
+fn aliases_from_anchors_count_toward_the_limit() {
+    let shared: String = (0..64).map(|i| format!("      - name: a{i}\n")).collect();
+    let mut yaml = format!(
+        "packages:\n  - name: first\n    type: http\n    url: https://e.test/tool\n    format: \
+         raw\n    aliases: &shared\n{shared}"
+    );
+    for i in 0..65 {
+        yaml.push_str(&format!(
+            "  - name: p{i}\n    type: http\n    url: https://e.test/tool\n    format: raw\n    \
+             aliases: *shared\n"
+        ));
+    }
+    assert_eq!(limit(&yaml), Limit::AliasesTooMany);
+}
+
+#[test]
 fn the_bundled_registry_is_within_the_limits_that_loading_checks() {
     let yaml = String::from_utf8(registry::bundled(1 << 30).unwrap()).unwrap();
     assert!(yaml.len() > 1 << 20, "{}", yaml.len());
