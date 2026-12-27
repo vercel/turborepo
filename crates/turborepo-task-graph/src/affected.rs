@@ -264,13 +264,18 @@ fn scan_root_for_pattern(root: &std::path::Path, pattern: &str) -> String {
     if parts.contains(&"..") {
         return String::new();
     }
-    for len in (0..=parts.len()).rev() {
-        let relative = parts[..len].join("/");
-        if root.join(&relative).is_dir() {
-            return relative;
+    let mut current = root.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return parts[..index].join("/");
+            }
+            Ok(_) => {}
+            Err(_) => return parts[..index].join("/"),
         }
     }
-    String::new()
+    parts.join("/")
 }
 
 #[cfg(test)]
