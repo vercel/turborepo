@@ -35,7 +35,7 @@ pub(super) struct GoModEditJson {
     module: Option<GoModModule>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct GoModModule {
     #[serde(rename = "Path")]
     path: String,
@@ -59,6 +59,12 @@ pub(super) struct GoModModuleRef {
 
 #[derive(Debug, Deserialize)]
 struct GoListImports {
+    #[serde(default, rename = "ImportPath")]
+    import_path: String,
+    #[serde(default, rename = "Module")]
+    module: Option<GoModModule>,
+    #[serde(default, rename = "DepOnly")]
+    dep_only: bool,
     #[serde(default, rename = "Imports")]
     imports: Vec<String>,
     #[serde(default, rename = "TestImports")]
@@ -72,6 +78,7 @@ struct GoListImports {
 pub(super) struct ModuleImports {
     pub(super) production: HashSet<String>,
     pub(super) tests: HashSet<String>,
+    pub(super) providers: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -521,8 +528,9 @@ pub(super) fn module_imports(
     module_dir: &AbsoluteSystemPath,
     probe_env: &ProbeEnv,
 ) -> Option<ModuleImports> {
-    const COMMAND: &str =
-        "go list -e -mod=readonly -json=ImportPath,Imports,TestImports,XTestImports,Error ./...";
+    const COMMAND: &str = "go list -e -mod=readonly -deps \
+                           -json=ImportPath,Module,DepOnly,Imports,TestImports,XTestImports,Error \
+                           ./...";
 
     let output = run_go(
         module_dir,
@@ -530,7 +538,8 @@ pub(super) fn module_imports(
             "list",
             "-e",
             "-mod=readonly",
-            "-json=ImportPath,Imports,TestImports,XTestImports,Error",
+            "-deps",
+            "-json=ImportPath,Module,DepOnly,Imports,TestImports,XTestImports,Error",
             "./...",
         ],
         COMMAND,
@@ -544,16 +553,26 @@ pub(super) fn module_imports(
         serde_json::Deserializer::from_slice(&output.stdout).into_iter::<GoListImports>();
     let mut production = HashSet::new();
     let mut tests = HashSet::new();
+    let mut providers = HashMap::new();
     for package in packages {
         let package = package.ok()?;
         if package.error.is_some() {
             return None;
         }
-        production.extend(package.imports);
-        tests.extend(package.test_imports);
-        tests.extend(package.x_test_imports);
+        if let (Some(module), false) = (&package.module, package.import_path.is_empty()) {
+            providers.insert(package.import_path, module.path.clone());
+        }
+        if !package.dep_only {
+            production.extend(package.imports);
+            tests.extend(package.test_imports);
+            tests.extend(package.x_test_imports);
+        }
     }
-    Some(ModuleImports { production, tests })
+    Some(ModuleImports {
+        production,
+        tests,
+        providers,
+    })
 }
 
 pub(super) fn tracked_source_files(
@@ -874,12 +893,18 @@ pub(super) fn relationships_from_mod_graph(
 
 /// One member's Go command output, gathered outside the validation loop so
 /// members can be probed at once.
+pub(super) enum ImportsProbe {
+    NotProbed,
+    Incomplete,
+    Complete(ModuleImports),
+}
+
 pub(super) struct MemberProbe {
     manifest: Result<GoModEditJson, Error>,
     /// None when the member resolves elsewhere and its sources are never
     /// hashed.
     package_inputs: Option<Result<PackageInputs, Error>>,
-    imports: Option<ModuleImports>,
+    imports: ImportsProbe,
 }
 
 impl MemberProbe {
@@ -893,9 +918,14 @@ impl MemberProbe {
         // task hash. Infer nothing rather than cache its build.
         let probeable = !member_resolves_elsewhere(repo_root, member_dir);
         let package_inputs = probeable.then(|| module_package_inputs(member_dir, probe_env));
-        let imports = probeable
-            .then(|| module_imports(member_dir, probe_env))
-            .flatten();
+        let imports = if probeable {
+            match module_imports(member_dir, probe_env) {
+                Some(imports) => ImportsProbe::Complete(imports),
+                None => ImportsProbe::Incomplete,
+            }
+        } else {
+            ImportsProbe::NotProbed
+        };
         Self {
             manifest: go_mod_edit_json(repo_root, member_dir, probe_env),
             package_inputs,
@@ -1157,7 +1187,7 @@ pub(super) fn discover_workspace_with_env(
     });
     for index in module_order {
         let module = &mut modules[index];
-        let imports = module_import_sets[index].take();
+        let imports = std::mem::replace(&mut module_import_sets[index], ImportsProbe::NotProbed);
         let source = module.package_name().to_string();
         let mut relationships = std::mem::take(&mut module.relationships);
         let mut seen = relationships
@@ -1168,20 +1198,38 @@ pub(super) fn discover_workspace_with_env(
             })
             .collect::<HashSet<_>>();
         match imports {
-            Some(imports) => {
-                for import in imports.production {
-                    let Some(target) = internal_target_for_import(
-                        &import,
+            ImportsProbe::Complete(imports) => {
+                let ModuleImports {
+                    production,
+                    tests,
+                    providers,
+                } = imports;
+                let resolve_import = |import: &str| -> Option<String> {
+                    if let Some(provider) = providers.get(import) {
+                        if let Some(target) = replacement_targets.get(provider) {
+                            return Some(target.clone());
+                        }
+                        if member_paths.contains(provider) {
+                            return Some(provider.clone());
+                        }
+                        return None;
+                    }
+                    internal_target_for_import(
+                        import,
                         &member_paths,
                         &replacement_targets,
                         &external_paths,
-                    ) else {
+                    )
+                    .map(str::to_owned)
+                };
+                for import in production {
+                    let Some(target) = resolve_import(&import) else {
                         continue;
                     };
-                    if target == module.module_path.as_str() {
+                    if target == module.module_path {
                         continue;
                     }
-                    let name = package_name(target).to_string();
+                    let name = package_name(&target).to_string();
                     if !seen.insert(name.clone()) {
                         continue;
                     }
@@ -1199,19 +1247,14 @@ pub(super) fn discover_workspace_with_env(
                             .push(Relationship::internal(name, DependencyKind::Production));
                     }
                 }
-                for import in imports.tests {
-                    let Some(target) = internal_target_for_import(
-                        &import,
-                        &member_paths,
-                        &replacement_targets,
-                        &external_paths,
-                    ) else {
+                for import in tests {
+                    let Some(target) = resolve_import(&import) else {
                         continue;
                     };
-                    if target == module.module_path.as_str() {
+                    if target == module.module_path {
                         continue;
                     }
-                    let name = package_name(target).to_string();
+                    let name = package_name(&target).to_string();
                     if seen.insert(name.clone()) {
                         relationships.push(Relationship::internal_input(
                             name,
@@ -1220,7 +1263,7 @@ pub(super) fn discover_workspace_with_env(
                     }
                 }
             }
-            None => {
+            ImportsProbe::Incomplete => {
                 if member_paths.len() > 64 {
                     return Err(Error::IncompleteModuleImports {
                         path: module.manifest_path.to_string(),
@@ -1242,6 +1285,7 @@ pub(super) fn discover_workspace_with_env(
                     }
                 }
             }
+            ImportsProbe::NotProbed => {}
         }
         relationships.sort_by(|left, right| left.declaration_name().cmp(right.declaration_name()));
         module.relationships = relationships;
