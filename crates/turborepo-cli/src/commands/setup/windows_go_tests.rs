@@ -105,12 +105,14 @@ fn go_zip_installs_exe_exports_locks_every_target_and_repeats_offline() {
 /// The overrides managed `turbo run`, `turbo exec` and turbo's own Go probes
 /// receive after revalidation.
 fn run_overrides(f: &Fixture) -> Result<turborepo_run::EnvironmentVariableMap, String> {
-    use crate::commands::managed::{ManagedTools, context};
+    use crate::commands::managed::{ManagedTools, context, inspect};
     let root = f.owned.root();
     let config = root.join("turbo.json");
-    ManagedTools::inspect(root, &config, true, Some(f.owned.home()), context)?
+    inspect(root, &config, true, Some(f.owned.home()), context)
+        .map_err(|error| error.to_string())?
         .ok_or("unmanaged")?
         .revalidate()
+        .map_err(|error| error.to_string())
 }
 
 #[test]

@@ -9,7 +9,7 @@ use turborepo_setup::{
     source_policy::ToolDownloadPolicy,
 };
 
-use super::{Error, root::Discovery};
+use super::{Error, Unsupported, root::Discovery};
 
 pub(super) fn context() -> Result<ExecutionContext, Error> {
     // Share provisioning's qualification: notably no Windows/musl fallback.
@@ -26,7 +26,7 @@ pub(super) fn context() -> Result<ExecutionContext, Error> {
         "host-readiness".into(),
         ["unprobed".into()].into(),
     )
-    .map_err(|_| Error::Unsupported("cannot select setup check host platform"))
+    .map_err(|_| Error::Unsupported(Unsupported::CheckHostPlatform))
 }
 
 pub(super) fn run(
@@ -65,12 +65,7 @@ pub(super) fn run(
                 &recorded,
                 lock,
             )
-            .map_err(|_| {
-                Error::Unsupported(
-                    "TURBO_SETUP_HOST_TOOLS does not match the tools recorded by turbo setup; run \
-                     turbo setup",
-                )
-            })?;
+            .map_err(|_| Error::Unsupported(Unsupported::HostToolsMismatch))?;
         }
         recorded.verify_all()?;
         recorded
@@ -99,9 +94,7 @@ pub(super) fn run(
     // not recapture discovery after drift or acquire locks.
     preflight()?;
     if !discovery.revalidate()? {
-        return Err(Error::Unsupported(
-            "setup discovery changed during check; retry turbo setup",
-        ));
+        return Err(Error::Unsupported(Unsupported::DiscoveryChangedDuringCheck));
     }
     sources.ensure_current()?;
     for tool in plan.tools() {

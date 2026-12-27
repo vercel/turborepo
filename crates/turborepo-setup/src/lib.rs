@@ -2,6 +2,7 @@
 //! `turborepo-platform`; vendor artifact policy lives in each adapter.
 
 pub mod activation;
+mod adapter;
 pub mod artifact_provision;
 pub mod bun_provision;
 pub mod bundled_npm;
@@ -70,6 +71,7 @@ pub enum Preparation {
     Fresh,
 }
 
+pub use adapter::AdapterId;
 pub use node::{NodeArtifact, NodeArtifactError};
 pub use node_discovery::{
     NodeDiscoveryError, NodeRelease, NodeRequirements, NodeSource, ResolvedNode,

@@ -137,7 +137,9 @@ pub(crate) fn print_env(
     let Some(tools) = managed::select_tools(&ctx)? else {
         return Err(Error::ManagedSetupRequired.into());
     };
-    let (overrides, bin) = tools.activation().map_err(Error::Stale)?;
+    let (overrides, bin) = tools
+        .activation()
+        .map_err(|error| Error::Stale(error.to_string()))?;
     turborepo_stdio::stdout!("{}", render(format, &overrides, &bin)?);
     Ok(0)
 }
@@ -224,7 +226,9 @@ pub(crate) fn spawn(
     };
     let display = || program.to_string_lossy().into_owned();
     // Selection-time validation is not a lease: recheck at the spawn boundary.
-    let overrides = tools.revalidate().map_err(Error::Stale)?;
+    let overrides = tools
+        .revalidate()
+        .map_err(|error| Error::Stale(error.to_string()))?;
     let path = overrides
         .get("PATH")
         .map(OsString::from)
@@ -269,6 +273,7 @@ mod tests {
     };
 
     use turborepo_run::EnvironmentVariableMap;
+    use turborepo_setup_engine::ManagedError;
 
     use super::*;
 
@@ -279,10 +284,10 @@ mod tests {
     }
 
     impl ManagedEnvironment for Tools {
-        fn revalidate(&self) -> Result<EnvironmentVariableMap, String> {
+        fn revalidate(&self) -> Result<EnvironmentVariableMap, ManagedError> {
             self.checks.fetch_add(1, Ordering::SeqCst);
             if self.stale {
-                return Err("the managed pnpm generation changed".into());
+                return Err(ManagedError::GenerationChanged);
             }
             let mut map = EnvironmentVariableMap::default();
             map.insert("PATH".into(), self.path.clone());
@@ -492,6 +497,7 @@ mod windows_tests {
 
     use serde_json::{Value, json};
     use turborepo_run::EnvironmentVariableMap;
+    use turborepo_setup_engine::ManagedError;
     use windows_sys::Win32::{
         Foundation::{CloseHandle, WAIT_OBJECT_0},
         System::{
@@ -531,7 +537,7 @@ fs.writeFileSync('pids.json', JSON.stringify([process.pid, child.pid]));
     struct Tools(String);
 
     impl ManagedEnvironment for Tools {
-        fn revalidate(&self) -> Result<EnvironmentVariableMap, String> {
+        fn revalidate(&self) -> Result<EnvironmentVariableMap, ManagedError> {
             let mut map = EnvironmentVariableMap::default();
             map.insert("PATH".into(), self.0.clone());
             map.insert("MANAGED_RUNTIME".into(), "1".into());

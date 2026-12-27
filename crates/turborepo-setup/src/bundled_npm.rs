@@ -3,6 +3,7 @@
 //! contract.
 
 use crate::{
+    AdapterId,
     lock::{self, Document, Installation, Lock, Snapshot, Tool},
     node_provision::NodePlan,
     package_manager::Manager,
@@ -52,21 +53,25 @@ pub fn resolve(snapshot: &Snapshot, node: &Tool) -> Result<Tool, Error> {
         return Err(Error::NotMatching);
     }
     let tool = Tool {
-        adapter: "npm".into(),
+        adapter: AdapterId::Npm.as_str().into(),
         version: version.clone(),
         declarations: snapshot
             .declarations()
-            .get("npm")
+            .get(AdapterId::Npm.as_str())
             .ok_or(Error::NotMatching)?
             .clone(),
         options: Default::default(),
         installation: Installation::Bundled {
-            owner: "node".into(),
+            owner: AdapterId::Node.as_str().into(),
         },
     };
     let candidate = Lock::new(Document {
         schema_version: lock::SCHEMA_VERSION,
-        tools: [("node".into(), node.clone()), ("npm".into(), tool.clone())].into(),
+        tools: [
+            (AdapterId::Node.as_str().into(), node.clone()),
+            (AdapterId::Npm.as_str().into(), tool.clone()),
+        ]
+        .into(),
     })?;
     let Installation::Managed { artifacts } = &node.installation else {
         return Err(Error::NotMatching);
@@ -85,10 +90,10 @@ pub(crate) fn validate(document: &Document) -> Result<(), lock::Error> {
         let invalid =
             || lock::Error::Invalid("bundled npm requires exact Node identity and ownership");
         let node = document.tools.get(owner).ok_or_else(invalid)?;
-        if id != "npm"
-            || tool.adapter != "npm"
-            || owner != "node"
-            || node.adapter != "node"
+        if id != AdapterId::Npm.as_str()
+            || tool.adapter != AdapterId::Npm.as_str()
+            || owner != AdapterId::Node.as_str()
+            || node.adapter != AdapterId::Node.as_str()
             || !tool.options.is_empty()
             || !crate::node_resolution::valid_bundled_npm_option(&node.options)
             || node.options.get("bundled-npm").map(Vec::as_slice)

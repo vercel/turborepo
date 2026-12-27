@@ -8,23 +8,20 @@ use miette::Diagnostic;
 use thiserror::Error;
 use turborepo_repository::toolchain::ToolchainId;
 use turborepo_setup::{
+    AdapterId,
     git::{Git, GitCli},
     host_tools::HostToolConfig,
     source_policy::ToolDownloadPolicy,
 };
+pub(crate) use turborepo_setup_engine::authorization;
+pub(crate) mod trust;
 use turborepo_style::ColorConfig;
 use turborepo_turbo_json::ToolPolicy;
 
 use crate::cli::{Args, SetupArgs};
-
-#[cfg(target_os = "macos")]
-mod acl;
-pub(crate) mod authorization;
 mod catalog;
 mod check;
 mod cleanup;
-#[cfg(windows)]
-mod dacl;
 mod dependencies;
 pub(crate) mod effective;
 mod installer;
@@ -38,7 +35,6 @@ mod plan;
 mod provision;
 mod root;
 mod telemetry;
-pub(crate) mod trust;
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {
@@ -67,7 +63,7 @@ pub enum Error {
     )]
     NotImplemented,
     #[error("unsupported setup request: {0}")]
-    Unsupported(&'static str),
+    Unsupported(Unsupported),
     #[error("managed tools are not supported on musl Linux hosts such as Alpine")]
     #[diagnostic(
         code(turbo::setup::musl_host),
@@ -181,6 +177,112 @@ pub enum Error {
     #[cfg(windows)]
     #[error(transparent)]
     Signal(#[from] turborepo_signals::listeners::Error),
+}
+
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum Unsupported {
+    #[error(
+        "turbo.lock selects tools that the setup policy skips; remove the skip or the locked tools"
+    )]
+    SetupPolicySkipsLockedTools,
+    #[error("JavaScript skip with declared JavaScript tools and managed native tools")]
+    JavaScriptSkipWithNativeTools,
+    #[error(
+        "--offline cannot resolve --update-lock; run turbo setup --tools-only --no-frozen \
+         --update-lock without --offline"
+    )]
+    OfflineUpdateLock,
+    #[error(
+        "--no-lock cannot install locked dependencies, because installers run with the managed \
+         tools that turbo.lock records; add --tools-only"
+    )]
+    NoLockDependencies,
+    #[error("cannot select setup check host platform")]
+    CheckHostPlatform,
+    #[error(
+        "TURBO_SETUP_HOST_TOOLS does not match the tools recorded by turbo setup; run turbo setup"
+    )]
+    HostToolsMismatch,
+    #[error("setup discovery changed during check; retry turbo setup")]
+    DiscoveryChangedDuringCheck,
+    #[error("missing native selection")]
+    MissingNativeSelection,
+    #[error("a native Node declaration is required")]
+    NativeNodeDeclarationRequired,
+    #[error("missing native record")]
+    MissingNativeRecord,
+    #[error("setup discovery changed during offline reuse; retry turbo setup")]
+    DiscoveryChangedDuringOfflineReuse,
+    #[error(
+        "offline setup requires turbo.lock; run turbo setup --tools-only online and commit the \
+         lock"
+    )]
+    OfflineLockMissingOnline,
+    #[error(
+        "offline setup cannot resolve changed tool declarations; run turbo setup --tools-only \
+         without --offline"
+    )]
+    OfflineDeclarationsChanged,
+    #[error("offline setup requires turbo.lock")]
+    OfflineLockMissing,
+    #[error("--plan --force reports reinstalls of locked selections and requires turbo.lock")]
+    PlanForceLockRequired,
+    #[error("setup discovery changed during plan; retry turbo setup")]
+    DiscoveryChangedDuringPlan,
+    #[error(
+        "managed setup is not qualified for Windows arm64, including x64 turbo under emulation; \
+         use WSL or a Windows x64 machine"
+    )]
+    WindowsArm64,
+    #[error("managed promotion requires macOS, GNU Linux or Windows x64")]
+    PromotionHost,
+    #[error("managed promotion requires macOS or GNU Linux")]
+    PromotionHostNoLibc,
+    #[error("managed setup could not confirm a Windows x64 host")]
+    WindowsHostUnconfirmed,
+    #[error("setup discovery changed during provisioning")]
+    DiscoveryChangedDuringProvisioning,
+    #[error("unsafe .turbo storage path")]
+    UnsafeStoragePath,
+    #[error(
+        "only managed Node, npm, pnpm, uv, Python, Rust, Go, Yarn, Bun, and additional tools are \
+         supported"
+    )]
+    ManagedToolsCohort,
+    #[error("invalid locked Node version")]
+    InvalidLockedNodeVersion,
+    #[error("locked Node does not satisfy native declarations")]
+    LockedNodeDeclarationMismatch,
+    #[error("package manager provisioning")]
+    PackageManagerProvisioning,
+    #[error("invalid locked uv version")]
+    InvalidLockedUvVersion,
+    #[error("locked uv does not satisfy native declarations")]
+    LockedUvDeclarationMismatch,
+    #[error("invalid locked Python version")]
+    InvalidLockedPythonVersion,
+    #[error("locked Python does not satisfy native declarations")]
+    LockedPythonDeclarationMismatch,
+    #[error("managed Rust requires locked rustup")]
+    RustRequiresRustup,
+    #[error("managed Rust requires a root rust-toolchain declaration")]
+    RustToolchainDeclarationRequired,
+    #[error("locked Rust does not satisfy the rust-toolchain declaration")]
+    LockedRustToolchainMismatch,
+    #[error("locked Go does not satisfy native declarations")]
+    LockedGoDeclarationMismatch,
+    #[error("turbo.lock Go selection is undeclared")]
+    GoSelectionUndeclared,
+    #[error("turbo.lock selects no managed tools")]
+    LockSelectsNoManagedTools,
+    #[error("a native Node or uv declaration is required")]
+    NativeNodeOrUvDeclarationRequired,
+    #[error("offline setup requires turbo.lock; run turbo setup --tools-only without --offline")]
+    OfflineLockMissingToolsOnly,
+    #[error("locked provisioning requires turbo.lock")]
+    LockedProvisioningLockRequired,
+    #[error("frozen mode requires turbo.lock")]
+    FrozenLockRequired,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -478,20 +580,19 @@ fn run_reporting_with_host(
     )?;
     if snapshot.previous_lock().is_some_and(|lock| {
         lock.tools().values().any(|tool| {
-            let id = match tool.adapter.as_str() {
-                "node" | "npm" | "pnpm" | "yarn" => Some(ToolchainId::JAVASCRIPT),
-                "rust" | "rustup" => Some(ToolchainId::RUST),
-                "uv" | "python" => Some(ToolchainId::PYTHON),
-                "go" => Some(ToolchainId::GO),
+            let id = match AdapterId::parse(&tool.adapter) {
+                Some(AdapterId::Node | AdapterId::Npm | AdapterId::Pnpm | AdapterId::Yarn) => {
+                    Some(ToolchainId::JAVASCRIPT)
+                }
+                Some(AdapterId::Rust | AdapterId::Rustup) => Some(ToolchainId::RUST),
+                Some(AdapterId::Uv | AdapterId::Python) => Some(ToolchainId::PYTHON),
+                Some(AdapterId::Go) => Some(ToolchainId::GO),
                 _ => None,
             };
             id.is_some_and(|id| skipped(&id))
         })
     }) {
-        return Err(Error::Unsupported(
-            "turbo.lock selects tools that the setup policy skips; remove the skip or the locked \
-             tools",
-        ));
+        return Err(Error::Unsupported(Unsupported::SetupPolicySkipsLockedTools));
     }
     for line in plan.report() {
         turborepo_stdio::stdoutln!("{line}");
@@ -502,7 +603,9 @@ fn run_reporting_with_host(
     if plan
         .toolchain(&ToolchainId::RUST)
         .is_some_and(|t| t.tools.0 != ToolPolicy::Skip)
-        && snapshot.declarations().contains_key("rust")
+        && snapshot
+            .declarations()
+            .contains_key(AdapterId::Rust.as_str())
     {
         msvc::report();
     }
@@ -514,21 +617,19 @@ fn run_reporting_with_host(
                 .previous_lock()
                 .is_some_and(|lock| !lock.tools().is_empty())
             {
-                return Err(Error::Unsupported(
-                    "turbo.lock selects tools that the setup policy skips; remove the skip or the \
-                     locked tools",
-                ));
+                return Err(Error::Unsupported(Unsupported::SetupPolicySkipsLockedTools));
             }
             turborepo_stdio::stdoutln!("Nothing to prepare: every toolchain is skipped.");
             return Ok(output::Completed::Reported(0));
         }
-        if snapshot
-            .declarations()
-            .keys()
-            .any(|id| matches!(id.as_str(), "node" | "npm" | "pnpm" | "yarn"))
-        {
+        if snapshot.declarations().keys().any(|id| {
+            matches!(
+                AdapterId::parse(id),
+                Some(AdapterId::Node | AdapterId::Npm | AdapterId::Pnpm | AdapterId::Yarn)
+            )
+        }) {
             return Err(Error::Unsupported(
-                "JavaScript skip with declared JavaScript tools and managed native tools",
+                Unsupported::JavaScriptSkipWithNativeTools,
             ));
         }
     }
@@ -585,7 +686,8 @@ fn run_reporting_with_host(
     // would draw over.
     let ids: Vec<_> = declared.keys().map(String::as_str).collect();
     let preparing_message = format!("Preparing {}", ids.join(", "));
-    let preparing = (!declared.contains_key("rust")).then(|| console.spinner(&preparing_message));
+    let preparing = (!declared.contains_key(AdapterId::Rust.as_str()))
+        .then(|| console.spinner(&preparing_message));
     // Lock resolution only makes HTTP requests and runs before rustup, so it
     // gets its own spinner when the preparing spinner is off.
     let lock_spinner = std::cell::RefCell::new(None);
@@ -873,18 +975,12 @@ fn validate(request: &SetupRequest, tools_only: bool) -> Result<(), Error> {
     }
     // Offline installs only from the tool store; resolution needs the network.
     if request.offline && request.update_lock {
-        return Err(Error::Unsupported(
-            "--offline cannot resolve --update-lock; run turbo setup --tools-only --no-frozen \
-             --update-lock without --offline",
-        ));
+        return Err(Error::Unsupported(Unsupported::OfflineUpdateLock));
     }
     // Installers run with the activation that turbo.lock records. Offline,
     // they use their native offline modes (`dependencies`).
     if !tools_only && request.lock == LockMode::NoLock {
-        return Err(Error::Unsupported(
-            "--no-lock cannot install locked dependencies, because installers run with the \
-             managed tools that turbo.lock records; add --tools-only",
-        ));
+        return Err(Error::Unsupported(Unsupported::NoLockDependencies));
     }
     Ok(())
 }
@@ -1136,7 +1232,7 @@ mod tests {
             let refresh = request(&["--offline", "--no-frozen", "--update-lock"], ci).unwrap();
             assert!(matches!(
                 validate_request(&refresh),
-                Err(Error::Unsupported(message)) if message.starts_with("--offline cannot resolve --update-lock")
+                Err(Error::Unsupported(Unsupported::OfflineUpdateLock))
             ));
         }
         // --no-lock (#14486) cannot install locked dependencies; with

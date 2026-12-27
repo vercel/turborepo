@@ -1,16 +1,16 @@
 //! Windows private-object precondition for setup user state. The policy lives
 //! in `turborepo_tool_install::dacl`, which the tool store shares.
 
-pub(super) use turborepo_tool_install::dacl::{
+pub(crate) use turborepo_tool_install::dacl::{
     check, create_directory, create_file, information, open,
 };
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used)]
     use std::{path::Path, process::Command};
 
-    pub(in crate::commands::setup) fn icacls(path: &Path, args: &[&str]) -> bool {
+    pub(crate) fn icacls(path: &Path, args: &[&str]) -> bool {
         let output = Command::new("icacls")
             .arg(path)
             .args(args)
@@ -20,7 +20,7 @@ pub(super) mod tests {
     }
 
     /// Junctions need no symlink privilege.
-    pub(in crate::commands::setup) fn junction(link: &Path, target: &Path) {
+    pub(crate) fn junction(link: &Path, target: &Path) {
         let status = Command::new("cmd")
             .args(["/d", "/c", "mklink", "/J"])
             .args([link, target])
