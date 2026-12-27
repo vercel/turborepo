@@ -2296,6 +2296,34 @@ mod test {
     }
 
     #[tokio::test]
+    async fn mock_server_rejects_artifact_hash_path_traversal() -> Result<()> {
+        let port = turborepo_vercel_api_mock::request_open_port().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
+        tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
+
+        let http = reqwest::Client::new();
+        for hash in ["%2Fetc%2Fpasswd", "..%2Fsecret", "a%2Fb"] {
+            let get = http
+                .get(format!("http://localhost:{port}/v8/artifacts/{hash}"))
+                .send()
+                .await?;
+            assert_eq!(get.status(), StatusCode::BAD_REQUEST, "GET {hash}");
+
+            let put = http
+                .put(format!("http://localhost:{port}/v8/artifacts/{hash}"))
+                .header("x-artifact-duration-v2", "1")
+                .header("content-length", "0")
+                .send()
+                .await?;
+            assert_eq!(put.status(), StatusCode::BAD_REQUEST, "PUT {hash}");
+        }
+
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_api_client_with_upload_timeout() -> Result<()> {
         let port = turborepo_vercel_api_mock::request_open_port().unwrap();
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
