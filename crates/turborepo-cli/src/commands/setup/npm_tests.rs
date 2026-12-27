@@ -31,8 +31,11 @@ fn npm_telemetry_counts_managed_owners_and_artifact_bytes() {
                 run_reporting(
                     args,
                     setup_args,
-                    Some(transports),
-                    f.git.clone(),
+                    SetupServices {
+                        git: f.git.clone(),
+                        transports: Some(transports),
+                        host_config: None,
+                    },
                     &mut report,
                     &output::Console::capture(output::Mode::Plain).0,
                     &session,

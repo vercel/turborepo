@@ -192,9 +192,19 @@ fn telemetry_counts_downloaded_uv_bytes() {
                     .unwrap(),
             };
             let session = turborepo_setup::SetupSession::new();
-            run_reporting(args, setup_args, Some(transports), turborepo_setup::git::FakeGit::shared(), &mut report, &output::Console::capture(output::Mode::Plain).0, &session, || {
-                Ok(owned.policy_at(&cwd)?)
-            })
+            run_reporting(
+                args,
+                setup_args,
+                SetupServices {
+                    git: turborepo_setup::git::FakeGit::shared(),
+                    transports: Some(transports),
+                    host_config: None,
+                },
+                &mut report,
+                &output::Console::capture(output::Mode::Plain).0,
+                &session,
+                || Ok(owned.policy_at(&cwd)?),
+            )
             .map(|completed| completed.exit_code())
         })
         .unwrap()
