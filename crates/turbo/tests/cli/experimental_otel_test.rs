@@ -81,3 +81,75 @@ fn test_otel_cli_flags_do_not_break_run() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("FULL TURBO"));
 }
+
+#[test]
+fn test_otel_origin_mismatch_warning_redacts_endpoint_credentials() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_otel_fixture(tempdir.path());
+
+    let endpoint =
+        "https://otel-user:otel-pass@127.0.0.1:4318/v1/metrics?token=synthetic-otel-token#section";
+    let output = run_turbo_with_env(
+        tempdir.path(),
+        &["run", "build", "--filter=my-app"],
+        &[
+            ("TURBO_EXPERIMENTAL_OTEL_ENABLED", "1"),
+            ("TURBO_EXPERIMENTAL_OTEL_ENDPOINT", endpoint),
+            ("TURBO_EXPERIMENTAL_OTEL_USE_REMOTE_CACHE_TOKEN", "1"),
+            ("TURBO_EXPERIMENTAL_OTEL_METRICS_RUN_SUMMARY", "0"),
+            ("TURBO_EXPERIMENTAL_OTEL_TIMEOUT_MS", "1000"),
+            ("TURBO_CACHE_DIR", ".turbo/cache-experimental-otel"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "run failed: {stderr}");
+    assert!(
+        stderr.contains("OTEL endpoint is not an allowed match for the API URL"),
+        "missing endpoint-mismatch warning: {stderr}"
+    );
+    for secret in [
+        "otel-user",
+        "otel-pass",
+        "synthetic-otel-token",
+        "/v1/metrics",
+        "#section",
+    ] {
+        assert!(!stderr.contains(secret), "stderr leaked {secret}: {stderr}");
+    }
+}
+
+#[test]
+fn test_otel_same_origin_userinfo_warning_does_not_claim_origin_mismatch() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup_otel_fixture(tempdir.path());
+
+    let output = run_turbo_with_env(
+        tempdir.path(),
+        &["run", "build", "--filter=my-app"],
+        &[
+            ("TURBO_EXPERIMENTAL_OTEL_ENABLED", "1"),
+            (
+                "TURBO_EXPERIMENTAL_OTEL_ENDPOINT",
+                "https://synthetic-token@api.vercel.com/otel",
+            ),
+            ("TURBO_EXPERIMENTAL_OTEL_USE_REMOTE_CACHE_TOKEN", "1"),
+            ("TURBO_EXPERIMENTAL_OTEL_METRICS_RUN_SUMMARY", "0"),
+            ("TURBO_EXPERIMENTAL_OTEL_TIMEOUT_MS", "1000"),
+            ("TURBO_CACHE_DIR", ".turbo/cache-experimental-otel"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "run failed: {stderr}");
+    assert!(
+        stderr.contains("OTEL endpoint is not an allowed match for the API URL"),
+        "missing userinfo warning: {stderr}"
+    );
+    assert!(
+        !stderr.contains("does not match the API URL"),
+        "warning claimed an origin mismatch for equal origins: {stderr}"
+    );
+    assert!(
+        !stderr.contains("synthetic-token"),
+        "stderr leaked endpoint userinfo: {stderr}"
+    );
+}

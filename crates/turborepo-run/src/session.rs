@@ -493,9 +493,10 @@ impl RunSession {
                     let api_url = &opts.api_client_opts.api_url;
                     if !origins_match(endpoint, api_url) {
                         tracing::warn!(
-                            "use_remote_cache_token is enabled but the OTEL endpoint ({endpoint}) \
-                             does not match the API URL ({api_url}). Skipping cache token \
-                             injection to prevent sending credentials to an unrelated endpoint."
+                            "use_remote_cache_token is enabled but the OTEL endpoint is not an \
+                             allowed match for the API URL. Both URLs must be valid, share an \
+                             origin, and contain no userinfo. Skipping cache token injection to \
+                             prevent sending credentials to an unrelated endpoint."
                         );
                         return None;
                     }
