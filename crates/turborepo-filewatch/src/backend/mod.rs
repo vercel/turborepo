@@ -124,8 +124,9 @@ fn is_cookie_file(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    name == READINESS_COOKIE_NAME
-        || name
+    let lower = name.to_ascii_lowercase();
+    lower == READINESS_COOKIE_NAME.to_ascii_lowercase()
+        || lower
             .strip_suffix(".cookie")
             .is_some_and(|serial| serial.parse::<usize>().is_ok())
 }

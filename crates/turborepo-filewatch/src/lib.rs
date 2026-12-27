@@ -2086,6 +2086,37 @@ mod test {
         assert!(nested_file.exists());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepare_cookie_dir_removes_case_variant_cookie_links() {
+        let (outer, _tmp) = temp_dir();
+        let outer = outer.to_realpath().unwrap();
+        let repo_root = outer.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        let external = outer.join_component("external.txt");
+        external.create_with_contents("keep").unwrap();
+        let cookie_dir = repo_root.join_components(&[".turbo", "cookies"]);
+        cookie_dir.create_dir_all().unwrap();
+        let stale_readiness = cookie_dir.join_component(".TURBO-COOKIE");
+        let stale_numbered = cookie_dir.join_component("7.COOKIE");
+        stale_readiness.symlink_to_file(external.as_str()).unwrap();
+        stale_numbered.symlink_to_file(external.as_str()).unwrap();
+
+        crate::backend::prepare_cookie_dir(&repo_root, &cookie_dir)
+            .await
+            .unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(stale_readiness.as_std_path()).is_err(),
+            "case-variant readiness cookie link must be removed"
+        );
+        assert!(
+            std::fs::symlink_metadata(stale_numbered.as_std_path()).is_err(),
+            "case-variant numbered cookie link must be removed"
+        );
+        assert!(external.exists(), "external target must be preserved");
+    }
+
     #[test]
     fn control_watch_policy_handles_in_root_and_filter() {
         let temp = tempfile::tempdir().unwrap();
