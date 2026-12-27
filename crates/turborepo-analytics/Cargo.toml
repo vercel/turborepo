@@ -18,8 +18,6 @@ tokio = { workspace = true, features = ["full", "time"] }
 tracing = { workspace = true }
 turborepo-api-client = { workspace = true }
 turborepo-log = { workspace = true }
+turborepo-secret = { workspace = true }
 turborepo-vercel-api = { workspace = true }
 uuid = { workspace = true }
-
-[dev-dependencies]
-turborepo-secret = { workspace = true }

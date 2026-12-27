@@ -5,7 +5,13 @@
 //! so when the cache is hit or missed for the file system or the HTTP cache.
 //! Requires the user to be logged in to Vercel.
 
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use thiserror::Error;
 use tokio::{
@@ -14,11 +20,12 @@ use tokio::{
 };
 use tracing::debug;
 use turborepo_api_client::{
-    ApiSession,
+    ApiSession, Attempt,
     analytics::AnalyticsClient,
     batching::{BatchPolicy, BatchSender, BatchWorker, CloseDrain},
 };
 use turborepo_log::{CacheOutcome, CacheSource, LogEvent, LogSink, RunEvent};
+use turborepo_secret::Credential;
 pub use turborepo_vercel_api::AnalyticsEvent;
 use uuid::Uuid;
 
@@ -64,6 +71,9 @@ pub fn start_analytics(
         session: session.into(),
         session_id: Uuid::new_v4(),
         requests: Mutex::new(None),
+        recovery_failed: Arc::new(Mutex::new(None)),
+        recovery_in_flight: Arc::new(AtomicBool::new(false)),
+        recovery_done: tokio::sync::watch::channel(0).0,
     };
     let handle = BatchWorker::start(rx, cancel_tx, sender, BATCH_POLICY);
 
@@ -149,6 +159,14 @@ struct AnalyticsBatchSender<C> {
     session: ApiSession,
     session_id: Uuid,
     requests: Mutex<Option<JoinSet<()>>>,
+    /// The rejected token whose recovery already failed, so later batches do
+    /// not repeat OAuth introspection/refresh until the session token changes.
+    recovery_failed: Arc<Mutex<Option<Credential>>>,
+    /// One native recovery worker at a time, however many batches reject in
+    /// parallel while recovery is slow.
+    recovery_in_flight: Arc<AtomicBool>,
+    /// Bumped when the recovery worker finishes, so waiting batches retry.
+    recovery_done: tokio::sync::watch::Sender<u64>,
 }
 
 impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEvent>
@@ -164,16 +182,115 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
             .requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let recovery_failed = self.recovery_failed.clone();
+        let recovery_in_flight = self.recovery_in_flight.clone();
+        let recovery_done = self.recovery_done.clone();
+        let mut recovery_wait = self.recovery_done.subscribe();
         guard.get_or_insert_with(JoinSet::new).spawn(async move {
             let auth = session.auth();
-            // Analytics is best-effort and must never drive credential
-            // recovery: a cancelled background upload must not leave a
-            // rotated refresh token unpersisted. Foreground API callers own
-            // recovery through the shared session.
-            if let Ok(Err(err)) =
-                tokio::time::timeout(REQUEST_TIMEOUT, client.record_analytics(&auth, events)).await
-            {
-                debug!("failed to record cache usage analytics. error: {}", err)
+            let first = tokio::time::timeout(
+                REQUEST_TIMEOUT,
+                client.record_analytics(&auth, events.clone()),
+            )
+            .await;
+            let rejected = match first {
+                // We don't log an error for a timeout because
+                // that's what the Go code does.
+                Err(_) => return,
+                Ok(Ok(())) => return,
+                Ok(Err(err)) if !err.is_auth_rejection() => {
+                    debug!("failed to record cache usage analytics. error: {}", err);
+                    return;
+                }
+                Ok(Err(err)) => err,
+            };
+            if recovery_in_flight.swap(true, Ordering::AcqRel) {
+                let _ = recovery_wait.changed().await;
+                let auth = session.auth();
+                match tokio::time::timeout(REQUEST_TIMEOUT, client.record_analytics(&auth, events))
+                    .await
+                {
+                    Err(_) => {}
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        debug!("failed to record cache usage analytics. error: {}", err)
+                    }
+                }
+                return;
+            }
+            let rejected_token = auth.token.clone();
+            let recover_session = session.clone();
+            let recovery_in_flight_worker = recovery_in_flight;
+            let allow_session = session.clone();
+            let allow_failed = recovery_failed.clone();
+            let failure_session = session.clone();
+            let failure_failed = recovery_failed;
+            // Recovery is not part of the best-effort HTTP upload: a batch
+            // timeout, worker shutdown, or runtime shutdown must not drop a
+            // token refresh that already rotated the refresh token. Run it on
+            // its own runtime in an OS thread, then deliver its result.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            // A blocking task is awaited by Tokio on runtime shutdown, so a
+            // token refresh that already rotated the refresh token still
+            // finishes and persists even after the analytics worker closes.
+            tokio::task::spawn_blocking(move || {
+                let result: Result<
+                    Option<Credential>,
+                    turborepo_api_client::CredentialRecoveryError,
+                > = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime.block_on(recover_session.recover_with_guard(
+                        &rejected_token,
+                        move || {
+                            let token = allow_session.token();
+                            let failed = allow_failed
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            failed.as_ref() != Some(&token)
+                        },
+                        move || {
+                            let token = failure_session.token();
+                            *failure_failed
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token);
+                        },
+                    )),
+                    Err(error) => Err(Box::new(error)),
+                };
+                recovery_in_flight_worker.store(false, Ordering::Release);
+                recovery_done.send_modify(|generation| *generation = generation.wrapping_add(1));
+                let _ = tx.send(result);
+            });
+            match rx.await {
+                Ok(Ok(Some(_))) => {
+                    let auth = session.auth();
+                    match tokio::time::timeout(
+                        REQUEST_TIMEOUT,
+                        client.record_analytics(&auth, events),
+                    )
+                    .await
+                    {
+                        Err(_) => {}
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            debug!("failed to record cache usage analytics. error: {}", err)
+                        }
+                    }
+                }
+                Ok(Ok(None)) => {
+                    debug!(
+                        "failed to record cache usage analytics. error: {}",
+                        rejected
+                    )
+                }
+                Ok(Err(error)) => {
+                    debug!("failed to recover token for analytics: {error}")
+                }
+                Err(error) => {
+                    debug!("analytics credential recovery task failed: {error}")
+                }
             }
         });
     }
