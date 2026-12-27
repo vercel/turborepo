@@ -573,6 +573,57 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn visible_outer_alias_reaches_two_ignored_layers_for_default_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        for dir in [
+            vec!["packages", "app", "node_modules", "@repo"],
+            vec!["packages", "ui", "node_modules"],
+            vec!["packages", "core"],
+        ] {
+            std::fs::create_dir_all(root.join_components(&dir).as_std_path()).unwrap();
+        }
+        std::fs::write(
+            root.join_components(&["packages", "core", "index.ts"])
+                .as_std_path(),
+            "export {}",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "node_modules",
+            root.join_components(&["packages", "app", "vendor"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../../ui/node_modules/core-link",
+            root.join_components(&["packages", "app", "node_modules", "@repo", "core-link"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../core",
+            root.join_components(&["packages", "ui", "node_modules", "core-link"])
+                .as_std_path(),
+        )
+        .unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app", "ui", "core"]).await;
+        let task = TaskId::new("app", "build");
+        let engine = make_engine(&[(task.clone(), TaskDefinition::default())]);
+        let result = match_tasks_against_changed_files(
+            &engine,
+            &pkg_graph,
+            &changed(&["packages/core/index.ts"]),
+        )
+        .unwrap();
+        assert!(
+            result.contains_key(&task),
+            "visible outer alias must traverse two ignored layers: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn visible_outer_alias_reaches_ignored_intermediate_for_default_inputs() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();

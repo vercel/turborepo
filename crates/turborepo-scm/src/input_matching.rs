@@ -205,6 +205,21 @@ impl SymlinkIndex {
             links.sort();
             links.dedup();
         }
+        let mut relevant = std::mem::take(&mut index.visible_targets);
+        let mut grew = true;
+        while grew {
+            grew = false;
+            for (target, links) in &index.by_target {
+                if relevant.contains(target) {
+                    continue;
+                }
+                if links.iter().any(|link| has_any_prefix(&relevant, link)) {
+                    relevant.insert(target.clone());
+                    grew = true;
+                }
+            }
+        }
+        index.visible_targets = relevant;
         index.targets = index.by_target.keys().cloned().collect();
         index.targets.sort();
         let tracked_links: HashSet<String> = index
@@ -350,8 +365,7 @@ impl SymlinkIndex {
     }
 
     fn has_visible_replacement(&self, path: &str) -> bool {
-        let parts: Vec<&str> = path.split('/').collect();
-        (1..=parts.len()).any(|split| self.visible_targets.contains(&parts[..split].join("/")))
+        has_any_prefix(&self.visible_targets, path)
     }
 
     /// Whether an alias logical path reaches its target through a tracked
@@ -888,6 +902,19 @@ fn component_matches(pattern: &str, text: &str) -> bool {
         pattern_idx += 1;
     }
     pattern_idx == pattern.len()
+}
+
+fn has_any_prefix(prefixes: &HashSet<String>, path: &str) -> bool {
+    let mut end = path.len();
+    loop {
+        if prefixes.contains(&path[..end]) {
+            return true;
+        }
+        match path[..end].rfind('/') {
+            Some(index) => end = index,
+            None => return false,
+        }
+    }
 }
 
 fn unescape_literal(pattern: &str) -> String {
