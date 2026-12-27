@@ -136,11 +136,27 @@ impl Sources {
         &self,
         root: &Path,
         tasks: &ScopeNativeTasks,
+        environment: &turborepo_repository::toolchain::TaskIOEnvironment,
     ) -> VariantInputExclusions {
         // Build scripts can emit arbitrary compiler cfgs (including cfg(test))
         // for the library consumed by integration tests; keep broad inputs
         // unless those cfgs are soundly modeled.
         if self.roots.is_empty() || !self.scripts.is_empty() {
+            return BTreeMap::new();
+        }
+        // RUSTFLAGS can enable cfg(test) for integration builds, making
+        // test-gated modules part of their compiled library.
+        if environment.iter().any(|(name, value)| {
+            name.contains("RUSTFLAGS")
+                && (value.contains("cfg(test)")
+                    || value.contains("cfg=test")
+                    || value
+                        .split(|c: char| c.is_whitespace() || c == '\x1f')
+                        .collect::<Vec<_>>()
+                        .windows(2)
+                        .any(|pair| pair[0] == "--cfg" && pair[1] == "test"))
+        }) || cargo_config_sets_rustflags(root)
+        {
             return BTreeMap::new();
         }
         let Ok(tracer) = Tracer::builder()
@@ -184,21 +200,6 @@ impl Sources {
     }
 
     fn owners(&self, root: &Path, tracer: &Tracer) -> Option<BTreeMap<String, BTreeSet<Owner>>> {
-        // RUSTFLAGS can enable cfg(test) for integration builds, making
-        // test-gated modules part of their compiled library.
-        if std::env::vars().any(|(name, value)| {
-            name.contains("RUSTFLAGS")
-                && (value.contains("cfg(test)")
-                    || value.contains("cfg=test")
-                    || value
-                        .split(|c: char| c.is_whitespace() || c == '\x1f')
-                        .collect::<Vec<_>>()
-                        .windows(2)
-                        .any(|pair| pair[0] == "--cfg" && pair[1] == "test"))
-        }) || cargo_config_sets_rustflags(root)
-        {
-            return None;
-        }
         // The analyzer confines resolved edges, but initial target paths
         // come from manifests and could themselves point through symlinks.
         let canonical_root = dunce::canonicalize(root).ok()?;

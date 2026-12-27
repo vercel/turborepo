@@ -117,6 +117,7 @@ pub trait TaskContract: TaskContractEq + Debug + Send + Sync + 'static {
     fn variant_input_exclusions(
         &self,
         _package: &crate::package_graph::PackageTaskContext<'_>,
+        _environment: &crate::toolchain::TaskIOEnvironment,
     ) -> VariantInputExclusions {
         BTreeMap::new()
     }
@@ -391,10 +392,11 @@ impl ScopeTaskContract {
     pub fn variant_input_exclusions(
         &self,
         package: &crate::package_graph::PackageTaskContext<'_>,
+        environment: &crate::toolchain::TaskIOEnvironment,
     ) -> VariantInputExclusions {
         self.dynamic
             .as_deref()
-            .map(|contract| contract.variant_input_exclusions(package))
+            .map(|contract| contract.variant_input_exclusions(package, environment))
             .unwrap_or_default()
     }
 
