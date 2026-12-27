@@ -353,6 +353,15 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     TaskConfig::from_iter(definitions.into_iter().map(|(config, _)| config));
                 defaults.merge(batch_defaults);
             }
+            if let Some(depends_on) = defaults.depends_on.as_mut() {
+                let child = task_id.task();
+                let package = task_id.package();
+                depends_on.value.retain(|entry| {
+                    let dependency = entry.task();
+                    !(dependency.task() == child
+                        && dependency.package().is_none_or(|pkg| pkg == package))
+                });
+            }
             defaults.merge(processed_task_definition);
             processed_task_definition = defaults;
         }
