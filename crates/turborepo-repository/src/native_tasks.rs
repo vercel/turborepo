@@ -120,6 +120,8 @@ pub struct NativeCommandTemplate {
     expansion: Box<[String]>,
     /// Named variants whose commands are combined into this batch.
     batch_members: Box<[String]>,
+    /// The batch task whose configuration a named variant also inherits.
+    batch_parent: Option<String>,
     pub expansion_parent: Option<String>,
     // The tool arguments end before the separator. Both offsets are
     // captured when the fixed harness arguments are attached.
@@ -135,6 +137,11 @@ impl NativeCommandTemplate {
     /// The named variants combined into this batch command.
     pub fn batch_members(&self) -> &[String] {
         &self.batch_members
+    }
+
+    /// The batch task a named variant inherits settings from.
+    pub fn batch_parent(&self) -> Option<&str> {
+        self.batch_parent.as_deref()
     }
 }
 
@@ -286,6 +293,7 @@ impl NativeTask {
                 serial_group,
                 expansion: Box::default(),
                 batch_members: Box::default(),
+                batch_parent: None,
                 expansion_parent: None,
                 harness_start: None,
             }),
@@ -318,19 +326,28 @@ impl NativeTask {
         }
     }
 
+    /// Mark this named variant as belonging to a batch task whose settings it
+    /// inherits when the batch falls back to named execution.
+    pub fn set_batch_parent(&mut self, parent: impl Into<String>) {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.batch_parent = Some(parent.into());
+        }
+    }
+
     /// Register both directions so a direct invocation can resolve its
     /// parent's settings without scanning every task in the scope.
     pub fn set_expansion(&mut self, children: &mut [Self]) {
+        let parent = self.name.clone();
+        for child in children.iter_mut() {
+            if let NativeTaskExecution::Command(variant) = &mut child.execution {
+                variant.expansion_parent = Some(parent.clone());
+            }
+        }
         if children.len() < 2 {
             return;
         }
         if let NativeTaskExecution::Command(command) = &mut self.execution {
             command.expansion = children.iter().map(|child| child.name.clone()).collect();
-            for child in children {
-                if let NativeTaskExecution::Command(variant) = &mut child.execution {
-                    variant.expansion_parent = Some(self.name.clone());
-                }
-            }
         }
     }
 
@@ -624,6 +641,7 @@ pub fn observation_from_scripts(
                     serial_group: None,
                     expansion: Box::default(),
                     batch_members: Box::default(),
+                    batch_parent: None,
                     expansion_parent: None,
                     harness_start: None,
                 })
