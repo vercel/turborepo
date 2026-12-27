@@ -107,6 +107,7 @@ fn discovers_only(command: Option<&cli::Command>) -> bool {
             | cli::Command::Boundaries { .. }
             | cli::Command::Devtools { .. }
             | cli::Command::GetMfePort
+            | cli::Command::Prune { .. }
             | cli::Command::Query {
                 subcommand: Some(cli::QuerySubcommand::Ls(_)),
                 ..
@@ -436,6 +437,7 @@ mod tests {
             &["turbo", "boundaries"],
             &["turbo", "devtools", "--no-open"],
             &["turbo", "get-mfe-port"],
+            &["turbo", "prune", "app"],
         ] {
             assert!(managed_run_args(words(args)).unwrap().is_some(), "{args:?}");
         }
@@ -454,6 +456,7 @@ mod tests {
             &["turbo", "ls"][..],
             &["turbo", "query", "ls"],
             &["turbo", "get-mfe-port"],
+            &["turbo", "prune", "app"],
         ] {
             let parsed = managed_run_args(words(args)).unwrap().unwrap();
             assert!(discovers_only(parsed.command.as_ref()), "{args:?}");

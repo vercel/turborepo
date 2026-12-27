@@ -1,8 +1,20 @@
-pub(crate) use turborepo_prune::{DEFAULT_OUTPUT_DIR, Error};
+use miette::Diagnostic;
+pub(crate) use turborepo_prune::DEFAULT_OUTPUT_DIR;
+use turborepo_repository::toolchain::ProbeEnv;
 use turborepo_telemetry::events::{EventBuilder, command::CommandEventBuilder};
 
-use super::RunCtx;
+use super::{RunCtx, managed};
 use crate::cli::{CliCommand, Error as CliError};
+
+#[derive(Debug, thiserror::Error, Diagnostic)]
+pub enum Error {
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Prune(#[from] turborepo_prune::Error),
+    #[error(transparent)]
+    #[diagnostic(transparent)]
+    Managed(#[from] turborepo_run::Error),
+}
 
 /// Prepares a subset of the monorepo for deployment.
 pub(crate) struct Prune {
@@ -43,6 +55,13 @@ pub(crate) async fn prune(
     use_gitignore: bool,
     telemetry: CommandEventBuilder,
 ) -> Result<(), Error> {
+    let managed = managed::select_for_discovery(base)?;
+    let probe_env = match managed {
+        Some(tools) => tools
+            .probe_env()
+            .map_err(turborepo_run::Error::ManagedTools)?,
+        None => ProbeEnv::default(),
+    };
     let input = turborepo_prune::PruneInput {
         repo_root: base.repo_root.clone(),
         color_config: base.color_config,
@@ -53,9 +72,11 @@ pub(crate) async fn prune(
         use_gitignore,
         allow_missing_package_manager: base.opts().repo_opts.allow_no_package_manager,
         future_flags: base.opts().future_flags,
+        probe_env,
         root_turbo_json_path: base.opts().repo_opts.root_turbo_json_path.clone(),
         root_config: base.root_config().cloned(),
     };
 
-    turborepo_prune::prune(input, telemetry).await
+    turborepo_prune::prune(input, telemetry).await?;
+    Ok(())
 }

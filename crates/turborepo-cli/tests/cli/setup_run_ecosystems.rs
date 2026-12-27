@@ -244,6 +244,37 @@ impl Journey {
         assert!(self.calls().contains(probe), "{probe} in devtools: {text}");
     }
 
+    /// `turbo prune` writes outside the repository and discovers with managed
+    /// tools, logging `probe`.
+    fn prunes_managed(&self, scope: &str, probe: &str) {
+        let out = self.owned.home().join("pruned");
+        let _ = fs::remove_dir_all(&out);
+        let out_arg = out.to_str().unwrap();
+        let (code, text) = self.turbo(
+            "",
+            &[
+                "prune",
+                scope,
+                "--out-dir",
+                out_arg,
+                "--dangerously-disable-package-manager-check",
+            ],
+        );
+        assert_eq!(code, 0, "{text}");
+        let calls = self.calls();
+        assert!(calls.contains(probe), "{probe}: {calls}");
+    }
+
+    fn prune_args(out: &Path) -> [&str; 5] {
+        [
+            "prune",
+            "app",
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--dangerously-disable-package-manager-check",
+        ]
+    }
+
     /// Every discovery command fails before discovery with `guidance`.
     fn discovery_fails(&self, guidance: &str, env: &[(&str, &str)]) {
         for (args, _) in DISCOVERY {
@@ -257,6 +288,12 @@ impl Journey {
         let (code, text) = self.devtools(env);
         assert!(code.is_some_and(|code| code != 0), "{text}");
         assert!(squash(&text).contains(&squash(guidance)), "{text}");
+        let prune_out = self.owned.home().join("prune-failure");
+        let prune_args = Self::prune_args(&prune_out);
+        let (code, text) = self.turbo_with("", &prune_args, env);
+        assert_ne!(code, 0, "prune: {text}");
+        assert!(squash(&text).contains(&squash(guidance)), "prune: {text}");
+        assert!(!prune_out.exists(), "prune wrote output before validation");
         assert_eq!(self.calls(), "", "a probe ran");
     }
 
@@ -273,7 +310,13 @@ impl Journey {
         executable(&pin.join("bin").join(TurboState::binary_name()), &old);
         fs::write(pin.join("package.json"), r#"{"version":"2.5.0"}"#).unwrap();
         let devtools: &[&str] = &["devtools", "--no-open"];
-        for args in DISCOVERY.iter().map(|(args, _)| *args).chain([devtools]) {
+        let prune_out = self.owned.home().join("pinned-prune");
+        let prune_args = Self::prune_args(&prune_out);
+        for args in DISCOVERY
+            .iter()
+            .map(|(args, _)| *args)
+            .chain([devtools, prune_args.as_slice()])
+        {
             let (code, text) = self.turbo("", args);
             assert_ne!(code, 0, "{args:?}: {text}");
             for expected in [

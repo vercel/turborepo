@@ -178,6 +178,7 @@ fn rust_setup_then_plain_run_uses_the_locked_toolchain_without_host_rust() {
     journey.calls();
     // Commands that discover the repository without tasks activate them too.
     journey.discovers_managed("cargo metadata");
+    journey.prunes_managed("app", "cargo metadata");
     journey.pinned_cli_needs_upgrade();
 
     fs::remove_file(bin.join("cargo")).unwrap();

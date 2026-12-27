@@ -116,6 +116,7 @@ fn go_setup_then_plain_run_uses_the_locked_toolchain_without_host_go() {
         assert!(calls.contains(probe), "{probe}: {calls}");
     }
     journey.discovers_managed("go env -json");
+    journey.prunes_managed("app", "go env -json");
 
     // A missing export is an installation repair; a changed declaration is a
     // lock update. Neither falls back to a host go nor downloads.

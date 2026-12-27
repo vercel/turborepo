@@ -110,6 +110,7 @@ fn fixture(root: &std::path::Path, docker: bool) -> Result<PruneInput, Box<dyn s
         output_dir: "out".into(),
         use_gitignore: true,
         allow_missing_package_manager: false,
+        probe_env: Default::default(),
         future_flags: FutureFlags {
             experimental_setup: true,
             ..Default::default()

@@ -39,6 +39,7 @@ use turborepo_repository::{
         PruneCopy, PruneDomainId, PruneFile, PruneFileTarget, PruneOptions, PrunePlan,
     },
     task_contracts::PrunePackageMode,
+    toolchain::ProbeEnv,
 };
 use turborepo_style::{BOLD, ColorConfig};
 use turborepo_telemetry::events::command::CommandEventBuilder;
@@ -200,6 +201,7 @@ pub struct PruneInput {
     pub use_gitignore: bool,
     pub allow_missing_package_manager: bool,
     pub future_flags: FutureFlags,
+    pub probe_env: ProbeEnv,
     pub root_turbo_json_path: AbsoluteSystemPathBuf,
     pub root_config: Option<RootConfig>,
 }
@@ -845,7 +847,8 @@ impl Prune {
         }
 
         let features =
-            turborepo_ecosystems::repository_loader::RepositoryLoader::new(&input.future_flags);
+            turborepo_ecosystems::repository_loader::RepositoryLoader::new(&input.future_flags)
+                .with_probe_env(input.probe_env.clone());
         let observation = features.observe_root(&input.repo_root)?;
         let package_graph = features
             .load(
@@ -1867,6 +1870,7 @@ mod tests {
             output_dir: "out".to_string(),
             use_gitignore: false,
             allow_missing_package_manager: false,
+            probe_env: Default::default(),
             future_flags,
             root_turbo_json_path: root.join_component("turbo.json"),
             root_config: None,
@@ -2264,6 +2268,7 @@ mod tests {
             output_dir: "out".into(),
             use_gitignore: false,
             allow_missing_package_manager: false,
+            probe_env: Default::default(),
             future_flags: FutureFlags {
                 affected_using_task_inputs: true,
                 ..Default::default()
@@ -2860,6 +2865,7 @@ mod tests {
                 use_gitignore: false,
                 production: false,
                 allow_missing_package_manager: false,
+                probe_env: Default::default(),
                 future_flags: FutureFlags::default(),
                 color_config: ColorConfig::new(true),
                 root_turbo_json_path: repo_root.join_component("turbo.json"),
@@ -2949,6 +2955,7 @@ mod tests {
                 use_gitignore: false,
                 production: false,
                 allow_missing_package_manager: false,
+                probe_env: Default::default(),
                 future_flags: FutureFlags::default(),
                 color_config: ColorConfig::new(true),
                 root_turbo_json_path: repo_root.join_component("turbo.json"),
@@ -3079,6 +3086,7 @@ mod tests {
                 use_gitignore: false,
                 production: false,
                 allow_missing_package_manager: false,
+                probe_env: Default::default(),
                 future_flags: FutureFlags::default(),
                 color_config: ColorConfig::new(true),
                 root_turbo_json_path: repo_root.join_component("turbo.json"),
@@ -3155,6 +3163,7 @@ mod tests {
             use_gitignore: false,
             production: false,
             allow_missing_package_manager: false,
+            probe_env: Default::default(),
             future_flags: FutureFlags::default(),
             color_config: ColorConfig::new(true),
             root_turbo_json_path: repo_root.join_component("turbo.json"),
@@ -3221,6 +3230,7 @@ mod tests {
             use_gitignore: false,
             production: false,
             allow_missing_package_manager: false,
+            probe_env: Default::default(),
             future_flags: FutureFlags::default(),
             color_config: ColorConfig::new(true),
             root_turbo_json_path: repo_root.join_component("turbo.json"),
@@ -3278,6 +3288,7 @@ mod tests {
             use_gitignore: false,
             production: false,
             allow_missing_package_manager: false,
+            probe_env: Default::default(),
             future_flags: FutureFlags::default(),
             color_config: ColorConfig::new(true),
             root_turbo_json_path: vlt_root.join_component("turbo.json"),
@@ -3362,6 +3373,7 @@ mod tests {
             use_gitignore: false,
             production: false,
             allow_missing_package_manager: false,
+            probe_env: Default::default(),
             future_flags: loaded_root.future_flags(),
             color_config: ColorConfig::new(true),
             root_turbo_json_path: turbo_json_path,
