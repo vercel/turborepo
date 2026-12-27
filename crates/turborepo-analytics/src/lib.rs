@@ -5,7 +5,10 @@
 //! so when the cache is hit or missed for the file system or the HTTP cache.
 //! Requires the user to be logged in to Vercel.
 
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use thiserror::Error;
 use tokio::{
@@ -19,6 +22,7 @@ use turborepo_api_client::{
     batching::{BatchPolicy, BatchSender, BatchWorker, CloseDrain},
 };
 use turborepo_log::{CacheOutcome, CacheSource, LogEvent, LogSink, RunEvent};
+use turborepo_secret::Credential;
 pub use turborepo_vercel_api::AnalyticsEvent;
 use uuid::Uuid;
 
@@ -64,6 +68,7 @@ pub fn start_analytics(
         session: session.into(),
         session_id: Uuid::new_v4(),
         requests: Mutex::new(None),
+        recovery_failed: Arc::new(Mutex::new(None)),
     };
     let handle = BatchWorker::start(rx, cancel_tx, sender, BATCH_POLICY);
 
@@ -149,6 +154,9 @@ struct AnalyticsBatchSender<C> {
     session: ApiSession,
     session_id: Uuid,
     requests: Mutex<Option<JoinSet<()>>>,
+    /// The rejected token whose recovery already failed, so later batches do
+    /// not repeat OAuth introspection/refresh until the session token changes.
+    recovery_failed: Arc<Mutex<Option<Credential>>>,
 }
 
 impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEvent>
@@ -164,10 +172,17 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
             .requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get_or_insert_with(JoinSet::new).spawn(async move {
-            let record = async {
-                let outcome = session
-                    .run(|auth| {
+        let guard_session = session.clone();
+        let failure_session = session.clone();
+        let guard_failed = self.recovery_failed.clone();
+        let failure_failed = self.recovery_failed.clone();
+        // Recovery must finish even if this batch times out or the worker is
+        // dropped, so run the session operation in a detached task and cancel
+        // only our wait for it.
+        let mut request = tokio::spawn(async move {
+            let outcome = session
+                .run_with_guard(
+                    |auth| {
                         let client = client.clone();
                         let events = events.clone();
                         async move {
@@ -177,27 +192,44 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
                                 Err(err) => Attempt::Failed(err),
                             }
                         }
-                    })
-                    .await;
-                match outcome {
-                    turborepo_api_client::SessionOutcome::Done(())
-                    | turborepo_api_client::SessionOutcome::Recovered(()) => Ok(()),
-                    turborepo_api_client::SessionOutcome::Failed(err)
-                    | turborepo_api_client::SessionOutcome::Rejected(err) => Err(err),
-                    turborepo_api_client::SessionOutcome::RecoveryFailed {
-                        rejected,
-                        error,
-                        ..
-                    } => {
-                        debug!("failed to recover token for analytics: {error}");
-                        Err(rejected)
-                    }
+                    },
+                    move || {
+                        let token = guard_session.token();
+                        let failed = guard_failed
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        failed.as_ref() != Some(&token)
+                    },
+                    move || {
+                        let token = failure_session.token();
+                        *failure_failed
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token);
+                    },
+                )
+                .await;
+            match outcome {
+                turborepo_api_client::SessionOutcome::Done(())
+                | turborepo_api_client::SessionOutcome::Recovered(()) => Ok(()),
+                turborepo_api_client::SessionOutcome::Failed(err)
+                | turborepo_api_client::SessionOutcome::Rejected(err) => Err(err),
+                turborepo_api_client::SessionOutcome::RecoveryFailed {
+                    rejected, error, ..
+                } => {
+                    debug!("failed to recover token for analytics: {error}");
+                    Err(rejected)
                 }
-            };
+            }
+        });
+        guard.get_or_insert_with(JoinSet::new).spawn(async move {
             // We don't log an error for a timeout because
             // that's what the Go code does.
-            if let Ok(Err(err)) = tokio::time::timeout(REQUEST_TIMEOUT, record).await {
-                debug!("failed to record cache usage analytics. error: {}", err)
+            match tokio::time::timeout(REQUEST_TIMEOUT, &mut request).await {
+                Ok(Ok(Ok(()))) | Err(_) => {}
+                Ok(Ok(Err(err))) => {
+                    debug!("failed to record cache usage analytics. error: {}", err)
+                }
+                Ok(Err(err)) => debug!("analytics request task failed: {}", err),
             }
         });
     }
