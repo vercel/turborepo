@@ -414,14 +414,12 @@ impl LanguageServer for Backend {
                 error
             })?;
 
-            let (_, daemon) = tokio::join!(
-                self.client
-                    .log_message(MessageType::INFO, format!("root uri: {}", paths.sock_file),),
-                tokio_retry::Retry::spawn(
-                    tokio_retry::strategy::FixedInterval::from_millis(100).take(5),
-                    || async {
-                        let can_start_server = true;
-                        let can_kill_server = true;
+            let daemon = async {
+                let mut retries = 0;
+                loop {
+                    let can_start_server = true;
+                    let can_kill_server = true;
+                    let result = async {
                         let connector = DaemonConnector::new(
                             can_start_server,
                             can_kill_server,
@@ -429,8 +427,22 @@ impl LanguageServer for Backend {
                             None,
                         )?;
                         connector.connect().await
-                    },
-                )
+                    }
+                    .await;
+                    match result {
+                        Ok(daemon) => break Ok(daemon),
+                        Err(_) if retries < 5 => {
+                            retries += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                        Err(err) => break Err(err),
+                    }
+                }
+            };
+            let (_, daemon) = tokio::join!(
+                self.client
+                    .log_message(MessageType::INFO, format!("root uri: {}", paths.sock_file),),
+                daemon
             );
 
             let daemon = match daemon {
