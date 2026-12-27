@@ -8,7 +8,7 @@ use std::{
 use turborepo_repository::{
     native_tasks::ScopeNativeTasks, task_contracts::VariantInputExclusions,
 };
-use turborepo_trace_core::{AnalyzeInput, Externals, RefFlags, RefKind, Tracer};
+use turborepo_trace_core::{AnalyzeInput, Externals, RefFlags, RefKind, Tracer, UncertaintyKind};
 use turborepo_trace_lang_rust::{RustLanguage, build_script_inputs};
 
 use crate::metadata::{MetadataPackage, metadata_path};
@@ -176,9 +176,17 @@ impl Sources {
                     if matches!(link.edge.kind, RefKind::Manifest | RefKind::Package) {
                         continue;
                     }
-                    // An unresolved embed or read could consume any source in
-                    // the crate. Keep the default globs instead of narrowing
-                    // inputs under a guess.
+                    // An unresolved or truncated embed/read could consume any
+                    // source in the crate. Keep the default globs instead of
+                    // narrowing inputs under a guess.
+                    if matches!(
+                        link.edge.kind,
+                        RefKind::Embed | RefKind::FsRead | RefKind::FsReadDir
+                    ) && link.edge.uncertainty.as_ref().is_some_and(|uncertainty| {
+                        uncertainty.kind == UncertaintyKind::PatternTooBroad
+                    }) {
+                        return None;
+                    }
                     if link.succ.is_empty()
                         && matches!(
                             link.edge.kind,
