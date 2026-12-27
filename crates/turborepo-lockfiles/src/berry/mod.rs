@@ -1352,10 +1352,18 @@ impl BerryLockfile {
             }
             packages.push(pkg);
         }
+        // Merged entries share one interned locator allocation, so group by
+        // pointer and format it once instead of copying it per descriptor.
+        let mut shared_ids: FxHashMap<*const Locator<'static>, Arc<str>> = FxHashMap::default();
         let descriptors = self
             .resolutions
             .iter()
-            .map(|(descriptor, locator)| (descriptor.to_string(), locator.to_string()))
+            .map(|(descriptor, locator)| {
+                let id = shared_ids
+                    .entry(Arc::as_ptr(locator))
+                    .or_insert_with(|| Arc::from(locator.to_string()));
+                (descriptor.to_string(), Arc::clone(id))
+            })
             .collect();
         LockfileView::from_parts(packages, importers, descriptors, ViewMeta::default())
     }

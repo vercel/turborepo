@@ -15,6 +15,7 @@ use std::{
     any::Any,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
 };
 
 use bitflags::bitflags;
@@ -176,7 +177,7 @@ pub struct ViewMeta {
 pub struct LockfileView {
     packages: Vec<ViewPackage>,
     importers: Vec<ViewImporter>,
-    descriptors: BTreeMap<String, String>,
+    descriptors: BTreeMap<String, Arc<str>>,
     meta: ViewMeta,
 }
 
@@ -186,7 +187,7 @@ impl LockfileView {
     pub(crate) fn from_parts(
         mut packages: Vec<ViewPackage>,
         mut importers: Vec<ViewImporter>,
-        descriptors: BTreeMap<String, String>,
+        descriptors: BTreeMap<String, Arc<str>>,
         meta: ViewMeta,
     ) -> Self {
         for package in &mut packages {
@@ -216,8 +217,8 @@ impl LockfileView {
         &self.importers
     }
 
-    /// Yarn descriptor (`name@range`) to package id.
-    pub fn descriptors(&self) -> &BTreeMap<String, String> {
+    /// Yarn descriptor (`name@range`) to shared package id.
+    pub fn descriptors(&self) -> &BTreeMap<String, Arc<str>> {
         &self.descriptors
     }
 
