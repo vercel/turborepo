@@ -566,7 +566,9 @@ impl NpmLockfile {
     /// resolve to) and, for every dependency that no longer resolves to the
     /// correct version, copies that version from the original lockfile to a
     /// position the promoted package can reach — hoisted to the root slot when
-    /// it's free, otherwise nested directly under the promoted package.
+    /// it's free, otherwise placed in the shallowest ancestor slot the consumer
+    /// resolves before the wrong or missing one so sibling consumers share one
+    /// copy instead of nesting a copy under every path.
     /// See https://github.com/vercel/turborepo/issues/13109
     fn relocate_stranded_closure(
         pruned: &mut HashMap<String, NpmPackage>,
@@ -596,9 +598,9 @@ impl NpmLockfile {
             };
 
             // What it currently resolves to from the new (pruned) position.
-            if let Some((pruned_dep_key, Some(pruned_version))) =
-                Self::resolve_in_map(pruned, new_key, &dep)
-                && pruned_version == orig_version
+            let resolution = Self::resolve_in_map(pruned, new_key, &dep);
+            if let Some((pruned_dep_key, Some(pruned_version))) = &resolution
+                && *pruned_version == orig_version
             {
                 // Already reachable and correct — descend to validate the
                 // dependency's own closure.
@@ -606,21 +608,20 @@ impl NpmLockfile {
                     pruned,
                     original,
                     &orig_dep_key,
-                    &pruned_dep_key,
+                    pruned_dep_key,
                     visited,
                 );
                 continue;
             }
 
             // Missing or wrong version. Place the correct version where the
-            // promoted package can reach it: hoist to the root slot if free,
-            // otherwise nest directly under the promoted package.
-            let hoisted = format!("node_modules/{dep}");
-            let placement = if pruned.contains_key(&hoisted) {
-                format!("{new_key}/node_modules/{dep}")
-            } else {
-                hoisted
-            };
+            // promoted package can reach it, preferring the shallowest shared
+            // ancestor slot so branches that need the same copy reuse it.
+            let placement = Self::stranded_placement(
+                new_key,
+                &dep,
+                resolution.as_ref().map(|(key, _)| key.as_str()),
+            );
 
             // Copy the dependency and its nested subtree from the original
             // lockfile to the new placement.
@@ -656,6 +657,37 @@ impl NpmLockfile {
             // Descend into the relocated dependency.
             Self::relocate_stranded_closure(pruned, original, &orig_dep_key, &placement, visited);
         }
+    }
+
+    /// Choose a slot for `dep` reachable from `new_key` that resolves before
+    /// `wrong_key` (the copy currently shadowing the wanted version, if any).
+    /// Walking from the consumer toward the root, the slot just below the wrong
+    /// copy is the shallowest one that still overrides it; choosing it lets
+    /// every consumer with the same ancestor share one copy, so a diamond of
+    /// shared dependencies produces one entry per dependency rather than one
+    /// per path.
+    fn stranded_placement(new_key: &str, dep: &str, wrong_key: Option<&str>) -> String {
+        let mut deeper = format!("{new_key}/node_modules/{dep}");
+        if wrong_key == Some(deeper.as_str()) {
+            return deeper;
+        }
+        let mut curr = Some(new_key);
+        while let Some(key) = curr {
+            let parent = Self::npm_path_parent(key);
+            let slot = match parent {
+                Some(parent) => format!("{parent}node_modules/{dep}"),
+                None => format!("node_modules/{dep}"),
+            };
+            if wrong_key == Some(slot.as_str()) {
+                return deeper;
+            }
+            if parent.is_none() {
+                return slot;
+            }
+            deeper = slot;
+            curr = parent;
+        }
+        format!("node_modules/{dep}")
     }
 
     fn is_resolved_by_any_consumer(packages: &HashMap<String, NpmPackage>, dep_key: &str) -> bool {
@@ -2271,5 +2303,112 @@ mod test {
         let encoded: serde_json::Value = serde_json::from_slice(&pruned.encode().unwrap()).unwrap();
         assert!(encoded.get("dependencies").is_none());
         assert!(encoded["packages"].get("node_modules/foo").is_some());
+    }
+
+    // Regression test for security finding 445.
+    //
+    // A workspace-nested package promoted to the root has to relocate the
+    // workspace-nested siblings it depends on when incompatible root versions
+    // occupy the hoisted slots. Each layer is two sibling packages that share
+    // the next pair, so a walk that nests a separate copy under every path
+    // turns `O(depth)` entries into `2^depth`. Copies must instead be shared at
+    // the shallowest reachable slot beneath the promoted package.
+    #[test]
+    fn test_subgraph_relocation_shares_layered_workspace_deps() {
+        let depth = 40;
+        let mut packages = serde_json::Map::new();
+        packages.insert(
+            "".into(),
+            serde_json::json!({"name": "monorepo", "workspaces": ["apps/*"]}),
+        );
+        packages.insert(
+            "node_modules/app".into(),
+            serde_json::json!({"resolved": "apps/app", "link": true}),
+        );
+        packages.insert(
+            "apps/app".into(),
+            serde_json::json!({"version": "1.0.0", "dependencies": {"promoted": "1.0.0"}}),
+        );
+        packages.insert(
+            "node_modules/promoted".into(),
+            serde_json::json!({"version": "0.9.0"}),
+        );
+        packages.insert(
+            "apps/app/node_modules/promoted".into(),
+            serde_json::json!({
+                "version": "1.0.0",
+                "dependencies": {"layer-0-a": "1.0.0", "layer-0-b": "1.0.0"}
+            }),
+        );
+        let mut lock_keys = vec!["apps/app/node_modules/promoted".to_string()];
+        for level in 0..depth {
+            for side in ["a", "b"] {
+                let name = format!("layer-{level}-{side}");
+                packages.insert(
+                    format!("node_modules/{name}"),
+                    serde_json::json!({"version": "0.0.1"}),
+                );
+                lock_keys.push(format!("node_modules/{name}"));
+                let mut deps = serde_json::Map::new();
+                if level + 1 < depth {
+                    deps.insert(format!("layer-{}-a", level + 1), serde_json::json!("1.0.0"));
+                    deps.insert(format!("layer-{}-b", level + 1), serde_json::json!("1.0.0"));
+                }
+                packages.insert(
+                    format!("apps/app/node_modules/{name}"),
+                    serde_json::json!({"version": "1.0.0", "dependencies": deps}),
+                );
+                lock_keys.push(format!("apps/app/node_modules/{name}"));
+            }
+        }
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "requires": true,
+            "packages": packages,
+        });
+        let lockfile = NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap();
+
+        let pruned = lockfile
+            .subgraph(&["apps/app".to_string()], &lock_keys)
+            .unwrap();
+        let encoded = pruned.encode().unwrap();
+        let reparsed: NpmLockfile = NpmLockfile::load(&encoded).unwrap();
+
+        assert_eq!(
+            reparsed
+                .packages
+                .get("node_modules/promoted")
+                .and_then(|p| p.version.as_deref()),
+            Some("1.0.0"),
+            "promoted package should move to the root slot"
+        );
+        for level in 0..depth {
+            for side in ["a", "b"] {
+                let name = format!("layer-{level}-{side}");
+                assert_eq!(
+                    reparsed
+                        .packages
+                        .get(&format!("node_modules/promoted/node_modules/{name}"))
+                        .and_then(|p| p.version.as_deref()),
+                    Some("1.0.0"),
+                    "shared {name} should be placed once under the promoted package"
+                );
+                assert_eq!(
+                    reparsed
+                        .packages
+                        .get(&format!("node_modules/{name}"))
+                        .and_then(|p| p.version.as_deref()),
+                    Some("0.0.1"),
+                    "retained root {name} must keep its incompatible version"
+                );
+            }
+        }
+        // Linear growth: the original has O(depth) entries, so the pruned tree
+        // must not multiply per layer.
+        assert!(
+            reparsed.packages.len() < 10 * depth,
+            "pruned lockfile grew to {} entries for depth {depth}",
+            reparsed.packages.len()
+        );
     }
 }
