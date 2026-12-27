@@ -315,6 +315,49 @@ pub(crate) struct PackageResolution {
     other: Map<String, serde_yaml_ng::Value>,
 }
 
+impl PackageResolution {
+    /// Fingerprint of the artifact this resolution pins, or `None` when it
+    /// records none.
+    fn artifact_identity(&self) -> Option<String> {
+        let fields = [
+            ("type", self.type_field.as_deref()),
+            ("integrity", self.integrity.as_deref()),
+            ("tarball", self.tarball.as_deref()),
+            ("directory", self.directory.as_deref()),
+            ("repo", self.repo.as_deref()),
+            ("commit", self.commit.as_deref()),
+        ];
+        if fields.iter().all(|(_, value)| value.is_none()) && self.other.is_empty() {
+            return None;
+        }
+        // Opaque and length-prefixed: a URL or path can hold any separator,
+        // and no field may read back as a different field or split.
+        let mut identity = String::new();
+        for (name, value) in fields {
+            identity.push_str(name);
+            identity.push('=');
+            match value {
+                Some(value) => {
+                    identity.push_str(&value.len().to_string());
+                    identity.push(':');
+                    identity.push_str(value);
+                }
+                None => identity.push('-'),
+            }
+            identity.push(';');
+        }
+        if !self.other.is_empty() {
+            let other = serde_yaml_ng::to_string(&self.other)
+                .unwrap_or_else(|_| format!("{:?}", self.other));
+            identity.push_str("other=");
+            identity.push_str(&other.len().to_string());
+            identity.push(':');
+            identity.push_str(&other);
+        }
+        Some(identity)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase")]
 struct LockfileSettings {
@@ -692,6 +735,19 @@ impl PnpmLockfile {
         self.packages
             .as_ref()
             .and_then(|packages| packages.get(key))
+    }
+
+    /// Metadata entry for a resolved package. In v7+ the snapshot key can
+    /// carry peer or patch suffixes, while its `resolution` lives under the
+    /// base package key.
+    fn package_snapshot(&self, package: &crate::Package) -> Option<&PackageSnapshot> {
+        if self.snapshots.is_some()
+            && let Ok(package_key) = self.package_key_for_snapshot(&package.key)
+            && let Some(entry) = self.get_packages(&package_key)
+        {
+            return Some(entry);
+        }
+        self.get_packages(&package.key)
     }
 
     fn package_key_for_snapshot(&self, snapshot_key: &str) -> Result<String, crate::Error> {
@@ -1532,8 +1588,7 @@ impl crate::Lockfile for PnpmLockfile {
             SupportedLockfileVersion::V7AndV9 => {
                 // For v7/v9 the key is already the human-readable identity, so a
                 // `human_name` here would just duplicate it. `display_name()`
-                // falls back to the key when `human_name` is absent, while the
-                // resolution fingerprint hashes only `(key, version)`.
+                // falls back to the key when `human_name` is absent.
                 None
             }
             SupportedLockfileVersion::V5 => {
@@ -1543,6 +1598,11 @@ impl crate::Lockfile for PnpmLockfile {
             }
             SupportedLockfileVersion::V6 => Some(package.key.strip_prefix('/')?.to_owned()),
         }
+    }
+
+    fn artifact_identity(&self, package: &crate::Package) -> Option<String> {
+        self.package_snapshot(package)
+            .and_then(|entry| entry.resolution.artifact_identity())
     }
 
     fn transitive_edge_resolver(&self) -> Option<Box<dyn crate::TransitiveEdgeResolver + '_>> {
@@ -4710,5 +4770,72 @@ snapshots:
         // Regular closure packages are still pruned normally.
         assert!(packages.contains_key("is-odd@3.0.1"));
         assert!(packages.contains_key("is-number@6.0.0"));
+    }
+
+    #[test]
+    fn artifact_identity_tracks_the_resolution_artifact() {
+        let artifact = |resolution: &str| {
+            let yaml = format!(
+                "lockfileVersion: '9.0'\nimporters:\n  .: {{}}\npackages:\n  foo@1.0.0:\n    \
+                 resolution: {resolution}\nsnapshots:\n  foo@1.0.0: {{}}\n  \
+                 foo@1.0.0(peer@2.0.0): {{}}\n"
+            );
+            let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+            let package = crate::Package {
+                key: "foo@1.0.0".into(),
+                version: "1.0.0".into(),
+            };
+            let peer_variant = crate::Package {
+                key: "foo@1.0.0(peer@2.0.0)".into(),
+                version: "1.0.0".into(),
+            };
+            (
+                lockfile.artifact_identity(&package),
+                lockfile.artifact_identity(&peer_variant),
+            )
+        };
+
+        let tarball = "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz";
+        let original = artifact(&format!(
+            "{{integrity: sha512-first, tarball: '{tarball}'}}"
+        ));
+        assert!(original.0.is_some());
+        assert_eq!(
+            original.0, original.1,
+            "peer suffix shares the packages entry"
+        );
+        assert_eq!(
+            original,
+            artifact(&format!(
+                "{{integrity: sha512-first, tarball: '{tarball}'}}"
+            ))
+        );
+        assert_ne!(
+            original,
+            artifact(&format!(
+                "{{integrity: sha512-second, tarball: '{tarball}'}}"
+            ))
+        );
+        assert_ne!(
+            original,
+            artifact("{integrity: sha512-first, tarball: 'https://example.com/foo-1.0.0.tgz'}")
+        );
+        assert_eq!(artifact("{}"), (None, None));
+
+        let v6 = |integrity: &str| {
+            let yaml = format!(
+                "lockfileVersion: '6.0'\nimporters:\n  .: {{}}\npackages:\n  /foo@1.0.0:\n    \
+                 resolution: {{integrity: {integrity}}}\n"
+            );
+            let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+            let package = crate::Package {
+                key: "/foo@1.0.0".into(),
+                version: "1.0.0".into(),
+            };
+            lockfile.artifact_identity(&package)
+        };
+        assert!(v6("sha512-first").is_some());
+        assert_eq!(v6("sha512-first"), v6("sha512-first"));
+        assert_ne!(v6("sha512-first"), v6("sha512-second"));
     }
 }

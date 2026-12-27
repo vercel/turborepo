@@ -701,7 +701,7 @@ mod tests {
     use std::hash::Hasher;
 
     use turbopath::AbsoluteSystemPath;
-    use turborepo_lockfiles::{BunLockfile, NpmLockfile};
+    use turborepo_lockfiles::{BunLockfile, NpmLockfile, PnpmLockfile};
     use turborepo_repository::{
         knowledge::{PackageScopeObservation, ScopeKind, WorkspaceRootObservation},
         toolchain::WorkspaceRoot,
@@ -780,6 +780,49 @@ mod tests {
             }
         });
         NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap()
+    }
+
+    fn pnpm_lockfile(foo_integrity: &str, foo_tarball: &str) -> PnpmLockfile {
+        let tarball = if foo_tarball.is_empty() {
+            String::new()
+        } else {
+            format!(", tarball: '{foo_tarball}'")
+        };
+        let yaml = format!(
+            r#"lockfileVersion: '9.0'
+importers:
+  .: {{}}
+  direct:
+    dependencies:
+      foo:
+        specifier: 1.0.0
+        version: 1.0.0
+  transitive:
+    dependencies:
+      parent:
+        specifier: 1.0.0
+        version: 1.0.0
+  unrelated:
+    dependencies:
+      bar:
+        specifier: 1.0.0
+        version: 1.0.0
+packages:
+  foo@1.0.0:
+    resolution: {{integrity: {foo_integrity}{tarball}}}
+  parent@1.0.0:
+    resolution: {{integrity: sha512-parent}}
+  bar@1.0.0:
+    resolution: {{integrity: sha512-bar}}
+snapshots:
+  foo@1.0.0: {{}}
+  parent@1.0.0:
+    dependencies:
+      foo: 1.0.0
+  bar@1.0.0: {{}}
+"#
+        );
+        PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap()
     }
 
     fn test_repository(root: &AbsoluteSystemPath) -> RepositoryKnowledge {
@@ -1035,6 +1078,59 @@ mod tests {
         assert_eq!(foo_version(&before), foo_version(&after));
 
         assert_artifact_substitution_selects(&before, &after, ["direct", "transitive"]);
+    }
+
+    #[test]
+    fn pnpm_artifact_substitution_invalidates_only_consuming_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        // The root workspace declares nothing, so only the workspaces whose own
+        // closure contains `foo` can be selected by the substitution.
+        let dependencies: HashMap<String, BTreeMap<String, String>> = [
+            ("direct", "foo"),
+            ("transitive", "parent"),
+            ("unrelated", "bar"),
+        ]
+        .into_iter()
+        .map(|(workspace, dependency)| {
+            (
+                workspace.to_string(),
+                BTreeMap::from([(dependency.to_string(), "1.0.0".to_string())]),
+            )
+        })
+        .collect();
+        let resolve = |integrity: &str, tarball: &str| {
+            let domain = resolution_domain(
+                root,
+                &test_members(&knowledge),
+                dependencies.clone(),
+                Some(&pnpm_lockfile(integrity, tarball)),
+                AnchoredSystemPathBuf::try_from("pnpm-lock.yaml").unwrap(),
+            )
+            .unwrap();
+            test_resolution_data(&knowledge, domain)
+        };
+        // The lockfile keeps `foo`'s name and version and swaps only the bytes it
+        // installs.
+        let tarball = "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz";
+        let before = resolve("sha512-before", tarball);
+        let after_integrity = resolve("sha512-after", tarball);
+        let after_tarball = resolve("sha512-before", "https://example.com/foo-1.0.0.tgz");
+        let foo_version = |data: &ExternalResolutionData| {
+            data.package_resolution("direct")
+                .unwrap()
+                .identities()
+                .first()
+                .unwrap()
+                .version()
+                .to_string()
+        };
+        assert_eq!(foo_version(&before), foo_version(&after_integrity));
+        assert_eq!(foo_version(&before), foo_version(&after_tarball));
+
+        assert_artifact_substitution_selects(&before, &after_integrity, ["direct", "transitive"]);
+        assert_artifact_substitution_selects(&before, &after_tarball, ["direct", "transitive"]);
     }
 
     #[test]
