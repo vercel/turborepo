@@ -374,16 +374,10 @@ mod tests {
         );
 
         let result =
-            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["other/single.txt"]))
-                .unwrap();
-        assert!(result.contains_key(&single), "file link target: {result:?}");
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["other/single.txt"]));
         assert!(
-            result.contains_key(&default),
-            "default file link: {result:?}"
-        );
-        assert!(
-            !result.contains_key(&linked),
-            "unrelated directory link target: {result:?}"
+            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
+            "an exact symlink target change must select tasks conservatively: {result:?}"
         );
 
         std::fs::remove_file(root.join_components(&["shared", "input.txt"]).as_std_path()).unwrap();
@@ -785,6 +779,42 @@ mod tests {
         assert!(
             matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
             "deleting an intermediary below a directory link must be conservative: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replaced_intermediary_directory_with_file_requires_conservative_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "app"]).as_std_path()).unwrap();
+        std::fs::create_dir_all(root.join_component("real").as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["real", "index.ts"]).as_std_path(),
+            "physical input",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        let mid = root.join_components(&["shared", "mid"]);
+        std::os::unix::fs::symlink("../real", mid.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            "../../shared/mid",
+            root.join_components(&["packages", "app", "vendor"])
+                .as_std_path(),
+        )
+        .unwrap();
+        // Replace the intermediary directory symlink with a regular file.
+        std::fs::remove_file(mid.as_std_path()).unwrap();
+        std::fs::write(mid.as_std_path(), "regular file").unwrap();
+
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let task = TaskId::new("app", "build");
+        let engine = make_engine(&[(task, def_with_inputs(&["vendor/**/*.ts"], false))]);
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]));
+        assert!(
+            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
+            "replacing an intermediary directory symlink must be conservative: {result:?}"
         );
     }
 

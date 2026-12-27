@@ -192,15 +192,18 @@ impl SymlinkIndex {
                     return (Vec::new(), true);
                 }
                 let rest = &parts[split..];
+                if rest.is_empty() {
+                    // An exact target change can be the link's target replaced
+                    // by a regular file. Without knowing whether the link
+                    // pointed to a directory, its logical descendants cannot be
+                    // enumerated, so fall back conservatively.
+                    return (Vec::new(), true);
+                }
                 let mut next_used = used.clone();
                 next_used.push(key);
                 next_used.sort();
                 for link in links {
-                    let alias = if rest.is_empty() {
-                        link.clone()
-                    } else {
-                        format!("{link}/{}", rest.join("/"))
-                    };
+                    let alias = format!("{link}/{}", rest.join("/"));
                     if seen.insert(alias.clone()) {
                         aliases.push(alias.clone());
                         queue.push_back((alias, next_used.clone()));
