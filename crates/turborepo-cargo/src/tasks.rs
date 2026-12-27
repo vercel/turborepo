@@ -594,6 +594,11 @@ impl CargoTaskContract {
         self.members.as_deref()
     }
 
+    /// Members permanently excluded from the default test suite.
+    pub fn excluded_tests(&self) -> &[String] {
+        &self.excluded_tests
+    }
+
     /// Members omitted from the default suite are still dependencies in
     /// Cargo's unit graph, but must never contribute test selectors.
     pub fn includes_tests(&self, package: &str) -> bool {

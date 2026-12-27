@@ -131,7 +131,7 @@ pub struct NativeCommandTemplate {
 impl NativeCommandTemplate {
     /// A single variant is still addressable, but needs no aggregate node.
     pub fn expansion(&self) -> Option<&[String]> {
-        (self.expansion.len() > 1).then_some(&self.expansion)
+        (!self.expansion.is_empty()).then_some(&self.expansion)
     }
 
     /// The named variants combined into this batch command.
@@ -343,10 +343,9 @@ impl NativeTask {
                 variant.expansion_parent = Some(parent.clone());
             }
         }
-        if children.len() < 2 {
-            return;
-        }
-        if let NativeTaskExecution::Command(command) = &mut self.execution {
+        if !children.is_empty()
+            && let NativeTaskExecution::Command(command) = &mut self.execution
+        {
             command.expansion = children.iter().map(|child| child.name.clone()).collect();
         }
     }

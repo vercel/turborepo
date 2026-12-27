@@ -78,11 +78,12 @@ impl<'a> Session<'a> {
     pub fn affected_cargo_packages(
         &self,
         members: &HashMap<String, String>,
+        excluded: &[String],
         base: Option<String>,
         head: Option<String>,
         probe_env: &ProbeEnv,
     ) -> Result<Option<CargoSelection>, Error> {
-        affected_cargo_packages(&self.repo, members, base, head, probe_env)
+        affected_cargo_packages(&self.repo, members, excluded, base, head, probe_env)
     }
 
     /// Restores the graph for `changes`, runs `select`, saves the graph, and

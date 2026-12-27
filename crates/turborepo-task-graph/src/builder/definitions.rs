@@ -334,31 +334,27 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             )?;
             let mut defaults =
                 TaskConfig::from_iter(definitions.into_iter().map(|(config, _)| config));
-            if can_distribute(&defaults) {
-                if let Some(batch) = command.batch_parent() {
-                    let batch_id = Spanned::new(TaskId::new(task_id.package(), batch));
-                    let batch_keys = TaskKeys::new(
-                        &batch_id,
-                        self.package_graph.package_selectors(&package_name),
-                    );
-                    let definitions = Self::resolve_task_definitions_from_chain(
-                        &turbo_json_chain,
-                        &batch_id,
-                        &TaskName::from(batch),
-                        &batch_keys,
-                        self.is_single,
-                        self.should_validate_engine,
-                        true,
-                    )?;
-                    let batch_defaults =
-                        TaskConfig::from_iter(definitions.into_iter().map(|(config, _)| config));
-                    if can_distribute(&batch_defaults) {
-                        defaults.merge(batch_defaults);
-                    }
-                }
-                defaults.merge(processed_task_definition);
-                processed_task_definition = defaults;
+            if let Some(batch) = command.batch_parent() {
+                let batch_id = Spanned::new(TaskId::new(task_id.package(), batch));
+                let batch_keys = TaskKeys::new(
+                    &batch_id,
+                    self.package_graph.package_selectors(&package_name),
+                );
+                let definitions = Self::resolve_task_definitions_from_chain(
+                    &turbo_json_chain,
+                    &batch_id,
+                    &TaskName::from(batch),
+                    &batch_keys,
+                    self.is_single,
+                    self.should_validate_engine,
+                    true,
+                )?;
+                let batch_defaults =
+                    TaskConfig::from_iter(definitions.into_iter().map(|(config, _)| config));
+                defaults.merge(batch_defaults);
             }
+            defaults.merge(processed_task_definition);
+            processed_task_definition = defaults;
         }
         // An expanded command is an alternative to executing the original,
         // not extra work. Keep that command if its configuration or arguments
@@ -380,7 +376,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         if !self.tasks_only
             && !keep_command
             && pass_through.is_none()
-            && can_distribute(&processed_task_definition)
             && let NativeTaskExecution::Command(command) = &native_execution
             && !command.batch_members().is_empty()
         {
