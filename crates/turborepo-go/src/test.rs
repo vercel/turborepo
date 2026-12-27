@@ -715,25 +715,36 @@ fn import_targets_match_module_prefixes_on_segment_boundaries() {
         "example.com/lib".to_string(),
     )]);
 
+    let external = HashSet::new();
     assert_eq!(
-        internal_target_for_import("example.com/lib", &modules, &replacements),
+        internal_target_for_import("example.com/lib", &modules, &replacements, &external),
         Some("example.com/lib")
     );
     assert_eq!(
-        internal_target_for_import("example.com/lib/sub", &modules, &replacements),
+        internal_target_for_import("example.com/lib/sub", &modules, &replacements, &external),
         Some("example.com/lib")
     );
     assert_eq!(
-        internal_target_for_import("example.com/liberal", &modules, &replacements),
+        internal_target_for_import("example.com/liberal", &modules, &replacements, &external),
         None
     );
     assert_eq!(
-        internal_target_for_import("example.com/alias/sub", &modules, &replacements),
+        internal_target_for_import("example.com/alias/sub", &modules, &replacements, &external),
         Some("example.com/lib")
     );
     assert_eq!(
-        internal_target_for_import("example.com/team/api/v2/internal", &modules, &replacements),
+        internal_target_for_import(
+            "example.com/team/api/v2/internal",
+            &modules,
+            &replacements,
+            &external
+        ),
         Some("example.com/team/api/v2")
+    );
+    let external = HashSet::from(["example.com/lib/plugin".to_string()]);
+    assert_eq!(
+        internal_target_for_import("example.com/lib/plugin", &modules, &replacements, &external),
+        None
     );
 }
 

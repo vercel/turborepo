@@ -69,6 +69,11 @@ struct GoListImports {
     error: Option<serde_json::Value>,
 }
 
+pub(super) struct ModuleImports {
+    pub(super) production: HashSet<String>,
+    pub(super) tests: HashSet<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct GoListPackage {
     #[serde(rename = "Dir")]
@@ -515,7 +520,7 @@ pub(super) fn module_package_inputs(
 pub(super) fn module_imports(
     module_dir: &AbsoluteSystemPath,
     probe_env: &ProbeEnv,
-) -> Option<HashSet<String>> {
+) -> Option<ModuleImports> {
     const COMMAND: &str =
         "go list -e -mod=readonly -json=ImportPath,Imports,TestImports,XTestImports,Error ./...";
 
@@ -537,17 +542,18 @@ pub(super) fn module_imports(
     }
     let packages =
         serde_json::Deserializer::from_slice(&output.stdout).into_iter::<GoListImports>();
-    let mut imports = HashSet::new();
+    let mut production = HashSet::new();
+    let mut tests = HashSet::new();
     for package in packages {
         let package = package.ok()?;
         if package.error.is_some() {
             return None;
         }
-        imports.extend(package.imports);
-        imports.extend(package.test_imports);
-        imports.extend(package.x_test_imports);
+        production.extend(package.imports);
+        tests.extend(package.test_imports);
+        tests.extend(package.x_test_imports);
     }
-    Some(imports)
+    Some(ModuleImports { production, tests })
 }
 
 pub(super) fn tracked_source_files(
@@ -775,6 +781,7 @@ pub(super) fn internal_target_for_import<'a>(
     import: &str,
     module_paths: &'a HashSet<String>,
     replacement_targets: &'a HashMap<String, String>,
+    external_paths: &HashSet<String>,
 ) -> Option<&'a str> {
     let matches_prefix = |candidate: &str| {
         import == candidate
@@ -782,21 +789,30 @@ pub(super) fn internal_target_for_import<'a>(
                 .strip_prefix(candidate)
                 .is_some_and(|rest| rest.starts_with('/'))
     };
-    let mut best: Option<(usize, &'a str)> = None;
+    let mut best: Option<(usize, &'a str, bool)> = None;
     for module_path in module_paths {
-        if matches_prefix(module_path) && best.is_none_or(|(length, _)| module_path.len() > length)
+        if matches_prefix(module_path)
+            && best.is_none_or(|(length, _, _)| module_path.len() > length)
         {
-            best = Some((module_path.len(), module_path.as_str()));
+            best = Some((module_path.len(), module_path.as_str(), false));
         }
     }
     for (replacement_path, target) in replacement_targets {
         if matches_prefix(replacement_path)
-            && best.is_none_or(|(length, _)| replacement_path.len() > length)
+            && best.is_none_or(|(length, _, _)| replacement_path.len() >= length)
         {
-            best = Some((replacement_path.len(), target.as_str()));
+            best = Some((replacement_path.len(), target.as_str(), true));
         }
     }
-    best.map(|(_, target)| target)
+    if external_paths.iter().any(|external| {
+        matches_prefix(external)
+            && best.is_none_or(|(length, _, replacement)| {
+                external.len() > length || (external.len() == length && !replacement)
+            })
+    }) {
+        return None;
+    }
+    best.map(|(_, target, _)| target)
 }
 
 pub(super) fn relationships_from_mod_graph(
@@ -839,7 +855,7 @@ pub(super) struct MemberProbe {
     /// None when the member resolves elsewhere and its sources are never
     /// hashed.
     package_inputs: Option<Result<PackageInputs, Error>>,
-    imports: Option<HashSet<String>>,
+    imports: Option<ModuleImports>,
 }
 
 impl MemberProbe {
@@ -1007,6 +1023,11 @@ pub(super) fn discover_workspace_with_env(
     // Go owns workspace precedence, version-specific replacements, and MVS.
     // Inactive or overridden member directives must not affect this graph.
     let listed = go_list_modules(repo_root, probe_env)?;
+    let external_paths: HashSet<String> = listed
+        .iter()
+        .filter(|module| !member_paths.contains(&module.path))
+        .map(|module| module.path.clone())
+        .collect();
     let mut replacement_targets = HashMap::new();
     for selected in &listed {
         let Some(replacement) = &selected.replace else {
@@ -1098,10 +1119,13 @@ pub(super) fn discover_workspace_with_env(
             .collect::<HashSet<_>>();
         match imports {
             Some(imports) => {
-                for import in imports {
-                    let Some(target) =
-                        internal_target_for_import(&import, &member_paths, &replacement_targets)
-                    else {
+                for import in imports.production {
+                    let Some(target) = internal_target_for_import(
+                        &import,
+                        &member_paths,
+                        &replacement_targets,
+                        &external_paths,
+                    ) else {
                         continue;
                     };
                     if target == module.module_path.as_str() {
@@ -1113,8 +1137,33 @@ pub(super) fn discover_workspace_with_env(
                             .push(Relationship::internal(name, DependencyKind::Production));
                     }
                 }
+                for import in imports.tests {
+                    let Some(target) = internal_target_for_import(
+                        &import,
+                        &member_paths,
+                        &replacement_targets,
+                        &external_paths,
+                    ) else {
+                        continue;
+                    };
+                    if target == module.module_path.as_str() {
+                        continue;
+                    }
+                    let name = package_name(target).to_string();
+                    if seen.insert(name.clone()) {
+                        relationships.push(Relationship::internal_input(
+                            name,
+                            DependencyKind::Production,
+                        ));
+                    }
+                }
             }
             None => {
+                if member_paths.len() > 64 {
+                    return Err(Error::IncompleteModuleImports {
+                        path: module.manifest_path.to_string(),
+                    });
+                }
                 // Without a complete import list, treat every other member as
                 // a source dependency for hashing and affectedness. Input-only
                 // relationships avoid inventing task ordering cycles.
