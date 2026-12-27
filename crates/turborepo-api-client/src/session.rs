@@ -175,6 +175,24 @@ impl ApiSession {
         }
     }
 
+    /// Recovers a replacement for a rejected credential, updating this
+    /// session's shared token. `allow_recovery` can suppress retries and
+    /// `on_recovery_failed` runs while the recovery lock is held when no
+    /// replacement was available.
+    pub async fn recover_with_guard<AllowRecovery, OnFailure>(
+        &self,
+        rejected: &Credential,
+        allow_recovery: AllowRecovery,
+        on_recovery_failed: OnFailure,
+    ) -> Result<Option<Credential>, CredentialRecoveryError>
+    where
+        AllowRecovery: Fn() -> bool + Send + Sync,
+        OnFailure: Fn() + Send + Sync,
+    {
+        self.recover(rejected, &allow_recovery, &on_recovery_failed)
+            .await
+    }
+
     async fn recover<AllowRecovery, OnFailure>(
         &self,
         rejected: &Credential,

@@ -172,64 +172,82 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
             .requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let guard_session = session.clone();
-        let failure_session = session.clone();
-        let guard_failed = self.recovery_failed.clone();
-        let failure_failed = self.recovery_failed.clone();
-        // Recovery must finish even if this batch times out or the worker is
-        // dropped, so run the session operation in a detached task and cancel
-        // only our wait for it.
-        let mut request = tokio::spawn(async move {
-            let outcome = session
-                .run_with_guard(
-                    |auth| {
-                        let client = client.clone();
-                        let events = events.clone();
-                        async move {
-                            match client.record_analytics(&auth, events).await {
-                                Ok(()) => Attempt::Done(()),
-                                Err(err) if err.is_auth_rejection() => Attempt::Rejected(err),
-                                Err(err) => Attempt::Failed(err),
-                            }
-                        }
-                    },
-                    move || {
-                        let token = guard_session.token();
-                        let failed = guard_failed
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        failed.as_ref() != Some(&token)
-                    },
-                    move || {
-                        let token = failure_session.token();
-                        *failure_failed
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token);
-                    },
-                )
-                .await;
-            match outcome {
-                turborepo_api_client::SessionOutcome::Done(())
-                | turborepo_api_client::SessionOutcome::Recovered(()) => Ok(()),
-                turborepo_api_client::SessionOutcome::Failed(err)
-                | turborepo_api_client::SessionOutcome::Rejected(err) => Err(err),
-                turborepo_api_client::SessionOutcome::RecoveryFailed {
-                    rejected, error, ..
-                } => {
-                    debug!("failed to recover token for analytics: {error}");
-                    Err(rejected)
-                }
-            }
-        });
+        let recovery_failed = self.recovery_failed.clone();
         guard.get_or_insert_with(JoinSet::new).spawn(async move {
-            // We don't log an error for a timeout because
-            // that's what the Go code does.
-            match tokio::time::timeout(REQUEST_TIMEOUT, &mut request).await {
-                Ok(Ok(Ok(()))) | Err(_) => {}
-                Ok(Ok(Err(err))) => {
-                    debug!("failed to record cache usage analytics. error: {}", err)
+            let auth = session.auth();
+            let first = tokio::time::timeout(
+                REQUEST_TIMEOUT,
+                client.record_analytics(&auth, events.clone()),
+            )
+            .await;
+            let rejected = match first {
+                // We don't log an error for a timeout because
+                // that's what the Go code does.
+                Err(_) => return,
+                Ok(Ok(())) => return,
+                Ok(Err(err)) if !err.is_auth_rejection() => {
+                    debug!("failed to record cache usage analytics. error: {}", err);
+                    return;
                 }
-                Ok(Err(err)) => debug!("analytics request task failed: {}", err),
+                Ok(Err(err)) => err,
+            };
+            let rejected_token = auth.token.clone();
+            let recover_session = session.clone();
+            let allow_session = session.clone();
+            let allow_failed = recovery_failed.clone();
+            let failure_session = session.clone();
+            let failure_failed = recovery_failed;
+            // Recovery is not part of the best-effort HTTP upload: a batch
+            // timeout or worker shutdown must not drop a token refresh that
+            // already rotated the refresh token.
+            let recovery = tokio::spawn(async move {
+                recover_session
+                    .recover_with_guard(
+                        &rejected_token,
+                        move || {
+                            let token = allow_session.token();
+                            let failed = allow_failed
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            failed.as_ref() != Some(&token)
+                        },
+                        move || {
+                            let token = failure_session.token();
+                            *failure_failed
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(token);
+                        },
+                    )
+                    .await
+            });
+            match recovery.await {
+                Ok(Ok(Some(_))) => {
+                    let auth = session.auth();
+                    match tokio::time::timeout(
+                        REQUEST_TIMEOUT,
+                        client.record_analytics(&auth, events),
+                    )
+                    .await
+                    {
+                        Err(_) => {}
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            debug!("failed to record cache usage analytics. error: {}", err)
+                        }
+                    }
+                }
+                Ok(Ok(None)) => {
+                    debug!(
+                        "failed to record cache usage analytics. error: {}",
+                        rejected
+                    )
+                }
+                Ok(Err(error)) => {
+                    debug!("failed to recover token for analytics: {error}")
+                }
+                Err(error) => {
+                    debug!("analytics credential recovery task failed: {error}")
+                }
             }
         });
     }
