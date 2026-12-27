@@ -186,14 +186,11 @@ impl SymlinkIndex {
             match resolved {
                 Ok(Some((target, lexical))) => {
                     let ignored = if under_node_modules {
-                        // Git default inputs hash committed file symlinks under
-                        // node_modules, but directory links there are skipped.
-                        // Check only the contained target, never the link path;
-                        // a missing target stays visible for its consumers.
-                        !(tracked
-                            && (lexical
-                                || std::fs::symlink_metadata(root.as_std_path().join(&target))
-                                    .is_ok_and(|metadata| metadata.is_file())))
+                        // Tracked links under node_modules participate in
+                        // default inputs, including when their target is
+                        // missing or changes type. Never follow them to
+                        // classify them.
+                        !tracked
                     } else {
                         base_ignored
                     };
