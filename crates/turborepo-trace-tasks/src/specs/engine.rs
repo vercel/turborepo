@@ -968,7 +968,7 @@ impl Run<'_> {
                 }
             }
             "output" => {
-                let mut output_path = if Path::new(&it.text).is_absolute() {
+                let mut output_path = if r.raw && Path::new(&it.text).is_absolute() {
                     PathBuf::from(&it.text)
                 } else {
                     self.path_of(it)
