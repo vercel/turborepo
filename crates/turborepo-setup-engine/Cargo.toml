@@ -1,0 +1,35 @@
+[package]
+name = "turborepo-setup-engine"
+version = "0.1.0"
+edition = { workspace = true }
+license = "MIT"
+publish = false
+
+[package.metadata]
+concept = "Setup orchestration: trusted installation records, run authorization, and the managed execution environment."
+
+[lints]
+workspace = true
+
+[features]
+# Fixture-only methods for consumers that build with this crate's test helpers.
+test-support = []
+
+[dependencies]
+dunce = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+turbopath = { workspace = true }
+turborepo-env = { workspace = true }
+turborepo-platform = { workspace = true }
+turborepo-repository = { workspace = true }
+turborepo-setup = { workspace = true }
+turborepo-tool-install = { workspace = true }
+turborepo-turbo-json = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

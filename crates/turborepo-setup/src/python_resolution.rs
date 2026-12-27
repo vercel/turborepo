@@ -18,6 +18,7 @@ use serde_json::Value;
 use turborepo_download::{ApprovedOrigin, DownloadClient, Limits};
 
 use crate::{
+    AdapterId,
     lock::{self, Artifact, Document, Format, Installation, Lock, Platform, Tool},
     node_discovery::UniqueJson,
     node_metadata::Checksums,
@@ -96,7 +97,10 @@ pub fn validate(tool: &Tool, requirement: &PythonRequirement) -> Result<(), Erro
     let Installation::Managed { artifacts } = &tool.installation else {
         return Err(invalid().into());
     };
-    if tool.adapter != "python" || !tool.options.is_empty() || !requirement.matches(&version) {
+    if tool.adapter != AdapterId::Python.as_str()
+        || !tool.options.is_empty()
+        || !requirement.matches(&version)
+    {
         return Err(invalid().into());
     }
     for (platform, parts) in artifacts {
@@ -290,7 +294,7 @@ pub fn resolve(
         );
     }
     let tool = Tool {
-        adapter: "python".into(),
+        adapter: AdapterId::Python.as_str().into(),
         version: version.to_string(),
         declarations: vec![requirement.declaration()],
         options: BTreeMap::new(),
@@ -298,7 +302,7 @@ pub fn resolve(
     };
     Lock::new(Document {
         schema_version: lock::SCHEMA_VERSION,
-        tools: BTreeMap::from([("python".into(), tool.clone())]),
+        tools: BTreeMap::from([(AdapterId::Python.as_str().into(), tool.clone())]),
     })?;
     Ok(tool)
 }

@@ -14,7 +14,7 @@ use turborepo_telemetry::events::{
     setup::{SetupDependencies, SetupFailure, SetupLock, SetupMode, SetupReady},
 };
 
-use super::{Error, LockMode, Mode, SetupRequest};
+use super::{Error, LockMode, Mode, SetupRequest, Unsupported};
 
 /// What setup observed while running. Nothing here is a path, URL, version,
 /// lock entry, or argument.
@@ -96,7 +96,51 @@ fn dependencies_failure(error: &super::dependencies::Error) -> SetupFailure {
     }
 }
 
-// `Unsupported` carries fixed messages; unmatched ones stay `Unsupported`.
+fn unsupported_failure(reason: Unsupported) -> SetupFailure {
+    use Unsupported::*;
+    match reason {
+        PromotionHostNoLibc
+        | PromotionHost
+        | WindowsArm64
+        | WindowsHostUnconfirmed
+        | CheckHostPlatform => SetupFailure::Platform,
+        FrozenLockRequired | LockedProvisioningLockRequired => SetupFailure::LockMissing,
+        LockedNodeDeclarationMismatch => SetupFailure::LockStale,
+        InvalidLockedNodeVersion => SetupFailure::LockInvalid,
+        NativeNodeDeclarationRequired
+        | DiscoveryChangedDuringCheck
+        | DiscoveryChangedDuringProvisioning => SetupFailure::Discovery,
+        UnsafeStoragePath => SetupFailure::Install,
+        SetupPolicySkipsLockedTools
+        | JavaScriptSkipWithNativeTools
+        | OfflineUpdateLock
+        | NoLockDependencies
+        | HostToolsMismatch
+        | MissingNativeSelection
+        | MissingNativeRecord
+        | DiscoveryChangedDuringOfflineReuse
+        | OfflineLockMissingOnline
+        | OfflineDeclarationsChanged
+        | OfflineLockMissing
+        | PlanForceLockRequired
+        | DiscoveryChangedDuringPlan
+        | ManagedToolsCohort
+        | PackageManagerProvisioning
+        | InvalidLockedUvVersion
+        | LockedUvDeclarationMismatch
+        | InvalidLockedPythonVersion
+        | LockedPythonDeclarationMismatch
+        | RustRequiresRustup
+        | RustToolchainDeclarationRequired
+        | LockedRustToolchainMismatch
+        | LockedGoDeclarationMismatch
+        | GoSelectionUndeclared
+        | LockSelectsNoManagedTools
+        | NativeNodeOrUvDeclarationRequired
+        | OfflineLockMissingToolsOnly => SetupFailure::Unsupported,
+    }
+}
+
 pub(super) fn failure(error: &Error) -> SetupFailure {
     match error {
         Error::Disabled | Error::FrozenUpdateLock => SetupFailure::Request,
@@ -111,25 +155,7 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
         }
         Error::LockDiagnostics(super::lock_diagnostics::Error::Drift(_)) => SetupFailure::LockStale,
         Error::OfflineMissing(_) => SetupFailure::Download,
-        Error::Unsupported(message) => match *message {
-            "managed promotion requires macOS or GNU Linux"
-            | "managed promotion requires macOS, GNU Linux or Windows x64"
-            | "managed setup is not qualified for Windows arm64, including x64 turbo under \
-             emulation; use WSL or a Windows x64 machine"
-            | "managed setup could not confirm a Windows x64 host"
-            | "cannot select setup check host platform" => SetupFailure::Platform,
-            "frozen mode requires turbo.lock" | "locked provisioning requires turbo.lock" => {
-                SetupFailure::LockMissing
-            }
-            "turbo.lock declarations changed; run setup locally and commit the updated lock"
-            | "locked Node does not satisfy native declarations" => SetupFailure::LockStale,
-            "invalid locked Node version" => SetupFailure::LockInvalid,
-            "a native Node declaration is required"
-            | "setup discovery changed during check; retry turbo setup"
-            | "setup discovery changed during provisioning" => SetupFailure::Discovery,
-            "unsafe .turbo storage path" => SetupFailure::Install,
-            _ => SetupFailure::Unsupported,
-        },
+        Error::Unsupported(reason) => unsupported_failure(*reason),
         Error::SourcePolicy(_) => SetupFailure::SourcePolicy,
         Error::Activation(error) => activation_failure(error),
         Error::HostTools(error) => match error {
@@ -249,36 +275,81 @@ mod tests {
 
     #[test]
     fn failures_map_to_specific_categories() {
-        let unsupported = |message| failure(&Error::Unsupported(message));
+        let unsupported = |reason| failure(&Error::Unsupported(reason));
         assert_eq!(failure(&Error::FrozenUpdateLock), SetupFailure::Request);
         assert_eq!(failure(&Error::NotImplemented), SetupFailure::Unsupported);
-        for message in [
-            "managed promotion requires macOS or GNU Linux",
-            "managed promotion requires macOS, GNU Linux or Windows x64",
-            "managed setup is not qualified for Windows arm64, including x64 turbo under \
-             emulation; use WSL or a Windows x64 machine",
-            "managed setup could not confirm a Windows x64 host",
+        for reason in [
+            Unsupported::PromotionHostNoLibc,
+            Unsupported::PromotionHost,
+            Unsupported::WindowsArm64,
+            Unsupported::WindowsHostUnconfirmed,
+            Unsupported::CheckHostPlatform,
         ] {
-            assert_eq!(unsupported(message), SetupFailure::Platform);
+            assert_eq!(unsupported(reason), SetupFailure::Platform);
         }
         assert_eq!(
-            unsupported("frozen mode requires turbo.lock"),
+            unsupported(Unsupported::FrozenLockRequired),
             SetupFailure::LockMissing
         );
         assert_eq!(
-            unsupported(
-                "turbo.lock declarations changed; run setup locally and commit the updated lock"
-            ),
+            unsupported(Unsupported::LockedProvisioningLockRequired),
+            SetupFailure::LockMissing
+        );
+        assert_eq!(
+            unsupported(Unsupported::LockedNodeDeclarationMismatch),
             SetupFailure::LockStale
         );
         assert_eq!(
-            unsupported("a native Node declaration is required"),
+            unsupported(Unsupported::InvalidLockedNodeVersion),
+            SetupFailure::LockInvalid
+        );
+        assert_eq!(
+            unsupported(Unsupported::NativeNodeDeclarationRequired),
             SetupFailure::Discovery
         );
         assert_eq!(
-            unsupported("npm override provisioning"),
-            SetupFailure::Unsupported
+            unsupported(Unsupported::DiscoveryChangedDuringCheck),
+            SetupFailure::Discovery
         );
+        assert_eq!(
+            unsupported(Unsupported::DiscoveryChangedDuringProvisioning),
+            SetupFailure::Discovery
+        );
+        assert_eq!(
+            unsupported(Unsupported::UnsafeStoragePath),
+            SetupFailure::Install
+        );
+        for reason in [
+            Unsupported::SetupPolicySkipsLockedTools,
+            Unsupported::JavaScriptSkipWithNativeTools,
+            Unsupported::OfflineUpdateLock,
+            Unsupported::NoLockDependencies,
+            Unsupported::HostToolsMismatch,
+            Unsupported::MissingNativeSelection,
+            Unsupported::MissingNativeRecord,
+            Unsupported::DiscoveryChangedDuringOfflineReuse,
+            Unsupported::OfflineLockMissingOnline,
+            Unsupported::OfflineDeclarationsChanged,
+            Unsupported::OfflineLockMissing,
+            Unsupported::PlanForceLockRequired,
+            Unsupported::DiscoveryChangedDuringPlan,
+            Unsupported::ManagedToolsCohort,
+            Unsupported::PackageManagerProvisioning,
+            Unsupported::InvalidLockedUvVersion,
+            Unsupported::LockedUvDeclarationMismatch,
+            Unsupported::InvalidLockedPythonVersion,
+            Unsupported::LockedPythonDeclarationMismatch,
+            Unsupported::RustRequiresRustup,
+            Unsupported::RustToolchainDeclarationRequired,
+            Unsupported::LockedRustToolchainMismatch,
+            Unsupported::LockedGoDeclarationMismatch,
+            Unsupported::GoSelectionUndeclared,
+            Unsupported::LockSelectsNoManagedTools,
+            Unsupported::NativeNodeOrUvDeclarationRequired,
+            Unsupported::OfflineLockMissingToolsOnly,
+        ] {
+            assert_eq!(unsupported(reason), SetupFailure::Unsupported);
+        }
         for (error, expected) in [
             (
                 Error::Registry(turborepo_setup::npm_provision::Error::InvalidLock),

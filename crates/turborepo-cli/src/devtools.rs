@@ -77,7 +77,9 @@ impl ProperTaskGraphBuilder {
             ));
         }
         match current {
-            Some(tools) => tools.probe_env().map_err(TaskGraphError::BuildError),
+            Some(tools) => tools
+                .probe_env()
+                .map_err(|error| TaskGraphError::BuildError(error.to_string())),
             None => Ok(ProbeEnv::default()),
         }
     }
