@@ -8,9 +8,9 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use thiserror::Error;
@@ -33,6 +33,22 @@ use uuid::Uuid;
 // run. The API's request body limit is not specified here; this is an event
 // count, not a byte limit.
 const BUFFER_THRESHOLD: usize = 100;
+
+/// Credential refreshes running outside the analytics worker runtime.
+static PENDING_RECOVERIES: AtomicUsize = AtomicUsize::new(0);
+
+/// Wait for in-flight credential recovery to finish before the process shuts
+/// down its runtime. Analytics has no other blocking work to wait for.
+pub fn wait_for_pending_recoveries(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while PENDING_RECOVERIES.load(Ordering::Acquire) > 0 {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
 
 static EVENT_TIMEOUT: Duration = Duration::from_millis(200);
 static REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -233,6 +249,7 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
             // A blocking task is awaited by Tokio on runtime shutdown, so a
             // token refresh that already rotated the refresh token still
             // finishes and persists even after the analytics worker closes.
+            PENDING_RECOVERIES.fetch_add(1, Ordering::AcqRel);
             tokio::task::spawn_blocking(move || {
                 let result: Result<
                     Option<Credential>,
@@ -260,6 +277,7 @@ impl<C: AnalyticsClient + Clone + Send + Sync + 'static> BatchSender<AnalyticsEv
                     Err(error) => Err(Box::new(error)),
                 };
                 recovery_in_flight_worker.store(false, Ordering::Release);
+                PENDING_RECOVERIES.fetch_sub(1, Ordering::AcqRel);
                 recovery_done.send_modify(|generation| *generation = generation.wrapping_add(1));
                 let _ = tx.send(result);
             });
