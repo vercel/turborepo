@@ -40,11 +40,38 @@ impl Owner {
 /// Treat any such configuration conservatively: decode the TOML and fall back
 /// to broad crate inputs when the configuration cannot be interpreted.
 fn cargo_config_sets_rustflags(root: &Path) -> bool {
+    fn has_test_cfg(flags: &str) -> bool {
+        let compact: String = flags
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '(' | ')' | '='))
+            .collect::<String>()
+            .to_ascii_lowercase();
+        compact.contains("--cfgtest")
+            || compact.contains("cfg(test)")
+            || compact.contains("cfg=test")
+    }
+    fn strings(value: &toml::Value, out: &mut Vec<String>) {
+        match value {
+            toml::Value::String(value) => out.push(value.clone()),
+            toml::Value::Array(values) => {
+                for value in values {
+                    strings(value, out);
+                }
+            }
+            _ => {}
+        }
+    }
     fn has_rustflags(value: &toml::Value) -> bool {
         match value {
             toml::Value::Table(table) => table.iter().any(|(key, value)| {
                 let key = key.to_ascii_lowercase();
-                key.contains("rustflags") || key.contains("rustdocflags") || has_rustflags(value)
+                if key.contains("rustflags") || key.contains("rustdocflags") {
+                    let mut flags = Vec::new();
+                    strings(value, &mut flags);
+                    has_test_cfg(&flags.join(" "))
+                } else {
+                    has_rustflags(value)
+                }
             }),
             _ => false,
         }
@@ -257,9 +284,14 @@ impl Sources {
                             }
                             if link.edge.kind == RefKind::Embed
                                 && std::fs::read_to_string(path).is_ok_and(|contents| {
-                                    contents.contains("include!")
-                                        || contents.contains("#[path")
-                                        || contents.contains(" mod ")
+                                    contents.lines().any(|line| {
+                                        let line = line.trim_start();
+                                        line.starts_with("mod ")
+                                            || line.starts_with("pub mod ")
+                                            || line.starts_with("include!")
+                                            || line.starts_with("#[path")
+                                            || line.contains("include!(")
+                                    })
                                 })
                             {
                                 return None;
