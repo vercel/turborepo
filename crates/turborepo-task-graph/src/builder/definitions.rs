@@ -9,8 +9,8 @@ use turborepo_repository::{
 use turborepo_spanned::Spanned;
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{
-    ConfigResolver, ProcessedCommand, TaskConfig, TaskKeys, TaskLookup, TurboJson, Validator,
-    task_is_excluded,
+    ConfigResolver, Inheritable, ProcessedCommand, TaskConfig, TaskKeys, TaskLookup, TurboJson,
+    Validator, task_is_excluded,
 };
 use turborepo_types::{TaskArgs, TaskCommandOverride, TaskDefinition};
 
@@ -31,18 +31,6 @@ fn can_distribute(config: &TaskConfig) -> bool {
     remainder.env = None;
     remainder.pass_through_env = None;
     remainder == TaskConfig::default()
-}
-
-/// Drop execution settings that must not move from a parent/batch to its
-/// independently executed children. Validation dependencies and input/env
-/// declarations still carry.
-fn inheritable_defaults(mut config: TaskConfig) -> TaskConfig {
-    config.cache = None;
-    config.persistent = None;
-    config.interruptible = None;
-    config.outputs = None;
-    config.output_logs = None;
-    config
 }
 
 /// Memo key for resolved task definitions: the turbo.json chain (by
@@ -367,7 +355,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     TaskConfig::from_iter(definitions.into_iter().map(|(config, _)| config));
                 defaults.merge(batch_defaults);
             }
-            let mut defaults = inheritable_defaults(defaults);
             if let Some(depends_on) = defaults.depends_on.as_mut() {
                 let child = task_id.task();
                 let package = task_id.package();
@@ -409,6 +396,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // pass-through invocations keep the batch command because dependencies
         // are filtered out or arguments cannot be distributed.
         let mut fallback_members = None;
+        let mut member_depends = Vec::new();
         if !self.tasks_only
             && !keep_command
             && pass_through.is_none()
@@ -431,8 +419,24 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     true,
                 )?;
                 if !definitions.is_empty() {
+                    let config = TaskConfig::from_iter(definitions.into_iter().map(|(c, _)| c));
+                    if let Some(depends_on) = config.depends_on {
+                        member_depends.extend(depends_on.value);
+                    }
                     fallback_members = Some(command.batch_members().to_vec());
-                    break;
+                }
+            }
+        }
+        if fallback_members.is_some() && !can_distribute(&processed_task_definition) {
+            fallback_members = None;
+            if !member_depends.is_empty() {
+                if let Some(depends_on) = processed_task_definition.depends_on.as_mut() {
+                    depends_on.value.extend(member_depends);
+                } else {
+                    processed_task_definition.depends_on = Some(Inheritable {
+                        value: member_depends,
+                        extends: false,
+                    });
                 }
             }
         }
