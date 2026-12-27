@@ -324,16 +324,9 @@ impl SymlinkIndex {
             }
         }
         let mut visited: HashSet<(String, String)> = HashSet::new();
-        let mut states = 0usize;
         while let Some((target, suffix)) = pending.pop_front() {
             if !visited.insert((target.clone(), suffix.clone())) {
                 continue;
-            }
-            states += 1;
-            if states > 8192 {
-                self.ambiguous = true;
-                self.visible_targets = relevant;
-                return;
             }
             let prefix = format!("{target}/");
             let start = self
