@@ -487,9 +487,9 @@ pub fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
     if close.is_none_or(|t| t.kind != TokKind::RBracket) {
         return Bracket::Hazard;
     }
-    let method = key
-        .literal_content(src)
-        .and_then(|raw| decode(raw, EscapeRules::JS).ok());
+    let raw_literal = key.literal_content(src);
+    let escaped = raw_literal.is_some_and(|raw| raw.contains(&b'\\'));
+    let method = raw_literal.and_then(|raw| decode(raw, EscapeRules::JS).ok());
     let Some(method) = method else {
         // `jest[name]` and `jest[obj.method]` are not a known API.
         return if is_object(toks[i].text(src)) {
@@ -529,7 +529,11 @@ pub fn bracket_access<'a>(src: &[u8], toks: &[Token], i: usize) -> Bracket<'a> {
         };
     }
     if is_object(toks[i].text(src)) && call_paren(toks, j + 3).is_some() {
-        return Bracket::UnknownLiteral;
+        return if escaped {
+            Bracket::Hazard
+        } else {
+            Bracket::UnknownLiteral
+        };
     }
     Bracket::No
 }
