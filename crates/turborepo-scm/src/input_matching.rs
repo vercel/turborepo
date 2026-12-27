@@ -159,9 +159,7 @@ impl SymlinkIndex {
                 continue;
             };
             index.link_paths.insert(link_rel.clone());
-            let under_node_modules = link_rel.split('/').any(|part| part == "node_modules");
-            let ignored = under_node_modules
-                || (!visible_links.contains(&link_rel) && !tracked_paths.contains(&link_rel));
+            let ignored = !visible_links.contains(&link_rel) && !tracked_paths.contains(&link_rel);
             if ignored {
                 index.ignored_links.insert(link_rel.clone());
             }
@@ -245,7 +243,7 @@ impl SymlinkIndex {
             return (aliases, false);
         }
         let mut states = 0;
-        while let Some((path, used, carry_descendants, carry_ignored)) = queue.pop_front() {
+        while let Some((path, used, carry_descendants, _carry_ignored)) = queue.pop_front() {
             states += 1;
             if states > MAX_STATES {
                 return (Vec::new(), true);
@@ -265,7 +263,7 @@ impl SymlinkIndex {
                 next_used.sort();
                 let lexical = self.lexical_targets.contains(&key);
                 for link in links {
-                    let ignored = carry_ignored || self.ignored_links.contains(link);
+                    let ignored = self.ignored_links.contains(link);
                     let alias = if rest.is_empty() {
                         SymlinkAlias {
                             path: link.clone(),
@@ -313,7 +311,7 @@ impl SymlinkIndex {
                 next_used.push(target.clone());
                 next_used.sort();
                 for link in links {
-                    let ignored = carry_ignored || self.ignored_links.contains(link);
+                    let ignored = self.ignored_links.contains(link);
                     let alias = SymlinkAlias {
                         path: link.clone(),
                         descendants: true,
@@ -709,7 +707,8 @@ impl ModeGlobs {
                     }
                     let glob = cache.compile(inclusion.raw(), inclusion.as_str())?;
                     if glob.is_invariant() {
-                        mode.literal_inclusions.push(inclusion.as_str().to_string());
+                        mode.literal_inclusions
+                            .push(unescape_literal(inclusion.as_str()));
                         mode.stat_inclusions.push(glob);
                     } else {
                         mode.walked.push(glob);
@@ -755,7 +754,7 @@ impl ModeGlobs {
                         mode.walked.push(cache.compile(raw, &tree)?);
                     }
                     if glob.is_invariant() {
-                        mode.literal_inclusions.push(resolved.to_string());
+                        mode.literal_inclusions.push(unescape_literal(&resolved));
                         mode.stat_inclusions.push(glob);
                     } else {
                         mode.walked.push(glob);
@@ -864,6 +863,21 @@ fn component_matches(pattern: &str, text: &str) -> bool {
         pattern_idx += 1;
     }
     pattern_idx == pattern.len()
+}
+
+fn unescape_literal(pattern: &str) -> String {
+    let mut unescaped = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                unescaped.push(next);
+            }
+        } else {
+            unescaped.push(ch);
+        }
+    }
+    unescaped
 }
 
 /// Whether a resolved inclusion glob could match some path below `dir`.
