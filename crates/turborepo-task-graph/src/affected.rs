@@ -401,15 +401,10 @@ mod tests {
 
         std::fs::remove_file(root.join_components(&["other", "single.txt"]).as_std_path()).unwrap();
         let result =
-            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["other/single.txt"]))
-                .unwrap();
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["other/single.txt"]));
         assert!(
-            result.contains_key(&single),
-            "deleted file link target: {result:?}"
-        );
-        assert!(
-            result.contains_key(&default),
-            "deleted default file link target: {result:?}"
+            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
+            "a deleted symlink target must select tasks conservatively: {result:?}"
         );
     }
 
@@ -626,11 +621,10 @@ mod tests {
         let task = TaskId::new("lib-a", "build");
         let engine = make_engine(&[(task.clone(), def_with_inputs(&["linked"], false))]);
         let result =
-            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/input.txt"]))
-                .unwrap();
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/input.txt"]));
         assert!(
-            result.contains_key(&task),
-            "a deleted target below a regular file must still match its consumer: {result:?}"
+            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
+            "a broken target below a regular file must select tasks conservatively: {result:?}"
         );
     }
 
@@ -670,11 +664,52 @@ mod tests {
         let engine = make_engine(&[(task.clone(), def_with_inputs(&["linked"], false))]);
         for changed_path in ["shared", "shared/mid"] {
             let result =
-                match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&[changed_path]))
-                    .unwrap();
+                match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&[changed_path]));
             assert!(
-                result.contains_key(&task),
-                "changing {changed_path:?} must still select the consumer: {result:?}"
+                matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
+                "changing {changed_path:?} must select tasks conservatively: {result:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deleted_directory_symlink_parent_requires_conservative_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join_components(&["packages", "lib-a"]).as_std_path())
+            .unwrap();
+        std::fs::create_dir_all(root.join_components(&["real"]).as_std_path()).unwrap();
+        std::fs::write(
+            root.join_components(&["real", "file.txt"]).as_std_path(),
+            "physical input",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join_component("shared").as_std_path()).unwrap();
+        std::os::unix::fs::symlink(
+            "../real",
+            root.join_components(&["shared", "mid"]).as_std_path(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            "../../shared/mid",
+            root.join_components(&["packages", "lib-a", "linked"])
+                .as_std_path(),
+        )
+        .unwrap();
+        std::fs::remove_file(root.join_components(&["shared", "mid"]).as_std_path()).unwrap();
+        std::fs::remove_dir(root.join_component("shared").as_std_path()).unwrap();
+        std::fs::write(root.join_component("shared").as_std_path(), "regular file").unwrap();
+
+        let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
+        let task = TaskId::new("lib-a", "build");
+        let engine = make_engine(&[(task, def_with_inputs(&["linked/file.txt"], false))]);
+        for changed_path in ["shared", "shared/mid"] {
+            let result =
+                match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&[changed_path]));
+            assert!(
+                matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
+                "changing {changed_path:?} must select tasks conservatively: {result:?}"
             );
         }
     }

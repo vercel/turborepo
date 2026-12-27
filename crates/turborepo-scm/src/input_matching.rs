@@ -58,6 +58,11 @@ pub struct SymlinkIndex {
     /// Sorted target paths so changes to an ancestor of a target can be
     /// matched without scanning every symlink.
     targets: Vec<String>,
+    /// Targets resolved lexically past a missing or non-directory component.
+    /// Changes to these targets or their ancestors cannot enumerate the
+    /// logical descendants behind the link, so callers must fall back
+    /// conservatively.
+    lexical_targets: HashSet<String>,
     link_paths: HashSet<String>,
     tracked_links: OnceLock<HashSet<String>>,
     /// Set when a link cannot be represented or read. Callers must then
@@ -77,6 +82,7 @@ impl SymlinkIndex {
             root: root.to_owned(),
             by_target: HashMap::new(),
             targets: Vec::new(),
+            lexical_targets: HashSet::new(),
             link_paths: HashSet::new(),
             tracked_links: OnceLock::new(),
             ambiguous: false,
@@ -119,7 +125,14 @@ impl SymlinkIndex {
             ) {
                 Ok(Some(target)) => {
                     index.link_paths.insert(link_rel.clone());
-                    index.by_target.entry(target).or_default().push(link_rel);
+                    if target.lexical {
+                        index.lexical_targets.insert(target.path.clone());
+                    }
+                    index
+                        .by_target
+                        .entry(target.path)
+                        .or_default()
+                        .push(link_rel);
                 }
                 Ok(None) => {}
                 Err(()) => index.ambiguous = true,
@@ -164,6 +177,9 @@ impl SymlinkIndex {
                 let Some(links) = self.by_target.get(&key) else {
                     continue;
                 };
+                if self.lexical_targets.contains(&key) {
+                    return (Vec::new(), true);
+                }
                 let rest = &parts[split..];
                 let mut next_used = used.clone();
                 next_used.push(key);
@@ -194,6 +210,9 @@ impl SymlinkIndex {
                 let Some(links) = self.by_target.get(target) else {
                     continue;
                 };
+                if self.lexical_targets.contains(target) {
+                    return (Vec::new(), true);
+                }
                 if used.iter().any(|encountered| encountered == target) {
                     continue;
                 }
@@ -744,14 +763,23 @@ fn prepend_components(pending: &mut VecDeque<String>, path: &Path) -> Result<(),
     Ok(())
 }
 
+struct ResolvedSymlinkTarget {
+    path: String,
+    /// Resolution continued lexically past a missing or non-directory
+    /// component, so exact or ancestor changes cannot enumerate the logical
+    /// descendants behind the link.
+    lexical: bool,
+}
+
 fn resolve_symlink_target(
     root: &Path,
     canonical_root: &Path,
     link_rel: &str,
     max_hops: usize,
-) -> Result<Option<String>, ()> {
+) -> Result<Option<ResolvedSymlinkTarget>, ()> {
     let link = root.join(link_rel);
     let target = std::fs::read_link(&link).map_err(|_| ())?;
+    let mut lexical = false;
     let mut resolved: Vec<String> = Vec::new();
     let mut pending: VecDeque<String> = VecDeque::with_capacity(8);
     if target.is_absolute() {
@@ -818,6 +846,7 @@ fn resolve_symlink_target(
                         // Missing components and components below a regular
                         // file cannot be symlinks; keep resolving lexically so
                         // deleted target paths still map back to the link.
+                        lexical = true;
                         resolved.push(part);
                     }
                     Err(_) => return Err(()),
@@ -831,7 +860,10 @@ fn resolve_symlink_target(
     {
         return Ok(None);
     }
-    Ok(Some(resolved.join("/")))
+    Ok(Some(ResolvedSymlinkTarget {
+        path: resolved.join("/"),
+        lexical,
+    }))
 }
 
 #[cfg(test)]
