@@ -751,6 +751,54 @@ fn component_matches(pattern: &str, text: &str) -> bool {
 
 /// Whether a resolved inclusion glob could match some path below `dir`.
 fn pattern_may_match_under(pattern: &str, dir: &str) -> bool {
+    let normalized = globwalk::fix_glob_pattern(pattern);
+    let Some(expanded) = expand_braces(&normalized) else {
+        return true;
+    };
+    expanded
+        .iter()
+        .any(|pattern| pattern_components_may_match_under(pattern, dir))
+}
+
+fn expand_braces(pattern: &str) -> Option<Vec<String>> {
+    let Some(open) = pattern.find('{') else {
+        return Some(vec![pattern.to_owned()]);
+    };
+    let mut depth = 0;
+    let mut close = None;
+    let mut alternatives = Vec::new();
+    let mut start = open + 1;
+    for (index, ch) in pattern.char_indices().filter(|(index, _)| *index > open) {
+        match ch {
+            '{' => depth += 1,
+            '}' if depth == 0 => {
+                close = Some(index);
+                break;
+            }
+            '}' => depth -= 1,
+            ',' if depth == 0 => {
+                alternatives.push(&pattern[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    if alternatives.is_empty() {
+        return None;
+    }
+    alternatives.push(&pattern[start..close]);
+    let prefix = &pattern[..open];
+    let suffix = &pattern[close + 1..];
+    let mut expanded = Vec::new();
+    for alternative in alternatives {
+        let combined = format!("{prefix}{alternative}{suffix}");
+        expanded.extend(expand_braces(&combined)?);
+    }
+    Some(expanded)
+}
+
+fn pattern_components_may_match_under(pattern: &str, dir: &str) -> bool {
     let pattern_parts: Vec<&str> = pattern.split('/').filter(|part| !part.is_empty()).collect();
     let dir_parts: Vec<&str> = dir.split('/').filter(|part| !part.is_empty()).collect();
     let add_globstar_closure = |states: &mut HashSet<usize>| {
@@ -2299,5 +2347,25 @@ mod tests {
         let compiled = compile_globs(&task_inputs, &fixture.root, &package).unwrap();
         assert!(!selected.iter().any(|path| path == "shared/a.txt"));
         assert!(!matches(&compiled, "shared/a.txt"));
+    }
+
+    #[test]
+    fn descendant_overlap_handles_partial_unnormalized_and_braced_globs() {
+        assert!(pattern_may_match_under(
+            "packages/app/vendor*/**/*.ts",
+            "packages/app/vendor-a"
+        ));
+        assert!(pattern_may_match_under(
+            "packages/app/vendor/**.ts",
+            "packages/app/vendor/nested"
+        ));
+        assert!(pattern_may_match_under(
+            "{packages/app/vendor/nested,other/path}/**/*.ts",
+            "packages/app/vendor/nested"
+        ));
+        assert!(!pattern_may_match_under(
+            "packages/app/src/**/*.ts",
+            "packages/app/vendor"
+        ));
     }
 }
