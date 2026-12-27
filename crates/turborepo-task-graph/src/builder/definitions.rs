@@ -359,6 +359,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         if !self.tasks_only
             && !keep_command
             && pass_through.is_none()
+            && can_distribute(&processed_task_definition)
             && let NativeTaskExecution::Command(command) = &native_execution
             && !command.batch_members().is_empty()
         {

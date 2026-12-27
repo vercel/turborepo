@@ -2072,13 +2072,20 @@ fn workspace_test_batches_share_settings_and_preserve_build_only_examples() {
     let items = result["data"]["package"]["tasks"]["items"]
         .as_array()
         .unwrap();
-    assert_eq!(items.len(), 5);
+    assert_eq!(items.len(), 10);
     for item in items {
         let id = item["fullName"].as_str().unwrap();
         if id == "acme#test" {
             assert!(item["command"].is_null());
+        } else if let Some(expected) = graph.iter().find(|item| item["taskId"] == id) {
+            assert_eq!(expected["command"], item["command"]);
         } else {
-            assert_eq!(task(id)["command"], item["command"]);
+            assert!(
+                item["command"]
+                    .as_str()
+                    .is_some_and(|command| command.starts_with("cargo test")),
+                "{item}"
+            );
         }
     }
     let output = run_turbo(dir, &["run", "test", "--force", "--log-order=grouped"]);
