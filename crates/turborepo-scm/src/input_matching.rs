@@ -970,6 +970,9 @@ fn component_matches(pattern: &str, text: &str) -> bool {
 }
 
 fn has_any_prefix(prefixes: &HashSet<String>, path: &str) -> bool {
+    if prefixes.contains("") {
+        return true;
+    }
     let mut end = path.len();
     loop {
         if prefixes.contains(&path[..end]) {
