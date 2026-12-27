@@ -1,6 +1,7 @@
 //! A compiler cache is an optional input on a task miss, never a task result.
-//! Each task owns a private server. Only a cold, successful run publishes it.
+//! Each task owns a private server. Publish only when it adds compiler entries.
 use std::{
+    collections::HashSet,
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
@@ -18,7 +19,8 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 pub(super) struct Seed {
     pub(super) directory: TempDir,
-    publish: Option<String>,
+    key: String,
+    original: HashSet<AnchoredSystemPathBuf>,
 }
 
 impl TaskCache {
@@ -27,7 +29,7 @@ impl TaskCache {
         command: impl FnOnce() -> Command,
     ) -> Option<CompilerCache> {
         let contract = self.build_contract.take()?;
-        // A write-only run cannot know whether it would replace an existing seed.
+        // A write-only run cannot preserve the entries in an existing archive.
         if self.run_cache.reads_disabled {
             return None;
         }
@@ -62,36 +64,46 @@ impl TaskCache {
     pub(super) async fn load_seed(&self, key: String) -> Result<Option<Seed>, Error> {
         let directory = private_dir()?;
         let anchor = AbsoluteSystemPathBuf::try_from(directory.path())?;
-        let restored = self.run_cache.cache.fetch(&anchor, &key).await?.is_some();
-        if restored {
-            if block_in_place(|| entries(directory.path()))?.is_empty() {
+        let original = if self.run_cache.cache.fetch(&anchor, &key).await?.is_some() {
+            let files = block_in_place(|| entries(directory.path()))?;
+            if files.is_empty() {
                 return Ok(None);
             }
             tracing::debug!(task=%self.task_id, "restored compiler cache");
-        } else if self.run_cache.writes_disabled || fs::read_dir(directory.path())?.next().is_some()
-        {
+            files.into_iter().collect()
+        } else {
             // A store may report a miss after a partial extraction. Never pass
             // those files to the compiler or publish them under a fresh key.
-            return Ok(None);
-        }
+            if self.run_cache.writes_disabled || fs::read_dir(directory.path())?.next().is_some() {
+                return Ok(None);
+            }
+            HashSet::new()
+        };
         Ok(Some(Seed {
             directory,
-            publish: (!restored).then_some(key),
+            key,
+            original,
         }))
     }
 
     pub async fn save_build_state(&mut self) {
         let Some(Seed {
             directory,
-            publish: Some(key),
+            key,
+            original,
         }) = self.pending_state.take()
         else {
             return;
         };
+        if self.run_cache.writes_disabled {
+            return;
+        }
         let Ok(files) = block_in_place(|| entries(directory.path())) else {
             return;
         };
-        if files.is_empty() {
+        // sccache keys entries by path. Hits can touch files and evictions can
+        // offset additions, so neither timestamps nor file counts suffice.
+        if !files.iter().any(|file| !original.contains(file)) {
             return;
         }
         tracing::debug!(task=%self.task_id, count=files.len(), "saving compiler cache");

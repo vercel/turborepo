@@ -1663,7 +1663,7 @@ fn test_command_override_on_cargo_packages() {
 ))]
 #[test]
 #[ignore = "downloads the pinned sccache release into an isolated store"]
-fn cargo_reuses_compiler_entries_without_republishing_on_a_miss() {
+fn cargo_reuses_compiler_entries_and_refreshes_only_for_new_results() {
     let first = cargo_tempdir();
     let second = cargo_tempdir();
     let store = tempfile::tempdir().unwrap();
@@ -1743,7 +1743,7 @@ fn cargo_reuses_compiler_entries_without_republishing_on_a_miss() {
         "{warm}"
     );
     assert!(warm.contains("sccache cache hits: 1"), "{warm}");
-    assert!(!warm.contains("saving compiler cache"), "{warm}");
+    assert!(warm.contains("saving compiler cache"), "{warm}");
     let binary = cargo_binary(dir, &["target", "debug"]);
     let result = std::process::Command::new(&binary).output().unwrap();
     assert_eq!(
@@ -1756,6 +1756,18 @@ fn cargo_reuses_compiler_entries_without_republishing_on_a_miss() {
                 .display()
         )
     );
+    // Another app edit misses the task cache. Both libraries should now be
+    // available, including the location-specific entry from the second build.
+    fs::remove_dir_all(dir.join("target")).unwrap();
+    fs::write(
+        dir.join("crates/app/src/main.rs"),
+        r#"fn main() { println!("again {} {}", lib_a::greeting(), location::PATH); }"#,
+    )
+    .unwrap();
+    let reused = build(dir);
+    assert!(reused.contains("app:build: cache miss"), "{reused}");
+    assert!(reused.contains("sccache cache hits: 2"), "{reused}");
+    assert!(!reused.contains("saving compiler cache"), "{reused}");
     fs::remove_dir_all(dir.join("target")).unwrap();
     let hit = build(dir);
     assert!(hit.contains("app:build: cache hit"), "{hit}");

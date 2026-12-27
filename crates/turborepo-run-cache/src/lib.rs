@@ -2230,7 +2230,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn compiler_seed_is_private_and_never_republished_on_a_hit() {
+    async fn compiler_seed_refreshes_only_when_new_entries_appear() {
         let temp = tempdir().unwrap();
         let repo = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
         let mut task = task_cache_for_outputs(&repo, vec![]);
@@ -2250,11 +2250,40 @@ mod test {
         task.pending_state = Some(next);
         task.save_build_state().await;
         task.run_cache.cache.wait().await.unwrap();
-        let again = task.load_seed(key).await.unwrap().unwrap();
+        let again = task.load_seed(key.clone()).await.unwrap().unwrap();
         assert!(!path.exists());
         assert_eq!(
-            std::fs::read(again.directory.path().join(file)).unwrap(),
+            std::fs::read(again.directory.path().join(&file)).unwrap(),
             b"original"
+        );
+
+        let added = "b".repeat(64);
+        std::fs::write(again.directory.path().join(&added), b"new").unwrap();
+        task.pending_state = Some(again);
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+        let updated = task.load_seed(key.clone()).await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read(updated.directory.path().join(&file)).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            std::fs::read(updated.directory.path().join(&added)).unwrap(),
+            b"new"
+        );
+
+        // A new entry can replace an evicted entry without growing the cache.
+        let replacement = "c".repeat(64);
+        std::fs::remove_file(updated.directory.path().join(&file)).unwrap();
+        std::fs::write(updated.directory.path().join(&replacement), b"replacement").unwrap();
+        task.pending_state = Some(updated);
+        task.save_build_state().await;
+        task.run_cache.cache.wait().await.unwrap();
+        let latest = task.load_seed(key).await.unwrap().unwrap();
+        assert!(!latest.directory.path().join(file).exists());
+        assert_eq!(
+            std::fs::read(latest.directory.path().join(replacement)).unwrap(),
+            b"replacement"
         );
     }
 

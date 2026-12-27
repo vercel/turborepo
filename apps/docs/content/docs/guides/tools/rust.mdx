@@ -273,7 +273,9 @@ Library builds default to `cache: false` because their Cargo-internal artifacts 
 
 When you edit a test, Turborepo still runs Cargo on a task cache miss. On a fresh worker, Turborepo can restore one archive of [sccache](https://github.com/mozilla/sccache) entries before Cargo starts. sccache decides which compiler results it can reuse. An exact task hit skips both tools.
 
-The first successful run with no matching archive saves one if sccache produced entries. Later runs use a private copy and leave the archive unchanged. Editing Rust source alone does not change the archive key. The key includes the compiler, sccache version, host platform, Cargo arguments, build settings, root manifest, and lockfile.
+Each run uses a private copy of the compiler cache. If a successful run adds entries, Turborepo saves the full archive under the same key. Runs that only reuse entries skip the upload. Concurrent uploads replace the archive rather than merging their changes.
+
+Editing Rust source alone does not change the archive key. The key includes the compiler, sccache version, host platform, Cargo arguments, build settings, root manifest, and lockfile.
 
 CI workers can share the archive across different checkout paths. Turborepo tells sccache to ignore the checkout root when matching compiler entries. Crates that read `CARGO_MANIFEST_DIR` or `CARGO_MANIFEST_PATH` with `env!` or `option_env!` still rebuild when those paths change. This protection does not cover [procedural macros that read paths directly from the environment](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Rust.md).
 
