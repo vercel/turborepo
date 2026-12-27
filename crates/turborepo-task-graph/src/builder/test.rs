@@ -125,6 +125,11 @@ impl RepositoryContributor for AggregateContributor {
                 WorkingDirectoryPolicy::RepositoryRoot,
             )
         };
+        let test = |name| {
+            let mut task = command(name);
+            task.set_prerequisites(["compile".to_owned()]);
+            task
+        };
         Ok(DiscoveredPackages::new(
             vec![
                 DiscoveredPackage::aggregate(
@@ -135,6 +140,10 @@ impl RepositoryContributor for AggregateContributor {
                     NativeTask::aggregate("all", ["check", "lint"]),
                     command("check"),
                     command("lint"),
+                    NativeTask::aggregate("test", ["unit", "integration"]),
+                    test("unit"),
+                    test("integration"),
+                    command("compile"),
                 ]),
                 DiscoveredPackage::aggregate(
                     "other-workspace".to_owned(),

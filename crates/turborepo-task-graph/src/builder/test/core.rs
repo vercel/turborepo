@@ -213,6 +213,63 @@ fn aggregate_engine_for_task(
 }
 
 #[test]
+fn native_commands_share_an_executable_prerequisite() {
+    let repo = TempDir::new().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(repo.path().to_path_buf()).unwrap();
+    let engine = aggregate_engine_for_task(
+        &root,
+        json!({"tasks": {"unit": {"dependsOn": ["cargo-workspace#compile", "lint"]}}}),
+        None,
+        vec![],
+        "test",
+    )
+    .unwrap();
+    assert_eq!(
+        all_dependencies(&engine),
+        deps! {
+            "cargo-workspace#test" => ["cargo-workspace#unit", "cargo-workspace#integration"],
+            "cargo-workspace#unit" => ["cargo-workspace#compile", "cargo-workspace#lint"],
+            "cargo-workspace#integration" => ["cargo-workspace#compile"],
+            "cargo-workspace#compile" => ["___ROOT___"],
+            "cargo-workspace#lint" => ["___ROOT___"]
+        }
+    );
+    for id in [
+        "cargo-workspace#unit",
+        "cargo-workspace#integration",
+        "cargo-workspace#compile",
+    ] {
+        assert!(task_definition(&engine, id).command.is_none());
+    }
+    assert_eq!(
+        task_definition(&engine, "cargo-workspace#unit")
+            .task_dependencies
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn replacing_a_native_command_drops_only_its_inferred_prerequisites() {
+    let repo = TempDir::new().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(repo.path().to_path_buf()).unwrap();
+    let config = json!({
+        "tasks": {"cargo-workspace#unit": {
+            "command": ["echo", "replacement"],
+            "dependsOn": ["lint"]
+        }}
+    });
+    let engine = aggregate_engine_for_task(&root, config, None, vec![], "unit").unwrap();
+    assert_eq!(
+        all_dependencies(&engine),
+        deps! {
+            "cargo-workspace#unit" => ["cargo-workspace#lint"],
+            "cargo-workspace#lint" => ["___ROOT___"]
+        }
+    );
+}
+
+#[test]
 fn native_aggregate_composes_same_scope_dependencies() {
     let repo = TempDir::new().unwrap();
     let repo_root = AbsoluteSystemPathBuf::try_from(repo.path().to_path_buf()).unwrap();
