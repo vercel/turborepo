@@ -52,6 +52,15 @@ type CompiledGlob = Arc<Matcher>;
 /// target's path, while the hasher keys the changed bytes under the logical
 /// path it reached through the link. This index maps changed target paths back
 /// to those logical paths so affected matching checks both spellings.
+/// A logical path that reaches a changed target through a repository symlink.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymlinkAlias {
+    pub path: String,
+    /// True when the link may point at a directory whose descendant files
+    /// cannot be enumerated from the changed path.
+    pub descendants: bool,
+}
+
 pub struct SymlinkIndex {
     root: AbsoluteSystemPathBuf,
     by_target: HashMap<String, Vec<String>>,
@@ -59,14 +68,12 @@ pub struct SymlinkIndex {
     /// matched without scanning every symlink.
     targets: Vec<String>,
     /// Targets resolved lexically past a missing or non-directory component.
-    /// Changes to these targets or their ancestors cannot enumerate the
-    /// logical descendants behind the link, so callers must fall back
-    /// conservatively.
+    /// Aliases through these targets may cover logical descendants that cannot
+    /// be enumerated from a changed path.
     lexical_targets: HashSet<String>,
     /// Paths along a target's resolution that were intermediate symlinks, plus
-    /// their ancestor directories. Changing one of these entries changes which
-    /// target the link resolves to, so affectedness falls back conservatively.
-    conservative_paths: HashSet<String>,
+    /// their ancestor directories, mapped to logical links that traverse them.
+    conservative_links: HashMap<String, Vec<String>>,
     link_paths: HashSet<String>,
     tracked_links: OnceLock<HashSet<String>>,
     /// Set when a link cannot be represented or read. Callers must then
@@ -87,7 +94,7 @@ impl SymlinkIndex {
             by_target: HashMap::new(),
             targets: Vec::new(),
             lexical_targets: HashSet::new(),
-            conservative_paths: HashSet::new(),
+            conservative_links: HashMap::new(),
             link_paths: HashSet::new(),
             tracked_links: OnceLock::new(),
             ambiguous: false,
@@ -136,7 +143,11 @@ impl SymlinkIndex {
                     for intermediate in &target.intermediates {
                         let parts: Vec<&str> = intermediate.split('/').collect();
                         for split in 1..=parts.len() {
-                            index.conservative_paths.insert(parts[..split].join("/"));
+                            index
+                                .conservative_links
+                                .entry(parts[..split].join("/"))
+                                .or_default()
+                                .push(link_rel.clone());
                         }
                     }
                     index
@@ -153,6 +164,10 @@ impl SymlinkIndex {
             links.sort();
             links.dedup();
         }
+        for links in index.conservative_links.values_mut() {
+            links.sort();
+            links.dedup();
+        }
         index.targets = index.by_target.keys().cloned().collect();
         index.targets.sort();
         index
@@ -162,17 +177,29 @@ impl SymlinkIndex {
     /// repository-contained symlinks, plus a flag asking callers to select
     /// conservatively when resolution failed or expansion exceeded its state
     /// budget.
-    pub fn expand(&self, changed: &str) -> (Vec<String>, bool) {
-        if self.ambiguous || self.conservative_paths.contains(changed) {
+    pub fn expand(&self, changed: &str) -> (Vec<SymlinkAlias>, bool) {
+        if self.ambiguous {
             return (Vec::new(), true);
-        }
-        if self.by_target.is_empty() {
-            return (Vec::new(), false);
         }
         const MAX_STATES: usize = 256;
         let mut aliases = Vec::new();
-        let mut seen = HashSet::from([changed.to_owned()]);
+        let mut seen_aliases = HashSet::new();
+        let mut queued = HashSet::from([changed.to_owned()]);
         let mut queue = VecDeque::from([(changed.to_owned(), Vec::<String>::new())]);
+        if let Some(links) = self.conservative_links.get(changed) {
+            for link in links {
+                let alias = SymlinkAlias {
+                    path: link.clone(),
+                    descendants: true,
+                };
+                if seen_aliases.insert((alias.path.clone(), alias.descendants)) {
+                    aliases.push(alias);
+                }
+            }
+        }
+        if self.by_target.is_empty() {
+            return (aliases, false);
+        }
         let mut states = 0;
         while let Some((path, used)) = queue.pop_front() {
             states += 1;
@@ -188,25 +215,28 @@ impl SymlinkIndex {
                 let Some(links) = self.by_target.get(&key) else {
                     continue;
                 };
-                if self.lexical_targets.contains(&key) {
-                    return (Vec::new(), true);
-                }
                 let rest = &parts[split..];
-                if rest.is_empty() {
-                    // An exact target change can be the link's target replaced
-                    // by a regular file. Without knowing whether the link
-                    // pointed to a directory, its logical descendants cannot be
-                    // enumerated, so fall back conservatively.
-                    return (Vec::new(), true);
-                }
                 let mut next_used = used.clone();
-                next_used.push(key);
+                next_used.push(key.clone());
                 next_used.sort();
+                let lexical = self.lexical_targets.contains(&key);
                 for link in links {
-                    let alias = format!("{link}/{}", rest.join("/"));
-                    if seen.insert(alias.clone()) {
+                    let alias = if rest.is_empty() {
+                        SymlinkAlias {
+                            path: link.clone(),
+                            descendants: true,
+                        }
+                    } else {
+                        SymlinkAlias {
+                            path: format!("{link}/{}", rest.join("/")),
+                            descendants: lexical,
+                        }
+                    };
+                    if seen_aliases.insert((alias.path.clone(), alias.descendants)) {
                         aliases.push(alias.clone());
-                        queue.push_back((alias, next_used.clone()));
+                        if queued.insert(alias.path.clone()) {
+                            queue.push_back((alias.path, next_used.clone()));
+                        }
                     }
                 }
             }
@@ -218,15 +248,12 @@ impl SymlinkIndex {
                 .targets
                 .partition_point(|target| target.as_str() < descendant_prefix.as_str());
             for target in &self.targets[start..] {
-                let Some(suffix) = target.strip_prefix(&descendant_prefix) else {
+                if !target.starts_with(&descendant_prefix) {
                     break;
-                };
+                }
                 let Some(links) = self.by_target.get(target) else {
                     continue;
                 };
-                if self.lexical_targets.contains(target) {
-                    return (Vec::new(), true);
-                }
                 if used.iter().any(|encountered| encountered == target) {
                     continue;
                 }
@@ -234,10 +261,14 @@ impl SymlinkIndex {
                 next_used.push(target.clone());
                 next_used.sort();
                 for link in links {
-                    for alias in [link.clone(), format!("{link}/{suffix}")] {
-                        if seen.insert(alias.clone()) {
-                            aliases.push(alias.clone());
-                            queue.push_back((alias, next_used.clone()));
+                    let alias = SymlinkAlias {
+                        path: link.clone(),
+                        descendants: true,
+                    };
+                    if seen_aliases.insert((alias.path.clone(), true)) {
+                        aliases.push(alias.clone());
+                        if queued.insert(alias.path.clone()) {
+                            queue.push_back((alias.path, next_used.clone()));
                         }
                     }
                 }
@@ -348,6 +379,24 @@ impl CompiledEffectiveInputs {
             || (tracked_change && self.matches_tracked_output(file))
     }
 
+    /// Whether the task's declared inputs could match some path below `dir`.
+    /// Directory symlink targets whose descendants cannot be enumerated rely
+    /// on this conservative check.
+    pub fn matches_descendants_of(&self, dir: &str, package: &str, package_prefix: &str) -> bool {
+        self.declared
+            .startup
+            .may_match_descendants_of(dir, package, package_prefix)
+            || self
+                .declared
+                .jit
+                .may_match_descendants_of(dir, package, package_prefix)
+            || self
+                .declared
+                .authored_overrides
+                .as_ref()
+                .is_some_and(|overrides| overrides.may_match_descendants_of(dir))
+    }
+
     /// Whether `file` matches the task's declared inputs.
     pub fn matches_declared(&self, file: &str, package: &str, package_prefix: &str) -> bool {
         file_matches_compiled_inputs(file, package, package_prefix, &self.declared)
@@ -377,6 +426,9 @@ struct ModeGlobs {
     stat_inclusions: Vec<CompiledGlob>,
     walked: Vec<CompiledGlob>,
     walk_exclusions: Vec<CompiledGlob>,
+    /// Resolved inclusion patterns, kept for deciding whether a symlink
+    /// directory's unknown descendants could match this mode.
+    inclusion_patterns: Vec<String>,
     package_files: PackageFiles,
     /// True when any resolved inclusion can reach outside the package
     /// directory (e.g. from `$TURBO_ROOT$` expansion or `../` references).
@@ -397,6 +449,7 @@ enum PackageFiles {
 struct ExactGlobs {
     inclusions: Vec<CompiledGlob>,
     exclusions: Vec<CompiledGlob>,
+    inclusion_patterns: Vec<String>,
     reaches_outside_package: bool,
 }
 
@@ -525,6 +578,7 @@ impl ModeGlobs {
                         continue;
                     }
                     mode.reaches_outside_package |= inclusion.reaches_outside_package();
+                    mode.inclusion_patterns.push(inclusion.as_str().to_string());
                     if let Some(directory) = globwalk::directory_inclusion_tree(inclusion.as_str())
                     {
                         mode.walked
@@ -548,6 +602,7 @@ impl ModeGlobs {
                         continue;
                     }
                     mode.reaches_outside_package |= inclusion.reaches_outside_package();
+                    mode.inclusion_patterns.push(inclusion.as_str().to_string());
                     // The walker expands a literal inclusion that names a
                     // directory to everything inside it. Match both forms,
                     // since the path may be a directory in only one of the
@@ -599,6 +654,7 @@ impl ModeGlobs {
                         mode.walk_exclusions.push(cache.compile(raw, &pattern)?);
                     }
                 } else {
+                    mode.inclusion_patterns.push(resolved.to_string());
                     if let Some(tree) = globwalk::directory_inclusion_tree(&resolved) {
                         mode.walked.push(cache.compile(raw, &tree)?);
                     }
@@ -630,6 +686,41 @@ impl ModeGlobs {
         any_match(&self.stat_inclusions, file_path)
             || (any_match(&self.walked, file_path) && !any_match(&self.walk_exclusions, file_path))
     }
+
+    fn may_match_descendants_of(&self, dir: &str, package: &str, package_prefix: &str) -> bool {
+        let dir_covers_package = package.is_empty()
+            || dir == package
+            || dir.starts_with(package_prefix)
+            || package.starts_with(&format!("{dir}/"));
+        if self.package_files == PackageFiles::AllUnlessExcluded && dir_covers_package {
+            return true;
+        }
+        self.inclusion_patterns
+            .iter()
+            .any(|pattern| pattern_may_match_under(pattern, dir))
+    }
+}
+
+/// Whether a resolved inclusion glob could match some path below `dir`.
+fn pattern_may_match_under(pattern: &str, dir: &str) -> bool {
+    let dir_prefix = format!("{dir}/");
+    let literal = pattern
+        .char_indices()
+        .find_map(|(idx, ch)| matches!(ch, '*' | '?' | '[' | '{').then_some(idx))
+        .map_or(pattern, |idx| &pattern[..idx]);
+    if literal.len() == pattern.len() {
+        return pattern == dir
+            || pattern.starts_with(&dir_prefix)
+            || dir.starts_with(&format!("{pattern}/"));
+    }
+    let literal_dir = literal.trim_end_matches('/');
+    if literal_dir.is_empty() {
+        return true;
+    }
+    literal.starts_with(&dir_prefix)
+        || literal_dir == dir
+        || dir.starts_with(&format!("{literal_dir}/"))
+        || literal_dir.starts_with(&dir_prefix)
 }
 
 fn add_walk_exclusions(
@@ -663,6 +754,9 @@ impl ExactGlobs {
             }
             let glob = cache.compile(inclusion.raw(), inclusion.as_str())?;
             exact.reaches_outside_package |= inclusion.reaches_outside_package();
+            exact
+                .inclusion_patterns
+                .push(inclusion.as_str().to_string());
             exact.inclusions.push(glob);
             if inclusion.is_literal()
                 && let Some(tree) = globwalk::exact_input_tree(inclusion.as_str())
@@ -691,6 +785,12 @@ impl ExactGlobs {
         (location == Location::InPackage || self.reaches_outside_package)
             && !any_match(&self.exclusions, file_path)
             && any_match(&self.inclusions, file_path)
+    }
+
+    fn may_match_descendants_of(&self, dir: &str) -> bool {
+        self.inclusion_patterns
+            .iter()
+            .any(|pattern| pattern_may_match_under(pattern, dir))
     }
 }
 

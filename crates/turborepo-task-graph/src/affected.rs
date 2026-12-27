@@ -144,12 +144,18 @@ pub fn match_tasks_against_changed_files(
         for (file_unix, tracked_change, aliases) in &expanded_changed {
             let matches = compiled.matches(file_unix, &pkg_str, &pkg_prefix_slash, *tracked_change)
                 || aliases.iter().any(|alias| {
-                    compiled.matches_declared(alias, &pkg_str, &pkg_prefix_slash)
+                    compiled.matches_declared(&alias.path, &pkg_str, &pkg_prefix_slash)
                         || (*tracked_change
-                            && compiled.matches_tracked_output(alias)
+                            && compiled.matches_tracked_output(&alias.path)
                             && symlinks
                                 .as_ref()
-                                .is_some_and(|index| index.alias_is_tracked(alias)))
+                                .is_some_and(|index| index.alias_is_tracked(&alias.path)))
+                        || (alias.descendants
+                            && compiled.matches_descendants_of(
+                                &alias.path,
+                                &pkg_str,
+                                &pkg_prefix_slash,
+                            ))
                 });
             if matches {
                 matched.insert(task_id.clone(), (*file_unix).to_owned());
@@ -374,10 +380,16 @@ mod tests {
         );
 
         let result =
-            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["other/single.txt"]));
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["other/single.txt"]))
+                .unwrap();
+        assert!(result.contains_key(&single), "file link target: {result:?}");
         assert!(
-            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
-            "an exact symlink target change must select tasks conservatively: {result:?}"
+            result.contains_key(&default),
+            "default file link: {result:?}"
+        );
+        assert!(
+            !result.contains_key(&linked),
+            "unrelated directory link target: {result:?}"
         );
 
         std::fs::remove_file(root.join_components(&["shared", "input.txt"]).as_std_path()).unwrap();
@@ -395,10 +407,19 @@ mod tests {
 
         std::fs::remove_file(root.join_components(&["other", "single.txt"]).as_std_path()).unwrap();
         let result =
-            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["other/single.txt"]));
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["other/single.txt"]))
+                .unwrap();
         assert!(
-            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
-            "a deleted symlink target must select tasks conservatively: {result:?}"
+            result.contains_key(&single),
+            "deleted file link target: {result:?}"
+        );
+        assert!(
+            result.contains_key(&default),
+            "deleted default file link target: {result:?}"
+        );
+        assert!(
+            !result.contains_key(&linked),
+            "unrelated directory link target after deletion: {result:?}"
         );
     }
 
@@ -615,10 +636,11 @@ mod tests {
         let task = TaskId::new("lib-a", "build");
         let engine = make_engine(&[(task.clone(), def_with_inputs(&["linked"], false))]);
         let result =
-            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/input.txt"]));
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/input.txt"]))
+                .unwrap();
         assert!(
-            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
-            "a broken target below a regular file must select tasks conservatively: {result:?}"
+            result.contains_key(&task),
+            "a broken target below a regular file must still match its consumer: {result:?}"
         );
     }
 
@@ -658,17 +680,18 @@ mod tests {
         let engine = make_engine(&[(task.clone(), def_with_inputs(&["linked"], false))]);
         for changed_path in ["shared", "shared/mid"] {
             let result =
-                match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&[changed_path]));
+                match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&[changed_path]))
+                    .unwrap();
             assert!(
-                matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
-                "changing {changed_path:?} must select tasks conservatively: {result:?}"
+                result.contains_key(&task),
+                "changing {changed_path:?} must still select the consumer: {result:?}"
             );
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn deleted_directory_symlink_parent_requires_conservative_fallback() {
+    async fn deleted_directory_symlink_parent_still_matches_consumer() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         std::fs::create_dir_all(root.join_components(&["packages", "lib-a"]).as_std_path())
@@ -697,20 +720,21 @@ mod tests {
 
         let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
         let task = TaskId::new("lib-a", "build");
-        let engine = make_engine(&[(task, def_with_inputs(&["linked/file.txt"], false))]);
+        let engine = make_engine(&[(task.clone(), def_with_inputs(&["linked/file.txt"], false))]);
         for changed_path in ["shared", "shared/mid"] {
             let result =
-                match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&[changed_path]));
+                match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&[changed_path]))
+                    .unwrap();
             assert!(
-                matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
-                "changing {changed_path:?} must select tasks conservatively: {result:?}"
+                result.contains_key(&task),
+                "changing {changed_path:?} must still select the consumer: {result:?}"
             );
         }
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn retargeted_intermediary_symlink_requests_conservative_fallback() {
+    async fn retargeted_intermediary_symlink_still_matches_consumer() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         std::fs::create_dir_all(root.join_components(&["packages", "app"]).as_std_path()).unwrap();
@@ -738,18 +762,19 @@ mod tests {
 
         let pkg_graph = make_pkg_graph(root, &["app"]).await;
         let task = TaskId::new("app", "build");
-        let engine = make_engine(&[(task, def_with_inputs(&["linked"], false))]);
+        let engine = make_engine(&[(task.clone(), def_with_inputs(&["linked"], false))]);
         let result =
-            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]));
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]))
+                .unwrap();
         assert!(
-            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
-            "retargeting an intermediary must select tasks conservatively: {result:?}"
+            result.contains_key(&task),
+            "retargeting an intermediary must still select the consumer: {result:?}"
         );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn deleted_intermediary_symlink_requests_conservative_fallback_with_glob_input() {
+    async fn deleted_intermediary_symlink_matches_directory_link_glob_input() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         std::fs::create_dir_all(root.join_components(&["packages", "app"]).as_std_path()).unwrap();
@@ -773,18 +798,19 @@ mod tests {
 
         let pkg_graph = make_pkg_graph(root, &["app"]).await;
         let task = TaskId::new("app", "build");
-        let engine = make_engine(&[(task, def_with_inputs(&["vendor/**/*.ts"], false))]);
+        let engine = make_engine(&[(task.clone(), def_with_inputs(&["vendor/**/*.ts"], false))]);
         let result =
-            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]));
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]))
+                .unwrap();
         assert!(
-            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
-            "deleting an intermediary below a directory link must be conservative: {result:?}"
+            result.contains_key(&task),
+            "deleting an intermediary below a directory link must select its consumer: {result:?}"
         );
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn replaced_intermediary_directory_with_file_requires_conservative_fallback() {
+    async fn replaced_intermediary_directory_with_file_matches_consumer() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
         std::fs::create_dir_all(root.join_components(&["packages", "app"]).as_std_path()).unwrap();
@@ -809,12 +835,13 @@ mod tests {
 
         let pkg_graph = make_pkg_graph(root, &["app"]).await;
         let task = TaskId::new("app", "build");
-        let engine = make_engine(&[(task, def_with_inputs(&["vendor/**/*.ts"], false))]);
+        let engine = make_engine(&[(task.clone(), def_with_inputs(&["vendor/**/*.ts"], false))]);
         let result =
-            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]));
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/mid"]))
+                .unwrap();
         assert!(
-            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
-            "replacing an intermediary directory symlink must be conservative: {result:?}"
+            result.contains_key(&task),
+            "replacing an intermediary directory symlink must select its consumer: {result:?}"
         );
     }
 
