@@ -10,13 +10,12 @@ use turborepo_setup::git::Git;
 use turborepo_turbo_json::FutureFlags;
 
 use super::{Error, SetupRoot, infer};
-use crate::cli::Args;
 
 /// Policy eligibility only, not discovered declarations or shipping support.
 /// Node declarations are considered when setup is enabled. Non-JS markers and
 /// declarations are ignored unless their matching workspace flag is enabled.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::commands::setup) struct SourceEligibility {
+pub struct SourceEligibility {
     node: bool,
     cargo: bool,
     python: bool,
@@ -35,16 +34,16 @@ impl SourceEligibility {
         }
     }
 
-    pub(crate) fn node(self) -> bool {
+    pub fn node(self) -> bool {
         self.node
     }
-    pub(crate) fn cargo(self) -> bool {
+    pub fn cargo(self) -> bool {
         self.cargo
     }
-    pub(crate) fn python(self) -> bool {
+    pub fn python(self) -> bool {
         self.python
     }
-    pub(crate) fn go(self) -> bool {
+    pub fn go(self) -> bool {
         self.go
     }
 }
@@ -108,13 +107,13 @@ fn config_scope(
 /// transaction.
 /// turbo.lock as Git sees it, when it differs from the last commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::commands::setup) enum UncommittedLock {
+pub enum UncommittedLock {
     /// No commit has it yet.
     New,
     Modified,
 }
 
-pub(in crate::commands::setup) struct Discovery {
+pub struct Discovery {
     cwd: AbsoluteSystemPathBuf,
     explicit_cwd: bool,
     config: Option<AbsoluteSystemPathBuf>,
@@ -134,25 +133,28 @@ impl fmt::Debug for Discovery {
 }
 
 impl Discovery {
-    pub(crate) fn capture(args: &Args, git: Arc<dyn Git>) -> Result<Self, Error> {
-        Self::capture_at(args, &AbsoluteSystemPathBuf::cwd()?, git)
+    pub fn capture(
+        cwd: Option<&str>,
+        root_turbo_json: Option<&str>,
+        git: Arc<dyn Git>,
+    ) -> Result<Self, Error> {
+        Self::capture_at(cwd, root_turbo_json, &AbsoluteSystemPathBuf::cwd()?, git)
     }
 
-    fn capture_at(
-        args: &Args,
+    pub fn capture_at(
+        selected_cwd: Option<&str>,
+        root_turbo_json: Option<&str>,
         invocation: &AbsoluteSystemPath,
         git: Arc<dyn Git>,
     ) -> Result<Self, Error> {
-        let cwd = args.cwd.as_deref().map_or_else(
+        let explicit_cwd = selected_cwd.is_some();
+        let cwd = selected_cwd.map_or_else(
             || invocation.to_owned(),
             |cwd| AbsoluteSystemPathBuf::from_unknown(invocation, cwd),
         );
         // Global --root-turbo-json remains relative to the invocation, NOT --cwd.
-        let config = args
-            .root_turbo_json
-            .as_deref()
-            .map(|path| AbsoluteSystemPathBuf::from_unknown(invocation, path));
-        let explicit_cwd = args.cwd.is_some();
+        let config =
+            root_turbo_json.map(|path| AbsoluteSystemPathBuf::from_unknown(invocation, path));
         let root = infer(&cwd, explicit_cwd, config.as_deref())?;
         let scope = config_scope(&root, config.as_deref())?;
         let eligibility = SourceEligibility::from_flags(root.flags);
@@ -173,25 +175,25 @@ impl Discovery {
         })
     }
 
-    pub(crate) fn root_path(&self) -> &AbsoluteSystemPath {
+    pub fn root_path(&self) -> &AbsoluteSystemPath {
         &self.root.path
     }
-    pub(crate) fn flags(&self) -> FutureFlags {
+    pub fn flags(&self) -> FutureFlags {
         self.root.flags
     }
     /// The validated root `setup` policy; `revalidate` rejects later edits.
-    pub(crate) fn policy(&self) -> &turborepo_turbo_json::SetupPolicy {
+    pub fn policy(&self) -> &turborepo_turbo_json::SetupPolicy {
         &self.root.policy
     }
 
-    pub(crate) fn source_eligibility(&self) -> SourceEligibility {
+    pub fn source_eligibility(&self) -> SourceEligibility {
         self.eligibility
     }
 
     /// What Git reports for root turbo.lock, when it is not committed as is.
     /// Only feeds a reminder, so a missing Git or a non-repository answers
     /// `None`.
-    pub(crate) fn uncommitted_lock(&self) -> Option<UncommittedLock> {
+    pub fn uncommitted_lock(&self) -> Option<UncommittedLock> {
         let reply = self
             .git
             .status(self.root_path().as_std_path(), "turbo.lock")
@@ -206,7 +208,7 @@ impl Discovery {
     }
 
     /// Reject unsupported custom configuration BEFORE Snapshot/storage/network.
-    pub(crate) fn snapshot_root(&self) -> Result<&AbsoluteSystemPath, Error> {
+    pub fn snapshot_root(&self) -> Result<&AbsoluteSystemPath, Error> {
         match self.scope {
             ConfigScope::RootFiles(_) => Ok(self.root_path()),
             ConfigScope::UnsupportedCustom => Err(Error::UnsupportedConfig),
@@ -218,7 +220,7 @@ impl Discovery {
     /// preserve the original root diagnostic rather than flattening it to a
     /// generic conflict. Never recaptures or updates this expected state on
     /// drift.
-    pub(crate) fn revalidate(&self) -> Result<bool, Error> {
+    pub fn revalidate(&self) -> Result<bool, Error> {
         self.snapshot_root()?;
         let current = infer(&self.cwd, self.explicit_cwd, self.config.as_deref())?;
         let same_inputs = match &self.inputs {
@@ -234,7 +236,5 @@ impl Discovery {
     }
 }
 
-#[cfg(all(test, unix))]
-mod owned_fixtures;
 #[cfg(test)]
 mod tests;

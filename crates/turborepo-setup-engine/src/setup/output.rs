@@ -20,7 +20,7 @@ use super::provision::LockAction;
 
 /// How a dependency installer's output is shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
+pub enum Mode {
     /// stderr is a terminal outside CI: a spinner, with child output buffered
     /// and replayed only on failure.
     Interactive,
@@ -28,7 +28,7 @@ pub(super) enum Mode {
 }
 
 impl Mode {
-    pub(super) fn detect(ci: bool, stderr_is_terminal: bool, verbose: bool) -> Self {
+    pub fn detect(ci: bool, stderr_is_terminal: bool, verbose: bool) -> Self {
         if !ci && stderr_is_terminal && !verbose {
             Self::Interactive
         } else {
@@ -36,13 +36,13 @@ impl Mode {
         }
     }
 
-    pub(super) fn current(ci: bool, verbose: bool) -> Self {
+    pub fn current(ci: bool, verbose: bool) -> Self {
         Self::detect(ci, turborepo_stdio::stderr().is_terminal(), verbose)
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Style {
+pub struct Style {
     pub mode: Mode,
     pub color: ColorConfig,
 }
@@ -55,7 +55,7 @@ impl Style {
 
 /// What tool provisioning did, in `desired` order.
 #[derive(Debug, Default)]
-pub(super) struct ToolReport {
+pub struct ToolReport {
     pub rows: Vec<ToolRow>,
     /// The version of each tool this clone used before this run, by id: from
     /// setup's record, else the turbo.lock this run replaced. Empty when
@@ -69,7 +69,7 @@ pub(super) struct ToolReport {
 }
 
 #[derive(Debug)]
-pub(super) struct ResolvedTool {
+pub struct ResolvedTool {
     pub id: String,
     pub version: String,
     pub source: String,
@@ -78,7 +78,7 @@ pub(super) struct ResolvedTool {
 }
 
 #[derive(Debug)]
-pub(super) struct LeftOut {
+pub struct LeftOut {
     pub platform: String,
     pub reason: String,
 }
@@ -88,7 +88,7 @@ impl ResolvedTool {
         format!("{} {} ({})", self.id, self.version, self.source)
     }
 
-    pub(super) fn left_out_note(&self) -> Option<String> {
+    pub fn left_out_note(&self) -> Option<String> {
         if self.left_out.is_empty() {
             return None;
         }
@@ -107,7 +107,7 @@ impl ResolvedTool {
 }
 
 impl ToolReport {
-    pub(crate) fn installed(&self) -> usize {
+    pub fn installed(&self) -> usize {
         self.rows
             .iter()
             .filter(|row| row.outcome == ToolOutcome::Installed)
@@ -115,7 +115,7 @@ impl ToolReport {
     }
 
     /// Bundled tools came with their owner, so they count as neither.
-    pub(crate) fn reused(&self) -> usize {
+    pub fn reused(&self) -> usize {
         self.rows
             .iter()
             .filter(|row| {
@@ -133,14 +133,14 @@ impl ToolReport {
 }
 
 #[derive(Debug)]
-pub(super) struct ToolRow {
+pub struct ToolRow {
     pub id: String,
     pub version: String,
     pub outcome: ToolOutcome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ToolOutcome {
+pub enum ToolOutcome {
     Installed,
     Reused,
     /// Validated host-provided runtime (`TURBO_SETUP_HOST_TOOLS`).
@@ -201,7 +201,7 @@ impl Change {
 /// new or modified. Printed after the final line, so it is the last thing
 /// people read.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum LockReminder {
+pub enum LockReminder {
     /// No committed turbo.lock exists yet.
     Created,
     /// The committed turbo.lock has changes.
@@ -209,7 +209,7 @@ pub(super) enum LockReminder {
 }
 
 #[derive(Debug)]
-pub(super) enum Note {
+pub enum Note {
     Offline,
     TrustedRepeat,
     NoLock,
@@ -217,14 +217,14 @@ pub(super) enum Note {
 
 /// What dependency setup did, one entry per eligible toolchain in step order.
 #[derive(Debug)]
-pub(super) struct DependencyReport {
+pub struct DependencyReport {
     pub steps: Vec<StepOutcome>,
     pub offline: bool,
     pub ran_concurrently: bool,
 }
 
 impl DependencyReport {
-    pub(crate) fn exit_code(&self) -> i32 {
+    pub fn exit_code(&self) -> i32 {
         self.failures().next().map_or(0, |(_, code)| code)
     }
 
@@ -237,13 +237,13 @@ impl DependencyReport {
 }
 
 #[derive(Debug)]
-pub(super) struct StepOutcome {
+pub struct StepOutcome {
     pub toolchain: ToolchainId,
     pub result: StepResult,
 }
 
 #[derive(Debug)]
-pub(super) enum StepResult {
+pub enum StepResult {
     Skipped {
         reason: String,
     },
@@ -259,7 +259,7 @@ pub(super) enum StepResult {
 }
 
 #[derive(Debug)]
-pub(super) enum Completed {
+pub enum Completed {
     /// `--plan`, `--check` and "nothing to prepare" printed their own output.
     Reported(i32),
     Provisioned {
@@ -269,7 +269,7 @@ pub(super) enum Completed {
 }
 
 impl Completed {
-    pub(crate) fn exit_code(&self) -> i32 {
+    pub fn exit_code(&self) -> i32 {
         match self {
             Self::Reported(code) => *code,
             Self::Provisioned { deps, .. } => deps.exit_code(),
@@ -356,7 +356,7 @@ const RESOLVED: &str = "Resolved";
 /// One `✓ Label  tools` line for what the catalog resolved and one per
 /// outcome, then notes, then a blank line. `width` is the terminal's, when
 /// stdout is one.
-pub(super) fn render_tools(report: &ToolReport, style: Style, width: Option<usize>) -> String {
+pub fn render_tools(report: &ToolReport, style: Style, width: Option<usize>) -> String {
     let lines = tool_lines(report);
     let resolved: Vec<_> = report.resolved.iter().map(ResolvedTool::item).collect();
     let labels = lines.keys().map(|change| change.label());
@@ -393,7 +393,7 @@ pub(super) fn render_tools(report: &ToolReport, style: Style, width: Option<usiz
 
 /// The one line that asks for action: a yellow `!` and unstyled text. The tool
 /// section already lists what changed.
-pub(super) fn render_lock_reminder(lock: &LockReminder, style: Style) -> String {
+pub fn render_lock_reminder(lock: &LockReminder, style: Style) -> String {
     let what = match lock {
         LockReminder::Created => "Created turbo.lock.",
         LockReminder::Updated => "Updated turbo.lock.",
@@ -420,7 +420,7 @@ fn seconds(elapsed: Duration) -> String {
 }
 
 /// One finished install step. Skips render through `render_skips`.
-pub(super) fn render_step(outcome: &StepOutcome, style: Style) -> String {
+pub fn render_step(outcome: &StepOutcome, style: Style) -> String {
     let (mark, command, elapsed) = match &outcome.result {
         StepResult::Skipped { .. } => return String::new(),
         StepResult::Installed { command, elapsed } => {
@@ -438,7 +438,7 @@ pub(super) fn render_step(outcome: &StepOutcome, style: Style) -> String {
 
 /// `– Skipped …` with the reason as grey detail: one line when every step
 /// skipped, else one per skipped toolchain.
-pub(super) fn render_skips(report: &DependencyReport, style: Style) -> String {
+pub fn render_skips(report: &DependencyReport, style: Style) -> String {
     let dash = style.paint(&GREY, "–");
     let skips = report.steps.iter().filter_map(|step| match &step.result {
         StepResult::Skipped { reason } => Some((&step.toolchain, reason.as_str())),
@@ -466,7 +466,7 @@ pub(super) fn render_skips(report: &DependencyReport, style: Style) -> String {
         .collect()
 }
 
-pub(super) fn render_final(deps: &DependencyReport, elapsed: Duration, style: Style) -> String {
+pub fn render_final(deps: &DependencyReport, elapsed: Duration, style: Style) -> String {
     let failures: Vec<_> = deps.failures().collect();
     let cross = style.paint(&BOLD_RED, "✗");
     let line = match failures.as_slice() {
@@ -543,7 +543,7 @@ impl Write for Shared {
     }
 }
 
-pub(super) struct Console {
+pub struct Console {
     style: Style,
     spinner: bool,
     /// stdout's terminal width, for wrapping the tool section.
@@ -566,7 +566,7 @@ impl RunningInstalls {
 }
 
 impl Console {
-    pub(crate) fn new(style: Style) -> Self {
+    pub fn new(style: Style) -> Self {
         Self {
             style,
             spinner: style.mode == Mode::Interactive,
@@ -580,8 +580,8 @@ impl Console {
     }
 
     /// Both streams into buffers the test reads back; never a spinner.
-    #[cfg(test)]
-    pub(crate) fn capture(mode: Mode) -> (Self, Captured) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn capture(mode: Mode) -> (Self, Captured) {
         let captured = Captured {
             out: Arc::default(),
             err: Arc::default(),
@@ -638,17 +638,17 @@ impl Console {
         self.installs().spinner.suspend(write)
     }
 
-    pub(crate) fn tools(&self, report: &ToolReport) -> io::Result<()> {
+    pub fn tools(&self, report: &ToolReport) -> io::Result<()> {
         self.out(&render_tools(report, self.style, self.width))
     }
 
-    pub(crate) fn skips(&self, report: &DependencyReport) -> io::Result<()> {
+    pub fn skips(&self, report: &DependencyReport) -> io::Result<()> {
         self.out(&render_skips(report, self.style))
     }
 
     /// Prints the final line of a provisioning run, set apart by blank lines,
     /// and returns its exit code.
-    pub(crate) fn final_line(&self, completed: &Completed, elapsed: Duration) -> io::Result<i32> {
+    pub fn final_line(&self, completed: &Completed, elapsed: Duration) -> io::Result<i32> {
         if let Completed::Provisioned { deps, lock } = completed {
             self.out(&format!("\n{}", render_final(deps, elapsed, self.style)))?;
             if let Some(lock) = lock {
@@ -660,7 +660,7 @@ impl Console {
 
     /// For error paths that skip the final line: turbo.lock still needs a
     /// commit.
-    pub(crate) fn lock_reminder(&self, lock: Option<&LockReminder>) -> io::Result<()> {
+    pub fn lock_reminder(&self, lock: Option<&LockReminder>) -> io::Result<()> {
         lock.map_or(Ok(()), |lock| {
             self.out(&render_lock_reminder(lock, self.style))
         })
@@ -668,7 +668,7 @@ impl Console {
 
     /// A spinner on stderr until the returned guard drops; none outside
     /// Interactive.
-    pub(crate) fn spinner(&self, message: &str) -> Spinner {
+    pub fn spinner(&self, message: &str) -> Spinner {
         Spinner(self.spinner.then(|| {
             let spinner = turborepo_style::start_spinner(&self.style.color, message);
             let (messages, suspends) = (spinner.clone(), spinner.clone());
@@ -682,7 +682,7 @@ impl Console {
 
     /// Starts one dependency install. The child keeps setup's stdio unless
     /// the runner takes `InstallStep::stdio`.
-    pub(crate) fn step(
+    pub fn step(
         &self,
         toolchain: ToolchainId,
         program: &'static str,
@@ -703,7 +703,7 @@ impl Console {
 
 /// Clears its spinner when dropped or cleared.
 #[derive(Default)]
-pub(super) struct Spinner(Option<ActiveSpinner>);
+pub struct Spinner(Option<ActiveSpinner>);
 
 struct ActiveSpinner {
     clear: Box<dyn FnOnce() + Send>,
@@ -714,7 +714,7 @@ struct ActiveSpinner {
 type Suspend = Box<dyn Fn(&mut dyn FnMut()) + Send>;
 
 impl Spinner {
-    pub(super) fn set_message(&self, message: &str) {
+    pub fn set_message(&self, message: &str) {
         if let Some(active) = &self.0 {
             (active.set_message)(message);
         }
@@ -740,10 +740,7 @@ impl Spinner {
 }
 
 /// The spinner message while turbo.lock is resolved and written.
-pub(super) fn lock_message<'a>(
-    action: LockAction,
-    tools: impl IntoIterator<Item = &'a str>,
-) -> String {
+pub fn lock_message<'a>(action: LockAction, tools: impl IntoIterator<Item = &'a str>) -> String {
     let verb = match action {
         LockAction::Create => "Creating",
         LockAction::Update => "Updating",
@@ -763,28 +760,30 @@ impl Drop for Spinner {
     }
 }
 
-#[cfg(test)]
-pub(super) struct Captured {
+#[cfg(any(test, feature = "test-support"))]
+pub struct Captured {
     out: Arc<Mutex<Vec<u8>>>,
     err: Arc<Mutex<Vec<u8>>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
 impl Captured {
-    pub(crate) fn out(&self) -> String {
+    pub fn out(&self) -> String {
         String::from_utf8_lossy(&self.out.lock().unwrap()).into_owned()
     }
 
     #[cfg(unix)]
-    pub(crate) fn err(&self) -> String {
+    pub fn err(&self) -> String {
         String::from_utf8_lossy(&self.err.lock().unwrap()).into_owned()
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 struct Buffer(Arc<Mutex<Vec<u8>>>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
 impl Write for Buffer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.0.lock().unwrap().write(buf)
@@ -797,13 +796,13 @@ impl Write for Buffer {
 
 /// The child's stdout and stderr, both the write end of one pipe so the
 /// child's own interleaving survives.
-pub(super) struct ChildStdio {
+pub struct ChildStdio {
     stdout: Stdio,
     stderr: Stdio,
 }
 
 impl ChildStdio {
-    pub(crate) fn apply(self, command: &mut Command) -> &mut Command {
+    pub fn apply(self, command: &mut Command) -> &mut Command {
         command.stdout(self.stdout).stderr(self.stderr)
     }
 }
@@ -845,7 +844,7 @@ struct Pump {
 /// One running dependency installer, consumed by `finish`. Dropped without
 /// `finish` (an error path), it replays buffered output so the error that
 /// follows keeps its context.
-pub(super) struct InstallStep<'a> {
+pub struct InstallStep<'a> {
     console: &'a Console,
     toolchain: ToolchainId,
     program: &'static str,
@@ -872,13 +871,13 @@ impl InstallStep<'_> {
     }
 
     /// A spinner for a runner that captures its child's output itself.
-    pub(crate) fn spin(&mut self) {
+    pub fn spin(&mut self) {
         self.start();
     }
 
     /// Output a runner captured itself, shown as piped output is: streamed
     /// in Plain, replayed only on failure in Interactive.
-    pub(crate) fn output(&mut self, bytes: &[u8]) {
+    pub fn output(&mut self, bytes: &[u8]) {
         let mut sink = self.sink();
         sink.write(bytes);
         self.captured = Some(sink);
@@ -887,7 +886,7 @@ impl InstallStep<'_> {
     /// Pipes the child's output into this step. Call once, right before
     /// spawning; the write ends then live only in the `Command`, so EOF
     /// arrives once the child and the `Command` are gone.
-    pub(crate) fn stdio(&mut self) -> io::Result<ChildStdio> {
+    pub fn stdio(&mut self) -> io::Result<ChildStdio> {
         let (mut reader, writer) = io::pipe()?;
         let stdio = ChildStdio {
             stdout: writer.try_clone()?.into(),
@@ -922,7 +921,7 @@ impl InstallStep<'_> {
 
     /// `exit` is `None` on success, else the installer's exit code. Writes
     /// the step line and, on failure, replays buffered output first.
-    pub(crate) fn finish(mut self, exit: Option<i32>) -> io::Result<StepOutcome> {
+    pub fn finish(mut self, exit: Option<i32>) -> io::Result<StepOutcome> {
         let elapsed = self.started.elapsed();
         let sink = self.stop();
         let command = std::mem::take(&mut self.command);

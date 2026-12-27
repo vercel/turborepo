@@ -182,8 +182,8 @@ pub(super) fn failure(error: &Error) -> SetupFailure {
         Error::AdditionalToolDrift(_) | Error::CatalogOffline(_) => SetupFailure::LockStale,
         Error::Catalog(error) => {
             use turborepo_setup_catalog::Error as Catalog;
-            match error {
-                Catalog::Download { .. } | Catalog::Transport(_) => SetupFailure::Download,
+            match error.downcast_ref::<Catalog>() {
+                Some(Catalog::Download { .. } | Catalog::Transport(_)) => SetupFailure::Download,
                 _ => SetupFailure::Resolution,
             }
         }

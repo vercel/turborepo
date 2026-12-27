@@ -186,6 +186,7 @@ pub(super) fn run(
         request,
         host_config,
         transports,
+        &super::catalog::Resolver,
         preflight,
         &|_| {},
         setup,

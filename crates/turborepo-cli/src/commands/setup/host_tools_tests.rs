@@ -99,7 +99,7 @@ echo "host-node-ran:$*"
     );
 
     // --plan reports host node without touching the store or downloading.
-    let discovery = root::Discovery::capture(
+    let discovery = discovery(
         &f.args(&["--plan", "--frozen", "--tools-only"]),
         f.git.clone(),
     )
@@ -120,6 +120,7 @@ echo "host-node-ran:$*"
         &host_config,
         &dependencies::Dependencies::tools_only(),
         Some(f.transports(server.origin())),
+        &catalog::Resolver,
         || Ok(f.owned.policy_at(&root.join("apps/web/src"))?),
         &|_| {},
         &session,
@@ -803,7 +804,7 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
     assert!(!overrides.contains_key("RUSTUP_HOME"));
 
     // Verify `--plan` reports host rust and skipped rustup.
-    let discovery = root::Discovery::capture(
+    let discovery = discovery(
         &f.args(&["--plan", "--frozen", "--tools-only"]),
         f.git.clone(),
     )
@@ -831,6 +832,7 @@ printf '%s|%s|%s\n' "$*" "${{RUSTUP_TOOLCHAIN:-unset}}" "${{RUSTUP_HOME:-unset}}
         &host_config,
         &dependencies::Dependencies::tools_only(),
         Some(f.transports(server.origin())),
+        &catalog::Resolver,
         || Ok(f.owned.policy_at(&f.owned.root().join("apps/web/src"))?),
         &|_| {},
         &session,

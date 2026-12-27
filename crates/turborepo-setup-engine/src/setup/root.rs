@@ -12,7 +12,7 @@ use turborepo_repository::{
 use turborepo_turbo_json::{FutureFlags, RawPackageTurboJson, RootConfig, SetupPolicy};
 
 mod discovery;
-pub(super) use discovery::{Discovery, UncommittedLock};
+pub use discovery::{Discovery, UncommittedLock};
 
 #[derive(Debug, Error, Diagnostic)]
 pub enum Error {

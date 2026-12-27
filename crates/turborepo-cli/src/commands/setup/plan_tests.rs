@@ -8,7 +8,7 @@ impl Fixture {
     }
 
     fn raw_plan(&self, force: bool) -> Result<String, Error> {
-        let discovery = root::Discovery::capture(&self.args(PLAN), self.git.clone())?;
+        let discovery = discovery(&self.args(PLAN), self.git.clone())?;
         let sources = self.sources()?;
         plan::inspect(&discovery, sources, force, self.owned.home(), || {
             Ok(self
@@ -337,9 +337,9 @@ impl Fixture {
     ) -> Result<String, Error> {
         let mut report = None;
         crate::cli::dispatch_setup(&self.args(flags), |args, setup_args| {
-            let request = SetupRequest::new(setup_args, turborepo_ci::is_ci())?;
+            let request = setup_request(setup_args, turborepo_ci::is_ci())?;
             validate_request(&request)?;
-            let discovery = root::Discovery::capture(args, self.git.clone())?;
+            let discovery = discovery(args, self.git.clone())?;
             let sources =
                 turborepo_setup::lock::Snapshot::capture_with(self.owned.root(), ecosystems)?;
             let transports = Some(loopback(self, upstream));
@@ -350,6 +350,7 @@ impl Fixture {
                 &request,
                 &dependencies::Dependencies::tools_only(),
                 transports,
+                &catalog::Resolver,
                 || {
                     Ok(self
                         .owned
@@ -533,7 +534,7 @@ fn plan_rejects_drift_of_original_discovery_sources_and_policy_before_reporting(
     for case in 0..7 {
         let f = Fixture::new();
         let u = Upstream::new(&f, false, None);
-        let discovery = root::Discovery::capture(&f.args(PLAN), f.git.clone()).unwrap();
+        let discovery = discovery(&f.args(PLAN), f.git.clone()).unwrap();
         let sources = f.sources().unwrap();
         let calls = std::cell::Cell::new(0);
         let edited = std::cell::RefCell::new(None);

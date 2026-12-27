@@ -226,8 +226,8 @@ impl Fixture {
         let Some(crate::cli::Command::Setup { setup_args }) = &args.command else {
             unreachable!("setup words");
         };
-        let request = SetupRequest::new(setup_args, false).unwrap();
-        let discovery = root::Discovery::capture(&args, self.git.clone()).unwrap();
+        let request = setup_request(setup_args, false).unwrap();
+        let discovery = discovery(&args, self.git.clone()).unwrap();
         let javascript = [turborepo_repository::toolchain::ToolchainId::JAVASCRIPT];
         let plan = effective::Plan::new(discovery.policy(), javascript, request.tools_only);
         let snapshot = self.sources().unwrap();

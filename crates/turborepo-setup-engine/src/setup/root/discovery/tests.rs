@@ -1,11 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
-use std::{ffi::OsString, fs, sync::Arc};
+use std::{fs, sync::Arc};
 
 use turborepo_setup::git::FakeGit;
 
 use super::*;
-use crate::{cli::Command, commands::setup};
 
 const ENABLED: &str = r#"{"futureFlags":{"experimentalSetup":true}}"#;
 
@@ -43,16 +42,17 @@ impl Fixture {
         }
     }
 
-    fn args(&self, cwd: &str, config: Option<&str>) -> Args {
-        let mut words = vec!["turbo", "setup", "--cwd", cwd, "--frozen", "--tools-only"];
-        if let Some(config) = config {
-            words.extend(["--root-turbo-json", config]);
-        }
-        Args::parse_args(words.into_iter().map(OsString::from).collect()).unwrap()
+    fn capture(&self, cwd: &str, config: Option<&str>) -> Discovery {
+        self.capture_at(Some(cwd), config, &self.root).unwrap()
     }
 
-    fn capture(&self, cwd: &str, config: Option<&str>) -> Discovery {
-        Discovery::capture_at(&self.args(cwd, config), &self.root, self.git.clone()).unwrap()
+    fn capture_at(
+        &self,
+        cwd: Option<&str>,
+        config: Option<&str>,
+        invocation: &AbsoluteSystemPath,
+    ) -> Result<Discovery, Error> {
+        Discovery::capture_at(cwd, config, invocation, self.git.clone())
     }
 
     fn discovery(&self) -> Discovery {
@@ -76,8 +76,7 @@ fn real_parser_captures_relative_and_absolute_invocation_once() {
         assert!(!d.source_eligibility().go());
         assert!(d.revalidate().unwrap());
     }
-    let args = Args::parse_args(vec!["turbo".into(), "setup".into()]).unwrap();
-    let d = Discovery::capture_at(&args, &f.nested, f.git.clone()).unwrap();
+    let d = f.capture_at(None, None, &f.nested).unwrap();
     assert!(!d.explicit_cwd);
     assert_eq!(d.root_path(), &*f.root);
     assert!(d.revalidate().unwrap());
@@ -92,7 +91,7 @@ fn explicit_config_is_invocation_relative_not_cwd_relative() {
         .unwrap();
     // Without an explicit choice, two config files conflict as before.
     assert!(matches!(
-        Discovery::capture_at(&f.args("apps/web", None), &f.root, f.git.clone()),
+        f.capture_at(Some("apps/web"), None, &f.root),
         Err(Error::Config(_))
     ));
     for config in ["turbo.jsonc", f.root.join_component("turbo.jsonc").as_str()] {
@@ -310,9 +309,8 @@ fn explicit_exact_root_does_not_begin_searching_ancestors_on_recheck() {
     let exact = f.capture("apps/web", None);
     assert_eq!(exact.root_path(), &*f.nested);
     assert!(exact.revalidate().unwrap());
-    let args = Args::parse_args(vec!["turbo".into(), "setup".into()]).unwrap();
     assert!(matches!(
-        Discovery::capture_at(&args, &f.nested, f.git.clone()),
+        f.capture_at(None, None, &f.nested),
         Err(Error::Ambiguous { .. })
     ));
 }
@@ -366,67 +364,6 @@ fn modeled_download_checks_fail_before_storage_and_preserve_prior_selection() {
     }
 }
 
-#[test]
-fn production_run_preserves_disabled_parse_normalization_and_not_implemented() {
-    let f = Fixture::new();
-    let dispatch = |flags: &[&str]| {
-        let words = ["turbo", "setup", "--cwd", f.root.as_str()]
-            .into_iter()
-            .chain(flags.iter().copied());
-        let args = Args::parse_args(words.map(OsString::from).collect()).unwrap();
-        let Some(Command::Setup { setup_args }) = &args.command else {
-            panic!("not setup")
-        };
-        setup::run(&args, setup_args, f.git.clone())
-    };
-    assert!(matches!(
-        dispatch(&["--frozen", "--tools-only"]),
-        Err(setup::Error::LockDiagnostics(
-            setup::lock_diagnostics::Error::Missing
-        )) | Err(setup::Error::Unsupported(_)) // Unqualified hosts.
-    ));
-    assert!(matches!(
-        dispatch(&["--__test-run"]),
-        Err(setup::Error::NotImplemented)
-    ));
-    // Plain plans and checks are read-only; this fixture has no lock.
-    for flags in [&["--plan"][..], &["--check"]] {
-        assert!(matches!(dispatch(flags), Err(e) if !matches!(e, setup::Error::NotImplemented)));
-    }
-    assert!(
-        Args::parse_args(
-            ["turbo", "setup", "--frozen", "--update-lock"]
-                .into_iter()
-                .map(OsString::from)
-                .collect()
-        )
-        .is_err()
-    );
-    let custom = f.root.join_component("custom.json");
-    custom.create_with_contents(ENABLED).unwrap();
-    assert!(matches!(
-        dispatch(&["--__test-run", "--root-turbo-json", custom.as_str()]),
-        Err(setup::Error::NotImplemented)
-    ));
-    f.root
-        .join_component("turbo.json")
-        .create_with_contents("{}")
-        .unwrap();
-    assert!(matches!(
-        dispatch(&["--update-lock"]),
-        Err(setup::Error::Disabled)
-    ));
-    f.root
-        .join_component("turbo.json")
-        .create_with_contents("{invalid")
-        .unwrap();
-    assert!(matches!(
-        dispatch(&[]),
-        Err(setup::Error::Root(Error::TurboJson(_)))
-    ));
-    assert!(!f.root.join_component(".turbo").exists());
-}
-
 #[cfg(unix)]
 #[test]
 fn git_init_and_worktree_file_boundaries_change_nested_discovery() {
@@ -446,11 +383,7 @@ fn git_init_and_worktree_file_boundaries_change_nested_discovery() {
     let explicit = f.capture(".", Some("turbo.json"));
     assert!(explicit.revalidate().unwrap());
     assert!(matches!(
-        Discovery::capture_at(
-            &f.args("apps/web", Some("turbo.json")),
-            &f.root,
-            f.git.clone(),
-        ),
+        f.capture_at(Some("apps/web"), Some("turbo.json"), &f.root),
         Err(Error::Nested { .. })
     ));
 }

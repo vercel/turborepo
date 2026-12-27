@@ -46,7 +46,7 @@ fn publish(
     desired: &Lock,
     hook: impl Fn(),
 ) -> Result<reconcile::Outcome, reconcile::Error> {
-    let d = root::Discovery::capture(&f.args(FROZEN), f.git.clone()).unwrap();
+    let d = discovery(&f.args(FROZEN), f.git.clone()).unwrap();
     let snapshot = f.sources().unwrap();
     reconcile::reconcile_checked(
         &snapshot,
@@ -141,7 +141,7 @@ fn resolved_candidate_missing_current_host_is_rejected_before_publication_or_sto
         ),
     ];
     let u = LoopbackServer::new(routes, |_| {}).unwrap();
-    let d = root::Discovery::capture(&f.args(FROZEN), f.git.clone()).unwrap();
+    let d = discovery(&f.args(FROZEN), f.git.clone()).unwrap();
     let snapshot = f.sources().unwrap();
     let node = turborepo_setup::node_provision::NodeTransport::loopback_http_for_tests(u.origin())
         .unwrap();

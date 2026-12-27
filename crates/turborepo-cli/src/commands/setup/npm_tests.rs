@@ -182,9 +182,9 @@ impl NpmFixture {
     fn proposed(&self, upstream: &LoopbackServer, flags: &[&str]) -> Result<String, Error> {
         let mut report = None;
         crate::cli::dispatch_setup(&self.f.args(flags), |args, setup_args| {
-            let request = SetupRequest::new(setup_args, turborepo_ci::is_ci())?;
+            let request = setup_request(setup_args, turborepo_ci::is_ci())?;
             validate_request(&request)?;
-            let discovery = root::Discovery::capture(args, self.f.git.clone())?;
+            let discovery = discovery(args, self.f.git.clone())?;
             let sources = self.f.sources()?;
             let transports = provision::Transports {
                 tool_store: Some(self.f.owned.home().to_owned()),
@@ -221,6 +221,7 @@ impl NpmFixture {
                 &request,
                 &dependencies::Dependencies::tools_only(),
                 Some(transports),
+                &catalog::Resolver,
                 || {
                     Ok(self
                         .f

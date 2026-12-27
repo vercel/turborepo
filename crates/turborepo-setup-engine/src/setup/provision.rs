@@ -7,7 +7,7 @@
 use std::{fs, io, path::Path};
 
 use turborepo_setup::{
-    AdapterId, SetupSession,
+    AdapterId,
     artifact_provision::{ArtifactPlan, ArtifactTransport},
     bun_provision::{BunPlan, BunTransport},
     go_provision::GoPlan,
@@ -36,7 +36,13 @@ use super::{
     output::{LockReminder, Note, ToolOutcome, ToolReport, ToolRow},
 };
 
-pub(super) struct Transports {
+/// One prepared tool, paired with the adapter that owns its staging.
+type PreparedAdapter<'a> = (
+    &'a dyn super::adapter::ToolAdapter,
+    Option<Box<dyn super::adapter::PreparedTool>>,
+);
+
+pub struct Transports {
     pub node: NodeTransport,
     pub pnpm: PnpmTransport,
     pub registry: turborepo_setup::registry_resolution::RegistryTransport,
@@ -47,7 +53,7 @@ pub(super) struct Transports {
     #[cfg(any(test, feature = "test-support"))]
     pub tool_store: Option<std::path::PathBuf>,
     #[cfg(any(test, feature = "test-support"))]
-    pub catalog: Option<super::catalog::Fixture>,
+    pub catalog: Option<Box<dyn super::CatalogResolver>>,
     /// A mirror or fixture; otherwise built from the locked artifact origins.
     pub artifact: Option<ArtifactTransport>,
     pub go: GoTransport,
@@ -56,17 +62,11 @@ pub(super) struct Transports {
 impl Transports {
     /// Official sources, unless `TURBO_SETUP_*` variables or the root
     /// `setup.mirrors` policy select a mirror, in that order.
-    pub(crate) fn official(
-        policy: &ToolDownloadPolicy,
-        mirrors: &SetupMirrors,
-    ) -> Result<Self, Error> {
+    pub fn official(policy: &ToolDownloadPolicy, mirrors: &SetupMirrors) -> Result<Self, Error> {
         Self::configured(policy, &Mirrors::configured(mirrors)?)
     }
 
-    pub(crate) fn configured(
-        policy: &ToolDownloadPolicy,
-        mirrors: &Mirrors,
-    ) -> Result<Self, Error> {
+    pub fn configured(policy: &ToolDownloadPolicy, mirrors: &Mirrors) -> Result<Self, Error> {
         let registry = || match &mirrors.registry {
             Some(mirror) => PnpmTransport::mirrored(policy, mirror),
             None => PnpmTransport::official(policy),
@@ -117,7 +117,7 @@ impl Transports {
         })
     }
 
-    pub(super) fn catalog(&mut self) -> Option<super::catalog::Fixture> {
+    pub fn catalog(&mut self) -> Option<Box<dyn super::CatalogResolver>> {
         #[cfg(any(test, feature = "test-support"))]
         return self.catalog.take();
         #[cfg(not(any(test, feature = "test-support")))]
@@ -125,7 +125,7 @@ impl Transports {
     }
 
     /// The fixture's tool store, if any.
-    pub(super) fn tool_store(&self) -> Option<std::path::PathBuf> {
+    pub fn tool_store(&self) -> Option<std::path::PathBuf> {
         #[cfg(any(test, feature = "test-support"))]
         return self.tool_store.clone();
         #[cfg(not(any(test, feature = "test-support")))]
@@ -139,7 +139,7 @@ fn supported(id: &str, tool: &turborepo_setup::lock::Tool) -> bool {
 }
 
 // Lock-derived, credential-free provenance for each missing host artifact.
-pub(super) fn missing_artifacts(
+pub fn missing_artifacts(
     lock: &turborepo_setup::lock::Lock,
     platform: Platform,
     ids: &[&str],
@@ -172,7 +172,7 @@ pub(super) fn missing_artifacts(
     lines.join("\n")
 }
 
-pub(super) fn platform() -> Result<Platform, Error> {
+pub fn platform() -> Result<Platform, Error> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "x86_64") => Ok(Platform::MacosX64),
         ("macos", "aarch64") => Ok(Platform::MacosArm64),
@@ -199,7 +199,7 @@ fn glibc_host(platform: Platform) -> Result<Platform, Error> {
 /// Releases ship the x64 binary as the Windows arm64 copy, so an x64 build
 /// must still check the host. Native arm64 is unqualified and never borrows
 /// x64 artifacts; an unidentified host fails closed.
-pub(super) fn windows_x64_platform(host_machine: Option<u16>) -> Result<Platform, Error> {
+pub fn windows_x64_platform(host_machine: Option<u16>) -> Result<Platform, Error> {
     const AMD64: u16 = 0x8664;
     const ARM64: u16 = 0xAA64;
     match host_machine {
@@ -211,7 +211,7 @@ pub(super) fn windows_x64_platform(host_machine: Option<u16>) -> Result<Platform
 
 /// The host's native machine (`IMAGE_FILE_MACHINE_*`), not this process's.
 #[cfg(windows)]
-pub(super) fn windows_host_machine() -> Option<u16> {
+pub fn windows_host_machine() -> Option<u16> {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
     let (mut process, mut native) = (0, 0);
     // SAFETY: the current-process pseudo-handle is always valid, and both
@@ -221,11 +221,11 @@ pub(super) fn windows_host_machine() -> Option<u16> {
 }
 
 #[cfg(not(windows))]
-pub(super) fn windows_host_machine() -> Option<u16> {
+pub fn windows_host_machine() -> Option<u16> {
     None
 }
 
-pub(super) fn revalidate(discovery: &super::root::Discovery) -> Result<(), Error> {
+pub fn revalidate(discovery: &super::root::Discovery) -> Result<(), Error> {
     if !discovery.revalidate()? {
         return Err(Error::Unsupported(
             Unsupported::DiscoveryChangedDuringProvisioning,
@@ -234,7 +234,7 @@ pub(super) fn revalidate(discovery: &super::root::Discovery) -> Result<(), Error
     Ok(())
 }
 
-pub(super) fn storage(root: &Path) -> Result<(), Error> {
+pub fn storage(root: &Path) -> Result<(), Error> {
     for path in [root.join(".turbo"), root.join(".turbo/setup-lock")] {
         match fs::symlink_metadata(path) {
             Ok(m) if !m.is_dir() || m.file_type().is_symlink() => {
@@ -243,7 +243,7 @@ pub(super) fn storage(root: &Path) -> Result<(), Error> {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
-                return Err(crate::commands::setup::Error::Io(turbopath::IoError::new(
+                return Err(crate::setup::Error::Io(turbopath::IoError::new(
                     "storage", e,
                 )));
             }
@@ -254,7 +254,7 @@ pub(super) fn storage(root: &Path) -> Result<(), Error> {
 
 /// Read-only current-host selection, shared by frozen execution and checked
 /// publication. No storage, transports, probes or writes are initialized here.
-pub(super) struct Plans {
+pub struct Plans {
     pub node: Option<NodePlan>,
     pub pnpm: Option<PnpmPlan>,
     pub npm: Option<NpmPlan>,
@@ -272,7 +272,7 @@ pub(super) struct Plans {
 impl Plans {
     /// Every tool these plans install or expose, the complete desired
     /// selection.
-    pub(super) fn tools(&self) -> Vec<turborepo_tool_install::Tool> {
+    pub fn tools(&self) -> Vec<turborepo_tool_install::Tool> {
         let mut tools: Vec<_> = [
             self.node.as_ref().map(NodePlan::inventory_tool),
             self.pnpm.as_ref().map(PnpmPlan::inventory_tool),
@@ -311,14 +311,11 @@ const SUPPORTED: [AdapterId; 10] = [
     AdapterId::Yarn,
     AdapterId::Bun,
 ];
-pub(super) fn plans(
-    snapshot: &Snapshot,
-    lock: &turborepo_setup::lock::Lock,
-) -> Result<Plans, Error> {
+pub fn plans(snapshot: &Snapshot, lock: &turborepo_setup::lock::Lock) -> Result<Plans, Error> {
     plans_with_host(snapshot, lock, &HostTools::empty())
 }
 
-pub(super) fn plans_with_host(
+pub fn plans_with_host(
     snapshot: &Snapshot,
     lock: &turborepo_setup::lock::Lock,
     host_tools: &HostTools,
@@ -541,7 +538,7 @@ pub(super) fn plans_with_host(
 
 /// One difference between the previous and the published `turbo.lock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum LockChange {
+pub enum LockChange {
     Locked {
         id: String,
         version: String,
@@ -561,7 +558,7 @@ pub(super) enum LockChange {
     },
 }
 
-pub(super) fn lock_changes(
+pub fn lock_changes(
     previous: Option<&turborepo_setup::lock::Lock>,
     current: &turborepo_setup::lock::Lock,
 ) -> Vec<LockChange> {
@@ -594,7 +591,7 @@ pub(super) fn lock_changes(
 }
 
 /// The lock diff as `--plan` and refresh report it.
-pub(super) fn lock_report(
+pub fn lock_report(
     previous: Option<&turborepo_setup::lock::Lock>,
     current: &turborepo_setup::lock::Lock,
 ) -> String {
@@ -626,7 +623,7 @@ pub(super) fn lock_report(
 /// Declarations lock resolution can start from. Setup and `--plan` share this
 /// gate and [`resolve`], so a plan proposes exactly what setup would publish;
 /// ecosystems that join resolution extend these, never one caller.
-pub(super) fn resolvable(snapshot: &Snapshot) -> Result<(), Error> {
+pub fn resolvable(snapshot: &Snapshot) -> Result<(), Error> {
     let declared = snapshot.declarations();
     let js_manager = declared.contains_key(AdapterId::Npm.as_str())
         || declared.contains_key(AdapterId::Pnpm.as_str())
@@ -652,14 +649,14 @@ pub(super) fn resolvable(snapshot: &Snapshot) -> Result<(), Error> {
 /// The one candidate resolver behind setup's lock publication and `--plan`'s
 /// proposal. Callers run their own checks before calling it, and say whether
 /// this run installs what it resolves.
-pub(super) fn resolve(
-    setup: &SetupSession,
+pub fn resolve(
+    runtime: &tokio::runtime::Runtime,
     request: turborepo_setup::lock::reconcile::Resolution<'_>,
     sources: &Transports,
     store: &turborepo_tool_install::UserStore,
     uv_execution: turborepo_setup::native_resolution::UvExecution,
 ) -> Result<turborepo_setup::lock::Lock, turborepo_setup::lock::reconcile::Error> {
-    setup
+    runtime
         .block_on(
             turborepo_setup::native_resolution::resolve_with_rust_and_bun(
                 request,
@@ -679,28 +676,26 @@ pub(super) fn resolve(
                 &sources.bun,
             ),
         )
-        .map_err(|source| {
-            turborepo_setup::lock::reconcile::Error::Resolution(format!("setup runtime: {source}"))
-        })?
         .map_err(|e| turborepo_setup::lock::reconcile::Error::Resolution(e.to_string()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LockAction {
+pub enum LockAction {
     Create,
     Update,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run(
+pub fn run(
     discovery: &super::root::Discovery,
     snapshot: Snapshot,
     request: &super::SetupRequest,
     host_config: &HostToolConfig,
     transports: Option<Transports>,
+    catalog: &dyn super::CatalogResolver,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     lock_status: &dyn Fn(Option<&str>),
-    setup: &SetupSession,
+    _session: &turborepo_setup::SetupSession,
 ) -> Result<ToolReport, Error> {
     let (force, offline) = (request.force, request.offline);
     let mut lock_written = None;
@@ -761,12 +756,11 @@ pub(super) fn run(
         revalidate(discovery)?;
         storage(root)?;
         let store = super::trust::user_store(tool_store.as_deref(), root)?;
-        let trust = super::trust::TrustStore::new(&store, root).map_err(|source| {
-            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
-        })?;
-        trust.preflight().map_err(|source| {
-            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
-        })?;
+        let trust = super::trust::TrustStore::new(&store, root)
+            .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("run", source)))?;
+        trust
+            .preflight()
+            .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("run", source)))?;
         Ok(trust)
     };
     let mut trust = None;
@@ -777,7 +771,7 @@ pub(super) fn run(
         let trust = trust.insert(open_trust()?);
         let check = || {
             trust.preflight().map_err(|source| {
-                crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
+                crate::setup::Error::Io(turbopath::IoError::new("run", source))
             })?;
             preflight()?;
             revalidate(discovery)?;
@@ -788,13 +782,19 @@ pub(super) fn run(
         snapshot.ensure_current()?;
         let policy = preflight()?;
         let fixture = transports.as_mut().and_then(Transports::catalog);
-        let (snapshot, tools) =
-            super::catalog::resolve(snapshot, request, fixture, &policy, lock_status, setup)?;
+        let (snapshot, tools) = match fixture {
+            Some(fixture) => fixture.resolve(snapshot, request, &policy, lock_status)?,
+            None => catalog.resolve(snapshot, request, &policy, lock_status)?,
+        };
         resolved = tools;
         let sources = transports
             .take()
             .map(Ok)
             .unwrap_or_else(|| Transports::official(&policy, discovery.policy().mirrors()))?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("run", source)))?;
         if let Some(action) = lock_action {
             let tools = snapshot.declarations().keys().map(String::as_str);
             lock_status(Some(&super::output::lock_message(action, tools)));
@@ -806,7 +806,7 @@ pub(super) fn run(
             |request| {
                 check().map_err(|e| reconcile::Error::Resolution(e.to_string()))?;
                 resolve(
-                    setup,
+                    &runtime,
                     request,
                     &sources,
                     trust.store(),
@@ -944,201 +944,100 @@ pub(super) fn run(
             )));
         }
     }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("run", source)))?;
     // The store decides reuse: a sealed tree is reused, re-hashed first under
     // --force or --offline, and anything else is prepared from verified
     // artifacts.
     let preparation = turborepo_setup::Preparation::IfNeeded;
-    let (
-        prepared_node,
-        prepared_pnpm,
-        prepared_npm,
-        prepared_uv,
-        prepared_python,
-        prepared_rustup,
-        prepared_artifacts,
-        prepared_go,
-        prepared_yarn,
-        prepared_bun,
-    ) = setup
-        .block_on(async {
-            tokio::try_join!(
-                async {
-                    match &node {
-                        Some(plan) => Ok::<_, Error>(
-                            plan.prepare(&session, &desired, &transports.node, preparation)
-                                .await?,
-                        ),
-                        None => Ok(None),
-                    }
-                },
-                async {
-                    match &pnpm {
-                        Some(plan) => Ok::<_, Error>(
-                            plan.prepare(&session, &desired, &transports.pnpm, preparation)
-                                .await?,
-                        ),
-                        None => Ok(None),
-                    }
-                },
-                async {
-                    match &npm {
-                        Some(plan) => Ok::<_, Error>(
-                            plan.prepare(&session, &desired, &transports.pnpm, preparation)
-                                .await?,
-                        ),
-                        None => Ok(None),
-                    }
-                },
-                async {
-                    match &uv {
-                        Some(plan) => Ok::<_, Error>(
-                            plan.prepare(&session, &desired, &transports.uv, preparation)
-                                .await?,
-                        ),
-                        None => Ok(None),
-                    }
-                },
-                async {
-                    match &python {
-                        Some(plan) => Ok::<_, Error>(
-                            plan.prepare(&session, &desired, &transports.python, preparation)
-                                .await?,
-                        ),
-                        None => Ok(None),
-                    }
-                },
-                async {
-                    match &rustup {
-                        Some(plan) => Ok::<_, Error>(
-                            plan.prepare(&session, &desired, &transports.rustup, preparation)
-                                .await?,
-                        ),
-                        None => Ok(None),
-                    }
-                },
-                async {
-                    match &artifact_transport {
-                        Some(transport) => {
-                            let (session, desired) = (&session, &desired);
-                            futures::future::try_join_all(artifacts.iter().map(|plan| async move {
-                                Ok::<_, Error>(
-                                    plan.prepare(session, desired, transport, preparation)
-                                        .await?,
-                                )
-                            }))
-                            .await
-                        }
-                        None => Ok(Vec::new()),
-                    }
-                },
-                async {
-                    match &go {
-                        Some(plan) => Ok::<_, Error>(
-                            plan.prepare(&session, &desired, &transports.go, preparation)
-                                .await?,
-                        ),
-                        None => Ok(None),
-                    }
-                },
-                async {
-                    match &yarn {
-                        Some(plan) => Ok::<_, Error>(
-                            plan.prepare(&session, &desired, &transports.pnpm, preparation)
-                                .await?,
-                        ),
-                        None => Ok(None),
-                    }
-                },
-                async {
-                    match &bun {
-                        Some(plan) => Ok::<_, Error>(
-                            plan.prepare(&session, &desired, &transports.bun, preparation)
-                                .await?,
-                        ),
-                        None => Ok(None),
-                    }
-                },
-            )
-        })
-        .map_err(|source| {
-            crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
-        })??;
+    let mut adapters: Vec<&dyn super::adapter::ToolAdapter> = Vec::new();
+    if let Some(plan) = &node {
+        adapters.push(plan);
+    }
+    if let Some(plan) = &pnpm {
+        adapters.push(plan);
+    }
+    if let Some(plan) = &npm {
+        adapters.push(plan);
+    }
+    if let Some(plan) = &uv {
+        adapters.push(plan);
+    }
+    if let Some(plan) = &python {
+        adapters.push(plan);
+    }
+    if let Some(plan) = &rustup {
+        adapters.push(plan);
+    }
+    for plan in &artifacts {
+        adapters.push(plan);
+    }
+    if let Some(plan) = &go {
+        adapters.push(plan);
+    }
+    if let Some(plan) = &yarn {
+        adapters.push(plan);
+    }
+    if let Some(plan) = &bun {
+        adapters.push(plan);
+    }
+    let mut prepared: Vec<PreparedAdapter<'_>> = runtime.block_on(async {
+        let context = super::adapter::PrepareContext {
+            session: &session,
+            desired: &desired,
+            transports: &transports,
+            preparation,
+            artifact: artifact_transport.as_ref(),
+            rustup: None,
+        };
+        let context = &context;
+        futures::future::try_join_all(adapters.iter().map(|adapter| async move {
+            let tree = adapter.prepare(context).await?;
+            Ok::<_, Error>((*adapter, tree))
+        }))
+        .await
+    })?;
     preflight()?;
     revalidate(discovery)?;
     snapshot.check_guard(&guard)?;
-    trust.preflight().map_err(|source| {
-        crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
-    })?;
-    let prepared_rust = match (&rust, &rustup) {
-        (Some(plan), Some(rustup)) => {
-            let scratch = session.scratch("rustup-")?;
-            let rustup = rustup.executable(&session, prepared_rustup.as_ref(), scratch.path())?;
-            setup
-                .block_on(plan.prepare(
-                    &session,
-                    &desired,
-                    &rustup,
-                    &transports.rustup,
-                    preparation,
-                ))
-                .map_err(|source| {
-                    crate::commands::setup::Error::Io(turbopath::IoError::new("run", source))
-                })??
-        }
-        _ => None,
-    };
-    let additional = |tool: &turborepo_tool_install::Tool| {
-        let index = artifacts.iter().position(|p| p.inventory_tool() == tool)?;
-        Some((&artifacts[index], prepared_artifacts[index].as_ref()))
-    };
+    trust
+        .preflight()
+        .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("run", source)))?;
+    if let (Some(plan), Some(rustup_plan)) = (&rust, &rustup) {
+        let scratch = session.scratch("rustup-")?;
+        let prepared_rustup = prepared
+            .iter()
+            .find(|(adapter, _)| adapter.id() == AdapterId::Rustup)
+            .and_then(|(_, tree)| tree.as_deref())
+            .and_then(|tree| {
+                tree.as_any()
+                    .downcast_ref::<turborepo_setup::rustup_provision::PreparedRustup>()
+            });
+        let rustup = rustup_plan.executable(&session, prepared_rustup, scratch.path())?;
+        let context = super::adapter::PrepareContext {
+            session: &session,
+            desired: &desired,
+            transports: &transports,
+            preparation,
+            artifact: artifact_transport.as_ref(),
+            rustup: Some(&rustup),
+        };
+        let adapter: &dyn super::adapter::ToolAdapter = plan;
+        let tree = runtime.block_on(adapter.prepare(&context))?;
+        prepared.push((adapter, tree));
+    }
     let missing = || turborepo_tool_install::Error::InvalidInventory;
     let stage = |tool: &turborepo_tool_install::Tool, destination: &Path| {
-        if let Some((_, prepared)) = additional(tool) {
-            return prepared.ok_or_else(missing)?.stage(tool, destination);
-        }
-        match AdapterId::parse(tool.id.as_str()) {
-            Some(AdapterId::Node) => prepared_node
-                .as_ref()
-                .ok_or_else(missing)?
-                .stage(tool, destination),
-            Some(AdapterId::Pnpm) => prepared_pnpm
-                .as_ref()
-                .ok_or_else(missing)?
-                .stage(tool, destination),
-            Some(AdapterId::Npm) => prepared_npm
-                .as_ref()
-                .ok_or_else(missing)?
-                .stage(tool, destination),
-            Some(AdapterId::Uv) => prepared_uv
-                .as_ref()
-                .ok_or_else(missing)?
-                .stage(tool, destination),
-            Some(AdapterId::Python) => prepared_python
-                .as_ref()
-                .ok_or_else(missing)?
-                .stage(tool, destination),
-            Some(AdapterId::Rustup) => prepared_rustup
-                .as_ref()
-                .ok_or_else(missing)?
-                .stage(tool, destination),
-            Some(AdapterId::Rust) => prepared_rust
-                .as_ref()
-                .ok_or_else(missing)?
-                .stage(tool, destination),
-            Some(AdapterId::Yarn) => prepared_yarn
-                .as_ref()
-                .ok_or_else(missing)?
-                .stage(tool, destination),
-            Some(AdapterId::Bun) => prepared_bun
-                .as_ref()
-                .ok_or_else(missing)?
-                .stage(tool, destination),
-            Some(AdapterId::Go) => prepared_go
-                .as_ref()
-                .ok_or_else(missing)?
-                .stage(tool, destination),
-            _ => Err(missing()),
-        }
+        let tree = prepared
+            .iter()
+            .find(|(adapter, _)| adapter.inventory_tool() == tool)
+            .ok_or_else(missing)?
+            .1
+            .as_deref()
+            .ok_or_else(missing)?;
+        tree.stage(tool, destination)
     };
     let ensured = session.ensure(&selection, stage, |env| {
         // The record binds this repository to the environment only once the
@@ -1188,27 +1087,10 @@ pub(super) fn run(
         std::time::SystemTime::now(),
     );
     let mut report = ToolReport {
-        downloaded_bytes: [
-            prepared_node.as_ref().map(|p| p.downloaded_bytes()),
-            prepared_pnpm.as_ref().map(|p| p.downloaded_bytes()),
-            prepared_npm.as_ref().map(|p| p.downloaded_bytes()),
-            prepared_yarn.as_ref().map(|p| p.downloaded_bytes()),
-            prepared_bun.as_ref().map(|p| p.downloaded_bytes()),
-            prepared_uv.as_ref().map(|p| p.downloaded_bytes()),
-            prepared_python.as_ref().map(|p| p.downloaded_bytes()),
-            prepared_rustup.as_ref().map(|p| p.downloaded_bytes()),
-            prepared_rust.as_ref().map(|p| p.downloaded_bytes()),
-            prepared_go.as_ref().map(|p| p.downloaded_bytes()),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(
-            prepared_artifacts
-                .iter()
-                .flatten()
-                .map(|p| p.downloaded_bytes()),
-        )
-        .sum(),
+        downloaded_bytes: prepared
+            .iter()
+            .filter_map(|(_, tree)| tree.as_ref().map(|tree| tree.downloaded_bytes()))
+            .sum(),
         ..ToolReport::default()
     };
     for tool in &desired {
