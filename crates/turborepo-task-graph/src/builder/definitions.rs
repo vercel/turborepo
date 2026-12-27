@@ -591,7 +591,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     let exclusions = variant_inputs.entry(package).or_insert_with(|| {
                         package_context
                             .task_contract()
-                            .variant_input_exclusions(package_context)
+                            .variant_input_exclusions(package_context, context.environment)
                     });
                     if let Some(globs) = exclusions.get(task_id.task()) {
                         derived.input_globs.extend_from_slice(globs);

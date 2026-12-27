@@ -464,6 +464,10 @@ pub const HASHED_ENV_VARS: &[&str] = &[
 ];
 
 pub(crate) const TASK_IO_ENV_VARS: &[&str] = &[
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_TARGET_*_RUSTFLAGS",
     "CARGO_BUILD_ARTIFACT_DIR",
     "CARGO_BUILD_TARGET",
     "CARGO_BUILD_TARGET_DIR",
@@ -637,9 +641,13 @@ impl TaskContract for CargoTaskContract {
     fn variant_input_exclusions(
         &self,
         package: &turborepo_repository::package_graph::PackageTaskContext<'_>,
+        environment: &toolchain::TaskIOEnvironment,
     ) -> VariantInputExclusions {
-        self.test_sources
-            .exclusions(self.repo_root.as_std_path(), package.native_tasks())
+        self.test_sources.exclusions(
+            self.repo_root.as_std_path(),
+            package.native_tasks(),
+            environment,
+        )
     }
 
     fn derived_task_io(
