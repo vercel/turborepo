@@ -137,7 +137,13 @@ impl Sources {
         root: &Path,
         tasks: &ScopeNativeTasks,
     ) -> VariantInputExclusions {
-        if self.roots.is_empty() {
+        if self.roots.is_empty()
+            || self.scripts.iter().any(|(_, script)| {
+                std::fs::read_to_string(script).is_ok_and(|contents| {
+                    contents.contains("rustc-cfg=test") || contents.contains("rustc-cfg = \"test\"")
+                })
+            })
+        {
             return BTreeMap::new();
         }
         let Ok(tracer) = Tracer::builder()
