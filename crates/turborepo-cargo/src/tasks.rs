@@ -224,6 +224,8 @@ pub(super) fn package_tasks_with_tests(
     let mut examples = false;
     let mut units = Vec::new();
     let mut integrations = Vec::new();
+    let mut unit_members = Vec::new();
+    let mut integration_members = Vec::new();
     // Keep every named selector available. In a workspace with several
     // binaries share compilation with the library harnesses. Integration
     // tests already build their companion binaries, so batch them together.
@@ -241,6 +243,7 @@ pub(super) fn package_tasks_with_tests(
             .count()
             > 1;
     for target in targets {
+        let is_integration = matches!(target, TestTarget::Integration(_));
         let (name, args, batch) = match target {
             TestTarget::Lib => (
                 "test:lib".into(),
@@ -264,21 +267,30 @@ pub(super) fn package_tasks_with_tests(
             }
         };
         let variant = test
-            .command_variant(name, &args)
+            .command_variant(name.clone(), &args)
             .with_harness_arguments(&skips);
         if let Some(batch) = batch {
             batch.extend(args);
+            if is_integration {
+                integration_members.push(name);
+            } else {
+                unit_members.push(name);
+            }
             individual.push(variant);
         } else {
             children.push(variant);
         }
     }
-    for (name, args) in [("test:unit", units), ("test:integration", integrations)] {
+    for (name, args, members) in [
+        ("test:unit", units, unit_members),
+        ("test:integration", integrations, integration_members),
+    ] {
         if !args.is_empty() {
-            children.push(
-                test.command_variant(name.into(), &args)
-                    .with_harness_arguments(&skips),
-            );
+            let mut batch = test
+                .command_variant(name.into(), &args)
+                .with_harness_arguments(&skips);
+            batch.set_batch_members(members);
+            children.push(batch);
         }
     }
     *test = test.clone().with_harness_arguments(&skips);

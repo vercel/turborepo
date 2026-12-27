@@ -88,7 +88,7 @@ impl AffectedTests for CargoAffectedTests {
                                     continue;
                                 }
                             };
-                            let crates = members
+                            let crates: BTreeSet<String> = members
                                 .values()
                                 .filter(|name| contract.includes_tests(name))
                                 .cloned()
@@ -101,6 +101,13 @@ impl AffectedTests for CargoAffectedTests {
                                     .split_once('/')
                                     .is_some_and(|(name, _)| contract.includes_tests(name))
                             });
+                            // Excluded members can enable features on included
+                            // members. A clean filtered Cargo run would not enable
+                            // those, so let Cargo resolve features from the
+                            // remaining crates instead of forcing them here.
+                            if selected.packages.len() < crates.len() {
+                                selected.features.clear();
+                            }
                             let result = narrow_cargo_test(&crates, &selected);
                             // A full selection has nothing to replace. Keep the
                             // same graph and hashes as a clean workspace run.

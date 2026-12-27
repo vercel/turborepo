@@ -118,6 +118,8 @@ pub struct NativeCommandTemplate {
     /// Same-scope commands that together implement this command when the
     /// caller has not customized its execution.
     expansion: Box<[String]>,
+    /// Named variants whose commands are combined into this batch.
+    batch_members: Box<[String]>,
     pub expansion_parent: Option<String>,
     // The tool arguments end before the separator. Both offsets are
     // captured when the fixed harness arguments are attached.
@@ -128,6 +130,11 @@ impl NativeCommandTemplate {
     /// A single variant is still addressable, but needs no aggregate node.
     pub fn expansion(&self) -> Option<&[String]> {
         (self.expansion.len() > 1).then_some(&self.expansion)
+    }
+
+    /// The named variants combined into this batch command.
+    pub fn batch_members(&self) -> &[String] {
+        &self.batch_members
     }
 }
 
@@ -278,6 +285,7 @@ impl NativeTask {
                 arguments,
                 serial_group,
                 expansion: Box::default(),
+                batch_members: Box::default(),
                 expansion_parent: None,
                 harness_start: None,
             }),
@@ -293,6 +301,13 @@ impl NativeTask {
         let mut child = self.clone().with_added_arguments(args);
         child.name = name;
         child
+    }
+
+    /// Record the named variants whose commands this batch combines.
+    pub fn set_batch_members(&mut self, members: impl IntoIterator<Item = String>) {
+        if let NativeTaskExecution::Command(command) = &mut self.execution {
+            command.batch_members = members.into_iter().collect();
+        }
     }
 
     /// Register both directions so a direct invocation can resolve its
@@ -600,6 +615,7 @@ pub fn observation_from_scripts(
                     },
                     serial_group: None,
                     expansion: Box::default(),
+                    batch_members: Box::default(),
                     expansion_parent: None,
                     harness_start: None,
                 })

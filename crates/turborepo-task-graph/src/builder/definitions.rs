@@ -339,6 +339,35 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 processed_task_definition = defaults;
             }
         }
+        // A batch combines several named target tasks into one Cargo
+        // invocation. If any member has its own configuration (dependencies,
+        // environment, opt-out), run the named members separately so those
+        // settings are not lost inside the batch.
+        let mut batch_members = None;
+        if let NativeTaskExecution::Command(command) = &native_execution
+            && !command.batch_members().is_empty()
+        {
+            for member in command.batch_members() {
+                let member_id = Spanned::new(TaskId::new(task_id.package(), member.as_str()));
+                let member_keys = TaskKeys::new(
+                    &member_id,
+                    self.package_graph.package_selectors(&package_name),
+                );
+                let definitions = Self::resolve_task_definitions_from_chain(
+                    &turbo_json_chain,
+                    &member_id,
+                    &TaskName::from(member.as_str()),
+                    &member_keys,
+                    self.is_single,
+                    self.should_validate_engine,
+                    true,
+                )?;
+                if !definitions.is_empty() {
+                    batch_members = Some(command.batch_members().to_vec());
+                    break;
+                }
+            }
+        }
         // An expanded command is an alternative to executing the original,
         // not extra work. Keep that command if its configuration or arguments
         // would be lost by moving execution to independently resolved tasks.
@@ -374,7 +403,15 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
         let dependencies = match (&task_def.command, &native_execution) {
             (None, NativeTaskExecution::Aggregate(dependencies)) => Some(dependencies.as_ref()),
-            (None, NativeTaskExecution::Command(command)) if can_expand => command.expansion(),
+            (None, NativeTaskExecution::Command(command)) => {
+                if let Some(members) = batch_members.as_deref() {
+                    Some(members)
+                } else if can_expand {
+                    command.expansion()
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         if let Some(dependencies) = dependencies {
