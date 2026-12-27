@@ -804,7 +804,7 @@ fn split_brace_group(pattern: &str) -> Result<Option<(String, Vec<String>, Strin
                         return Err(());
                     }
                     alternatives.push(pattern[start..index].to_owned());
-                    let open = open.unwrap();
+                    let open = open.ok_or(())?;
                     return Ok(Some((
                         pattern[..open].to_owned(),
                         alternatives,
