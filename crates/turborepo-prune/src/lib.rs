@@ -685,7 +685,7 @@ fn copy_output_file(
     Ok(())
 }
 
-fn finalized_path_is_contained(root: &AbsoluteSystemPath, path: &AbsoluteSystemPath) -> bool {
+fn path_is_contained(root: &AbsoluteSystemPath, path: &AbsoluteSystemPath) -> bool {
     if !root.contains(path) {
         return false;
     }
@@ -736,8 +736,8 @@ fn sync_prune_finalize_files(
             .symlink_metadata()
             .is_ok_and(|metadata| metadata.is_file());
         if !source_is_regular_file
-            || !finalized_path_is_contained(source_root, &source)
-            || !finalized_path_is_contained(destination_root, &destination)
+            || !path_is_contained(source_root, &source)
+            || !path_is_contained(destination_root, &destination)
         {
             warn!("unable to synchronize unsafe finalized prune path: {path:?}");
             continue;
@@ -1324,6 +1324,17 @@ impl Prune {
                     continue;
                 }
 
+                // Lexical containment does not account for a symlinked ancestor
+                // inside the repository pointing outside it. Only copy paths
+                // whose resolved location stays within the repository root.
+                if !path_is_contained(&self.root, &abs_dep_path) {
+                    trace!(
+                        "file: dependency {path_str} from {workspace} resolves outside repo root, \
+                         skipping"
+                    );
+                    continue;
+                }
+
                 if copied_sources.contains(&anchored) {
                     trace!(
                         "file: dependency {path_str} from {workspace} -> {} was already copied, \
@@ -1504,7 +1515,7 @@ mod tests {
 
     use super::{
         ADDITIONAL_FILES, ColorConfig, CommandEventBuilder, Error, FutureFlags, Prune, PruneInput,
-        PruneSelectionPlan, finalized_path_is_contained, plan_domains, resolve_prune_targets,
+        PruneSelectionPlan, path_is_contained, plan_domains, resolve_prune_targets,
         sync_prune_finalize_files,
     };
 
@@ -1542,7 +1553,7 @@ mod tests {
         json.create_dir_all().unwrap();
 
         let traversal = full.join_component("..").join_component("outside.lock");
-        assert!(!finalized_path_is_contained(&full, &traversal));
+        assert!(!path_is_contained(&full, &traversal));
 
         let source_target = root.join_component("source-target.lock");
         fs::write(source_target.as_std_path(), "outside source").unwrap();
@@ -2983,6 +2994,78 @@ mod tests {
                 assert_eq!(json_mode, target_mode);
                 assert_eq!(json_mode & 0o022, 0);
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prune_skips_file_dependency_through_symlinked_ancestor() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_dir.path()).unwrap();
+        std::fs::write(outside_dir.path().join("secret.txt"), "host-secret").unwrap();
+
+        repo_root
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "root", "packageManager": "vlt@1.9.0"}"#)
+            .unwrap();
+        repo_root
+            .join_component("vlt.json")
+            .create_with_contents(r#"{"workspaces": ["apps/*"]}"#)
+            .unwrap();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents(r#"{"tasks": {"build": {}}}"#)
+            .unwrap();
+        repo_root
+            .join_component("vlt-lock.json")
+            .create_with_contents(
+                r#"{
+  "lockfileVersion": 1,
+  "options": {},
+  "nodes": {},
+  "edges": {}
+}
+"#,
+            )
+            .unwrap();
+        let app_dir = repo_root.join_components(&["apps", "web"]);
+        app_dir.create_dir_all().unwrap();
+        app_dir
+            .join_component("package.json")
+            .create_with_contents(
+                r#"{"name": "web", "version": "1.0.0", "dependencies": {"secret": "file:../../leak/secret.txt"}}"#,
+            )
+            .unwrap();
+        std::os::unix::fs::symlink(outside_dir.path(), repo_dir.path().join("leak")).unwrap();
+
+        let input = PruneInput {
+            repo_root: repo_root.clone(),
+            scope: vec!["web".to_string()],
+            docker: true,
+            output_dir: crate::DEFAULT_OUTPUT_DIR.to_string(),
+            use_gitignore: false,
+            production: false,
+            allow_missing_package_manager: false,
+            future_flags: FutureFlags::default(),
+            color_config: ColorConfig::new(true),
+            root_turbo_json_path: repo_root.join_component("turbo.json"),
+            root_config: None,
+        };
+        crate::prune(
+            input,
+            CommandEventBuilder::new("prune", turborepo_telemetry::Telemetry::default()),
+        )
+        .await
+        .unwrap();
+
+        for destination in ["full", "json"] {
+            assert!(
+                !repo_root
+                    .join_components(&["out", destination, "leak", "secret.txt"])
+                    .exists(),
+                "host file leaked into out/{destination}"
+            );
         }
     }
 
