@@ -370,10 +370,24 @@ impl AbsoluteSystemPath {
     ) -> Result<(), io::Error> {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
 
+        #[cfg(target_os = "linux")]
         let root_dir = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(root.as_std_path())?;
+        #[cfg(target_os = "macos")]
+        let root_dir = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_EXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(root.as_std_path())
+        {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(root.as_std_path())?,
+            Err(error) => return Err(error),
+        };
         let relative = root
             .anchor(self)
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -418,7 +432,7 @@ impl AbsoluteSystemPath {
                 fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), permissions)
             }
             Some(fd) => File::from(fd).set_permissions(permissions),
-            None => root_dir.set_permissions(permissions),
+            None => self.set_dir_permissions(permissions),
         }
     }
 
@@ -1103,6 +1117,25 @@ mod tests {
             path.create_dir_all_with_permissions_under(&root, Permissions::from_mode(0o755))?;
             assert_eq!(
                 fs::metadata(&target)?.permissions().mode() & PERMISSION_MASK,
+                0o755
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn create_dir_all_with_permissions_under_supports_write_and_search_root() -> Result<()> {
+            let test_dir = tempfile::TempDir::with_prefix("mkdir-all-under-write-search")?;
+            let root = AbsoluteSystemPathBuf::new(test_dir.path().to_str().unwrap())?;
+            let target = root.join_components(&["apps", "web"]);
+            fs::set_permissions(test_dir.path(), Permissions::from_mode(0o300))?;
+
+            let result =
+                target.create_dir_all_with_permissions_under(&root, Permissions::from_mode(0o755));
+            let restore = fs::set_permissions(test_dir.path(), Permissions::from_mode(0o700));
+            restore?;
+            result?;
+            assert_eq!(
+                fs::metadata(target.as_std_path())?.permissions().mode() & PERMISSION_MASK,
                 0o755
             );
             Ok(())
