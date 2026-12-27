@@ -34,7 +34,7 @@ use super::{
     finish,
 };
 use crate::{
-    recognizers::util::{Args, flag, opt, positionals},
+    recognizers::util::{Args, DoubleDash, WordArg, flag, opt, positionals},
     registry::{Recognition, RecognizeCx, Recognizer},
     spec::{Command, Membership, OutputKind, TaskSpec},
 };
@@ -614,74 +614,85 @@ impl Recognizer for Protoc {
         let mut files: Vec<PathBuf> = Vec::new();
         let mut broad = false;
         let mut outs: Vec<(String, String)> = Vec::new();
-        let words: Vec<&crate::spec::Word> = cmd.arg_words().iter().collect();
-        let mut i = 0;
-        while i < words.len() {
-            let w = &words[i].text;
-            i += 1;
-            let next = |i: &mut usize| -> Option<String> {
-                let v = words.get(*i).map(|w| w.text.clone());
-                *i += 1;
-                v
-            };
-            if let Some(v) = w.strip_prefix("--proto_path=") {
-                includes.push(cmd.path(v));
-            } else if w == "-I" || w == "--proto_path" {
-                if let Some(v) = next(&mut i) {
-                    includes.push(cmd.path(&v));
-                }
-            } else if let Some(v) = w.strip_prefix("-I") {
-                includes.push(cmd.path(v.trim_start_matches('=')));
-            } else if let Some(v) = w.strip_prefix("--plugin=") {
-                let (_, path) = v.split_once('=').unwrap_or(("", v));
-                plugin_binary(cmd, path, out);
-            } else if let Some(v) = w
-                .strip_prefix("--descriptor_set_out=")
-                .or_else(|| w.strip_prefix("--dependency_out="))
-                .or_else(|| w.strip_prefix("-o"))
-            {
-                if !v.is_empty() {
-                    out.output(cmd.path(v.trim_start_matches('=')));
-                }
-            } else if let Some(v) = w.strip_prefix("--descriptor_set_in=") {
-                for f in v.split(':') {
-                    out.input(cmd.path(f));
-                }
-            } else if let Some(v) = w.strip_prefix('@') {
-                out.input(cmd.path(v));
-                unknown(
-                    out,
-                    &cmd.cwd,
-                    UncertaintyKind::ShellUnsupported,
-                    format!("protoc arguments file `@{v}`"),
-                );
-            } else if w.starts_with("--") && w.contains("_out") {
-                let body = &w[2..];
-                let (k, v) = match body.split_once('=') {
-                    Some((k, v)) => (k.to_string(), v.to_string()),
-                    None => (body.to_string(), next(&mut i).unwrap_or_default()),
-                };
-                let plugin = k.trim_end_matches("_out").to_string();
-                // `--go_out=plugins=grpc:dir`: the directory is after the last `:`.
-                let dir = v.rsplit(':').next().unwrap_or(&v).to_string();
-                outs.push((plugin, dir));
-            } else if w.starts_with('-') {
-                // `--go_opt=…`, `--include_imports`,
-                // `--experimental_allow_proto3_optional`.
-            } else {
-                let word = words[i - 1];
-                if word.glob || crate::glob::is_glob(w) {
-                    broad = true;
-                    crate::recognizers::util::add_glob(cx.fs, &cmd.cwd, w, "protoc inputs", out);
-                } else {
-                    let p = cmd.path(w);
-                    if cx.fs.is_dir(&p) {
+        let mut args = Args::new(cmd, 0, &["-I", "--proto_path"])
+            .prefix_flags(&["-I", "-o"])
+            .double_dash(DoubleDash::Word);
+        while let Some(arg) = args.next_word_arg() {
+            let (name, value, word) = match arg {
+                WordArg::Opt {
+                    name, value, word, ..
+                } => (name, value, word),
+                WordArg::Pos { word, .. } => {
+                    let w = word.text.as_str();
+                    if let Some(v) = w.strip_prefix('@') {
+                        out.input(cmd.path(v));
+                        unknown(
+                            out,
+                            &cmd.cwd,
+                            UncertaintyKind::ShellUnsupported,
+                            format!("protoc arguments file `@{v}`"),
+                        );
+                    } else if w.starts_with('-') {
+                        // A flag this branch does not use.
+                    } else if word.glob || crate::glob::is_glob(w) {
                         broad = true;
-                        out.membership(p, "**/*.proto", "protoc inputs");
+                        crate::recognizers::util::add_glob(
+                            cx.fs,
+                            &cmd.cwd,
+                            w,
+                            "protoc inputs",
+                            out,
+                        );
                     } else {
-                        files.push(p);
+                        let p = cmd.path(w);
+                        if cx.fs.is_dir(&p) {
+                            broad = true;
+                            out.membership(p, "**/*.proto", "protoc inputs");
+                        } else {
+                            files.push(p);
+                        }
+                    }
+                    continue;
+                }
+            };
+            match name {
+                "-I" | "--proto_path" => {
+                    if let Some(v) = value {
+                        includes.push(cmd.path(v));
                     }
                 }
+                "--plugin" if value.is_some() => {
+                    let v = value.unwrap_or_default();
+                    let (_, path) = v.split_once('=').unwrap_or(("", v));
+                    plugin_binary(cmd, path, out);
+                }
+                "--descriptor_set_out" | "--dependency_out" | "-o" if value.is_some() => {
+                    let v = value.unwrap_or_default();
+                    if !v.is_empty() {
+                        out.output(cmd.path(v.trim_start_matches('=')));
+                    }
+                }
+                "--descriptor_set_in" if value.is_some() => {
+                    let v = value.unwrap_or_default();
+                    for f in v.split(':') {
+                        out.input(cmd.path(f));
+                    }
+                }
+                _ if word.text.starts_with("--") && word.text.contains("_out") => {
+                    let body = &word.text[2..];
+                    let (k, v) = match body.split_once('=') {
+                        Some((k, v)) => (k.to_string(), v.to_string()),
+                        None => {
+                            let v = args.take_word().map(|w| w.text.clone()).unwrap_or_default();
+                            (body.to_string(), v)
+                        }
+                    };
+                    let plugin = k.trim_end_matches("_out").to_string();
+                    // `--go_out=plugins=grpc:dir`: the directory is after the last `:`.
+                    let dir = v.rsplit(':').next().unwrap_or(&v).to_string();
+                    outs.push((plugin, dir));
+                }
+                _ => {}
             }
         }
         if includes.is_empty() {

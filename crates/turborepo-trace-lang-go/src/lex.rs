@@ -7,7 +7,7 @@
 //! live in them. Newlines are not tokens; callers that need them (comment
 //! grouping) look at the source between spans.
 
-use turborepo_trace_core::lexkit::{Cursor, LexError, Span, skip};
+use turborepo_trace_core::lexkit::{Cursor, LexError, Span, brackets::Brackets, skip};
 
 /// Token kinds.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -73,6 +73,9 @@ impl Tok {
 pub fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
+
+/// Go's bracket pairs: `()`, `[]` and `{}`.
+pub const BRACKETS: Brackets<u8> = Brackets::new(&[(b'(', b')'), (b'[', b']'), (b'{', b'}')]);
 
 /// The tokenizer. Yields `Err` for unterminated literals and comments, then
 /// continues after them, so it never stops early and never panics.

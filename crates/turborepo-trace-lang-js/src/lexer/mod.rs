@@ -236,6 +236,30 @@ pub enum TokKind {
     Op,
 }
 
+/// JavaScript's bracket token pairs for a depth walk: any closer closes the
+/// innermost opener, whatever its kind.
+pub const DEPTH_BRACKETS: turborepo_trace_core::lexkit::brackets::Brackets<TokKind> =
+    turborepo_trace_core::lexkit::brackets::Brackets::new(&[
+        (TokKind::LParen, TokKind::RParen),
+        (TokKind::LBracket, TokKind::RBracket),
+        (TokKind::LBrace, TokKind::RBrace),
+        (TokKind::TemplateHead, TokKind::TemplateTail),
+    ])
+    .recovery(turborepo_trace_core::lexkit::brackets::Recovery::Depth);
+
+/// JavaScript's bracket token pairs for a balanced scan: a mismatched closer or
+/// an unclosed opener rejects the walk, and a template middle continues its
+/// head.
+pub const PAIRED_BRACKETS: turborepo_trace_core::lexkit::brackets::Brackets<TokKind> =
+    turborepo_trace_core::lexkit::brackets::Brackets::new(&[
+        (TokKind::LParen, TokKind::RParen),
+        (TokKind::LBracket, TokKind::RBracket),
+        (TokKind::LBrace, TokKind::RBrace),
+        (TokKind::TemplateHead, TokKind::TemplateTail),
+    ])
+    .recovery(turborepo_trace_core::lexkit::brackets::Recovery::Fail)
+    .continues(&[(TokKind::TemplateMiddle, TokKind::TemplateHead)]);
+
 /// Token flag: inside a `try { ... }` block (at any depth).
 pub const IN_TRY: u8 = 1 << 0;
 /// Token flag: a string or template contains a backslash escape.
