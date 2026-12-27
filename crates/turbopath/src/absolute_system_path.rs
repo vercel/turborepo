@@ -306,18 +306,38 @@ impl AbsoluteSystemPath {
         let path = CString::new(self.0.as_os_str().as_bytes()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "path contains a null byte")
         })?;
-        // SAFETY: `path` is valid and flags are constants.
-        let fd = unsafe {
-            libc::open(
-                path.as_ptr(),
-                libc::O_EXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-            )
+        let open_dir = |flags: libc::c_int| -> Result<File, io::Error> {
+            // SAFETY: `path` is valid and flags are constants.
+            let fd = unsafe { libc::open(path.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `fd` is a freshly opened descriptor owned by this File.
+            Ok(unsafe { File::from_raw_fd(fd) })
         };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `fd` is a freshly opened descriptor owned by this File.
-        unsafe { File::from_raw_fd(fd) }.set_permissions(permissions)
+        let dir = match open_dir(libc::O_EXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                match open_dir(libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW) {
+                    Ok(dir) => dir,
+                    Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                        // A directory with neither search nor read permission can
+                        // only be repaired by its owner through the path.
+                        let metadata = fs::symlink_metadata(&self.0)?;
+                        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("refusing to use symlink as directory: {self}"),
+                            ));
+                        }
+                        return fs::set_permissions(&self.0, permissions);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        dir.set_permissions(permissions)
     }
 
     #[cfg(target_os = "linux")]
@@ -393,7 +413,23 @@ impl AbsoluteSystemPath {
             };
         #[cfg(target_os = "macos")]
         let (fd, _fallback) = (
-            Self::open_chain_from_dir(root_dir.as_raw_fd(), relative.as_path(), flags)?,
+            match Self::open_chain_from_dir(root_dir.as_raw_fd(), relative.as_path(), flags) {
+                Ok(fd) => fd,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                    match Self::open_chain_from_dir(
+                        root_dir.as_raw_fd(),
+                        relative.as_path(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                    ) {
+                        Ok(fd) => fd,
+                        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                            return self.set_dir_permissions(permissions);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            },
             false,
         );
 
@@ -1053,6 +1089,39 @@ mod tests {
 
             let path = AbsoluteSystemPathBuf::new(target.to_str().unwrap())?;
             path.create_dir_all_with_permissions(Permissions::from_mode(0o755))?;
+            assert_eq!(
+                fs::metadata(&target)?.permissions().mode() & PERMISSION_MASK,
+                0o755
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn create_dir_all_with_permissions_repairs_unsearchable_directory() -> Result<()> {
+            let test_dir = tempfile::TempDir::with_prefix("mkdir-all-unsearchable")?;
+            let target = test_dir.path().join("out");
+            fs::create_dir(&target)?;
+            fs::set_permissions(&target, Permissions::from_mode(0o600))?;
+
+            let path = AbsoluteSystemPathBuf::new(target.to_str().unwrap())?;
+            path.create_dir_all_with_permissions(Permissions::from_mode(0o755))?;
+            assert_eq!(
+                fs::metadata(&target)?.permissions().mode() & PERMISSION_MASK,
+                0o755
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn create_dir_all_with_permissions_under_repairs_unsearchable_directory() -> Result<()> {
+            let test_dir = tempfile::TempDir::with_prefix("mkdir-all-under-unsearchable")?;
+            let root = AbsoluteSystemPathBuf::new(test_dir.path().to_str().unwrap())?;
+            let target = test_dir.path().join("out");
+            fs::create_dir(&target)?;
+            fs::set_permissions(&target, Permissions::from_mode(0o600))?;
+
+            let path = AbsoluteSystemPathBuf::new(target.to_str().unwrap())?;
+            path.create_dir_all_with_permissions_under(&root, Permissions::from_mode(0o755))?;
             assert_eq!(
                 fs::metadata(&target)?.permissions().mode() & PERMISSION_MASK,
                 0o755
