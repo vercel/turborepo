@@ -258,8 +258,8 @@ mod test {
         package_manager::{self, JsPackageManager},
         repo_files::RepoFiles,
         toolchain::{
-            DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackageScope,
-            DiscoveredPackageScopes, RepositoryContributor, ToolchainId, WorkspaceRoot,
+            DiscoveredPackageScope, DiscoveredPackageScopes, RepositoryContributor, ToolchainId,
+            WorkspaceRoot,
         },
     };
 
@@ -1343,13 +1343,23 @@ mod test {
             ToolchainId::new("fourth")
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
             panic!("ancestor inference must not invoke full discovery")
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
             self.inventories.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {
+            {
                 Ok(DiscoveredPackageScopes::new(
                     vec![
                         DiscoveredPackageScope::new(
@@ -1365,7 +1375,7 @@ mod test {
                     ],
                     vec![WorkspaceRoot::new("fourth", self.root.clone())],
                 ))
-            })
+            }
         }
     }
 

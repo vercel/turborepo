@@ -803,14 +803,19 @@ mod tests {
             ToolchainId::GO
         }
 
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
             use turborepo_go::{GoModule, native_tasks_for_module};
             use turborepo_repository::{
                 relationships::{DependencyKind, Relationship},
                 toolchain::{DiscoveredPackage, DiscoveredPackages, WorkspaceRoot},
             };
 
-            Box::pin(async move {
+            {
                 let modules = [
                     (
                         "api",
@@ -845,21 +850,24 @@ mod tests {
                     packages,
                     vec![WorkspaceRoot::new("go", self.root.clone())],
                 ))
-            })
+            }
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let full = self.discover_packages().await?;
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
+                let full = self.discover_packages()?;
                 Ok(
                     turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
                         full.packages(),
                         full.workspace_roots(),
                     ),
                 )
-            })
+            }
         }
     }
 
@@ -1017,7 +1025,12 @@ mod tests {
             ToolchainId::RUST
         }
 
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
             use turborepo_cargo::{
                 CargoPackageDetails, CargoPackageKind, Deliverable, DeliverableKind,
                 native_tasks_for_package,
@@ -1027,7 +1040,7 @@ mod tests {
                 toolchain::{DiscoveredPackage, DiscoveredPackages, WorkspaceRoot},
             };
 
-            Box::pin(async move {
+            {
                 let packages = [
                     ("app", CargoPackageKind::Entrypoint, "crates/app/Cargo.toml"),
                     (
@@ -1075,21 +1088,24 @@ mod tests {
                     packages,
                     vec![WorkspaceRoot::new("cargo", self.0.clone())],
                 ))
-            })
+            }
         }
 
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let observed = self.discover_packages().await?;
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
+                let observed = self.discover_packages()?;
                 Ok(
                     turborepo_repository::toolchain::DiscoveredPackageScopes::from_full_observation(
                         observed.packages(),
                         observed.workspace_roots(),
                     ),
                 )
-            })
+            }
         }
     }
 
@@ -1267,8 +1283,8 @@ mod tests {
             },
             package_manager::JsPackageManager,
             toolchain::{
-                DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-                DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, WorkspaceRoot,
+                DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
+                RepositoryContributor, WorkspaceRoot,
             },
         };
 
@@ -1278,17 +1294,25 @@ mod tests {
                 ToolchainId::PYTHON
             }
 
-            fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-                Box::pin(async { Ok(self.0.clone()) })
+            fn discover_packages(
+                &self,
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackages,
+                turborepo_repository::toolchain::Error,
+            > {
+                Ok(self.0.clone())
             }
 
-            fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-                Box::pin(async {
-                    Ok(DiscoveredPackageScopes::from_full_observation(
-                        self.0.packages(),
-                        self.0.workspace_roots(),
-                    ))
-                })
+            fn discover_package_scopes(
+                &self,
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackageScopes,
+                turborepo_repository::toolchain::Error,
+            > {
+                Ok(DiscoveredPackageScopes::from_full_observation(
+                    self.0.packages(),
+                    self.0.workspace_roots(),
+                ))
             }
         }
 

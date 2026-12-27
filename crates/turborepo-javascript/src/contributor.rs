@@ -17,8 +17,7 @@ use turborepo_repository::{
     resolution_diff::ResolutionDiff,
     toolchain::{
         DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, Error, JavaScriptToolchain,
-        RepositoryContributor, ToolchainId, WorkspaceRoot,
+        DiscoveredPackageScopes, DiscoveredPackages, Error, JavaScriptToolchain, WorkspaceRoot,
     },
 };
 
@@ -415,13 +414,9 @@ impl JavaScriptContributor {
     }
 }
 
-impl RepositoryContributor for JavaScriptContributor {
-    fn id(&self) -> ToolchainId {
-        ToolchainId::JAVASCRIPT
-    }
-
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
+impl JavaScriptContributor {
+    pub async fn discover_packages(&self) -> Result<DiscoveredPackages, Error> {
+        {
             use tracing::Instrument;
             // The lockfile read starts before package discovery so it overlaps
             // discovery and manifest parsing, as the builder's read did.
@@ -475,24 +470,30 @@ impl RepositoryContributor for JavaScriptContributor {
                 })?
             };
             Ok(self.finish_observation(&package_manager, packages, pending_lockfile))
-        })
+        }
     }
 
     /// JavaScript discovery parses already-located `package.json` manifests
     /// in-process, so its scope inventory is a projection of its full
     /// observation: same scopes, same workspace roots, no subprocesses.
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let output = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                output.packages(),
-                output.workspace_roots(),
-            ))
-        })
+    pub async fn discover_package_scopes(&self) -> Result<DiscoveredPackageScopes, Error> {
+        let output = self.discover_packages().await?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            output.packages(),
+            output.workspace_roots(),
+        ))
     }
 }
 
 impl JavaScriptToolchain for JavaScriptContributor {
+    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+        Box::pin(async move { JavaScriptContributor::discover_packages(self).await })
+    }
+
+    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+        Box::pin(async move { JavaScriptContributor::discover_package_scopes(self).await })
+    }
+
     fn discover_preparsed_packages(
         &self,
         package_jsons: HashMap<AbsoluteSystemPathBuf, PackageJson>,
@@ -594,7 +595,7 @@ mod tests {
     use turborepo_repository::{
         relationships::{DependencyKind, Relationship, RelationshipTarget},
         test_support::StaticPackageDiscovery,
-        toolchain::{RepositoryContributor, ToolchainId},
+        toolchain::ToolchainId,
     };
 
     use super::*;

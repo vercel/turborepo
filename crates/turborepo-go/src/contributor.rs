@@ -1,3 +1,5 @@
+use turborepo_repository::toolchain::DiscoveredPackageScopes;
+
 use super::{discovery::*, resolution::*, tasks::*, *};
 
 pub(super) fn go_change_observation(
@@ -73,13 +75,11 @@ impl GoContributor {
     /// [`Self::discover_packages`], which remains the single source of
     /// tasks, edges, contracts, external resolution, and prune facts once a
     /// selection actually needs Go.
-    pub(super) async fn discover_package_scopes_inner(
+    pub(super) fn discover_package_scopes_inner(
         &self,
     ) -> Result<DiscoveredPackageScopes, toolchain::Error> {
-        turborepo_blocking::block_in_place(|| {
-            scope_inventory::discover_package_scopes(&self.repo_root)
-        })
-        .map_err(|error| toolchain::Error::Failed(Box::new(error)))
+        scope_inventory::discover_package_scopes(&self.repo_root)
+            .map_err(|error| toolchain::Error::Failed(Box::new(error)))
     }
 }
 
@@ -220,26 +220,28 @@ impl RepositoryContributor for GoContributor {
         ToolchainId::GO
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let workspace = turborepo_blocking::block_in_place(|| {
-                discover_workspace_with_env(&self.repo_root, &self.probe_env)
-            })
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let workspace = discover_workspace_with_env(&self.repo_root, &self.probe_env)
             .map_err(contribution_failure)?;
-            let environment = turborepo_blocking::block_in_place(|| {
-                go_environment(&self.repo_root, &self.probe_env)
-            })
-            .map_err(contribution_failure)?;
-            contributed_packages(&self.repo_root, workspace, &environment, || {
-                turborepo_blocking::block_in_place(|| {
-                    go_toolchain_identity(&self.repo_root, &environment, &self.probe_env)
-                })
-            })
-            .map_err(contribution_failure)
+        let environment =
+            go_environment(&self.repo_root, &self.probe_env).map_err(contribution_failure)?;
+        contributed_packages(&self.repo_root, workspace, &environment, || {
+            go_toolchain_identity(&self.repo_root, &environment, &self.probe_env)
         })
+        .map_err(contribution_failure)
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(self.discover_package_scopes_inner())
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        self.discover_package_scopes_inner()
     }
 }

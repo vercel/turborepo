@@ -8,9 +8,8 @@ use turborepo_repository::{
     package_json::PackageJson,
     package_manager::JsPackageManager,
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+        ToolchainId, WorkspaceRoot,
     },
 };
 use turborepo_repository_watcher::PackageChangeEvent;
@@ -33,32 +32,38 @@ impl RepositoryContributor for NativeContributor {
         self.toolchain.clone()
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let manifest = self
-                .root
-                .join_components(&self.manifest.split('/').collect::<Vec<_>>());
-            Ok(DiscoveredPackages::new(
-                vec![DiscoveredPackage::package(
-                    Some(self.package.into()),
-                    manifest,
-                )],
-                vec![WorkspaceRoot::new(
-                    self.toolchain.as_str(),
-                    self.root.clone(),
-                )],
-            ))
-        })
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let manifest = self
+            .root
+            .join_components(&self.manifest.split('/').collect::<Vec<_>>());
+        Ok(DiscoveredPackages::new(
+            vec![DiscoveredPackage::package(
+                Some(self.package.into()),
+                manifest,
+            )],
+            vec![WorkspaceRoot::new(
+                self.toolchain.as_str(),
+                self.root.clone(),
+            )],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let packages = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                packages.packages(),
-                packages.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let packages = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            packages.packages(),
+            packages.workspace_roots(),
+        ))
     }
 }
 

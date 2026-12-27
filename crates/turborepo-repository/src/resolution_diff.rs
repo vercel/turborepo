@@ -96,9 +96,8 @@ mod test {
         relationships::{DependencyKind, Relationship},
         resolution_diff::{ResolutionDiff, ResolutionDiffContext},
         toolchain::{
-            DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-            DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-            WorkspaceRoot,
+            DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+            ToolchainId, WorkspaceRoot,
         },
     };
 
@@ -114,73 +113,73 @@ mod test {
             ToolchainId::new("gleam")
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-            Box::pin(async move {
-                let app = DiscoveredPackage::package(
-                    Some("gleam-app".to_string()),
-                    self.root.join_components(&["apps", "app", "gleam.toml"]),
-                )
-                .with_native_relationships(vec![Relationship::internal(
-                    "gleam-lib",
-                    DependencyKind::Production,
-                )]);
-                let lib = DiscoveredPackage::package(
-                    Some("gleam-lib".to_string()),
-                    self.root
-                        .join_components(&["packages", "lib", "gleam.toml"]),
-                )
-                .with_native_relationships(Vec::new());
-                let workspace = DiscoveredPackage::aggregate(
-                    "gleam-workspace".to_string(),
-                    self.root.join_component("gleam.toml"),
-                )
-                .with_native_relationships(vec![
-                    Relationship::internal("gleam-app", DependencyKind::Production),
-                    Relationship::internal("gleam-lib", DependencyKind::Production),
-                ]);
+        fn discover_packages(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackages, crate::toolchain::Error> {
+            let app = DiscoveredPackage::package(
+                Some("gleam-app".to_string()),
+                self.root.join_components(&["apps", "app", "gleam.toml"]),
+            )
+            .with_native_relationships(vec![Relationship::internal(
+                "gleam-lib",
+                DependencyKind::Production,
+            )]);
+            let lib = DiscoveredPackage::package(
+                Some("gleam-lib".to_string()),
+                self.root
+                    .join_components(&["packages", "lib", "gleam.toml"]),
+            )
+            .with_native_relationships(Vec::new());
+            let workspace = DiscoveredPackage::aggregate(
+                "gleam-workspace".to_string(),
+                self.root.join_component("gleam.toml"),
+            )
+            .with_native_relationships(vec![
+                Relationship::internal("gleam-app", DependencyKind::Production),
+                Relationship::internal("gleam-lib", DependencyKind::Production),
+            ]);
 
-                Ok(DiscoveredPackages::new(
-                    vec![app, lib, workspace],
-                    vec![WorkspaceRoot::new("gleam", self.root.clone())],
-                )
-                .with_external_resolution(ExternalResolutionDomain::new(
-                    self.domain.clone(),
-                    ToolchainId::new("gleam"),
-                    AnchoredSystemPathBuf::default(),
-                    ["gleam-app", "gleam-lib", "gleam-workspace"].map(String::from),
-                    [AnchoredSystemPathBuf::try_from(GLEAM_LOCK).unwrap()],
-                    ExternalResolutionData::Resolved {
-                        completeness: ResolutionCompleteness::Complete,
-                        packages: vec![
-                            PackageResolution::new(
-                                "gleam-app",
-                                [ExternalPackageIdentity::new("alpha", "1.0.0")],
-                            ),
-                            PackageResolution::new(
-                                "gleam-lib",
-                                [ExternalPackageIdentity::new("beta", "1.0.0")],
-                            ),
-                            PackageResolution::new(
-                                "gleam-workspace",
-                                Vec::<ExternalPackageIdentity>::new(),
-                            ),
-                        ],
-                    },
-                ))
-                .with_change_observation(
-                    ChangeObservation::new().with_resolution_file(GLEAM_LOCK, self.domain.clone()),
-                ))
-            })
+            Ok(DiscoveredPackages::new(
+                vec![app, lib, workspace],
+                vec![WorkspaceRoot::new("gleam", self.root.clone())],
+            )
+            .with_external_resolution(ExternalResolutionDomain::new(
+                self.domain.clone(),
+                ToolchainId::new("gleam"),
+                AnchoredSystemPathBuf::default(),
+                ["gleam-app", "gleam-lib", "gleam-workspace"].map(String::from),
+                [AnchoredSystemPathBuf::try_from(GLEAM_LOCK).unwrap()],
+                ExternalResolutionData::Resolved {
+                    completeness: ResolutionCompleteness::Complete,
+                    packages: vec![
+                        PackageResolution::new(
+                            "gleam-app",
+                            [ExternalPackageIdentity::new("alpha", "1.0.0")],
+                        ),
+                        PackageResolution::new(
+                            "gleam-lib",
+                            [ExternalPackageIdentity::new("beta", "1.0.0")],
+                        ),
+                        PackageResolution::new(
+                            "gleam-workspace",
+                            Vec::<ExternalPackageIdentity>::new(),
+                        ),
+                    ],
+                },
+            ))
+            .with_change_observation(
+                ChangeObservation::new().with_resolution_file(GLEAM_LOCK, self.domain.clone()),
+            ))
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-            Box::pin(async move {
-                let discovered = self.discover_packages().await?;
-                Ok(DiscoveredPackageScopes::from_full_observation(
-                    discovered.packages(),
-                    discovered.workspace_roots(),
-                ))
-            })
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackageScopes, crate::toolchain::Error> {
+            let discovered = self.discover_packages()?;
+            Ok(DiscoveredPackageScopes::from_full_observation(
+                discovered.packages(),
+                discovered.workspace_roots(),
+            ))
         }
     }
 

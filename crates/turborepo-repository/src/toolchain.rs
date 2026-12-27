@@ -534,14 +534,9 @@ pub enum Error {
     Failed(Box<dyn std::error::Error + Send + Sync>),
 }
 
-/// The future returned by [`RepositoryContributor::discover_packages`]. Boxed
-/// so the contributor trait stays object-safe.
 pub type DiscoverPackagesFuture<'a> =
     Pin<Box<dyn Future<Output = Result<DiscoveredPackages, Error>> + Send + 'a>>;
 
-/// The future returned by
-/// [`RepositoryContributor::discover_package_scopes`]. Boxed so the
-/// contributor trait stays object-safe.
 pub type DiscoverPackageScopesFuture<'a> =
     Pin<Box<dyn Future<Output = Result<DiscoveredPackageScopes, Error>> + Send + 'a>>;
 
@@ -786,7 +781,11 @@ pub struct PackageBoundary {
 /// [`RepositoryContributor`]. The implementation lives in
 /// `turborepo-javascript`; core supplies these construction inputs and consumes
 /// the immutable observations.
-pub trait JavaScriptToolchain: RepositoryContributor {
+pub trait JavaScriptToolchain: Send + Sync {
+    fn discover_packages(&self) -> DiscoverPackagesFuture<'_>;
+
+    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_>;
+
     fn discover_preparsed_packages(
         &self,
         package_jsons: HashMap<AbsoluteSystemPathBuf, PackageJson>,
@@ -867,7 +866,7 @@ pub trait RepositoryContributor: Send + Sync {
 
     /// Discover this contributor's packages/scopes and native workspace roots
     /// in one observation envelope.
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_>;
+    fn discover_packages(&self) -> Result<DiscoveredPackages, Error>;
 
     /// Hint that [`RepositoryContributor::discover_packages`] will be
     /// requested, so toolchain subprocesses may start in the background and
@@ -912,7 +911,7 @@ pub trait RepositoryContributor: Send + Sync {
     /// example a malformed manifest). Core does not fall back to
     /// [`RepositoryContributor::discover_packages`] on failure: doing so would
     /// silently run subprocesses for runs that never touch this toolchain.
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_>;
+    fn discover_package_scopes(&self) -> Result<DiscoveredPackageScopes, Error>;
 
     /// Subprocess-free, conservative package inputs for affectedness only.
     /// Separate from identity inventory and authoritative task relationships.
@@ -920,22 +919,12 @@ pub trait RepositoryContributor: Send + Sync {
     /// input across target/feature/marker choices. Unknown inputs must be
     /// marked unresolved. None means this contributor cannot provide static
     /// dependency knowledge.
-    fn discover_static_dependencies(&self) -> DiscoverStaticDependenciesFuture<'_> {
-        Box::pin(async { Ok(None) })
+    fn discover_static_dependencies(
+        &self,
+    ) -> Result<Option<Vec<crate::static_dependencies::StaticPackageDependencies>>, Error> {
+        Ok(None)
     }
 }
-
-pub type DiscoverStaticDependenciesFuture<'a> = Pin<
-    Box<
-        dyn Future<
-                Output = Result<
-                    Option<Vec<crate::static_dependencies::StaticPackageDependencies>>,
-                    Error,
-                >,
-            > + Send
-            + 'a,
-    >,
->;
 
 /// Watch classification projected from immutable change knowledge.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

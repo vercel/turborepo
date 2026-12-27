@@ -20,8 +20,7 @@ use crate::{
     bootstrap::javascript::ResolvedJavaScript,
     repo_files::RepoFiles,
     toolchain::{
-        self, DiscoveredPackageScopes, DiscoveredScopeKind, PackageManifest, ProbeEnv,
-        RepositoryContributor, ToolchainId,
+        self, DiscoveredScopeKind, PackageManifest, ProbeEnv, RepositoryContributor, ToolchainId,
     },
 };
 
@@ -91,7 +90,7 @@ pub trait ToolchainBootstrap: Send + Sync {
     }
 }
 
-type ScopeInventory = Result<DiscoveredPackageScopes, Arc<toolchain::Error>>;
+type ScopeInventory = Result<crate::toolchain::DiscoveredPackageScopes, Arc<toolchain::Error>>;
 
 /// A recognized root and the contributor that can answer membership queries.
 ///
@@ -160,10 +159,9 @@ impl BootstrapWorkspace {
         if !self.root.contains(target) {
             return Ok(false);
         }
-        let inventory = self.inventory.get_or_init(|| {
-            futures::executor::block_on(self.contributor.discover_package_scopes())
-                .map_err(Arc::new)
-        });
+        let inventory = self
+            .inventory
+            .get_or_init(|| self.contributor.discover_package_scopes().map_err(Arc::new));
         let inventory = inventory.as_ref().map_err(|source| BootstrapError {
             toolchain: self.id(),
             path: self.manifest_path.clone(),
@@ -618,9 +616,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackageScope, WorkspaceRoot,
-    };
+    use crate::toolchain::{DiscoveredPackageScope, DiscoveredPackageScopes, WorkspaceRoot};
 
     fn write(root: &AbsoluteSystemPath, path: &str, contents: &str) {
         let path = AbsoluteSystemPathBuf::from_unknown(root, path);
@@ -671,13 +667,17 @@ mod tests {
             ToolchainId::new("fourth")
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackages, crate::toolchain::Error> {
             panic!("bootstrap must never invoke full discovery")
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackageScopes, crate::toolchain::Error> {
             self.inventories.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {
+            {
                 Ok(DiscoveredPackageScopes::new(
                     vec![
                         DiscoveredPackageScope::new(
@@ -695,7 +695,7 @@ mod tests {
                     ],
                     vec![WorkspaceRoot::new("fourth", self.root.clone())],
                 ))
-            })
+            }
         }
     }
 
@@ -744,13 +744,17 @@ mod tests {
             self.inventory.id()
         }
 
-        fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
+        fn discover_package_scopes(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackageScopes, crate::toolchain::Error> {
             self.inventory.discover_package_scopes()
         }
 
-        fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<crate::toolchain::DiscoveredPackages, crate::toolchain::Error> {
             self.full_calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {
+            {
                 use crate::toolchain::{DiscoveredPackage, DiscoveredPackages};
                 let root = &self.inventory.root;
                 Ok(DiscoveredPackages::new(
@@ -770,7 +774,7 @@ mod tests {
                     ],
                     vec![WorkspaceRoot::new("fourth", root.clone())],
                 ))
-            })
+            }
         }
     }
 

@@ -16,9 +16,8 @@ use turborepo_repository::{
     relationships::{DependencyKind, Relationship},
     test_support::StaticPackageDiscovery,
     toolchain::{
-        DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-        DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-        WorkspaceRoot,
+        DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
+        ToolchainId, WorkspaceRoot,
     },
 };
 use turborepo_spanned::Spanned;
@@ -36,65 +35,70 @@ impl RepositoryContributor for GoObservation {
         ToolchainId::GO
     }
 
-    fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-        Box::pin(async move {
-            let native_build = || {
-                NativeTask::command_task(
-                    "build",
-                    "go build".to_string(),
-                    NativeCommandProgram::Tool("go".to_string()),
-                    NativeCommandArguments::new(vec!["build".to_string(), "./...".to_string()]),
-                    None,
-                    WorkingDirectoryPolicy::PackageDirectory,
-                )
-            };
-            let module = |name: &str, directory: &str, relationships| {
-                DiscoveredPackage::package(
-                    Some(name.to_string()),
-                    self.root.join_components(
-                        &directory.split('/').chain(["go.mod"]).collect::<Vec<_>>(),
-                    ),
-                )
-                .with_native_relationships(relationships)
-                .with_native_tasks(vec![native_build()])
-            };
-            let api = module(
-                "api",
-                "apps/api",
-                vec![Relationship::internal("lib", DependencyKind::Production)],
-            );
-            let lib = module("lib", "packages/lib", Vec::new());
-            let workspace = DiscoveredPackage::aggregate(
-                "go-workspace".to_string(),
-                self.root.join_component("go.work"),
-            )
-            .with_native_relationships(vec![
-                Relationship::internal("api", DependencyKind::Production),
-                Relationship::internal("lib", DependencyKind::Production),
-            ])
-            .with_native_tasks(vec![NativeTask::command_task(
-                "typecheck",
-                "go test ./...".to_string(),
+    fn discover_packages(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackages,
+        turborepo_repository::toolchain::Error,
+    > {
+        let native_build = || {
+            NativeTask::command_task(
+                "build",
+                "go build".to_string(),
                 NativeCommandProgram::Tool("go".to_string()),
-                NativeCommandArguments::new(vec!["test".to_string(), "./...".to_string()]),
+                NativeCommandArguments::new(vec!["build".to_string(), "./...".to_string()]),
                 None,
-                WorkingDirectoryPolicy::RepositoryRoot,
-            )]);
-            Ok(DiscoveredPackages::new(
-                vec![api, lib, workspace],
-                vec![WorkspaceRoot::new("go", self.root.clone())],
-            ))
-        })
+                WorkingDirectoryPolicy::PackageDirectory,
+            )
+        };
+        let module = |name: &str, directory: &str, relationships| {
+            DiscoveredPackage::package(
+                Some(name.to_string()),
+                self.root
+                    .join_components(&directory.split('/').chain(["go.mod"]).collect::<Vec<_>>()),
+            )
+            .with_native_relationships(relationships)
+            .with_native_tasks(vec![native_build()])
+        };
+        let api = module(
+            "api",
+            "apps/api",
+            vec![Relationship::internal("lib", DependencyKind::Production)],
+        );
+        let lib = module("lib", "packages/lib", Vec::new());
+        let workspace = DiscoveredPackage::aggregate(
+            "go-workspace".to_string(),
+            self.root.join_component("go.work"),
+        )
+        .with_native_relationships(vec![
+            Relationship::internal("api", DependencyKind::Production),
+            Relationship::internal("lib", DependencyKind::Production),
+        ])
+        .with_native_tasks(vec![NativeTask::command_task(
+            "typecheck",
+            "go test ./...".to_string(),
+            NativeCommandProgram::Tool("go".to_string()),
+            NativeCommandArguments::new(vec!["test".to_string(), "./...".to_string()]),
+            None,
+            WorkingDirectoryPolicy::RepositoryRoot,
+        )]);
+        Ok(DiscoveredPackages::new(
+            vec![api, lib, workspace],
+            vec![WorkspaceRoot::new("go", self.root.clone())],
+        ))
     }
 
-    fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-        Box::pin(async move {
-            let observed = self.discover_packages().await?;
-            Ok(DiscoveredPackageScopes::from_full_observation(
-                observed.packages(),
-                observed.workspace_roots(),
-            ))
-        })
+    fn discover_package_scopes(
+        &self,
+    ) -> Result<
+        turborepo_repository::toolchain::DiscoveredPackageScopes,
+        turborepo_repository::toolchain::Error,
+    > {
+        let observed = self.discover_packages()?;
+        Ok(DiscoveredPackageScopes::from_full_observation(
+            observed.packages(),
+            observed.workspace_roots(),
+        ))
     }
 }
 

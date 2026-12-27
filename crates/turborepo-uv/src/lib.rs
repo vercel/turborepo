@@ -71,9 +71,8 @@ mod prelude {
             TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
         },
         toolchain::{
-            self, DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-            DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, ProbeEnv,
-            RepositoryContributor, ToolchainId, WorkspaceRoot,
+            self, DiscoveredPackage, DiscoveredPackageScope, DiscoveredPackageScopes,
+            DiscoveredPackages, ProbeEnv, RepositoryContributor, ToolchainId, WorkspaceRoot,
         },
     };
 }

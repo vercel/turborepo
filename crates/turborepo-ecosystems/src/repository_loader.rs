@@ -292,13 +292,21 @@ mod tests {
         fn id(&self) -> ToolchainId {
             ToolchainId::new("fake")
         }
-        fn discover_packages(&self) -> turborepo_repository::toolchain::DiscoverPackagesFuture<'_> {
+        fn discover_packages(
+            &self,
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackages,
+            turborepo_repository::toolchain::Error,
+        > {
             panic!("lazy construction must not invoke full discovery")
         }
         fn discover_package_scopes(
             &self,
-        ) -> turborepo_repository::toolchain::DiscoverPackageScopesFuture<'_> {
-            Box::pin(async {
+        ) -> Result<
+            turborepo_repository::toolchain::DiscoveredPackageScopes,
+            turborepo_repository::toolchain::Error,
+        > {
+            {
                 Ok(
                     turborepo_repository::toolchain::DiscoveredPackageScopes::new(
                         Vec::new(),
@@ -308,7 +316,7 @@ mod tests {
                         )],
                     ),
                 )
-            })
+            }
         }
     }
 

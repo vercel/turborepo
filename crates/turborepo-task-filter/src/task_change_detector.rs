@@ -985,9 +985,8 @@ mod tests {
             change_knowledge::ChangeObservation,
             external_resolution::ExternalResolutionDomainId,
             toolchain::{
-                DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
-                DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor, ToolchainId,
-                WorkspaceRoot,
+                DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
+                RepositoryContributor, ToolchainId, WorkspaceRoot,
             },
         };
 
@@ -998,37 +997,43 @@ mod tests {
             fn id(&self) -> ToolchainId {
                 ToolchainId::GO
             }
-            fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
-                Box::pin(async move {
-                    let lib = DiscoveredPackage::package(
-                        Some("go-lib".to_string()),
-                        self.root.join_components(&["packages", "go-lib", "go.mod"]),
-                    );
-                    Ok(DiscoveredPackages::new(
-                        vec![lib],
-                        vec![WorkspaceRoot::new("go", self.root.clone())],
-                    )
-                    .with_change_observation(
-                        ChangeObservation::new()
-                            .with_resolution_file(
-                                "go.work.sum",
-                                ExternalResolutionDomainId::from_static("go"),
-                            )
-                            .with_resolution_file(
-                                "packages/go-lib/go.sum",
-                                ExternalResolutionDomainId::from_static("go"),
-                            ),
-                    ))
-                })
+            fn discover_packages(
+                &self,
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackages,
+                turborepo_repository::toolchain::Error,
+            > {
+                let lib = DiscoveredPackage::package(
+                    Some("go-lib".to_string()),
+                    self.root.join_components(&["packages", "go-lib", "go.mod"]),
+                );
+                Ok(DiscoveredPackages::new(
+                    vec![lib],
+                    vec![WorkspaceRoot::new("go", self.root.clone())],
+                )
+                .with_change_observation(
+                    ChangeObservation::new()
+                        .with_resolution_file(
+                            "go.work.sum",
+                            ExternalResolutionDomainId::from_static("go"),
+                        )
+                        .with_resolution_file(
+                            "packages/go-lib/go.sum",
+                            ExternalResolutionDomainId::from_static("go"),
+                        ),
+                ))
             }
-            fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
-                Box::pin(async move {
-                    let discovered = self.discover_packages().await?;
-                    Ok(DiscoveredPackageScopes::from_full_observation(
-                        discovered.packages(),
-                        discovered.workspace_roots(),
-                    ))
-                })
+            fn discover_package_scopes(
+                &self,
+            ) -> Result<
+                turborepo_repository::toolchain::DiscoveredPackageScopes,
+                turborepo_repository::toolchain::Error,
+            > {
+                let discovered = self.discover_packages()?;
+                Ok(DiscoveredPackageScopes::from_full_observation(
+                    discovered.packages(),
+                    discovered.workspace_roots(),
+                ))
             }
         }
 

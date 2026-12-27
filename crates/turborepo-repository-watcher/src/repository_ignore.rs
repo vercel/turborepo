@@ -111,7 +111,7 @@ impl RepositoryIgnore {
     ) -> Result<(Vec<PathBuf>, bool), tokio::task::JoinError> {
         let _refresh = self.refresh_lock.lock().await;
         let previous_controls = self.control_paths();
-        let snapshot = tokio::task::spawn_blocking(load).await?;
+        let snapshot = turborepo_blocking::spawn_blocking(load).await?;
         let changed = self.install_snapshot(snapshot);
         Ok((previous_controls, changed))
     }
