@@ -667,29 +667,27 @@ impl NpmLockfile {
     /// shared dependencies produces one entry per dependency rather than one
     /// per path.
     fn stranded_placement(new_key: &str, dep: &str, wrong_key: Option<&str>) -> String {
-        let mut candidates = vec![format!("{new_key}/node_modules/{dep}")];
+        let mut deeper = format!("{new_key}/node_modules/{dep}");
+        if wrong_key == Some(deeper.as_str()) {
+            return deeper;
+        }
         let mut curr = Some(new_key);
         while let Some(key) = curr {
             let parent = Self::npm_path_parent(key);
-            match parent {
-                Some(p) => candidates.push(format!("{p}node_modules/{dep}")),
-                None => {
-                    let root = format!("node_modules/{dep}");
-                    if candidates.last() != Some(&root) {
-                        candidates.push(root);
-                    }
-                }
+            let slot = match parent {
+                Some(parent) => format!("{parent}node_modules/{dep}"),
+                None => format!("node_modules/{dep}"),
+            };
+            if wrong_key == Some(slot.as_str()) {
+                return deeper;
             }
+            if parent.is_none() {
+                return slot;
+            }
+            deeper = slot;
             curr = parent;
         }
-
-        match wrong_key.and_then(|wrong| candidates.iter().position(|slot| slot == wrong)) {
-            Some(pos) if pos > 0 => candidates[pos - 1].clone(),
-            Some(_) => candidates.swap_remove(0),
-            None => candidates
-                .pop()
-                .unwrap_or_else(|| format!("node_modules/{dep}")),
-        }
+        format!("node_modules/{dep}")
     }
 
     fn is_resolved_by_any_consumer(packages: &HashMap<String, NpmPackage>, dep_key: &str) -> bool {
