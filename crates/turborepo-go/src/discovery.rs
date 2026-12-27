@@ -556,7 +556,10 @@ pub(super) fn module_imports(
     let mut providers = HashMap::new();
     for package in packages {
         let package = package.ok()?;
-        if package.error.is_some() {
+        // `go list -deps` emits an error-bearing placeholder for a dependency
+        // that has not been generated yet. The importing package still reports
+        // that import path, so only errors on matched packages are incomplete.
+        if package.error.is_some() && !package.dep_only {
             return None;
         }
         if let (Some(module), false) = (&package.module, package.import_path.is_empty()) {

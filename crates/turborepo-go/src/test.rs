@@ -2674,6 +2674,58 @@ fn symlinked_member_does_not_fail_large_workspace_discovery() {
     assert!(linked.root_source_inputs.is_none());
 }
 
+#[test]
+fn generated_dependency_placeholder_does_not_fail_large_workspace_discovery() {
+    if !turborepo_testkit::require_tool("go") {
+        return;
+    }
+    let tempdir = tempfile::tempdir().unwrap();
+    let root = resolution_root(&tempdir);
+    let mut layout = (0..64)
+        .map(|index| {
+            (
+                format!("services/svc{index}"),
+                format!("example.com/svc{index}"),
+                String::new(),
+            )
+        })
+        .collect::<Vec<_>>();
+    layout.push((
+        "apps/api".to_string(),
+        "example.com/api".to_string(),
+        "module example.com/api\n\ngo 1.22\n".to_string(),
+    ));
+    write_workspace(
+        &root,
+        &layout
+            .iter()
+            .map(|(dir, module_path, contents)| {
+                (dir.as_str(), module_path.as_str(), contents.as_str())
+            })
+            .collect::<Vec<_>>(),
+    );
+    join_relative_path(&root, "apps/api")
+        .unwrap()
+        .join_component("main.go")
+        .create_with_contents(
+            "package main\n\nimport _ \"example.com/api/generated\"\nfunc main() {}\n",
+        )
+        .unwrap();
+
+    let workspace =
+        discover_workspace(&root).expect("generated dependencies must not fail discovery");
+    assert_eq!(workspace.modules.len(), 65);
+    let api = workspace
+        .modules
+        .iter()
+        .find(|module| module.module_path == "example.com/api")
+        .expect("api module");
+    assert!(
+        api.relationships.is_empty(),
+        "direct imports of missing generated packages must not force unrelated relationships"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn only_members_reached_through_an_in_repository_symlink_resolve_elsewhere() {
