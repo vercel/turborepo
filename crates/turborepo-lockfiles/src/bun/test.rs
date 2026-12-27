@@ -3753,3 +3753,72 @@ fn test_prune_does_not_loop_on_malformed_nested_package_names() {
     assert!(reparsed.data.packages.contains_key("parent/@scope"));
     assert!(!reparsed.data.packages.contains_key("@scope"));
 }
+
+// A contributor-controlled lockfile can nest the same hoisted ident under
+// many sibling scopes. Searching every package for each copy's nearest
+// ancestor is quadratic in the number of copies; pruning this many nested
+// copies must stay linear.
+#[test]
+fn test_prune_many_redundant_nested_copies_stays_linear() {
+    const COUNT: usize = 20_000;
+    let mut dependencies = serde_json::Map::new();
+    let mut packages = serde_json::Map::new();
+    packages.insert(
+        "victim".to_string(),
+        json!(["victim@1.0.0", "", {}, "sha512-victim"]),
+    );
+    let mut unresolved_deps = std::collections::BTreeMap::new();
+    for index in 0..COUNT {
+        let parent = format!("parent-{index}");
+        dependencies.insert(parent.clone(), json!("1.0.0"));
+        unresolved_deps.insert(parent.clone(), "1.0.0".to_string());
+        packages.insert(
+            parent.clone(),
+            json!([
+                format!("{parent}@1.0.0"),
+                "",
+                { "dependencies": { "victim": "1.0.0" } },
+                "sha512-parent"
+            ]),
+        );
+        packages.insert(
+            format!("{parent}/victim"),
+            json!(["victim@1.0.0", "", {}, "sha512-victim"]),
+        );
+    }
+    let contents = serde_json::to_string(&json!({
+        "lockfileVersion": 1,
+        "workspaces": {
+            "": { "name": "monorepo" },
+            "apps/web": { "name": "web", "dependencies": dependencies }
+        },
+        "packages": packages
+    }))
+    .unwrap();
+
+    let lockfile = BunLockfile::from_str(&contents).unwrap();
+    let closure = crate::transitive_closure(&lockfile, "apps/web", unresolved_deps, false).unwrap();
+    let package_idents: Vec<String> = closure.iter().map(|pkg| pkg.key.clone()).collect();
+
+    let started = std::time::Instant::now();
+    let subgraph = lockfile
+        .subgraph(&["apps/web".into()], &package_idents)
+        .unwrap();
+    let elapsed = started.elapsed();
+    let pruned = subgraph.lockfile().unwrap();
+
+    assert_eq!(
+        pruned
+            .packages
+            .keys()
+            .filter(|key| key.ends_with("/victim"))
+            .count(),
+        0
+    );
+    assert!(pruned.packages.contains_key("victim"));
+    assert_eq!(pruned.packages.len(), COUNT + 1);
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "pruning {COUNT} redundant nested copies took {elapsed:?}"
+    );
+}

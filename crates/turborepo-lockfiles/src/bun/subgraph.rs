@@ -45,6 +45,80 @@ fn workspace_dependency_target<'a>(name: &'a str, version: &'a str) -> Option<&'
     }
 }
 
+/// Package entries that provide one package name from an ancestor scope.
+///
+/// A package key `{scope}/{name}` is inserted under `scope` in a byte trie, so
+/// finding the nearest ancestor that provides `name` walks only the nested
+/// key's own scope string instead of scanning every package. A trie keeps the
+/// lookup linear in the key length even when a contributor controls the
+/// depth and breadth of the scopes.
+struct ScopeTrie {
+    nodes: Vec<ScopeNode>,
+}
+
+#[derive(Default)]
+struct ScopeNode {
+    children: Vec<(u8, usize)>,
+    ident: Option<String>,
+}
+
+impl ScopeNode {
+    fn child(&self, byte: u8) -> Option<usize> {
+        self.children
+            .binary_search_by_key(&byte, |&(b, _)| b)
+            .ok()
+            .map(|index| self.children[index].1)
+    }
+
+    fn insert_child(&mut self, byte: u8, child: usize) {
+        let index = self.children.partition_point(|&(b, _)| b < byte);
+        self.children.insert(index, (byte, child));
+    }
+}
+
+impl ScopeTrie {
+    fn new() -> Self {
+        Self {
+            nodes: vec![ScopeNode::default()],
+        }
+    }
+
+    fn insert(&mut self, scope: &str, ident: &str) {
+        let mut node = 0;
+        for &byte in scope.as_bytes() {
+            let next = match self.nodes[node].child(byte) {
+                Some(next) => next,
+                None => {
+                    let next = self.nodes.len();
+                    self.nodes.push(ScopeNode::default());
+                    self.nodes[node].insert_child(byte, next);
+                    next
+                }
+            };
+            node = next;
+        }
+        self.nodes[node].ident = Some(ident.to_string());
+    }
+
+    fn nearest_ancestor(&self, scope: &str) -> Option<&str> {
+        let bytes = scope.as_bytes();
+        let mut node = 0;
+        let mut nearest = None;
+        for &byte in bytes {
+            if byte == b'/'
+                && let Some(ident) = self.nodes[node].ident.as_deref()
+            {
+                nearest = Some(ident);
+            }
+            let Some(next) = self.nodes[node].child(byte) else {
+                break;
+            };
+            node = next;
+        }
+        nearest
+    }
+}
+
 impl BunLockfile {
     fn include_duplicate_alias_children(&self, pruned_data: &mut BunLockfileData) {
         loop {
@@ -1007,6 +1081,33 @@ impl BunLockfile {
             })
             .collect();
 
+        if hoisted_idents.is_empty() {
+            return;
+        }
+
+        let mut ancestor_scopes: HashMap<&str, ScopeTrie> = HashMap::new();
+        for (key, entry) in &pruned_data.packages {
+            let Some(last_slash) = key.rfind('/') else {
+                continue;
+            };
+            let last_segment = &key[last_slash + 1..];
+            if hoisted_idents.contains_key(last_segment) {
+                ancestor_scopes
+                    .entry(last_segment)
+                    .or_insert_with(ScopeTrie::new)
+                    .insert(&key[..last_slash], &entry.ident);
+            }
+            if let Some(prev_slash) = key[..last_slash].rfind('/') {
+                let scoped_name = &key[prev_slash + 1..];
+                if hoisted_idents.contains_key(scoped_name) {
+                    ancestor_scopes
+                        .entry(scoped_name)
+                        .or_insert_with(ScopeTrie::new)
+                        .insert(&key[..prev_slash], &entry.ident);
+                }
+            }
+        }
+
         let redundant_keys: Vec<String> = pruned_data
             .packages
             .iter()
@@ -1026,23 +1127,14 @@ impl BunLockfile {
                 let parent_scope = key.strip_suffix(&suffix)?;
                 // Find the nearest ancestor scope (longest strict prefix-scope
                 // of parent_scope) that also provides `name`.
-                let nearest = pruned_data
-                    .packages
-                    .iter()
-                    .filter_map(|(other_key, other_entry)| {
-                        let anc = other_key.strip_suffix(&suffix)?;
-                        let descends =
-                            parent_scope == anc || parent_scope.starts_with(&format!("{anc}/"));
-                        (anc.len() < parent_scope.len() && descends)
-                            .then_some((anc.len(), &other_entry.ident))
-                    })
-                    .max_by_key(|(len, _)| *len)
-                    .map(|(_, ident)| ident);
+                let nearest = ancestor_scopes
+                    .get(name)
+                    .and_then(|trie| trie.nearest_ancestor(parent_scope));
                 // Without this entry, resolution falls to the nearest ancestor
                 // (or the hoisted top-level when none). Redundant only if that
                 // resolves to the same ident.
-                let resolves_to = nearest.unwrap_or(&entry.ident);
-                (resolves_to == &entry.ident).then(|| key.clone())
+                let resolves_to = nearest.unwrap_or(entry.ident.as_str());
+                (resolves_to == entry.ident).then(|| key.clone())
             })
             .collect();
         for key in redundant_keys {
