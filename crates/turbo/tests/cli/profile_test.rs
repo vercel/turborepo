@@ -149,6 +149,45 @@ fn test_anon_profile_default_filename() {
 }
 
 #[test]
+fn test_profile_does_not_record_environment_values() {
+    let tempdir = tempfile::tempdir().unwrap();
+    setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();
+
+    const SENTINEL: &str = "sentinel-profile-environment-secret";
+    for (args, trace_name) in [
+        (
+            &["build", "--dry=json", "--profile=dry.trace"][..],
+            "dry.trace",
+        ),
+        (
+            &["build", "--summarize", "--profile=summary.trace"][..],
+            "summary.trace",
+        ),
+    ] {
+        let output = run_turbo_with_env(
+            tempdir.path(),
+            args,
+            &[("UNRELATED_PROFILE_SECRET", SENTINEL)],
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let trace_path = tempdir.path().join(trace_name);
+        assert!(trace_path.exists(), "{trace_name} should exist");
+        let trace_contents = fs::read_to_string(&trace_path).unwrap();
+        let _: serde_json::Value =
+            serde_json::from_str(&trace_contents).expect("trace file should be valid JSON");
+        assert!(
+            !trace_contents.contains(SENTINEL),
+            "{trace_name} recorded an environment variable value"
+        );
+    }
+}
+
+#[test]
 fn test_profile_no_tasks_generates_markdown() {
     let tempdir = tempfile::tempdir().unwrap();
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false).unwrap();

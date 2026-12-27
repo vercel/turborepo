@@ -309,14 +309,10 @@ impl RunTracker {
     }
 
     #[expect(clippy::too_many_arguments)]
-    #[tracing::instrument(skip(
-        repo_root,
-        package_inference_root,
-        summary,
-        packages,
-        global_hash_summary,
-        task_factory,
-    ))]
+    #[tracing::instrument(
+        skip_all,
+        fields(exit_code, global_env_mode = ?global_env_mode)
+    )]
     pub async fn to_summary<'a, E, H>(
         self,
         repo_root: &'a AbsoluteSystemPath,
