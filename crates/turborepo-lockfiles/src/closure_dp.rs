@@ -938,6 +938,66 @@ lodash@^4.0.0, lodash@^4.17.0:
     }
 
     #[test]
+    fn test_fallback_handles_deep_chain() {
+        // The importer-shadowed edge forces the DP to fall back, sending this
+        // deep chain through the legacy walk; that walk must not consume the
+        // native stack per dependency level.
+        const DEPTH: usize = 40_000;
+        let mut yaml = String::from("lockfileVersion: '6.0'\n\nimporters:\n\n");
+        yaml.push_str("  .:\n    dependencies:\n");
+        yaml.push_str("      chain-0:\n        specifier: ^1.0.0\n        version: 1.0.0\n");
+        yaml.push_str(
+            "      shadowed:\n        specifier: 1.0.0\n        version: 1.0.0(peer@2.0.0)\n",
+        );
+        yaml.push_str("  packages/a:\n    dependencies:\n");
+        yaml.push_str("      chain-0:\n        specifier: ^1.0.0\n        version: 1.0.0\n");
+        yaml.push_str("\npackages:\n");
+        for level in 0..DEPTH {
+            yaml.push_str(&format!("\n  /chain-{level}@1.0.0:\n"));
+            yaml.push_str(&format!(
+                "    resolution: {{integrity: sha512-chain{level}}}\n"
+            ));
+            yaml.push_str("    dependencies:\n");
+            if level + 1 < DEPTH {
+                yaml.push_str(&format!("      chain-{}: 1.0.0\n", level + 1));
+            } else {
+                yaml.push_str("      shadowed: 1.0.0\n");
+            }
+        }
+        yaml.push_str("\n  /shadowed@1.0.0:\n");
+        yaml.push_str("    resolution: {integrity: sha512-shadowed}\n");
+        yaml.push_str("\n  /shadowed@1.0.0(peer@2.0.0):\n");
+        yaml.push_str("    resolution: {integrity: sha512-shadowedpeer}\n");
+        yaml.push_str("\n  /peer@2.0.0:\n");
+        yaml.push_str("    resolution: {integrity: sha512-peer}\n");
+
+        let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).expect("parse");
+        let workspaces = workspaces_of(&lockfile);
+        let resolver = crate::Lockfile::transitive_edge_resolver(&lockfile)
+            .expect("pnpm supports edge resolution");
+        let dp = all_transitive_closures_dp(&lockfile, resolver.as_ref(), &workspaces, false)
+            .expect("dp run");
+        assert!(dp.is_none(), "shadowed edge must force fallback");
+
+        let closures = crate::all_transitive_closures_sorted(&lockfile, workspaces.clone(), false)
+            .expect("closures");
+        for workspace in ["packages/a", "."] {
+            let closure = &closures[workspace];
+            assert_eq!(closure.len(), DEPTH + 1, "{workspace} closure size");
+            let keys: Vec<&str> = closure.iter().map(|pkg| pkg.key.as_str()).collect();
+            assert!(keys.iter().any(|key| key.contains("chain-0@1.0.0")));
+            assert!(
+                keys.iter()
+                    .any(|key| key.contains(&format!("chain-{}@1.0.0", DEPTH - 1)))
+            );
+            let shadowed_with_peer = keys
+                .iter()
+                .any(|key| key.contains("shadowed@1.0.0") && key.contains("peer@2.0.0"));
+            assert_eq!(shadowed_with_peer, workspace == ".");
+        }
+    }
+
+    #[test]
     fn test_dp_falls_back_on_divergent_edge() {
         // Workspace `.` pins `shadowed` with an exact specifier equal to
         // the transitive version string but resolving to a peer-suffixed
