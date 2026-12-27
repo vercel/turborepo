@@ -275,7 +275,7 @@ When you edit a test, Turborepo still runs Cargo on a task cache miss. On a fres
 
 The first successful run with no matching archive saves one if sccache produced entries. Later runs use a private copy and leave the archive unchanged. Editing Rust source alone does not change the archive key. The key includes the compiler, sccache version, host platform, Cargo arguments, build settings, root manifest, and lockfile.
 
-Use the same absolute checkout path across CI workers. sccache includes the working directory in its Rust cache keys, so workers at different paths use separate archives.
+CI workers can share the archive across different checkout paths. Turborepo tells sccache to ignore the checkout root when matching compiler entries. Crates that read `CARGO_MANIFEST_DIR` or `CARGO_MANIFEST_PATH` with `env!` or `option_env!` still rebuild when those paths change. This protection does not cover [procedural macros that read paths directly from the environment](https://github.com/mozilla/sccache/blob/v0.23.0/docs/Rust.md).
 
 This applies to inferred, cacheable `build` and `test` commands on x64 and Arm64 macOS and Linux. Turborepo uses the default `target/` directory and skips the compiler cache if the profile already exists or you configured a compiler wrapper. It downloads a pinned sccache release into the user tool store on first use and verifies its checksum. If the tool is unavailable, Cargo runs normally.
 

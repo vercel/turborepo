@@ -1664,17 +1664,58 @@ fn test_command_override_on_cargo_packages() {
 #[test]
 #[ignore = "downloads the pinned sccache release into an isolated store"]
 fn cargo_reuses_compiler_entries_without_republishing_on_a_miss() {
-    let temp = cargo_tempdir();
+    let first = cargo_tempdir();
+    let second = cargo_tempdir();
     let store = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    setup_cargo_pure_workspace(dir);
-    configure_build_without_outputs(dir);
-    let build = || {
+    let cache = tempfile::tempdir().unwrap();
+    for dir in [first.path(), second.path()] {
+        setup_cargo_pure_workspace(dir);
+        configure_build_without_outputs(dir);
+        // lib-a is portable. The second library must keep its own manifest path.
+        let dep = dir.join("crates/location");
+        fs::create_dir_all(dep.join("src")).unwrap();
+        fs::write(
+            dep.join("Cargo.toml"),
+            "[package]\nname='location'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(
+            dep.join("src/lib.rs"),
+            r#"pub const PATH: &str = env!("CARGO_MANIFEST_DIR");"#,
+        )
+        .unwrap();
+        let app = dir.join("crates/app/Cargo.toml");
+        let manifest = fs::read_to_string(&app).unwrap();
+        fs::write(
+            app,
+            format!("{manifest}\nlocation = {{ path = '../location' }}\n"),
+        )
+        .unwrap();
+        assert_command_success(
+            &cargo_command(dir)
+                .args(["generate-lockfile", "--offline"])
+                .output()
+                .unwrap(),
+            "generate lockfile",
+        );
+    }
+    let build = |dir: &Path| {
+        // Match Cargo's working directory spelling for the checkout-local
+        // CARGO_HOME, including on macOS where /var aliases /private/var.
+        let dir = dir.canonicalize().unwrap();
         // Let Cargo build the path dependency. A preceding lib-a#build
         // would populate the profile, which we intentionally never replace.
         let output = run_turbo_with_env(
-            dir,
-            &["run", "app#build", "--only", "--cache=local:rw", "-vv"],
+            &dir,
+            &[
+                "run",
+                "app#build",
+                "--only",
+                "--cache=local:rw",
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "-vv",
+            ],
             &[
                 ("TURBO_TOOL_STORE", store.path().to_str().unwrap()),
                 ("CARGO_INCREMENTAL", "0"),
@@ -1688,15 +1729,15 @@ fn cargo_reuses_compiler_entries_without_republishing_on_a_miss() {
             String::from_utf8_lossy(&output.stderr)
         )
     };
-    let cold = build();
+    let cold = build(first.path());
     assert!(cold.contains("saving compiler cache"), "{cold}");
-    fs::remove_dir_all(dir.join("target")).unwrap();
+    let dir = second.path();
     fs::write(
         dir.join("crates/app/src/main.rs"),
-        r#"fn main() { println!("edited {}", lib_a::greeting()); }"#,
+        r#"fn main() { println!("edited {} {}", lib_a::greeting(), location::PATH); }"#,
     )
     .unwrap();
-    let warm = build();
+    let warm = build(dir);
     assert!(
         warm.contains("app:build: cache miss") && warm.contains("restored compiler cache"),
         "{warm}"
@@ -1707,10 +1748,16 @@ fn cargo_reuses_compiler_entries_without_republishing_on_a_miss() {
     let result = std::process::Command::new(&binary).output().unwrap();
     assert_eq!(
         String::from_utf8(result.stdout).unwrap().trim(),
-        "edited hello from lib-a"
+        format!(
+            "edited hello from lib-a {}",
+            dir.join("crates/location")
+                .canonicalize()
+                .unwrap()
+                .display()
+        )
     );
     fs::remove_dir_all(dir.join("target")).unwrap();
-    let hit = build();
+    let hit = build(dir);
     assert!(hit.contains("app:build: cache hit"), "{hit}");
     assert!(!hit.contains("restored compiler cache"));
     assert!(binary.is_file());

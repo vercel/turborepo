@@ -711,7 +711,7 @@ fn build_state_tracks_compatibility_not_test_selection_or_workspace_edits() {
         "v1",
     )
     .unwrap();
-    assert_ne!(key.key, relocated.key);
+    assert_eq!(key.key, relocated.key);
     write(&root, &["src", "lib.rs"], "// changed");
     test.args(["--", "different_test"]);
     assert_eq!(key, plan(&test).unwrap());

@@ -53,7 +53,10 @@ impl TaskCache {
         let Some(seed) = self.load_seed(key).await? else {
             return Ok(None);
         };
-        block_in_place(|| CompilerCache::start(binary, seed)).map(Some)
+        block_in_place(|| {
+            CompilerCache::start(binary, seed, self.run_cache.repo_root.as_std_path())
+        })
+        .map(Some)
     }
 
     pub(super) async fn load_seed(&self, key: String) -> Result<Option<Seed>, Error> {
@@ -107,16 +110,20 @@ impl TaskCache {
 /// the caller's daemon, cache credentials, or global sccache configuration.
 pub struct CompilerCache {
     binary: PathBuf,
+    basedirs: OsString,
     control: TempDir,
     seed: Option<Seed>,
 }
 
 impl CompilerCache {
-    fn start(binary: PathBuf, seed: Seed) -> Result<Self, Error> {
+    fn start(binary: PathBuf, seed: Seed, repo: &Path) -> Result<Self, Error> {
         let control = private_dir()?;
         fs::write(control.path().join("config"), b"")?;
         let server = Self {
             binary,
+            // Reject roots containing the path separator rather than stripping
+            // unrelated prefixes from compiler keys.
+            basedirs: std::env::join_paths([fs::canonicalize(repo)?])?,
             control,
             seed: Some(seed),
         };
@@ -137,6 +144,14 @@ impl CompilerCache {
                 "SCCACHE_SERVER_UDS",
                 self.control.path().join("socket").into_os_string(),
             ),
+            ("SCCACHE_BASEDIRS", self.basedirs.clone()),
+            // Crates that embed these values via env! must rebuild after a move.
+            (
+                "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS",
+                "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH".into(),
+            ),
+            // Keep Cargo's incremental builds working without caching those crates.
+            ("SCCACHE_ALLOW_INCREMENTAL", "1".into()),
             ("SCCACHE_IGNORE_SERVER_IO_ERROR", "1".into()),
             ("SCCACHE_IDLE_TIMEOUT", "60".into()),
         ];
@@ -203,6 +218,11 @@ fn entries(root: &Path) -> Result<Vec<AnchoredSystemPathBuf>, Error> {
             return Err(io::Error::from(io::ErrorKind::InvalidData).into());
         }
         if entry.file_type().is_dir() {
+            continue;
+        }
+        // sccache creates a backup exclusion marker, not a compiler entry.
+        if entry.depth() == 1 && entry.file_type().is_file() && entry.file_name() == "CACHEDIR.TAG"
+        {
             continue;
         }
         let name = entry

@@ -62,7 +62,7 @@ pub(super) fn plan(
             || name.starts_with("CARGO_TARGET_")
             || matches!(
                 name.as_str(),
-                "CARGO_BUILD_TARGET_DIR" | "CARGO_BUILD_ARTIFACT_DIR" | "CARGO_HOME"
+                "CARGO_BUILD_TARGET_DIR" | "CARGO_BUILD_ARTIFACT_DIR"
             )
         {
             let value = value?.to_str()?;
@@ -96,13 +96,13 @@ pub(super) fn plan(
     if directory.as_std_path().symlink_metadata().is_ok() {
         return None;
     }
+    // The layout check already established the default target directory.
+    // Its absolute path must not partition the archive by checkout.
+    env.remove("CARGO_TARGET_DIR");
     let mut hash = Sha256::new();
     hash.update(
         serde_json::to_vec(&(
             "cargo-sccache-v1",
-            // sccache 0.16 hashes rustc's working directory, even with
-            // SCCACHE_BASEDIRS. Don't download a seed with no usable entries.
-            checkout.to_str()?,
             version,
             compiler.as_ref(),
             workspace.host_target.as_deref()?,

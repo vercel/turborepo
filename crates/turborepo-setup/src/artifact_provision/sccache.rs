@@ -15,30 +15,30 @@ use crate::{
     source_policy::ToolDownloadPolicy,
 };
 
-pub const VERSION: &str = "0.16.0";
+pub const VERSION: &str = "0.23.0";
 
-// SHA-256 of the release archives at https://github.com/mozilla/sccache/releases/tag/v0.16.0.
+// SHA-256 of the release archives at https://github.com/mozilla/sccache/releases/tag/v0.23.0.
 fn plan() -> Option<ArtifactPlan> {
     let (platform, target, digest) = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => (
             Platform::MacosArm64,
             "aarch64-apple-darwin",
-            "ded590cae2c72042c61178632906bef62d635fa20d45f8b22110a2241f430960",
+            "7fb58b9f629842d2922912ba81ef27b06c41f32e2b5b44db389b4a98da55753b",
         ),
         ("macos", "x86_64") => (
             Platform::MacosX64,
             "x86_64-apple-darwin",
-            "f7dbd055db75a938ab1539f5316c5d08e73a1b94c40ab170ddcc617f5bf18343",
+            "39bb185430daf7bb3fce6e1ddc5be4d97a1cb6824031818d29a1e10ebd1ebf37",
         ),
         ("linux", "aarch64") => (
             Platform::LinuxArm64Musl,
             "aarch64-unknown-linux-musl",
-            "f73a5c39f96bb6ebb89cc7915cf182260d4cbf30765322c5e793d0fe8bd80784",
+            "1fbb6f1e11cd2ffff123b448c45d4b436f79f308a7134a9f1bfb3f1138109007",
         ),
         ("linux", "x86_64") => (
             Platform::LinuxX64Musl,
             "x86_64-unknown-linux-musl",
-            "aec995a83ad3dff3d14b6314e08858b7b73d35ca85a5bcf3d3a9ec07dee35588",
+            "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb",
         ),
         _ => return None,
     };

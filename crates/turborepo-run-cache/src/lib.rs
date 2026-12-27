@@ -2237,11 +2237,13 @@ mod test {
         let file = "a".repeat(64);
         let key = "compiler-key".to_owned();
         let first = task.load_seed(key.clone()).await.unwrap().unwrap();
+        std::fs::write(first.directory.path().join("CACHEDIR.TAG"), b"marker").unwrap();
         std::fs::write(first.directory.path().join(&file), b"original").unwrap();
         task.pending_state = Some(first);
         task.save_build_state().await;
         task.run_cache.cache.wait().await.unwrap();
         let next = task.load_seed(key.clone()).await.unwrap().unwrap();
+        assert!(!next.directory.path().join("CACHEDIR.TAG").exists());
         let path = next.directory.path().join(&file);
         assert_eq!(std::fs::read(&path).unwrap(), b"original");
         std::fs::write(&path, b"changed").unwrap();
