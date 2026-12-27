@@ -4916,4 +4916,36 @@ snapshots:
         assert_eq!(v6("sha512-first"), v6("sha512-first"));
         assert_ne!(v6("sha512-first"), v6("sha512-second"));
     }
+
+    #[test]
+    fn test_resolves_multibyte_snapshot_key() {
+        let yaml = r#"lockfileVersion: '9.0'
+
+importers:
+  apps/web:
+    dependencies:
+      pkg:
+        specifier: ^1.0.0
+        version: "é@1.0.0"
+
+packages:
+  "é@1.0.0":
+    resolution: {integrity: sha512-abc}
+
+snapshots:
+  "é@1.0.0": {}
+"#;
+        let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+        let package = lockfile
+            .resolve_package("apps/web", "pkg", "^1.0.0")
+            .unwrap()
+            .expect("multibyte snapshot key should resolve");
+        assert_eq!(package.key, "é@1.0.0");
+        assert_eq!(package.version, "1.0.0");
+
+        let closures =
+            crate::all_transitive_closures_sorted(&lockfile, lockfile.test_workspaces(), false)
+                .unwrap();
+        assert_eq!(closures["apps/web"], vec![std::sync::Arc::new(package)]);
+    }
 }

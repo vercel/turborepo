@@ -99,10 +99,11 @@ fn parse_dep_path_v9(input: &str) -> Result<DepPath<'_>, Error> {
     if input.is_empty() {
         return Err(Error::MissingAt(input.to_owned()));
     }
-    let sep_index = input[1..]
-        .find('@')
-        .ok_or_else(|| Error::MissingAt(input.to_owned()))?
-        + 1;
+    let sep_index = input
+        .char_indices()
+        .skip(1)
+        .find_map(|(idx, ch)| (ch == '@').then_some(idx))
+        .ok_or_else(|| Error::MissingAt(input.to_owned()))?;
     // Need to check if sep_index is valid index
     if sep_index >= input.len() {
         return Err(Error::MissingVersion(input.to_owned()));
@@ -190,6 +191,9 @@ mod tests {
 
     #[test_case("foo@1.0.0", DepPath::new("foo", "1.0.0") ; "basic v7")]
     #[test_case("@scope/foo@1.0.0", DepPath::new("@scope/foo", "1.0.0") ; "scope v7")]
+    #[test_case("é@1.0.0", DepPath::new("é", "1.0.0") ; "multibyte name v7")]
+    #[test_case("@é/foo@1.0.0", DepPath::new("@é/foo", "1.0.0") ; "multibyte scope v7")]
+    #[test_case("é@1.0.0(peer@2.0.0)", DepPath::new("é", "1.0.0").with_peer_suffix(Some("(peer@2.0.0)")) ; "multibyte name with peer v7")]
     #[test_case("foo@1.0.0(bar@1.2.3)", DepPath::new("foo", "1.0.0").with_peer_suffix(Some("(bar@1.2.3)")) ; "peer v7")]
     #[test_case(
         "eslint-module-utils@2.8.0(@typescript-eslint/parser@6.12.0(eslint@8.57.0)(typescript@5.3.3))",
@@ -199,6 +203,16 @@ mod tests {
     fn dep_path_parse_v7_tests(s: &str, expected: DepPath) {
         let actual = parse_dep_path_v9(s).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn dep_path_parse_v9_multibyte_without_separator_errors() {
+        for input in ["é", "✅", "éé"] {
+            assert!(
+                matches!(parse_dep_path_v9(input), Err(Error::MissingAt(_))),
+                "expected MissingAt for {input:?}"
+            );
+        }
     }
 
     #[test_case("/@babel/helper-string-parser/7.19.4(patch_hash=wjhgmpzh47qmycrzgpeyoyh3ce)(@babel/core@7.21.0)", Some("wjhgmpzh47qmycrzgpeyoyh3ce"); "v6 patch")]
