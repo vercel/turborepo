@@ -17,12 +17,12 @@ use std::{
 };
 
 #[cfg(not(windows))]
-pub(super) fn status(command: &mut Command) -> io::Result<ExitStatus> {
+pub fn status(command: &mut Command) -> io::Result<ExitStatus> {
     command.status()
 }
 
 #[cfg(windows)]
-pub(super) fn status(command: &mut Command) -> io::Result<ExitStatus> {
+pub fn status(command: &mut Command) -> io::Result<ExitStatus> {
     use std::os::windows::{io::AsRawHandle, process::CommandExt};
 
     use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
@@ -49,7 +49,3 @@ pub(super) fn status(command: &mut Command) -> io::Result<ExitStatus> {
     // Dropping the job afterwards ends anything the installer left running.
     child.wait()
 }
-
-#[cfg(all(test, windows))]
-#[path = "installer_windows_tests.rs"]
-mod windows_tests;

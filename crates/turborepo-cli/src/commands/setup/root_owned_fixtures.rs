@@ -15,8 +15,11 @@ use turborepo_setup::{
     test_support::OwnedSetupFixture,
 };
 
-use super::*;
-use crate::{cli::Command, commands::setup};
+use super::{discovery, setup_request};
+use crate::{
+    cli::{Args, Command},
+    commands::setup::{self, LockMode},
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 const ENABLED: &str = r#"{"futureFlags":{"experimentalSetup":true}}"#;
@@ -49,15 +52,15 @@ fn owned_policy_reaches_actual_parser_root_and_executor_without_success_or_write
     let Some(Command::Setup { setup_args }) = &args.command else {
         return Err("not setup".into());
     };
-    let discovery = Discovery::capture(&args, FakeGit::shared())?;
+    let discovery = discovery(&args, FakeGit::shared())?;
     assert_eq!(discovery.snapshot_root()?.as_std_path(), f.root());
     assert!(discovery.revalidate()?);
     assert_eq!(
         f.policy_at(discovery.root_path().as_std_path())?.registry(),
         "https://registry.npmjs.org"
     );
-    let request = setup::SetupRequest::new(setup_args, true)?;
-    assert_eq!(request.lock, setup::LockMode::Frozen);
+    let request = setup_request(setup_args, true)?;
+    assert_eq!(request.lock, LockMode::Frozen);
     assert!(request.tools_only);
     setup::validate_request(&request)?;
     assert!(matches!(
@@ -85,14 +88,14 @@ fn owned_nested_config_workspace_and_git_drift_preserve_discovery_guard() -> Tes
     ] {
         let f = fixture()?;
         let args = args(&f)?;
-        let d = Discovery::capture(&args, FakeGit::shared())?;
+        let d = discovery(&args, FakeGit::shared())?;
         let nested = f.root().join("apps/web");
         assert!(f.policy_at(&nested)?.registry().starts_with("https://"));
         fs::write(nested.join(marker), body)?;
         match d.revalidate() {
             Ok(false) => assert_eq!(marker, ".git"),
-            Err(Error::Ambiguous { .. }) => assert!(marker.starts_with("turbo.json")),
-            Err(Error::Nested { .. }) => {
+            Err(setup::root::Error::Ambiguous { .. }) => assert!(marker.starts_with("turbo.json")),
+            Err(setup::root::Error::Nested { .. }) => {
                 assert!(matches!(marker, "package.json" | "pnpm-workspace.yaml"))
             }
             other => return Err(format!("unexpected drift result: {other:?}").into()),
@@ -102,13 +105,16 @@ fn owned_nested_config_workspace_and_git_drift_preserve_discovery_guard() -> Tes
     }
     let f = fixture()?;
     let args = args(&f)?;
-    let d = Discovery::capture(&args, FakeGit::shared())?;
+    let d = discovery(&args, FakeGit::shared())?;
     fs::write(f.root().join("turbo.json"), r#"{"setup":{}}"#)?;
     assert_eq!(
         f.policy().err(),
         Some(PolicyError::Configured(ConfigOwner::RootPolicy))
     );
-    assert!(matches!(d.revalidate(), Err(Error::TurboJson(_))));
+    assert!(matches!(
+        d.revalidate(),
+        Err(setup::root::Error::TurboJson(_))
+    ));
     Ok(())
 }
 
@@ -257,5 +263,66 @@ async fn unsupported_unix_artifact_targets_fail_before_loopback_traffic_or_stora
     );
     assert!(!f.root().join(".turbo").exists());
     assert!(!f.root().join("turbo.lock").exists());
+    Ok(())
+}
+
+#[test]
+fn production_run_preserves_disabled_parse_normalization_and_not_implemented() -> TestResult {
+    let f = fixture()?;
+    let git = FakeGit::shared();
+    let dispatch = |flags: &[&str]| {
+        let words = ["turbo", "setup", "--cwd", f.root().to_str().unwrap()]
+            .into_iter()
+            .chain(flags.iter().copied());
+        let args = Args::parse_args(words.map(std::ffi::OsString::from).collect()).unwrap();
+        let Some(Command::Setup { setup_args }) = &args.command else {
+            panic!("not setup")
+        };
+        setup::run(&args, setup_args, git.clone())
+    };
+    assert!(matches!(
+        dispatch(&["--frozen", "--tools-only"]),
+        Err(setup::Error::LockDiagnostics(
+            setup::lock_diagnostics::Error::Missing
+        )) | Err(setup::Error::Unsupported(_)) // Unqualified hosts.
+    ));
+    assert!(matches!(
+        dispatch(&["--__test-run"]),
+        Err(setup::Error::NotImplemented)
+    ));
+    // Plain plans and checks are read-only; this fixture has no lock.
+    for flags in [&["--plan"][..], &["--check"]] {
+        assert!(matches!(dispatch(flags), Err(e) if !matches!(e, setup::Error::NotImplemented)));
+    }
+    assert!(
+        Args::parse_args(
+            ["turbo", "setup", "--frozen", "--update-lock"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect()
+        )
+        .is_err()
+    );
+    let custom = f.root().join("custom.json");
+    fs::write(&custom, ENABLED)?;
+    assert!(matches!(
+        dispatch(&[
+            "--__test-run",
+            "--root-turbo-json",
+            custom.to_str().unwrap()
+        ]),
+        Err(setup::Error::NotImplemented)
+    ));
+    fs::write(f.root().join("turbo.json"), "{}")?;
+    assert!(matches!(
+        dispatch(&["--update-lock"]),
+        Err(setup::Error::Disabled)
+    ));
+    fs::write(f.root().join("turbo.json"), "{invalid")?;
+    assert!(matches!(
+        dispatch(&[]),
+        Err(setup::Error::Root(setup::root::Error::TurboJson(_)))
+    ));
+    assert!(!f.root().join(".turbo").exists());
     Ok(())
 }

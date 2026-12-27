@@ -7,7 +7,7 @@ use turborepo_tool_install::UserStore;
 
 /// Reclaims after a run that installed at least one tree. Warm and offline
 /// runs do not grow the store, so neither removes from it.
-pub(super) fn after_growth(
+pub fn after_growth(
     store: &UserStore,
     installed: &BTreeSet<String>,
     offline: bool,

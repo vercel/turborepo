@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, env, ffi::OsString, io, path::Path, process::Ex
 use miette::Diagnostic;
 use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turborepo_process::exit_code;
 use turborepo_run::{EnvironmentVariableMap, ManagedEnvironment};
 use turborepo_shim::{INVOCATION_CWD_ENV_VAR, INVOCATION_DIR_ENV_VAR};
 use turborepo_style::ColorConfig;
@@ -250,17 +251,6 @@ pub(crate) fn spawn(
         source,
     })?;
     Ok(exit_code(status))
-}
-
-/// A child's signal death becomes the shell's `128 + signal`, the status a
-/// shell reports for a program it ran directly. Windows exit codes, including
-/// NTSTATUS values such as `STATUS_CONTROL_C_EXIT`, pass through unchanged.
-pub(crate) fn exit_code(status: ExitStatus) -> i32 {
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-        return 128 + signal;
-    }
-    status.code().unwrap_or(1)
 }
 
 #[cfg(all(test, unix))]

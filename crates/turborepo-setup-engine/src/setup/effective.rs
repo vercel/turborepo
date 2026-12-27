@@ -2,20 +2,21 @@
 //! inferred default. Reported before any download or installation.
 
 use turborepo_repository::toolchain::ToolchainId;
-pub(crate) use turborepo_setup_engine::managed::ecosystems;
 use turborepo_turbo_json::{DependencyPolicy, SetupPolicy, ToolPolicy};
 
-pub(super) const TOOLS_ONLY: &str = "--tools-only";
+pub use crate::managed::ecosystems;
+
+pub const TOOLS_ONLY: &str = "--tools-only";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Source {
+pub enum Source {
     Cli(&'static str),
     Policy,
     Inferred,
 }
 
 impl Source {
-    pub(super) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Cli(flag) => flag,
             Self::Policy => "turbo.json setup policy",
@@ -25,7 +26,7 @@ impl Source {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Toolchain {
+pub struct Toolchain {
     pub id: ToolchainId,
     pub tools: (ToolPolicy, Source),
     pub dependencies: (DependencyPolicy, Source),
@@ -83,10 +84,10 @@ impl Toolchain {
 }
 
 /// Effective setup for the eligible toolchains, JavaScript first.
-pub(super) struct Plan(Vec<Toolchain>, bool);
+pub struct Plan(Vec<Toolchain>, bool);
 
 impl Plan {
-    pub(crate) fn new(
+    pub fn new(
         policy: &SetupPolicy,
         eligible: impl IntoIterator<Item = ToolchainId>,
         tools_only: bool,
@@ -105,28 +106,28 @@ impl Plan {
         )
     }
 
-    pub(crate) fn toolchain(&self, id: &ToolchainId) -> Option<&Toolchain> {
+    pub fn toolchain(&self, id: &ToolchainId) -> Option<&Toolchain> {
         self.0.iter().find(|toolchain| toolchain.id == *id)
     }
 
-    pub(crate) fn toolchains(&self) -> &[Toolchain] {
+    pub fn toolchains(&self) -> &[Toolchain] {
         &self.0
     }
 
     /// Whether every eligible toolchain skips dependency setup.
-    pub(crate) fn tools_only(&self) -> bool {
+    pub fn tools_only(&self) -> bool {
         self.0
             .iter()
             .all(|toolchain| toolchain.dependencies.0 == DependencyPolicy::Skip)
     }
 
-    pub(crate) fn all_tools_skipped(&self) -> bool {
+    pub fn all_tools_skipped(&self) -> bool {
         self.0
             .iter()
             .all(|toolchain| toolchain.tools.0 == ToolPolicy::Skip)
     }
 
-    pub(crate) fn report(&self) -> Vec<String> {
+    pub fn report(&self) -> Vec<String> {
         if !self.1 {
             // Keep established check/plan output unchanged when setup has no
             // explicit repository decisions, even with --tools-only.

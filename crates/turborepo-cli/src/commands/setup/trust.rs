@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-pub(crate) use turborepo_setup_engine::trust::{TrustStore, live};
+pub(crate) use turborepo_setup_engine::trust::TrustStore;
+#[cfg(test)]
+pub(crate) use turborepo_setup_engine::trust::live;
 use turborepo_tool_install::UserStore;
 
 pub(crate) fn user_store(

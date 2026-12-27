@@ -27,12 +27,14 @@ use super::{
 /// A missing lock, local declaration drift or `--update-lock` proposes the
 /// candidate setup would publish. `--force` only reinstalls locked selections.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn report(
+#[allow(clippy::too_many_arguments)]
+pub fn report(
     discovery: &Discovery,
     sources: Snapshot,
     request: &SetupRequest,
     dependencies: &Dependencies,
     transports: Option<provision::Transports>,
+    catalog: &dyn super::CatalogResolver,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     status: &dyn Fn(Option<&str>),
 ) -> Result<String, Error> {
@@ -43,19 +45,21 @@ pub(super) fn report(
         &HostToolConfig::default(),
         dependencies,
         transports,
+        catalog,
         preflight,
         status,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn report_with_host(
+pub fn report_with_host(
     discovery: &Discovery,
     sources: Snapshot,
     request: &SetupRequest,
     host_config: &HostToolConfig,
     dependencies: &Dependencies,
     transports: Option<provision::Transports>,
+    catalog: &dyn super::CatalogResolver,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     status: &dyn Fn(Option<&str>),
 ) -> Result<String, Error> {
@@ -89,6 +93,7 @@ pub(super) fn report_with_host(
         host_config,
         dependencies,
         transports,
+        catalog,
         preflight,
         status,
     )
@@ -108,8 +113,9 @@ fn resolved(tool: &ResolvedTool) -> Vec<String> {
 }
 
 /// A tools-only locked plan, for direct tests.
-#[cfg(all(test, unix))]
-pub(super) fn inspect(
+#[cfg(any(test, feature = "test-support"))]
+#[cfg(unix)]
+pub fn inspect(
     discovery: &Discovery,
     sources: Snapshot,
     force: bool,
@@ -164,12 +170,10 @@ fn inspect_with(
     let plan = ActivationPlan::captured_with_host(&sources, context, &host_tools)?;
     let store = super::trust::user_store(tool_store, root)?;
     let recorded = super::trust::TrustStore::new(&store, root)
-        .map_err(|source| {
-            crate::commands::setup::Error::Io(turbopath::IoError::new("inspect_with", source))
-        })?
+        .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("inspect_with", source)))?
         .recorded_env()
         .map_err(|source| {
-            crate::commands::setup::Error::Io(turbopath::IoError::new("inspect_with", source))
+            crate::setup::Error::Io(turbopath::IoError::new("inspect_with", source))
         })?;
     enum Env {
         Missing,
@@ -250,6 +254,7 @@ fn propose(
     host_config: &HostToolConfig,
     dependencies: &Dependencies,
     mut transports: Option<provision::Transports>,
+    catalog: &dyn super::CatalogResolver,
     preflight: impl Fn() -> Result<ToolDownloadPolicy, Error>,
     status: &dyn Fn(Option<&str>),
 ) -> Result<String, Error> {
@@ -268,16 +273,17 @@ fn propose(
     check()?;
     let policy = preflight()?;
     let fixture = transports.as_mut().and_then(provision::Transports::catalog);
-    let (sources, catalog) = super::catalog::resolve(sources, request, fixture, &policy, status)?;
+    let (sources, catalog) = match fixture {
+        Some(fixture) => fixture.resolve(sources, request, &policy, status)?,
+        None => catalog.resolve(sources, request, &policy, status)?,
+    };
     let upstream = transports.map(Ok).unwrap_or_else(|| {
         provision::Transports::official(&policy, discovery.policy().mirrors())
     })?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|source| {
-            crate::commands::setup::Error::Io(turbopath::IoError::new("propose", source))
-        })?;
+        .map_err(|source| crate::setup::Error::Io(turbopath::IoError::new("propose", source)))?;
     // Read for reuse below, and so Python resolution can list downloads with
     // an installed uv.
     let store = super::trust::user_store(tool_store.as_deref(), root)?;
@@ -473,7 +479,7 @@ fn describe_host(id: &str, tool: &Tool, host: &HostToolRecord) -> Vec<String> {
     lines
 }
 
-pub(super) fn describe(
+pub fn describe(
     id: &str,
     tool: &Tool,
     platform: &Platform,

@@ -18,7 +18,7 @@ pub enum Error {
     Drift(String),
 }
 
-pub(super) fn matching(snapshot: &Snapshot, lock: &Lock) -> Result<(), super::Error> {
+pub fn matching(snapshot: &Snapshot, lock: &Lock) -> Result<(), super::Error> {
     if lock.matches_native(snapshot.declarations())? {
         return Ok(());
     }
@@ -55,7 +55,7 @@ pub(super) fn matching(snapshot: &Snapshot, lock: &Lock) -> Result<(), super::Er
     Err(Error::Drift(changed.into_iter().collect::<Vec<_>>().join(", ")).into())
 }
 
-pub(super) fn frozen(snapshot: &Snapshot) -> Result<(), super::Error> {
+pub fn frozen(snapshot: &Snapshot) -> Result<(), super::Error> {
     let lock = snapshot.previous_lock().ok_or(Error::Missing)?;
     matching(snapshot, lock)
 }

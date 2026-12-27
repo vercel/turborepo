@@ -150,7 +150,11 @@ fn removing_a_registry_is_drift_when_frozen_and_unresolved_locally() {
         assert!(
             matches!(
                 &error,
-                Error::Catalog(turborepo_setup_catalog::Error::UnknownName { .. })
+                Error::Catalog(error)
+                    if matches!(
+                        error.downcast_ref::<turborepo_setup_catalog::Error>(),
+                        Some(turborepo_setup_catalog::Error::UnknownName { .. })
+                    )
             ) && message.contains("\"acme-fixture\""),
             "{registries}: {message}"
         );
@@ -171,9 +175,12 @@ fn registry_problem(error: &Error) -> &Problem {
         "{message}"
     );
     match error {
-        Error::Catalog(turborepo_setup_catalog::Error::Registry {
-            registry, problem, ..
-        }) if registry == "acme" => problem,
+        Error::Catalog(error) => match error.downcast_ref::<turborepo_setup_catalog::Error>() {
+            Some(turborepo_setup_catalog::Error::Registry {
+                registry, problem, ..
+            }) if registry == "acme" => problem,
+            _ => panic!("{error:?}"),
+        },
         error => panic!("{error:?}"),
     }
 }

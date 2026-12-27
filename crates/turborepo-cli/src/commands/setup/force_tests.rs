@@ -276,7 +276,7 @@ fn local_write_normalization_never_authorizes_force_resolution_or_lock_writes() 
             let Some(crate::cli::Command::Setup { setup_args }) = args.command else {
                 panic!()
             };
-            let request = SetupRequest::new(&setup_args, ci).unwrap();
+            let request = setup_request(&setup_args, ci).unwrap();
             assert!(validate_request(&request).is_ok());
             assert!(request.force && !request.update_lock);
             assert_eq!(

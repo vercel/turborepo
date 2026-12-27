@@ -201,25 +201,25 @@ impl Adapter {
         match self {
             Self::Javascript { frozen, .. } => {
                 let program = env.program(frozen.program())?;
-                let stdio = step.stdio().map_err(|source| {
-                    crate::commands::setup::dependencies::Error::Io {
-                        operation: "execute",
-                        source,
-                    }
-                })?;
+                let stdio =
+                    step.stdio()
+                        .map_err(|source| crate::setup::dependencies::Error::Io {
+                            operation: "execute",
+                            source,
+                        })?;
                 let status = frozen.run(&program, &run.command[1..], root, vars, |command| {
                     super::installer::status(stdio.apply(command))
                 })?;
-                Ok((!status.success()).then(|| crate::commands::exec::exit_code(status)))
+                Ok((!status.success()).then(|| turborepo_process::exit_code(status)))
             }
             Self::Uv => {
                 let uv = env.program("uv")?;
-                let stdio = step.stdio().map_err(|source| {
-                    crate::commands::setup::dependencies::Error::Io {
-                        operation: "execute",
-                        source,
-                    }
-                })?;
+                let stdio =
+                    step.stdio()
+                        .map_err(|source| crate::setup::dependencies::Error::Io {
+                            operation: "execute",
+                            source,
+                        })?;
                 match (UvSync {
                     uv: &uv,
                     root,
@@ -282,7 +282,7 @@ impl Adapter {
 
 /// The effective dependency setup for every eligible toolchain, JavaScript
 /// first.
-pub(super) struct Dependencies {
+pub struct Dependencies {
     steps: Vec<(ToolchainId, Step)>,
     /// `--offline` setup and plans use each manager's native offline mode.
     /// Checks run no installer, so they describe the usual commands.
@@ -294,7 +294,7 @@ impl Dependencies {
     /// Decided before any download, so a missing lockfile, an undeclared
     /// package manager, or an installer that cannot be kept offline fails
     /// before setup changes anything.
-    pub(crate) fn select(
+    pub fn select(
         discovery: &Discovery,
         plan: &effective::Plan,
         snapshot: &Snapshot,
@@ -366,7 +366,7 @@ impl Dependencies {
     }
 
     /// Whether no eligible toolchain installs dependencies.
-    pub(crate) fn skipped(&self) -> bool {
+    pub fn skipped(&self) -> bool {
         self.steps
             .iter()
             .all(|(_, step)| matches!(step, Step::Skip(_)))
@@ -380,8 +380,9 @@ impl Dependencies {
     }
 
     /// `--tools-only` for a JavaScript repository, for direct plan tests.
-    #[cfg(all(test, unix))]
-    pub(crate) fn tools_only() -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(unix)]
+    pub fn tools_only() -> Self {
         Self {
             steps: vec![(
                 ToolchainId::JAVASCRIPT,
@@ -392,7 +393,7 @@ impl Dependencies {
         }
     }
 
-    pub(crate) fn plan(&self, root: &Path, lock: &Lock) -> Result<Vec<String>, Error> {
+    pub fn plan(&self, root: &Path, lock: &Lock) -> Result<Vec<String>, Error> {
         if self.skipped() {
             let requested = self.steps.iter().all(
                 |(_, step)| matches!(step, Step::Skip(reason) if reason == effective::TOOLS_ONLY),
@@ -412,7 +413,7 @@ impl Dependencies {
 
     /// `--check` lines. The initial adapters keep no readiness evidence, so
     /// dependencies are never reported ready.
-    pub(crate) fn check(&self, root: &Path, lock: &Lock) -> Result<Vec<String>, Error> {
+    pub fn check(&self, root: &Path, lock: &Lock) -> Result<Vec<String>, Error> {
         if self.skipped() {
             return Ok(vec![format!(
                 "Dependencies skipped ({}); dependency readiness was not checked.",
@@ -456,7 +457,7 @@ impl Dependencies {
         Ok(steps)
     }
 
-    pub(crate) fn install(
+    pub fn install(
         &self,
         root: &Path,
         ecosystems: Ecosystems,
@@ -487,7 +488,7 @@ impl Dependencies {
         }
         let store = super::trust::user_store(tool_store.as_deref(), root)
             .map_err(std::io::Error::other)
-            .map_err(|source| crate::commands::setup::dependencies::Error::Io {
+            .map_err(|source| crate::setup::dependencies::Error::Io {
                 operation: "install",
                 source,
             })?;
@@ -514,12 +515,11 @@ impl Dependencies {
             |(id, adapter, run)| {
                 let mut step = console.step((*id).clone(), run.command[0], run.display());
                 let exit = adapter.execute(run, root, &env, &mut step)?;
-                step.finish(exit).map_err(|source| {
-                    crate::commands::setup::dependencies::Error::Io {
+                step.finish(exit)
+                    .map_err(|source| crate::setup::dependencies::Error::Io {
                         operation: "install",
                         source,
-                    }
-                })
+                    })
             },
             |outcome| match outcome {
                 Ok(step) => matches!(step.result, StepResult::Failed { .. }) && !self.offline,
@@ -626,7 +626,7 @@ fn install_places(
 }
 
 /// Distinct skip reasons, as the dependency lines report them.
-pub(super) fn skip_reasons<'a>(reasons: impl Iterator<Item = &'a str>) -> String {
+pub fn skip_reasons<'a>(reasons: impl Iterator<Item = &'a str>) -> String {
     let reasons: BTreeSet<_> = reasons.collect();
     if reasons.is_empty() {
         return "no toolchain has dependencies".into();
@@ -702,16 +702,15 @@ impl Environment {
         sources: &Snapshot,
         store: &turborepo_tool_install::UserStore,
     ) -> Result<Self, Error> {
-        let context =
-            crate::commands::managed::context().map_err(|error| Error::Host(error.to_string()))?;
+        let context = crate::managed::context().map_err(|error| Error::Host(error.to_string()))?;
         let trust = super::trust::TrustStore::new(store, root).map_err(|source| {
-            crate::commands::setup::dependencies::Error::Io {
+            crate::setup::dependencies::Error::Io {
                 operation: "recorded",
                 source,
             }
         })?;
         let host_tools = trust.recorded_host_tools().map_err(|source| {
-            crate::commands::setup::dependencies::Error::Io {
+            crate::setup::dependencies::Error::Io {
                 operation: "recorded",
                 source,
             }
@@ -737,7 +736,7 @@ impl Environment {
         let path = activation
             .path(std::env::var_os("PATH").as_deref())
             .map_err(std::io::Error::other)
-            .map_err(|source| crate::commands::setup::dependencies::Error::Io {
+            .map_err(|source| crate::setup::dependencies::Error::Io {
                 operation: "recorded",
                 source,
             })?;
