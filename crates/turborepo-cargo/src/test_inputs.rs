@@ -192,8 +192,19 @@ impl Sources {
                     // make a seemingly private source a shared fixture.
                     for id in link.succ {
                         let path = tracer.path_of(id);
-                        if path.extension().is_none_or(|ext| ext != "rs") || !path.starts_with(root)
-                        {
+                        if !path.starts_with(root) {
+                            continue;
+                        }
+                        if path.extension().is_none_or(|ext| ext != "rs") {
+                            // include! and runtime reads can splice a non-.rs file
+                            // that reaches Rust sources; keep default inputs
+                            // rather than narrowing under a partial traversal.
+                            if matches!(
+                                link.edge.kind,
+                                RefKind::Embed | RefKind::FsRead | RefKind::FsReadDir
+                            ) {
+                                return None;
+                            }
                             continue;
                         }
                         if link.edge.kind == RefKind::Mod
