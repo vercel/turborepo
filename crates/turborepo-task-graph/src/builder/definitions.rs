@@ -376,7 +376,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // settings are not lost inside the batch. Direct --only or
         // pass-through invocations keep the batch command because dependencies
         // are filtered out or arguments cannot be distributed.
-        let mut batch_members = None;
+        let mut fallback_members = None;
         if !self.tasks_only
             && !keep_command
             && pass_through.is_none()
@@ -400,7 +400,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                     true,
                 )?;
                 if !definitions.is_empty() {
-                    batch_members = Some(command.batch_members().to_vec());
+                    fallback_members = Some(command.batch_members().to_vec());
                     break;
                 }
             }
@@ -431,7 +431,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let dependencies = match (&task_def.command, &native_execution) {
             (None, NativeTaskExecution::Aggregate(dependencies)) => Some(dependencies.as_ref()),
             (None, NativeTaskExecution::Command(command)) => {
-                if let Some(members) = batch_members.as_deref() {
+                if let Some(members) = fallback_members.as_deref() {
                     Some(members)
                 } else if can_expand {
                     command.expansion()

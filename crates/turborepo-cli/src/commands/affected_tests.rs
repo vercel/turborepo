@@ -106,7 +106,8 @@ impl AffectedTests for CargoAffectedTests {
                             // Cargo run would not enable those, so let Cargo
                             // resolve features from the remaining test crates
                             // instead of forcing them here.
-                            if crates.len() < members.len() {
+                            let configured_exclusions = crates.len() < members.len();
+                            if configured_exclusions {
                                 selected.features.clear();
                             }
                             let result = narrow_cargo_test(&crates, &selected);
