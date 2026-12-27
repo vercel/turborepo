@@ -142,15 +142,30 @@ pub fn match_tasks_against_changed_files(
             idx
         };
         if has_explicit_inputs {
-            for pattern in compiled_inputs[compiled_idx].explicit_probe_patterns() {
-                if pattern_has_glob_meta(pattern) {
-                    if let Some(root) =
-                        scan_root_for_pattern(pkg_dep_graph.repo_root().as_std_path(), pattern)
-                    {
-                        scan_ignored_roots.push(root);
-                    }
-                } else {
-                    scan_ignored_literals.push(unescape_literal_path(pattern));
+            let patterns = compiled_inputs[compiled_idx].explicit_probe_patterns();
+            let literal_paths: Vec<String> = patterns
+                .iter()
+                .filter(|pattern| !pattern_has_glob_meta(pattern))
+                .map(|pattern| unescape_literal_path(pattern))
+                .collect();
+            for literal in &literal_paths {
+                scan_ignored_literals.push(literal.clone());
+            }
+            for pattern in patterns {
+                if !pattern_has_glob_meta(pattern) {
+                    continue;
+                }
+                let unescaped = unescape_literal_path(pattern);
+                if literal_paths
+                    .iter()
+                    .any(|literal| unescaped == format!("{literal}/**"))
+                {
+                    continue;
+                }
+                if let Some(root) =
+                    scan_root_for_pattern(pkg_dep_graph.repo_root().as_std_path(), pattern)
+                {
+                    scan_ignored_roots.push(root);
                 }
             }
         }
