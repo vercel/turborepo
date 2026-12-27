@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 biome_diagnostics = { workspace = true }
 camino = { workspace = true }
-globwalk = { path = "../globwalk" }
+globwalk = { workspace = true }
 ignore = { workspace = true }
 indicatif = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
@@ -29,7 +29,7 @@ turbopath = { workspace = true }
 turborepo-blocking = { workspace = true }
 turborepo-lockfiles = { workspace = true }
 turborepo-log = { workspace = true }
-turborepo-repository = { path = "../turborepo-repository" }
+turborepo-repository = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-spanned = { workspace = true }
 turborepo-stdio = { workspace = true }

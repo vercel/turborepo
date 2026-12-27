@@ -26,7 +26,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 turborepo-archive = { workspace = true }
 turborepo-download = { workspace = true }
-turborepo-setup = { path = "../turborepo-setup" }
+turborepo-setup = { workspace = true }
 turborepo-turbo-json = { workspace = true }
 url = { workspace = true }
 
@@ -36,4 +36,4 @@ sha2 = { workspace = true }
 tar = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util"] }
 turborepo-download = { workspace = true, features = ["test-support"] }
-turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }
+turborepo-setup = { workspace = true, features = ["test-support"] }

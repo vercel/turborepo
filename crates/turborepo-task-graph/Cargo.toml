@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 convert_case = { workspace = true }
-globwalk = { version = "0.1.0", path = "../globwalk" }
+globwalk = { workspace = true }
 itertools = { workspace = true }
 layout-rs = { workspace = true }
 miette = { workspace = true, features = ["fancy"] }
@@ -23,13 +23,13 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 turbopath = { workspace = true }
 turborepo-env = { workspace = true }
-turborepo-graph-utils = { path = "../turborepo-graph-utils" }
-turborepo-repository = { path = "../turborepo-repository" }
+turborepo-graph-utils = { workspace = true }
+turborepo-repository = { workspace = true }
 turborepo-scm = { workspace = true }
 turborepo-spanned = { workspace = true }
 turborepo-stdio = { workspace = true }
-turborepo-task-id = { path = "../turborepo-task-id" }
-turborepo-turbo-json = { path = "../turborepo-turbo-json" }
+turborepo-task-id = { workspace = true }
+turborepo-turbo-json = { workspace = true }
 turborepo-types = { workspace = true }
 which = { workspace = true }
 
@@ -41,8 +41,6 @@ test-case = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 turborepo-ecosystems = { workspace = true }
 turborepo-javascript = { workspace = true }
-turborepo-lockfiles = { path = "../turborepo-lockfiles" }
-turborepo-repository = { path = "../turborepo-repository", features = [
-  "test-support",
-] }
-turborepo-turbo-json = { path = "../turborepo-turbo-json" }
+turborepo-lockfiles = { workspace = true }
+turborepo-repository = { workspace = true, features = ["test-support"] }
+turborepo-turbo-json = { workspace = true }
