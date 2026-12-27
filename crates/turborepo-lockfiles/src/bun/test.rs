@@ -3749,7 +3749,7 @@ fn test_prune_does_not_loop_on_malformed_nested_package_names() {
     assert!(reparsed.data.packages.contains_key("parent/child"));
     assert!(reparsed.data.packages.contains_key("parent/other"));
     assert!(!reparsed.data.packages.contains_key("foo/bar"));
-    assert!(reparsed.data.packages.contains_key("parent/@scope/a/b"));
+    assert!(!reparsed.data.packages.contains_key("parent/@scope/a/b"));
     assert!(reparsed.data.packages.contains_key("parent/@scope"));
     assert!(!reparsed.data.packages.contains_key("@scope"));
 }

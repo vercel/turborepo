@@ -1125,6 +1125,91 @@ mod tests {
     }
 
     #[test]
+    fn bun_nested_scoped_ancestor_dependency_invalidates_its_consumer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        let lockfile_for = |nested_dep: &str| -> BunLockfile {
+            serde_json::json!({
+                "lockfileVersion": 1,
+                "workspaces": {
+                    "": { "name": "root" },
+                    "direct": { "name": "direct" },
+                    "transitive": { "name": "transitive" },
+                    "unrelated": { "name": "unrelated" }
+                },
+                "packages": {
+                    "r": ["r@1.0.0", "", { "dependencies": { "@s/b": "1.0.0" } }, "sha512-r"],
+                    "r/@s/b": ["@s/b@1.0.0", "", { "dependencies": { "c": "1.0.0" } }, "sha512-b"],
+                    "r/@s/b/c": ["c@1.0.0", "", { "dependencies": { "dep": "^1.0.0" } }, "sha512-c"],
+                    "r/@s/b/dep": [format!("dep@{nested_dep}"), "", {}, "sha512-nested-dep"],
+                    "dep": ["dep@1.5.0", "", {}, "sha512-hoisted-dep"],
+                    "bar": ["bar@1.0.0", "", {}, "sha512-bar"]
+                }
+            })
+            .to_string()
+            .parse()
+            .unwrap()
+        };
+        let resolve = |nested_dep: &str| {
+            let dependencies: HashMap<String, BTreeMap<String, String>> =
+                [("transitive", "r"), ("unrelated", "bar")]
+                    .into_iter()
+                    .map(|(workspace, dependency)| {
+                        (
+                            workspace.to_string(),
+                            BTreeMap::from([(dependency.to_string(), "1.0.0".to_string())]),
+                        )
+                    })
+                    .collect();
+            let domain = resolution_domain(
+                root,
+                &test_members(&knowledge),
+                dependencies,
+                Some(&lockfile_for(nested_dep)),
+                AnchoredSystemPathBuf::try_from("bun.lock").unwrap(),
+            )
+            .unwrap();
+            domain.data().clone()
+        };
+
+        let before = resolve("1.0.0");
+        let after = resolve("1.0.1");
+        let keys = |data: &ExternalResolutionData, workspace: &str| -> Vec<String> {
+            data.package_resolution(workspace)
+                .unwrap()
+                .identities()
+                .iter()
+                .map(|identity| identity.key().to_string())
+                .collect()
+        };
+        assert!(
+            keys(&before, "transitive").contains(&"dep@1.0.0".to_string()),
+            "transitive must resolve the nested dep"
+        );
+        assert!(
+            !keys(&before, "transitive").contains(&"dep@1.5.0".to_string()),
+            "transitive must not resolve the hoisted dep"
+        );
+        assert!(
+            keys(&after, "transitive").contains(&"dep@1.0.1".to_string()),
+            "an update to the ancestor-hoisted dep must reach its consumer"
+        );
+
+        let ExternalResolutionChanges::Packages(changes) =
+            compare_resolution_data(&after, &before, false, ROOT_PKG_NAME).unwrap()
+        else {
+            panic!("a nested scoped dependency change must not invalidate every workspace");
+        };
+        let changed: Vec<&str> = changes
+            .iter()
+            .map(|change| change.package.as_str())
+            .collect();
+        assert!(changed.contains(&"transitive"), "{changed:?}");
+        assert!(!changed.contains(&"unrelated"), "{changed:?}");
+    }
+
+    #[test]
     fn bun_patch_bytes_change_only_consuming_fingerprints() {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
