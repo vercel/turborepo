@@ -5,12 +5,15 @@ use turborepo_microfrontends_config::{
     MicrofrontendsConfigs,
     port::{PortResolutionError, resolve_port_for_directory},
 };
-use turborepo_repository::package_graph::PackageGraph;
+use turborepo_repository::{
+    package_graph::{LazyPackageGraph, PackageGraph},
+    toolchain::ProbeEnv,
+};
 use turborepo_telemetry::events::command::CommandEventBuilder;
 
 use crate::{
     cli::{CliCommand, Error as CliError},
-    commands::RunCtx,
+    commands::{RunCtx, managed},
 };
 
 #[derive(Debug, Error)]
@@ -27,6 +30,8 @@ pub enum Error {
     NoMicrofrontendsConfig,
     #[error(transparent)]
     PortResolution(#[from] PortResolutionError),
+    #[error(transparent)]
+    Managed(#[from] turborepo_run::Error),
 }
 
 /// Prints the development port for the current package.
@@ -51,13 +56,20 @@ async fn get_port_for_current_package(base: &RunCtx) -> Result<u16, Error> {
     get_port_for_current_package_at(base, &cwd).await
 }
 
-async fn build_package_graph(base: &RunCtx) -> Result<PackageGraph, Error> {
+async fn build_package_graph(base: &RunCtx) -> Result<LazyPackageGraph, Error> {
+    let managed = managed::select_for_discovery(base)?;
+    let probe_env = match managed {
+        Some(tools) => tools
+            .probe_env()
+            .map_err(turborepo_run::Error::ManagedTools)?,
+        None => ProbeEnv::default(),
+    };
     let repo_root = &base.repo_root;
-    let features = RepositoryLoader::new(&base.opts().future_flags);
+    let features = RepositoryLoader::new(&base.opts().future_flags).with_probe_env(probe_env);
     let observation = features.observe_root(repo_root)?;
 
     Ok(features
-        .load(
+        .load_lazy(
             observation,
             LoadOptions::new()
                 .with_single_package_mode(base.opts().run_opts.single_package)
@@ -79,10 +91,10 @@ async fn get_port_for_current_package_at(
     cwd: &AbsoluteSystemPath,
 ) -> Result<u16, Error> {
     let package_graph = build_package_graph(base).await?;
-    let mfe_configs = load_microfrontends_configs(base, &package_graph)?;
+    let mfe_configs = load_microfrontends_configs(base, package_graph.graph())?;
 
     Ok(resolve_port_for_directory(
-        &package_graph,
+        package_graph.graph(),
         &base.repo_root,
         cwd,
         &mfe_configs,

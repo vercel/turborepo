@@ -54,6 +54,7 @@ const DISCOVERY: &[(&[&str], bool)] = &[
     (&["boundaries"], false),
     (&["run"], false),
     (&["watch"], false),
+    (&["get-mfe-port"], false),
 ];
 
 /// Guidance text without whitespace or the error frame's borders.
@@ -227,7 +228,9 @@ impl Journey {
         for (args, probes) in DISCOVERY {
             let (code, text) = self.turbo("", args);
             assert!(
-                code == 0 || text.contains("No tasks provided"),
+                code == 0
+                    || text.contains("No tasks provided")
+                    || text.contains("No microfrontends configuration found"),
                 "{args:?}: {text}"
             );
             let calls = self.calls();
