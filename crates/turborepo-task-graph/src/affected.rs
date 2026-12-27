@@ -566,6 +566,37 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_utf8_link_intermediary_requests_conservative_fallback() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let shared = root.join_component("shared");
+        std::fs::create_dir_all(shared.as_std_path()).unwrap();
+        std::fs::write(shared.join_component("file.txt").as_std_path(), "target").unwrap();
+        let consumer = root.join_components(&["packages", "lib-a"]);
+        std::fs::create_dir_all(consumer.as_std_path()).unwrap();
+        // A UTF-8 logical link points into a path whose component cannot be
+        // represented as UTF-8. The matcher must not silently drop this path.
+        std::os::unix::fs::symlink(
+            std::ffi::OsStr::from_bytes(b"../../inter\xff"),
+            consumer.join_component("linked").as_std_path(),
+        )
+        .unwrap();
+        let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
+        let task = TaskId::new("lib-a", "build");
+        let engine = make_engine(&[(task, def_with_inputs(&["linked"], false))]);
+
+        let result =
+            match_tasks_against_changed_files(&engine, &pkg_graph, &changed(&["shared/file.txt"]));
+        assert!(
+            matches!(result, Err(AffectednessError::ConservativeSymlinkFallback)),
+            "unrepresentable links must select tasks conservatively: {result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn turbo_root_input_in_non_affected_package() {
         let tmp = tempfile::tempdir().unwrap();

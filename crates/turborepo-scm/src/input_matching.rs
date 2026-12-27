@@ -57,12 +57,16 @@ pub struct SymlinkIndex {
     by_target: HashMap<String, Vec<String>>,
     link_paths: HashSet<String>,
     tracked_links: OnceLock<HashSet<String>>,
+    /// Set when a link cannot be represented or read. Callers must then
+    /// select tasks conservatively rather than silently drop an alias.
+    ambiguous: bool,
 }
 
 impl SymlinkIndex {
     /// Scans `root` for symlinks. Links the hasher cannot follow, such as
     /// cycles or targets outside the repository, are skipped rather than
-    /// making unrelated tasks look affected.
+    /// making unrelated tasks look affected. Unrepresentable or unreadable
+    /// links mark the index ambiguous so callers fall back conservatively.
     pub fn new(root: &AbsoluteSystemPath) -> Self {
         let canonical_root = std::fs::canonicalize(root.as_std_path())
             .unwrap_or_else(|_| root.as_std_path().to_path_buf());
@@ -71,6 +75,7 @@ impl SymlinkIndex {
             by_target: HashMap::new(),
             link_paths: HashSet::new(),
             tracked_links: OnceLock::new(),
+            ambiguous: false,
         };
         let mut builder = ignore::WalkBuilder::new(root.as_std_path());
         builder
@@ -97,16 +102,23 @@ impl SymlinkIndex {
                 continue;
             };
             let Some(link_rel) = unix_relative(relative) else {
+                // A non-UTF-8 link path cannot be spelled as a logical change
+                // path; stay conservative rather than drop aliases through it.
+                index.ambiguous = true;
                 continue;
             };
-            if let Ok(Some(target)) = resolve_symlink_target(
+            match resolve_symlink_target(
                 root.as_std_path(),
                 &canonical_root,
                 &link_rel,
                 MAX_SYMLINK_HOPS,
             ) {
-                index.link_paths.insert(link_rel.clone());
-                index.by_target.entry(target).or_default().push(link_rel);
+                Ok(Some(target)) => {
+                    index.link_paths.insert(link_rel.clone());
+                    index.by_target.entry(target).or_default().push(link_rel);
+                }
+                Ok(None) => {}
+                Err(()) => index.ambiguous = true,
             }
         }
         for links in index.by_target.values_mut() {
@@ -118,8 +130,12 @@ impl SymlinkIndex {
 
     /// Logical paths a change to `changed` can appear under through
     /// repository-contained symlinks, plus a flag asking callers to select
-    /// conservatively when expansion exceeded its state budget.
+    /// conservatively when resolution failed or expansion exceeded its state
+    /// budget.
     pub fn expand(&self, changed: &str) -> (Vec<String>, bool) {
+        if self.ambiguous {
+            return (Vec::new(), true);
+        }
         if self.by_target.is_empty() {
             return (Vec::new(), false);
         }
@@ -761,7 +777,7 @@ fn resolve_symlink_target(
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         resolved.push(part);
                     }
-                    Err(_) => return Ok(None),
+                    Err(_) => return Err(()),
                 }
             }
         }
