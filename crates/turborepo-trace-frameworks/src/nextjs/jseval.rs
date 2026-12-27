@@ -258,25 +258,16 @@ pub struct JsFile {
 }
 
 fn match_brackets(toks: &[Token]) -> (Vec<u32>, Vec<u32>) {
-    let mut close = vec![u32::MAX; toks.len()];
-    let mut open_of = vec![u32::MAX; toks.len()];
-    let mut stack: Vec<usize> = Vec::new();
-    for (i, t) in toks.iter().enumerate() {
-        match t.kind {
-            TokKind::LParen | TokKind::LBracket | TokKind::LBrace | TokKind::TemplateHead => {
-                open_of[i] = stack.last().map_or(u32::MAX, |&o| o as u32);
-                stack.push(i)
-            }
-            TokKind::RParen | TokKind::RBracket | TokKind::RBrace | TokKind::TemplateTail => {
-                if let Some(o) = stack.pop() {
-                    close[o] = i as u32;
-                }
-                open_of[i] = stack.last().map_or(u32::MAX, |&o| o as u32);
-            }
-            _ => open_of[i] = stack.last().map_or(u32::MAX, |&o| o as u32),
-        }
-    }
-    (close, open_of)
+    let n = toks.len();
+    let (close, open_of) = turborepo_trace_lang_js::lexer::DEPTH_BRACKETS
+        .nest(n, |i| toks[i].kind)
+        .unwrap_or_else(|| (vec![None; n], vec![None; n]));
+    let to_u32 = |v: Vec<Option<usize>>| -> Vec<u32> {
+        v.into_iter()
+            .map(|m| m.map_or(u32::MAX, |x| x as u32))
+            .collect()
+    };
+    (to_u32(close), to_u32(open_of))
 }
 
 impl JsFile {
@@ -349,6 +340,7 @@ impl JsFile {
             .copied()
             .filter(|&c| c != u32::MAX)
             .map(|c| c as usize)
+            .filter(|&c| c > i)
     }
 
     /// 1-based line of token `i`.

@@ -584,43 +584,21 @@ impl<'a> Rec<'a> {
     /// [`MAX_ARG_TOKENS`] tokens. Returns the end of input (or the cap) if
     /// unclosed.
     fn matching(&self, open: usize) -> usize {
-        let mut depth = 0usize;
         let lim = (open + MAX_ARG_TOKENS).min(self.toks.len());
-        for j in open..lim {
-            match self.toks[j].kind {
-                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
-                TokKind::Punct(b')' | b']' | b'}') => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return j;
-                    }
-                }
-                _ => {}
-            }
-        }
-        lim
+        crate::lexer::BRACKETS
+            .close_from(open, lim, |j| self.toks[j].kind)
+            .unwrap_or(lim)
     }
 
     /// Top-level comma-separated ranges inside the delimiters at `open..close`.
     fn args(&self, open: usize, close: usize) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        let mut depth = 0usize;
-        let mut start = open + 1;
-        for j in open + 1..close.min(self.toks.len()) {
-            match self.toks[j].kind {
-                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
-                TokKind::Punct(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
-                TokKind::Punct(b',') if depth == 0 => {
-                    out.push((start, j));
-                    start = j + 1;
-                }
-                _ => {}
-            }
-        }
-        if start < close.min(self.toks.len()) {
-            out.push((start, close.min(self.toks.len())));
-        }
-        out
+        let close = close.min(self.toks.len());
+        crate::lexer::BRACKETS.depth_elements(
+            open,
+            close,
+            |j| self.toks[j].kind,
+            |j| matches!(self.toks[j].kind, TokKind::Punct(b',')),
+        )
     }
 
     // ---- state ----

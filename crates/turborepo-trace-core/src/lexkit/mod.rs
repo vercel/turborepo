@@ -14,10 +14,13 @@
 //!   demand.
 //! - [`blocks`]: SIMD classification of 64-byte blocks against byte sets, for
 //!   lexers that skim between interesting bytes.
+//! - [`brackets`]: bracket pairing over a token stream, with each language's
+//!   pairs as a table.
 //!
 //! All functions are linear in the input and never panic on arbitrary bytes.
 
 pub mod blocks;
+pub mod brackets;
 mod cursor;
 pub mod decode;
 mod line;

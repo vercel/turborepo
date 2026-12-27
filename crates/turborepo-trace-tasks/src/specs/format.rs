@@ -115,6 +115,25 @@ pub struct ValueSpec {
     /// A key path into the nearest `package.json` (relative to it).
     #[serde(default)]
     pub pkg: Option<String>,
+    /// Positional argument index (after the subcommand) as a source.
+    #[serde(default)]
+    pub pos: Option<usize>,
+    /// Keep only the first item.
+    #[serde(default)]
+    pub one: bool,
+    /// Keep the text before the first occurrence of this separator.
+    #[serde(default)]
+    pub first_sep: Option<String>,
+    /// Lower-case the text.
+    #[serde(default)]
+    pub lowercase: bool,
+    /// Resolve the text to its parent directory when it ends with this
+    /// suffix.
+    #[serde(default)]
+    pub dir_if: Option<String>,
+    /// Resolve every item to its absolute path.
+    #[serde(default)]
+    pub absolute: bool,
     /// A default (relative to the cwd): one string, or candidates of which the
     /// first existing wins (a trailing `/` marks a directory). Missing
     /// candidates are probes.
@@ -209,6 +228,10 @@ pub struct Rule {
     /// Value → command lines, recognized with the registry (cwd: the value's
     /// directory).
     pub run: Option<String>,
+    /// Value → a Go package (module manifests, Go entry and `*.go` files).
+    pub go_package: Option<String>,
+    /// Value → the nearest Go module manifests above its directory.
+    pub go_module: Option<String>,
     /// Scanner name, applied to the value `on`.
     pub scan: Option<String>,
     /// Ecosystem; the value `on` gives package names.
@@ -244,6 +267,22 @@ pub struct Rule {
     /// when `key` (enclosing config objects, else the flag `--key`) is one
     /// of `values`.
     pub dir_when: Option<BTreeMap<String, Vec<String>>>,
+    /// `output`: keep an absolute path's lexical spelling (no normalization).
+    #[serde(default)]
+    pub raw: bool,
+    /// `go_package`: an existing directory, or any target that does not end
+    /// with `.go`, is the package directory (`easyjson`); otherwise a `.go`
+    /// target is a file of its parent directory. Without it, the value is
+    /// already the package directory (`stringer`).
+    #[serde(default)]
+    pub check_dir: bool,
+    /// `go_package`: append this suffix to each target for its default output
+    /// (a `.go` file's stem, or a directory's name).
+    #[serde(default)]
+    pub generated: Option<String>,
+    /// Keep only items whose text ends with this suffix.
+    #[serde(default)]
+    pub suffix: Option<String>,
     /// `use`: outputs of the group are read (memberships with this reason), not
     /// written.
     pub read_outputs: Option<String>,
@@ -266,6 +305,8 @@ impl Rule {
             ("config", &self.config),
             ("env", &self.env),
             ("run", &self.run),
+            ("go_package", &self.go_package),
+            ("go_module", &self.go_module),
             ("scan", &self.scan),
             ("toolchain", &self.toolchain),
             ("tool", &self.tool),
@@ -417,7 +458,7 @@ impl ToolSpec {
     }
 
     fn check_value(&self, v: &str) -> Result<(), String> {
-        if v == "@args" || self.values.contains_key(v) {
+        if v == "@args" || v == "@cwd" || self.values.contains_key(v) {
             Ok(())
         } else if v.starts_with('-') {
             self.check_flag(v)
@@ -428,9 +469,22 @@ impl ToolSpec {
 
     fn check_conds(&self, cs: &[String]) -> Result<(), String> {
         for c in cs.iter().flat_map(|c| c.split('|')) {
-            if c != "@args" && !c.starts_with('-') {
-                return Err(format!("bad condition `{c}`"));
+            if c == "@args" || c.starts_with('-') {
+                continue;
             }
+            if c.starts_with("@program=") {
+                continue;
+            }
+            if let Some(name) = c
+                .strip_prefix("@empty=")
+                .or_else(|| c.strip_prefix("@present="))
+            {
+                if !self.values.contains_key(name) {
+                    return Err(format!("bad condition `{c}`: unknown value `{name}`"));
+                }
+                continue;
+            }
+            return Err(format!("bad condition `{c}`"));
         }
         Ok(())
     }
@@ -465,6 +519,9 @@ impl ToolSpec {
             "uncertain" => {
                 crate::spec::parse_kind(arg).ok_or(format!("unknown uncertainty `{arg}`"))?;
                 r.detail.as_ref().ok_or("`uncertain` needs `detail`")?;
+                if let Some(on) = r.on.as_deref() {
+                    self.check_value(on)?;
+                }
             }
             "use" => {
                 if !self.groups.contains_key(*arg) {
