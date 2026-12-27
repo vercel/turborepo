@@ -105,6 +105,234 @@ pub fn write_regular_file_replacing(
     })
 }
 
+/// Writes `contents` to the file `components` names beneath `anchor`,
+/// creating missing directories without following a link at any component from
+/// `anchor` down.
+///
+/// A link committed in place of one of the directories is refused rather than
+/// followed. The file is written to a temporary name in the opened directory
+/// and renamed over the final component, so a link at the final name becomes a
+/// regular file holding `contents` and the host file it names keeps its bytes.
+pub fn write_regular_file_replacing_under(
+    anchor: impl AsRef<Path>,
+    components: &[&str],
+    contents: impl AsRef<[u8]>,
+) -> io::Result<()> {
+    let anchor = anchor.as_ref();
+    let Some((file_name, directories)) = components.split_last() else {
+        return Err(refused(anchor, "names no file"));
+    };
+    for component in components {
+        if component.is_empty()
+            || *component == "."
+            || *component == ".."
+            || component.contains('/')
+            || component.contains('\\')
+            || component.contains('\0')
+        {
+            return Err(refused(
+                anchor,
+                format!("has an invalid path component {component:?}"),
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        write_under_unix(anchor, directories, file_name, contents.as_ref())
+    }
+    #[cfg(not(unix))]
+    {
+        write_under_path(anchor, directories, file_name, contents.as_ref())
+    }
+}
+
+#[cfg(unix)]
+fn write_under_unix(
+    anchor: &Path,
+    directories: &[&str],
+    file_name: &str,
+    contents: &[u8],
+) -> io::Result<()> {
+    use std::{
+        ffi::CString,
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+    };
+
+    let anchor_name = CString::new(anchor.as_os_str().as_bytes())
+        .map_err(|_| refused(anchor, "contains a NUL byte"))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // SAFETY: `anchor_name` is a valid NUL-terminated path.
+    let fd = unsafe { libc::open(anchor_name.as_ptr(), flags) };
+    if fd == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `open` returned a new owned file descriptor.
+    let mut directory = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    for component in directories {
+        let name = CString::new(*component).map_err(|_| refused(anchor, "contains a NUL byte"))?;
+        // SAFETY: `name` is a valid NUL-terminated path component and
+        // `directory` owns a directory descriptor.
+        let created = unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o777) };
+        if created == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EEXIST) {
+                return Err(error);
+            }
+        }
+        let open_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `name` is a valid NUL-terminated path component and
+        // `directory` owns a directory descriptor.
+        let next = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), open_flags) };
+        if next == -1 {
+            let error = io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ) {
+                return Err(refused(
+                    anchor,
+                    format!("uses a link or non-directory at {component}"),
+                ));
+            }
+            return Err(error);
+        }
+        // SAFETY: `openat` returned a new owned file descriptor.
+        directory = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+
+    let name = CString::new(file_name).map_err(|_| refused(anchor, "contains a NUL byte"))?;
+    let (temporary, mut file) = create_temporary_at(&directory, anchor)?;
+    let written = file.write_all(contents);
+    drop(file);
+    // SAFETY: `temporary` is a valid NUL-terminated name in `directory`.
+    if let Err(error) = written {
+        unsafe { libc::unlinkat(directory.as_raw_fd(), temporary.as_ptr(), 0) };
+        return Err(error);
+    }
+    // SAFETY: both names are valid and `directory` owns a live directory
+    // descriptor. The rename replaces the final entry without following it.
+    let renamed = unsafe {
+        libc::renameat(
+            directory.as_raw_fd(),
+            temporary.as_ptr(),
+            directory.as_raw_fd(),
+            name.as_ptr(),
+        )
+    };
+    if renamed == -1 {
+        let error = io::Error::last_os_error();
+        // SAFETY: `temporary` is a valid NUL-terminated name in `directory`.
+        unsafe { libc::unlinkat(directory.as_raw_fd(), temporary.as_ptr(), 0) };
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_temporary_at(
+    directory: &std::os::fd::OwnedFd,
+    anchor: &Path,
+) -> io::Result<(std::ffi::CString, File)> {
+    use std::{
+        ffi::CString,
+        os::fd::{AsRawFd, FromRawFd},
+    };
+
+    for _ in 0..TEMPORARY_ATTEMPTS {
+        let temporary = format!(
+            ".turbo-write.{}.{}.tmp",
+            process::id(),
+            TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let temporary =
+            CString::new(temporary).map_err(|_| refused(anchor, "contains a NUL byte"))?;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        // SAFETY: `temporary` is a valid NUL-terminated name and `directory`
+        // owns a live directory descriptor.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                temporary.as_ptr(),
+                flags,
+                0o666 as libc::c_uint,
+            )
+        };
+        if fd != -1 {
+            // SAFETY: `openat` returned a new owned file descriptor.
+            return Ok((temporary, unsafe { File::from_raw_fd(fd) }));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    Err(refused(anchor, "has no unused temporary file name"))
+}
+
+#[cfg(not(unix))]
+fn write_under_path(
+    anchor: &Path,
+    directories: &[&str],
+    file_name: &str,
+    contents: &[u8],
+) -> io::Result<()> {
+    let mut directory = anchor.to_path_buf();
+    for component in directories {
+        directory.push(component);
+        create_or_check_directory(&directory)?;
+    }
+    write_regular_file_replacing(directory.join(file_name), contents)
+}
+
+#[cfg(windows)]
+fn create_or_check_directory(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_attributes() & 0x400 != 0 || !metadata.is_dir() {
+                return Err(refused(path, "is a link or not a directory"));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match std::fs::create_dir(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            let metadata = std::fs::symlink_metadata(path)?;
+            if metadata.file_attributes() & 0x400 != 0 || !metadata.is_dir() {
+                return Err(refused(path, "is a link or not a directory"));
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_or_check_directory(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
+        Ok(_) => Err(refused(path, "is a link or not a directory")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match std::fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Err(refused(path, "is not a directory"))
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    }
+}
+
 const TEMPORARY_ATTEMPTS: u32 = 32;
 
 static TEMPORARY_COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -337,6 +565,67 @@ mod test {
         let started = Instant::now();
         assert!(read_regular_file_bounded(&path, 1024).is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
+        Ok(())
+    }
+
+    #[test]
+    fn writes_a_file_and_creates_missing_directories() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_regular_file")?;
+
+        write_regular_file_replacing_under(
+            dir.path(),
+            &[".turbo", "preferences", "tui.json"],
+            "{}",
+        )?;
+
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".turbo/preferences/tui.json"))?,
+            "{}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlinked_intermediate_directory() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_regular_file")?;
+        let anchor = dir.path().join("repo");
+        fs::create_dir(&anchor)?;
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside)?;
+        let host_file = outside.join("tui.json");
+        fs::write(&host_file, "do not overwrite\n")?;
+        std::os::unix::fs::symlink(&outside, anchor.join(".turbo"))?;
+
+        assert!(
+            write_regular_file_replacing_under(
+                &anchor,
+                &[".turbo", "preferences", "tui.json"],
+                "{}"
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&host_file)?, "do not overwrite\n");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaces_a_final_link_under_directories() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_regular_file")?;
+        let anchor = dir.path().join("repo");
+        let preferences = anchor.join(".turbo/preferences");
+        fs::create_dir_all(&preferences)?;
+        let host_file = dir.path().join("host.txt");
+        fs::write(&host_file, "do not overwrite\n")?;
+        let path = preferences.join("tui.json");
+        std::os::unix::fs::symlink(&host_file, &path)?;
+
+        write_regular_file_replacing_under(&anchor, &[".turbo", "preferences", "tui.json"], "{}")?;
+
+        assert_eq!(fs::read_to_string(&host_file)?, "do not overwrite\n");
+        assert!(!path.symlink_metadata()?.is_symlink());
+        assert_eq!(fs::read_to_string(&path)?, "{}");
         Ok(())
     }
 }
